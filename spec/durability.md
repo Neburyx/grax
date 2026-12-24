@@ -186,8 +186,8 @@ loss or a crash at an arbitrary point.
 | `close` | the last handle, no write transaction, no scheduler | `CloseLimits` (refusing, checked before each step, the wait for background work included) | a refusal that names what holds the database, a spent limit (at or before a named step) or a step's storage failure, each returning the handle; a panic inside the engine steps destroys the handle instead. On success, the elapsed time with the destruction in it, and the disk headroom |
 | `copy`, `destroy` | a closed store | none | `copy`: typed refusals; after a failed cleanup or rollback, a retained staging or `.grax-destroy-<id>` directory that the error names. `destroy`: typed refusals; a file the engine does not own stays, with the directory, and the error says so |
 | `measure` | a closed store, or an open one | the filesystem walks only: 256 levels, 1,000,000 entries. `Database::lifecycle_measurements` also reads the logical space with unbounded traversals | typed refusals |
-| `backup` | an open store, no other backup of it running, a free read slot | `BackupLimits` and a space check; `Busy` otherwise | `BackupReport`; a failed cleanup can keep the staging directory, named in the error |
-| `maintain`, `maintain_with` | an open store; reads stay admitted while the call waits for the write lane, then existing reads are drained against the same deadline and new reads are refused until the run ends | `MaintenanceLimits` (the defaults for `maintain`, caller-supplied for `maintain_with`), checked between steps, at most eight passes; the observations after a stop are unbounded | `maintain` returns `MaintenanceOutcome` (`WorkPerformed` or `AlreadyAtFixedPoint`) or a `StorageError`; `maintain_with` returns a `MaintenanceReport` (a stopped run names its pass, family and stage), or `MaintenanceError::Busy` or `Storage` |
+| `backup`, `backup_with`, `backup_with_cancel` | an open store, no other backup of it running, a free read slot | `BackupLimits` and a space check; the index scheduler is paused while it runs; `Busy` otherwise, and `Cancelled` on a database sealed for shutdown. `backup_with_cancel` also takes a token, read until publication begins | `BackupReport`, or `Cancelled` from `backup_with_cancel`; a failed cleanup can keep the staging directory, named in the error |
+| `maintain`, `maintain_with`, `maintain_with_cancel` | an open store; the call pauses the index scheduler, reads stay admitted while it waits for the write lane, then existing reads are drained against the same deadline and new reads are refused until the run ends | `MaintenanceLimits` (the defaults for `maintain`, caller-supplied otherwise), checked between steps, at most eight passes; the observations after a stop are unbounded. On a database sealed for shutdown the call returns `Cancelled`. `maintain_with_cancel` also takes a token, which ends the call before the run begins and stops the run between steps after | `maintain` returns `MaintenanceOutcome` (`WorkPerformed` or `AlreadyAtFixedPoint`) or a `StorageError`; `maintain_with` returns a `MaintenanceReport` (a stopped run names its pass, family and stage), or `MaintenanceError::Busy` or `Storage`; `maintain_with_cancel` returns the same, with `Storage(Cancelled)` for a cancelled call |
 
 A close that goes ahead syncs the log, waits for background work to finish, and destroys the handle. It starts no memtable flush (a flush already running may finish during the wait), so the first
 open after it may replay the log. `open_reported` shows that: its `log_bytes_before_open` is the
@@ -240,11 +240,11 @@ reported open and refuses nothing; only backup's space preflight enforces.
   failure that stops the call earlier (a refused or cancelled wait, a read or commit error) is
   returned instead. The generation is retired by a call made after the store is reopened with limits
   that admit it. While it can still be listed (`Failed`, its job record present), every scheduler
-  tick whose reclamation gets as far as it, and that no other failure or shutdown ends, is a refused
-  tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added to each
-  wait can make it a quarter longer), and neither the idle count nor the completed wake is
-  published. The rest of the tick's work still runs unless a failure that ends the tick or a
-  shutdown stops it, and a new wake cuts the wait short.
+  tick whose reclamation gets as far as it, and that no other failure, pause or shutdown ends, is a
+  refused tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added
+  to each wait can make it a quarter longer), and neither the idle count nor the completed wake is
+  published. The rest of the tick's work still runs unless a failure that ends the tick, a pause or
+  a shutdown stops it, and a new wake cuts the wait short.
   In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
   an earlier prefix).
 - **One job's own failure.** A segment of an index job that fails on that job's data (a row that
@@ -385,13 +385,13 @@ like any other. It is refused with `MaintenanceError::Busy` (`StorageError::Busy
 within the bound, the queue is full, or a read is still open when the bound ends (a zero bound
 refuses an open read at once; a read that ended only after the bound counts as still open, and the
 refusal then names no read age). A run is refused with a typed resource error instead, not `Busy`,
-when the governor cannot take the waiter charge that a `Foreground` waiter carries. On every route
-out, including a panic, reads are admitted again first, then the lane is released, and the
-maintenance claim ends last, so a writer woken by the release never meets a lingering read refusal
-and a second run cannot claim before the lane is free. Writers that arrive meanwhile queue in the
-same FIFO with their own deadlines (`DeadlineExceeded` or `Cancelled` when controlled; uncontrolled
-writers wait; a full `Foreground` queue is still `Busy`, and a run that would queue behind a full
-queue is refused rather than waiting). A run that ends returns a report: how it ended, how long it
+when the governor cannot take the waiter charge that a `Foreground` waiter carries. On every route out,
+including a panic, reads are admitted again first (unless the database is sealed), then the lane is
+released, and the maintenance claim ends last, so a writer woken by the release never meets a lingering
+read refusal and a second run cannot claim before the lane is free. Writers that arrive meanwhile queue
+in the same FIFO with their own deadlines (`DeadlineExceeded` or `Cancelled` when controlled;
+uncontrolled writers wait; a full `Foreground` queue is still `Busy`, and a run that would queue behind
+a full queue is refused rather than waiting). A run that ends returns a report: how it ended, how long it
 waited before it began and its whole duration, an estimate of the bytes a compaction could still
 reclaim (the table-file bytes of every family summed, minus the engine's estimate of live data
 summed the same way, clamped at zero once at the end), the engine's estimate of bytes awaiting
@@ -420,7 +420,45 @@ within three runs of the first, and then on every run until the store changes. A
 or platform has no value for is `Unavailable` as a whole; one whose reading failed is an error
 inside the report, which still carries the rest. A failed flush or compaction returns an error and
 no report. Each figure is read before the lane is handed back. `maintain` returns the outcome alone.
-Scheduler pause, cache builds and reset and effect-consumer quiescence remain the design.
+A compaction first pauses the index scheduler: no tick starts, the running tick's waits for the write
+lane are cancelled, and a segment or chunk already admitted finishes. The wait for it shares the drain
+deadline; when it runs out the run is refused (`SchedulerOutlivedBound`), at once for a tick in progress
+under a zero timeout. This call's pause ends on every route out; the scheduler resumes when no other
+pause is held, unless the database is sealed, though after a step failure that makes the store refuse writes its ticks are refused theirs until reopen.
+Resuming wakes it only if the pause cancelled a tick or turned the worker away: an idle scheduler is not
+set running, and a back-off the pause did not touch runs on. The pause belongs to the database, so a
+scheduler started meanwhile waits too.
+A backup pauses it the same way, from its admission until it returns, after publication or cleanup, so
+index builds and cleanup wait out the whole call, a copy included. It waits for the running tick within
+its lane bound and is refused with `DeadlineExceeded` when that runs out, before the destination is
+looked at; its token ends the wait. Pauses are counted: overlapping calls resume the scheduler when the
+last one ends.
+`Database::maintain_with_cancel` takes a `CancellationToken` that can end the call before the run
+begins: it is read at entry, in the wait for the scheduler, in the lane wait, once the lane is held, in
+the drain and after it, and each wait ends at once, whatever its bound. A cancelled call returns
+`StorageError::Cancelled` and releases everything as a refusal does. Once the run has begun the token is
+read before each step and before each further pass, never inside a step: the step in hand finishes, no
+later one starts, and the run reports `Stopped` as it does for its run limit and releases as any run
+does. A step that fails is an error whether or not the token is cancelled by then. A cancellation that
+comes when no further step or pass would start changes nothing.
+`Database::seal_for_shutdown` marks an open database as shutting down; there is no way back before a new
+open. No scheduler tick starts after it, and a new compaction or backup returns
+`StorageError::Cancelled`, also when one is already running. A compaction already past its claim ends
+with `Cancelled` when it reaches the point of refusing reads, unless its own bound, a full queue or a
+resource refusal ends it first with that error. The seal ends no wait; the caller's token does. A
+compaction that has already refused reads keeps them closed after it ends, however it ends: they are
+refused with `Busy` until a new open. It releases the write lane, so queued writers proceed. A backup
+admitted before the seal that waits for the lane behind it then fails with `Busy` and leaves nothing,
+unless its own limit or token ends it first. The seal stops no other operation in progress.
+Once a compaction holds the write lane it calls the effects sink's `quiesce`, before it closes reads,
+and calls `resume` after reads are admitted again and before it releases the lane, on every way out, a
+panic included, so no commit's effects are delivered in between; a run refused before it holds the lane
+calls neither, and a backup calls neither. After a failed step the sink is resumed too; if that
+failure makes the store refuse writes, no later commit reaches it.
+`Database::reads_held_by_maintenance` is true exactly while new reads are refused for maintenance, a
+sealed run's included, and never calls the engine.
+Cache builds and reset remain the design; nothing can publish to the dictionary cache while a run holds
+the write lane.
 
 - **Copy — supported for a closed database.** `copy_database` takes the source's engine lock for the
   whole call (another process holding it is `DatabaseBusy`), copies only the engine's own files into a
@@ -478,11 +516,18 @@ Scheduler pause, cache builds and reset and effect-consumer quiescence remain th
     left, so writers wait for the whole of it, including a full copy. Readers, snapshots and
     cursors are not disturbed. The engine's checkpoint call cannot be interrupted; the time limit
     is checked between steps.
-  - *Bounds.* The wait for the lane is at most 30 s and the whole call at most 1 h by default
-    (`BackupLimits`). One backup of a database runs at a time; a second is refused as `Busy`. The
-    total limit is checked between steps, so the call can run past it: the engine's checkpoint
-    cannot be interrupted, and publication and cleanup, once begun, are completed or rolled back
-    and not abandoned. A limit that runs out after publication does not undo it.
+  - *Bounds.* The waits for the index scheduler's tick and then for the lane end together, at most
+    30 s after the call began, and the whole call takes at most 1 h by default (`BackupLimits`). A
+    bound that has already passed refuses the call with `DeadlineExceeded` even when the lane is
+    free, so a zero `lane_wait` always refuses. One backup of a database runs at a time; a second is
+    refused as `Busy`. The total limit is checked between steps, so the call can run past it: the
+    engine's checkpoint cannot be interrupted, and publication and cleanup, once begun, are
+    completed or rolled back and not abandoned. A limit that runs out after publication does not
+    undo it. `Database::backup_with_cancel` takes a `CancellationToken` that ends both waits and is
+    read wherever the total limit is checked, returning `Cancelled` with the same cleanup. It does
+    not interrupt the checkpoint. The token is last read just before publication begins (validation
+    of the staging directory and the rename); cancelling after that has no effect, and the published
+    backup stays.
   - *Space.* Before anything is created the free space is compared with an estimate, plus a
     margin of the larger of 1/32 of that estimate and 1 MiB, applied to each comparison
     independently. On either device the estimate is the engine's memtable bytes summed over every
@@ -669,7 +714,7 @@ or `CURRENT`.
 | `max_open_read_txns` | `1_024` | in-process + server; `Busy` above |
 | `max_write_waiters` | `1_024` | FIFO; + 1 reserved maintenance retry slot |
 | `max_write_batch_size` | `32` | server plain-write coalescing; `1` disables (ADR-087) |
-| `maintenance_drain_timeout` | `30s` | **Partly available**: `MaintenanceLimits::drain_timeout` bounds the wait for the write lane and then the wait for open reads to end, one deadline counted from entry (see §6); zero waits for neither, and a bound too large to represent is unlimited. `Busy` on timeout |
+| `maintenance_drain_timeout` | `30s` | **Partly available**: `MaintenanceLimits::drain_timeout` bounds the wait for the index scheduler's running tick, then for the write lane, then for open reads to end, one deadline counted from entry (see §6); zero waits for none of them, and a bound too large to represent is unlimited. `Busy` on timeout |
 | `close_time_limit` | `30s` | `CloseLimits::time_limit`: refuses a close whose limit has passed; checked before the close's steps, never inside one (see §4) |
 | `reopen_budget_elapsed` | `60s` | `RecoveryBudget::max_elapsed`: reported against the native open time, never enforced (see §4) |
 | `reopen_budget_log_bytes` | `536_870_912` (512 MiB) | `RecoveryBudget::max_log_bytes`: reported against the log bytes before the open, never enforced; the default is the log flush trigger |

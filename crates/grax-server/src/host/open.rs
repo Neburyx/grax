@@ -1,6 +1,7 @@
 //! Open or create the configured database, hold it outside every unwind boundary, and release it.
 
 use std::fmt;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -46,17 +47,9 @@ pub(super) fn acquire(
         .target_kind
         .is_some();
     let (storage, state) = if present {
-        let (storage, report) =
-            Storage::open_reported(path, RecoveryBudget::default()).map_err(|failure| {
-                refused_storage(&failure.error)
-                    .with_field("open_phase", Some(&variant(&failure.phase)))
-            })?;
-        holder.open_report = Some(report);
-        (storage, "opened")
+        (open_existing(path, holder, probes)?, "opened")
     } else {
-        // A create that loses a race keeps its own refusal, and nothing is removed.
-        let storage = Storage::create(path).map_err(|error| refused_storage(&error))?;
-        (storage, "created")
+        (create_new(path, probes)?, "created")
     };
     // The facade is given a share. One that fails or panics releases it and settles its own
     // scheduler, and this one is still here to close.
@@ -75,6 +68,33 @@ pub(super) fn acquire(
         probe(&probed);
     }
     Ok(state)
+}
+
+/// Open the database that is there, keeping the report of the open in `holder`.
+#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+fn open_existing(path: &Path, holder: &mut Holder, probes: &Probes) -> Result<Storage, Failure> {
+    #[cfg(test)]
+    if let Some(plan) = &probes.fault_plan {
+        return Storage::open_with_fault_plan_for_test(path, plan.clone())
+            .map_err(|error| refused_storage(&error));
+    }
+    let (storage, report) =
+        Storage::open_reported(path, RecoveryBudget::default()).map_err(|failure| {
+            refused_storage(&failure.error).with_field("open_phase", Some(&variant(&failure.phase)))
+        })?;
+    holder.open_report = Some(report);
+    Ok(storage)
+}
+
+/// Create the database. A create that loses a race keeps its own refusal, and nothing is removed.
+#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+fn create_new(path: &Path, probes: &Probes) -> Result<Storage, Failure> {
+    #[cfg(test)]
+    if let Some(plan) = &probes.fault_plan {
+        return Storage::create_with_fault_plan_for_test(path, plan.clone())
+            .map_err(|error| refused_storage(&error));
+    }
+    Storage::create(path).map_err(|error| refused_storage(&error))
 }
 
 /// The variant's name alone: whatever it carries, a path or engine text included, is left out.
@@ -223,8 +243,10 @@ pub(super) fn release(
     // The close catches its own panic; this boundary covers what is around it.
     let closed = contained(move || {
         #[cfg(test)]
+        let mut limits = limits;
+        #[cfg(test)]
         if let Some(probe) = probe {
-            probe(limits);
+            probe(&mut limits);
         }
         close_database(database, limits)
     })

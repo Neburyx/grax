@@ -1,5 +1,6 @@
 //! The host's ownership of its database, through its test hooks: what a settlement that unwinds
-//! leads to, what the close is given, and what a refused or panicking construction leaves to close.
+//! leads to, what the close is given, what a refused or panicking construction leaves to close,
+//! and what held shares, close faults and a panicked scheduler worker lead to.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -11,12 +12,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use grax::Database;
-use grax_core::MemoryOwner;
-use grax_storage::{path_is_claimed_for_test, CloseLimits, Database as Storage};
+use grax_core::{MemoryOwner, PropMap, Value};
+use grax_storage::{
+    path_is_claimed_for_test, CloseLimits, CloseStep, Database as Storage, FaultPlan,
+};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 use super::{configure, open, run_host, ExitClass, HostInput, HostRun, Probes};
-use crate::{CloseDetail, ReleaseStatus};
+use crate::{CloseDetail, ReleaseStatus, RetainedDatabase};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
 const SECRET: &str = "SECRET_SETTLEMENT_PAYLOAD";
@@ -90,10 +93,12 @@ fn input(directory: &Path, arguments: &[&str], error: &Captured) -> HostInput {
 }
 
 /// Run `body` in a bounded child of this test binary, as a contained panic goes through the process
-/// panic hook. `test` is the calling test's name in this module.
-fn in_child(test: &str, body: fn()) {
+/// panic hook. `test` is the calling test's name in this module. The parent gets what the child
+/// wrote, the secret of no panic in it.
+fn in_child(test: &str, body: fn()) -> Option<String> {
     if std::env::var_os(CHILD).is_some() {
-        return body();
+        body();
+        return None;
     }
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -125,6 +130,7 @@ fn in_child(test: &str, body: fn()) {
     assert!(output.status.success(), "{shown}");
     assert!(shown.contains("1 passed"), "the test did not run: {shown}");
     assert!(!shown.contains(SECRET), "{shown}");
+    Some(shown)
 }
 
 /// Lets the held settlement through, also when an assertion fails.
@@ -254,7 +260,7 @@ fn configured_time_limit() {
         let mut input = input(&fixture.root, arguments, &error);
         let given = Arc::new(Mutex::new(None));
         let seen = given.clone();
-        input.probes.close = Some(Box::new(move |limits: CloseLimits| {
+        input.probes.close = Some(Box::new(move |limits: &mut CloseLimits| {
             *seen.lock().unwrap() = Some(limits.time_limit);
         }));
         assert_eq!(run_host(input).exit_class(), ExitClass::Clean);
@@ -297,15 +303,16 @@ enum Trouble {
     PanicAfter,
 }
 
-/// An error stream on which the report of a failure errors or panics.
-struct ReportFails {
+/// An error stream on which the lines with `line` in them error or panic.
+struct LineFails {
     captured: Captured,
+    line: &'static str,
     panics: bool,
 }
 
-impl Write for ReportFails {
+impl Write for LineFails {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if String::from_utf8_lossy(bytes).contains("event=failed") {
+        if String::from_utf8_lossy(bytes).contains(self.line) {
             if self.panics {
                 panic!("{SECRET}");
             }
@@ -331,8 +338,9 @@ fn troubled(trouble: Trouble, existing: bool, report_fails: Option<bool>) {
     let error = Captured::default();
     let mut input = input(&fixture.root, &[], &error);
     if let Some(panics) = report_fails {
-        input.error = Box::new(ReportFails {
+        input.error = Box::new(LineFails {
             captured: error.clone(),
+            line: "event=failed",
             panics,
         });
     }
@@ -464,5 +472,336 @@ fn a_failure_that_cannot_be_reported_keeps_its_class_and_closes_the_database() {
     in_child(
         "a_failure_that_cannot_be_reported_keeps_its_class_and_closes_the_database",
         troubles_with_no_report,
+    );
+}
+
+/// A fixture for one of the two routes: the database is made beforehand for a reopen.
+fn prepared(label: &str, existing: bool) -> Fixture {
+    let fixture = Fixture::new(label);
+    if existing {
+        drop(Storage::create(fixture.database()).unwrap());
+    }
+    fixture
+}
+
+/// The last two lines of a run that acquired and then failed at its release.
+fn assert_ends(error: &Captured, closed: &str, failed: &str) {
+    let lines = error.lines();
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            format!("event=database_close {closed}"),
+            format!("event=failed exit=shutdown_step_failed {failed}"),
+        ],
+        "{lines:?}"
+    );
+}
+
+/// Close the handle a run gave back, after which the path is free.
+fn close_retained(database: RetainedDatabase, path: &Path) {
+    match database {
+        RetainedDatabase::Facade(facade) => {
+            facade.close_with(CloseLimits::default()).map(drop).unwrap()
+        }
+        RetainedDatabase::Storage(storage) => storage
+            .close_with(CloseLimits::default())
+            .map(drop)
+            .unwrap(),
+    }
+    assert!(!path_is_claimed_for_test(path).unwrap());
+    drop(Storage::open(path).unwrap());
+}
+
+/// The path is claimed, and a second open of it is refused.
+fn assert_held(path: &Path) {
+    assert!(path_is_claimed_for_test(path).unwrap());
+    assert!(Storage::open(path).is_err(), "a second open was let in");
+}
+
+fn held_facade_clone() {
+    for existing in [false, true] {
+        let fixture = prepared("held-facade", existing);
+        let error = Captured::default();
+        let mut input = input(&fixture.root, &[], &error);
+        let clone = Arc::new(Mutex::new(None::<Database>));
+        let taken = clone.clone();
+        input.probes.after_construction = Some(Box::new(move |database: &Database| {
+            *taken.lock().unwrap() = Some(database.clone());
+        }));
+        let mut run = run_host(input);
+        assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
+        assert_eq!(run.close_status(), Some(ReleaseStatus::Refused));
+        assert_eq!(run.close_detail(), Some(CloseDetail::FacadeHeld));
+        assert_ends(
+            &error,
+            "status=refused close=FacadeHeld",
+            "detail=database_close close=FacadeHeld",
+        );
+        let retained = run.take_retained_database().expect("no handle came back");
+        assert!(matches!(retained, RetainedDatabase::Facade(_)));
+        assert!(run.take_retained_database().is_none(), "given twice");
+        assert_held(&fixture.database());
+        drop(clone.lock().unwrap().take());
+        close_retained(retained, &fixture.database());
+    }
+}
+
+#[test]
+fn a_held_facade_clone_refuses_the_close_and_the_handle_comes_back() {
+    in_child(
+        "a_held_facade_clone_refuses_the_close_and_the_handle_comes_back",
+        held_facade_clone,
+    );
+}
+
+fn held_storage_clone() {
+    for existing in [false, true] {
+        let fixture = prepared("held-storage", existing);
+        let error = Captured::default();
+        let mut input = input(&fixture.root, &[], &error);
+        let clone = Arc::new(Mutex::new(None::<Storage>));
+        let taken = clone.clone();
+        input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
+            *taken.lock().unwrap() = Some(storage.clone());
+        }));
+        let mut run = run_host(input);
+        assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
+        assert_eq!(run.close_status(), Some(ReleaseStatus::Refused));
+        // No read is open, so the share is all that the flag can stand for here.
+        assert_eq!(
+            run.close_detail(),
+            Some(CloseDetail::StorageRefused {
+                shared_handle: true,
+                open_reads: false,
+                writer_active: false,
+                scheduler_registered: false,
+            })
+        );
+        assert_ends(
+            &error,
+            "status=refused close=StorageRefused",
+            "detail=database_close close=StorageRefused",
+        );
+        let retained = run.take_retained_database().expect("no handle came back");
+        assert!(matches!(retained, RetainedDatabase::Storage(_)));
+        assert_held(&fixture.database());
+        drop(clone.lock().unwrap().take());
+        close_retained(retained, &fixture.database());
+    }
+}
+
+#[test]
+fn a_held_storage_clone_refuses_the_close_and_the_handle_comes_back() {
+    in_child(
+        "a_held_storage_clone_refuses_the_close_and_the_handle_comes_back",
+        held_storage_clone,
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CloseFault {
+    SyncFails,
+    Expires,
+    /// The time limit the close is given is already spent.
+    NoTime,
+    Panics,
+}
+
+fn close_faults() {
+    for fault in [
+        CloseFault::SyncFails,
+        CloseFault::Expires,
+        CloseFault::NoTime,
+        CloseFault::Panics,
+    ] {
+        let context = format!("{fault:?}");
+        let fixture = prepared("close-fault", false);
+        let error = Captured::default();
+        let mut input = input(&fixture.root, &[], &error);
+        let plan = FaultPlan::new();
+        match fault {
+            CloseFault::SyncFails => plan.arm_close_sync_failure(),
+            CloseFault::Expires => plan.arm_close_expiry_before(CloseStep::SyncLog),
+            CloseFault::Panics => plan.arm_close_panic(grax_storage::CloseFaultPoint::SyncLog),
+            // The hook's limits are the ones the close runs under.
+            CloseFault::NoTime => {
+                input.probes.close = Some(Box::new(|limits: &mut CloseLimits| {
+                    limits.time_limit = Duration::from_nanos(1);
+                }));
+            }
+        }
+        input.probes.fault_plan = Some(plan);
+        let mut run = run_host(input);
+        assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{context}");
+        assert_eq!(
+            run.close_status(),
+            Some(ReleaseStatus::NotCompleted),
+            "{context}"
+        );
+        let detail = run.close_detail().expect("no detail");
+        let name = match (fault, detail) {
+            (CloseFault::SyncFails, CloseDetail::StorageFailed { step, .. }) => {
+                assert_eq!(step, CloseStep::SyncLog);
+                "StorageFailed"
+            }
+            (CloseFault::Expires, CloseDetail::LimitSpent { step }) => {
+                assert_eq!(step, CloseStep::SyncLog);
+                "LimitSpent"
+            }
+            (CloseFault::NoTime, CloseDetail::LimitSpent { .. }) => "LimitSpent",
+            (CloseFault::Panics, CloseDetail::Panicked) => "Panicked",
+            (fault, detail) => panic!("{fault:?} gave {detail:?}"),
+        };
+        assert_ends(
+            &error,
+            &format!("status=not_completed close={name}"),
+            &format!("detail=database_close close={name}"),
+        );
+        assert!(!error.lines().concat().contains("injected"), "{context}");
+        match run.take_retained_database() {
+            Some(retained) => {
+                assert!(!matches!(fault, CloseFault::Panics), "{context}");
+                assert_held(&fixture.database());
+                close_retained(retained, &fixture.database());
+            }
+            None => {
+                assert!(matches!(fault, CloseFault::Panics), "{context}");
+                assert!(!path_is_claimed_for_test(&fixture.database()).unwrap());
+                drop(Storage::open(fixture.database()).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_close_that_fails_gives_the_handle_back_and_one_that_panics_claims_nothing() {
+    in_child(
+        "a_close_that_fails_gives_the_handle_back_and_one_that_panics_claims_nothing",
+        close_faults,
+    );
+}
+
+/// What the injected panic of the scheduler worker says. It holds the marker no output may show.
+const WORKER_PANIC: &str = "SECRET_SETTLEMENT_PAYLOAD in a worker commit";
+
+/// One run whose scheduler worker panics in a commit, with or without a failing close sync.
+fn worker_panic(existing: bool, sync_fails: bool) {
+    let context = format!("existing={existing} sync_fails={sync_fails}");
+    let fixture = prepared("worker-panic", existing);
+    let error = Captured::default();
+    let mut input = input(&fixture.root, &[], &error);
+    let plan = FaultPlan::new();
+    input.probes.fault_plan = Some(plan.clone());
+    let (notify, panicking) = mpsc::channel();
+    let armed = plan.clone();
+    input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
+        // An index with a node to build over, so that the worker has something to commit.
+        let registration = storage.create_index_named("P", "v").unwrap();
+        let props = PropMap::from([(registration.record.prop, Value::Int(1))]);
+        storage
+            .create_node(vec![registration.record.label], props)
+            .unwrap();
+        armed.configure_panic_on_commit_for_named_thread(
+            "grax-index-scheduler",
+            WORKER_PANIC,
+            notify,
+        );
+        armed.arm_commit_panic();
+    }));
+    let reached = Arc::new(AtomicBool::new(false));
+    let came = reached.clone();
+    input.probes.after_construction = Some(Box::new(move |_: &Database| {
+        came.store(panicking.recv_timeout(BOUND).is_ok(), Ordering::SeqCst);
+    }));
+    if sync_fails {
+        plan.arm_close_sync_failure();
+    }
+    let mut run = run_host(input);
+    assert!(
+        reached.load(Ordering::SeqCst),
+        "{context}: the worker never came to commit"
+    );
+    assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{context}");
+    let closed = if sync_fails {
+        "status=not_completed close=StorageFailed scheduler_worker=panicked"
+    } else {
+        "status=released scheduler_worker=panicked"
+    };
+    assert_ends(
+        &error,
+        closed,
+        "detail=scheduler_worker_panicked scheduler=panicked",
+    );
+    assert!(!error.lines().concat().contains(WORKER_PANIC), "{context}");
+    if sync_fails {
+        assert_eq!(run.close_status(), Some(ReleaseStatus::NotCompleted));
+        let retained = run.take_retained_database().expect("no handle came back");
+        close_retained(retained, &fixture.database());
+    } else {
+        assert_eq!(
+            run.close_status(),
+            Some(ReleaseStatus::Released { overran: false })
+        );
+        assert!(!path_is_claimed_for_test(&fixture.database()).unwrap());
+        drop(Storage::open(fixture.database()).unwrap());
+    }
+}
+
+fn worker_panics() {
+    for existing in [false, true] {
+        for sync_fails in [false, true] {
+            worker_panic(existing, sync_fails);
+        }
+    }
+}
+
+#[test]
+fn a_panicked_scheduler_worker_fails_the_run_and_the_close_still_runs() {
+    let written = in_child(
+        "a_panicked_scheduler_worker_fails_the_run_and_the_close_still_runs",
+        worker_panics,
+    );
+    // Each of the four workers is reported, with the thread and the place and no message.
+    if let Some(written) = written {
+        let report = "event=thread_panicked thread=grax-index-scheduler location=fault.rs:";
+        assert_eq!(written.matches(report).count(), 4, "{written}");
+    }
+}
+
+fn unconfirmed_notice_fails() {
+    for panics in [false, true] {
+        let fixture = Fixture::new("notice");
+        let error = Captured::default();
+        let mut input = input(&fixture.root, &[], &error);
+        input.error = Box::new(LineFails {
+            captured: error.clone(),
+            line: "event=settlement",
+            panics,
+        });
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = attempts.clone();
+        input.probes.settlement = Some(Box::new(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("{SECRET}");
+            }
+        }));
+        let run = run_host(input);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "panics={panics}");
+        assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
+        assert_ends(
+            &error,
+            "status=released settlement=recovered",
+            "detail=scheduler_settlement_panicked settlement=recovered",
+        );
+        assert!(!error.lines().concat().contains("state=unconfirmed"));
+        assert!(!path_is_claimed_for_test(&fixture.database()).unwrap());
+    }
+}
+
+#[test]
+fn a_settlement_notice_that_cannot_be_written_does_not_stop_the_retry() {
+    in_child(
+        "a_settlement_notice_that_cannot_be_written_does_not_stop_the_retry",
+        unconfirmed_notice_fails,
     );
 }

@@ -43,9 +43,16 @@ pub struct HostInput {
 #[cfg(test)]
 type Probe<T> = Box<dyn FnOnce(&T) + Send>;
 
+/// A test's one-time hand on the limits of the close.
+#[cfg(test)]
+type CloseProbe = Box<dyn FnOnce(&mut grax_storage::CloseLimits) + Send>;
+
 /// Where a test can act on the database's acquisition and release. Empty outside tests.
 #[derive(Default)]
 struct Probes {
+    /// Is attached to the store by the create or the open.
+    #[cfg(test)]
+    fault_plan: Option<grax_storage::FaultPlan>,
     /// Runs with the storage handle held, before the facade is built over it.
     #[cfg(test)]
     before_construction: Option<Probe<grax_storage::Database>>,
@@ -55,9 +62,9 @@ struct Probes {
     /// Runs inside each attempt to settle the scheduler.
     #[cfg(test)]
     settlement: Option<Box<dyn FnMut() + Send>>,
-    /// Runs inside the boundary around the close, with the limits the close is given.
+    /// Runs inside the boundary around the close, on the limits the close is then given.
     #[cfg(test)]
-    close: Option<Box<dyn FnOnce(grax_storage::CloseLimits) + Send>>,
+    close: Option<CloseProbe>,
 }
 
 impl HostInput {
@@ -189,6 +196,10 @@ impl HostRun {
 /// The first call installs the process panic hook that keeps a contained panic's payload off
 /// standard error. A hook installed later replaces it, and later runs then lose that protection and
 /// report the panic's location as unknown.
+///
+/// Once installed, a panic on an index scheduler's thread, of any database in the process, does not
+/// reach a hook the embedding program installed earlier: only its thread and source location are
+/// written to standard error. Such a panic before the installation still reaches that hook.
 pub fn run_host(input: HostInput) -> HostRun {
     install_sanitizing_panic_hook();
     let HostInput {
@@ -289,7 +300,7 @@ fn contained<T>(work: impl FnOnce() -> T) -> Result<T, Option<String>> {
 /// A panic location fit to print: the file's own name and the line. The directories of the build
 /// are left out, anything but letters, digits, `.`, `_` and `-` becomes `_`, and the name is cut at
 /// 64 characters.
-fn printable_location(location: &str) -> String {
+pub(crate) fn printable_location(location: &str) -> String {
     let Some((path, line)) = location.rsplit_once(':') else {
         return "unknown".to_owned();
     };

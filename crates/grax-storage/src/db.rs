@@ -364,6 +364,20 @@ pub struct CommitEffects {
 /// the `WriteGate` permit is still held).
 pub trait EffectsSink: Send + Sync {
     fn consume(&self, effects: CommitEffects);
+
+    /// Called by a compaction run on its own thread once it holds the write lane, so no
+    /// [`consume`](Self::consume) runs until [`resume`](Self::resume). It must not fail, panic or
+    /// call into the database: a write would wait for the lane the run holds. No bound of the run
+    /// and no token of its caller covers it, so a sink with a worker of its own bounds its own
+    /// wait. The default does nothing.
+    fn quiesce(&self) {}
+
+    /// Ends a [`quiesce`](Self::quiesce), on every way out of the run, a panic included. The run
+    /// still holds the write lane, so this must not call into the database either. It must not
+    /// fail or panic. If `quiesce` panics, no `resume` follows. A panic from `resume` reaches the
+    /// run's caller, with the lane, the scheduler pause and the claim still let go, unless the run
+    /// was already panicking, which aborts the process. The default does nothing.
+    fn resume(&self) {}
 }
 
 /// The P1 stub consumer: discards everything. P7 implements the real cache-invalidation sink.
@@ -2147,10 +2161,18 @@ impl Database {
         &self.core.scheduler_gate
     }
 
-    /// Whether the index scheduler is paused, as it is while a compaction runs: true from the
-    /// moment a pause is asked for, when a tick may still be finishing, until the last pause ends.
+    /// Whether the index scheduler is paused, as it is while a compaction or a backup runs: true
+    /// from the moment a pause is asked for, when a tick may still be finishing, until the last
+    /// pause ends.
     pub fn scheduler_paused(&self) -> bool {
         self.core.scheduler_gate.paused()
+    }
+
+    /// Whether new reads are refused for maintenance: true from the moment a compaction closes
+    /// them until it admits them again, and for good when a seal keeps them closed. Answers from
+    /// the transaction registry alone and never calls the engine.
+    pub fn reads_held_by_maintenance(&self) -> bool {
+        self.core.txn_registry.reads_held()
     }
 
     /// Number of post-commit scheduler wakes published — DDL registrations plus foreground mutations
@@ -2651,10 +2673,11 @@ impl Database {
 
     /// [`Database::run_index_job_segment`] whose maintenance-slot **wait** is cancellable (Slice 03):
     /// the scheduler passes its tick's token so a segment still queued for the lane when a shutdown or
-    /// a pause is asked for is dropped promptly. Once the permit is acquired, cancellation no longer affects the
-    /// segment: a commit once begun is not interrupted, and its result is never reinterpreted as a
-    /// cancellation or an expiry. A failure before the engine's commit changed nothing; an error from
-    /// that commit leaves the outcome unknown. Crate-private: the scheduler is the only caller.
+    /// a pause is asked for is dropped promptly. Once the permit is acquired, cancellation no
+    /// longer affects the segment: a commit once begun is not interrupted, and its result is never
+    /// reinterpreted as a cancellation or an expiry. A failure before the engine's commit changed
+    /// nothing; an error from that commit leaves the outcome unknown. Crate-private: the scheduler
+    /// is the only caller.
     pub(crate) fn run_index_job_segment_controlled(
         &self,
         job_id: IndexJobId,

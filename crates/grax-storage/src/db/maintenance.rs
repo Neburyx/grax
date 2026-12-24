@@ -17,7 +17,7 @@ use crate::{
     },
     registry::{ClaimRefused, Drain, MaintenanceHold},
     scheduler::gate::PauseWait,
-    Database, StorageError,
+    Database, EffectsSink, StorageError,
 };
 
 use super::DatabaseInner;
@@ -57,11 +57,29 @@ impl Drop for SchedulerPause<'_> {
     }
 }
 
+/// The effects sink quiesced, resumed on drop.
+struct SinkQuiesced<'a>(&'a dyn EffectsSink);
+
+impl<'a> SinkQuiesced<'a> {
+    fn new(sink: &'a dyn EffectsSink) -> Self {
+        sink.quiesce();
+        Self(sink)
+    }
+}
+
+impl Drop for SinkQuiesced<'_> {
+    fn drop(&mut self) {
+        self.0.resume();
+    }
+}
+
 /// What an admitted run holds. On every route out, reads are admitted again first (unless the
-/// database is sealed and they were already refused), then the lane is released, the scheduler
-/// resumes, and the claim ends last: a writer woken by the release never meets a lingering refusal,
-/// and a second run cannot claim while this one still holds the lane.
+/// database is sealed and they were already refused), then the effects sink is resumed, the lane is
+/// released, the scheduler resumes, and the claim ends last: a writer woken by the release never
+/// meets a lingering refusal or a quiesced sink, and a second run cannot claim while this one still
+/// holds the lane.
 struct Admitted<'a> {
+    sink: Option<SinkQuiesced<'a>>,
     permit: Option<WritePermit>,
     _pause: SchedulerPause<'a>,
     hold: MaintenanceHold<'a>,
@@ -72,6 +90,7 @@ struct Admitted<'a> {
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
         self.hold.reopen_reads();
+        drop(self.sink.take());
         drop(self.permit.take());
         #[cfg(any(test, feature = "fault-injection"))]
         self.owner
@@ -84,7 +103,8 @@ impl Database {
     /// [`MaintenanceLimits`], and returns only how the run ended; it reads none of the figures a
     /// [`MaintenanceReport`] carries. Refusals are [`StorageError::Busy`] with the same text as
     /// [`MaintenanceError`] gives; a governor that cannot take the waiter charge refuses with its
-    /// typed resource error instead, as `maintain_with` does.
+    /// typed resource error instead, as `maintain_with` does. The effects sink is quiesced and
+    /// resumed as it does.
     ///
     /// [`MaintenanceOutcome::AlreadyAtFixedPoint`] says that the run's first pass found the table
     /// files as it left them. A run whose first pass changed them reports `WorkPerformed`, even if
@@ -131,17 +151,18 @@ impl Database {
     /// lane are cancelled, and a segment or chunk it has already been admitted for finishes. The
     /// wait for that tick shares the deadline below and is refused with
     /// [`MaintenanceCause::SchedulerOutlivedBound`] when it runs out (a zero timeout refuses a
-    /// running tick at once). This call's pause ends on every route out; the scheduler resumes
-    /// when no other pause is held, unless the database is sealed. Then the call waits for the
-    /// write lane, behind any queued writer, until `limits.drain_timeout` after the call began (a
-    /// zero timeout takes the lane only if it is free at once). Reads stay admitted during that wait. Once the lane is held, new reads are
-    /// refused until the run is over, and the call waits, against the same deadline and not a fresh
-    /// one, for the reads already open to end; a zero timeout refuses an open read at once. A read
-    /// that ends after the deadline does not count as drained, even if it ended before the lane was
-    /// held. On every route out, including a panic, reads are admitted again first (unless the
-    /// database is sealed), then the lane is released, and the maintenance claim ends last: a
-    /// reader or writer woken by the release finds no refusal, and a second run cannot claim before
-    /// the lane is free. On a database sealed for shutdown (see
+    /// running tick at once). This call's pause ends on every route out; the scheduler resumes when
+    /// no other pause is held, unless the database is sealed. Then the call waits for the write
+    /// lane, behind any queued writer, until `limits.drain_timeout` after the call began (a zero
+    /// timeout takes the lane only if it is free at once). Reads stay admitted during that wait.
+    /// Once the lane is held, the effects sink is quiesced (see [`EffectsSink::quiesce`]) and new
+    /// reads are refused until the run is over, and the call waits, against the same deadline and
+    /// not a fresh one, for the reads already open to end; a zero timeout refuses an open read at
+    /// once. A read that ends after the deadline does not count as drained, even if it ended before
+    /// the lane was held. On every route out, including a panic, reads are admitted again first
+    /// (unless the database is sealed), then the sink is resumed and the lane released, and the
+    /// maintenance claim ends last: a reader or writer woken by the release finds no refusal, and a
+    /// second run cannot claim before the lane is free. On a database sealed for shutdown (see
     /// [`seal_for_shutdown`](Self::seal_for_shutdown)) the call is [`StorageError::Cancelled`], and
     /// reads it has already refused stay refused. A refusal by the bounds above is
     /// [`MaintenanceError::Busy`] and names the ages it saw; a governor that cannot take the waiter
@@ -274,7 +295,11 @@ impl Database {
             let reads = self.core.txn_registry.view().oldest_read_age;
             refused(cause, Observed::from(lane.holder_age), reads)
         })?;
+        // Before `Admitted` is built: if the call panics, the lane, the pause and the claim are
+        // still let go.
+        let sink = SinkQuiesced::new(self.core.effects_sink.as_ref());
         let admitted = Admitted {
+            sink: Some(sink),
             permit: Some(permit),
             _pause: pause,
             hold,

@@ -262,6 +262,12 @@ impl TxnRegistry {
         }
     }
 
+    /// Whether new reads are refused for maintenance now.
+    pub(crate) fn reads_held(&self) -> bool {
+        let _open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        self.maintenance.load(Ordering::Relaxed) == MAINTENANCE_READS_CLOSED
+    }
+
     /// Marks the database as shutting down; there is no way back.
     pub(crate) fn seal(&self) {
         let _open = self.open.lock().unwrap_or_else(PoisonError::into_inner);

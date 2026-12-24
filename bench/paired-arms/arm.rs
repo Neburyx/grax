@@ -4,11 +4,15 @@ use std::{error::Error, fs, path::Path};
 
 use grax_core::MemoryOwner;
 use grax_storage::{
-    Availability, CommitEffects, Database, EffectsSink, MemoryConfig, RecoveryConfig, StorageError,
-    WriteLimits,
+    Availability, ClassUse, CommitEffects, Database, EffectsSink, MemoryClassName, MemoryConfig,
+    PressureState, RecoveryConfig, StorageError, WriteLimits,
 };
 
-use crate::paired::settings::{confirm, write_limits, Reading, Requested, Setting};
+use crate::paired::{
+    memory::Pressure,
+    record::{Figure, Figures},
+    settings::{confirm, write_limits, Reading, Requested, Setting},
+};
 
 pub const ARM: &str = "rocksdb";
 
@@ -56,6 +60,91 @@ pub fn open(path: &Path, requested: &Requested) -> Result<Database, StorageError
 
 pub fn maintain(database: &mut Database) -> Result<(), StorageError> {
     database.maintain().map(drop)
+}
+
+/// An engine figure as the record holds it: a gap stays a gap, with its reason.
+fn held(read: &grax_storage::Figure<u64>) -> Figure {
+    match read {
+        Ok(Availability::Available(value)) => Figure::Measured { value: *value },
+        Ok(Availability::NotExposed(reason)) => Figure::Inapplicable {
+            reason: (*reason).into(),
+        },
+        Err(error) => Figure::Failed {
+            reason: error.to_string(),
+        },
+    }
+}
+
+/// The engine's memory figures, its accounting rows and its pressure.
+pub fn engine_memory(database: &Database) -> Result<(Figures, Pressure), Box<dyn Error>> {
+    let accounting = database.memory_accounting()?;
+    let engine = &accounting.engine;
+    let measured = |value: usize| Figure::Measured {
+        value: value as u64,
+    };
+    let mut figures: Figures = [
+        ("engine_cache_bytes", measured(engine.shared_cache.usage)),
+        (
+            "engine_cache_pinned_bytes",
+            measured(engine.shared_cache.pinned_usage),
+        ),
+        (
+            "engine_write_buffer_bytes",
+            measured(engine.write_buffers.usage),
+        ),
+        (
+            "engine_memtable_unflushed_bytes",
+            held(&engine.memtable_unflushed),
+        ),
+        ("engine_table_reader_bytes", held(&engine.table_readers)),
+    ]
+    .map(|(name, figure)| (name.to_owned(), figure))
+    .into();
+    for class in &accounting.classes {
+        let name = match class.name {
+            MemoryClassName::SharedCache => "shared_cache",
+            MemoryClassName::WriteBuffers => "write_buffers",
+            MemoryClassName::ForegroundWriteBatches => "foreground_write_batches",
+            MemoryClassName::PinnedCachePressure => "pinned_cache",
+            MemoryClassName::GovernedReadReservations => "governed_read_reservations",
+            MemoryClassName::CompactionWork => "compaction_work",
+            MemoryClassName::NativeOverhead => "native_overhead",
+            _ => return Err("a memory class the driver does not know".into()),
+        };
+        let used = match &class.used {
+            ClassUse::Available(value) => Figure::Measured { value: *value },
+            ClassUse::Partial(value, reason) => Figure::Partial {
+                value: *value,
+                reason: (*reason).into(),
+            },
+            ClassUse::NotExposed(reason) => Figure::Inapplicable {
+                reason: (*reason).into(),
+            },
+            ClassUse::Failed { detail, .. } => Figure::Failed {
+                reason: detail.clone(),
+            },
+            _ => return Err("a memory figure the driver does not know".into()),
+        };
+        figures.insert(format!("accounting_{name}_bytes"), used);
+    }
+    let read = database.memory_pressure()?;
+    let pressure = Pressure::Read {
+        state: match read.state {
+            PressureState::Normal => "normal".into(),
+            PressureState::Pressure => "pressure".into(),
+        },
+        signals: read
+            .signals
+            .iter()
+            .map(|signal| format!("{:?}", signal.kind))
+            .collect(),
+        unverified: read
+            .unverified
+            .iter()
+            .map(|unread| format!("{}: {}", unread.figure, unread.reason))
+            .collect(),
+    };
+    Ok((figures, pressure))
 }
 
 /// What each section of an options file whose header starts with `header` gives `key`.

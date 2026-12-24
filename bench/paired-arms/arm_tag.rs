@@ -5,7 +5,11 @@ use std::{error::Error, path::Path};
 use grax_core::MemoryOwner;
 use grax_storage::{CommitEffects, Database, EffectsSink, MemoryConfig, StorageError, WriteLimits};
 
-use crate::paired::settings::{confirm, write_limits, Reading, Requested, Setting};
+use crate::paired::{
+    memory::{Pressure, ENGINE_FIGURES},
+    record::{Figure, Figures},
+    settings::{confirm, write_limits, Reading, Requested, Setting},
+};
 
 pub const ARM: &str = "redb";
 
@@ -43,6 +47,16 @@ pub fn open(path: &Path, requested: &Requested) -> Result<Database, StorageError
 
 pub fn maintain(database: &mut Database) -> Result<(), StorageError> {
     database.maintain().map(drop)
+}
+
+/// redb reports no figure of its own memory and has no pressure state.
+pub fn engine_memory(_: &Database) -> Result<(Figures, Pressure), Box<dyn Error>> {
+    let reason = "the redb build reports no engine memory";
+    let figures = ENGINE_FIGURES.map(|name| {
+        let reason = reason.into();
+        (name.to_owned(), Figure::Inapplicable { reason })
+    });
+    Ok((figures.into(), Pressure::Inapplicable(reason.into())))
 }
 
 pub fn effective(

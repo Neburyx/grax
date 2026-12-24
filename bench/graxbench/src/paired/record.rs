@@ -9,7 +9,9 @@ use serde_json::Value;
 use super::{
     drive::WritePath,
     identity::{is_sha256, Host},
+    latency::COMMIT_FIGURES,
     lookup::Observation,
+    memory::{self, Pressure, ENGINE_FIGURES},
     second::Base,
     settings::SettingRecord,
     Outcome,
@@ -40,9 +42,21 @@ pub enum RunMode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Figure {
-    Measured { value: u64 },
-    Inapplicable { reason: String },
-    Failed { reason: String },
+    Measured {
+        value: u64,
+    },
+    /// A figure that covers only part of what its name says, with what is missing. Only an
+    /// engine's accounting row may be one.
+    Partial {
+        value: u64,
+        reason: String,
+    },
+    Inapplicable {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 impl From<Result<u64, String>> for Figure {
@@ -116,6 +130,8 @@ pub struct PhaseRecord {
     pub version: u32,
     pub details: Value,
     pub figures: Figures,
+    /// Read after an `apply` of a measuring run.
+    pub pressure: Option<Pressure>,
 }
 
 impl PhaseRecord {
@@ -129,6 +145,7 @@ impl PhaseRecord {
             version: 1,
             details: serde_json::to_value(details)?,
             figures,
+            pressure: None,
         })
     }
 
@@ -207,6 +224,12 @@ pub struct Record {
     /// What a reopen found.
     pub end: Base,
     pub figures: Figures,
+    /// What a commit's time spans, when measuring.
+    pub commit_interval: Option<String>,
+    /// When the run's own memory figures and pressure were read.
+    pub end_memory_at: Option<String>,
+    /// Read with the memory figures, when measuring.
+    pub pressure: Option<Pressure>,
     pub phases: Vec<PhaseRecord>,
 }
 
@@ -251,12 +274,22 @@ pub fn measured_identity(
     ])
 }
 
-/// Refuses a named figure that is missing or failed.
+fn read_whole(pressure: &Option<Pressure>) -> bool {
+    match pressure {
+        Some(Pressure::Read { unverified, .. }) => unverified.is_empty(),
+        Some(Pressure::Inapplicable(reason)) => !reason.is_empty(),
+        None => false,
+    }
+}
+
+/// Refuses a named figure that is missing or failed, or partial where the whole is needed.
 pub fn require_figures(figures: &Figures, names: &[&str]) -> Result<(), String> {
     for name in names {
         match figures.get(*name) {
             Some(Figure::Measured { .. }) => {}
             Some(Figure::Inapplicable { reason }) if !reason.is_empty() => {}
+            Some(Figure::Partial { reason, .. })
+                if name.starts_with("accounting_") && !reason.is_empty() => {}
             found => return Err(format!("the figure {name} is required: {found:?}")),
         }
     }
@@ -323,6 +356,15 @@ impl Record {
                 self.commits.as_ref(),
             )?;
             require_figures(&self.figures, &RUN_FIGURES)?;
+            require_figures(&self.figures, &memory::names().collect::<Vec<_>>())?;
+            rules(&[
+                (
+                    read_whole(&self.pressure),
+                    "the memory pressure was not read whole",
+                ),
+                (self.commit_interval.is_some(), "no commit interval"),
+                (self.end_memory_at.is_some(), "no memory reading point"),
+            ])?;
         }
         self.check_phases(warm)
     }
@@ -342,8 +384,9 @@ impl Record {
             .iter()
             .flat_map(|phase| phase.figures.values())
             .chain(self.figures.values());
+        let pressures = self.pressure.is_some() || self.phases.iter().any(|p| p.pressure.is_some());
         rules(&[(
-            measuring || figures.count() == 0,
+            measuring || (figures.count() == 0 && !pressures),
             "a check record with a figure",
         )])?;
         for (phase, asked) in self.phases.iter().zip(listed).filter(|(p, _)| p.known()) {
@@ -356,7 +399,17 @@ impl Record {
                 return Err(format!("a {} phase other than the cell's", phase.kind));
             }
             match phase.kind.as_str() {
-                "apply" => phase.details::<ApplyDetails>().map(|_| ())?,
+                "apply" => {
+                    phase.details::<ApplyDetails>()?;
+                    if measuring {
+                        require_figures(&phase.figures, &COMMIT_FIGURES)?;
+                        require_figures(&phase.figures, &ENGINE_FIGURES)?;
+                        rules(&[(
+                            read_whole(&phase.pressure),
+                            "the memory pressure after an apply was not read whole",
+                        )])?;
+                    }
+                }
                 "maintain" => phase.details::<MaintainDetails>().map(|_| ())?,
                 _ => {
                     if phase.details.get("skipped").is_some() {
@@ -449,7 +502,7 @@ pub(in crate::paired) mod tests {
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 26] = [
+        let breaks: [Break; 32] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -477,6 +530,18 @@ pub(in crate::paired) mod tests {
                 std::mem::swap(&mut commits.redb, &mut commits.rocksdb);
             },
             |r| r.settings.clear(),
+            |r| r.pressure = None,
+            |r| r.phases[0].pressure = None,
+            |r| r.commit_interval = None,
+            |r| r.end_memory_at = None,
+            |r| r.pressure = Some(Pressure::Inapplicable(String::new())),
+            |r| {
+                r.pressure = Some(Pressure::Read {
+                    state: "normal".into(),
+                    signals: Vec::new(),
+                    unverified: vec!["cache: unread".into()],
+                });
+            },
             |r| r.warm_up = recorded(true, false).warm_up,
             |r| drop(r.phases.pop()),
             |r| r.phases[0].details["end"] = json!(24),
@@ -515,8 +580,12 @@ pub(in crate::paired) mod tests {
         let inapplicable = |reason: &str| Figure::Inapplicable {
             reason: reason.into(),
         };
-        let places = RUN_FIGURES.map(|name| (None, name));
-        for (phase, name) in places.into_iter().chain([(Some(1), LOOKUP_FIGURE)]) {
+        let run = RUN_FIGURES.into_iter().chain(memory::names());
+        let places = run.map(|name| (None, name));
+        let applied = COMMIT_FIGURES.into_iter().chain(ENGINE_FIGURES);
+        let applied = applied.map(|name| (Some(0), name));
+        let phases = applied.chain([(Some(1), LOOKUP_FIGURE)]);
+        for (phase, name) in places.chain(phases) {
             let with = |figure: Option<Figure>| {
                 let mut changed = record.clone();
                 let figures = match phase {
@@ -533,6 +602,17 @@ pub(in crate::paired) mod tests {
             assert!(with(Some(failed.clone())).is_err(), "{name}");
             assert!(with(Some(inapplicable(""))).is_err(), "{name}");
             assert!(with(Some(inapplicable("the engine has none"))).is_ok());
+            // Only an accounting row may cover a part, and it says which.
+            let partial = |reason: &str| Figure::Partial {
+                value: 1,
+                reason: reason.into(),
+            };
+            let accounting = name.starts_with("accounting_");
+            assert_eq!(
+                with(Some(partial("table readers only"))).is_ok(),
+                accounting
+            );
+            assert!(with(Some(partial(""))).is_err(), "{name}");
         }
     }
 
@@ -544,6 +624,12 @@ pub(in crate::paired) mod tests {
         assert!(record.check().is_err());
         let mut record = checked();
         record.phases[1].figures.insert("any".into(), figure);
+        assert!(record.check().is_err());
+        let mut record = checked();
+        record.pressure = measured().pressure;
+        assert!(record.check().is_err());
+        let mut record = checked();
+        record.phases[0].pressure = measured().pressure;
         assert!(record.check().is_err());
     }
 
@@ -558,6 +644,7 @@ pub(in crate::paired) mod tests {
             version: 1,
             details: json!({"rows": 3}),
             figures: Figures::new(),
+            pressure: None,
         });
         record.phases[4].version = 2;
         record.phases[4].details = json!({"other": true});

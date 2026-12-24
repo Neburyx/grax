@@ -11,9 +11,11 @@ use crate::arm;
 mod drive;
 mod gate;
 mod identity;
+mod latency;
 mod lookup;
+pub mod memory;
 mod observe;
-mod record;
+pub mod record;
 mod second;
 pub mod settings;
 

@@ -157,7 +157,7 @@ impl Opened {
 }
 
 /// The value of the line `name`, in bytes: `/proc` status files state kibibytes.
-fn field(text: &str, name: &str) -> Option<u64> {
+pub(super) fn field(text: &str, name: &str) -> Option<u64> {
     let mut words = text
         .lines()
         .map(str::split_whitespace)
@@ -170,7 +170,7 @@ fn field(text: &str, name: &str) -> Option<u64> {
     }
 }
 
-fn figure(
+pub(super) fn figure(
     read: &dyn Fn(&str) -> io::Result<String>,
     path: &str,
     name: &str,
@@ -183,13 +183,18 @@ fn figure(
 /// cgroup is fresh and the database's pages were dropped before: a page already cached stays charged
 /// to whoever first read it.
 fn cgroup_file(read: &dyn Fn(&str) -> io::Result<String>) -> Result<u64, String> {
+    figure(read, &format!("{}/memory.stat", cgroup(read)?), "file")
+}
+
+/// Where this process's cgroup states its figures.
+pub(super) fn cgroup(read: &dyn Fn(&str) -> io::Result<String>) -> Result<String, String> {
     let text = read("/proc/self/cgroup").map_err(|error| format!("/proc/self/cgroup: {error}"))?;
     let group = text
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
         .ok_or("no cgroup 2")?
         .trim_end_matches('/');
-    figure(read, &format!("/sys/fs/cgroup{group}/memory.stat"), "file")
+    Ok(format!("/sys/fs/cgroup{group}"))
 }
 
 fn resident(read: &dyn Fn(&str) -> io::Result<String>) -> [(&'static str, Result<u64, String>); 3] {

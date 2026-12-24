@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     gate::{Mode, Run},
     identity::Host,
+    latency::Histogram,
     lookup::{check_sample, expected_answers, read_sample, Answers, Observation},
+    memory,
     observe::{open_observed, Sources},
     record::{
         measured_identity, require_figures, ApplyDetails, Build, Environment, Figure, Figures,
@@ -225,12 +227,15 @@ fn properties(edge: &Edge) -> Outcome<PropMap> {
 }
 
 /// Creates the edges of `ids` in one commit and returns its sequence number, the id of the first
-/// edge the store created and how many it created.
+/// edge the store created and how many it created. With a clock, the commit's time goes into the
+/// histogram: from before the write transaction begins to the return of its commit, the edges
+/// prepared before it. The engines do their work at different points within that.
 fn commit(
     database: &Database,
     stream: &Stream,
     ids: Range<u64>,
     write_path: WritePath,
+    mut timed: Option<(&mut dyn FnMut() -> Duration, &mut Histogram)>,
 ) -> Outcome<(u64, u64, u64)> {
     let edges = ids
         .filter_map(|id| stream.edge(id))
@@ -244,6 +249,7 @@ fn commit(
         })
         .collect::<Outcome<Vec<_>>>()?;
     let count = edges.len() as u64;
+    let start = timed.as_mut().map(|(clock, _)| clock());
     let write = database.begin_write()?;
     let mut first = None;
     match write_path {
@@ -262,7 +268,14 @@ fn commit(
         })?,
     }
     let first = first.ok_or("a commit with no edge")?;
-    Ok((write.commit()?, first, count))
+    let sequence = write.commit()?;
+    if let (Some((clock, histogram)), Some(start)) = (timed, start) {
+        let taken = clock()
+            .checked_sub(start)
+            .ok_or("the clock went backwards")?;
+        histogram.record(taken)?;
+    }
+    Ok((sequence, first, count))
 }
 
 /// The parts of `range` in runs of `size`.
@@ -290,7 +303,7 @@ pub fn load(path: &Path, settings: &Requested, input: &Input) -> Outcome<()> {
         write.commit()?;
     }
     for ids in runs(0..input.loaded, input.edges_per_commit) {
-        commit(&database, &stream, ids, WritePath::Ordinary)?;
+        commit(&database, &stream, ids, WritePath::Ordinary, None)?;
     }
     Ok(())
 }
@@ -386,6 +399,12 @@ pub struct Context<'a> {
     pub filter: Option<Filter>,
 }
 
+/// What one commit's time spans. An earlier comparison of these engines timed `commit` alone.
+const COMMIT_INTERVAL: &str =
+    "from before begin_write to the return of commit, the edges prepared \
+     before it; not comparable with an earlier figure that timed commit() alone";
+const END_MEMORY_AT: &str = "after the last phase, before the reopen";
+
 /// Said of a warmed lookup after `maintain`.
 const WARMED_AFTER_COMPACTION: &str =
     "maintenance rewrites files after the warm-up, so warmed and unwarmed may differ little";
@@ -410,8 +429,8 @@ pub fn drive(
         debug: cfg!(debug_assertions),
     };
     // Before the store is opened: a run that lacks one of these can make no record.
-    let (run_mode, kernel) = match mode {
-        Mode::Check => (RunMode::Check, None),
+    let (run_mode, kernel, at_start) = match mode {
+        Mode::Check => (RunMode::Check, None, Figures::new()),
         Mode::Measure(_) => {
             measured_identity(
                 &build,
@@ -423,7 +442,10 @@ pub fn drive(
             let kernel = (sources.read)("/proc/sys/kernel/osrelease").ok();
             let kernel = kernel.map(|text| text.trim().to_owned());
             let kernel = kernel.filter(|text| !text.is_empty());
-            (RunMode::Measure, Some(kernel.ok_or("no kernel release")?))
+            let kernel = kernel.ok_or("no kernel release")?;
+            // What the host is asked for at the end is tried now.
+            let at_start = memory::start(sources.read)?;
+            (RunMode::Measure, Some(kernel), at_start)
         }
     };
     let stream = cell.input.stream()?;
@@ -451,6 +473,9 @@ pub fn drive(
 
     // The fresh-open value ends here, so nothing can warm the store after a write.
     let mut database = opened.hand_over();
+    if run_mode == RunMode::Measure {
+        memory::require_engine(&database)?;
+    }
     let mut from = cell.input.loaded;
     let mut commits = expected.base.commits;
     let mut groupings = Vec::new();
@@ -466,8 +491,20 @@ pub fn drive(
                     return Err("not a phase of this stream".into());
                 }
                 let mut grouping = 0;
+                let mut latencies = match mode {
+                    Mode::Check => None,
+                    Mode::Measure(_) => Some(Histogram::new()),
+                };
                 for ids in runs(from..end, edges_per_commit) {
-                    let (sequence, first, count) = commit(&database, &stream, ids, write_path)?;
+                    let timed = match &mut latencies {
+                        Some(histogram) => {
+                            let clock: &mut dyn FnMut() -> Duration = &mut *sources.clock;
+                            Some((clock, histogram))
+                        }
+                        None => None,
+                    };
+                    let (sequence, first, count) =
+                        commit(&database, &stream, ids, write_path, timed)?;
                     commits = sequence - DRIVER_COMMITS;
                     grouping = grouped(grouping, commits, first, count);
                 }
@@ -480,7 +517,18 @@ pub fn drive(
                     commits,
                     grouping: format!("{grouping:016x}"),
                 };
-                phases.push(PhaseRecord::new("apply", &details, Figures::new())?);
+                let mut figures = Figures::new();
+                let mut pressure = None;
+                // Read after the phase's commits, outside their clock.
+                if let Some(histogram) = latencies {
+                    figures = histogram.figures();
+                    let (engine, read) = arm::engine_memory(&database)?;
+                    figures.extend(engine);
+                    pressure = Some(read);
+                }
+                let mut phase = PhaseRecord::new("apply", &details, figures)?;
+                phase.pressure = pressure;
+                phases.push(phase);
             }
             Phase::Maintain {} => {
                 arm::maintain(&mut database)?;
@@ -535,6 +583,14 @@ pub fn drive(
             }
         }
     }
+    // The end of the run's own memory: the reopen and the reading back are not part of it.
+    let (mut figures, mut pressure) = (figures, None);
+    if run_mode == RunMode::Measure {
+        let (end, read) = memory::read(&database, sources.read)?;
+        figures.extend(end);
+        figures.extend(at_start);
+        pressure = Some(read);
+    }
     drop(database);
 
     let database = arm::open(path, &cell.settings)?;
@@ -578,6 +634,9 @@ pub fn drive(
         base_commits,
         end: found,
         figures,
+        commit_interval: (run_mode == RunMode::Measure).then(|| COMMIT_INTERVAL.into()),
+        end_memory_at: (run_mode == RunMode::Measure).then(|| END_MEMORY_AT.into()),
+        pressure,
         phases,
     };
     record.check()?;
@@ -595,6 +654,9 @@ pub(in crate::paired) mod tests {
     use super::{
         super::{
             gate::{Cell, Supplied},
+            latency::COMMIT_FIGURES,
+            memory::tests::host_answers as proc,
+            memory::ENGINE_FIGURES,
             record::Commits,
             tests::Scratch,
         },
@@ -678,18 +740,6 @@ pub(in crate::paired) mod tests {
             Context::default(),
             sources,
         )
-    }
-
-    /// A host that answers every read a measuring run makes.
-    fn proc(path: &str) -> io::Result<String> {
-        Ok(match path {
-            "/proc/self/status" => "VmRSS: 3 kB\nRssFile: 2 kB\n",
-            "/proc/self/cgroup" => "0::/a\n",
-            "/sys/fs/cgroup/a/memory.stat" => "file 4096\n",
-            "/proc/sys/kernel/osrelease" => "6.0\n",
-            other => return Err(io::Error::other(other.to_owned())),
-        }
-        .into())
     }
 
     /// A measuring run with the given clock.
@@ -930,8 +980,7 @@ pub(in crate::paired) mod tests {
         ];
         let expected = expected(&cell);
         let path = loaded(&scratch, &cell);
-        // The n-th reading is n later than the one before, so the k-th lookup takes 2k + 2: 4, 6
-        // and so on up to 26.
+        // The n-th reading is n later than the one before, so what the n-th ends takes n.
         let (mut reading, mut calls) = (0, 0);
         let mut clock = || {
             calls += 1;
@@ -939,11 +988,29 @@ pub(in crate::paired) mod tests {
             Duration::from_nanos(reading)
         };
         let record = measure(&path, &cell, &expected, &mut clock).unwrap();
-        assert_eq!(calls, 2 + 2 * 12);
+        // The open, then three commits of 4 edges, then the lookups.
+        assert_eq!(calls, 2 + 2 * 3 + 2 * 12);
+        let measured = |value| Figure::Measured { value };
+        assert_eq!(record.phases[1].figures[LOOKUP_FIGURE], measured(32));
+        // The commits took 4, 6 and 8.
+        let commits = COMMIT_FIGURES.map(|name| record.phases[0].figures[name].clone());
+        assert_eq!(commits, [3, 6, 8, 8, 8].map(measured));
+        assert_eq!(record.figures["peak_resident_bytes"], measured(9216));
+        assert_eq!(record.figures["start_cgroup_peak_bytes"], measured(8192));
+        assert_eq!(record.figures["start_cgroup_events_oom_kill"], measured(5));
         assert_eq!(
-            record.phases[1].figures[LOOKUP_FIGURE],
-            Figure::Measured { value: 26 }
+            (
+                record.commit_interval.as_deref(),
+                record.end_memory_at.as_deref()
+            ),
+            (Some(COMMIT_INTERVAL), Some(END_MEMORY_AT))
         );
+        // The engine is read after the phase's commits too.
+        let applied = &record.phases[0];
+        for name in ENGINE_FIGURES {
+            assert!(applied.figures.contains_key(name), "{name}");
+        }
+        assert!(applied.pressure.is_some() && record.phases[1].pressure.is_none());
         assert_eq!(record.environment.kernel.as_deref(), Some("6.0"));
     }
 
@@ -979,17 +1046,21 @@ pub(in crate::paired) mod tests {
             "/proc/sys/kernel/osrelease" => Ok("\n".into()),
             other => proc(other),
         };
-        let no_residency = |path: &str| match path {
-            "/proc/sys/kernel/osrelease" => proc(path),
-            _ => none(path),
+        let without = |missing: &'static str| {
+            move |path: &str| match path.ends_with(missing) {
+                true => Err(io::ErrorKind::NotFound.into()),
+                false => proc(path),
+            }
         };
+        let (no_residency, no_peak) = (without("memory.stat"), without("memory.peak"));
         // A program built from another commit, a host that gives no kernel release at all or a
-        // blank one, and one that gives no residency figure.
-        let cases: [(&String, Read<'_>, &str); 4] = [
+        // blank one, and one that lacks a figure read after the open or at the end.
+        let cases: [(&String, Read<'_>, &str); 5] = [
             (&other, &proc, "arm's commit"),
             (&ours, &none, "kernel release"),
             (&ours, &no_kernel, "kernel release"),
-            (&ours, &no_residency, "figure"),
+            (&ours, &no_residency, "cgroup_file_bytes"),
+            (&ours, &no_peak, "cgroup_peak_bytes"),
         ];
         for (commit, read, reason) in cases {
             let sources = Sources {
@@ -1006,6 +1077,51 @@ pub(in crate::paired) mod tests {
             assert!(refused.contains(reason), "{refused}");
             verify(&path, &cell.settings, &expected).unwrap();
         }
+    }
+
+    /// RocksDB sets the information log aside at every open, so the number set aside tells which
+    /// open a reading was taken under.
+    #[test]
+    fn the_end_memory_is_read_before_the_store_is_reopened() {
+        if arm::ARM != "rocksdb" {
+            return;
+        }
+        let scratch = Scratch::new("order");
+        let cell = cell(false);
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        let set_aside = || {
+            let names = std::fs::read_dir(&path).unwrap();
+            let names = names.map(|entry| entry.unwrap().file_name());
+            names
+                .filter(|name| name.to_string_lossy().starts_with("LOG.old"))
+                .count()
+        };
+        let before = set_aside();
+        let read_under = std::cell::Cell::new(0);
+        let sources = Sources {
+            clock: &mut || Duration::ZERO,
+            read: &|source| {
+                if source.ends_with("memory.peak") {
+                    read_under.set(set_aside());
+                }
+                proc(source)
+            },
+        };
+        let commit = ours();
+        let context = Context {
+            commit: Some(&commit),
+            host: Some(Host {
+                machine: "m".into(),
+                boot: "b".into(),
+                session: "s".into(),
+            }),
+            filter: None,
+        };
+        let mode = measuring(&cell);
+        drive(&path, &asked(&cell), &expected, &mode, context, sources).unwrap();
+        // The measured open set one log aside, and the reopen after the reading another.
+        assert_eq!((read_under.get(), set_aside()), (before + 1, before + 2));
     }
 
     #[test]
@@ -1036,9 +1152,9 @@ pub(in crate::paired) mod tests {
         let skipped = (Some("warmed"), None, 0);
         let limited = (None, Some(WARMED_AFTER_COMPACTION), 1);
         assert_eq!(lookups, [skipped, skipped, limited, limited]);
-        // Two readings around the open and two for each lookup after compaction: none for the
-        // lookups that were not taken.
-        assert_eq!(calls, 2 + 2 * 2 * 12);
+        // Two readings around the open, two for each of the six commits and two for each lookup
+        // after compaction: none for the lookups that were not taken.
+        assert_eq!(calls, 2 + 2 * 6 + 2 * 2 * 12);
     }
 
     #[test]

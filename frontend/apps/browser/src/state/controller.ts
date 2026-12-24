@@ -202,6 +202,15 @@ export function createController(
       stop();
       change(id, (entry) => ({ ...entry, stopping: true }));
     },
+    /**
+     * Lets an ended result go. Nothing is asked of its run: a cancel that may still be out goes on,
+     * and the run keeps its place until it is released.
+     */
+    close(id: number) {
+      if (!shown.entries.some((entry) => entry.id === id && entry.end)) return;
+      drop(id);
+      publish({ entries: shown.entries.filter((entry) => entry.id !== id) });
+    },
   };
 }
 

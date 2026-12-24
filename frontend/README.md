@@ -4,7 +4,8 @@ A pnpm workspace with one application and three packages:
 
 - `apps/browser` (`@grax/browser`): the application. It runs the editor's statement, three at once at most, stops one
   when asked, and says how each ended; it shows rows, as they come, and plans as
-  JSON. A `PROFILE` is asked about before it is sent. It keeps 10 results, and no more than 150 MiB of streamed
+  JSON. A `PROFILE` is asked about before it is sent. A result can be folded or closed, and its statement put
+  back in the editor. It keeps 10 results, and no more than 150 MiB of streamed
   rows.
   The editor colours a statement, marks control characters, leaves the text as typed and has undo.
 - `packages/language` (`@grax/language`): the editor's look and its colouring.

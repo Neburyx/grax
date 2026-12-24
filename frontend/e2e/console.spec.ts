@@ -8,7 +8,7 @@ import { type Cell, decodeHealth, encodeQueryHandle, encodeRequest } from '@grax
 import { expect, type Locator, type Page } from '@playwright/test';
 import { APP, OUTPUT } from '../scripts/outputs.ts';
 import { closing } from './closing.ts';
-import { editor, paste, readable } from './editor-page.ts';
+import { editor, lines, paste, readable } from './editor-page.ts';
 import { holding } from './holding.ts';
 import { OCCUPANTS, occupy } from './occupy.ts';
 import { withServer } from './served.ts';
@@ -141,6 +141,8 @@ async function ended(page: Page, mark: string, ...said: string[]) {
   await expect(card.locator('p')).toHaveText(said);
 }
 
+/** The buttons of an ended card that has nothing to fold. */
+const ENDED = ['Put in editor', 'Close'];
 const NONE = 'The statement completed with no rows to show.';
 const UNKNOWN =
   'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.';
@@ -153,6 +155,24 @@ const FULL =
 
 const stop = (page: Page, result: number) =>
   page.getByRole('button', { name: `Stop result ${result}` });
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+/** Folds the one result by the keyboard: what it says stays, its view goes, and comes back. */
+async function folds(page: Page, mark: string, ...said: string[]) {
+  const fold = button(page, 'Fold result 1');
+  await expect(fold).toHaveAttribute('aria-expanded', 'true');
+  // Held down, it folds once.
+  await fold.focus();
+  for (let again = 0; again < 4; again++) await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  const unfold = button(page, 'Unfold result 1');
+  await expect(unfold).toBeFocused();
+  await expect(unfold).toHaveAttribute('aria-expanded', 'false');
+  await expect(json(page, 1)).toHaveCount(0);
+  await ended(page, mark, ...said);
+  await expect(cards(page).locator('.count')).toBeVisible();
+  await unfold.press('Space');
+  await expect(json(page, 1)).toBeVisible();
+}
 /** The reads that wait for a place on the server. */
 async function waiting(database: string) {
   const answer = await fetch(`${database}/health`, { signal: AbortSignal.timeout(2_000) });
@@ -330,7 +350,8 @@ test('three run at once and no press sends a fourth; a stop that gets no end is 
   for (const card of [cards(page).nth(1), cards(page).nth(2)]) {
     await expect(card.getByRole('heading')).toHaveText('Saved');
   }
-  await expect(page.getByRole('button')).toHaveText(['Run']);
+  // Ended, every card has its own two buttons, and none a Stop.
+  await expect(page.getByRole('button')).toHaveText(['Run', ...Array(3).fill(ENDED).flat()]);
 });
 
 test('a statement that ends for all that Stop was pressed says how it ended', async ({
@@ -381,7 +402,7 @@ test('an answer lost after the commit is an unknown outcome, sent once', async (
   expect(sent).toHaveLength(1);
   expect(await stored(database, name)).toBe(1);
   // Nothing on the page offers to run it again.
-  await expect(page.getByRole('button')).toHaveText(['Run']);
+  await expect(page.getByRole('button')).toHaveText(['Run', ...ENDED]);
 });
 
 /** The JSON of a result, and its lines that are in the page. */
@@ -686,6 +707,7 @@ withServer('rows that came stay after a stop, and may not be all', async ({ page
     await ended(page, 'Outcome unknown', GAVE_UP, 'Rows may be missing.', UNKNOWN);
     await expect(json(page, 1).locator('.line')).toHaveText([HEADER, '[7],', '[7]', ']}']);
     await expect(cards(page).locator('.count')).toHaveText('2 rows');
+    await folds(page, 'Outcome unknown', GAVE_UP, 'Rows may be missing.', UNKNOWN);
   });
 });
 
@@ -710,7 +732,78 @@ test('a read of more rows than a result keeps is cut, and said to be', async ({
   await expect(lines.nth(-2)).toHaveText('[7]');
   expect(await lines.count()).toBeLessThan(40);
   await picture(page, 'cut', SHOWN);
+  await folds(page, 'Cut', 'Cut at 10,000 rows. There may be more rows.');
   expect(sent).toHaveLength(1);
+});
+
+test('a statement is put back whole in the editor, not run, and the draft can be had again', async ({
+  page,
+  app: { sent },
+}) => {
+  // Longer than a card draws, over two lines, with a mark that reorders and a letter it would move.
+  const statement = `CREATE (:${label()})\nRETURN '\u202e\u05d0${'x'.repeat(1_200)}'`;
+  // The editor draws the mark as its escape, and keeps the character.
+  const drawn = statement.replace('\u202e', '\\u202E');
+  await write(page, statement);
+  await run(page).click();
+  await ended(page, 'Saved');
+  const draft = 'MATCH (draft)';
+  await write(page, draft);
+  // Both clicks of a double click: one step to undo.
+  await button(page, 'Put in editor: result 1').dblclick();
+  await expect(editor(page)).toBeFocused();
+  await expect.poll(() => lines(page)).toBe(drawn);
+  expect(sent).toHaveLength(1);
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect.poll(() => lines(page)).toBe(draft);
+  await button(page, 'Put in editor: result 1').click();
+  await expect(editor(page)).toBeFocused();
+  await editor(page).press('ControlOrMeta+Enter');
+  await ended(page, 'Saved');
+  expect(sent.map((each) => each.statement)).toEqual([statement, statement]);
+});
+
+test('a closed result is gone, and the focus stays among what is left', async ({
+  page,
+  app: { sent },
+}) => {
+  for (const n of [1, 2, 3, 4]) {
+    await write(page, `CREATE (:${label()}) RETURN ${n}`);
+    await run(page).click();
+    await ended(page, 'Saved');
+  }
+  const card = (n: number) => page.getByRole('article', { name: `Result ${n}, Saved` });
+  await button(page, 'Fold result 4').click();
+  // Another result comes: the folded one stays folded.
+  await write(page, `CREATE (:${label()}) RETURN 5`);
+  await run(page).click();
+  await ended(page, 'Saved');
+  await expect(button(page, 'Unfold result 4')).toBeVisible();
+  await expect(json(page, 4)).toHaveCount(0);
+  await button(page, 'Close result 5').press('Enter');
+  await picture(page, 'folded', [
+    ['.card h2', '--text'],
+    ['.tools button', '--text'],
+    ['.line', '--text'],
+  ]);
+  // Every card as tall as the next, so that one that moves up puts its buttons where these were.
+  await button(page, 'Unfold result 4').click();
+  // The newest is first. One in the middle: the focus goes to the one after it.
+  await button(page, 'Close result 3').press('Enter');
+  await expect(card(3)).toHaveCount(0);
+  await expect(card(2)).toBeFocused();
+  // A double click closes one, not also the one that moves under the pointer.
+  await button(page, 'Close result 4').dblclick();
+  await expect(card(4)).toHaveCount(0);
+  await expect(cards(page)).toHaveCount(2);
+  // The last of the feed: to the one before.
+  await button(page, 'Close result 1').press('Enter');
+  await expect(card(2)).toBeFocused();
+  await button(page, 'Close result 2').press('Enter');
+  await expect(cards(page)).toHaveCount(0);
+  await expect(run(page)).toBeFocused();
+  await expect(page.getByRole('heading', { name: 'No results yet' })).toBeVisible();
+  expect(sent).toHaveLength(5);
 });
 
 test('the console is pictured, and what it says can be read', async ({
@@ -759,7 +852,7 @@ test('the console is pictured, and what it says can be read', async ({
   ]);
   between.set('pass');
   between.release();
-  await expect(page.locator('.card button')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^Stop/ })).toHaveCount(0);
   await write(page, `CREATE (:${label()})`);
   await run(page).click();
   await ended(page, 'Saved', NONE);

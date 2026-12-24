@@ -1,8 +1,14 @@
-import { defaultKeymap, history, historyKeymap, insertNewline } from '@codemirror/commands';
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  insertNewline,
+  isolateHistory,
+} from '@codemirror/commands';
 import { EditorState, Prec } from '@codemirror/state';
 import { drawSelection, EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view';
 import { controls, highlight, LIMIT, theme } from '@grax/language';
-import { useEffect, useRef } from 'react';
+import { type RefObject, useEffect, useRef } from 'react';
 import { FULL } from './state/controller.ts';
 
 const keys = keymap.of([
@@ -51,13 +57,15 @@ interface Props {
   onRun: (statement: string) => void;
   /** Whether every place for a run is taken: then neither runs another. */
   busy: boolean;
+  /** Holds, while there is an editor, what puts a statement in the place of its text. */
+  puts: RefObject<((statement: string) => void) | null>;
 }
 
 /**
  * The editor lives in a shadow root: there its styles are adopted sheets, which the content policy
  * allows, where in the document they would be a `<style>` element, which it refuses.
  */
-export function Editor({ onReady, onLong, onRun, busy }: Props) {
+export function Editor({ onReady, onLong, onRun, busy, puts }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView>(null);
   const run = () => {
@@ -84,13 +92,24 @@ export function Editor({ onReady, onLong, onRun, busy }: Props) {
     const state = EditorState.create({ extensions: [held(), extensions, send, length] });
     const view = new EditorView({ parent: root, root, state });
     editor.current = view;
+    puts.current = (statement) => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: statement },
+        selection: { anchor: statement.length },
+        scrollIntoView: true,
+        // A step of its own: undoing it gives back the text that was there, all of it.
+        annotations: isolateHistory.of('full'),
+      });
+      view.focus();
+    };
     onReady(true);
     return () => {
       editor.current = null;
+      puts.current = null;
       onReady(false);
       view.destroy();
     };
-  }, [onReady, onLong, onRun]);
+  }, [onReady, onLong, onRun, puts]);
   return (
     <>
       <div ref={host} />

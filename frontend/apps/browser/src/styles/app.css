@@ -195,6 +195,11 @@ dialog .actions {
   margin-top: 8px;
 }
 
+.tools {
+  display: flex;
+  gap: 8px;
+}
+
 .card:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;

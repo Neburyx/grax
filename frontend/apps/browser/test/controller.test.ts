@@ -392,3 +392,56 @@ describe('the rows of a read', () => {
     expect(made.ids()).toHaveLength(KEPT);
   });
 });
+
+describe('closing a result', () => {
+  const complete = { kind: 'stream', state: 'complete', end: { body: { kind: 'clean' } } };
+  const ended = async (made: ReturnType<typeof fake>, n: number) =>
+    made.give(complete as unknown as RunResult, n);
+  const ids = (made: ReturnType<typeof fake>) => made.controller.get().entries.map(({ id }) => id);
+
+  it('takes it from the page and asks nothing of its run', async () => {
+    const made = fake();
+    made.controller.run('a');
+    made.controller.run('b');
+    await ended(made, 1);
+    made.controller.close(1);
+    expect([ids(made), made.asked]).toEqual([[2], []]);
+  });
+
+  it('does nothing to one that runs, or to one that is not there', () => {
+    const made = fake();
+    made.controller.run('a');
+    const before = made.controller.get();
+    made.controller.close(1);
+    made.controller.close(9);
+    expect(made.controller.get()).toBe(before);
+  });
+
+  it('keeps the place of a run that is not released, until it is', async () => {
+    const made = fake();
+    for (const statement of ['a', 'b', 'c']) made.controller.run(statement);
+    await ended(made, 2);
+    made.controller.close(2);
+    made.controller.run('d');
+    expect([ids(made), made.sent.length, made.controller.get().full]).toEqual([[3, 1], 3, true]);
+    await made.release(2);
+    expect(made.controller.get().full).toBe(false);
+  });
+
+  it('lets go of its rows: they count for nothing, and more of them are not taken', async () => {
+    const made = fake();
+    const run = async (n: number) => {
+      made.controller.run('a');
+      made.sinks.at(-1)?.header(['a'], 0);
+      made.sinks.at(-1)?.rows([[null]], [CAP / 2]);
+      await ended(made, n);
+      await made.release(n);
+    };
+    await run(1);
+    made.controller.close(1);
+    made.sinks[0]?.rows([[null]], [CAP]);
+    await run(2);
+    await run(3);
+    expect([ids(made), made.controller.get().removed]).toEqual([[3, 2], '']);
+  });
+});

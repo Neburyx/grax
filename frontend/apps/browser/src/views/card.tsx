@@ -1,4 +1,4 @@
-import { memo, type RefObject, useLayoutEffect, useMemo, useRef } from 'react';
+import { memo, type RefObject, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { type Lines, lineAt, lineCount, planLines } from '../format/json.ts';
 import type { Entry } from '../state/controller.ts';
 import { DbStatement, DbText } from './db-text.tsx';
@@ -32,6 +32,8 @@ function Stop({ id, stopping, onStop, card }: StopProps) {
 interface Props {
   entry: Entry;
   onStop: (id: number) => void;
+  onClose: (id: number) => void;
+  onPut: (statement: string) => void;
 }
 
 interface StopProps {
@@ -53,10 +55,18 @@ function useLines({ table, plan, count = 0, end }: Entry): Lines | undefined {
 }
 
 /** Drawn again only when its entry changes, which keeps its view where it was scrolled to. */
-export const Card = memo(function Card({ entry, onStop }: Props) {
+export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props) {
   const { id, statement, end, count, stopping = false } = entry;
   const lines = useLines(entry);
+  const [folded, setFolded] = useState(false);
   const card = useRef<HTMLElement>(null);
+  /** The card goes, and the focus to the one after it, else before it, else to Run. */
+  const close = () => {
+    const near = [card.current?.nextElementSibling, card.current?.previousElementSibling];
+    const next = near.find((each) => each?.matches('article'));
+    ((next ?? document.querySelector('.run')) as HTMLElement | null)?.focus();
+    onClose(id);
+  };
   const mark = end?.mark ?? 'Running';
   return (
     <article ref={card} className="card" tabIndex={-1} aria-label={`Result ${id}, ${mark}`}>
@@ -78,8 +88,50 @@ export const Card = memo(function Card({ entry, onStop }: Props) {
           {count.toLocaleString('en-US')} {count === 1 ? 'row' : 'rows'}
         </div>
       )}
-      {lines && <JsonView id={id} {...lines} />}
+      {lines && !folded && <JsonView id={id} {...lines} />}
       {!end && <Stop id={id} stopping={stopping} onStop={onStop} card={card} />}
+      {end && (
+        <div className="tools">
+          {lines && (
+            <button
+              type="button"
+              aria-label={`${folded ? 'Unfold' : 'Fold'} result ${id}`}
+              aria-expanded={!folded}
+              onClick={() => setFolded(!folded)}
+              // A held key does not fold and unfold in turn.
+              onKeyDown={(event) => {
+                if (event.repeat && event.key === 'Enter') event.preventDefault();
+              }}
+            >
+              {folded ? 'Unfold' : 'Fold'}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label={`Put in editor: result ${id}`}
+            // The second of a pair would be a second step to undo, and would take the focus from
+            // the editor, which the first gave it.
+            onMouseDown={(event) => {
+              if (event.detail > 1) event.preventDefault();
+            }}
+            onClick={({ detail }) => {
+              if (detail <= 1) onPut(statement);
+            }}
+          >
+            Put in editor
+          </button>
+          {/* The second click of a pair would land on the card that has moved up. */}
+          <button
+            type="button"
+            aria-label={`Close result ${id}`}
+            onClick={({ detail }) => {
+              if (detail <= 1) close();
+            }}
+          >
+            Close
+          </button>
+        </div>
+      )}
     </article>
   );
 });

@@ -1,4 +1,4 @@
-import { useCallback, useState, useSyncExternalStore } from 'react';
+import { useCallback, useRef, useState, useSyncExternalStore } from 'react';
 import { Editor } from './editor.tsx';
 import { PRODUCT } from './name.ts';
 import type { Controller } from './state/controller.ts';
@@ -26,6 +26,8 @@ export function App({ controller }: { controller: Controller }) {
     },
     [controller],
   );
+  const puts = useRef<(statement: string) => void>(null);
+  const put = useCallback((statement: string) => puts.current?.(statement), []);
   const answer = (statement: string | undefined) => {
     setAsked(undefined);
     if (statement !== undefined) controller.run(statement);
@@ -37,7 +39,7 @@ export function App({ controller }: { controller: Controller }) {
       </nav>
       <main>
         <section className="top" aria-label="Editor">
-          <Editor onReady={mark} onLong={setLong} onRun={ask} busy={shown.full} />
+          <Editor onReady={mark} onLong={setLong} onRun={ask} busy={shown.full} puts={puts} />
           <p className="notice" id="long" role="status">
             {long ? 'Highlighting is off above 100,000 characters.' : ''}
           </p>
@@ -53,7 +55,13 @@ export function App({ controller }: { controller: Controller }) {
             </div>
           )}
           {shown.entries.map((entry) => (
-            <Card key={entry.id} entry={entry} onStop={controller.stop} />
+            <Card
+              key={entry.id}
+              entry={entry}
+              onStop={controller.stop}
+              onClose={controller.close}
+              onPut={put}
+            />
           ))}
           <p className="removed" role="status">
             {shown.removed}

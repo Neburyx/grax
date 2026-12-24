@@ -125,6 +125,8 @@ pub(crate) struct PersistentShellState {
     pub(crate) slot: embedded_backend::WorkerSlot,
     input_frames: Vec<grax_cli::StatementAccumulator>,
     source_frames: Vec<SourceFrame>,
+    /// Whether a database given up during the session could not be closed.
+    pub(crate) close_failed: bool,
 }
 
 impl PersistentShellState {
@@ -134,6 +136,7 @@ impl PersistentShellState {
             slot: embedded_backend::WorkerSlot::new(),
             input_frames: vec![grax_cli::StatementAccumulator::new()],
             source_frames: Vec::new(),
+            close_failed: false,
         }
     }
 

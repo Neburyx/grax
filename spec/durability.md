@@ -74,8 +74,9 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   eligible dirty families with them, so old log files can be retired. It does not bound the replay at open, and one commit can
   exceed it. It is an open option and is not stored in the database.
 - **Recovery of the write-ahead log is strict.** Every open that can replay the log requests the
-  engine's absolute-consistency recovery mode. A clean close does not flush when the log is enabled,
-  so acknowledged commits may require log replay after a clean close. A truncated or malformed log
+  engine's absolute-consistency recovery mode. A clean close flushes what is held in memory to the
+  table files, so it leaves no commit that an open must replay; a store whose process ended without
+  a close, or whose handle was dropped, can require log replay. A truncated or malformed log
   record that the engine detects makes the open fail (as `StorageError::Corrupt`, without the
   engine's text) instead of being skipped. A process killed while a record was half-written can
   therefore leave a database that refuses to open. There is **no repair or lenient-open path** today:
@@ -102,7 +103,7 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   Recovery after a damaged log is covered separately: a log truncated or byte-flipped so that
   recovery is required is refused on open, repeatedly, and the same store opens once the log is
   restored. Replay of unflushed committed data is also shown by two fixtures: a process aborted after
-  its commits returned, and a store closed explicitly (a close flushes no memtable), each reopening
+  its commits returned, and a handle dropped without a close (a drop flushes nothing), each reopening
   with every family's rows intact and the log bytes in front of the open reported. The other reopen
   checks hold whether or not replay was needed.
 
@@ -110,8 +111,7 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   arbitrary point in time (the kills are at fixed, deterministic points). The behaviour when the
   engine's own commit returns an I/O error is **not demonstrated**: no test here can produce one, and
   it is carried to a later file-system or device-level fault harness. A create that is ended at the fixed points
-  tested leaves one of the states section 4 lists; a kill inside the engine's own create is not shown. A full-store flush at close is not provided, so recovery after a clean close may
-  still replay the log.
+  tested leaves one of the states section 4 lists; a kill inside the engine's own create is not shown.
 
 ## 3. ACID for the declared model (ADR-018)
 
@@ -137,6 +137,10 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   authoritative for exclusivity only: the registry and the scheduler are checked independently and
   each refuses on its own (a leaked write transaction refuses with `shared_core` false), and the
   other figures are observations that can disagree when holders come and go.
+  A compaction or backup that was cancelled or refused holds nothing once its call has returned. A
+  database sealed for shutdown (§6) closes, and flushes, as any other: new reads that a sealed run
+  keeps refused are not a holder, but a read a caller still has open refuses the close until it
+  ends, since the seal ends no read.
   A close is also refused when its time limit (`CloseLimits::time_limit`, thirty seconds by
   default, counted from the start of the call) has passed, which includes zero, and a limit too
   long to add to the clock, or above 2^62 microseconds (itself accepted), is an I/O error. That
@@ -144,13 +148,39 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   clock's representable range. When nothing holds the database the close goes on in steps that can
   still refuse and return the handle. A storage failure at a step can leave that handle refusing
   every write until the database is opened again (§2; `Database::write_refusal` says whether it
-  does), and dropping the handle frees the path. The steps are: a sync of the write-ahead log, then a wait for the
-  engine's outstanding flush and compaction jobs that is given the time left of the limit (never
+  does), and dropping the handle frees the path. The steps are: a sync of the write-ahead log, then the request
+  for one atomic flush of everything held in memory to the table files, then a wait for the
+  engine's outstanding flush and compaction jobs, that flush among them, that is given the time left of the limit (never
   open-ended; a wait that runs out of time is a spent limit, any other failure is the step's error),
   then a limit check and an informational reading of the disk's free bytes, whose failure or
-  absence is a field of the report and never refuses the close, then a last limit check. A close
-  starts no memtable flush: what is acknowledged is in the synced log, and a reopen replays it (a
-  flush already running can finish during the wait). Paused background work makes the wait fail,
+  absence is a field of the report and never refuses the close, then a last limit check. The log is
+  synced before the flush is asked for, so a flush that fails or does not finish in time loses no
+  acknowledged commit: the close reports the step, and the next open replays the log. A close can
+  therefore fail, on a full disk or a flush error, where the log alone would have been sound; after
+  such an error the handle can refuse writes. The close returns at its limit while a flush is slow
+  or stuck reading or writing a table file: another thread runs it and the close waits with a
+  timeout. The waits also need the engine's internal lock, which has no timeout and which a job can
+  hold while it lists the store directory (after a failed job, and periodically), so a listing that
+  is stuck holds the close. In the storage close itself, four things run on the calling thread and
+  are not interrupted: the log sync, the flush request (which starts
+  a new log file), the reading of free space, and the destruction of the handle. **Destroying a
+  handle waits for any flush or compaction job still running, with no bound.** So if a job is stuck
+  in a file operation, the close returns at its limit, but dropping the handle it returned blocks
+  until that operation ends. A normal process exit can wait in the same way, because the engine
+  joins its worker threads then; `process::exit` does too. No acknowledged commit is at risk in
+  either wait, since the log was synced first, and killing such a process loses no acknowledged commit; as with any kill, see §2. Destroying a
+  handle never starts a flush, whether it
+  follows a close, a failed close or no close: the engine is opened with
+  `avoid_flush_during_shutdown`, and without it a write that skipped the log would make the
+  destructor flush every family with no bound. The engine refuses a flush request, or holds it back
+  with no bound, while writes are stalled, so the jobs already outstanding are first waited for
+  within the limit, and with no writer left that is expected to end any stall. Before the storage
+  close, a server or facade close (`grax::Database::close_with`) and the command-line shell stop and
+  join the index scheduler with no limit, and a commit it has begun can be held by a write stall
+  behind the same stuck flush. The longer
+  shutdown grows with the data held in memory, which the write-buffer limit bounds only softly; the
+  close limit (`storage.close_time_limit_ms` on the server) bounds the wait for it, and nothing
+  here promises a figure. If the engine's flush and compaction work is paused, the wait fails,
   which is an error at that step with the handle returned. A step that has begun is not interrupted, so a close can overrun its limit by
   one step. The last step is the destruction of the handle: the engine closes, then the path lock is
   released. The report's elapsed time includes that destruction, which is not interrupted, and
@@ -189,8 +219,8 @@ loss or a crash at an arbitrary point.
 | `backup`, `backup_with`, `backup_with_cancel` | an open store, no other backup of it running, a free read slot | `BackupLimits` and a space check; the index scheduler is paused while it runs; `Busy` otherwise, and `Cancelled` on a database sealed for shutdown. `backup_with_cancel` also takes a token, read until publication begins | `BackupReport`, or `Cancelled` from `backup_with_cancel`; a failed cleanup can keep the staging directory, named in the error |
 | `maintain`, `maintain_with`, `maintain_with_cancel` | an open store; the call pauses the index scheduler, reads stay admitted while it waits for the write lane, then existing reads are drained against the same deadline and new reads are refused until the run ends | `MaintenanceLimits` (the defaults for `maintain`, caller-supplied otherwise), checked between steps, at most eight passes; the observations after a stop are unbounded. On a database sealed for shutdown the call returns `Cancelled`. `maintain_with_cancel` also takes a token, which ends the call before the run begins and stops the run between steps after | `maintain` returns `MaintenanceOutcome` (`WorkPerformed` or `AlreadyAtFixedPoint`) or a `StorageError`; `maintain_with` returns a `MaintenanceReport` (a stopped run names its pass, family and stage), or `MaintenanceError::Busy` or `Storage`; `maintain_with_cancel` returns the same, with `Storage(Cancelled)` for a cancelled call |
 
-A close that goes ahead syncs the log, waits for background work to finish, and destroys the handle. It starts no memtable flush (a flush already running may finish during the wait), so the first
-open after it may replay the log. `open_reported` shows that: its `log_bytes_before_open` is the
+A close that goes ahead syncs the log, flushes what is held in memory, waits for that and other background work to finish, and destroys the handle, so the first
+open after it has no commit to replay. After a drop or a process that ended, `open_reported` shows the replay: its `log_bytes_before_open` is the
 log in front of the native open, and its `elapsed` is the time of the native open attempt alone, its directory recheck and option construction included. Both are
 observations and the budget is a comparison: `log_bytes_before_open` is a proxy for what replay may
 have to read and not a measure of it, replay's own volume is not reported by the engine, and an open
@@ -449,7 +479,8 @@ resource refusal ends it first with that error. The seal ends no wait; the calle
 compaction that has already refused reads keeps them closed after it ends, however it ends: they are
 refused with `Busy` until a new open. It releases the write lane, so queued writers proceed. A backup
 admitted before the seal that waits for the lane behind it then fails with `Busy` and leaves nothing,
-unless its own limit or token ends it first. The seal stops no other operation in progress.
+unless its own limit or token ends it first. The seal stops no other operation in progress,
+and changes nothing about `close` (§4).
 Once a compaction holds the write lane it calls the effects sink's `quiesce`, before it closes reads,
 and calls `resume` after reads are admitted again and before it releases the lane, on every way out, a
 panic included, so no commit's effects are delivered in between; a run refused before it holds the lane
@@ -667,9 +698,15 @@ backup, delete no file in it and run no repair tool.
 
 **A missing log.** An existing store with no write-ahead log at all is refused as
 `StorageError::Corrupt`, whether or not that log held anything not yet flushed, and whether the
-store was closed or its process killed. This rests on the engine option
-`track_and_verify_wals`, which every create and open here turns on, not on the record in the
-`MANIFEST`; an earlier build does not set it.
+store was closed or its process killed. This rests on the engine option `track_and_verify_wals`,
+which every create and open here turns on, not on the record in the `MANIFEST`; an earlier build
+does not set it.
+
+**After a clean close.** A close flushes every commit to the table files before it releases the
+store, so losing or emptying a write-ahead log after a clean close cannot lose a commit silently. A
+store whose last log is removed is refused as corrupt: restore it from a backup. This does not cover
+a crash or kill, or a handle dropped without `close`: there the logs still hold commits, and losing
+the newest one can lose them with no error.
 
 **What is not protected:**
 
@@ -679,8 +716,9 @@ store was closed or its process killed. This rests on the engine option
 - **The loss of the newer of two live logs.** With two live logs, removing or emptying the newer one
   can open the store with no error and without the commits that log held, as it did in the case
   tested; removing the older one is refused as `StorageError::Corrupt`. A maintenance run that
-  stopped on its run limit can leave two live logs, and a clean close keeps both. More than two live
-  logs has not been tested. Tested on macOS and Linux.
+  stopped on its run limit can leave two live logs; a clean close flushes what they hold, and a
+  process that ends without one keeps both. More than two live logs has not been tested. Tested on
+  macOS and Linux.
 - **A kill during an open, then damage.** From the engine's rewrite of the `MANIFEST` until the
   open's own record is durable, the store is not yet covered: a process killed in that window,
   followed by a cut of the `MANIFEST`, can open with rows missing. Every open of an existing store

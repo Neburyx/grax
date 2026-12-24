@@ -15,12 +15,11 @@ grax-wire.workspace = true
 getrandom.workspace = true
 # `rt` for `spawn_blocking` (bridges the sync drive onto a blocking thread) + its blocking pool;
 # `sync` for `Semaphore`/`mpsc`; `net` (Slice 14f) for the real `tokio::net::TcpListener` the HTTP
-# listener binds. `time` is NOT listed here — it arrives transitively via axum's own optional
-# `[dependencies.tokio] features = ["time"]` entry, which `axum::serve`'s accept-error backoff
-# requires; `cargo tree -p grax-server -e features` confirms `net`+`time`+`rt`+`sync` present.
+# listener binds; `time` for the bounded wait on a listener. axum already turns `time` on for its
+# accept-error backoff, so naming it changes no resolved feature.
 # Deliberately STILL NO `rt-multi-thread` — the executor uses the caller's runtime (Slice 10a); the
 # net+time exception is the ONE scoped widening (CLAUDE.md D1), rt-multi-thread stays forbidden.
-tokio = { workspace = true, features = ["rt", "sync", "net"] }
+tokio = { workspace = true, features = ["rt", "sync", "net", "time"] }
 # The HTTP transport. Slice 13b added the feature-free in-process `POST /query` router; Slice 14f
 # enables `"tokio"`+`"http1"` so `axum::serve` can bind a real socket in `listener.rs` — these pull in
 # `hyper`/`hyper-util`/`mio`/`socket2` (and force `tokio/net`+`tokio/time`). `axum::serve` is
@@ -66,8 +65,9 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 grax-testkit = { path = "../grax-testkit", default-features = false }
-# `macros` adds `#[tokio::test]` (current-thread) for the async gate tests.
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+# `macros` adds `#[tokio::test]` (current-thread) for the async gate tests; `test-util` the paused
+# clock, so a test of a deadline needs no real waiting.
+tokio = { workspace = true, features = ["rt", "sync", "macros", "test-util"] }
 # Phase 6 Slice 7, sub-slice 7b, Story 1: the `phase6_gate` acceptance target drives the production
 # in-process CLI application entry (7a's controlled, non-terminal seam) against a real server, so the
 # server's TEST target consumes the CLI. MUST STAY DEV-ONLY, and not by mere preference:

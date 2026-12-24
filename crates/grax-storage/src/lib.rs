@@ -104,6 +104,8 @@ pub use prop_index::{
 pub use read::{LocalRead, SnapshotRead};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
+#[cfg(any(test, feature = "fault-injection"))]
+pub use scheduler::{arm_scheduler_start_fault_for_test, SchedulerStartFault};
 pub use scheduler::{
     FailureSubject, IndexScheduler, RowKey, SchedulerConfig, SchedulerFailure, SchedulerFailures,
     SchedulerJoinError, SchedulerObservation, SchedulerState,

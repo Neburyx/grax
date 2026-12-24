@@ -28,7 +28,7 @@ pub(super) const fn column_family_name(id: CfId) -> &'static str {
     id.descriptor().name
 }
 
-/// `default` (`None`) first, then the 24 families in `CfId::ALL` order.
+/// `default` (`None`) first, then the 25 families in `CfId::ALL` order.
 fn families() -> impl Iterator<Item = Option<CfId>> {
     std::iter::once(None).chain(CfId::ALL.map(Some))
 }
@@ -80,7 +80,7 @@ const fn table_profile(family: Option<CfId>) -> TableProfile {
             bloom_filter: false,
             skip_bottom_filters: false,
         },
-        Some(CfId::PropIndex) => TableProfile {
+        Some(CfId::PropIndex | CfId::StatIndexValueCount) => TableProfile {
             bottommost: DBCompressionType::Zstd,
             block_size: SCAN_BLOCK_BYTES,
             bloom_filter: true,
@@ -280,7 +280,7 @@ pub(super) fn is_complete_family_set(listed: &[String]) -> bool {
     first_missing_family(listed).is_none() && listed.len() == family_names().count()
 }
 
-/// Compare the listed family names to the layout: exactly `default` and the 24 Grax families and
+/// Compare the listed family names to the layout: exactly `default` and the 25 Grax families and
 /// nothing else. Any required name that is absent is `Missing`, with the first in inventory order
 /// (`default` first), and wins over `Extra`, the count of listed names the layout does not define.
 /// Names are compared whole and case-sensitively, and on-disk names are never carried in the
@@ -579,7 +579,7 @@ mod tests {
     use crate::kv::identity::{EngineIdentity, RecordedEngine};
     use crate::kv::lifecycle::DatabaseTargetKind;
 
-    const EXPECTED_NAMES: [&str; 24] = [
+    const EXPECTED_NAMES: [&str; 25] = [
         "meta",
         "nodes",
         "edges",
@@ -604,6 +604,7 @@ mod tests {
         "stat_index_entry_count",
         "stat_index_distinct_count",
         "index_jobs",
+        "stat_index_value_count",
     ];
 
     fn expected_with_default() -> BTreeSet<String> {
@@ -619,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn cf_names_are_the_24_descriptor_names_in_inventory_order() {
+    fn cf_names_are_the_25_descriptor_names_in_inventory_order() {
         assert_eq!(CfId::ALL.map(column_family_name), EXPECTED_NAMES);
         for id in CfId::ALL {
             assert_eq!(column_family_name(id), id.descriptor().name);
@@ -632,29 +633,29 @@ mod tests {
             .into_iter()
             .map(|id| (column_family_name(id), id))
             .collect();
-        assert_eq!(inverse.len(), 24);
+        assert_eq!(inverse.len(), 25);
         assert!(!inverse.contains_key(DEFAULT_COLUMN_FAMILY_NAME));
         assert_eq!(EXPECTED_NAMES.map(|name| inverse[name]), CfId::ALL);
     }
 
     #[test]
-    fn descriptor_list_is_default_plus_the_24_families() {
+    fn descriptor_list_is_default_plus_the_25_families() {
         let descriptors = column_family_descriptors(&default_resources());
         let names: Vec<&str> = descriptors
             .iter()
             .map(ColumnFamilyDescriptor::name)
             .collect();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 26);
         assert_eq!(names[0], DEFAULT_COLUMN_FAMILY_NAME);
         assert_eq!(names[1..], EXPECTED_NAMES);
     }
 
     #[test]
-    fn created_store_lists_exactly_the_24_families_and_default() {
+    fn created_store_lists_exactly_the_25_families_and_default() {
         let dir = ScratchDir::new();
         drop(open_or_create_native(&dir.store()).unwrap());
         let names = listed(&dir.store());
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 26);
         assert_eq!(
             names.into_iter().collect::<BTreeSet<_>>(),
             expected_with_default()
@@ -743,7 +744,7 @@ mod tests {
     #[test]
     fn family_inventory_accepts_exactly_the_expected_set() {
         let listed: Vec<String> = family_names().map(str::to_owned).collect();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert_eq!(family_inventory(&listed), Ok(()));
         // The order the engine lists them in does not matter.
         let mut reversed = listed;
@@ -790,13 +791,13 @@ mod tests {
         assert_eq!(
             family_inventory(&[]),
             Err(LayoutFinding::Missing {
-                count: 25,
+                count: 26,
                 first: DEFAULT_COLUMN_FAMILY_NAME
             })
         );
 
         // A near miss does not stand in for the family it resembles, and a renamed family keeps
-        // the total at 25 without making the set right.
+        // the total at 26 without making the set right.
         for near_miss in ["node", "nodes_x", "Nodes", "nodes ", " nodes", "Default"] {
             let mut listed = names_without(&["nodes"]);
             listed.push(near_miss.to_owned());
@@ -811,7 +812,7 @@ mod tests {
         }
         let mut renamed = names_without(&["edges"]);
         renamed.push("edges_renamed".to_owned());
-        assert_eq!(renamed.len(), 25);
+        assert_eq!(renamed.len(), 26);
         assert_eq!(
             family_inventory(&renamed),
             Err(LayoutFinding::Missing {

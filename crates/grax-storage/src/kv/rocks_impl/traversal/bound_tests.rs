@@ -2,6 +2,11 @@
 
 use std::ops::Bound;
 
+use rocksdb::{
+    perf::{set_perf_stats, PerfStatsLevel},
+    PerfContext, PerfMetric,
+};
+
 use crate::kv::{
     batch::MutationBatch,
     codec::LogicalValue,
@@ -221,6 +226,19 @@ fn an_end_inside_a_later_table_block_holds_through_both_cursors() {
     assert!(blocks >= 3, "{tables}");
 
     let end = key(250);
+    // The end lies inside a block: once its block is read, the next stored key needs no other.
+    let block_reads = |key: &[u8]| {
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        let mut context = PerfContext::default();
+        context.reset();
+        assert!(owner.inner.get_cf(&handle, key).unwrap().is_some());
+        let reads = context.metric(PerfMetric::BlockReadCount);
+        set_perf_stats(PerfStatsLevel::Disable);
+        reads
+    };
+    assert!(block_reads(&end) > 0);
+    assert_eq!(block_reads(&key(251)), 0, "the end closes its block");
+
     let session = owner.begin_write().unwrap();
     let mut batch = session.mutation_batch().unwrap();
     let pending = [end.as_slice(), &[0]].concat();

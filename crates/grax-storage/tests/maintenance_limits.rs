@@ -157,11 +157,11 @@ fn a_limit_that_runs_out_in_the_last_step_of_a_pass_stops_the_next_pass_at_its_s
     let store = create("limits-between-passes", &plan);
     let db = store.owned.handle();
     let rows = db.store_rows_for_test().unwrap();
-    // The 24th compaction is the last step of the first pass, which changed the files, so a second
+    // The 25th compaction is the last step of the first pass, which changed the files, so a second
     // pass is due and its first check stops it.
     assert!(names(db).is_empty());
     let figure_reads = db.maintenance_figure_reads_for_test();
-    plan.arm_run_expiry_after_admission(MaintenanceStep::Compaction, 23);
+    plan.arm_run_expiry_after_admission(MaintenanceStep::Compaction, 24);
 
     let report = db.maintain_with(generous()).unwrap();
 
@@ -179,7 +179,7 @@ fn a_limit_that_runs_out_in_the_final_step_of_a_run_that_is_over_is_completed() 
     let plan = FaultPlan::new();
     let store = settled("limits-final-step", &plan);
     let db = store.owned.handle();
-    plan.arm_run_expiry_after_admission(MaintenanceStep::Compaction, 23);
+    plan.arm_run_expiry_after_admission(MaintenanceStep::Compaction, 24);
 
     let report = db.maintain_with(generous()).unwrap();
 
@@ -400,7 +400,7 @@ fn a_stopped_run_keeps_an_unavailable_a_failed_and_a_known_figure() {
     let store = create("limits-stopped-figures", &plan);
     let db = store.owned.handle();
     let rows = db.store_rows_for_test().unwrap();
-    plan.arm_figure_answer(FigureProperty::LiveData, 23, FigureAnswer::Failed);
+    plan.arm_figure_answer(FigureProperty::LiveData, 24, FigureAnswer::Failed);
     plan.arm_figure_answer(FigureProperty::PendingCompaction, 0, FigureAnswer::Missing);
     plan.arm_headroom_answer(FigureAnswer::Bytes(4_242));
 

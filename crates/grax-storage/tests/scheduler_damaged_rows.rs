@@ -9,8 +9,8 @@ mod segment_support;
 use bounded_support::{lane_is_free, run_within, Scheduler};
 use grax_core::{ErrorCode, LabelId, NodeId, Value};
 use grax_storage::{
-    Database, FailureSubject, Generation, IndexId, IndexJobId, IndexReadProduct, IndexState,
-    JobStatus, SchedulerFailure, SchedulerFailures, WriteLimits,
+    order_key, Database, FailureSubject, Generation, IndexId, IndexJobId, IndexReadProduct,
+    IndexState, JobStatus, SchedulerFailure, SchedulerFailures, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use segment_support::{family, limits, parked, wait_until_within, StoreRows, PROP};
@@ -135,7 +135,7 @@ fn generation_rows(rows: &StoreRows, target: &Target) -> StoreRows {
     rows.iter()
         .filter_map(|(family, rows)| {
             let ours = |row: &[u8]| match *family {
-                "prop_index" => row.starts_with(&key),
+                "prop_index" | "stat_index_value_count" => row.starts_with(&key),
                 "index_catalog" | "stat_index_entry_count" | "stat_index_distinct_count" => {
                     row == key
                 }
@@ -380,6 +380,22 @@ fn an_unreadable_node_record_is_one_jobs_error() {
         ErrorCode::CodecError,
         None,
     );
+}
+
+/// The count of the last node's value, which the build has yet to add.
+fn value_count_row(path: &Path, target: &Target, value: &[u8]) {
+    let order = order_key::encode(&Value::Int(NODES - 1)).unwrap();
+    let key = [target.catalog_key(), order].concat();
+    plant(path, "stat_index_value_count", &key, value);
+}
+
+#[test]
+fn a_damaged_value_count_is_one_jobs_error() {
+    let zero: Damage = |path, target| value_count_row(path, target, &[0; 8]);
+    let short: Damage = |path, target| value_count_row(path, target, &[1; 7]);
+    for (tag, damage) in [("dr-zero-value", zero), ("dr-short-value", short)] {
+        skipped(tag, Work::Build, damage, ErrorCode::Corruption, None);
+    }
 }
 
 fn short_entry_count(path: &Path, target: &Target) {

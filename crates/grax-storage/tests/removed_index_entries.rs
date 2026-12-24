@@ -1,9 +1,9 @@
-//! What an index write skips when removed, not yet compacted entries lie near its value, counted
+//! What an index write or read skips when removed, not yet compacted entries lie near its value, counted
 //! by the engine for the calling thread. No time is measured.
 //!
-//! Each case prints one row per size. A `bounded` row is flat today and is held to that. A
-//! `reported` row is printed and not asserted: where it grows with the number of removed entries,
-//! that is a known gap.
+//! Each case prints one row per size. A write is held to skipping at most [`FLAT`] removed entries
+//! for each entry it works on. A `bounded` read is held to its bound; a `reported` one is printed
+//! and not asserted: where it grows with the number of removed entries, that is a known gap.
 
 use std::collections::BTreeSet;
 use std::ops::Bound;
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use grax_core::{LabelId, NodeId, PropKeyId, PropMap, Value};
 use grax_storage::{
     order_key, tables, Database, Generation, IndexId, IndexJobId, IndexReadProduct as _,
-    IndexState, JobStatus, SegmentOutcome, StorageError,
+    IndexState, JobStatus, SegmentOutcome, StorageError, WriteTxn,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use rocksdb::perf::{set_perf_stats, PerfStatsLevel};
@@ -269,29 +269,12 @@ fn removals_held(store: &Store) -> (u64, u64) {
     (in_tables, unflushed)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Verdict {
-    Bounded,
-    Reported,
-}
-
-impl Verdict {
-    fn bounded_if(bounded: bool) -> Verdict {
-        if bounded {
-            Verdict::Bounded
-        } else {
-            Verdict::Reported
-        }
-    }
-}
-
 /// One printed row. `per` is the number of entries the counted operation works on.
 struct Row {
     case: String,
     held: Held,
     removed: i64,
     per: u64,
-    verdict: Verdict,
 }
 
 /// Counts one operation, shows that the removed entries are still there before and after it, and
@@ -303,7 +286,6 @@ fn count<T>(row: Row, store: &Store, range: Index, operation: impl FnOnce(&Datab
         held,
         removed,
         per,
-        verdict,
     } = row;
     let removed = removed as u64;
     let before = removals_held(store);
@@ -314,17 +296,11 @@ fn count<T>(row: Row, store: &Store, range: Index, operation: impl FnOnce(&Datab
     let (_, seen, _) = skipped(|| range.read(store.db()));
     assert!(seen >= removed, "the counter saw {seen} of {removed}");
     let (out, deletes, keys) = skipped(|| operation(store.db()));
-    let label = match verdict {
-        Verdict::Bounded => "bounded",
-        Verdict::Reported => "reported",
-    };
     println!(
-        "{case:<52} {held:<8?} {label:<8} removed={removed:<5} \
+        "{case:<52} {held:<8?} bounded  removed={removed:<5} \
          removed_skipped={deletes}/{per} internal_keys_skipped={keys}/{per}"
     );
-    if verdict == Verdict::Bounded {
-        assert!(deletes <= FLAT * per, "{deletes} for {per} entries");
-    }
+    assert!(deletes <= FLAT * per, "{deletes} for {per} entries");
     // The operation itself removes at most one entry.
     let after = removals_held(store);
     assert_eq!(after.0, before.0);
@@ -404,7 +380,6 @@ fn delete_after_removals() {
                 held,
                 removed,
                 per: 1,
-                verdict: Verdict::bounded_if(matches!(data, Data::AllDifferent)),
             };
             count(row, &store, index, |db| {
                 db.delete_node(NodeId(node)).unwrap()
@@ -427,7 +402,6 @@ fn update_after_removals() {
                 held,
                 removed,
                 per: 1,
-                verdict: Verdict::bounded_if(matches!(data, Data::AllDifferent)),
             };
             count(row, &store, index, |db| {
                 db.set_node_prop(NodeId(node), PROP, Value::Int(TOP))
@@ -458,7 +432,6 @@ fn insert_after_removals() {
                     held,
                     removed,
                     per: 1,
-                    verdict: Verdict::bounded_if(value == TOP),
                 };
                 let node = count(row, &store, index, |db| {
                     db.create_node(vec![LABEL], props(value)).unwrap()
@@ -502,7 +475,6 @@ fn build_after_removals() {
                 held,
                 removed,
                 per,
-                verdict: Verdict::bounded_if(matches!(data, Data::AllDifferent)),
             };
             let outcome = count(row, &store, index, |db| {
                 db.run_index_job_segment(index.job, 2 * per).unwrap()
@@ -773,67 +745,153 @@ fn reads_before_a_dropped_index() {
     }
 }
 
-/// One transaction deletes many nodes. Its removals are pending, not in the engine's tables or
-/// memtable, so the engine's removed-entry count does not see them. `UserKeyComparisonCount` is
-/// printed beside it. It records the comparisons the engine instruments, and the pending batch also
-/// calls its comparator directly: the figures show that comparisons in total grow, not how many
-/// pending entries a walk crossed.
-#[test]
-fn delete_in_one_transaction() {
-    for data in Data::ALL {
-        for removed in SIZES {
-            let store = Store::new();
-            let db = store.db();
-            let index = Index::create(db, LABEL);
-            index.finish_empty_build(db);
-            let entries = create_nodes(
-                db,
-                LABEL,
-                (0..removed + SURVIVORS).map(|position| data.value(position)),
-            );
-            db.flush_for_test().unwrap();
-            let (gone, survivors) = entries.split_at(removed as usize);
-            let (value, node) = survivors[0];
+/// What one large transaction does to each of many indexed nodes.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Delete,
+    Update,
+}
 
-            let write = db.begin_write().unwrap();
-            let all = counted(|| {
-                for &(_, node) in gone {
-                    write.delete_node(NodeId(node)).unwrap();
-                }
-            });
-            let read = counted(|| {
-                let (from, to) = (index.key(value, 0), index.key(value, u64::MAX));
-                let view = write.local_read();
-                let found = view
-                    .prop_index_cursor(
-                        Bound::Included(from.as_slice()),
-                        Bound::Included(to.as_slice()),
-                        None,
-                    )
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .next();
-                assert_eq!(found, Some(node));
-            });
-            let one = counted(|| write.delete_node(NodeId(node)).unwrap());
-            // Nothing is committed, so the engine holds no removal yet.
-            assert_eq!(removals_held(&store), (0, 0));
-            write.commit().unwrap();
-            Model(survivors[1..].iter().copied().collect()).check(db, index);
-
-            for (name, (deletes, comparisons), per) in [
-                ("all deletes", all, removed as u64),
-                ("equality read after them", read, 1),
-                ("one more delete", one, 1),
-            ] {
-                println!(
-                    "{:<52} reported removed={removed:<5} removed_skipped={deletes}/{per} \
-                     UserKeyComparisonCount={comparisons}/{per}",
-                    format!("pending {data:?}, {name}")
-                );
+impl Change {
+    fn apply(self, write: &WriteTxn<'_>, data: Data, position: i64, node: u64) {
+        match self {
+            Change::Delete => {
+                write.delete_node(NodeId(node)).unwrap();
             }
+            // As many different new values as old ones, all above them.
+            Change::Update => write
+                .set_node_prop(NodeId(node), PROP, Value::Int(TOP + data.value(position)))
+                .unwrap(),
         }
     }
+}
+
+/// One transaction deletes many nodes, or changes their indexed property. Its removals are pending,
+/// not in the engine's tables or memtable, so the engine's removed-entry count does not see them.
+/// `UserKeyComparisonCount` records the comparisons the engine instruments; the pending batch also
+/// calls its comparator directly. The comparisons for each entry must not grow with the number of
+/// entries, and a shared value may cost at most twice what different values do.
+#[test]
+fn changes_in_one_transaction() {
+    for change in [Change::Delete, Change::Update] {
+        let [different, hundred, one] = Data::ALL.map(|data| {
+            [SIZES[0], SIZES[2]].map(|removed| in_one_transaction(change, data, removed))
+        });
+        assert!(
+            different[1] <= 1.25 * different[0],
+            "{change:?}: {different:?}"
+        );
+        for shared in [hundred, one] {
+            assert!(shared[1] <= 1.25 * shared[0], "{change:?}: {shared:?}");
+            assert!(
+                shared[1] <= 2.0 * different[1],
+                "{change:?}: {shared:?} beside {different:?}"
+            );
+        }
+    }
+}
+
+/// Changes `removed` nodes in one transaction and returns the comparisons for each. A read and a
+/// deletion after them are printed.
+fn in_one_transaction(change: Change, data: Data, removed: i64) -> f64 {
+    let store = Store::new();
+    let db = store.db();
+    let index = Index::create(db, LABEL);
+    index.finish_empty_build(db);
+    let entries = create_nodes(
+        db,
+        LABEL,
+        (0..removed + SURVIVORS).map(|position| data.value(position)),
+    );
+    db.flush_for_test().unwrap();
+    let (gone, survivors) = entries.split_at(removed as usize);
+    let (value, node) = survivors[0];
+
+    let write = db.begin_write().unwrap();
+    let all = counted(|| {
+        for (position, &(_, node)) in (0..).zip(gone) {
+            change.apply(&write, data, position, node);
+        }
+    });
+    let read = counted(|| {
+        let (from, to) = (index.key(value, 0), index.key(value, u64::MAX));
+        let view = write.local_read();
+        let found = view
+            .prop_index_cursor(
+                Bound::Included(from.as_slice()),
+                Bound::Included(to.as_slice()),
+                None,
+            )
+            .unwrap()
+            .map(Result::unwrap)
+            .next();
+        assert_eq!(found, Some(node));
+    });
+    let one = counted(|| write.delete_node(NodeId(node)).unwrap());
+    // Nothing is committed, so the engine holds no removal yet.
+    assert_eq!(removals_held(&store), (0, 0));
+    write.commit().unwrap();
+
+    let mut model = Model(survivors[1..].iter().copied().collect());
+    if matches!(change, Change::Update) {
+        for (position, &(_, node)) in (0..).zip(gone) {
+            model.0.insert((TOP + data.value(position), node));
+        }
+    }
+    model.check(db, index);
+
+    for (name, (deletes, comparisons), per) in [
+        ("all of them", all, removed as u64),
+        ("equality read after them", read, 1),
+        ("one more delete", one, 1),
+    ] {
+        println!(
+            "{:<52} removed={removed:<5} removed_skipped={deletes}/{per} \
+             UserKeyComparisonCount={comparisons}/{per}",
+            format!("pending {change:?} {data:?}, {name}")
+        );
+    }
+    all.1 as f64 / removed as f64
+}
+
+/// A maintenance compaction that rewrites the removals with the entries under them clears them,
+/// flushed or not, and reads step over none.
+#[test]
+fn maintenance_clears_removed_entries() {
+    for held in Held::ALL {
+        let (store, index, model, _) =
+            removed_in_front(Store::new(), held, Data::Hundred, SIZES[0]);
+        let (_, before, _) = skipped(|| index.read(store.db()));
+        assert!(before >= SIZES[0] as u64, "{before}");
+
+        store.db().maintain().unwrap();
+
+        assert_eq!(removals_held(&store), (0, 0), "{held:?}");
+        let (found, after, _) = skipped(|| index.read(store.db()));
+        assert_eq!((found, after), (SURVIVORS as usize, 0), "{held:?}");
+        model.check(store.db(), index);
+    }
+}
+
+/// Removals with no older table under them: the compaction moves their file to the bottom level
+/// without rewriting it, and the engine rewrites it once a later read has finished.
+#[test]
+fn removals_maintenance_only_moves_are_cleared_after_a_read() {
+    let store = Store::open(|path| Database::create(path));
+    let db = store.db();
+    let index = Index::create(db, LABEL);
+    index.finish_empty_build(db);
+    let entries = create_nodes(db, LABEL, 0..SIZES[0] + SURVIVORS);
+    delete_nodes(db, Data::AllDifferent, &entries[..SIZES[0] as usize]);
+    db.flush_for_test().unwrap();
+
+    db.maintain().unwrap();
+    db.settle_background_work_for_test().unwrap();
+    let (_, first, _) = skipped(|| index.read(db));
+    db.settle_background_work_for_test().unwrap();
+    let (_, second, _) = skipped(|| index.read(db));
+
+    assert_eq!((first, second), (SIZES[0] as u64, 0));
 }
 
 /// An index created later is filled, dropped and cleaned up: its removed entries follow the
@@ -866,7 +924,6 @@ fn highest_value_before_a_dropped_index() {
                 held,
                 removed,
                 per: 1,
-                verdict: Verdict::Reported,
             };
             let node = count(row("insert"), &store, later, |db| {
                 db.create_node(vec![LABEL], props(TOP)).unwrap()

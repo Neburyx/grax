@@ -2,7 +2,7 @@
 //!
 //! A size on disk says nothing about which family holds the space.
 //!
-//! This sums the engine's own per-family stored bytes over the eleven record, adjacency, index, and
+//! This sums the engine's own per-family stored bytes over the twelve record, adjacency, index, and
 //! counter families Grax measures (the dictionary, catalog and job families are excluded) alongside
 //! the logical per-component breakdown, so a layout change's space effect can be measured directly.
 #![forbid(unsafe_code)]

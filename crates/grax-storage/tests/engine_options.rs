@@ -53,7 +53,7 @@ const fn row(
     }
 }
 
-const EXPECTED: [Expected; 25] = [
+const EXPECTED: [Expected; 26] = [
     row("default", LZ4, "4096", NO_FILTER, "false"),
     row("meta", LZ4, "4096", BLOOM, "false"),
     row("nodes", ZSTD, "16384", BLOOM, "true"),
@@ -79,6 +79,7 @@ const EXPECTED: [Expected; 25] = [
     row("stat_index_entry_count", LZ4, "4096", BLOOM, "false"),
     row("stat_index_distinct_count", LZ4, "4096", BLOOM, "false"),
     row("index_jobs", LZ4, "4096", BLOOM, "false"),
+    row("stat_index_value_count", ZSTD, "4096", BLOOM, "false"),
 ];
 
 /// The settings of one section of the options file, by name.

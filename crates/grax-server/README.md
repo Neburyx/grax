@@ -15,7 +15,7 @@ JSON/protobuf parity guarantee.
 ## The `grax-server` binary
 
 The binary reads its configuration, validates it, opens or creates the database, reports on
-standard error, closes the database and exits. It does **not** serve yet.
+standard error, starts the service, shuts it down again and exits. It does **not** listen yet.
 
 ```sh
 grax-server [--config <file>] [--set <key>=<value>]...
@@ -47,32 +47,36 @@ close_time_limit_ms = 30000
 ```
 
 It exits with `0` when the configuration is valid and the database was opened or created and
-released, and with `2` when the configuration is refused. The gRPC address and the `shutdown.*`
-settings other than `shutdown.log_join_ms` and `shutdown.runtime_teardown_ms` are so far only
-validated and reported. A database path that
+released, and with `2` when the configuration is refused. The gRPC address and
+`shutdown.transport_join_ms` are so far only validated and reported. A database path that
 holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
 source data, as there is no migration tool.
 
-A valid configuration opens the database at `database.path`, or creates it where there is none, says
-which with `database=opened` or `database=created`, and closes it again. A database that cannot be
-opened or created exits with `3`, or with `4` when the refusal is a resource limit or the memory
-settings. The line of a refusal names what was detected where that is known: the engine, the layout
-finding, and in `detected_schema` the schema number the store holds. A database that another process
-or handle holds also exits with `3`, with `detail=lock_conflict`; its holder is not disturbed.
-While another process is still creating a database, the refusal can name another detail; the start
-can be tried again. It
-exits with `7` when the close does not release the database, and also when settling the scheduler
-panicked before it succeeded or the scheduler had itself panicked, even though the database was then
-released. If the scheduler cannot be started, or a line of the report cannot be written, it also
-exits with `4`, and after a panic during the start with `6`; a failure while a refusal is being
-reported keeps the refusal's number. Once the database is open the server installs its log, on the
-stream `logging.destination` names, and closes it before the database, waiting at most
-`shutdown.log_join_ms`. The first line of the log is `event=identity`, with the engine's identity
-and a `run_id` of this run; it and a failure of the start after it are written whatever
-`logging.filter` says, in `logging.format`, and also to standard error when the log goes to standard
-output. A log that cannot be installed exits with `4`; a process takes one. The log reserves about
-64 MiB from the database's memory budget, so a very small memory setting now exits with `4`. A run
-that would otherwise succeed exits with `7` if its log did not close cleanly and in time.
+A valid configuration opens the database at `database.path`, or creates it where there is none,
+says which with `database=opened` or `database=created`, and starts the service over it, which it
+shuts down at once, closing the database. A database that cannot be opened or created exits with
+`3`, or with `4` when the refusal is a resource limit or the memory settings. The line of a refusal
+names what was detected where that is known: the engine, the layout finding, and in
+`detected_schema` the schema number the store holds. A database that another process or handle
+holds also exits with `3`, with `detail=lock_conflict`; its holder is not disturbed. While another
+process is still creating a database, the refusal can name another detail; the start can be tried
+again. It exits with `7` when the shutdown has a failed step, when it does not release the
+database, and when accepted writes, the scheduler or the writer were unfinished at its end: it then
+waits for them without limit, writing `event=waiting detail=unfinished_work`, and closes nothing
+before they are done. If the service cannot be started, or a line of the report cannot be written,
+it exits with `4`, and after a panic with `6`; a failure while a refusal is being reported keeps
+the refusal's number. A service that was started is shut down after any failure, and the server
+does not exit before it has that shutdown's report. If the shutdown's coordinator panics twice, the
+server can exit with `7` without closing the logs or the database, saying so on standard error;
+committed data is kept, and log lines still queued can be lost. Once the database is open the
+server installs its log, on the stream `logging.destination` names, and the service's shutdown
+closes it before the database, waiting at most `shutdown.log_join_ms`. The first line of the log is
+`event=identity`, with the engine's identity and a `run_id` of this run; it and a failure of the
+start after it are written whatever `logging.filter` says, in `logging.format`, and also to
+standard error when the log goes to standard output. A log that cannot be installed exits with `4`;
+a process takes one. The log reserves about 64 MiB from the database's memory budget, so a very
+small memory setting now exits with `4`. A run that would otherwise succeed exits with `7` if its
+log did not close cleanly and in time.
 Diagnostics name keys, error kinds, what was detected of a refused database and, for a panic, the
 code location, never your configuration values or paths,
 stored data or panic messages. The same entry point is available as `grax_server::run_host`. It

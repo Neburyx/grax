@@ -38,7 +38,7 @@ fn run_serving(
     .unwrap();
     let error = Captured::default();
     let mut input = input(&fixture.root, &["--config", "grax.toml"], &error);
-    input.probes.serving = Some(Box::pin(serving));
+    input.probes.serving = Some(Box::new(move |_| Box::pin(serving)));
     let run = run_host(input);
     (run, error.lines())
 }
@@ -128,7 +128,7 @@ fn panicking_future() {
     let (run, lines) = run_serving("future-panic", async { panic!("{SECRET}") });
     assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{lines:?}");
     assert!(released(run.close_status()), "{lines:?}");
-    let said = "event=failed exit=task_panicked detail=startup location=serve_tests.rs:";
+    let said = "event=failed exit=task_panicked detail=serving location=serve_tests.rs:";
     assert!(lines.iter().any(|line| line.starts_with(said)), "{lines:?}");
 }
 

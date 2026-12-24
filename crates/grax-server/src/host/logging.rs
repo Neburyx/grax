@@ -16,6 +16,7 @@ use super::{ride_out, ExitClass, Failure};
 use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::host_log::{HostLog, HostLogWriter, LogCloser, LogOutcome};
 use crate::panic_hook::ExecutionUnitPanicGuard;
+use crate::ExecutionService;
 
 /// One of the host's streams, shared between its diagnostics and the log writer. The lock is held
 /// for one line or one call of the log at a time.
@@ -128,6 +129,16 @@ pub(super) struct Logging {
 }
 
 impl Logging {
+    /// Give the log to `service`, whose shutdown then closes it. It comes back if the service
+    /// does not take it, which one started hosted and not yet shut down always does.
+    pub(super) fn hand_over(self, service: &ExecutionService) -> Option<Self> {
+        let Self { log, limit } = self;
+        service
+            .adopt_host_log(log)
+            .err()
+            .map(|log| Self { log, limit })
+    }
+
     /// Write what is queued and stop the log, waiting at most the configured time.
     pub(super) fn close(mut self) -> LogOutcome {
         self.log.close(self.limit)

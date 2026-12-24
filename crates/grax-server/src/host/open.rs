@@ -31,6 +31,19 @@ pub(super) struct Holder {
 }
 
 impl Holder {
+    /// The facade, once it is built.
+    pub(super) fn facade(&self) -> Option<Database> {
+        match &self.database.as_ref()?.0 {
+            RetainedDatabase::Facade(database) => Some(database.clone()),
+            RetainedDatabase::Storage(_) => None,
+        }
+    }
+
+    /// Drop what is held, unclosed: something else now closes the database.
+    pub(super) fn let_go(&mut self) {
+        self.database = None;
+    }
+
     /// The governor of the database, once the facade is built over it.
     pub(super) fn governor(&self) -> Option<MemoryGovernor> {
         match &self.database.as_ref()?.0 {
@@ -117,7 +130,7 @@ fn create_new(path: &Path, probes: &Probes) -> Result<Storage, Failure> {
 }
 
 /// The variant's name alone: whatever it carries, a path or engine text included, is left out.
-fn variant(value: &impl fmt::Debug) -> String {
+pub(super) fn variant(value: &impl fmt::Debug) -> String {
     format!("{value:?}")
         .chars()
         .take_while(char::is_ascii_alphanumeric)
@@ -287,18 +300,7 @@ impl Release {
 
     /// The one line that says what became of the database.
     fn line(&self) -> String {
-        let (status, overran) = match self.closed.status {
-            ReleaseStatus::Released { overran } => ("released", overran),
-            ReleaseStatus::Refused => ("refused", false),
-            ReleaseStatus::NotCompleted => ("not_completed", false),
-        };
-        let mut line = format!("event=database_close status={status}");
-        if let Some(detail) = self.closed.detail {
-            line = format!("{line} close={}", variant(&detail));
-        }
-        if overran {
-            line.push_str(" overran=true");
-        }
+        let mut line = close_line(self.closed.status, self.closed.detail);
         if self.settlement_retried {
             line.push_str(" settlement=recovered");
         }
@@ -307,6 +309,23 @@ impl Release {
         }
         line
     }
+}
+
+/// What became of the database, as far as its close says it.
+pub(super) fn close_line(status: ReleaseStatus, detail: Option<CloseDetail>) -> String {
+    let (status, overran) = match status {
+        ReleaseStatus::Released { overran } => ("released", overran),
+        ReleaseStatus::Refused => ("refused", false),
+        ReleaseStatus::NotCompleted => ("not_completed", false),
+    };
+    let mut line = format!("event=database_close status={status}");
+    if let Some(detail) = detail {
+        line = format!("{line} close={}", variant(&detail));
+    }
+    if overran {
+        line.push_str(" overran=true");
+    }
+    line
 }
 
 /// What settling the scheduler took and found.

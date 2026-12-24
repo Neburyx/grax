@@ -65,7 +65,6 @@ fn contained_poll<F: Future>(
 /// wait has no bound: nothing may be closed, and the process may not end, while that work is left.
 ///
 /// Call it only once the shutdown has published its report: before that it answers `NotDue` too.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) async fn wait_for_late_close(
     service: &Arc<ExecutionService>,
     diagnostics: &mut Diagnostics,

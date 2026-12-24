@@ -69,7 +69,7 @@ impl Fixture {
         Self { root, cleanup }
     }
 
-    fn database(&self) -> PathBuf {
+    pub(super) fn database(&self) -> PathBuf {
         self.root.join("grax.db")
     }
 }
@@ -206,6 +206,7 @@ fn unconfirmed_settlement() {
     let released = Arc::new(AtomicBool::new(false));
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let mut input = input(&fixture.root, &[], &error);
+    input.probes.no_service = true;
     let (held, seen) = (released.clone(), attempts.clone());
     input.probes.settlement = Some(Box::new(move || {
         seen.lock().unwrap().push(Instant::now());
@@ -274,6 +275,7 @@ fn panic_around_the_close() {
     let fixture = Fixture::new("around-close");
     let error = Captured::default();
     let mut input = input(&fixture.root, &[], &error);
+    input.probes.no_service = true;
     input.probes.close = Some(Box::new(|_| panic!("{SECRET}")));
     let mut run = run_host(input);
     assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
@@ -324,6 +326,7 @@ fn configured_time_limit(cases: &mut Cases) {
         }
         let error = Captured::default();
         let mut input = input(&fixture.root, arguments, &error);
+        input.probes.no_service = true;
         let given = Arc::new(Mutex::new(None));
         let seen = given.clone();
         input.probes.close = Some(Box::new(move |limits: &mut CloseLimits| {
@@ -369,6 +372,7 @@ fn log_close_order(cases: &mut Cases) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
+        input.probes.no_service = true;
         input.error = Box::new(Ordered {
             captured: error.clone(),
             events: events.clone(),
@@ -690,6 +694,7 @@ fn held_facade_clone(cases: &mut Cases) {
         let fixture = prepared("held-facade", existing);
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
+        input.probes.no_service = true;
         let clone = Arc::new(Mutex::new(None::<Database>));
         let taken = clone.clone();
         input.probes.after_construction = Some(Box::new(move |database: &Database| {
@@ -730,6 +735,7 @@ fn held_storage_clone(cases: &mut Cases) {
         let fixture = prepared("held-storage", existing);
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
+        input.probes.no_service = true;
         let clone = Arc::new(Mutex::new(None::<Storage>));
         let taken = clone.clone();
         input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
@@ -793,6 +799,7 @@ fn close_faults(cases: &mut Cases) {
         let fixture = prepared("close-fault", false);
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
+        input.probes.no_service = true;
         let plan = FaultPlan::new();
         match fault {
             CloseFault::SyncFails => plan.arm_close_sync_failure(),
@@ -866,6 +873,7 @@ fn worker_panic(existing: bool, sync_fails: bool) {
     let fixture = prepared("worker-panic", existing);
     let error = Captured::default();
     let mut input = input(&fixture.root, &[], &error);
+    input.probes.no_service = true;
     let plan = FaultPlan::new();
     input.probes.fault_plan = Some(plan.clone());
     let (notify, panicking) = mpsc::channel();
@@ -955,6 +963,7 @@ fn unconfirmed_notice_fails(cases: &mut Cases) {
         let fixture = Fixture::new("notice");
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
+        input.probes.no_service = true;
         input.error = Box::new(LineFails {
             captured: error.clone(),
             line: "event=settlement",

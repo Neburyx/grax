@@ -1,17 +1,19 @@
-//! The RocksDB fault decorator: an armed [`FaultPlan`] is consulted at three kinds of place. A create
-//! step either fails the create there or, armed as an abort, publishes a marker beside the target
-//! and ends the process. Before the leaf is reserved nothing exists to clean up. After it is
+//! The RocksDB fault decorator: an armed [`FaultPlan`] is consulted at three kinds of place. A
+//! create step either fails the create there or, armed as an abort, publishes a marker beside the
+//! target and ends the process. Before the leaf is reserved nothing exists to clean up. After it is
 //! reserved the failure takes the ordinary cleanup of the reservation. After the engine has created
-//! the store, and after the initialization commit is durable, the failure leaves what is on disk: an
-//! unfinished store in the first case, a complete one in the second. At the commit boundary, after
-//! every write of the commit is pending and before the engine commit, a refusal applies nothing and
-//! a panic unwinds through Grax's own frames only. One fault sits after the engine commit of a write
-//! session: the commit has applied and the call reports a failure. It models "applied, then reported
-//! as failed" and nothing else; a partial sync or a partly applied batch is not modeled. A maintenance run parks at an armed hold once its lane is held, once reads are
-//! closed, inside its run and just after its write lane is released, and the figures of its report
-//! answer from armed values where a test set them, and the result of a flush or compaction step is
-//! replaced by an armed failure, and a run's limit can be armed to run out right after a step
-//! passed its check. Every item is test or fault-injection surface.
+//! the store, and after the initialization commit is durable, the failure leaves what is on disk:
+//! an unfinished store in the first case, a complete one in the second. At the commit boundary,
+//! after every write of the commit is pending and before the engine commit, a refusal applies
+//! nothing and a panic unwinds through Grax's own frames only. One fault sits after the engine
+//! commit of a write session: the commit has applied and the call reports a failure. It models
+//! "applied, then reported as failed" and nothing else; a partial sync or a partly applied batch is
+//! not modeled. A maintenance run parks at an armed hold once its lane is held, once reads are
+//! closed, inside its run, between a family's flush and its compaction and just after its write
+//! lane is released, and the figures of its report answer from armed values where a test set them,
+//! and the result of a flush or compaction step is replaced by an armed failure, and a run can be
+//! armed to stop right after a step passed its check, by cancelling its token or, without one, by
+//! spending its limit. Every item is test or fault-injection surface.
 
 #[cfg(any(test, feature = "fault-injection"))]
 use rocksdb::{ErrorKind, FlushOptions};

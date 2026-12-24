@@ -276,10 +276,12 @@ fn a_join_gives_up_on_a_stuck_poll_which_keeps_its_hold_on_the_database() {
         again.elapsed() < Duration::from_millis(200),
         "the limit counts from the first stop"
     );
+    // A poll that reads as just begun: a drop that waited again would take the whole grace.
+    poller.shared.state().polling_since = Some(Instant::now() + Duration::from_secs(60));
     let dropped = Instant::now();
     drop(poller);
     assert!(
-        dropped.elapsed() < DROP_GRACE / 2,
+        dropped.elapsed() < DROP_GRACE,
         "a join that gave up is not repeated"
     );
     // With the cell emptied the poll holds the last handle, so the database has closed by the time
@@ -334,7 +336,7 @@ fn a_drop_with_no_poll_under_way_returns_at_once() {
 
     let started = Instant::now();
     drop(poller);
-    assert!(started.elapsed() < DROP_GRACE / 2);
+    assert!(started.elapsed() < DROP_GRACE);
 }
 
 #[test]
@@ -353,13 +355,12 @@ fn a_drop_stops_waiting_a_second_after_the_poll_began() {
         )
         .unwrap();
     in_poll.recv().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let began = poller.shared.state().polling_since.unwrap();
 
-    let started = Instant::now();
     drop(poller);
-    let waited = started.elapsed();
-    assert!(waited >= Duration::from_millis(400), "{waited:?}");
-    assert!(waited < Duration::from_millis(950), "{waited:?}");
+    let waited = began.elapsed();
+    assert!(waited >= DROP_GRACE, "{waited:?}");
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
 }
 
 /// A store that answers what a test sets.

@@ -3859,7 +3859,9 @@ pub(crate) mod phase5_tests {
     fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        Pin::new(fut).poll(&mut cx)
+        // Unconstrained: with the task's cooperative budget used up, a budgeted wait can report
+        // pending without completing, and the no-op waker never polls it again.
+        Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
     }
 
     /// A yielding bounded busy-wait (the condition is the proof of progress; the deadline only turns a

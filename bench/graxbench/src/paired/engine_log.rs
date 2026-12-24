@@ -134,13 +134,19 @@ pub fn files(store: &Path) -> io::Result<Files> {
 /// Bytes of tables flushed, flushed at the open from the write-ahead log, and compacted.
 pub type Written = [u64; 3];
 
-/// What the tables the one open of the store since `before` wrote, and of those the tables
-/// finished from `mark` on.
-pub fn written(store: &Path, before: &Files, mark: u64) -> Result<(Written, Written), String> {
+/// Refuses a store whose log is not that of the one open since `before`.
+pub fn one_open(store: &Path, before: &Files) -> Result<(), String> {
     let now = files(store).map_err(|error| error.to_string())?;
     if !now.current || now.old != before.old + usize::from(before.current) {
         return Err("the engine's log was rotated in the run, or there is none".into());
     }
+    Ok(())
+}
+
+/// What the tables the one open of the store since `before` wrote, and of those the tables
+/// finished from `mark` on.
+pub fn written(store: &Path, before: &Files, mark: u64) -> Result<(Written, Written), String> {
+    one_open(store, before)?;
     let log = fs::read(store.join("LOG")).map_err(|error| error.to_string())?;
     let (mut whole, mut later) = (Written::default(), Written::default());
     for table in tables(&String::from_utf8_lossy(&log))? {

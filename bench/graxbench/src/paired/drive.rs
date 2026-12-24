@@ -16,7 +16,7 @@ use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    disk, engine_log,
+    disk, engine_log, engine_records,
     gate::{Mode, Run},
     identity::Host,
     latency::Histogram,
@@ -587,6 +587,11 @@ pub fn drive(
     if let Some(to) = &run.supplied.record {
         publishable(path, Path::new(to))?;
     }
+    // To tell that the log read after the run is that of this open alone.
+    let logs_before = match &kept {
+        Some(_) => Some(engine_log::files(path)?),
+        None => None,
+    };
     let opening = Sources {
         clock: &mut *sources.clock,
         read: sources.read,
@@ -762,7 +767,15 @@ pub fn drive(
         figures.extend(clocks(written, [stopped, closing, closed])?);
     }
     ended()?;
+    if let Some(before) = &logs_before {
+        engine_log::one_open(path, before)?;
+    }
+    // The log is kept before it is read, so that a refused run leaves it to be looked at.
     let engine_log = kept.map(|file| engine_log::keep(path, file)).transpose()?;
+    let engine_records = match &logs_before {
+        Some(_) => Some(engine_records::read(path)?),
+        None => None,
+    };
 
     let database = arm::open(path, &cell.settings)?;
     let found = observed(&database, stream.nodes())?;
@@ -813,6 +826,7 @@ pub fn drive(
         byte_notes: (run_mode == RunMode::Measure).then(|| BYTE_NOTES.into()),
         quiescence: (run_mode == RunMode::Measure).then(|| arm::QUIESCENCE.into()),
         engine_log_sha256: engine_log,
+        engine_records,
         phases,
     };
     record.check()?;
@@ -831,6 +845,7 @@ pub(in crate::paired) mod tests {
 
     use super::{
         super::engine_log::{self, Origin},
+        super::engine_records::Cause,
         super::{
             gate::{Cell, Supplied},
             latency::COMMIT_FIGURES,
@@ -1301,6 +1316,111 @@ pub(in crate::paired) mod tests {
         assert!(refused.contains("not whole"), "{refused}");
         fs::remove_file(&log).unwrap();
         assert!(engine_log::reopened_clean(&path, 1).is_err());
+    }
+
+    /// Twelve edges applied to a loaded base: the engine's records hold those twelve, as `maintain`
+    /// flushed them or, without it, as the close did. `maintain` flushes `meta` by itself first,
+    /// as the open flushes its record.
+    #[test]
+    fn a_run_records_what_each_flush_held_and_how_every_family_was_set() {
+        // What the close flushed of `meta` in the run without `maintain`, which comes first.
+        let mut meta_rows = 0;
+        for maintain in [false, true] {
+            let mut cell = cell(false);
+            cell.phases = vec![apply(WritePath::Ordinary, 4, 23)];
+            if maintain {
+                cell.phases.push(Phase::Maintain {});
+            }
+            let expected = expected(&cell);
+            let scratch = Scratch::new(if maintain { "maintained" } else { "closed" });
+            let path = loaded(&scratch, &cell);
+            let mut clock = || Duration::ZERO;
+            let record = measure(&path, &cell, &expected, &mut clock).unwrap();
+            // redb keeps no log.
+            if arm::ARM == "redb" {
+                assert_eq!(record.engine_records, None);
+                return;
+            }
+            let engine = record.engine_records.unwrap();
+            let of = |family: &str, cause| {
+                let found: Vec<_> = (engine.flushed.iter())
+                    .filter(|flushed| flushed.family == family && flushed.cause == cause)
+                    .map(|flushed| (&flushed.reason[..], flushed.tables, flushed.entries))
+                    .collect();
+                found
+            };
+            let edges = engine.flushed.iter().filter(|f| f.family == "edges");
+            let edges: Vec<_> = edges.collect();
+            let [held] = edges[..] else {
+                panic!("{edges:?}");
+            };
+            // A key is an edge's 8 bytes and the engine's own 8.
+            assert_eq!(held.raw_key_bytes, 12 * 16);
+            assert!(held.raw_value_bytes > 0);
+            if maintain {
+                assert_eq!(
+                    of("edges", Cause::Requested),
+                    [("Manual Compaction", 1, 12)]
+                );
+                // The open's one row and then everything the run wrote to `meta`.
+                assert_eq!(
+                    of("meta", Cause::Requested),
+                    [("Manual Flush", 2, 1 + meta_rows)]
+                );
+                assert_eq!(of("meta", Cause::Close), []);
+            } else {
+                assert_eq!(of("edges", Cause::Close), [("Manual Flush", 1, 12)]);
+                assert_eq!(of("meta", Cause::Requested), [("Manual Flush", 1, 1)]);
+                let [("Manual Flush", 1, rows)] = of("meta", Cause::Close)[..] else {
+                    panic!("{:?}", of("meta", Cause::Close));
+                };
+                assert!(rows > 1);
+                meta_rows = rows;
+                assert_eq!(engine.flush_jobs[&Cause::Close], 1);
+            }
+            assert_eq!(engine.families.len(), 26);
+            for family in &engine.families {
+                assert_eq!(family.compaction_style, "kCompactionStyleLevel");
+                assert_eq!(family.prefix_extractor, "nullptr");
+                assert_eq!(family.compression, "kLZ4Compression");
+            }
+            let edges = engine.families.iter().find(|family| family.name == "edges");
+            let edges = edges.unwrap();
+            assert_eq!(edges.bottommost_compression, "kZSTD");
+            assert!(!edges.table_compressions.is_empty());
+            assert_eq!(engine.max_background_jobs, 2);
+        }
+    }
+
+    /// The log read is that of the run's one open: another open before it is read is refused.
+    #[test]
+    fn a_store_opened_again_before_its_log_is_read_is_refused() {
+        // redb keeps no log.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let cell = cell(false);
+        let scratch = Scratch::new("opened-again");
+        let path = loaded(&scratch, &cell);
+        let sources = Sources {
+            clock: &mut || Duration::ZERO,
+            read: &|_| Err(io::ErrorKind::NotFound.into()),
+        };
+        let asked = asked_at(&path, &cell);
+        let refused = drive(
+            &path,
+            &asked,
+            &expected(&cell),
+            &Mode::Check,
+            Context::default(),
+            sources,
+            &mut || {
+                drop(arm::open(&path, &cell.settings)?);
+                Ok(())
+            },
+        );
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("rotated"), "{refused}");
     }
 
     #[test]

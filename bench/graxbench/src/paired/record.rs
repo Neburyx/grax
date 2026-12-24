@@ -15,6 +15,7 @@ use super::{
     disk,
     drive::WritePath,
     engine_log,
+    engine_records::EngineRecords,
     identity::{is_sha256, Host},
     latency::COMMIT_FIGURES,
     lookup::Observation,
@@ -256,6 +257,9 @@ pub struct Record {
     pub quiescence: Option<String>,
     /// The hash of the kept copy of the engine's log, of an engine that has one.
     pub engine_log_sha256: Option<String>,
+    /// Read from the engine's own files of a run whose log is kept.
+    #[serde(default)]
+    pub engine_records: Option<EngineRecords>,
     pub phases: Vec<PhaseRecord>,
 }
 
@@ -397,6 +401,10 @@ impl Record {
             .ok_or("a cell that does not say whether it has disk waits")?;
         rules(&[
             (self.version == VERSION, "another schema version"),
+            (
+                self.engine_records.is_some() == self.engine_log_sha256.is_some(),
+                "what the engine recorded goes with its log, and only with it",
+            ),
             (
                 ["redb", "rocksdb"].contains(&self.build.engine.as_str()),
                 "no engine identity",
@@ -618,7 +626,7 @@ pub(in crate::paired) mod tests {
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 37] = [
+        let breaks: [Break; 38] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -651,6 +659,12 @@ pub(in crate::paired) mod tests {
             |r| r.commit_interval = None,
             |r| r.end_memory_at = None,
             |r| r.byte_window = None,
+            |r| {
+                r.engine_records = match r.engine_records {
+                    Some(_) => None,
+                    None => Some(EngineRecords::default()),
+                }
+            },
             |r| r.byte_notes = None,
             |r| r.quiescence = None,
             |r| r.runs = 0,

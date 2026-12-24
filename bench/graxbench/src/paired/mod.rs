@@ -11,6 +11,7 @@ use crate::arm;
 mod disk;
 mod drive;
 mod engine_log;
+mod engine_records;
 mod gate;
 mod identity;
 mod latency;

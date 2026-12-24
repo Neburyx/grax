@@ -20,6 +20,8 @@ mod observe;
 pub mod record;
 mod second;
 pub mod settings;
+#[cfg(test)]
+mod space;
 
 pub use drive::{drive, exchange, expect, load, verify, Context, Expected};
 #[cfg(test)]

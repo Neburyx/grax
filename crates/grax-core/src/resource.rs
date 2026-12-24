@@ -63,6 +63,25 @@ struct GovInner {
     cap: usize,
     used: AtomicUsize,
     per_owner: [AtomicUsize; N_OWNERS],
+    peak: AtomicUsize,
+    peak_per_owner: [AtomicUsize; N_OWNERS],
+}
+
+impl GovInner {
+    /// Books a grant already added to `used`, which reached `total` by it.
+    fn record_grant(&self, owner: MemoryOwner, bytes: usize, total: usize) {
+        self.peak.fetch_max(total, Ordering::AcqRel);
+        let i = owner.index();
+        let held = self.per_owner[i].fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.peak_per_owner[i].fetch_max(held, Ordering::AcqRel);
+    }
+
+    /// The owner's count goes down before the total, so the owners never add up to more than
+    /// `used` and no owner's peak can pass the cap.
+    fn release(&self, owner: MemoryOwner, bytes: usize) {
+        self.per_owner[owner.index()].fetch_sub(bytes, Ordering::AcqRel);
+        self.used.fetch_sub(bytes, Ordering::AcqRel);
+    }
 }
 
 /// A per-`Database` memory governor. Cloning shares the same ceiling (inject one clone into each
@@ -77,6 +96,8 @@ impl MemoryGovernor {
             cap: cap_bytes,
             used: AtomicUsize::new(0),
             per_owner: std::array::from_fn(|_| AtomicUsize::new(0)),
+            peak: AtomicUsize::new(0),
+            peak_per_owner: std::array::from_fn(|_| AtomicUsize::new(0)),
         }))
     }
 
@@ -105,6 +126,19 @@ impl MemoryGovernor {
         self.0.per_owner[owner.index()].load(Ordering::Acquire)
     }
 
+    /// The highest the charged total has reached since this governor was made, which can include
+    /// bytes a concurrent release had not finished returning. Releasing never lowers it.
+    pub fn peak(&self) -> usize {
+        self.0.peak.load(Ordering::Acquire)
+    }
+
+    /// The highest one owner's own count has reached since this governor was made. It is a
+    /// separate counter from the total, so it need not agree with [`Self::peak`] even when only
+    /// one owner is in use.
+    pub fn peak_by(&self, owner: MemoryOwner) -> usize {
+        self.0.peak_per_owner[owner.index()].load(Ordering::Acquire)
+    }
+
     /// Reserve `bytes`. On success returns an RAII [`Reservation`]; on failure the counters are
     /// left unchanged (checked arithmetic, atomic).
     pub fn try_reserve(
@@ -112,8 +146,8 @@ impl MemoryGovernor {
         owner: MemoryOwner,
         bytes: usize,
     ) -> Result<Reservation, ResourceLimit> {
-        self.raw_grow(owner, bytes)?;
-        self.0.per_owner[owner.index()].fetch_add(bytes, Ordering::AcqRel);
+        let total = self.raw_grow(owner, bytes)?;
+        self.0.record_grant(owner, bytes, total);
         Ok(Reservation {
             inner: self.0.clone(),
             owner,
@@ -122,7 +156,8 @@ impl MemoryGovernor {
     }
 
     /// CAS the global total up by `bytes`, refusing (unchanged) if it would exceed the cap.
-    fn raw_grow(&self, owner: MemoryOwner, bytes: usize) -> Result<(), ResourceLimit> {
+    /// Returns the total it reached.
+    fn raw_grow(&self, owner: MemoryOwner, bytes: usize) -> Result<usize, ResourceLimit> {
         let g = &self.0;
         let mut cur = g.used.load(Ordering::Acquire);
         loop {
@@ -139,7 +174,7 @@ impl MemoryGovernor {
                 .used
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(next),
                 Err(actual) => cur = actual,
             }
         }
@@ -169,7 +204,7 @@ impl Reservation {
     pub fn try_grow(&mut self, additional: usize) -> Result<(), ResourceLimit> {
         let g = &self.inner;
         let mut cur = g.used.load(Ordering::Acquire);
-        loop {
+        let total = loop {
             let next =
                 cur.checked_add(additional)
                     .filter(|n| *n <= g.cap)
@@ -183,11 +218,11 @@ impl Reservation {
                 .used
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => break,
+                Ok(_) => break next,
                 Err(actual) => cur = actual,
             }
-        }
-        g.per_owner[self.owner.index()].fetch_add(additional, Ordering::AcqRel);
+        };
+        g.record_grant(self.owner, additional, total);
         self.bytes += additional;
         Ok(())
     }
@@ -195,8 +230,7 @@ impl Reservation {
     /// Shrink this reservation by `bytes` (saturating at 0).
     pub fn shrink(&mut self, bytes: usize) {
         let drop_by = bytes.min(self.bytes);
-        self.inner.used.fetch_sub(drop_by, Ordering::AcqRel);
-        self.inner.per_owner[self.owner.index()].fetch_sub(drop_by, Ordering::AcqRel);
+        self.inner.release(self.owner, drop_by);
         self.bytes -= drop_by;
     }
 }
@@ -204,8 +238,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.inner.used.fetch_sub(self.bytes, Ordering::AcqRel);
-            self.inner.per_owner[self.owner.index()].fetch_sub(self.bytes, Ordering::AcqRel);
+            self.inner.release(self.owner, self.bytes);
         }
     }
 }
@@ -243,6 +276,61 @@ mod phase5_tests {
             g.in_use_by(MemoryOwner::Unwind),
             25,
             "Unwind's own byte accounting is independent of Query/Logging"
+        );
+    }
+
+    #[test]
+    fn peaks_follow_grants_and_survive_release() {
+        let g = MemoryGovernor::new(1000);
+        assert_eq!((g.peak(), g.peak_by(MemoryOwner::Query)), (0, 0));
+        let mut q = g.try_reserve(MemoryOwner::Query, 300).unwrap();
+        assert_eq!((g.peak(), g.peak_by(MemoryOwner::Query)), (300, 300));
+        q.try_grow(200).unwrap();
+        assert_eq!((g.peak(), g.peak_by(MemoryOwner::Query)), (500, 500));
+        q.shrink(400);
+        assert_eq!((g.peak(), g.peak_by(MemoryOwner::Query)), (500, 500));
+        drop(q);
+        assert_eq!((g.peak(), g.peak_by(MemoryOwner::Query)), (500, 500));
+
+        let _log = g.try_reserve(MemoryOwner::Logging, 100).unwrap();
+        assert_eq!((g.peak(), g.peak_by(MemoryOwner::Logging)), (500, 100));
+        let mut q = g.try_reserve(MemoryOwner::Query, 450).unwrap();
+        assert_eq!((g.peak(), g.peak_by(MemoryOwner::Query)), (550, 500));
+        assert!(q.try_grow(451).is_err());
+        assert!(g.try_reserve(MemoryOwner::Unwind, 451).is_err());
+        assert_eq!(g.peak(), 550);
+        assert_eq!(g.peak_by(MemoryOwner::Query), 500);
+        assert_eq!(g.peak_by(MemoryOwner::Unwind), 0);
+    }
+
+    #[test]
+    fn concurrent_peaks_stay_within_cap_and_cover_each_holding() {
+        use std::thread;
+        const OWNER: MemoryOwner = MemoryOwner::Query;
+        let g = MemoryGovernor::new(300);
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let g = g.clone();
+                thread::spawn(move || {
+                    for _ in 0..100_000 {
+                        if let Ok(mut r) = g.try_reserve(OWNER, 100) {
+                            let _ = r.try_grow(100);
+                            assert!(g.peak() >= r.bytes());
+                            assert!(g.peak_by(OWNER) >= r.bytes());
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(g.in_use(), 0);
+        assert!(g.peak() <= g.cap(), "total peak {}", g.peak());
+        assert!(
+            g.peak_by(OWNER) <= g.cap(),
+            "owner peak {}",
+            g.peak_by(OWNER)
         );
     }
 

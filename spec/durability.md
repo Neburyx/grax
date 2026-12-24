@@ -248,8 +248,8 @@ reported open and refuses nothing; only backup's space preflight enforces.
   In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
   an earlier prefix).
 - **One job's own failure.** A segment of an index job that fails on that job's data (a row that
-  cannot be decoded, a missing row, node or job record, a damaged key, an entry count at its
-  maximum) commits nothing, and the scheduler goes on with the other jobs and with history pruning.
+  cannot be decoded, a missing row, node or job record, a damaged key, a damaged count of an indexed
+  value, an entry count at its maximum) commits nothing, and the scheduler goes on with the other jobs and with history pruning.
   The tick counts and backs off like a refused one. A resource refusal is noted and the rest of the
   work goes on; any other failure ends the tick, a corruption reported by the engine included.
   `IndexScheduler::failures` lists at most sixteen failing or

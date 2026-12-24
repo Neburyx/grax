@@ -6245,7 +6245,7 @@ fn batch_value_row(tables: &impl MutationBatch, key: &[u8]) -> Result<ValueRow, 
 
 fn damaged_value_count(index_id: u32, generation: u32) -> StorageError {
     StorageError::Corrupt(format!(
-        "stat_index_value_count is missing or damaged in index {index_id}, generation {generation}"
+        "{DAMAGED_VALUE_COUNT}index {index_id}, generation {generation}"
     ))
 }
 
@@ -6611,6 +6611,8 @@ fn batch_apply_set_label(
 const CATALOG_ROW_MISSING: &str = "index_catalog missing a row for ";
 const LABEL_INDEX_KEY_LEN: &str = "label_index key not 12 bytes";
 const PROP_INDEX_KEY_SHORT: &str = "property-index key shorter than its fixed parts";
+/// A value count of one generation that cannot be used.
+const DAMAGED_VALUE_COUNT: &str = "stat_index_value_count is missing or damaged in ";
 /// Names the per-generation entry counter, whose overflow is one job's.
 const INDEX_COUNT_STAT: &str = "stat_index_count";
 
@@ -6626,6 +6628,7 @@ pub(crate) fn is_job_error(error: &StorageError) -> bool {
         | StorageError::IndexJobNotFound { .. } => true,
         StorageError::Corrupt(text) => {
             text.starts_with(CATALOG_ROW_MISSING)
+                || text.starts_with(DAMAGED_VALUE_COUNT)
                 || text == LABEL_INDEX_KEY_LEN
                 || text == PROP_INDEX_KEY_SHORT
         }

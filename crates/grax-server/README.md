@@ -3,9 +3,10 @@
 `grax-server` runs the P5 HTTP and gRPC surfaces over the in-process [`grax`](../grax/README.md)
 facade. One `Arc<ExecutionService>` is shared by both transports; every read runs on a
 semaphore-bounded `spawn_blocking` executor, and every write runs on one dedicated writer thread
-(a single writer lane over a bounded FIFO submission queue). `grax-server` owns no runtime of its
-own — `serve_http`/`serve_grpc` drive their listeners on the **caller's** current-thread `tokio`
-runtime, and the read executor uses `spawn_blocking` on that same runtime.
+(a single writer lane over a bounded FIFO submission queue). The service and its listeners own no
+runtime: `serve_http`/`serve_grpc` drive their listeners on the **caller's** current-thread `tokio`
+runtime, and the read executor uses `spawn_blocking` on that same runtime. Only the host entry,
+`run_host`, builds one.
 
 See [the wire format specification](../../spec/wire-format.md) for the normative JSON/protobuf
 contract both transports speak, including the transport-neutral consumer seam and the logical
@@ -14,7 +15,9 @@ JSON/protobuf parity guarantee.
 ## The `grax-server` binary
 
 The binary reads its configuration, validates it, opens or creates the database, reports on
-standard error, closes the database and exits. It does **not** serve yet.
+standard error, starts the service and serves it over HTTP on `server.listen` and over gRPC on
+`server.grpc_listen` until SIGINT or SIGTERM, then shuts it down and exits. It is not ready for
+production use.
 
 ```sh
 grax-server [--config <file>] [--set <key>=<value>]...
@@ -31,7 +34,12 @@ The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`,
 The command line overrides the environment, which overrides the file.
 
 `storage.close_time_limit_ms`, how long a database close may take before it is refused, is set in
-the configuration file only: 30000 by default, from 1000 to 3600000.
+the configuration file only: 30000 by default, from 1000 to 3600000. A close first writes the data
+still held in memory to the database's table files, so it takes longer the more unsaved data there
+is. If the time runs out, the close is reported as not completed and no commit is lost. The process
+exit that follows can still wait for a disk operation that is stuck; no commit is at risk and the
+process may be killed. A process blocked in an uninterruptible disk call ends only when that call returns, even with
+`kill -9`.
 
 ```toml
 config_version = 1
@@ -41,32 +49,55 @@ close_time_limit_ms = 30000
 ```
 
 It exits with `0` when the configuration is valid and the database was opened or created and
-released, and with `2` when the configuration is refused. The gRPC address and the `shutdown.*`
-settings are so far only validated and reported. A database path that
-holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
-source data, as there is no migration tool.
+released, and with `2` when the configuration is refused. A database path that holds a redb file
+exits with `3`, naming it and leaving it untouched: rebuild the database from its source data, as
+there is no migration tool.
 
-A valid configuration opens the database at `database.path`, or creates it where there is none, says
-which with `database=opened` or `database=created`, and closes it again. A database that cannot be
-opened or created exits with `3`, or with `4` when the refusal is a resource limit or the memory
-settings. The line of a refusal names what was detected where that is known: the engine, the layout
-finding, and in `detected_schema` the schema number the store holds. A database that another process
-or handle holds also exits with `3`, with `detail=lock_conflict`; its holder is not disturbed.
-While another process is still creating a database, the refusal can name another detail; the start
-can be tried again. It
-exits with `7` when the close does not release the database, and also when settling the scheduler
-panicked before it succeeded or the scheduler had itself panicked, even though the database was then
-released. If the scheduler cannot be started, or a line of the report cannot be written, it also
-exits with `4`, and after a panic during the start with `6`; a failure while a refusal is being
-reported keeps the refusal's number. Diagnostics name keys, error kinds, what was detected of a
-refused database and, for a panic, the code location, never your configuration values or paths,
-stored data or panic messages. The same entry point is available as `grax_server::run_host`; its
-first call installs the process panic hook the server uses, which keeps the message of a panic it
-contains off standard error. It does the same for a panic on an index scheduler's thread, of any
-database in the process, writing only the thread and the code location, and passes every other panic
-on. So once the hook is installed, by this entry or by starting a service, a scheduler panic does
-not reach a panic hook your program installed earlier; one before the installation still does. A
-process that replaces that hook afterwards loses the protection in later runs.
+A valid configuration opens the database at `database.path`, or creates it where there is none,
+says which with `database=opened` or `database=created`, starts the service over it and listens,
+HTTP first. For each it writes `event=listening`, with the protocol, the address and the real port,
+to the log and to standard error. An address that cannot be bound exits with `5`. A signal stops
+it; a second one changes nothing and is said once. The shutdown waits for requests still being
+served at most `shutdown.transport_join_ms`, and one that outlasts it makes the exit `7`. Each step
+of the shutdown and how each listener ended are then written to standard error. If the thread that
+reads the signals panics, later signals are swallowed without a word, and the process must then be
+killed. A database that cannot be opened or created exits with `3`, or with `4` when the refusal is
+a resource limit or the memory settings. The line of a refusal names what was detected where that
+is known: the engine, the layout finding, and in `detected_schema` the schema number the store
+holds. A database that another process or handle holds also exits with `3`, with
+`detail=lock_conflict`; its holder is not disturbed. While another process is still creating a
+database, the refusal can name another detail; the start can be tried again. It exits with `7` when
+the shutdown has a failed step, when it does not release the database, and when accepted writes,
+the scheduler or the writer were unfinished at its end: it then waits for them without limit,
+writing `event=waiting detail=unfinished_work`, and closes nothing before they are done. If the
+service cannot be started, or a line of the report cannot be written, it exits with `4`, and after
+a panic with `6`; a failure while a refusal is being reported keeps the refusal's number. A service
+that was started is shut down after any failure, and the server does not exit before it has that
+shutdown's report. If the shutdown's coordinator panics twice, the server can exit with `7` without
+closing the logs or the database, saying so on standard error; committed data is kept, and log
+lines still queued can be lost. Once the database is open the server installs its log, on the
+stream `logging.destination` names, and the service's shutdown closes it before the database,
+waiting at most `shutdown.log_join_ms`. The first line of the log is `event=identity`, with the
+engine's identity and a `run_id` of this run; it and a failure of the start after it are written
+whatever `logging.filter` says, in `logging.format`, and also to standard error when the log goes
+to standard output. A log that cannot be installed exits with `4`; a process takes one. The log
+reserves about 64 MiB from the database's memory budget, so a very small memory setting now exits
+with `4`. A run that would otherwise succeed exits with `7` if its log did not close cleanly and in
+time. Diagnostics name keys, error kinds, what was detected of a refused database and, for a panic,
+the code location, never your configuration values or paths, apart from the addresses it listens
+on, stored data or panic messages. A listener that stops serving by itself is not restarted: the
+server keeps waiting for a stop, and then exits with `7`. The same entry point is available as
+`grax_server::run_host`, which runs until the `HostStop` given with `with_stop` is raised. It
+builds a runtime of its own, so do not call it from inside one, and ends that runtime once the
+service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work still running on its
+threads. Its first call installs the process panic hook the server uses, which keeps the message of
+a panic it contains off standard error. Once the hook is installed, by this entry or by starting a
+service, a panic on a thread whose name starts with `grax-` (reserved for Grax), or on the calling
+thread during `run_host`, writes only the thread and the code location to standard error and does
+not reach a panic hook your program installed earlier. Other threads are unaffected, and a runtime
+you build is yours. A process that replaces the hook afterwards loses the protection. While a call
+into the storage engine is stuck, neither the exit number nor a limit on how long the exit takes is
+guaranteed yet.
 
 ## Constructing a service
 
@@ -129,8 +160,8 @@ convenience `router` wrapper) build the complete route surface:
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
 
-`serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — this crate
-starts no runtime of its own. `HttpConfig` controls binding:
+`serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — these
+functions start no runtime. `HttpConfig` controls binding:
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
@@ -165,7 +196,7 @@ actually passed to `serve_grpc`:
 | `Health` | unary | Service health/introspection |
 
 `serve_grpc`/`bind_grpc_listener` run on the **caller's** current-thread `tokio` runtime, exactly
-like HTTP — this crate starts no runtime of its own for either transport. `GrpcConfig` mirrors
+like HTTP — these functions start no runtime for either transport. `GrpcConfig` mirrors
 `HttpConfig`'s safety posture by design (D11):
 
 | Field | Type | Default | Meaning |
@@ -334,16 +365,19 @@ What a run that could not finish leaves:
 - **The database held elsewhere:** `release_status()` is `Refused`. Drop every other clone of the
   `Database` before shutting down.
 - **Durable work unfinished** (`durable_work_settled()` is `Some(false)`): no log is closed and the
-  database is not closed. `finish_durable_work()` retries the work, but closes and releases nothing.
+  database is not closed. `finish_durable_work()` retries the work, but closes and releases
+  nothing. `close_after_settlement()` finishes it and then closes the logs and the database; it
+  blocks, so call it off the async runtime. It can return `Unsettled` with nothing closed; call it
+  again later.
 - **A log that did not close in time:** `log_outcomes()` says so, and its closing goes on in the
   background.
 - **A listener still serving at the deadline:** it is reported as `TimedOut` and left to finish what
   it accepted, keeping its handle on the service.
 
 The report's `release_status()` says whether the database closed. Whatever the service did not
-release it holds until it is dropped. If the shutdown task itself fails, the error returns both
-listeners; calling `shutdown` on the service then runs the shutdown if it never started, and
-otherwise returns its report.
+release it holds until it is dropped, unless `close_after_settlement()` closes it. If the shutdown
+task itself fails, the error returns both listeners; calling `shutdown` on the service then runs
+the shutdown if it never started, and otherwise returns its report.
 
 ## Performance evidence
 

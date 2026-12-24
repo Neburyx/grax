@@ -294,6 +294,9 @@ pub(crate) trait DatabaseOwner: Sized {
     fn record_open(&self) -> Result<(), StorageError>;
     /// Syncs the write-ahead log to disk, so that every commit acknowledged so far is durable.
     fn sync_log(&self) -> Result<(), StorageError>;
+    /// Asks for one flush of every family that holds unflushed rows, as one atomic flush, without
+    /// waiting for it: [`wait_background`](Self::wait_background) does.
+    fn request_flush(&self) -> Result<(), StorageError>;
     /// Waits for the engine's outstanding flush and compaction jobs for at most `timeout_micros`,
     /// which is never zero. It starts no flush of its own.
     fn wait_background(&self, timeout_micros: u64) -> Result<(), WaitFailure>;

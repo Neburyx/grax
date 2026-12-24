@@ -1448,6 +1448,12 @@ impl Grax for GrpcAdapter {
         &self,
         request: Request<proto::AdminRequest>,
     ) -> Result<Response<proto::HealthResponse>, Status> {
+        #[cfg(test)]
+        assert!(
+            !crate::listener::PANIC_IN_GRPC_CONNECTION.load(std::sync::atomic::Ordering::SeqCst),
+            "{}",
+            crate::listener::MARKER
+        );
         let request_id = self.resolve_request_id(request.metadata());
         let start = Instant::now();
         let deadline = parse_deadline(request.metadata());
@@ -2117,6 +2123,15 @@ pub(crate) async fn spawn_grpc_listener(
 ) -> Result<GrpcListenerJoin, GrpcListenerError> {
     let (listener, addr) = bind_grpc_listener(&cfg).await?;
     let graceful = build_grpc_graceful(listener, service, cfg); // subscribe + adapter build run HERE, synchronously
+    #[cfg(test)]
+    let graceful = async move {
+        assert!(
+            !crate::listener::PANIC_IN_GRPC_LISTENER.load(std::sync::atomic::Ordering::SeqCst),
+            "{}",
+            crate::listener::MARKER
+        );
+        graceful.await
+    };
     let handle = tokio::spawn(crate::listener::logging_failure(graceful));
     Ok(GrpcListenerJoin { handle, addr })
 }

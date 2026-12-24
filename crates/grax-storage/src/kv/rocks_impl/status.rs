@@ -29,6 +29,8 @@ pub(super) enum Site<'a> {
     Flush,
     /// The wait for a maintenance pass's compaction.
     Compact,
+    /// The wait a close makes for flush and compaction jobs.
+    CloseWait,
     /// The native open that replays the write-ahead log, of the store at the path.
     OpenReplay(&'a Path),
     /// The native create of the store at the path.
@@ -58,6 +60,7 @@ impl<'a> Site<'a> {
             Site::LogSync => "storage log sync failed",
             Site::Flush => "storage flush failed",
             Site::Compact => "storage compaction failed",
+            Site::CloseWait => "storage flush or compaction failed",
             Site::OpenReplay(_) => "storage open failed",
             Site::Create(_) => "storage create failed",
             Site::Destroy(_) => "storage destroy failed",
@@ -93,6 +96,7 @@ impl<'a> Site<'a> {
             Site::LogSync => "engine-reported corruption at log sync",
             Site::Flush => "engine-reported corruption at flush",
             Site::Compact => "engine-reported corruption at compaction",
+            Site::CloseWait => "engine-reported corruption at flush or compaction",
             Site::OpenReplay(_) => {
                 "engine-reported corruption at open; keep a copy of the directory as it is, \
                  restore from a backup, do not delete files in it and do not run a repair tool"
@@ -105,11 +109,12 @@ impl<'a> Site<'a> {
         StorageError::Corrupt(text.to_owned())
     }
 
-    /// The operation named by a background failure, for the two sites that run one.
+    /// The operation named by a background failure, for the sites that run one.
     fn background_operation(self) -> Option<&'static str> {
         match self {
             Site::Flush => Some("flush"),
             Site::Compact => Some("compaction"),
+            Site::CloseWait => Some("flush or compaction"),
             Site::Commit
             | Site::InitCommit
             | Site::Write
@@ -139,6 +144,7 @@ impl<'a> Site<'a> {
             | Site::LogSync
             | Site::Flush
             | Site::Compact
+            | Site::CloseWait
             | Site::ManifestListing { .. }
             | Site::ReservedFamilies => None,
         }
@@ -260,7 +266,7 @@ mod tests {
     const SITES: [Site; 2] = [Site::Commit, Site::InitCommit];
     const STORE: &str = "/db";
 
-    fn every_site() -> [Site<'static>; 15] {
+    fn every_site() -> [Site<'static>; 16] {
         [
             Site::Commit,
             Site::InitCommit,
@@ -271,6 +277,7 @@ mod tests {
             Site::LogSync,
             Site::Flush,
             Site::Compact,
+            Site::CloseWait,
             Site::OpenReplay(Path::new(STORE)),
             Site::Create(Path::new(STORE)),
             Site::Destroy(Path::new(STORE)),
@@ -468,7 +475,7 @@ mod tests {
                 "IO error:  No space left on device",
             ] {
                 let generic = match site {
-                    Site::Flush | Site::Compact => "BackgroundFailure",
+                    Site::Flush | Site::Compact | Site::CloseWait => "BackgroundFailure",
                     Site::Commit
                     | Site::InitCommit
                     | Site::Write
@@ -527,6 +534,7 @@ mod tests {
             Site::LogSync,
             Site::Flush,
             Site::Compact,
+            Site::CloseWait,
         ]
         .into_iter()
         .chain(store_sites())
@@ -678,13 +686,17 @@ mod tests {
     fn every_kind_at_flush_and_compact() {
         assert_every_kind(
             &rows("BackgroundFailure", ("Corrupt", ErrorCode::Corruption)),
-            &[Site::Flush, Site::Compact],
+            &[Site::Flush, Site::Compact, Site::CloseWait],
         );
     }
 
     #[test]
     fn a_background_failure_names_its_operation_and_nothing_else() {
-        for (site, operation) in [(Site::Flush, "flush"), (Site::Compact, "compaction")] {
+        for (site, operation) in [
+            (Site::Flush, "flush"),
+            (Site::Compact, "compaction"),
+            (Site::CloseWait, "flush or compaction"),
+        ] {
             let error = classify(
                 &ErrorKind::IOError,
                 &format!("IO error: While open a file: {SENTINEL}"),

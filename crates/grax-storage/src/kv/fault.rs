@@ -54,11 +54,12 @@ pub enum FaultSite {
     Compaction,
 }
 
-/// Where a close can be made to panic: just before its log sync, or just before its wait for
-/// background work.
+/// Where a close can be made to panic: just before its log sync, its flush request, or its wait
+/// for background work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseFaultPoint {
     SyncLog,
+    FlushMemtables,
     WaitBackground,
 }
 
@@ -269,6 +270,7 @@ struct FaultState {
 #[derive(Debug, Default)]
 struct CloseFaults {
     sync_failure: bool,
+    flush_failure: bool,
     wait_status: Option<FaultStatusKind>,
     expiry: Option<crate::shutdown::CloseStep>,
     panic_at: Option<CloseFaultPoint>,
@@ -758,6 +760,11 @@ impl FaultPlan {
         self.state.close_faults.lock().unwrap().sync_failure = true;
     }
 
+    /// Arm one failure of the flush request of the next close. One-shot.
+    pub fn arm_close_flush_failure(&self) {
+        self.state.close_faults.lock().unwrap().flush_failure = true;
+    }
+
     /// Arm the wait for background work of the next close to end with an engine-shaped status of
     /// `kind`, which the backend maps as it maps a real one. One-shot; a later call replaces it.
     pub fn arm_close_wait_status(&self, kind: FaultStatusKind) {
@@ -778,6 +785,11 @@ impl FaultPlan {
     /// Consumed by the close's log sync: whether it fails now. `pub(crate)`.
     pub(crate) fn take_close_sync_failure(&self) -> bool {
         std::mem::take(&mut self.state.close_faults.lock().unwrap().sync_failure)
+    }
+
+    /// Consumed by the close's flush request: whether it fails now. `pub(crate)`.
+    pub(crate) fn take_close_flush_failure(&self) -> bool {
+        std::mem::take(&mut self.state.close_faults.lock().unwrap().flush_failure)
     }
 
     /// Consumed by the close's wait: the armed status, once. `pub(crate)`.

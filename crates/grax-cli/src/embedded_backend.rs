@@ -94,6 +94,36 @@ impl OpenedDatabase {
     pub(crate) fn visit<R>(&self, f: impl FnOnce(&EmbeddedBackend<'_>) -> R) -> R {
         f(&EmbeddedBackend::new(&self.0))
     }
+
+    /// Close the database, which writes what it holds in memory to its table files.
+    ///
+    /// The error holds the handle of a close that failed, and dropping it releases the database.
+    /// That drop waits for any engine job still running, so report the failure first.
+    pub(crate) fn close(self) -> Result<(), CloseFailure> {
+        self.0
+            .close_with(grax::CloseLimits::default())
+            .map(drop)
+            .map_err(|error| CloseFailure(Box::new(error)))
+    }
+}
+
+/// A close that did not happen. It holds the database's handle until it is dropped.
+pub(crate) struct CloseFailure(Box<grax::DatabaseCloseError>);
+
+impl CloseFailure {
+    pub(crate) fn ran_out_of_time(&self) -> bool {
+        matches!(
+            &*self.0,
+            grax::DatabaseCloseError::Storage(error)
+                if matches!(error.cause(), grax_storage::CloseCause::LimitSpent(_))
+        )
+    }
+}
+
+impl std::fmt::Display for CloseFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 /// Open `path` for `main.rs`'s own `PreparedTarget::Embedded` variant (Phase 6 Slice 5, sub-slice

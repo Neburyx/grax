@@ -112,6 +112,37 @@ fn stale_locations_are_not_reported() {
     assert!(contained(|| ()).is_ok());
 }
 
+fn unguarded_run() {
+    use crate::panic_hook::tests::{earlier_calls, install_over_counter, MARKER};
+
+    install_over_counter();
+    let mut input = HostInput::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        Box::new(io::sink()),
+        Box::new(io::sink()),
+    );
+    input.unguarded_probe = Some(|| panic!("{MARKER}"));
+    assert!(catch_unwind(panic::AssertUnwindSafe(|| run_host(input))).is_err());
+    assert_eq!(earlier_calls(), 0);
+    // The thread is the caller's again.
+    assert!(catch_unwind(|| panic!("elsewhere")).is_err());
+    assert_eq!(earlier_calls(), 1);
+}
+
+#[test]
+fn an_unguarded_panic_in_run_host_writes_no_message() {
+    use crate::panic_hook::tests::{assert_one_line, in_child};
+
+    if let Some(lines) = in_child(
+        "host::tests::an_unguarded_panic_in_run_host_writes_no_message",
+        unguarded_run,
+    ) {
+        assert_one_line(&lines, "host", "tests.rs");
+    }
+}
+
 #[test]
 fn a_printed_location_is_a_bounded_file_name_and_line() {
     for (location, printed) in [

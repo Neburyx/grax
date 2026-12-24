@@ -1,6 +1,9 @@
 //! A database that is held, by a handle in this process or by another process, is refused as a lock
 //! conflict, and its holder keeps it.
 
+#[path = "support/stop.rs"]
+mod stop;
+
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -11,6 +14,7 @@ use std::time::{Duration, Instant};
 use grax_server::{run_host, ExitClass, HostInput, HostRun};
 use grax_storage::{path_is_claimed_for_test, Database as Storage, StorageError};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use stop::StopAtListening;
 
 /// Set in the child that runs a test's body.
 const CHILD: &str = "GRAX_TEST_LOCK_CHILD";
@@ -150,13 +154,18 @@ impl Write for Captured {
 
 fn run(directory: &Path) -> (HostRun, String) {
     let error = Captured::default();
-    let run = run_host(HostInput::new(
-        Vec::new(),
+    let stop = grax_server::HostStop::new();
+    let input = HostInput::new(
+        stop::ANY_PORTS.map(Into::into).to_vec(),
         Vec::new(),
         Some(directory.to_path_buf()),
         Box::new(io::sink()),
-        Box::new(error.clone()),
-    ));
+        Box::new(StopAtListening {
+            stream: error.clone(),
+            stop: stop.clone(),
+        }),
+    );
+    let run = run_host(input.with_stop(stop));
     let text = String::from_utf8(error.0.lock().unwrap().clone()).unwrap();
     (run, text)
 }

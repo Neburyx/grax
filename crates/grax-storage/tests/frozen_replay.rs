@@ -607,6 +607,33 @@ fn every_case_passes_on_the_small_domain_and_removes_its_store() {
             log.ends_with("compared\nRESULT PASS\nstore removed\n"),
             "{log}"
         );
+        let edge_by_edge = case.regime == Regime::Server;
+        let (commits, smallest, largest, last) = if edge_by_edge {
+            (32, 9, 32, 9)
+        } else {
+            (2, 1, 1_000, 1)
+        };
+        let (_, _, graph) = REMAPPED_GRAPH_SHA256
+            .into_iter()
+            .find(|(payload, ..)| *payload == case.payload)
+            .unwrap();
+        for line in [
+            "bootstrap sequence 1\n".to_string(),
+            format!(
+                "observed commits {commits}, final sequence {}\n",
+                1 + commits
+            ),
+            format!("observed group smallest {smallest}, largest {largest}, last {last}\n"),
+            "observed grouping sha256 ".to_string(),
+            "derived, not read from the store: RunDenominators { input_edge_count: 1001, "
+                .to_string(),
+            format!("observed graph_sha256 {graph}, equal to the oracle's\n"),
+            "observed Bootstrap { node_count: 300, next_node_id: 300, node_table_bytes: 3000, \
+             metadata_bytes: 43 }\n"
+                .to_string(),
+        ] {
+            assert!(log.contains(&line), "{line} is not in {log}");
+        }
         assert!(!folders.stores.join(case.name).exists());
     }
 }
@@ -639,6 +666,29 @@ fn a_difference_keeps_the_store_and_copies_it_beside_the_log() {
         assert!(folders.stores.join(case.name).exists());
         // The copy is a whole store.
         Database::open(&copy).unwrap().close().unwrap();
+    }
+}
+
+#[test]
+fn a_difference_in_the_commits_does_not_stop_the_row_comparison() {
+    let case = frozen_replay_case::IMDB_EDGE_BY_EDGE;
+    let commits = "commit 1: expected 32 edges, observed 31";
+    for (plant, rows) in [
+        (Plant::WrongGroup, "the rows match"),
+        (
+            Plant::WrongGroupAndRecord,
+            "family edges, key 0000000000000003: ",
+        ),
+    ] {
+        let scratch = Scratch::new("group");
+        let result = run_case(REMAPPED_NODES, &case, &scratch.folders(), plant);
+        let found = format!("RESULT DIFFERENCE: {commits}; {rows}");
+        assert!(result.starts_with(&found), "{result}");
+        let log = scratch.log(&case);
+        assert!(
+            log.contains(&format!("grouping differs: {commits}\n")),
+            "{log}"
+        );
     }
 }
 

@@ -10,9 +10,10 @@ use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use grax_core::PropMap;
-use grax_storage::Database;
+use grax_storage::{CloseLimits, Database};
 use rocksdb_spike_workload::{bootstrap_summary, Manifest, PayloadKind, Regime};
 
 use crate::mapping::{self, Fault};
@@ -62,6 +63,10 @@ pub enum Plant {
     ChangedRecord,
     /// The process ends after the write.
     Abort,
+    /// The first commit is taken to have held one edge fewer than it did.
+    WrongGroup,
+    /// [`Plant::WrongGroup`] and [`Plant::ChangedRecord`] together.
+    WrongGroupAndRecord,
 }
 
 /// Where stores are built, and where logs and the copies of kept stores go. The logs belong on a
@@ -70,6 +75,10 @@ pub struct Folders {
     pub stores: PathBuf,
     pub logs: PathBuf,
 }
+
+/// A close flushes what is still in memory, which at the frozen domain can take longer than the
+/// default limit.
+const CLOSE_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// Held while a case has a store, so that the process never holds two.
 static ONE_STORE: Mutex<()> = Mutex::new(());
@@ -154,42 +163,90 @@ fn replay_into(
         None,
     )
     .map_err(Fault::Failed)?;
-    let commits = mapping::write_transactions(&db, &replay.transactions, case.payload)?;
+    let mut commits = mapping::write_transactions(&db, &replay.transactions, case.payload)?;
     log.line("written");
     if plant == Plant::Abort {
         std::process::abort();
     }
-    db.close().map_err(failed)?;
+    close(db)?;
     let db = Database::open(store)?;
     log.line("reopened");
+    log.line(&format!("bootstrap sequence {initial}"));
 
-    observe::grouping(&replay, node_count, None, &commits, db.commit_seq()?)
-        .map_err(Fault::Differs)?;
+    // A difference in the commits is kept, and the rows are compared all the same.
+    if matches!(plant, Plant::WrongGroup | Plant::WrongGroupAndRecord) {
+        commits[0].edges -= 1;
+    }
+    let grouped = observe::grouping(&replay, node_count, None, &commits, db.commit_seq()?);
+    match &grouped {
+        Ok(grouping) => {
+            let seen = &grouping.observed.identity;
+            log.line(&format!(
+                "observed commits {}, final sequence {}",
+                seen.observed_physical_commit_count, seen.final_commit_sequence
+            ));
+            log.line(&format!(
+                "observed group smallest {}, largest {}, last {}",
+                seen.smallest_group, seen.largest_group, seen.partial_tail_edges
+            ));
+            log.line(&format!(
+                "observed grouping sha256 {}",
+                seen.grouping_sha256
+            ));
+            log.line(&format!(
+                "derived, not read from the store: {:?}",
+                grouping.derived.0
+            ));
+        }
+        Err(found) => log.line(&format!("grouping differs: {found}")),
+    }
+
     let mut rows = db.store_rows_for_test()?;
-    if plant == Plant::ChangedRecord {
+    if matches!(plant, Plant::ChangedRecord | Plant::WrongGroupAndRecord) {
         for (family, rows) in &mut rows {
             if *family == "edges" {
                 rows[3].1[0] ^= 1;
             }
         }
     }
+    let expected = expected_bootstrap(node_count).map_err(Fault::Failed)?;
     let sequence = replay.report.physical_commits.final_commit_sequence;
+    let state = &replay.report.expected_graph_state;
     let mut observer =
         Observer::new(case.payload, node_count, &edges, sequence).map_err(Fault::Failed)?;
-    for (family, rows) in rows {
-        observer.family(family, rows).map_err(Fault::Differs)?;
-    }
-    let seen = observer
-        .finish(&replay.report.expected_graph_state)
-        .map_err(Fault::Differs)?;
-    let expected = expected_bootstrap(node_count).map_err(Fault::Failed)?;
-    if seen != expected {
-        return Err(Fault::Differs(format!(
-            "bootstrap: expected {expected:?}, observed {seen:?}"
-        )));
-    }
+    let compared = rows
+        .into_iter()
+        .try_for_each(|(family, rows)| observer.family(family, rows))
+        .and_then(|()| observer.finish(state))
+        .and_then(|seen| {
+            if seen == expected {
+                Ok(seen)
+            } else {
+                Err(format!(
+                    "bootstrap: expected {expected:?}, observed {seen:?}"
+                ))
+            }
+        });
+    let seen = match (grouped, compared) {
+        (Ok(_), Ok(seen)) => seen,
+        (Ok(_), Err(rows)) => return Err(Fault::Differs(rows)),
+        (Err(commits), Ok(_)) => return Err(Fault::Differs(format!("{commits}; the rows match"))),
+        (Err(commits), Err(rows)) => return Err(Fault::Differs(format!("{commits}; {rows}"))),
+    };
+    log.line(&format!(
+        "observed graph_sha256 {}, equal to the oracle's",
+        state.graph_sha256
+    ));
+    log.line(&format!("observed {seen:?}"));
     log.line("compared");
-    db.close().map_err(failed)?;
+    close(db)
+}
+
+fn close(db: Database) -> Result<(), Fault> {
+    db.close_with(CloseLimits {
+        time_limit: CLOSE_LIMIT,
+    })
+    .map_err(failed)?;
     Ok(())
 }
 

@@ -271,6 +271,7 @@ it('asks for every spec file to be listed, and for those that must be there', ()
     'hostile',
     'limits',
     'load',
+    'resend',
     'run',
     'shapes',
     'states',

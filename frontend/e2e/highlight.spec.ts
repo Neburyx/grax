@@ -1,6 +1,15 @@
 /** What the editor colours and marks, and what it does with the text. */
-import { expect } from '@playwright/test';
-import { copied, editor, paste, readable, STATEMENT, test } from './editor-page.ts';
+import { expect, type Page } from '@playwright/test';
+import {
+  clipboard,
+  copied,
+  editor,
+  lines,
+  paste,
+  readable,
+  STATEMENT,
+  test,
+} from './editor-page.ts';
 
 const KINDS = ['keyword', 'string', 'number', 'parameter'];
 
@@ -57,6 +66,85 @@ test('Enter only breaks the line, and undo and redo work', async ({ page, app: _
   await page.keyboard.down('Enter');
   await page.keyboard.up('Enter');
   expect(await copied(page)).toBe(`${typed}MATCH (n)\n\n`);
+});
+
+/** Where these characters of the first line are drawn: the left edge and the right. */
+const span = (page: Page, from: number, to: number) =>
+  page
+    .locator('.cm-line')
+    .first()
+    .evaluate(
+      (line, [start = 0, end = 0]) => {
+        const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+        const range = document.createRange();
+        for (let before = 0; walker.nextNode(); ) {
+          const { length } = walker.currentNode as Text;
+          if (start >= before && start < before + length)
+            range.setStart(walker.currentNode, start - before);
+          if (end > before && end <= before + length)
+            range.setEnd(walker.currentNode, end - before);
+          before += length;
+        }
+        const { left, right } = range.getBoundingClientRect();
+        return { left, right };
+      },
+      [from, to],
+    );
+
+test('a string that reads from the right is drawn and moved through by itself', async ({
+  page,
+  app: _,
+}) => {
+  const text = "RETURN '\u05d0\u05d1\u05d2 \u05d3\u05d4\u05d5', '\u05d6\u05d7 12' AS x";
+  await editor(page).click();
+  await paste(page, text);
+  // What is written between the two strings, and after them, stays there.
+  const [one, two] = [await span(page, 7, 16), await span(page, 18, 25)];
+  const comma = await span(page, 16, 17);
+  expect(one.right).toBeLessThanOrEqual(comma.left + 0.5);
+  expect(comma.right).toBeLessThanOrEqual(two.left + 0.5);
+  /** Where the text goes that is typed now, which is then taken out again. */
+  const place = async () => {
+    await page.keyboard.type('#');
+    const at = (await lines(page)).indexOf('#');
+    await page.keyboard.press('ControlOrMeta+z');
+    return at;
+  };
+  // Each press of the arrow moves the cursor to the right, and comes to another place in the text.
+  const drawnAt = async () => {
+    // The cursor is drawn in the frame after the one that moved it.
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
+    return (await page.locator('.cm-cursor-primary').boundingBox())?.x ?? -1;
+  };
+  await page.keyboard.press('Home');
+  const places: number[] = [];
+  let last = -1;
+  for (let press = 0; press <= text.length; press++) {
+    const x = await drawnAt();
+    expect(x, `press ${press}`).toBeGreaterThan(last);
+    last = x;
+    places.push(await place());
+    await page.keyboard.press('ArrowRight');
+  }
+  expect(new Set(places).size).toBe(text.length + 1);
+  // A click beside a letter puts the cursor beside it: before \u05d4 is on its right.
+  const letter = await span(page, 12, 13);
+  const box = await page.locator('.cm-line').first().boundingBox();
+  const middle = (box?.y ?? 0) + (box?.height ?? 0) / 2;
+  await page.mouse.click(letter.right - 1, middle);
+  expect(await place()).toBe(12);
+  // Two presses to the right go back over two letters, which are what is selected and marked.
+  await page.keyboard.press('Shift+ArrowRight');
+  await page.keyboard.press('Shift+ArrowRight');
+  expect(await clipboard(page, 'copy')).toBe(text.slice(10, 12));
+  const letters = await span(page, 10, 12);
+  const marked = () => page.locator('.cm-selectionBackground').first().boundingBox();
+  await expect
+    .poll(async () => Math.abs(((await marked())?.x ?? 0) - letters.left))
+    .toBeLessThan(2);
+  expect(Math.abs(((await marked())?.width ?? 0) - (letters.right - letters.left))).toBeLessThan(2);
 });
 
 test('a string that began above the view is still a string', async ({ page, app: _ }) => {

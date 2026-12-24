@@ -13,22 +13,36 @@ export const LIMIT = 100_000;
 const mark = (kind: Kind) => Decoration.mark({ class: `tok-${kind}` });
 const MARKS = {
   keyword: mark('keyword'),
-  string: mark('string'),
+  /**
+   * A string's direction is its own, by its first letter that has one: letters that read from the
+   * right move nothing beside it. The editor is told of it below, to move the cursor as it is drawn.
+   */
+  string: Decoration.mark({ class: 'tok-string', attributes: { dir: 'auto' } }),
   number: mark('number'),
   parameter: mark('parameter'),
 };
 
-/** The whole text is read at each change: a quote far above the view decides what is in it. */
-function colours(doc: Text): DecorationSet {
-  if (doc.length > LIMIT) return Decoration.none;
-  const found = tokens(doc.toString());
-  return Decoration.set(found.map(({ from, to, kind }) => MARKS[kind].range(from, to)));
+interface Drawn {
+  all: DecorationSet;
+  /** Those that are drawn in a direction of their own. */
+  strings: DecorationSet;
 }
 
-const field = StateField.define<DecorationSet>({
+/** The whole text is read at each change: a quote far above the view decides what is in it. */
+function colours(doc: Text): Drawn {
+  const found = doc.length > LIMIT ? [] : tokens(doc.toString());
+  const set = (of: typeof found) =>
+    Decoration.set(of.map(({ from, to, kind }) => MARKS[kind].range(from, to)));
+  return { all: set(found), strings: set(found.filter(({ kind }) => kind === 'string')) };
+}
+
+const field = StateField.define<Drawn>({
   create: ({ doc }) => colours(doc),
   update: (drawn, change) => (change.docChanged ? colours(change.newDoc) : drawn),
-  provide: (field) => EditorView.decorations.from(field),
+  provide: (field) => [
+    EditorView.decorations.from(field, ({ all }) => all),
+    EditorView.bidiIsolatedRanges.from(field, ({ strings }) => strings),
+  ],
 });
 
 /**

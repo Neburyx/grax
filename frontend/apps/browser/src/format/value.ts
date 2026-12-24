@@ -1,6 +1,7 @@
 /** A value as a cell of the table spells it. */
 import type { Cell } from '@grax/wire';
 import { base64 } from './json.ts';
+import { kept, type Shown } from './text.ts';
 
 export interface CellText {
   text: string;
@@ -63,4 +64,30 @@ export function cellText(cell: Cell): CellText {
   return MISTAKEN.test(cell)
     ? { text: JSON.stringify(cell), quoted: true }
     : { text: cell, quoted: false };
+}
+
+/** A cell of a table draws no more than this, and so does a column's name. */
+export const CELL = 1_000;
+
+interface CellShown extends Shown {
+  quoted: boolean;
+}
+
+/** What is drawn of each cell of a row, by its column, kept for as long as the row is. */
+const drawnCells = new WeakMap<Cell[], Map<number, CellShown>>();
+
+/** A cell is spelled for this once, however the table is scrolled or the views are exchanged. */
+export function cellShown(row: Cell[], column: number): CellShown {
+  let cells = drawnCells.get(row);
+  if (!cells) {
+    cells = new Map();
+    drawnCells.set(row, cells);
+  }
+  let found = cells.get(column);
+  if (!found) {
+    const { text, quoted } = cellText(row[column] ?? null);
+    found = { ...kept(text, CELL), quoted };
+    cells.set(column, found);
+  }
+  return found;
 }

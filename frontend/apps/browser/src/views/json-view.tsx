@@ -2,40 +2,43 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Lines } from '../format/json.ts';
 import { drawn, HEIGHT } from '../format/window.ts';
-import { DbJson } from './db-text.tsx';
+import { DrawnJson } from './db-text.tsx';
 import { Details } from './details.tsx';
 import { keepFocus } from './keep-focus.ts';
 
-/** A line draws no more than this. */
-const LINE = 10_000;
-
 /**
- * Spelled once while it stays in the page, however the list is scrolled or grows: `spell` changes
- * only when the lines it has spelled do.
+ * Drawn once while it stays in the page, however the list is scrolled or grows: `draw` changes only
+ * when the lines it has given do.
  */
-const Line = memo(function Line({ spell, at, onWhole }: LineProps) {
-  const text = spell(at);
+const Line = memo(function Line({ draw, at, onWhole }: LineProps) {
+  const { shown, more } = draw(at);
   return (
     <div className="line" data-line={at}>
       {/* Before the text, which runs on far past the box's edge. */}
-      {onWhole && text.length > LINE && (
+      {onWhole && more > 0 && (
         <button type="button" aria-label={`Whole line ${at + 1}`} onClick={() => onWhole(at)}>
           Whole line
         </button>
       )}
-      <DbJson text={text} limit={LINE} />
+      <DrawnJson shown={shown} more={more} />
     </div>
   );
 });
 
 interface LineProps {
-  spell: (at: number) => string;
+  draw: Lines['draw'];
   at: number;
   /** Given where a line that is cut has no other way to be read whole. */
   onWhole?: (at: number) => void;
 }
 
-export function JsonView({ id, count, spell, opens }: { id: number; opens?: boolean } & Lines) {
+export function JsonView({
+  id,
+  count,
+  spell,
+  draw,
+  opens,
+}: { id: number; opens?: boolean } & Lines) {
   const [scrolled, setScrolled] = useState(0);
   /** The line whose details are shown. */
   const [open, setOpen] = useState<number>();
@@ -79,7 +82,7 @@ export function JsonView({ id, count, spell, opens }: { id: number; opens?: bool
         <div ref={whole}>
           <div ref={block}>
             {Array.from({ length: last - first }, (_, n) => first + n).map((at) => (
-              <Line key={at} spell={spell} at={at} onWhole={opens ? show : undefined} />
+              <Line key={at} draw={draw} at={at} onWhole={opens ? show : undefined} />
             ))}
           </div>
         </div>

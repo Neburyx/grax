@@ -1,10 +1,14 @@
 /** Result values spelled as the wire spells them; a table of them, and a plan, as lines of JSON. */
 import type { Cell, Plan, PlanNode } from '@grax/wire';
+import { kept, type Shown } from './text.ts';
 
 /** Lines of JSON, each spelled when it is asked for or before. */
 export interface Lines {
   count: number;
+  /** The whole line. */
   spell: (at: number) => string;
+  /** What is drawn of it. */
+  draw: (at: number) => Shown;
 }
 
 export interface Table {
@@ -90,7 +94,33 @@ export function lineAt({ columns, rows }: Table, at: number, total: number): str
   if (at === 0) return `{"columns":${strings(columns)},"rows":[`;
   const row = rows[at - 1];
   if (!row) return ']}';
-  return `${list(row.map(cellJson))}${at < total ? ',' : ''}`;
+  return `${rowJson(row)}${at < total ? ',' : ''}`;
+}
+
+const rowJson = (row: Cell[]) => list(row.map(cellJson));
+
+/** A line of a table draws no more than this. */
+export const LINE = 10_000;
+
+/** What is drawn of a row's line, or of the line of the names, kept for as long as they are. */
+const drawnLines = new WeakMap<Cell[] | string[], Shown>();
+
+/**
+ * `lineAt` as it is drawn. A line is spelled for this once, however the list is scrolled or the
+ * views are exchanged; the comma, which the end of a run may take away, is added apart.
+ */
+export function lineShown(table: Table, at: number, total: number): Shown {
+  const row = table.rows[at - 1];
+  const key = at === 0 ? table.columns : row;
+  if (!key) return { shown: ']}', more: 0 };
+  let found = drawnLines.get(key);
+  if (!found) {
+    found = kept(row ? rowJson(row) : lineAt(table, 0, total), LINE);
+    drawnLines.set(key, found);
+  }
+  if (!row || at >= total) return found;
+  const { shown, more } = found;
+  return more ? { shown, more: more + 1 } : { shown: `${shown},`, more };
 }
 
 /** An operator up to the list of its children. `profile` is absent from an explained one. */

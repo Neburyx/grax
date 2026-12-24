@@ -1,6 +1,6 @@
 import { type Cell, decodeCell, decodeResponse, type Plan, type PlanNode } from '@grax/wire';
 import { describe, expect, it } from 'vitest';
-import { cellJson, lineAt, lineCount, planLines } from '../src/format/json.ts';
+import { cellJson, LINE, lineAt, lineCount, lineShown, planLines } from '../src/format/json.ts';
 
 const DB = '0123456789abcdef0123456789abcdef';
 const int = (value: number | bigint): Cell => ({ type: 'int', value });
@@ -74,6 +74,50 @@ describe('a table that is still growing', () => {
       lineAt(table, at, Number.POSITIVE_INFINITY),
     );
     expect(lines).toEqual(['{"columns":["a"],"rows":[', '[1],', '[2],']);
+  });
+});
+
+describe('a line as it is drawn', () => {
+  /** An integer that says how often it was read to be spelled. */
+  const counted = () => {
+    const seen = { times: 0 };
+    const cell: Cell = {
+      type: 'int',
+      get value() {
+        seen.times++;
+        return 7;
+      },
+    };
+    return { cell, seen };
+  };
+  const running = Number.POSITIVE_INFINITY;
+
+  it('is spelled once for its row, whether the run goes on or has ended', () => {
+    const [one, two] = [counted(), counted()];
+    const table = { columns: ['a'], rows: [[one.cell], [two.cell]] };
+    expect(lineShown(table, 2, running)).toEqual({ shown: '[7],', more: 0 });
+    const times = two.seen.times;
+    expect(times).toBeGreaterThan(0);
+    // The end of the run takes the comma of the last row away, and spells nothing again.
+    expect(lineShown(table, 2, 2)).toEqual({ shown: '[7]', more: 0 });
+    expect(lineShown(table, 2, running)).toEqual({ shown: '[7],', more: 0 });
+    expect(two.seen.times).toBe(times);
+    expect(one.seen.times).toBe(0);
+  });
+
+  it('is its own row’s, between the line of the names and the end', () => {
+    const table = { columns: ['a'], rows: [[int(1)], [int(2)]] };
+    const drawn = Array.from({ length: 4 }, (_, at) => lineShown(table, at, 2).shown);
+    expect(drawn).toEqual(['{"columns":["a"],"rows":[', '[1],', '[2]', ']}']);
+    expect(lineShown(table, 2, 2).shown).toBe('[2]');
+  });
+
+  it('counts its comma among what is left unsaid when it is cut', () => {
+    const table = { columns: ['a'], rows: [['x'.repeat(LINE)], ['y']] };
+    const whole = lineAt(table, 1, 2);
+    const drawn = lineShown(table, 1, 2);
+    expect(drawn).toEqual({ shown: whole.slice(0, LINE), more: whole.length - LINE });
+    expect(lineShown(table, 1, 1)).toEqual({ shown: drawn.shown, more: drawn.more - 1 });
   });
 });
 

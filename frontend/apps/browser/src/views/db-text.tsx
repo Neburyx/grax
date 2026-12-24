@@ -1,5 +1,13 @@
 import { memo } from 'react';
-import { bounded, type Part, parts, pieces, statementParts, unsaid } from '../format/text.ts';
+import {
+  bounded,
+  type Part,
+  parts,
+  pieces,
+  type Shown,
+  statementParts,
+  unsaid,
+} from '../format/text.ts';
 
 /** A text with what cannot be seen in it as its escape. */
 function Escaped({ text }: { text: string }) {
@@ -35,7 +43,11 @@ interface Props {
  * it than `limit`.
  */
 export function DbText({ text, limit }: Props) {
-  const { shown, more } = bounded(text, limit);
+  return <DrawnText {...bounded(text, limit)} />;
+}
+
+/** The same, of a beginning already cut. */
+export function DrawnText({ shown, more }: Shown) {
   return (
     <>
       <Isolated text={shown} />
@@ -49,7 +61,10 @@ export function DbText({ text, limit }: Props) {
  * one value move nothing of the next.
  */
 export function DbJson({ text, limit }: Props) {
-  const { shown, more } = bounded(text, limit);
+  return <DrawnJson {...bounded(text, limit)} />;
+}
+
+export function DrawnJson({ shown, more }: Shown) {
   return (
     <span dir="ltr">
       {parts(shown).map((part, at) =>

@@ -1,5 +1,6 @@
 import { memo, type RefObject, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { type Lines, lineAt, lineCount, planLines } from '../format/json.ts';
+import { LINE, type Lines, lineAt, lineCount, lineShown, planLines } from '../format/json.ts';
+import { bounded } from '../format/text.ts';
 import type { Entry } from '../state/controller.ts';
 import { DbStatement, DbText } from './db-text.tsx';
 import { JsonView } from './json-view.tsx';
@@ -48,11 +49,21 @@ interface StopProps {
 function useLines({ table, plan, count = 0, end }: Entry): Lines | undefined {
   const ended = end !== undefined;
   const total = ended ? count : Number.POSITIVE_INFINITY;
-  const rows = useMemo(() => table && ((at: number) => lineAt(table, at, total)), [table, total]);
-  const planned = useMemo(() => plan && planLines(plan), [plan]);
-  const spelled = useMemo(() => planned && ((at: number) => planned[at] ?? ''), [planned]);
-  if (rows) return { count: lineCount(count, ended), spell: rows };
-  return planned && spelled && { count: planned.length, spell: spelled };
+  const rows = useMemo(
+    () =>
+      table && {
+        spell: (at: number) => lineAt(table, at, total),
+        draw: (at: number) => lineShown(table, at, total),
+      },
+    [table, total],
+  );
+  const planned = useMemo(() => {
+    if (!plan) return;
+    const lines = planLines(plan);
+    const spell = (at: number) => lines[at] ?? '';
+    return { count: lines.length, spell, draw: (at: number) => bounded(spell(at), LINE) };
+  }, [plan]);
+  return rows ? { count: lineCount(count, ended), ...rows } : planned;
 }
 
 /** Drawn again only when its entry changes, which keeps its view where it was scrolled to. */

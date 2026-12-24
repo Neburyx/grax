@@ -2,25 +2,23 @@
 import type { Cell } from '@grax/wire';
 import { type KeyboardEvent, memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Table } from '../format/json.ts';
-import { cellText } from '../format/value.ts';
+import { CELL, cellShown, cellText } from '../format/value.ts';
 import { COLUMNS, drawn, HEIGHT, moved, type Place, page } from '../format/window.ts';
-import { DbJson, DbText } from './db-text.tsx';
+import { DbText, DrawnJson, DrawnText } from './db-text.tsx';
 import { Details } from './details.tsx';
 import { keepFocus } from './keep-focus.ts';
 
-/** A cell or a column's name draws no more than this. */
-const CELL = 1_000;
 /** The widths of the column of row numbers and of each other one, as the styles have them. */
 const NUMBER = 64;
 const WIDTH = 200;
 
-const Value = memo(function Value({ cell }: { cell: Cell }) {
-  const { text, quoted } = cellText(cell);
-  const Drawn = quoted ? DbJson : DbText;
+const Value = memo(function Value({ row, column }: { row: Cell[]; column: number }) {
+  const { shown, more, quoted } = cellShown(row, column);
+  const Drawn = quoted ? DrawnJson : DrawnText;
   // A cell that is one string, in quotes or not, is cut as that string reads.
   return (
-    <div className={typeof cell === 'string' ? 'cell string' : 'cell'}>
-      <Drawn text={text} limit={CELL} />
+    <div className={typeof row[column] === 'string' ? 'cell string' : 'cell'}>
+      <Drawn shown={shown} more={more} />
     </div>
   );
 });
@@ -43,7 +41,7 @@ const Row = memo(function Row({ row, at, start, end, stop }: RowProps) {
       <th scope="row" aria-colindex={1}>
         <div className="cell">{at + 1}</div>
       </th>
-      {row.slice(start, end).map((cell, n) => (
+      {row.slice(start, end).map((_, n) => (
         <td
           // biome-ignore lint/suspicious/noArrayIndexKey: a cell is known by its column.
           key={start + n}
@@ -52,7 +50,7 @@ const Row = memo(function Row({ row, at, start, end, stop }: RowProps) {
           data-column={start + n}
           tabIndex={start + n === stop ? 0 : -1}
         >
-          <Value cell={cell} />
+          <Value row={row} column={start + n} />
         </td>
       ))}
     </tr>

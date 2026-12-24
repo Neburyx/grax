@@ -1,6 +1,6 @@
 import type { Cell } from '@grax/wire';
 import { describe, expect, it } from 'vitest';
-import { cellText } from '../src/format/value.ts';
+import { CELL, cellShown, cellText } from '../src/format/value.ts';
 
 const DB = '0123456789abcdef0123456789abcdef';
 const int = (value: number | bigint): Cell => ({ type: 'int', value });
@@ -123,5 +123,31 @@ describe('a value in a cell', () => {
     '\u00a0a',
   ])('quotes the string %j, which would be taken for something else', (text) => {
     expect(cellText(text)).toEqual({ text: JSON.stringify(text), quoted: true });
+  });
+});
+
+describe('a cell as it is drawn', () => {
+  it('is spelled once for its row and column, and is its own', () => {
+    let reads = 0;
+    const counted: Cell = {
+      type: 'int',
+      get value() {
+        reads++;
+        return 7;
+      },
+    };
+    const row: Cell[] = [counted, 'x'];
+    expect(cellShown(row, 0)).toEqual({ shown: '7', more: 0, quoted: true });
+    const times = reads;
+    expect(times).toBeGreaterThan(0);
+    expect(cellShown(row, 1)).toEqual({ shown: 'x', more: 0, quoted: false });
+    expect(cellShown(row, 0).shown).toBe('7');
+    expect(reads).toBe(times);
+    expect(cellShown(['y'], 0).shown).toBe('y');
+  });
+
+  it('is its beginning and how much more there is', () => {
+    const long = 'x'.repeat(CELL + 5);
+    expect(cellShown([long], 0)).toEqual({ shown: long.slice(0, CELL), more: 5, quoted: false });
   });
 });

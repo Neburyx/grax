@@ -32,6 +32,18 @@ export function bounded(text: string, limit: number): { shown: string; more: num
   return { shown, more: text.length - shown.length };
 }
 
+/** What is drawn of a text: its beginning, and how much of it is left unsaid. */
+export type Shown = ReturnType<typeof bounded>;
+
+/**
+ * The same, to be kept: its beginning is a string of its own, as a slice of the text would hold the
+ * whole of it for as long as the beginning is held.
+ */
+export function kept(text: string, limit: number): Shown {
+  const { shown, more } = bounded(text, limit);
+  return { shown: more ? shown.split('').join('') : shown, more };
+}
+
 /** What says that a text goes on. */
 export function unsaid(more: number): string {
   return `… ${more.toLocaleString('en-US')} more ${more === 1 ? 'character' : 'characters'}`;

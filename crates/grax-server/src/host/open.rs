@@ -1,0 +1,262 @@
+//! Open or create the configured database, hold it outside every unwind boundary, and release it.
+
+use std::fmt;
+use std::thread;
+use std::time::Duration;
+
+use grax::Database;
+use grax_storage::{
+    CloseLimits, Database as Storage, EngineIdentity, OpenReport, RecoveryBudget, SchedulerConfig,
+    StorageError,
+};
+
+use super::{contained, Diagnostics, ExitClass, Failure, Probes};
+use crate::bootstrap::ValidatedBootstrapPlan;
+use crate::hosted::{close_database, CloseDetail, Closed, ReleaseStatus, RetainedDatabase};
+
+/// The pause between two attempts to settle the scheduler. It paces them; it limits nothing.
+const SETTLEMENT_PAUSE: Duration = Duration::from_secs(1);
+
+/// What the run holds. It lives outside every unwind boundary, so a panic loses nothing.
+#[derive(Default)]
+pub(super) struct Holder {
+    database: Option<(Database, CloseLimits)>,
+    /// What the open reported; `None` for a database this run created. It is for the startup
+    /// report, which does not exist yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) open_report: Option<OpenReport>,
+}
+
+/// Open the database at the validated path, or create it where there is none, and build the facade
+/// into `holder`. Says which of the two happened.
+pub(super) fn acquire(
+    plan: &ValidatedBootstrapPlan,
+    holder: &mut Holder,
+) -> Result<&'static str, Failure> {
+    let path = plan.database_path().as_path();
+    let limits = CloseLimits {
+        time_limit: plan.close_time_limit(),
+    };
+    let present = EngineIdentity::probe_target(path)
+        .map_err(|error| refused_storage(&error))?
+        .target_kind
+        .is_some();
+    let (storage, state) = if present {
+        let (storage, report) =
+            Storage::open_reported(path, RecoveryBudget::default()).map_err(|failure| {
+                refused_storage(&failure.error)
+                    .with_field("open_phase", Some(&variant(&failure.phase)))
+            })?;
+        holder.open_report = Some(report);
+        (storage, "opened")
+    } else {
+        // A create that loses a race keeps its own refusal, and nothing is removed.
+        let storage = Storage::create(path).map_err(|error| refused_storage(&error))?;
+        (storage, "created")
+    };
+    let database = Database::from_storage(storage, SchedulerConfig::default())
+        .map_err(|error| refused_construction(&error))?;
+    holder.database = Some((database, limits));
+    Ok(state)
+}
+
+/// The variant's name alone: whatever it carries, a path or engine text included, is left out.
+fn variant(value: &impl fmt::Debug) -> String {
+    format!("{value:?}")
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+fn refused(class: ExitClass, detail: &'static str, error: &impl fmt::Debug) -> Failure {
+    Failure {
+        class,
+        detail,
+        fields: format!("error={}", variant(error)),
+    }
+}
+
+/// An open or a create that storage refused.
+fn refused_storage(error: &StorageError) -> Failure {
+    refused(ExitClass::StorageRefused, "io", error)
+}
+
+/// A facade that could not be built over the storage handle.
+fn refused_construction(error: &grax::Error) -> Failure {
+    match error {
+        grax::Error::Storage(
+            error @ (StorageError::SchedulerAlreadyRunning | StorageError::Resource(_)),
+        ) => refused(ExitClass::ServiceRefused, "service", error),
+        grax::Error::Storage(error) => refused_storage(error),
+        other => refused(ExitClass::ServiceRefused, "service", other),
+    }
+}
+
+/// How the database was let go.
+pub(super) struct Release {
+    pub(super) closed: Closed,
+    /// A settlement attempt unwound before one returned.
+    settlement_retried: bool,
+    /// The scheduler worker had panicked.
+    worker_panicked: bool,
+}
+
+impl Release {
+    /// What makes an otherwise successful run a failed one, if anything does.
+    pub(super) fn failure(&self) -> Option<Failure> {
+        let (detail, fields) = if self.settlement_retried {
+            (
+                "scheduler_settlement_panicked",
+                "settlement=recovered".to_owned(),
+            )
+        } else if self.worker_panicked {
+            ("scheduler_worker_panicked", "scheduler=panicked".to_owned())
+        } else {
+            let detail = self.closed.detail?;
+            ("database_close", format!("close={}", variant(&detail)))
+        };
+        Some(Failure {
+            class: ExitClass::ShutdownStepFailed,
+            detail,
+            fields,
+        })
+    }
+
+    /// The one line that says what became of the database.
+    fn line(&self) -> String {
+        let (status, overran) = match self.closed.status {
+            ReleaseStatus::Released { overran } => ("released", overran),
+            ReleaseStatus::Refused => ("refused", false),
+            ReleaseStatus::NotCompleted => ("not_completed", false),
+        };
+        let mut line = format!("event=database_close status={status}");
+        if let Some(detail) = self.closed.detail {
+            line = format!("{line} close={}", variant(&detail));
+        }
+        if overran {
+            line.push_str(" overran=true");
+        }
+        if self.settlement_retried {
+            line.push_str(" settlement=recovered");
+        }
+        if self.worker_panicked {
+            line.push_str(" scheduler_worker=panicked");
+        }
+        line
+    }
+}
+
+/// Settle the scheduler, then close what `holder` holds, and say so. Nothing is done if it holds
+/// nothing. It does not return, and closes nothing, until a settlement attempt has returned.
+#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+pub(super) fn release(
+    holder: &mut Holder,
+    diagnostics: &mut Diagnostics,
+    probes: &mut Probes,
+) -> Option<Release> {
+    let (database, _) = holder.database.as_ref()?;
+    let mut settlement_retried = false;
+    let worker_panicked = loop {
+        let attempt = contained(|| {
+            #[cfg(test)]
+            if let Some(probe) = probes.settlement.as_mut() {
+                probe();
+            }
+            database.begin_shutdown();
+            database.join().is_err()
+        });
+        match attempt {
+            // A join that returned, with a worker's panic too, has settled it.
+            Ok(panicked) => break panicked,
+            Err(_) => {
+                if !settlement_retried {
+                    settlement_retried = true;
+                    let _ = diagnostics.write(format_args!("event=settlement state=unconfirmed"));
+                }
+                thread::sleep(SETTLEMENT_PAUSE);
+            }
+        }
+    };
+
+    let (database, limits) = holder.database.take()?;
+    #[cfg(test)]
+    let probe = probes.close.take();
+    // The close catches its own panic; this boundary covers what is around it.
+    let closed = contained(move || {
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe(limits);
+        }
+        close_database(RetainedDatabase::Facade(database), limits)
+    })
+    .unwrap_or_else(|_| Closed {
+        status: ReleaseStatus::NotCompleted,
+        detail: Some(CloseDetail::Panicked),
+        retained: None,
+        unrecognised: None,
+    });
+    let release = Release {
+        closed,
+        settlement_retried,
+        worker_panicked,
+    };
+    // A notice: the class is decided by what happened, not by whether it can be said.
+    let _ = diagnostics.write(format_args!("{}", release.line()));
+    Some(release)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn after(closed: Closed) -> Release {
+        Release {
+            closed,
+            settlement_retried: false,
+            worker_panicked: false,
+        }
+    }
+
+    #[test]
+    fn a_close_past_its_limit_that_succeeded_is_released_and_noted() {
+        let limit = Duration::from_secs(1);
+        let late = after(Closed::released(limit + Duration::from_nanos(1), limit));
+        assert!(late.failure().is_none());
+        assert_eq!(
+            late.line(),
+            "event=database_close status=released overran=true"
+        );
+        let in_time = after(Closed::released(limit, limit));
+        assert_eq!(in_time.line(), "event=database_close status=released");
+    }
+
+    #[test]
+    fn a_construction_refusal_is_classed_by_its_variant() {
+        for (error, class, detail, fields) in [
+            (
+                grax::Error::Storage(StorageError::SchedulerAlreadyRunning),
+                ExitClass::ServiceRefused,
+                "service",
+                "error=SchedulerAlreadyRunning",
+            ),
+            (
+                grax::Error::Storage(StorageError::Io("secret_marker".to_owned())),
+                ExitClass::StorageRefused,
+                "io",
+                "error=Io",
+            ),
+            (
+                grax::Error::InvalidServerConfig("secret_marker"),
+                ExitClass::ServiceRefused,
+                "service",
+                "error=InvalidServerConfig",
+            ),
+        ] {
+            let failure = refused_construction(&error);
+            assert_eq!(
+                (failure.class, failure.detail, failure.fields.as_str()),
+                (class, detail, fields)
+            );
+        }
+    }
+}

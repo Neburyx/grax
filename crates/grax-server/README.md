@@ -42,9 +42,15 @@ close_time_limit_ms = 30000
 
 It exits with `0` when the configuration is valid and `2` when it is refused. A database path that
 holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
-source data, as there is no migration tool. If a line of the
-report cannot be written it exits with `4`, and after a panic during the start with `6`; a failure
-while a refusal is being reported keeps the refusal's number. Diagnostics name keys, error
+source data, as there is no migration tool.
+
+A valid configuration opens the database at `database.path`, or creates it where there is none,
+says which with `database=opened` or `database=created`, and closes it again. A database that cannot
+be opened or created exits with `3`. It exits with `7` when the close does not release the database,
+and also when settling the scheduler panicked before it succeeded or the scheduler had itself
+panicked, even though the database was then released. If the scheduler cannot be started, or a line
+of the report cannot be written, it exits with `4`, and after a panic during the start with `6`; a
+failure while a refusal is being reported keeps the refusal's number. Diagnostics name keys, error
 kinds and, for a panic, the code location, never values, paths of yours or panic messages. The same entry point is available as
 `grax_server::run_host`; its first call installs the process panic hook the server uses, which
 keeps the message of a panic it contains off standard error and passes every other panic on. A

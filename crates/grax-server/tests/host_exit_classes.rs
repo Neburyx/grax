@@ -133,13 +133,19 @@ fn host(
 ) -> Outcome {
     let output = Captured::default();
     let error = Captured::default();
-    let run = run_host(HostInput::new(
+    let input = HostInput::new(
         arguments,
         environment,
         invocation_directory,
         Box::new(output.clone()),
         Box::new(error.clone()),
-    ));
+    );
+    // A run that does not return fails the test instead of hanging it.
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(run_host(input)));
+    let run = result
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the run did not end");
     assert_eq!(output.text(), "", "nothing belongs on the output stream");
     Outcome {
         class: run.exit_class(),
@@ -173,6 +179,18 @@ fn summary(digest: &str) -> String {
     format!("event=configuration schema=1 digest={digest}")
 }
 
+const CLOSED: &str = "event=database_close status=released";
+
+/// The last two lines of a clean run: the digest, then the release.
+fn assert_ends_clean(outcome: &Outcome, digest: &str, context: &str) {
+    let lines = outcome.lines();
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [summary(digest).as_str(), CLOSED],
+        "{context}"
+    );
+}
+
 #[test]
 fn exit_numbers_are_stable() {
     assert_eq!(
@@ -191,7 +209,7 @@ fn exit_numbers_are_stable() {
 }
 
 #[test]
-fn a_default_run_reports_every_key_and_the_digest_and_creates_nothing() {
+fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_digest() {
     let fixture = Fixture::new();
     // A file of the usual name that no one selected is neither read nor changed.
     let unselected = fixture.root.join("grax.toml");
@@ -199,15 +217,18 @@ fn a_default_run_reports_every_key_and_the_digest_and_creates_nothing() {
     let outcome = run(&fixture, &[], &[]);
     let digest = digest_of(&fixture, &[]);
 
-    let mut expected = vec!["event=starting".to_owned()];
+    let mut expected = vec!["event=starting".to_owned(), "database=created".to_owned()];
     expected.extend(
         KEYS.iter()
             .map(|(key, _)| format!("event=setting key={key} source=default")),
     );
     expected.push(summary(&digest));
+    expected.push(CLOSED.to_owned());
     assert_eq!(outcome.class, ExitClass::Clean);
     assert_eq!(outcome.lines(), expected);
-    assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 1);
+    // The unselected file and the database, and nothing else.
+    assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 2);
+    assert!(fixture.root.join("grax.db").is_dir());
     assert_eq!(
         std::fs::read_to_string(unselected).unwrap(),
         "not a configuration"
@@ -225,11 +246,7 @@ fn each_environment_name_sets_its_own_key() {
         assert_eq!(outcome.class, ExitClass::Clean, "{key}: {}", outcome.error);
         let digest = digest_of(&fixture, &[(key, value)]);
         assert_ne!(digest, digest_of(&fixture, &[]), "{key}: a default value");
-        assert_eq!(
-            outcome.lines().last(),
-            Some(&summary(&digest).as_str()),
-            "{key}"
-        );
+        assert_ends_clean(&outcome, &digest, key);
         for (other, _) in KEYS {
             let source = if other == key {
                 "environment"
@@ -472,7 +489,8 @@ fn accepted_values_never_appear() {
     assert_eq!(outcome.source_of("storage.close_time_limit_ms"), "file");
 
     // The digest is hexadecimal and may hold any run of digits; nothing else is left out.
-    let digest = outcome.error.rsplit_once("digest=").unwrap().1.trim_end();
+    let digest = outcome.error.rsplit_once("digest=").unwrap().1;
+    let digest = digest.split_once('\n').unwrap().0;
     assert_eq!(digest.len(), 16);
     let shown = outcome.error.replace(digest, "");
     for supplied in [

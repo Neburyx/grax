@@ -9,22 +9,36 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use grax_server::{run_host, ExitClass, HostInput};
+use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
+/// The directory the child's runs take as theirs. The parent makes and removes it.
+const DIRECTORY: &str = "GRAX_TEST_HOST_DIRECTORY";
 const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 /// An interruption count no line rides out.
 const ALWAYS: u32 = u32::MAX;
-/// The lines of a clean run of an empty command line: the start, fourteen settings, the digest.
-const CLEAN_LINES: usize = 16;
+/// The lines of a clean run of an empty command line: the start, the database, fourteen settings,
+/// the digest and the release.
+const CLEAN_LINES: usize = 18;
+/// The last line is written after the start: it is not one the start depends on.
+const STARTUP_LINES: usize = CLEAN_LINES - 1;
+/// What a run that acquired the database says after the report of its failure.
+const RELEASED: &str = "engine_identity=rocksdb event=database_close status=released\n";
 
 /// Run `body` in a child of this test binary. `test` is the calling test's name.
 fn in_child(test: &str, body: fn()) {
     if std::env::var_os(CHILD).is_some() {
         return body();
     }
+    let cleanup = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve(&format!("host-faults-{test}")).unwrap(),
+    );
+    let directory = cleanup.path().unwrap().parent().unwrap().join("fixture");
+    std::fs::create_dir_all(&directory).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, "1")
+        .env(DIRECTORY, &directory)
         .env("RUST_BACKTRACE", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -48,6 +62,8 @@ fn in_child(test: &str, body: fn()) {
     assert!(output.status.success(), "{shown}");
     assert!(shown.contains("1 passed"), "the test did not run: {shown}");
     assert!(!shown.contains(SECRET), "{shown}");
+    let _ = std::fs::remove_dir_all(&directory);
+    let _ = cleanup.checked_cleanup();
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -234,10 +250,16 @@ fn host_taking(
             seen: seen.clone(),
         })
     };
+    // Every run starts without a database, so its lines are the same as the one before.
+    let directory = std::path::PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+    let database = directory.join("grax.db");
+    if database.exists() {
+        std::fs::remove_dir_all(database).unwrap();
+    }
     let run = run_host(HostInput::new(
         arguments.iter().map(Into::into).collect(),
         Vec::new(),
-        Some(std::env::temp_dir()),
+        Some(directory),
         stream(&[], &released),
         stream(faults, &seen),
     ));
@@ -268,8 +290,8 @@ const ERRORS: [Fault; 6] = [
     Fault::FlushInterrupted(ALWAYS),
 ];
 const PANICS: [Fault; 3] = [Fault::WritePanic, Fault::FlushPanic, Fault::BombPanic];
-/// The first, a middle and the last startup line.
-const STARTUP: [usize; 3] = [0, 7, CLEAN_LINES - 1];
+/// The first startup line, the first after the database is acquired, a middle and the last.
+const STARTUP: [usize; 4] = [0, 1, 8, STARTUP_LINES - 1];
 
 #[test]
 fn a_startup_line_that_returns_an_error_refuses_the_service() {
@@ -283,11 +305,18 @@ fn a_startup_line_that_returns_an_error_refuses_the_service() {
                 for line in STARTUP {
                     let outcome = host(&[], &[(line, fault)], false);
                     assert_eq!(outcome.class, ExitClass::ServiceRefused, "{fault:?} {line}");
-                    // The start stops there; one report of it follows.
-                    assert_eq!(outcome.lines.len(), line + 2, "{fault:?} {line}");
-                    // Each earlier line and the report take one write and one flush.
+                    // The start stops there; one report of it follows, then the release of the
+                    // database if it was acquired by then.
+                    let released = usize::from(line > 0);
+                    assert_eq!(outcome.lines.len(), line + 2 + released, "{fault:?} {line}");
+                    assert_eq!(
+                        outcome.lines.get(line + 2).map(String::as_str),
+                        (released == 1).then_some(RELEASED),
+                        "{fault:?} {line}"
+                    );
+                    // Each other line takes one write and one flush.
                     let (writes, flushes) = fault.calls();
-                    let others = line + 1;
+                    let others = line + 1 + released;
                     assert_eq!(
                         outcome.calls(),
                         (others + writes, others + flushes),
@@ -326,6 +355,7 @@ fn interruptions_within_the_bound_are_ridden_out() {
                     (&[][..], &whole, STARTUP[0], ExitClass::Clean),
                     (&[], &whole, STARTUP[1], ExitClass::Clean),
                     (&[], &whole, STARTUP[2], ExitClass::Clean),
+                    (&[], &whole, STARTUP[3], ExitClass::Clean),
                     (&["unknown"], &refused, 1, ExitClass::ConfigurationInvalid),
                 ] {
                     let lines = &undisturbed.lines;
@@ -374,7 +404,13 @@ fn a_startup_line_that_panics_ends_the_run_as_a_panic() {
             for line in STARTUP {
                 let outcome = host(&[], &[(line, fault)], false);
                 assert_eq!(outcome.class, ExitClass::TaskPanicked, "{fault:?} {line}");
-                assert_eq!(outcome.lines.len(), line + 2, "{fault:?} {line}");
+                let released = usize::from(line > 0);
+                assert_eq!(outcome.lines.len(), line + 2 + released, "{fault:?} {line}");
+                assert_eq!(
+                    outcome.lines.get(line + 2).map(String::as_str),
+                    (released == 1).then_some(RELEASED),
+                    "{fault:?} {line}"
+                );
                 let report = &outcome.lines[line + 1];
                 assert!(
                     report.starts_with(

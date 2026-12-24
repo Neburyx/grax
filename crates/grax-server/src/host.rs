@@ -2,6 +2,9 @@
 //! diagnostic lines and an exit class out.
 
 mod args;
+mod open;
+#[cfg(test)]
+mod open_tests;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +21,7 @@ use crate::bootstrap::{
     classify_bootstrap, BootstrapOverride, BootstrapRefusal, BootstrapResolutionContext,
     BootstrapValidationError, BootstrapValueSource, ValidatedBootstrapPlan,
 };
+use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
 use crate::panic_hook::{
     install_sanitizing_panic_hook, take_stashed_location, ExecutionUnitPanicGuard,
 };
@@ -32,6 +36,18 @@ pub struct HostInput {
     /// Runs inside the startup path, so a test can make it fail there.
     #[cfg(test)]
     startup_probe: Option<fn()>,
+    probes: Probes,
+}
+
+/// Where a test can act on the release of the database. Empty outside tests.
+#[derive(Default)]
+struct Probes {
+    /// Runs inside each attempt to settle the scheduler.
+    #[cfg(test)]
+    settlement: Option<Box<dyn FnMut() + Send>>,
+    /// Runs inside the boundary around the close, with the limits the close is given.
+    #[cfg(test)]
+    close: Option<Box<dyn FnOnce(grax_storage::CloseLimits) + Send>>,
 }
 
 impl HostInput {
@@ -52,6 +68,7 @@ impl HostInput {
             error,
             #[cfg(test)]
             startup_probe: None,
+            probes: Probes::default(),
         }
     }
 }
@@ -113,6 +130,12 @@ impl ExitClass {
 #[derive(Debug)]
 pub struct HostRun {
     exit_class: ExitClass,
+    close_status: Option<ReleaseStatus>,
+    close_detail: Option<CloseDetail>,
+    retained: Option<RetainedDatabase>,
+    /// A refusal of the close of a kind not known here. It owns whatever was not given up.
+    #[allow(dead_code)] // never read: kept for the ownership it holds
+    unrecognised: Option<grax::DatabaseCloseError>,
 }
 
 impl HostRun {
@@ -120,10 +143,32 @@ impl HostRun {
     pub fn exit_class(&self) -> ExitClass {
         self.exit_class
     }
+
+    /// What became of the database, or `None` if the run never acquired one.
+    pub fn close_status(&self) -> Option<ReleaseStatus> {
+        self.close_status
+    }
+
+    /// Why the database was not released, or `None` if it was or none was acquired.
+    pub fn close_detail(&self) -> Option<CloseDetail> {
+        self.close_detail
+    }
+
+    /// The handle a close that did not release the database gave back, once. Dropping this value or
+    /// the run that holds it releases that handle's share.
+    pub fn take_retained_database(&mut self) -> Option<RetainedDatabase> {
+        self.retained.take()
+    }
 }
 
-/// Read and validate the configuration and report it on the error stream. No database is opened and
-/// no listener is bound.
+/// Read and validate the configuration, open the database or create it where there is none, report
+/// that on the error stream, and release it. No listener is bound.
+///
+/// Once the database is acquired it is released whatever fails or panics afterwards. The scheduler
+/// is settled before the close; an attempt to settle it that panics is repeated every second, and
+/// until one returns nothing is closed and this function does not return. A run that failed keeps
+/// its class; a successful one whose database was not released, or whose scheduler panicked, ends
+/// as a failed shutdown step.
 ///
 /// A line of the start that cannot be written ends the run as service refused, and a panic during
 /// the start, the writing of those lines included, ends it as task panicked. Once a failure has
@@ -144,12 +189,15 @@ pub fn run_host(input: HostInput) -> HostRun {
         error,
         #[cfg(test)]
         startup_probe,
+        mut probes,
     } = input;
     let mut diagnostics = Diagnostics {
         stream: error,
         engine: EngineIdentity::of_this_build().persisted_name(),
     };
 
+    // Outside every unwind boundary, so whatever the start acquired is still here afterwards.
+    let mut holder = open::Holder::default();
     let started = contained(|| {
         diagnostics.startup_line(format_args!("event=starting"))?;
         #[cfg(test)]
@@ -157,28 +205,57 @@ pub fn run_host(input: HostInput) -> HostRun {
             probe();
         }
         let plan = configure(arguments, environment, invocation_directory.as_deref())?;
+        let state = open::acquire(&plan, &mut holder)?;
+        diagnostics.startup_line(format_args!("database={state}"))?;
         report(&mut diagnostics, &plan)
     })
     .unwrap_or_else(|location| Err(Failure::panicked(location)));
 
-    let exit_class = match started {
-        Ok(()) => ExitClass::Clean,
+    let (exit_class, release) = match started {
+        Ok(()) => {
+            let release = open::release(&mut holder, &mut diagnostics, &mut probes);
+            match release.as_ref().and_then(open::Release::failure) {
+                Some(failure) => (report_failure(&mut diagnostics, failure), release),
+                None => (ExitClass::Clean, release),
+            }
+        }
         Err(failure) => {
-            // The class is decided. A report that cannot be written changes nothing.
-            let _ = diagnostics.write(format_args!(
-                "event=failed exit={} detail={} {}",
-                failure.class.label(),
-                failure.detail,
-                failure.fields
-            ));
-            failure.class
+            // The cause is said first: the release may have to wait.
+            let class = report_failure(&mut diagnostics, failure);
+            let release = open::release(&mut holder, &mut diagnostics, &mut probes);
+            (class, release)
         }
     };
     // Each stream is the caller's code, released on its own so that neither can unwind past the
     // other. The result of the run is already decided.
     let _ = contained(move || drop(diagnostics));
     let _ = contained(move || drop(output));
-    HostRun { exit_class }
+    let mut run = HostRun {
+        exit_class,
+        close_status: None,
+        close_detail: None,
+        retained: None,
+        unrecognised: None,
+    };
+    if let Some(release) = release {
+        run.close_status = Some(release.closed.status);
+        run.close_detail = release.closed.detail;
+        run.retained = release.closed.retained;
+        run.unrecognised = release.closed.unrecognised;
+    }
+    run
+}
+
+/// Say why the run failed, and return its class. The class is decided already, so a report that
+/// cannot be written changes nothing.
+fn report_failure(diagnostics: &mut Diagnostics, failure: Failure) -> ExitClass {
+    let _ = diagnostics.write(format_args!(
+        "event=failed exit={} detail={} {}",
+        failure.class.label(),
+        failure.detail,
+        failure.fields
+    ));
+    failure.class
 }
 
 /// Run `work` and contain a panic in it, returning where it happened and nothing else of it.

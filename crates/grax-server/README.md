@@ -215,7 +215,8 @@ coordinator onto `tokio::task::spawn_blocking` (**never** on the calling async t
 then returns the coordinator's terminal `ShutdownReport`; it is idempotent and single-flight (a
 second concurrent call observes the same result rather than re-running the coordinator). A caller
 that also owns real HTTP/gRPC listener tasks runs them on its own `tokio::spawn` tasks and awaits
-them independently — this function's signature does not change to accommodate that.
+them independently — this function's signature does not change to accommodate that. A host can
+instead serve through `Listener` and use `shutdown_hosted` (below).
 
 The coordinator runs, in this exact order, the nine fixed steps (`ShutdownStep::ALL`):
 
@@ -231,15 +232,61 @@ The coordinator runs, in this exact order, the nine fixed steps (`ShutdownStep::
 
 Cancellation during shutdown is cooperative — an in-progress durable commit is allowed to finish
 (consistent with the commit-truth guarantee above): `FinishCommits` blocks, with no timeout, until
-every registered writer-class entry has drained, and `DrainReaders` similarly drains reader
-registrations, before `ReleaseBackend` ever runs. Only after both drains have already completed
+every registered writer-class entry has drained. For a service from `ExecutionService::start`,
+`DrainReaders` similarly drains reader registrations, with no timeout, and only after both drains
 does `ReleaseBackend` release the two remaining long-lived backend shares — never forcibly
-invalidating retained work, because by that point none remains to invalidate.
+invalidating retained work, because by that point none remains to invalidate. A hosted service
+differs in both steps (below).
 
-`ShutdownReport` exposes the minimal public vocabulary a caller needs: `status()` (`Stopped` or
-`Failed` — `ShutdownStatus` has no other variant), `failed_step()` (the first step whose action
-failed, or `None` for a clean run), and `barrier_steps()` (the exact `ShutdownStep` order the run's
-barriers were recorded in — always the complete nine-step sequence for a terminal report).
+`ShutdownReport` exposes what a caller needs: `status()` (`Stopped` or `Failed` — `ShutdownStatus`
+has no other variant), `failed_step()` (the first failed step, or `None` for a clean run),
+`step_outcomes()` (one outcome per step), and `barrier_steps()` (the order in which the steps'
+barriers were recorded: all nine, unless the coordinator panicked again while recovering from its
+own panic).
+
+The coordinator needs a free thread of Tokio's blocking pool, which reads also use, so size the pool
+above `max_read_concurrency`.
+
+## Hosted shutdown
+
+A process that serves the database itself can ask for a bounded shutdown that ends by closing it:
+
+```rust
+use grax_server::{shutdown_hosted, ExecutionService, HostedOptions, Listener};
+
+let service = ExecutionService::start_hosted(db, config, HostedOptions::default())?;
+let http = Listener::bind_http(service.clone(), http_config).await?;
+let grpc = Listener::bind_grpc(service.clone(), grpc_config).await?;
+// ... serve until asked to stop ...
+let outcome = shutdown_hosted(&service, Some(http), Some(grpc)).await?;
+let clean = outcome.clean();
+```
+
+The service runs the same nine steps, and a later step first finishes any work an earlier one left
+undone. `HostedOptions` limits the reader drain (30 s by default), each log's close (5 s), the wait
+for the listeners (30 s, one deadline for both) and the database close (`close_limits`; a close can
+overrun its limit and still succeed). Commits, the scheduler and the writer thread are waited for
+without limit. `adopt_host_log` hands the service the host's own log to close beside its own.
+
+`clean()` is true only if the report is `Stopped` and every listener given to the call stopped.
+What a run that could not finish leaves:
+
+- **Reads still holding the database at the drain deadline:** `DrainReaders` is `TimedOut`. If they
+  still hold it at the release step, the database is not closed and
+  `take_retained_database()` hands the kept handle to the caller, once.
+- **The database held elsewhere:** `release_status()` is `Refused`. Drop every other clone of the
+  `Database` before shutting down.
+- **Durable work unfinished** (`durable_work_settled()` is `Some(false)`): no log is closed and the
+  database is not closed. `finish_durable_work()` retries the work, but closes and releases nothing.
+- **A log that did not close in time:** `log_outcomes()` says so, and its closing goes on in the
+  background.
+- **A listener still serving at the deadline:** it is reported as `TimedOut` and left to finish what
+  it accepted, keeping its handle on the service.
+
+The report's `release_status()` says whether the database closed. Whatever the service did not
+release it holds until it is dropped. If the shutdown task itself fails, the error returns both
+listeners; calling `shutdown` on the service then runs the shutdown if it never started, and
+otherwise returns its report.
 
 ## Performance evidence
 

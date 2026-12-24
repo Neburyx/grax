@@ -598,9 +598,10 @@ store was closed or its process killed. This rests on the engine option
   instead be refused. It takes damage to the file system or an incomplete copy, not a process crash.
   The engine records closed logs only.
 - **The loss of the newer of two live logs.** With two live logs, removing or emptying the newer one
-  opens the store with no error and without the commits that log held; removing the older one is
-  refused as `StorageError::Corrupt`. A maintenance run that stopped on its run limit can leave two
-  live logs, and a clean close keeps both. More than two live logs has not been tested. Tested on macOS.
+  can open the store with no error and without the commits that log held, as it did in the case
+  tested; removing the older one is refused as `StorageError::Corrupt`. A maintenance run that
+  stopped on its run limit can leave two live logs, and a clean close keeps both. More than two live
+  logs has not been tested. Tested on macOS and Linux.
 - **A kill during an open, then damage.** From the engine's rewrite of the `MANIFEST` until the
   open's own record is durable, the store is not yet covered: a process killed in that window,
   followed by a cut of the `MANIFEST`, can open with rows missing. Every open of an existing store

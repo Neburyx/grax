@@ -37,9 +37,6 @@ impl Database {
     /// can carry out work the engine has pending. A store with a recorded failure answers from the
     /// record, and passing promises nothing about the next write.
     ///
-    /// Once it has passed, destroying the store's handle also flushes every family. That flush can
-    /// have to wait for compaction, also for a handle dropped after a close that ran out of time.
-    ///
     /// It can wait behind a writer with no limit, so an async caller must run it on a blocking
     /// thread.
     #[must_use]

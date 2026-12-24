@@ -44,10 +44,6 @@ impl Database {
     ///
     /// It takes no write lane, but can wait behind a writer in the engine with no limit, so an
     /// async caller must run it on a blocking thread.
-    ///
-    /// Once it has passed, destroying the handle also flushes every family. That flush can have to
-    /// wait for compaction, and the destruction waits with it, also for a handle dropped after a
-    /// close that ran out of time.
     #[must_use]
     pub fn can_accept_write(&self) -> StoreWriteCheck {
         self.core.owner.can_accept_write()

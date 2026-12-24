@@ -31,7 +31,12 @@ The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`,
 The command line overrides the environment, which overrides the file.
 
 `storage.close_time_limit_ms`, how long a database close may take before it is refused, is set in
-the configuration file only: 30000 by default, from 1000 to 3600000.
+the configuration file only: 30000 by default, from 1000 to 3600000. A close first writes the data
+still held in memory to the database's table files, so it takes longer the more unsaved data there
+is. If the time runs out, the close is reported as not completed and no commit is lost. The process
+exit that follows can still wait for a disk operation that is stuck; no commit is at risk and the
+process may be killed. A process blocked in an uninterruptible disk call ends only when that call returns, even with
+`kill -9`.
 
 ```toml
 config_version = 1
@@ -279,8 +284,8 @@ a second publishes the answer, which itself calls no engine:
 - **`memory_pressure` means the engine's memory is under pressure, or that it could not be read.**
 
 A passing poll does not prove that every row can be read or that the next write will succeed. The
-poll sends an empty write only when there is a reason for doubt; once one has passed, closing the
-database also flushes it, which can wait for compaction and lengthens the shutdown.
+poll sends an empty write only when there is a reason for doubt. The check does not change how the
+database is closed.
 
 Dropping a service that was not shut down can block for up to one second while a poll ends, so
 async callers should shut down first. After a drop during a stuck poll the database stays in use

@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use super::maintenance::SchedulerPause;
 use super::Database;
 use crate::backup::{BackupCost, BackupLimits, BackupReport};
 use crate::gate::WriterClass;
@@ -11,9 +12,10 @@ use crate::kv::lifecycle::{
     backup_store, backup_supported, BackupProbe, BackupStep, Bounds, DatabaseLifecycle,
     SelectedDatabaseLifecycle,
 };
+use crate::scheduler::gate::PauseWait;
 use crate::tables::SCHEMA_VERSION;
 use crate::StorageError;
-use grax_core::Deadline;
+use grax_core::{CancellationToken, Deadline};
 
 /// This database's one backup in progress, released on every way out of the call.
 struct BackupClaim<'a>(&'a AtomicBool);
@@ -37,7 +39,8 @@ impl Drop for BackupClaim<'_> {
 
 impl Database {
     /// [`backup_with`](Self::backup_with) under the default [`BackupLimits`]: a wait of thirty
-    /// seconds for the write lane and a total of one hour.
+    /// seconds, for the index scheduler's running tick and then for the write lane, and a total of
+    /// one hour.
     pub fn backup(&self, destination: impl AsRef<Path>) -> Result<BackupReport, StorageError> {
         self.backup_with(destination, BackupLimits::default())
     }
@@ -60,11 +63,16 @@ impl Database {
     /// before anything is created, when `max_open_read_txns` snapshots are already open.
     ///
     /// Only one backup of a database runs at a time: a second is refused with `Busy`. The call
-    /// waits for the write lane as a foreground writer, for at most `limits.lane_wait`, and the
-    /// lane's own bound on queued writers still applies. `limits.time_limit` is checked between
-    /// the steps of the call; once spent, the call stops at the next step with
-    /// [`StorageError::DeadlineExceeded`] and cleans up. A bound that has already passed refuses
-    /// the call even when the lane is free. A limit too large to add to the clock is an I/O error.
+    /// then pauses the index scheduler until it returns, after publication or cleanup: no tick
+    /// starts, the running tick's waits for the write lane are cancelled, and a segment or chunk
+    /// already admitted finishes. The scheduler resumes when no backup or compaction holds it,
+    /// unless the database is sealed. The call waits for that tick to end and then for the write
+    /// lane as a foreground writer, both within `limits.lane_wait`, and the lane's own bound on
+    /// queued writers still applies. The destination is examined only after the tick has ended.
+    /// `limits.time_limit` is checked between the steps of the call; once spent, the call stops
+    /// at the next step with [`StorageError::DeadlineExceeded`] and cleans up. A bound that has
+    /// already passed refuses the call even when the lane is free. A limit too large to add to the
+    /// clock is an I/O error.
     ///
     /// Before anything is created the call compares the free space of the destination's device
     /// (and of the source's, when the two differ) with an estimate of what the checkpoint
@@ -75,6 +83,12 @@ impl Database {
     /// The report carries the size of the backup and a cost: how many of its files were
     /// linked and how many written, whether a new level-0 table appeared in the source during
     /// the checkpoint, and how long the call and its hold of the write lane took.
+    ///
+    /// On a database sealed for shutdown (see
+    /// [`seal_for_shutdown`](Self::seal_for_shutdown)) the call is [`StorageError::Cancelled`],
+    /// also while another backup runs. The seal does not stop a backup admitted before it, but one
+    /// that waits for the write lane behind a compaction that keeps reads closed fails with
+    /// [`StorageError::Busy`] and leaves nothing, unless its own limit or token ends it first.
     ///
     /// A destination that exists, or is created independently while the call runs, is preserved
     /// and the call fails. A failure the call handles before publication otherwise leaves no
@@ -98,7 +112,35 @@ impl Database {
         destination: impl AsRef<Path>,
         limits: BackupLimits,
     ) -> Result<BackupReport, StorageError> {
-        self.backup_watched(destination.as_ref(), limits, &mut BackupProbe::default())
+        self.backup_watched(
+            destination.as_ref(),
+            limits,
+            &mut BackupProbe::default(),
+            None,
+        )
+    }
+
+    /// [`backup_with`](Self::backup_with) that `stop` can end before the destination is
+    /// published. The token ends the waits for the index scheduler's running tick and then for the
+    /// write lane, and is read wherever the time limit is checked; a cancelled call is
+    /// [`StorageError::Cancelled`] and cleans up as a spent limit does. The engine's checkpoint is
+    /// not interrupted.
+    ///
+    /// The last check comes just before publication begins, which validates the staging
+    /// directory and renames it to the destination. Cancelling after that has no effect on the
+    /// outcome: a backup that is published stays and is reported as a success.
+    pub fn backup_with_cancel(
+        &self,
+        destination: impl AsRef<Path>,
+        limits: BackupLimits,
+        stop: &CancellationToken,
+    ) -> Result<BackupReport, StorageError> {
+        self.backup_watched(
+            destination.as_ref(),
+            limits,
+            &mut BackupProbe::default(),
+            Some(stop),
+        )
     }
 
     /// [`backup_with`](Self::backup_with) with a probe that steers the free-space and time
@@ -111,7 +153,20 @@ impl Database {
         limits: BackupLimits,
         probe: &mut BackupProbe,
     ) -> Result<BackupReport, StorageError> {
-        self.backup_watched(destination.as_ref(), limits, probe)
+        self.backup_watched(destination.as_ref(), limits, probe, None)
+    }
+
+    /// [`backup_with_cancel`](Self::backup_with_cancel) with a probe. **Test seam.**
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn backup_probed_with_cancel(
+        &self,
+        destination: impl AsRef<Path>,
+        limits: BackupLimits,
+        probe: &mut BackupProbe,
+        stop: &CancellationToken,
+    ) -> Result<BackupReport, StorageError> {
+        self.backup_watched(destination.as_ref(), limits, probe, Some(stop))
     }
 
     fn backup_watched(
@@ -119,6 +174,7 @@ impl Database {
         destination: &Path,
         limits: BackupLimits,
         probe: &mut BackupProbe,
+        stop: Option<&CancellationToken>,
     ) -> Result<BackupReport, StorageError> {
         if !backup_supported() {
             return Err(StorageError::Io(
@@ -126,9 +182,24 @@ impl Database {
             ));
         }
         let started = Instant::now();
-        let mut bounds = Bounds::new(started, limits.lane_wait, limits.time_limit, probe)?;
+        let mut bounds =
+            Bounds::new(started, limits.lane_wait, limits.time_limit, probe)?.stopped_by(stop);
         bounds.reach(BackupStep::Entry)?;
-        let _claim = BackupClaim::acquire(&self.core.backup_claim)?;
+        let claim = BackupClaim::acquire(&self.core.backup_claim);
+        // Ahead of the claim's own refusal, which invites a retry. A claim taken is released.
+        if self.core.txn_registry.sealed() {
+            return Err(StorageError::Cancelled);
+        }
+        let _claim = claim?;
+        // Held until the call returns, after publication or cleanup; declared after the claim,
+        // so it ends first. The wait for the running tick shares the lane's deadline.
+        let pause = SchedulerPause::take(&self.core);
+        pause
+            .wait(Some(bounds.lane_deadline()), stop)
+            .map_err(|wait| match wait {
+                PauseWait::Cancelled => StorageError::Cancelled,
+                PauseWait::Expired => StorageError::DeadlineExceeded,
+            })?;
         let outcome = backup_store(
             &self.core.owner,
             &self.core.path,
@@ -137,7 +208,7 @@ impl Database {
             |by| {
                 Ok(self.core.gate.acquire(
                     WriterClass::Foreground,
-                    None,
+                    stop,
                     Some(Deadline::at_instant(by)),
                 )?)
             },

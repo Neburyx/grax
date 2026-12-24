@@ -218,7 +218,7 @@ fn a_failed_log_append_is_refused_by_the_unlogged_check() {
 }
 
 #[test]
-fn a_close_flushes_after_the_write_check_has_passed() {
+fn a_passed_write_check_leaves_nothing_flushed_on_drop_and_loses_no_commit() {
     let close = |checked: bool| {
         let authority = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve("checks-close").unwrap(),
@@ -253,8 +253,36 @@ fn a_close_flushes_after_the_write_check_has_passed() {
         (before, after)
     };
 
-    let (before, after) = close(false);
-    assert_eq!(after, before, "a close flushes nothing");
-    let (before, after) = close(true);
-    assert!(after > before, "{before} to {after}");
+    for checked in [false, true] {
+        let (before, after) = close(checked);
+        assert_eq!(after, before, "a drop flushes nothing, checked: {checked}");
+    }
+}
+
+/// A compaction holds the write lane and refuses new reads. Neither check nor the health reading
+/// goes through either, so none of them says that it is under way.
+#[test]
+fn the_checks_pass_while_a_compaction_holds_the_lane_and_refuses_reads() {
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("checks-maintenance").unwrap(),
+    );
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle();
+    db.create_node(vec![LabelId(1)], row()).unwrap();
+    let (during, seen) = std::sync::mpsc::channel();
+    let held = db.clone();
+    db.on_next_read_drain_for_test(move || {
+        assert!(held.reads_held_by_maintenance());
+        let read = held.begin_read();
+        assert!(matches!(read, Err(StorageError::Busy { .. })));
+        passes_both(&held);
+        assert_eq!(held.storage_health().state, StorageHealthState::Healthy);
+        assert!(!held.latest_commit_failed_io());
+        during.send(()).unwrap();
+    });
+
+    db.maintain().unwrap();
+
+    seen.try_recv().expect("the checks ran during the run");
+    assert!(!db.reads_held_by_maintenance());
 }

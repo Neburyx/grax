@@ -342,9 +342,9 @@ pub(super) fn default_resources() -> StoreResources {
 pub(super) const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 =
     crate::RecoveryConfig::DEFAULT_WAL_FLUSH_TRIGGER_BYTES;
 
-/// The options every open that replays the write-ahead log starts from. A clean close does not
-/// flush when the log is enabled (unless an unlogged write check passed on the handle), so acknowledged commits may require log replay after a clean
-/// close; under strict consistency a truncated or malformed log record the engine detects fails the open
+/// The options every open that replays the write-ahead log starts from. A clean close flushes what
+/// is held in memory, but a store whose process ended without one, or whose handle was dropped, may
+/// require log replay; under strict consistency a truncated or malformed log record the engine detects fails the open
 /// instead of being skipped, so replay never continues past a damaged record.
 ///
 /// Atomic flush makes the flushes the engine starts itself, and the preliminary flush of a manual
@@ -357,13 +357,18 @@ pub(super) const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 =
 /// files no longer match what it recorded of its logs. `track_and_verify_wals` has no setter, and
 /// reading it from a string returns a new `Options`, so it comes first and everything else is set
 /// on the result.
+///
+/// The engine's destructor is told never to flush. It would otherwise flush every family, with no
+/// bound, once any write that skips the log had been made. A close flushes in a step of its own,
+/// inside its limit, and what is not flushed is in the log. That setting has no setter either.
 pub(super) fn recovery_options(
     wal_flush_trigger_bytes: u64,
     resources: &StoreResources,
 ) -> Result<Options, rocksdb::Error> {
     let track = tracks_logs(resources);
-    let mut options =
-        Options::default().get_options_from_string(format!("track_and_verify_wals={track}"))?;
+    let mut options = Options::default().get_options_from_string(format!(
+        "track_and_verify_wals={track};avoid_flush_during_shutdown=true"
+    ))?;
     options.set_track_and_verify_wals_in_manifest(track);
     options.set_write_buffer_manager(&resources.write_buffers);
     record_statistics(&mut options, resources);

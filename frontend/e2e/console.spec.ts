@@ -22,6 +22,8 @@ async function relay(database: string) {
   /** `hold-until-cancel` holds as `hold` does, until the page asks for a cancel. */
   let how: 'pass' | 'hold' | 'hold-until-cancel' | 'break' = 'pass';
   const held: (() => void)[] = [];
+  /** A text of every answer from now on, and what stands in its place. */
+  let altered: [string, string] | undefined;
   const server = createServer(async (incoming, answer) => {
     const parts: Buffer[] = [];
     for await (const part of incoming) parts.push(part as Buffer);
@@ -35,7 +37,8 @@ async function relay(database: string) {
       headers: { 'content-type': incoming.headers['content-type'] ?? 'application/json' },
       ...(incoming.method === 'POST' && { body: Buffer.concat(parts) }),
     });
-    const body = Buffer.from(await from.arrayBuffer());
+    const given = Buffer.from(await from.arrayBuffer());
+    const body = altered ? Buffer.from(given.toString().replace(...altered)) : given;
     const headers = { 'content-type': from.headers.get('content-type') ?? '' };
     if (how === 'break') {
       // Begun, so that the browser does not send it again by itself, and never finished.
@@ -51,6 +54,9 @@ async function relay(database: string) {
     origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     set: (next: typeof how) => {
       how = next;
+    },
+    alter: (from: string, to: string) => {
+      altered = [from, to];
     },
     held: () => held.length,
     release: () => {
@@ -608,11 +614,16 @@ test('columns are shown a hundred at a time, and the rows stay where they were',
     const edge = (await box.boundingBox())?.x ?? Number.NaN;
     const number = await rows(page, 1).nth(12).locator('th').boundingBox();
     expect(Math.abs((number?.x ?? Number.NaN) - edge)).toBeLessThan(2);
-    const onTop = await box.evaluate((element) => {
+    const corner = await box.evaluate((element) => {
       const { left, top } = element.getBoundingClientRect();
-      return document.elementFromPoint(left + 20, top + 15)?.closest('thead') !== null;
+      return document.elementFromPoint(left + 20, top + 15)?.closest('thead th')?.textContent;
     });
-    expect(onTop).toBe(true);
+    expect(corner).toBe('Row');
+    // What is scrolled under a row number does not show through it.
+    await expect(rows(page, 1).nth(12).locator('th')).not.toHaveCSS(
+      'background-color',
+      'rgba(0, 0, 0, 0)',
+    );
   };
 
   await shows(1, 100);
@@ -662,6 +673,288 @@ test('columns are shown a hundred at a time, and the rows stay where they were',
   await previous.click();
   await shows(1, 100);
   await expect(previous).toHaveAttribute('aria-disabled', 'true');
+  expect(sent).toHaveLength(1);
+});
+
+const details = (page: Page, result: number) =>
+  page.getByRole('region', { name: `Details of result ${result}` });
+const cell = (page: Page, result: number, n: number) => rows(page, result).locator('td').nth(n);
+
+test('a value longer than a cell draws is read whole, a part at a time', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  const name = label();
+  const long = `${'x'.repeat(100_000)}${'y'.repeat(100_000)}${'z'.repeat(50_000)}END`;
+  await ask(database, `CREATE (:${name} {v: $v})`, new Map([['v', long]]));
+  await write(page, `MATCH (n:${name}) SET n.seen = 1 RETURN n.v`);
+  await run(page).click();
+  await ended(page, 'Saved');
+  await cell(page, 1, 0).click();
+  const view = details(page, 1);
+  const close = view.getByRole('button', { name: 'Close details' });
+  await expect(close).toBeFocused();
+  await expect(view.getByRole('heading')).toHaveText('Row 1, n.v');
+  const text = () => view.locator('pre').textContent();
+  const [previous, next] = ['Previous part', 'Next part'].map((part) => button(page, part));
+  await expect(view.locator('.count')).toHaveText('Part 1 of 3');
+  expect(await text()).toBe(long.slice(0, 100_000));
+  // The next part begins at its top, however far down the last was read.
+  const toEnd = () => view.locator('pre').evaluate((pre) => pre.scrollTo(0, pre.scrollHeight));
+  await toEnd();
+  await next?.press('Enter');
+  expect(await view.locator('pre').evaluate((pre) => pre.scrollTop)).toBe(0);
+  expect(await text()).toBe(long.slice(100_000, 200_000));
+  await next?.press('Enter');
+  await next?.press('Enter');
+  await expect(view.locator('.count')).toHaveText('Part 3 of 3');
+  await expect(next as Locator).toHaveAttribute('aria-disabled', 'true');
+  expect(await text()).toBe(long.slice(200_000));
+  // It wraps: the last character is reached by scrolling down alone.
+  expect(await view.locator('pre').evaluate((pre) => pre.scrollWidth - pre.clientWidth)).toBe(0);
+  await picture(page, 'details', [
+    ['.details h3', '--text'],
+    ['.details pre', '--text'],
+    ['.details .count', '--text-2'],
+  ]);
+  await previous?.press('Enter');
+  await expect(view.locator('.count')).toHaveText('Part 2 of 3');
+  await page.keyboard.press('Escape');
+  await expect(view).toHaveCount(0);
+  await expect(cell(page, 1, 0)).toBeFocused();
+  // By the keyboard, held: it opens once, and does not close what it opened.
+  for (let again = 0; again < 3; again++) await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await expect(close).toBeFocused();
+  // Asked for again from its cell, it takes the focus.
+  await cell(page, 1, 0).focus();
+  await page.keyboard.press('Enter');
+  await expect(close).toBeFocused();
+  // Closed by its button.
+  await expect(view.locator('.count')).toHaveText('Part 1 of 3');
+  await close.click();
+  await expect(cell(page, 1, 0)).toBeFocused();
+  // A fold closes it.
+  await page.keyboard.press('Enter');
+  await button(page, 'Fold result 1').click();
+  await button(page, 'Unfold result 1').click();
+  await expect(grid(page, 1)).toBeVisible();
+  await expect(view).toHaveCount(0);
+  expect(sent).toHaveLength(1);
+});
+
+test('a plan line that is cut is read whole in the same view', async ({ page, app: { sent } }) => {
+  await write(page, `EXPLAIN CREATE (:${label()} {v: '${'x'.repeat(12_000)}END'})`);
+  await run(page).click();
+  await ended(page, 'Complete', 'Plan only, nothing ran.');
+  const lines = json(page, 1).locator('.line');
+  const whole = json(page, 1)
+    .getByRole('button', { name: /^Whole line/ })
+    .first();
+  await expect(whole).toBeVisible();
+  await expect(json(page, 1)).not.toContainText('END');
+  expect((await lines.first().boundingBox())?.height).toBe(30);
+  await whole.press('Enter');
+  const view = details(page, 1);
+  await expect(view.getByRole('heading')).toHaveText(/^Line \d+$/);
+  await expect(view.locator('pre')).toContainText('xxxEND');
+  await page.keyboard.press('Escape');
+  await expect(whole).toBeFocused();
+  await expect(view).toHaveCount(0);
+  expect(sent).toHaveLength(1);
+});
+
+/** How far under the top of an element a character stands. */
+const below = (element: Locator, mark: string) =>
+  element.evaluate((box, wanted) => {
+    const texts = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+    for (let node = texts.nextNode(); node; node = texts.nextNode()) {
+      const at = node.textContent?.indexOf(wanted) ?? -1;
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at + 1);
+      return range.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    }
+    return Number.NaN;
+  }, mark);
+
+test('long right-to-left strings inside other values are read from their beginning', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  const name = label();
+  // Its first letter is nowhere else in it.
+  const long = `\u05e9${'\u05d0\u05d1 '.repeat(100)}\u05d0`;
+  const seeded = await ask(
+    database,
+    `CREATE (:${name}S {v: $v, m: $m})-[:R {v: $v}]->(:${name}T)`,
+    new Map<string, Cell>([
+      ['v', long],
+      ['m', { type: 'map', entries: new Map([['k', long]]) }],
+    ]),
+  );
+  expect(seeded).toContain('"kind":"write"');
+  await write(
+    page,
+    `MATCH (a:${name}S)-[r:R]->(b) SET a.seen = 1 RETURN [a.v], a.m, a, r, ['\u05d0\u05d1', 1, '\u05d2\u05d3']`,
+  );
+  await run(page).click();
+  await ended(page, 'Saved');
+  for (const n of [0, 1, 2, 3]) {
+    await cell(page, 1, n).click();
+    const pre = details(page, 1).locator('pre');
+    await expect(pre).toContainText(long);
+    const [first = 0] = await lefts(pre, ['\u05e9']);
+    const box = await pre.boundingBox();
+    expect(first).toBeGreaterThan(box?.x ?? Number.NaN);
+    expect(first).toBeLessThan((box?.x ?? 0) + (box?.width ?? 0));
+    // On the first line.
+    expect(await below(pre, '\u05e9')).toBeLessThan(20);
+  }
+  // And each string is apart from the next, as in a line of JSON.
+  await cell(page, 1, 4).click();
+  const listed = details(page, 1).locator('pre');
+  const [first = 0, between = 0, last = 0] = await lefts(listed, ['\u05d0', '1,', '\u05d2']);
+  expect(first).toBeLessThan(between);
+  expect(between).toBeLessThan(last);
+  await cell(page, 1, 3).click();
+  await picture(page, 'details-rtl', [['.details pre', '--text']]);
+  expect(sent).toHaveLength(1);
+});
+
+test('the keys move among the cells, and reach the last row and column of a page', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  const name = label();
+  await fill(database, name, 50);
+  const columns = Array.from({ length: 150 }, (_, n) => `${n} AS c${n}`);
+  await write(page, `MATCH (n:${name}) SET n.seen = 1 RETURN ${columns.join(', ')}`);
+  await run(page).click();
+  await ended(page, 'Saved');
+  const box = grid(page, 1);
+  const stops = box.locator('td[tabindex="0"]');
+  /** The row and column, from 1, of the cell that has the focus, which is the one Tab stops at. */
+  const at = async (row: number, column: number) => {
+    const focused = box.locator('td:focus');
+    await expect(focused).toHaveAttribute('data-row', `${row - 1}`);
+    await expect(focused).toHaveAttribute('data-column', `${column - 1}`);
+    await expect(focused).toBeInViewport({ ratio: 0.9 });
+    // Nothing stands over its middle, or over its left edge, where the row numbers would.
+    const uncovered = await focused.evaluate((element) => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return [x + 3, x + width / 2].map((across) =>
+        element.contains(document.elementFromPoint(across, y + height / 2)),
+      );
+    });
+    expect(uncovered).toEqual([true, true]);
+    await expect(stops).toHaveCount(1);
+    await expect(box).toHaveAttribute('tabindex', '-1');
+  };
+  await button(page, 'Next columns of result 1').focus();
+  await page.keyboard.press('Tab');
+  await at(1, 1);
+  for (const [key, row, column] of [
+    ['ArrowUp', 1, 1],
+    ['ArrowLeft', 1, 1],
+    ['ArrowDown', 2, 1],
+    ['ArrowRight', 2, 2],
+    ['End', 2, 100],
+    ['ArrowRight', 2, 100],
+    // Back one at a time, into what the row numbers stand over.
+    ['ArrowLeft', 2, 99],
+    ['ArrowLeft', 2, 98],
+    ['ArrowLeft', 2, 97],
+    ['Home', 2, 1],
+    ['PageDown', 11, 1],
+    ['PageUp', 2, 1],
+    ['ControlOrMeta+End', 50, 1],
+    ['End', 50, 100],
+    ['ArrowDown', 50, 100],
+    // Back past the names and the row numbers, which stand over the box's edges.
+    ['ControlOrMeta+Home', 1, 100],
+    ['Home', 1, 1],
+  ] as const) {
+    await page.keyboard.press(key);
+    await at(row, column);
+  }
+  await page.keyboard.press('ControlOrMeta+End');
+  await page.keyboard.press('End');
+  // Scrolled away from, the box is the stop, until the cell is back.
+  await box.evaluate((element) => element.scrollTo(0, 0));
+  await expect(box).toHaveAttribute('tabindex', '0');
+  await expect(stops).toHaveCount(0);
+  await box.evaluate((element) => element.scrollTo(0, element.scrollHeight));
+  await expect(stops).toHaveCount(1);
+  // Another page of columns: the same place in it. The details go back to their own.
+  await stops.focus();
+  await page.keyboard.press('Enter');
+  await button(page, 'Next columns of result 1').click();
+  await expect(stops).toHaveAttribute('data-column', '100');
+  await details(page, 1).getByRole('button', { name: 'Close details' }).click();
+  await at(50, 100);
+  await expect(cards(page).locator('.columns')).toHaveText('Columns 1–100 of 150');
+  expect(sent).toHaveLength(1);
+});
+
+test('a scroll that takes the focused row out of the page leaves the focus on the table', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  const name = label();
+  await fill(database, name, 100);
+  await write(page, `MATCH (n:${name}) SET n.seen = 1 RETURN 7`);
+  await run(page).click();
+  await ended(page, 'Saved');
+  await rows(page, 1).first().locator('td').click();
+  await details(page, 1).getByRole('button', { name: 'Close details' }).click();
+  await expect(cell(page, 1, 0)).toBeFocused();
+  // Keys that the grid leaves to the box, which scrolls by them.
+  for (let n = 0; n < 6; n++) await page.keyboard.press('Space');
+  await expect(rows(page, 1).first()).not.toHaveAttribute('aria-rowindex', '2');
+  await expect(grid(page, 1)).toBeFocused();
+  await expect(grid(page, 1)).toHaveAttribute('tabindex', '0');
+  expect(sent).toHaveLength(1);
+});
+
+test('a scroll that takes the focused line out of the page leaves the focus on the lines', async ({
+  page,
+  app: { sent },
+}) => {
+  // A plan of many lines, one of the first of them cut.
+  const hops = '-[]->()'.repeat(30);
+  await write(page, `EXPLAIN MATCH (a)${hops} RETURN '${'x'.repeat(12_000)}' AS v`);
+  await run(page).click();
+  await ended(page, 'Complete', 'Plan only, nothing ran.');
+  const box = json(page, 1);
+  const whole = box.getByRole('button', { name: /^Whole line/ }).first();
+  // Focused where it is, without a scroll of its own.
+  await whole.focus();
+  await expect(whole).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(whole).toHaveCount(0);
+  await expect(box).toBeFocused();
+  expect(sent).toHaveLength(1);
+});
+
+test('a path, which the server does not yet make, is spelled in both views', async ({
+  page,
+  app: { between, sent },
+}) => {
+  // The answer is altered on its way: one string of it becomes a path.
+  const path = `{"$grax":"path","v":{"db":"${'0'.repeat(32)}","nodes":["1","2"],"edges":["3"]}}`;
+  between.alter('"PATH"', path);
+  await write(page, `CREATE (:${label()}) RETURN 'PATH'`);
+  await run(page).click();
+  await ended(page, 'Saved');
+  await expect(rows(page, 1).locator('td')).toHaveText(['path nodes 1, 2; relationships 3']);
+  await tab(page, 1, 'JSON').click();
+  await expect(json(page, 1).locator('.line').nth(1)).toHaveText(`[${path}]`);
   expect(sent).toHaveLength(1);
 });
 

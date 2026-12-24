@@ -1,4 +1,5 @@
-import { bounded, parts, pieces, statementParts, unsaid } from '../format/text.ts';
+import { memo } from 'react';
+import { bounded, type Part, parts, pieces, statementParts, unsaid } from '../format/text.ts';
 
 /** A text with what cannot be seen in it as its escape. */
 function Escaped({ text }: { text: string }) {
@@ -80,3 +81,20 @@ export function DbStatement({ text, limit }: Props) {
     </>
   );
 }
+
+/** Parts of a text, left to right and whole, with each string among them isolated. */
+export const DbParts = memo(function DbParts({ whole }: { whole: Part[] }) {
+  return (
+    <span dir="ltr">
+      {whole.map((part, at) =>
+        part.string ? (
+          // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one text never move.
+          <Isolated key={at} text={part.text} />
+        ) : (
+          // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one text never move.
+          <Escaped key={at} text={part.text} />
+        ),
+      )}
+    </span>
+  );
+});

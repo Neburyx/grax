@@ -106,7 +106,8 @@ export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props)
             onFrom={setColumn}
           />
         ) : (
-          <JsonView id={id} {...lines} />
+          // A plan's line has no cell of a table to be read whole by.
+          <JsonView id={id} {...lines} opens />
         ))}
       {!end && <Stop id={id} stopping={stopping} onStop={onStop} card={card} />}
       {end && (

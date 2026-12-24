@@ -19,3 +19,48 @@ export const COLUMNS = 100;
 export function page(from: number, total: number): [number, number] {
   return [from, Math.min(total, from + COLUMNS)];
 }
+
+/** The rows that PageUp and PageDown move by: about as many as are in view. */
+const LEAP = 9;
+
+export interface Place {
+  row: number;
+  column: number;
+}
+
+/**
+ * Where a key takes the grid from a cell, within the rows there are and the page of columns. `far`
+ * is Ctrl or Cmd, which Home and End alone use here.
+ */
+export function moved(
+  key: string,
+  far: boolean,
+  { row, column }: Place,
+  { rows, start, end }: { rows: number; start: number; end: number },
+): Place | undefined {
+  if (far && key !== 'Home' && key !== 'End') return undefined;
+  const to = (r: number, c: number): Place => ({
+    row: Math.min(Math.max(r, 0), rows - 1),
+    column: Math.min(Math.max(c, start), end - 1),
+  });
+  switch (key) {
+    case 'ArrowUp':
+      return to(row - 1, column);
+    case 'ArrowDown':
+      return to(row + 1, column);
+    case 'ArrowLeft':
+      return to(row, column - 1);
+    case 'ArrowRight':
+      return to(row, column + 1);
+    case 'PageUp':
+      return to(row - LEAP, column);
+    case 'PageDown':
+      return to(row + LEAP, column);
+    case 'Home':
+      return far ? to(0, column) : to(row, start);
+    case 'End':
+      return far ? to(rows - 1, column) : to(row, end - 1);
+    default:
+      return undefined;
+  }
+}

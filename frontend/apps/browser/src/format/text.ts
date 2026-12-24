@@ -73,3 +73,54 @@ export const statementParts = (statement: string) =>
     statement,
     tokens(statement).filter(({ kind }) => kind === 'string'),
   );
+
+/** The details of a value show no more than this at once. */
+export const PART = 100_000;
+
+/** An escape in quoted text that may go on past where the text before it ends. */
+const BEGUN = /\\(?:u[\da-f]{0,3})?$/;
+
+/** `end`, or where the escape that it falls in begins. */
+function whole(text: string, from: number, end: number): number {
+  // No escape still unfinished is longer than five: `\u000`.
+  const begun = BEGUN.exec(text.slice(Math.max(from, end - 5), end));
+  if (!begun) return end;
+  const at = end - begun[0].length;
+  // An even run of them up to here is escaped backslashes, and begins nothing.
+  let run = 0;
+  while (at - run >= from && text[at - run] === '\\') run++;
+  return run % 2 === 1 ? at : end;
+}
+
+/**
+ * Where each part of a text begins, and its end. No part halves a character, nor, unless the text is
+ * plain, an escape.
+ */
+export function cuts(text: string, size: number, plain: boolean): number[] {
+  const at = [0];
+  let from = 0;
+  while (text.length - from > size) {
+    const end = from + bounded(text.slice(from, from + size + 1), size).shown.length;
+    from = plain ? end : whole(text, from, end);
+    at.push(from);
+  }
+  at.push(text.length);
+  return at;
+}
+
+/**
+ * What of each part lies from `from` up to `to`. The strings are found in the whole text first, so
+ * that one which a cut falls in is still known for a string on both sides of it.
+ */
+export function within(whole: Part[], from: number, to: number): Part[] {
+  const found: Part[] = [];
+  let at = 0;
+  for (const { text, string } of whole) {
+    const next = at + text.length;
+    if (next > from && at < to) {
+      found.push({ text: text.slice(Math.max(0, from - at), to - at), string });
+    }
+    at = next;
+  }
+  return found;
+}

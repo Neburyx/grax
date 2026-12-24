@@ -183,6 +183,11 @@ dialog .actions {
   font: 12px / 30px var(--mono);
 }
 
+/* A cell that takes the focus is scrolled clear of the names and the row numbers. */
+.grid {
+  scroll-padding: 30px 0 0 64px;
+}
+
 .lines:focus-visible,
 .grid:focus-visible {
   outline: 2px solid var(--focus);
@@ -237,6 +242,36 @@ dialog .actions {
   left: 0;
 }
 
+.grid td:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.details {
+  margin-top: 8px;
+}
+
+.details h3 {
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.card .details pre {
+  max-height: 300px;
+  margin: 8px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+}
+
+.card .details pre:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 .pager {
   display: flex;
   align-items: baseline;
@@ -270,6 +305,13 @@ dialog .actions {
 
 .card button {
   margin-top: 8px;
+}
+
+/* Fits the 30px of its line. */
+.card .line button {
+  margin: 0 8px 0 0;
+  padding: 0 6px;
+  font: 12px / 20px var(--font);
 }
 
 .tools {

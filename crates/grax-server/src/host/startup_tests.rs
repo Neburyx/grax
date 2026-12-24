@@ -179,12 +179,22 @@ fn hung_poll() -> (mpsc::Sender<()>, mpsc::Receiver<Instant>) {
     (release, polled)
 }
 
-/// Let the poll go once the start is past its wait.
-fn release_after_the_start(input: &mut HostInput, release: mpsc::Sender<()>) {
+/// How long after the poll began the start was past its wait and its binds, where `release` also
+/// lets a held poll go. Opening and closing the database are outside it, so a slow machine does not
+/// count against the wait.
+fn time_the_start(
+    input: &mut HostInput,
+    polled: mpsc::Receiver<Instant>,
+    release: Option<mpsc::Sender<()>>,
+) -> mpsc::Receiver<Duration> {
+    let (timed, waited) = mpsc::channel();
     input.probes.serving = Some(Box::new(move |_| {
+        let poll_began = polled.recv_timeout(BOUND).expect("a poll began");
+        timed.send(poll_began.elapsed()).unwrap();
         drop(release);
         Box::pin(async {})
     }));
+    waited
 }
 
 /// An error stream that refuses the readiness line.
@@ -225,19 +235,13 @@ in_a_child!(a_first_poll_that_hangs_is_waited_for_no_longer, hung);
 fn hung() {
     let fixture = Fixture::new("hung");
     let (release, polled) = hung_poll();
-    let (bound, waited) = mpsc::channel();
+    let mut timed = None;
     let began = Instant::now();
     let (run, lines) = run(&fixture, |input| {
-        // Runs once the line is written and the listeners are bound.
-        input.probes.serving = Some(Box::new(move |_| {
-            let poll_began: Instant = polled.recv_timeout(BOUND).expect("a poll began");
-            bound.send(poll_began.elapsed()).unwrap();
-            drop(release);
-            Box::pin(async {})
-        }));
+        timed = Some(time_the_start(input, polled, Some(release)));
     });
     assert!(began.elapsed() >= Duration::from_secs(5));
-    let waited = waited.recv().expect("the start went on");
+    let waited = timed.unwrap().recv().expect("the start went on");
     assert!(waited < Duration::from_secs(8), "{waited:?}");
     assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
     let line = readiness_line(&lines);
@@ -253,10 +257,20 @@ in_a_child!(a_start_does_not_wait_for_a_poll_that_cannot_come, no_poll);
 
 fn no_poll() {
     let fixture = Fixture::new("no-poll");
-    plant_poll_hook(|| panic!("injected"), Duration::from_secs(10));
-    let began = Instant::now();
-    let (run, lines) = run(&fixture, |_| {});
-    assert!(began.elapsed() < Duration::from_secs(5), "{lines:?}");
+    let (polling, polled) = mpsc::channel();
+    plant_poll_hook(
+        move || {
+            let _ = polling.send(Instant::now());
+            panic!("injected");
+        },
+        Duration::from_secs(10),
+    );
+    let mut timed = None;
+    let (run, lines) = run(&fixture, |input| {
+        timed = Some(time_the_start(input, polled, None));
+    });
+    let waited = timed.unwrap().recv().expect("the start went on");
+    assert!(waited < Duration::from_secs(4), "{waited:?}");
     let line = readiness_line(&lines);
     assert!(
         line.contains(" readiness=not_ready health=unknown "),
@@ -274,16 +288,19 @@ fn stopped() {
     let (release, polled) = hung_poll();
     let stop = HostStop::new();
     let request = stop.clone();
+    let (forward, forwarded) = mpsc::channel();
     let asking = thread::spawn(move || {
-        polled.recv_timeout(BOUND).expect("a poll began");
+        let poll_began = polled.recv_timeout(BOUND).expect("a poll began");
+        forward.send(poll_began).unwrap();
         request.request();
     });
-    let began = Instant::now();
+    let mut timed = None;
     let (run, lines) = run(&fixture, |input| {
         input.stop = stop;
-        release_after_the_start(input, release);
+        timed = Some(time_the_start(input, forwarded, Some(release)));
     });
-    assert!(began.elapsed() < Duration::from_secs(5), "{lines:?}");
+    let waited = timed.unwrap().recv().expect("the start went on");
+    assert!(waited < Duration::from_secs(4), "{waited:?}");
     asking.join().unwrap();
     let line = readiness_line(&lines);
     assert!(

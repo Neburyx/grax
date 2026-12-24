@@ -7475,10 +7475,10 @@ fn decode_label_frontier_node(entry: TraversalEntry<'_>) -> Result<u64, StorageE
 /// least one more matching key exists beyond them. The scan starts just after `after`, a key
 /// earlier segments removed everything up to, or else at the prefix. Neutral replacement for the
 /// former raw `scan_generation_prefix`: reads through the existing `CfId::PropIndex` borrowing traversal arm, generic over `impl
-/// BorrowingTraversal` (mirroring `scan_label_from_neutral`'s own generalization). The upper bound
-/// stays unbounded (a `prop_index` key's suffix bytes make a fixed upper bound impossible to
-/// construct directly), so the manual `starts_with` prefix check that stops the scan is preserved
-/// exactly, byte for byte, from the raw version.
+/// BorrowingTraversal` (mirroring `scan_label_from_neutral`'s own generalization). The scan ends
+/// before the prefix's successor, so the engine does not walk removed entries of what follows; only
+/// the all-`0xFF` prefix has no successor and is left unbounded. The `starts_with` check stays as a
+/// guard.
 fn scan_generation_prefix_neutral(
     local: &impl BorrowingTraversal,
     index_id: u32,
@@ -7493,14 +7493,14 @@ fn scan_generation_prefix_neutral(
         Some(key) => TraversalBound::Excluded(LogicalValue::Bytes(key)),
         None => TraversalBound::Included(LogicalValue::Bytes(&prefix)),
     };
+    let past_prefix = order_key::successor(&prefix);
+    let end = past_prefix
+        .as_deref()
+        .map_or(TraversalBound::Unbounded, |key| {
+            TraversalBound::Excluded(LogicalValue::Bytes(key))
+        });
     let walk = |take: &mut dyn FnMut(&[u8]) -> bool| -> Result<bool, StorageError> {
-        let mut cursor = local.traverse(
-            CfId::PropIndex,
-            TraversalBounds {
-                start,
-                end: TraversalBound::Unbounded,
-            },
-        )?;
+        let mut cursor = local.traverse(CfId::PropIndex, TraversalBounds { start, end })?;
         segment_budget::note_list_scan()?;
         while let Some(entry) = cursor.next_entry()? {
             let key = entry.key();

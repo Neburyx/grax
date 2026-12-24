@@ -2,7 +2,12 @@
 import { execute } from './execute.ts';
 import type { FromWorker, ToWorker } from './protocol.ts';
 
-const runs = new Map<number, AbortController>();
+interface Running {
+  controller: AbortController;
+  stop?: (askedAt: number) => void;
+}
+
+const runs = new Map<number, Running>();
 const post = (message: FromWorker) => self.postMessage(message);
 
 /**
@@ -22,18 +27,26 @@ self.onunhandledrejection = (event) => {
 self.onmessage = async ({ data }: MessageEvent<ToWorker>) => {
   try {
     if (data.type === 'abort') {
-      runs.get(data.runId)?.abort();
+      runs.get(data.runId)?.controller.abort();
       return;
     }
-    const { type, runId, queryHandle, body } = data;
+    if (data.type === 'stop') {
+      if (!Number.isSafeInteger(data.runId) || !Number.isFinite(data.askedAt)) report();
+      else runs.get(data.runId)?.stop?.(data.askedAt);
+      return;
+    }
+    const { type, runId, queryHandle, body, deadlineMs } = data;
     const texts = typeof queryHandle === 'string' && typeof body === 'string';
-    if (type !== 'start' || !texts || !Number.isSafeInteger(runId) || runs.has(runId)) {
+    const timed = deadlineMs === undefined || Number.isSafeInteger(deadlineMs);
+    if (type !== 'start' || !texts || !timed || !Number.isSafeInteger(runId) || runs.has(runId)) {
       report();
       return;
     }
-    const controller = new AbortController();
-    runs.set(data.runId, controller);
-    await execute(data, controller.signal, post);
+    const run: Running = { controller: new AbortController() };
+    runs.set(data.runId, run);
+    await execute(data, run.controller.signal, post, (stop) => {
+      run.stop = stop;
+    });
     runs.delete(data.runId);
   } catch {
     report();

@@ -26,6 +26,9 @@ import http.client
 import json
 import os
 import random
+import secrets
+import shutil
+import socket
 import string
 import subprocess
 import sys
@@ -69,31 +72,62 @@ def _drop_conn():
         _tls.conn = None
 
 
+class UnknownOutcome(RuntimeError):
+    """A response was lost, so the statement may or may not have run."""
+
+
 def send(host, port, statement, mode="auto", retries=6):
-    """POST one statement. Returns the decoded JSON body dict. Retries transient throttling."""
-    body = json.dumps({
-        "statement": statement, "params": {}, "mode": mode,
-        "framing": "json", "format_version": 2,
-    })
+    """POST one statement. Returns the decoded JSON body dict. Retries transient failures.
+
+    Each request carries a query_handle, which the server remembers for a few minutes after the
+    request finishes and refuses to accept twice. So:
+      * no response (the statement may have run): resend the same handle, so it cannot run twice.
+        A refusal of that resend, or running out of retries, raises UnknownOutcome.
+      * 429/503 (the statement was not applied): send it again under a new handle, because the
+        refused one is already used up. Not after a lost response: the earlier attempt may be the
+        one still running.
+    """
+    def new_body():
+        return json.dumps({
+            "query_handle": secrets.token_urlsafe(16),  # 16 random bytes, unpadded base64url
+            "statement": statement, "params": {}, "mode": mode,
+            "framing": "json", "format_version": 2,
+        })
+
+    body = new_body()
+    lost = False  # some attempt may have reached the server without us seeing its answer
     last = None
     for attempt in range(retries):
+        sent = False
         try:
             c = _conn(host, port)
+            if c.sock is None:
+                c.connect()
+            sent = True
             c.request("POST", "/query", body=body, headers={"content-type": "application/json"})
             resp = c.getresponse()
             data = resp.read()
-            if resp.status == 200:
-                return json.loads(data)
-            if resp.status in (429, 503):  # writer lane momentarily saturated — back off and retry
-                last = f"HTTP {resp.status}: {data.decode('utf-8', 'replace')}"
-                _drop_conn()
-                time.sleep(0.02 * (attempt + 1))
-                continue
-            raise RuntimeError(f"HTTP {resp.status}: {data.decode('utf-8', 'replace')}\n  stmt: {statement[:200]}")
-        except (http.client.HTTPException, ConnectionError, OSError) as exc:
+        except (http.client.HTTPException, OSError) as exc:
+            lost = lost or sent
             last = repr(exc)
             _drop_conn()
             time.sleep(0.02 * (attempt + 1))
+            continue
+        if resp.status == 200:
+            return json.loads(data)
+        text = data.decode("utf-8", "replace")
+        if resp.status in (429, 503):  # writer lane momentarily saturated — back off and retry
+            last = f"HTTP {resp.status}: {text}"
+            if not lost:
+                body = new_body()
+            _drop_conn()
+            time.sleep(0.02 * (attempt + 1))
+            continue
+        if lost and resp.status == 400 and json.loads(data).get("code") == "INVALID_ARGUMENT":
+            raise UnknownOutcome(f"response lost and the resend was refused; not sent again\n  stmt: {statement[:200]}")
+        raise RuntimeError(f"HTTP {resp.status}: {text}\n  stmt: {statement[:200]}")
+    if lost:
+        raise UnknownOutcome(f"response lost, retries exhausted: {last}\n  stmt: {statement[:200]}")
     raise RuntimeError(f"retries exhausted: {last}")
 
 
@@ -175,6 +209,7 @@ def run_phase(host, port, statements, concurrency):
     """Dispatch pre-built statements across a thread pool. Returns metrics dict."""
     lat_ms = []
     errors = 0
+    unknown = 0
     lock = threading.Lock()
 
     def task(stmt):
@@ -184,6 +219,11 @@ def run_phase(host, port, statements, concurrency):
             dt = (time.perf_counter() - t0) * 1000.0
             with lock:
                 lat_ms.append(dt)
+        except UnknownOutcome as exc:  # not a failure: it may well have been applied
+            with lock:
+                nonlocal unknown
+                unknown += 1
+            sys.stderr.write(f"  ? {exc}\n")
         except Exception as exc:  # noqa: BLE001 — tally, keep going
             with lock:
                 nonlocal errors
@@ -195,7 +235,7 @@ def run_phase(host, port, statements, concurrency):
         list(ex.map(task, statements))
     wall = time.perf_counter() - t0
     return {
-        "requests": len(statements), "errors": errors, "wall_s": wall,
+        "requests": len(statements), "errors": errors, "unknown": unknown, "wall_s": wall,
         "p50_ms": pct(lat_ms, 0.50), "p95_ms": pct(lat_ms, 0.95),
         "p99_ms": pct(lat_ms, 0.99), "max_ms": max(lat_ms) if lat_ms else 0.0,
     }
@@ -219,12 +259,42 @@ def wait_health(host, port, timeout_s=30):
     return False
 
 
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def is_listening(port):
+    with socket.socket() as sock:
+        sock.settimeout(2)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def stop_server(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 def spawn_server(binary, dbpath, port):
     proc = subprocess.Popen([binary, dbpath, f"127.0.0.1:{port}"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-    if not wait_health("127.0.0.1", port):
-        proc.terminate()
-        raise RuntimeError("spawned server did not become healthy")
+    try:
+        healthy = wait_health("127.0.0.1", port)
+        # /health cannot say who answered. A server that lost the port to another process exits after
+        # opening its store, so give it time to do that before trusting the answer.
+        time.sleep(0.5)
+        if proc.poll() is not None:
+            raise RuntimeError(f"spawned server exited (status {proc.returncode}); is port {port} taken?")
+        if not healthy:
+            raise RuntimeError("spawned server did not become healthy")
+    except BaseException:  # the caller never gets proc, so a Ctrl-C here must stop the server
+        stop_server(proc)
+        raise
     return proc
 
 
@@ -242,33 +312,35 @@ def main():
     ap.add_argument("--attach-extra", type=int, default=2, help="extra all-new pairs per anchored request")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--binary", default="target/release/examples/serve")
-    ap.add_argument("--port", type=int, default=8110, help="port when spawning a server")
-    ap.add_argument("--keep-db", action="store_true")
+    ap.add_argument("--port", type=int, default=None, help="port when spawning a server (default: a free one)")
+    ap.add_argument("--keep-db", action="store_true", help="keep the spawned server's database folder")
     ap.add_argument("--out", default=None, help="write the JSON result to this path")
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
 
     proc = None
-    dbpath = None
+    own_dir = None
     if args.url:
         u = args.url.replace("http://", "").replace("https://", "")
         host, _, port_s = u.partition(":")
         port = int(port_s or "80")
     else:
-        host, port = "127.0.0.1", args.port
-        dbpath = os.path.join(tempfile.gettempdir(), f"grax-load-{'idx' if args.index else 'noidx'}-{args.nodes}.db")
-        for suffix in ("", "-lock"):
-            try:
-                os.remove(dbpath + suffix)
-            except OSError:
-                pass
+        host, port = "127.0.0.1", free_port() if args.port is None else args.port
+        if is_listening(port):
+            sys.exit(f"something is already listening on 127.0.0.1:{port}; "
+                     "stop it, pass another --port, or target it with --url")
         if not os.path.exists(args.binary):
             sys.exit(f"release binary not found: {args.binary}\n  build it: cargo build --release -p grax-server --example serve")
-        print(f"spawning release server on 127.0.0.1:{port} (db={dbpath}) ...")
-        proc = spawn_server(args.binary, dbpath, port)
+        # A fresh folder per run: nothing from an earlier or concurrent run is reused or deleted.
+        own_dir = tempfile.mkdtemp(prefix=f"grax-load-{'idx' if args.index else 'noidx'}-{args.nodes}-")
+        dbpath = os.path.join(own_dir, "store.db")
 
     try:
+        if own_dir:
+            print(f"spawning release server on 127.0.0.1:{port} (db={dbpath}) ...")
+            proc = spawn_server(args.binary, dbpath, port)
+
         phase2_nodes = int(args.nodes * args.phase2_frac)
         phase1_nodes = args.nodes - phase2_nodes
         phase1_nodes -= phase1_nodes % 2  # pairs
@@ -316,6 +388,7 @@ def main():
         result["total"] = {
             "nodes": tot_nodes, "edges": tot_edges, "wall_s": tot_wall,
             "errors": m1["errors"] + m2["errors"],
+            "unknown": m1["unknown"] + m2["unknown"],
             "nodes_per_s": tot_nodes / tot_wall if tot_wall else 0,
             "edges_per_s": tot_edges / tot_wall if tot_wall else 0,
         }
@@ -323,7 +396,11 @@ def main():
         # ---- verify node counts per label ----
         verified = 0
         for lbl in LABELS:
-            r = send(host, port, f"MATCH (n:{lbl}) RETURN count(*) AS c")
+            query = f"MATCH (n:{lbl}) RETURN count(*) AS c"
+            try:
+                r = send(host, port, query)
+            except UnknownOutcome:  # a read is safe to ask again, as a new request
+                r = send(host, port, query)
             verified += r["body"]["rows"][0][0]
         result["verified_nodes"] = verified
 
@@ -335,17 +412,12 @@ def main():
             print(f"\n(json written to {args.out})")
     finally:
         if proc is not None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            if dbpath and not args.keep_db:
-                for suffix in ("", "-lock"):
-                    try:
-                        os.remove(dbpath + suffix)
-                    except OSError:
-                        pass
+            stop_server(proc)
+        if own_dir:
+            if args.keep_db:
+                print(f"database kept in {own_dir}")
+            else:
+                shutil.rmtree(own_dir)
 
 
 def print_report(r):
@@ -368,6 +440,7 @@ def print_report(r):
     print("  " + "-" * (len(hdr) - 2))
     print(f"  {'TOTAL':<10}{'':>7}{t['nodes']:>9}{t['edges']:>8}{t['wall_s']:>10.3f}{t['nodes_per_s']:>11.0f}")
     print(f"\n  edges/s: {t['edges_per_s']:.0f}   errors: {t['errors']}   "
+          f"unknown outcome: {t['unknown']}   "
           f"verified nodes (count(*) per label): {r['verified_nodes']}")
 
 

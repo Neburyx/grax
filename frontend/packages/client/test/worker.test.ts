@@ -25,6 +25,7 @@ it.each<[string, object]>([
   ['without a run number', { ...start, runId: '2' }],
   ['without a handle', { ...start, runId: 2, queryHandle: 1 }],
   ['without a body', { ...start, runId: 2, body: undefined }],
+  ['with a deadline that is no whole number', { ...start, runId: 2, deadlineMs: '20000' }],
 ])('starts nothing for a message %s', async (_, data) => {
   vi.mocked(execute).mockClear();
   postMessage.mockClear();
@@ -44,4 +45,21 @@ it('starts a run number once, and stops that run when told', async () => {
   await scope.onmessage?.({ data: { type: 'abort', runId: 9 } });
   expect(vi.mocked(execute).mock.calls[0]?.[1].aborted).toBe(true);
   expect(postMessage.mock.calls).toEqual([[null]]);
+});
+
+it('hands a stop to the run it names, and reports one that is not well formed', async () => {
+  vi.mocked(execute).mockClear();
+  postMessage.mockClear();
+  const stop = vi.fn();
+  vi.mocked(execute).mockImplementationOnce((_start, _signal, _post, hand) => {
+    hand?.(stop);
+    return new Promise(() => {});
+  });
+  scope.onmessage?.({ data: { ...start, runId: 11 } });
+  await scope.onmessage?.({ data: { type: 'stop', runId: 11, askedAt: 5 } });
+  await scope.onmessage?.({ data: { type: 'stop', runId: 12, askedAt: 5 } });
+  expect([stop.mock.calls, postMessage.mock.calls]).toEqual([[[5]], []]);
+  await scope.onmessage?.({ data: { type: 'stop', runId: '11', askedAt: 5 } });
+  await scope.onmessage?.({ data: { type: 'stop', runId: 11, askedAt: Number.NaN } });
+  expect([stop.mock.calls.length, postMessage.mock.calls]).toEqual([1, [[null], [null]]]);
 });

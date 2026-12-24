@@ -1,10 +1,19 @@
-import { describe, expect, it, vi } from 'vitest';
-import { createClient, isComplete, type RunEnd, type WorkerPort } from '../src/index.ts';
-import type { FromWorker, ToWorker } from '../src/protocol.ts';
+import type { StatementMode } from '@grax/wire';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { WorkerPort } from '../src/index.ts';
+import type { FromWorker, RunEnd, ToWorker } from '../src/protocol.ts';
+import { closeClients, createClient } from './clients.ts';
+
+afterEach(() => {
+  closeClients();
+  // Here, so that a case that fails leaves neither behind.
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 const statement = { statement: 'RETURN 1', mode: 'read' } as const;
 const response = { body: { kind: 'committed' } } as never;
-const done: RunEnd = { kind: 'response', status: 200, response };
+const done: RunEnd = { kind: 'response', status: 200, response, rowsDropped: 0 };
 
 function setup() {
   const sent: ToWorker[] = [];
@@ -17,20 +26,26 @@ function setup() {
   };
   const client = createClient(() => worker);
   const sink = { header: vi.fn(), rows: vi.fn() };
-  const say = (data: FromWorker) => worker.onmessage?.({ data });
+  // As with a `Worker`, nothing comes once it is ended.
+  const say = (data: FromWorker) =>
+    vi.mocked(worker.terminate).mock.calls.length || worker.onmessage?.({ data });
   return { client, worker, sent, sink, say };
 }
+/** The end of a failure as a worker posts it, and as a read run that was sent is then told. */
+const posted = (name: string, status: number | null = null) =>
+  ({ kind: 'failure', failure: name, status }) as RunEnd;
 const failure = (name: string, status: number | null = null) => ({
   kind: 'failure',
   failure: name,
   status,
+  state: 'failed',
 });
 
 describe('client', () => {
   it('gives each run a handle of its own, also after a failure', async () => {
     const { client, sent, sink, say } = setup();
     const first = client.start(statement, sink);
-    say({ type: 'end', runId: first.id, end: { ...failure('network'), status: null } as RunEnd });
+    say({ type: 'end', runId: first.id, end: posted('network') });
     await first.done;
     const second = client.start(statement, sink);
     expect(second.queryHandle).not.toBe(first.queryHandle);
@@ -49,8 +64,9 @@ describe('client', () => {
     say({ type: 'header', runId: id, columns: ['n'], bytes: 3 });
     say({ type: 'rows', runId: id, rows: [[1 as never]], bytes: [4] });
     say({ type: 'end', runId: id, end });
+    say({ type: 'released', runId: id });
     say({ type: 'rows', runId: id, rows: [[2 as never]], bytes: [4] });
-    expect(await ended).toBe(end);
+    expect(await ended).toStrictEqual({ ...(end as object), state: 'complete' });
     expect(sink.header.mock.calls).toEqual([[['n'], 3]]);
     expect(sink.rows.mock.calls).toEqual([[[[1]], [4]]]);
   });
@@ -86,7 +102,8 @@ describe('client', () => {
     client.start(statement, sink).close();
     expect(sent[1]).toEqual({ type: 'abort', runId: 1 });
     worker.onerror?.();
-    expect(await client.start(statement, sink).done).toEqual(failure('worker'));
+    const unsent = await client.start(statement, sink).done;
+    expect(unsent).toEqual({ ...failure('worker'), neverSent: true });
     expect(sent).toHaveLength(2);
   });
 
@@ -116,6 +133,8 @@ describe('client', () => {
   }
   it.each<[string, (object | null)[]]>([
     ['nothing at all', [null]],
+    ['a release before anything', [{ type: 'released' }]],
+    ['a release before the end', [response200, header, row, { type: 'released' }]],
     ['an unknown type', [{ type: 'more' }]],
     ['a header before the response', [header]],
     ['a second response', [response200, response200]],
@@ -162,7 +181,8 @@ describe('client', () => {
     ['a refusing terminal said to be alone after a header', [response200, header, refusing({}, 0)]],
     ['a refusing terminal said to follow a header', [response200, refusing({}, 0, false)]],
     ['an end with another status', [{ ...response200, status: 201 }, ended]],
-    ['a failure only the page declares', [{ type: 'end', end: failure('closed') }]],
+    ['a failure only the page declares', [{ type: 'end', end: posted('closed') }]],
+    ['an overdue end of a run with no deadline', [{ type: 'end', end: posted('overdue') }]],
   ])('takes %s for a broken worker', async (_, messages) => {
     const { client, worker, sink } = setup();
     const run = client.start(statement, sink);
@@ -182,7 +202,7 @@ describe('client', () => {
     for (const message of [...before, { type: 'end', end }]) {
       say({ runId: run.id, ...message } as never);
     }
-    expect(await run.done).toEqual(end);
+    expect(await run.done).toEqual({ ...end, state: 'failed' });
   });
 
   it('takes a version mismatch after rows, and sends the next run as any other', async () => {
@@ -192,15 +212,14 @@ describe('client', () => {
       say({ runId: first.id, ...message } as never);
     }
     const end = await first.done;
-    expect(end).toEqual(mismatch(200));
-    expect(isComplete(end)).toBe(false);
+    expect(end).toEqual({ ...mismatch(200), state: 'failed' });
     // Nothing is sent again by itself, and nothing is kept of the mismatch.
     expect(sent).toHaveLength(1);
     const next = client.start(statement, sink);
     expect(sent).toHaveLength(2);
     say({ type: 'response', runId: next.id, status: 200 });
     say({ type: 'end', runId: next.id, end: done });
-    expect(await next.done).toEqual(done);
+    expect(await next.done).toEqual({ ...done, state: 'committed' });
   });
 
   const failedBy = (kind: string, lone: unknown, more: object = {}) => {
@@ -253,15 +272,16 @@ describe('client', () => {
       throw new Error('RETURN secret');
     };
     const none = createClient(fails);
-    expect(await none.start(statement, sink).done).toEqual(failure('worker'));
+    const unsent = { ...failure('worker'), neverSent: true };
+    expect(await none.start(statement, sink).done).toEqual(unsent);
     for (const after of [0, 1]) {
       const { client, worker } = setup();
       let calls = 0;
       worker.postMessage = () => calls++ === after && fails();
       const run = client.start(statement, sink);
       run.close();
-      expect(await run.done).toEqual(failure(after ? 'aborted' : 'worker'));
-      expect(await client.start(statement, sink).done).toEqual(failure('worker'));
+      expect(await run.done).toEqual(after ? failure('aborted') : unsent);
+      expect(await client.start(statement, sink).done).toEqual(unsent);
     }
     const { worker } = setup();
     const preventDefault = vi.fn();
@@ -274,7 +294,7 @@ describe('client', () => {
     client.start(statement, sink).close();
     const next = client.start(statement, sink);
     say({ type: 'response', runId: 1, status: 200 });
-    say({ type: 'end', runId: next.id, end: { ...failure('network'), status: null } as RunEnd });
+    say({ type: 'end', runId: next.id, end: posted('network') });
     expect(await next.done).toEqual(failure('network'));
   });
 
@@ -304,10 +324,53 @@ describe('client', () => {
       statement: once('statement', 'RETURN 1'),
       mode: once('mode', 'write'),
       params: once('params', undefined),
+      deadlineMs: once('deadlineMs', 30_000),
     });
     expect(client.start(input, sink).mode).toBe('write');
     expect(sent).toMatchObject([{ body: expect.stringContaining('"mode":"write"') }]);
-    expect(reads).toEqual(['statement', 'mode', 'params']);
+    expect(reads).toEqual(['statement', 'mode', 'params', 'deadlineMs']);
+  });
+
+  it.each<[StatementMode, number | undefined, string]>([
+    ['read', undefined, 'null'],
+    ['write', undefined, '{"timeout_ms":20000}'],
+    ['auto', undefined, '{"timeout_ms":20000}'],
+    ['write', 20_000, '{"timeout_ms":20000}'],
+    ['auto', 300_000, '{"timeout_ms":300000}'],
+  ])('sends of a %s run with deadline %s: %s', (mode, deadlineMs, member) => {
+    vi.useFakeTimers();
+    const { client, sent, sink } = setup();
+    const run = client.start({ ...statement, mode, deadlineMs }, sink);
+    const ms = member === 'null' ? undefined : Number(/\d+/.exec(member));
+    expect(sent).toMatchObject([
+      { body: expect.stringContaining(`"requested_deadline":${member},`) },
+    ]);
+    expect([run.deadlineMs, (sent[0] as { deadlineMs?: number }).deadlineMs]).toEqual([ms, ms]);
+    // The page sets no timer: the wait is the worker's.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('refuses any other deadline, sends nothing and keeps no place', () => {
+    const { client, sent, sink } = setup();
+    const drawn = vi.spyOn(crypto, 'getRandomValues');
+    const refused: [StatementMode, unknown][] = [
+      ['read', 20_000],
+      ['read', null],
+      ['write', 19_999],
+      ['write', 300_001],
+      ['auto', 20_000.5],
+      ['write', Number.NaN],
+      ['write', Number.POSITIVE_INFINITY],
+      ['write', '30000'],
+      ['write', null],
+    ];
+    for (const [mode, deadlineMs] of refused) {
+      const input = { ...statement, mode, deadlineMs: deadlineMs as number };
+      expect(() => client.start(input, sink)).toThrow(/^wire: invalid-member$/);
+    }
+    expect([sent, drawn.mock.calls]).toEqual([[], []]);
+    for (let place = 0; place < 3; place++) client.start(statement, sink);
+    expect(sent).toHaveLength(3);
   });
 
   it('says only the kind of what reading its input throws, and sends nothing', () => {
@@ -327,14 +390,114 @@ describe('client', () => {
     expect(sent).toEqual([]);
   });
 
-  it.each<[string, object, boolean]>([
-    ['a response', { kind: 'response' }, true],
-    ['a clean stream', { kind: 'stream', end: { body: { kind: 'clean' } } }, true],
-    ['a stream ended for a reason', { kind: 'stream', end: { body: { kind: 'reason' } } }, false],
-    ['a failed stream', { kind: 'stream', end: { body: { kind: 'error' } } }, false],
-    ['a lone terminal', { kind: 'terminal', end: { body: { kind: 'reason' } } }, false],
-    ['a refusal', { kind: 'refused' }, false],
-  ])('takes %s for complete only if it is', (_, end, complete) => {
-    expect(isComplete(end as RunEnd)).toBe(complete);
+  it('marks a run that cannot have been sent, and no other', async () => {
+    const write = { statement: 'RETURN 1', mode: 'write' } as const;
+    const unsent = { kind: 'failure', neverSent: true, state: 'failed' };
+    const fails = () => {
+      throw new Error('no worker');
+    };
+    const { sink } = setup();
+    const none = createClient(fails);
+    expect(await none.start(write, sink).done).toMatchObject(unsent);
+
+    const told = setup();
+    told.worker.postMessage = fails;
+    expect(await told.client.start(write, sink).done).toMatchObject(unsent);
+
+    const closed = setup();
+    const input = {
+      ...write,
+      get statement() {
+        closed.client.close();
+        return 'RETURN 1';
+      },
+    };
+    expect(await closed.client.start(input, sink).done).toMatchObject(unsent);
+    expect(closed.sent).toEqual([]);
+
+    // Once posted, the worker may have sent it, however the run ends.
+    for (const end of ['close', 'error'] as const) {
+      const { client, worker } = setup();
+      const run = client.start(write, sink);
+      if (end === 'close') client.close();
+      else worker.onerror?.();
+      const result = await run.done;
+      expect(result.state).toBe('unknown');
+      expect('neverSent' in result).toBe(false);
+    }
+  });
+
+  it.each<[string, object[]]>([
+    [
+      'a refusal with a code of no list',
+      [{ type: 'end', end: { kind: 'refused', status: 200, error: { code: 'NEW' } } }],
+    ],
+    [
+      'a terminal with a code of no list',
+      [failedBy('terminal', true, { body: { kind: 'error', code: 'NEW' } })],
+    ],
+    [
+      'a terminal with a reason of no list',
+      [failedBy('terminal', true, { body: { kind: 'reason', reason: 'new', rowsReturned: 0n } })],
+    ],
+  ])('takes %s for a broken worker, whose outcome is unknown', async (_, messages) => {
+    const { client, sink, say } = setup();
+    const run = client.start({ statement: 'RETURN 1', mode: 'write' }, sink);
+    for (const message of [response200, ...messages]) {
+      say({ runId: run.id, ...message } as never);
+    }
+    const result = await run.done;
+    expect(result).toMatchObject({ kind: 'failure', failure: 'worker', state: 'unknown' });
+    expect('neverSent' in result).toBe(false);
+  });
+
+  const refusal = { code: 'BUSY' };
+  const clean = { body: { kind: 'clean', rowsReturned: 0n }, delivered: 0, lone: false };
+  const reason = {
+    body: { kind: 'reason', reason: 'deadline', rowsReturned: 0n },
+    delivered: 0,
+    lone: true,
+  };
+  const other = { kind: 'error', code: 'UNSUPPORTED_VERSION' };
+  /** Each way a worker can end a run, as it may; `headed` says whether a header came first. */
+  const ends: [string, boolean, object][] = [
+    ['stream', true, { kind: 'stream', end: clean }],
+    ['terminal', false, { kind: 'terminal', end: reason }],
+    ['response', false, { kind: 'response', response, rowsDropped: 0 }],
+    ['refused', false, { kind: 'refused', error: refusal }],
+    ['answer mismatch', false, { kind: 'version-mismatch', source: 'answer' }],
+    ['refusal mismatch', false, { kind: 'version-mismatch', source: 'refusal' }],
+    [
+      'terminal mismatch',
+      false,
+      {
+        kind: 'version-mismatch',
+        source: 'terminal',
+        end: { body: other, delivered: 0, lone: true },
+      },
+    ],
+    ['failure', false, { kind: 'failure', failure: 'network' }],
+  ];
+  const claims = [{ state: 'complete' }, { text: 'it did not run' }, { neverSent: true }];
+  it.each(ends)('takes no verdict of the worker on a %s', async (_, headed, end) => {
+    for (const claim of [{}, ...claims]) {
+      const { client, sink, say } = setup();
+      const run = client.start({ statement: 'RETURN 1', mode: 'write' }, sink);
+      const before = headed ? [response200, header] : [response200];
+      for (const message of [...before, { type: 'end', end: { ...end, status: 200, ...claim } }]) {
+        say({ runId: run.id, ...message } as never);
+      }
+      const result = await run.done;
+      if (Object.keys(claim).length === 0) {
+        expect(result.kind).toBe((end as { kind: string }).kind);
+      } else {
+        expect(result).toStrictEqual({
+          kind: 'failure',
+          failure: 'worker',
+          status: 200,
+          state: 'unknown',
+        });
+      }
+    }
   });
 });

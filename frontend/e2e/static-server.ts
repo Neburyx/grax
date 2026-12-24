@@ -49,7 +49,7 @@ export interface Served {
   status: number;
   /** The connection ended before the answer did. */
   cut?: true;
-  /** What a request let through to `/query` asked for. Its statement is never kept. */
+  /** What a request let through to `/query` or to cancel one asked for. Its statement is never kept. */
   sent?: Sent;
 }
 
@@ -60,6 +60,8 @@ interface Sent {
   mode?: unknown;
   framing?: unknown;
   version?: unknown;
+  /** The requested deadline; not set where the request has no such member. */
+  timeoutMs?: unknown;
 }
 
 /** The server's cap on a request body; more is not read for the log. */
@@ -78,8 +80,16 @@ const u32: Check = (value) =>
 /** The log keeps only what it knows: anything else is `other`, never its text. */
 const known = (value: unknown, is: Check) => (value === undefined || is(value) ? value : 'other');
 
+/** Of a requested deadline only a number, `null` or the fixed word is kept. */
+function timeoutOf(deadline: unknown) {
+  if (deadline === null) return null;
+  const members = Object(deadline) as { timeout_ms?: unknown };
+  const alone = Object.keys(members).join() === 'timeout_ms';
+  return alone && Number.isSafeInteger(members.timeout_ms) ? members.timeout_ms : 'other';
+}
+
 /** Reads beside the forwarder's own reading of the body, which starts in this same turn. */
-function record(incoming: IncomingMessage): Sent {
+function record(incoming: IncomingMessage, named: 'query_handle' | 'handle'): Sent {
   const sent: Sent = {
     accept: known(incoming.headers.accept, media),
     contentType: known(incoming.headers['content-type'], media),
@@ -94,10 +104,11 @@ function record(incoming: IncomingMessage): Sent {
     if (size > MAX_BODY) return;
     try {
       const body = JSON.parse(Buffer.concat(parts).toString());
-      sent.handle = known(body.query_handle, handle);
+      sent.handle = known(body[named], handle);
       sent.mode = known(body.mode, oneOf('auto', 'read', 'write'));
       sent.framing = known(body.framing, oneOf('json', 'ndjson'));
       sent.version = known(body.format_version, u32);
+      if ('requested_deadline' in body) sent.timeoutMs = timeoutOf(body.requested_deadline);
     } catch {
       // What is no JSON leaves the headers alone.
     }
@@ -171,8 +182,10 @@ export async function staticServer(folder: string, upstream?: string, port = 0) 
       if (answer.headersSent) entry.status = answer.statusCode;
     });
     const port = incoming.socket.localPort ?? 0;
-    if (judged && url === '/query' && judge(method, url, incoming.rawHeaders, port) === 'forward') {
-      entry.sent = record(incoming);
+    const named =
+      url === '/query' ? 'query_handle' : url === '/query/cancel' ? 'handle' : undefined;
+    if (judged && named && judge(method, url, incoming.rawHeaders, port) === 'forward') {
+      entry.sent = record(incoming, named);
     }
     if (judged) judged(incoming, answer, () => file(entry, answer));
     else file(entry, answer);

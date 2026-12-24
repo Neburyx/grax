@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { type IncomingMessage, request } from 'node:http';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { filesUnder, staticServer } from '../../e2e/static-server.ts';
 import { loadedSize, loadProblems, settling, sizeProblems } from '../load.ts';
 import { REPOSITORY } from '../repository.ts';
@@ -179,19 +179,18 @@ describe('static server', () => {
 
   it('refuses a build with a link in it', async () => {
     const linked = mkdtempSync(join(folder, '..', 'linked-'));
-    try {
-      writeFileSync(join(linked, 'index.html'), 'page');
-      symlinkSync(join(linked, 'index.html'), join(linked, 'extra.js'));
-      expect(() => filesUnder(linked)).toThrow('neither a file nor a folder: extra.js');
-      await expect(staticServer(linked)).rejects.toThrow('neither a file nor a folder');
-    } finally {
-      rmSync(linked, { recursive: true });
-    }
+    onTestFinished(() => rmSync(linked, { recursive: true }));
+    writeFileSync(join(linked, 'index.html'), 'page');
+    symlinkSync(join(linked, 'index.html'), join(linked, 'extra.js'));
+    expect(() => filesUnder(linked)).toThrow('neither a file nor a folder: extra.js');
+    await expect(staticServer(linked)).rejects.toThrow('neither a file nor a folder');
   });
 
   it('keeps no more than a little of a report', async () => {
     const before = server.violations.length;
-    await fetch(`${server.origin}/csp-report`, { method: 'POST', body: 'x'.repeat(100_000) });
+    const signal = AbortSignal.timeout(10_000);
+    const body = 'x'.repeat(100_000);
+    await fetch(`${server.origin}/csp-report`, { method: 'POST', body, signal });
     const [kept = ''] = server.violations.splice(before);
     expect(kept).toBe(`policy violation: ${'x'.repeat(65_536)}`);
   });
@@ -199,7 +198,9 @@ describe('static server', () => {
   it('counts what it keeps of a report in bytes', async () => {
     const before = server.violations.length;
     // Three bytes each: the last one that fits is cut after its first.
-    await fetch(`${server.origin}/csp-report`, { method: 'POST', body: '€'.repeat(65_536) });
+    const signal = AbortSignal.timeout(10_000);
+    const body = '€'.repeat(65_536);
+    await fetch(`${server.origin}/csp-report`, { method: 'POST', body, signal });
     const [kept = ''] = server.violations.splice(before);
     expect(kept).toBe(`policy violation: ${'€'.repeat(21_845)}\ufffd`);
   });
@@ -223,7 +224,12 @@ describe('static server', () => {
     expect(headers['content-security-policy-report-only']).toBe(
       `${headers['content-security-policy']}; report-uri /csp-report`,
     );
-    const sent = await fetch(`${server.origin}/csp-report`, { method: 'POST', body: 'eval' });
+    const signal = AbortSignal.timeout(10_000);
+    const sent = await fetch(`${server.origin}/csp-report`, {
+      method: 'POST',
+      body: 'eval',
+      signal,
+    });
     expect(sent.status).toBe(204);
     expect(sent.headers.get('cache-control')).toBe('no-store');
     expect(server.violations).toEqual(['policy violation: eval']);

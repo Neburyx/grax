@@ -40,8 +40,18 @@ async function run(pieces: (string | Uint8Array)[], status = 200, signal?: Abort
     signal ?? new AbortController().signal,
     (message) => posted.push(message),
   );
-  const last = posted.at(-1);
-  return { asked, body, posted, end: last?.type === 'end' ? last.end : undefined };
+  return { asked, body, posted, end: ending(posted) };
+}
+
+const types = (posted: FromWorker[]) => posted.map((message) => message.type);
+
+/** How a run ended: one `end` and one `released`, in that order, and the release last. */
+function ending(posted: FromWorker[]) {
+  const closing = (type: string) => type === 'end' || type === 'released';
+  expect(types(posted).filter(closing)).toEqual(['end', 'released']);
+  expect(types(posted).slice(-2)).toEqual(['end', 'released']);
+  const end = posted.at(-2);
+  return end?.type === 'end' ? end.end : undefined;
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -91,10 +101,8 @@ describe('a run in the worker', () => {
       (message) => posted.push(message),
     );
     expect(atBreak).toEqual(['response', 'header', 'rows']);
-    expect(posted.map((message) => message.type)).toEqual([...atBreak, 'end']);
-    expect(posted.at(-1)).toMatchObject({
-      end: { kind: 'failure', failure: 'network', status: 200 },
-    });
+    expect(posted.map((message) => message.type)).toEqual([...atBreak, 'end', 'released']);
+    expect(ending(posted)).toMatchObject({ kind: 'failure', failure: 'network', status: 200 });
   });
 
   it('asks for NDJSON', async () => {
@@ -121,6 +129,7 @@ describe('a run in the worker', () => {
       'rows',
       'rows',
       'end',
+      'released',
     ]);
     expect(posted[1]).toMatchObject({ columns: ['é'], bytes: header.length + 1 });
     expect(posted[2]).toMatchObject({ bytes: [row.length] });
@@ -188,6 +197,7 @@ describe('a run in the worker', () => {
       await execute(start, signal, (message) => posted.push(message));
       expect(posted).toEqual([
         { type: 'end', runId: 1, end: { kind: 'failure', failure, status: null } },
+        { type: 'released', runId: 1 },
       ]);
     }
   });
@@ -268,7 +278,7 @@ describe('another version', () => {
     const posted: FromWorker[] = [];
     const start = { type: 'start', runId: 7, queryHandle: HANDLE, body: '' } as const;
     await execute(start, new AbortController().signal, (message) => posted.push(message));
-    expect(posted.at(-1)).toEqual({ type: 'end', runId: 7, end: mismatch });
+    expect(ending(posted)).toEqual(mismatch);
   });
 
   it.each<[string, string[]]>([
@@ -421,7 +431,7 @@ describe('receiving', () => {
     const posted: FromWorker[] = [];
     const start = { type: 'start', runId: 1, queryHandle: HANDLE, body: '' } as const;
     await execute(start, new AbortController().signal, (message) => posted.push(message));
-    expect(posted.at(-1)).toMatchObject({ end: { failure } });
+    expect(ending(posted)).toMatchObject({ failure });
     expect(pulled).toBeLessThanOrEqual(bound / size + 3);
   });
 
@@ -480,6 +490,74 @@ describe('receiving', () => {
       if (message.type === 'rows') setTimeout(() => controller.abort());
     });
     expect(batches(posted)).toHaveLength(1);
-    expect(posted.at(-1)).toMatchObject({ end: { kind: 'failure', failure: 'aborted' } });
+    expect(ending(posted)).toMatchObject({ kind: 'failure', failure: 'aborted' });
+  });
+});
+
+describe('the release of a run', () => {
+  const start = { type: 'start', runId: 7, queryHandle: HANDLE, body: '' } as const;
+  /** A turn, in which whatever a run could post without more input is posted. */
+  const turn = () => new Promise((done) => setTimeout(done));
+
+  it('waits for a fetch that has not settled, also when the run is aborted', async () => {
+    let settle: ((error: Error) => void) | undefined;
+    vi.stubGlobal('fetch', () => new Promise((_, reject) => (settle = reject)));
+    const controller = new AbortController();
+    const posted: FromWorker[] = [];
+    const ran = execute(start, controller.signal, (message) => posted.push(message));
+    controller.abort();
+    await turn();
+    expect(types(posted)).toEqual([]);
+    settle?.(new Error('gone'));
+    await ran;
+    expect(types(posted)).toEqual(['end', 'released']);
+  });
+
+  it.each<[string, (stream: ReadableStreamDefaultController<Uint8Array>) => void, object]>([
+    ['the body ends', (stream) => stream.close(), { kind: 'stream', end: { delivered: 0 } }],
+    [
+      'the read fails',
+      (stream) => stream.error(new TypeError('network')),
+      { kind: 'failure', failure: 'network' },
+    ],
+  ])('after a terminal waits until %s', async (_, settle, end) => {
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start: (given) => {
+        stream = given;
+      },
+    });
+    vi.stubGlobal('fetch', async () => new Response(body));
+    const posted: FromWorker[] = [];
+    const ran = execute(start, new AbortController().signal, (message) => posted.push(message));
+    stream.enqueue(new TextEncoder().encode(header + clean(0)));
+    await turn();
+    // The terminal is decoded and the end of the body has not come.
+    expect(types(posted)).toEqual(['response', 'header']);
+    settle(stream);
+    await ran;
+    expect(types(posted)).toEqual(['response', 'header', 'end', 'released']);
+    expect(ending(posted)).toMatchObject(end);
+  });
+
+  it('waits for a read of the body that has not settled', async () => {
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const body = new ReadableStream<Uint8Array>({
+      start: (given) => {
+        stream = given;
+      },
+    });
+    vi.stubGlobal('fetch', async () => new Response(body));
+    const controller = new AbortController();
+    const posted: FromWorker[] = [];
+    const ran = execute(start, controller.signal, (message) => posted.push(message));
+    stream?.enqueue(new TextEncoder().encode(header));
+    await turn();
+    controller.abort();
+    await turn();
+    expect(types(posted)).toEqual(['response', 'header']);
+    stream?.error(new TypeError('aborted'));
+    await ran;
+    expect(types(posted)).toEqual(['response', 'header', 'end', 'released']);
   });
 });

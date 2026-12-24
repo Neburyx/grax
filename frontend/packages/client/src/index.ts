@@ -1,3 +1,11 @@
-export { createClient, isComplete, type Run, type Sink, type WorkerPort } from './client.ts';
+export {
+  createClient,
+  type Run,
+  RunRefused,
+  type RunResult,
+  type Sink,
+  type WorkerPort,
+} from './client.ts';
 export { newQueryHandle } from './handle.ts';
-export type { Failure, RunEnd } from './protocol.ts';
+export type { State } from './outcome.ts';
+export type { Failure, Released, RunEnd } from './protocol.ts';

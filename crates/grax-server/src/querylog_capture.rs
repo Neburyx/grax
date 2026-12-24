@@ -6,12 +6,12 @@
 //! querylog-consuming test funnels through this one process-global capturing subscriber (installed
 //! once). Compiled only under `cfg(test)`.
 //!
-//! Phase 5 Slice 16a expands the capture to keep events at ANY of the three observability targets —
-//! [`TARGET_QUERYLOG`] (`grax_query::querylog`), [`TARGET_ACCESS`] (`grax_server::access`), and
-//! [`TARGET_WRITE_OUTCOME`] (`grax_server::write_outcome`) — and records each event's originating
-//! `target` under the synthetic [`TARGET_KEY`] field so a test can filter by it (e.g. to join an
-//! access line with the query-log line for the same `request_id`). Events at any other target are
-//! ignored, exactly as before. S3a-f additionally captures every `grax_server::bootstrap` target so
+//! Phase 5 Slice 16a expands the capture to keep events at ANY of the observability targets —
+//! [`TARGET_QUERYLOG`] (`grax_query::querylog`), [`TARGET_ACCESS`] (`grax_server::access`) and
+//! [`TARGET_WRITE_OUTCOME`] (`grax_server::write_outcome`) — and the listeners' own,
+//! [`TARGET_LISTENER`] (`grax_server::listener`). It records each event's originating `target` under
+//! the synthetic [`TARGET_KEY`] field so a test can filter by it (e.g. to join an access line with
+//! the query-log line for the same `request_id`). Events at any other target are ignored. S3a-f additionally captures every `grax_server::bootstrap` target so
 //! its configuration-redaction proof cannot miss a module-local bootstrap event.
 //!
 //! Phase 5 Slice 22a-s7 adds per-test capture SESSIONS on top of the one shared subscriber, so a test

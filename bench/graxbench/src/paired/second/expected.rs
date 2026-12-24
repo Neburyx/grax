@@ -63,11 +63,15 @@ impl Digest {
     }
 }
 
-/// Takes every edge by ascending id from 0, then for every node from 0 its out-adjacency, and for
-/// every node from 0 its in-degree. Anything else is refused.
+/// Takes every edge by ascending id from 0 (with gaps, only when built to accept them), then for
+/// every node from 0 its out-adjacency, and for every node from 0 its in-degree. Anything else is
+/// refused.
 pub struct StateBuilder {
     nodes: u64,
     edges: u64,
+    /// Ids need only ascend, as in a store that edges were deleted from.
+    gaps: bool,
+    last: Option<u64>,
     adjacent: u64,
     counted: u64,
     rows: Digest,
@@ -80,6 +84,8 @@ impl StateBuilder {
         StateBuilder {
             nodes,
             edges: 0,
+            gaps: false,
+            last: None,
             adjacent: 0,
             counted: 0,
             rows: Digest::default(),
@@ -88,8 +94,21 @@ impl StateBuilder {
         }
     }
 
+    #[cfg(test)]
+    pub fn with_gaps(nodes: u64) -> Self {
+        StateBuilder {
+            gaps: true,
+            ..StateBuilder::new(nodes)
+        }
+    }
+
     pub fn edge(&mut self, edge: &Edge) -> Result<(), Invalid> {
-        if edge.id != self.edges || edge.src >= self.nodes || edge.dst >= self.nodes {
+        let in_order = if self.gaps {
+            self.last.is_none_or(|last| edge.id > last)
+        } else {
+            edge.id == self.edges
+        };
+        if !in_order || edge.src >= self.nodes || edge.dst >= self.nodes {
             return Err(Invalid("an edge out of order or between unknown nodes"));
         }
         if edge.relation >= RELATION_TYPES {
@@ -102,6 +121,7 @@ impl StateBuilder {
             return Err(Invalid("a property given twice"));
         }
         self.edges += 1;
+        self.last = Some(edge.id);
         for word in [
             edge.id,
             edge.src,
@@ -200,6 +220,8 @@ impl Accumulator {
         let mut builder = StateBuilder {
             nodes: self.rows.nodes,
             edges: self.rows.edges,
+            gaps: self.rows.gaps,
+            last: self.rows.last,
             adjacent: 0,
             counted: 0,
             rows: self.rows.rows,
@@ -213,6 +235,30 @@ impl Accumulator {
             builder.in_degree(node, degree)?;
         }
         builder.finish()
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// The state after the nodes and the first `end` edges of `stream`, less those that `deleted`
+    /// names. The others keep their ids.
+    pub fn surviving(
+        stream: &Stream,
+        end: u64,
+        deleted: impl Fn(u64) -> bool,
+    ) -> Result<State, Invalid> {
+        if end > stream.edges() {
+            return Err(Invalid("a prefix longer than the stream"));
+        }
+        let mut graph = Accumulator::new(stream.nodes())?;
+        graph.rows = StateBuilder::with_gaps(stream.nodes());
+        for edge in (0..end)
+            .filter(|&id| !deleted(id))
+            .filter_map(|id| stream.edge(id))
+        {
+            graph.add(&edge)?;
+        }
+        graph.state()
     }
 }
 
@@ -346,6 +392,31 @@ mod tests {
         builder.in_degree(0, 0).unwrap();
         // One node's in-degree is still missing.
         assert!(builder.finish().is_err());
+    }
+
+    #[test]
+    fn gaps_are_taken_only_by_a_builder_made_for_them() {
+        let finish = |mut builder: StateBuilder, ids: &[u64]| {
+            for &id in ids {
+                builder.edge(&edge(id, 0, 0, 1))?;
+            }
+            builder.out_adjacency(0, &[])?;
+            builder.in_degree(0, 0)?;
+            builder.finish()
+        };
+        assert!(finish(StateBuilder::new(1), &[0, 2]).is_err());
+        assert!(finish(StateBuilder::new(1), &[1]).is_err());
+        let gapped = finish(StateBuilder::with_gaps(1), &[1, 4]).unwrap();
+        assert_eq!(gapped.edges, 2);
+        // The id is part of the row, not its place.
+        assert_ne!(gapped, finish(StateBuilder::new(1), &[0, 1]).unwrap());
+        for ids in [[1, 1], [4, 1]] {
+            assert!(finish(StateBuilder::with_gaps(1), &ids).is_err());
+        }
+        assert_eq!(
+            finish(StateBuilder::with_gaps(1), &[0, 1, 2]).unwrap(),
+            finish(StateBuilder::new(1), &[0, 1, 2]).unwrap()
+        );
     }
 
     #[test]

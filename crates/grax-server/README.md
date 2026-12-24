@@ -42,7 +42,7 @@ close_time_limit_ms = 30000
 
 It exits with `0` when the configuration is valid and the database was opened or created and
 released, and with `2` when the configuration is refused. The gRPC address and the `shutdown.*`
-settings are so far only validated and reported. A database path that
+settings other than `shutdown.log_join_ms` are so far only validated and reported. A database path that
 holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
 source data, as there is no migration tool.
 
@@ -58,8 +58,13 @@ exits with `7` when the close does not release the database, and also when settl
 panicked before it succeeded or the scheduler had itself panicked, even though the database was then
 released. If the scheduler cannot be started, or a line of the report cannot be written, it also
 exits with `4`, and after a panic during the start with `6`; a failure while a refusal is being
-reported keeps the refusal's number. Diagnostics name keys, error kinds, what was detected of a
-refused database and, for a panic, the code location, never your configuration values or paths,
+reported keeps the refusal's number. Once the database is open the server installs its log, on the
+stream `logging.destination` names, and closes it before the database, waiting at most
+`shutdown.log_join_ms`. A log that cannot be installed exits with `4`; a process takes one. The log
+reserves about 64 MiB from the database's memory budget, so a very small memory setting now exits
+with `4`. A run that would otherwise succeed exits with `7` if its log did not close cleanly and in
+time. Diagnostics name keys, error kinds, what was detected of a refused database and, for a panic,
+the code location, never your configuration values or paths,
 stored data or panic messages. The same entry point is available as `grax_server::run_host`; its
 first call installs the process panic hook the server uses, which keeps the message of a panic it
 contains off standard error. Once the hook is installed, by this

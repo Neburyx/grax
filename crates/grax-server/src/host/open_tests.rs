@@ -330,6 +330,104 @@ fn configured_time_limit(cases: &mut Cases) {
     }
 }
 
+/// Records when the log writer flushes. With `fails` a line of the report is refused.
+struct Ordered {
+    captured: Captured,
+    events: Arc<Mutex<Vec<&'static str>>>,
+    fails: bool,
+}
+
+impl Write for Ordered {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.fails && String::from_utf8_lossy(bytes).contains("event=setting") {
+            return Err(io::Error::other(SECRET));
+        }
+        self.captured.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if thread::current().name() == Some("grax-log-writer") {
+            self.events.lock().unwrap().push("log");
+        }
+        Ok(())
+    }
+}
+
+fn log_close_order(cases: &mut Cases) {
+    for fails in [false, true] {
+        if !cases.take() {
+            continue;
+        }
+        let fixture = Fixture::new("log-order");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let error = Captured::default();
+        let mut input = input(&fixture.root, &[], &error);
+        input.error = Box::new(Ordered {
+            captured: error.clone(),
+            events: events.clone(),
+            fails,
+        });
+        let (settled, closed) = (events.clone(), events.clone());
+        input.probes.settlement = Some(Box::new(move || settled.lock().unwrap().push("settle")));
+        input.probes.close = Some(Box::new(move |_: &mut CloseLimits| {
+            closed.lock().unwrap().push("close");
+        }));
+        let class = if fails {
+            ExitClass::ServiceRefused
+        } else {
+            ExitClass::Clean
+        };
+        assert_eq!(run_host(input).exit_class(), class);
+        assert_eq!(*events.lock().unwrap(), ["settle", "log", "close"]);
+    }
+}
+
+#[test]
+fn the_log_is_closed_after_the_scheduler_is_settled_and_before_the_database() {
+    in_children(
+        "the_log_is_closed_after_the_scheduler_is_settled_and_before_the_database",
+        2,
+        log_close_order,
+    );
+}
+
+fn refused_log_reservation() {
+    let fixture = Fixture::new("log-reservation");
+    let error = Captured::default();
+    let mut input = input(&fixture.root, &[], &error);
+    let filled = Arc::new(Mutex::new(None));
+    let fill = filled.clone();
+    // Less is left than the log reserves.
+    input.probes.after_construction = Some(Box::new(move |database: &Database| {
+        let governor = database.governor();
+        let room = governor.cap() - governor.in_use() - 100;
+        *fill.lock().unwrap() = Some(governor.try_reserve(MemoryOwner::Query, room).unwrap());
+    }));
+    let run = run_host(input);
+    assert_eq!(run.exit_class(), ExitClass::ServiceRefused);
+    assert_eq!(
+        run.close_status(),
+        Some(ReleaseStatus::Released { overran: false })
+    );
+    assert_eq!(
+        error.lines(),
+        [
+            "event=starting",
+            "event=failed exit=service_refused detail=logging error=ResourceLimit",
+            "event=database_close status=released",
+        ]
+    );
+    drop(Storage::open(fixture.database()).unwrap());
+}
+
+#[test]
+fn a_log_reservation_that_is_refused_ends_the_start() {
+    in_child(
+        "a_log_reservation_that_is_refused_ends_the_start",
+        refused_log_reservation,
+    );
+}
+
 fn open_report() {
     let fixture = Fixture::new("report");
     let plan = configure(Vec::new(), Vec::new(), Some(&fixture.root))

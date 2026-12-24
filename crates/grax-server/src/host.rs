@@ -2,6 +2,7 @@
 //! diagnostic lines and an exit class out.
 
 mod args;
+mod logging;
 mod open;
 #[cfg(test)]
 mod open_tests;
@@ -26,6 +27,7 @@ use crate::bootstrap::{
     classify_bootstrap, BootstrapOverride, BootstrapRefusal, BootstrapResolutionContext,
     BootstrapValidationError, BootstrapValueSource, ValidatedBootstrapPlan,
 };
+use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
 use crate::panic_hook::{
     install_sanitizing_panic_hook, take_stashed_location, ExecutionUnitPanicGuard, GraxThreadScope,
@@ -217,6 +219,13 @@ impl HostRun {
 /// Read and validate the configuration, open the database or create it where there is none, report
 /// that on the error stream, and release it. No listener is bound.
 ///
+/// Once the database is open the process log is installed over the configured stream. A process
+/// takes one log, so a later run that gets this far is refused as service refused, as is one whose
+/// log cannot be installed. The log is closed after the scheduler is settled and before the
+/// database, within `shutdown.log_join_ms`; a successful run whose log did not complete ends as a
+/// failed shutdown step. After a close that timed out, a line that would wait for the stream the
+/// log is still inside is dropped, and that stream is not released when this returns.
+///
 /// Once the database is acquired it is released whatever fails or panics afterwards. The scheduler
 /// is settled before the close; an attempt to settle it that panics is repeated every second, and
 /// until one returns nothing is closed and this function does not return. A run that failed keeps
@@ -262,13 +271,16 @@ pub fn run_host(input: HostInput) -> HostRun {
     } = input;
     #[cfg(not(unix))]
     let _ = stop;
+    let output = logging::SharedStream::new(output);
     let mut diagnostics = Diagnostics {
-        stream: error,
+        stream: logging::SharedStream::new(error),
+        abandoned: false,
         engine: EngineIdentity::of_this_build().persisted_name(),
     };
 
     // Outside every unwind boundary, so whatever the start acquired is still here afterwards.
     let mut holder = open::Holder::default();
+    let mut log = None;
     #[cfg(unix)]
     let mut signal_thread = None;
     let started = contained(|| {
@@ -283,6 +295,11 @@ pub fn run_host(input: HostInput) -> HostRun {
         }
         let plan = configure(arguments, environment, invocation_directory.as_deref())?;
         let state = open::acquire(&plan, &mut holder, &mut probes)?;
+        let governor = holder
+            .governor()
+            .expect("an acquired database has its facade");
+        let stream = &diagnostics.stream;
+        log = Some(logging::install(&plan, &governor, &output, stream)?);
         diagnostics.startup_line(format_args!("database={state}"))?;
         report(&mut diagnostics, &plan)
     })
@@ -290,8 +307,12 @@ pub fn run_host(input: HostInput) -> HostRun {
 
     let (exit_class, release) = match started {
         Ok(()) => {
-            let release = open::release(&mut holder, &mut diagnostics, &mut probes);
-            match release.as_ref().and_then(open::Release::failure) {
+            let (closed, release) = wind_down(&mut holder, log, &mut diagnostics, &mut probes);
+            let failure = release
+                .as_ref()
+                .and_then(open::Release::failure)
+                .or_else(|| closed.and_then(log_failure));
+            match failure {
                 Some(failure) => (report_failure(&mut diagnostics, failure), release),
                 None => (ExitClass::Clean, release),
             }
@@ -299,7 +320,7 @@ pub fn run_host(input: HostInput) -> HostRun {
         Err(failure) => {
             // The cause is said first: the release may have to wait.
             let class = report_failure(&mut diagnostics, failure);
-            let release = open::release(&mut holder, &mut diagnostics, &mut probes);
+            let (_, release) = wind_down(&mut holder, log, &mut diagnostics, &mut probes);
             (class, release)
         }
     };
@@ -327,6 +348,37 @@ pub fn run_host(input: HostInput) -> HostRun {
         probe();
     }
     run
+}
+
+/// Let go of what the run holds, in order: the scheduler is settled, then the log is closed, then
+/// the database. A log that did not close in time may still be inside its stream, so a line after
+/// it is dropped where it would have to wait for that stream.
+fn wind_down(
+    holder: &mut open::Holder,
+    log: Option<logging::Logging>,
+    diagnostics: &mut Diagnostics,
+    probes: &mut Probes,
+) -> (Option<LogOutcome>, Option<open::Release>) {
+    let settlement = open::settle_held(holder, diagnostics, probes);
+    let closed = log.map(|log| contained(move || log.close()).unwrap_or(LogOutcome::Panicked));
+    diagnostics.abandoned = closed == Some(LogOutcome::TimedOut);
+    let release = open::close_held(holder, settlement, diagnostics, probes);
+    (closed, release)
+}
+
+/// What makes an otherwise successful run a failed one, if its log did not close cleanly.
+fn log_failure(closed: LogOutcome) -> Option<Failure> {
+    let outcome = match closed {
+        LogOutcome::Completed => return None,
+        LogOutcome::Failed => "failed",
+        LogOutcome::TimedOut => "timed_out",
+        LogOutcome::Panicked | LogOutcome::Absent => "panicked",
+    };
+    Some(Failure {
+        class: ExitClass::ShutdownStepFailed,
+        detail: "log_close",
+        fields: format!("log={outcome}"),
+    })
 }
 
 /// Register the signals. Nothing has been acquired when this fails.
@@ -438,9 +490,11 @@ fn ride_out(kind: ErrorKind, interruptions: &mut u32) -> Result<(), ErrorKind> {
     Ok(())
 }
 
-/// The diagnostic writer used before logging exists.
+/// The writer of the host's own lines, which go to the error stream whether or not there is a log.
 struct Diagnostics {
-    stream: Box<dyn Write + Send>,
+    stream: logging::SharedStream,
+    /// The log was given up inside a stream, which may be this one.
+    abandoned: bool,
     engine: &'static str,
 }
 
@@ -448,11 +502,22 @@ impl Diagnostics {
     /// Write and flush one line. Every line of the host goes through here.
     fn write(&mut self, fields: fmt::Arguments<'_>) -> Result<(), WriteFault> {
         let text = format!("engine_identity={} {fields}\n", self.engine);
-        let stream = &mut self.stream;
+        let (stream, abandoned) = (&self.stream, self.abandoned);
         // The errors are the caller's values too, so they are dropped in here.
-        contained(|| send(stream.as_mut(), text.as_bytes()))
-            .map_err(WriteFault::Panic)?
-            .map_err(WriteFault::Error)
+        contained(|| {
+            let mut stream = if abandoned {
+                // A line that would wait for the log's writer is dropped.
+                let Some(stream) = stream.try_lock() else {
+                    return Ok(());
+                };
+                stream
+            } else {
+                stream.lock()
+            };
+            send(stream.as_mut(), text.as_bytes())
+        })
+        .map_err(WriteFault::Panic)?
+        .map_err(WriteFault::Error)
     }
 
     /// A line the start depends on: if it cannot be written, the start fails.

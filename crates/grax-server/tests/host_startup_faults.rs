@@ -432,12 +432,13 @@ fn a_startup_line_that_returns_an_error_refuses_the_service() {
                         (released == 1).then_some(RELEASED),
                         "{fault:?} {line}"
                     );
-                    // Each other line takes one write and one flush.
+                    // Each other line takes one write and one flush, and the log, where there is
+                    // one, one flush as it closes.
                     let (writes, flushes) = fault.calls();
                     let others = line + 1 + released;
                     assert_eq!(
                         outcome.calls(),
-                        (others + writes, others + flushes),
+                        (others + writes, others + flushes + released),
                         "{fault:?} {line}"
                     );
                     assert_eq!(
@@ -462,7 +463,8 @@ fn interruptions_within_the_bound_are_ridden_out() {
             if cases.take() {
                 let whole = host(&[], &[], false);
                 let refused = host(&["unknown"], &[], false);
-                assert_eq!(whole.calls(), (CLEAN_LINES, CLEAN_LINES));
+                // One flush more than the lines: the log's, as it closes.
+                assert_eq!(whole.calls(), (CLEAN_LINES, CLEAN_LINES + 1));
                 assert_eq!(refused.calls(), (2, 2));
                 keep_lines("whole", &whole.lines);
                 keep_lines("refused", &refused.lines);
@@ -495,12 +497,18 @@ fn interruptions_within_the_bound_are_ridden_out() {
                             if !cases.take() {
                                 continue;
                             }
+                            // The log closes after the last startup line, so its flush meets that
+                            // line's fault too.
+                            let mut logged = usize::from(arguments.is_empty());
+                            if matches!(fault, Fault::FlushInterrupted(_)) && line == STARTUP[3] {
+                                logged += more;
+                            }
                             let outcome = host_taking(at_once, arguments, &[(line, fault)], false);
                             assert_eq!(outcome.class, class, "{fault:?} {line}");
                             assert_eq!(&outcome.lines, lines, "{fault:?} {line}");
                             assert_eq!(
                                 outcome.calls(),
-                                (writes(lines) + extra.0, lines.len() + extra.1),
+                                (writes(lines) + extra.0, lines.len() + extra.1 + logged),
                                 "{fault:?} {line} {at_once}"
                             );
                         }
@@ -523,7 +531,7 @@ fn a_short_write_is_continued() {
             assert_eq!(pieces.class, ExitClass::Clean);
             assert_eq!(pieces.lines, whole);
             let writes = whole.iter().map(|line| self::pieces(line)).sum();
-            assert_eq!(pieces.calls(), (writes, CLEAN_LINES));
+            assert_eq!(pieces.calls(), (writes, CLEAN_LINES + 1));
         }
         // A stream that takes nothing is an error, not a loop.
         if cases.take() {
@@ -586,9 +594,10 @@ fn a_release_line_that_cannot_be_written_leaves_the_run_clean() {
                 assert_eq!(outcome.lines.len(), CLEAN_LINES, "{fault:?}");
                 let (writes, flushes) = fault.calls();
                 let others = CLEAN_LINES - 1;
+                // The log's flush as it closes is one more.
                 assert_eq!(
                     outcome.calls(),
-                    (others + writes, others + flushes),
+                    (others + writes, others + flushes + 1),
                     "{fault:?}"
                 );
                 assert!(outcome.reopened, "{fault:?}");

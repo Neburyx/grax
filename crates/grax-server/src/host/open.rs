@@ -6,6 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use grax::Database;
+use grax_core::MemoryGovernor;
 use grax_storage::{
     CloseLimits, CompatibilityMismatch, Database as Storage, DetectedIdentity, EngineIdentity,
     LayoutFinding, OpenReport, RecordedEngine, RecoveryBudget, SchedulerConfig, StorageError,
@@ -27,6 +28,16 @@ pub(super) struct Holder {
     /// report, which does not exist yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) open_report: Option<OpenReport>,
+}
+
+impl Holder {
+    /// The governor of the database, once the facade is built over it.
+    pub(super) fn governor(&self) -> Option<MemoryGovernor> {
+        match &self.database.as_ref()?.0 {
+            RetainedDatabase::Facade(database) => Some(database.governor().clone()),
+            RetainedDatabase::Storage(_) => None,
+        }
+    }
 }
 
 /// Open the database at the validated path, or create it where there is none, and build the facade
@@ -300,7 +311,7 @@ impl Release {
 
 /// What settling the scheduler took and found.
 #[derive(Default)]
-struct Settlement {
+pub(super) struct Settlement {
     retried: bool,
     worker_panicked: bool,
 }
@@ -338,20 +349,29 @@ fn settle(database: &Database, diagnostics: &mut Diagnostics, probes: &mut Probe
     }
 }
 
-/// Close what `holder` holds, settling a facade's scheduler first, and say so. Nothing is done if it
-/// holds nothing. It does not return, and closes nothing, while a scheduler is unsettled.
+/// Settle the scheduler of what `holder` holds, if it has one of the host's. It does not return
+/// while that is unsettled.
+pub(super) fn settle_held(
+    holder: &Holder,
+    diagnostics: &mut Diagnostics,
+    probes: &mut Probes,
+) -> Settlement {
+    match &holder.database {
+        Some((RetainedDatabase::Facade(database), _)) => settle(database, diagnostics, probes),
+        // A lone handle has no scheduler of the host's.
+        _ => Settlement::default(),
+    }
+}
+
+/// Close what `holder` holds, after [`settle_held`] has returned `settlement` for it, and say so.
+/// Nothing is done if it holds nothing.
 #[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
-pub(super) fn release(
+pub(super) fn close_held(
     holder: &mut Holder,
+    settlement: Settlement,
     diagnostics: &mut Diagnostics,
     probes: &mut Probes,
 ) -> Option<Release> {
-    let settlement = match &holder.database.as_ref()?.0 {
-        RetainedDatabase::Facade(database) => settle(database, diagnostics, probes),
-        // A lone handle has no scheduler of the host's.
-        RetainedDatabase::Storage(_) => Settlement::default(),
-    };
-
     let (database, limits) = holder.database.take()?;
     #[cfg(test)]
     let probe = probes.close.take();

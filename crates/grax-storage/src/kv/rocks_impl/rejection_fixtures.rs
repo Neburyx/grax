@@ -181,7 +181,13 @@ fn open_family_set(
         .filter(|name| Some(*name) != skip)
         .map(str::to_owned)
         .chain(extra.map(str::to_owned))
-        .map(|name| ColumnFamilyDescriptor::new(name, resources.family_options()))
+        .map(|name| {
+            // A name that is no Grax family, `default` included, takes the settings of `default`.
+            let family = CfId::ALL
+                .into_iter()
+                .find(|id| column_family_name(*id) == name);
+            ColumnFamilyDescriptor::new(name, resources.family_options(family))
+        })
         .collect();
     NativeDb::open_cf_descriptors(&options, path, descriptors)
 }

@@ -22,6 +22,8 @@ use crate::kv::lifecycle::{
     database_physical_bytes, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
     MeasurementAvailability, SelectedDatabaseLifecycle,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::owner::TableSettingsForTest;
 use crate::kv::owner::{
     DatabaseOwner, InitializationSession, OpenObservation, SelectedDatabaseOwner,
     SelectedInitializationSession, SelectedSnapshot, StoreOptions,
@@ -1105,6 +1107,65 @@ impl Database {
             options.no_automatic_compaction = true;
             options.no_open_record = true;
         })
+    }
+
+    /// **Test seam**: [`Database::create_with_recovery_config`] with the given table settings and,
+    /// unless `automatic_compaction`, the engine's automatic compaction off.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn create_with_table_settings_for_test(
+        path: impl AsRef<Path>,
+        settings: TableSettingsForTest,
+        automatic_compaction: bool,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        recovery: RecoveryConfig,
+    ) -> Result<Self, StorageError> {
+        Self::create_admitted(
+            path.as_ref(),
+            limits,
+            Budget {
+                governor: MemoryGovernor::new(memory.total_ceiling),
+                memory,
+            },
+            recovery,
+            Box::new(NoopEffectsSink),
+            |target, mut options| {
+                options.table_settings = settings;
+                options.no_automatic_compaction = !automatic_compaction;
+                SelectedDatabaseOwner::create(target, options)
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// **Test seam**: [`Database::open_with_recovery_config`] with the given table settings and,
+    /// unless `automatic_compaction`, the engine's automatic compaction off. The settings are not
+    /// recorded in the store, so every open that needs them passes them.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn open_with_table_settings_for_test(
+        path: impl AsRef<Path>,
+        settings: TableSettingsForTest,
+        automatic_compaction: bool,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        recovery: RecoveryConfig,
+    ) -> Result<Self, StorageError> {
+        Self::open_admitted(
+            path.as_ref(),
+            limits,
+            memory,
+            recovery,
+            Box::new(NoopEffectsSink),
+            None,
+            MemoryGovernor::new(memory.total_ceiling),
+            |options| {
+                options.table_settings = settings;
+                options.no_automatic_compaction = !automatic_compaction;
+            },
+            |_| {},
+        )
     }
 
     #[cfg(any(test, feature = "fault-injection"))]

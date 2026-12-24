@@ -1128,6 +1128,40 @@ fn native_calls(text: &str) -> Vec<(&'static str, String)> {
     uses.collect()
 }
 
+/// The body of `table_profile`, whitespace removed, one entry for each set of families.
+const TABLE_PROFILES: [&str; 5] = [
+    "{matchfamily{Some(CfId::Nodes|CfId::Edges)=>TableProfile{bottommost:DBCompressionType::Zstd,block_size:POINT_BLOCK_BYTES,bloom_filter:true,skip_bottom_filters:true,},",
+    "Some(CfId::OutAdj|CfId::InAdj|CfId::OutPair|CfId::LabelIndex)=>TableProfile{bottommost:DBCompressionType::Zstd,block_size:SCAN_BLOCK_BYTES,bloom_filter:false,skip_bottom_filters:false,},",
+    "Some(CfId::PropIndex)=>TableProfile{bottommost:DBCompressionType::Zstd,block_size:SCAN_BLOCK_BYTES,bloom_filter:true,skip_bottom_filters:false,},",
+    "Some(CfId::Meta|CfId::LabelFwd|CfId::LabelRev|CfId::ReltypeFwd|CfId::ReltypeRev|CfId::PropkeyFwd|CfId::PropkeyRev|CfId::Degree|CfId::StatLabelCount|CfId::StatReltypeCount|CfId::SelfLoopDegree|CfId::IndexByDefinition|CfId::IndexCatalog|CfId::IndexNextGeneration|CfId::StatIndexEntryCount|CfId::StatIndexDistinctCount|CfId::IndexJobs,)=>TableProfile{bottommost:DBCompressionType::Lz4,block_size:SCAN_BLOCK_BYTES,bloom_filter:true,skip_bottom_filters:false,},",
+    "None=>TableProfile{bottommost:DBCompressionType::Lz4,block_size:SCAN_BLOCK_BYTES,bloom_filter:false,skip_bottom_filters:false,},}}",
+];
+
+/// The functions a test build replaces, each with the whole body a product build compiles.
+const SWITCHES: [(&str, &str); 3] = [
+    ("fn limit_compaction(", "{}"),
+    ("fn table_profile_for(", "{table_profile(family)}"),
+    (
+        "fn set_codecs(",
+        "{set_designed_codecs(options,bottommost);}",
+    ),
+];
+
+/// Whether `header` is defined exactly twice, first for a product build and then for a test build,
+/// each directly under its whole `cfg` attribute. `body` reads the first definition only, so the
+/// second and any further one are counted here. `raw` keeps the attributes' string literals.
+fn cfg_pair(raw: &str, production: &str, header: &str) -> bool {
+    let at = |condition: &str| {
+        let definition = format!("\n#[cfg({condition})]\n{header}");
+        let mut found = raw.match_indices(&definition).map(|(at, _)| at);
+        found.next().filter(|_| found.next().is_none())
+    };
+    let product = at("not(any(test, feature = \"fault-injection\"))");
+    let test = at("any(test, feature = \"fault-injection\")");
+    production.matches(header).count() == 2
+        && matches!((product, test), (Some(product), Some(test)) if product < test)
+}
+
 /// What the commit path must keep, as violations: one synced optimistic-transaction constructor
 /// whose options reach the engine, the write-ahead log enabled, point deletes, writes only through
 /// a transaction (the batch wrappers excepted), the strict recovery mode reaching both recovering
@@ -1332,7 +1366,8 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     packed_body("definitions.rs", "fn create_reserved(").contains("create_native(path,wal_flush_trigger_bytes,resources)"),
     "`fn create_reserved(` does not hand its resources to the native create" }
     check! { findings,
-    packed_body("definitions.rs", "fn column_family_descriptors(").contains("ColumnFamilyDescriptor::new(name,resources.family_options())")
+    packed_body("definitions.rs", "fn column_family_descriptors(") == "{families().map(|family|{ColumnFamilyDescriptor::new(family_name(family),resources.family_options(family))}).collect()}"
+        && packed_body("definitions.rs", "fn families(") == "{std::iter::once(None).chain(CfId::ALL.map(Some))}"
         && packed_body("owner.rs", "fn create(").contains("StoreResources::new(&options)")
         && packed_body("owner.rs", "fn create(").contains("create_reserved(path,options.wal_flush_trigger_bytes,&resources)")
         && packed_body("owner.rs", "fn create(").contains("Self::from_native(inner,resources)")
@@ -1344,10 +1379,28 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     packed_body("definitions.rs", "fn new(").contains("new_write_buffer_manager_with_cache(options.write_buffer_limit,false,cache.clone(),)"),
     "the write-buffer manager is not built without stalling, charged to the shared cache" }
     check! { findings,
-    packed_body("definitions.rs", "fn family_options(") == "{letmuttable=BlockBasedOptions::default();table.set_block_cache(&self.cache);table.set_cache_index_and_filter_blocks(true);table.set_cache_index_and_filter_blocks_with_high_priority(true);table.set_pin_l0_filter_and_index_blocks_in_cache(true);letmutoptions=Options::default();options.set_block_based_table_factory(&table);options.set_write_buffer_size(self.family_buffer);options.set_max_write_buffer_number(2);options.set_max_write_buffer_size_to_maintain(i64::try_from(self.family_buffer).unwrap_or(i64::MAX),);limit_compaction(&mutoptions,self);options}"
+    packed_body("definitions.rs", "fn family_options(") == "{letprofile=table_profile_for(family,self);letmuttable=BlockBasedOptions::default();table.set_block_cache(&self.cache);table.set_cache_index_and_filter_blocks(true);table.set_cache_index_and_filter_blocks_with_high_priority(true);table.set_pin_l0_filter_and_index_blocks_in_cache(true);table.set_block_size(profile.block_size);ifprofile.bloom_filter{table.set_bloom_filter(10.0,false);}letmutoptions=Options::default();options.set_block_based_table_factory(&table);set_codecs(&mutoptions,profile.bottommost,self);options.set_optimize_filters_for_hits(profile.skip_bottom_filters);options.set_level_compaction_dynamic_level_bytes(true);options.set_write_buffer_size(self.family_buffer);options.set_max_write_buffer_number(2);options.set_max_write_buffer_size_to_maintain(i64::try_from(self.family_buffer).unwrap_or(i64::MAX),);limit_compaction(&mutoptions,self);options}"
         // The first definition is the one a build without the test feature compiles.
         && packed_body("definitions.rs", "fn limit_compaction(") == "{}",
-    "a family's options are not the shared cache, pinned level-0 blocks and the sized, explicitly retained write buffers" }
+    "a family's options are not the shared cache, pinned level-0 blocks, the codecs, block size and filter of its profile and the sized, explicitly retained write buffers" }
+    check! { findings,
+    packed_body("definitions.rs", "fn table_profile(") == TABLE_PROFILES.concat()
+        && compact(text("definitions.rs")).contains("constPOINT_BLOCK_BYTES:usize=16*1024;")
+        && compact(text("definitions.rs")).contains("constSCAN_BLOCK_BYTES:usize=4*1024;"),
+    "the families do not take the designed table profiles" }
+    check! { findings,
+    packed_body("definitions.rs", "fn set_designed_codecs(") == "{options.set_compression_type(DBCompressionType::Lz4);options.set_bottommost_compression_type(bottommost);}",
+    "the designed codecs are not set" }
+    let raw = &files
+        .iter()
+        .find(|(n, _)| *n == "definitions.rs")
+        .expect("a source")
+        .1;
+    for (header, product) in SWITCHES {
+        check! { findings,
+        cfg_pair(raw, text("definitions.rs"), header) && packed_body("definitions.rs", header) == product,
+        "`{header}` is not one product definition that changes nothing followed by one test definition" }
+    }
     let write = text("write.rs");
     let session = write
         .find("impl WriteSession for RocksWriteSession")
@@ -1459,7 +1512,32 @@ fn commit_path_guard_rejects_each_mutation() {
         ("owner.rs", "self.engine_memory_from(&|family, property| self.engine_property(family, property))", "self.engine_memory_from(&|_, _| Ok(Some(0)))", "not read from its named property"),
         ("definitions.rs", "NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(&default_resources()))\n        .map_err", "other resources than the ones it was given"),
         ("definitions.rs", "Cache::new_lru_cache(options.cache_size)", "Cache::new_lru_cache(1 << 20)", "not sized from the options"),
-        ("definitions.rs", "ColumnFamilyDescriptor::new(name, resources.family_options())", "ColumnFamilyDescriptor::new(name, Options::default())", "an opener does not build"),
+        ("definitions.rs", "ColumnFamilyDescriptor::new(family_name(family), resources.family_options(family))", "ColumnFamilyDescriptor::new(family_name(family), Options::default())", "an opener does not build"),
+        ("definitions.rs", "resources.family_options(family))", "resources.family_options(None))", "an opener does not build"),
+        ("definitions.rs", "resources.family_options(family))", "resources.family_options(CfId::ALL.into_iter().find(|id| column_family_name(*id) == family_name(family))))", "an opener does not build"),
+        ("definitions.rs", "std::iter::once(None).chain(CfId::ALL.map(Some))", "std::iter::once(None).chain(CfId::ALL.map(|_| None))", "an opener does not build"),
+        ("definitions.rs", "    table_profile(family)\n}\n\n#[cfg", "    table_profile(None)\n}\n\n#[cfg", "is not one product definition"),
+        ("definitions.rs", "    set_designed_codecs(options, bottommost);\n}", "    set_designed_codecs(options, DBCompressionType::None);\n}", "is not one product definition"),
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(", "#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(", "is not one product definition"),
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn table_profile_for(", "fn table_profile_for(", "is not one product definition"),
+        ("definitions.rs", "#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(", "#[cfg(feature = \"fault-injection\")]\nfn set_codecs(", "is not one product definition"),
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(", "fn set_codecs() {}\n\n#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(", "is not one product definition"),
+        ("definitions.rs", "fn table_profile_for(family: Option<CfId>, _resources", "fn table_profile_for() {}\n\n#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn table_profile_for(family: Option<CfId>, _resources", "is not one product definition"),
+        // The two definitions swapped.
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, _resources: &StoreResources) {\n    set_designed_codecs(options, bottommost);\n}\n\n#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, resources: &StoreResources) {\n    match resources.table_settings {\n        TableSettingsForTest::Designed => set_designed_codecs(options, bottommost),\n        TableSettingsForTest::Uncompressed => {\n            options.set_compression_type(DBCompressionType::None);\n            options.set_bottommost_compression_type(DBCompressionType::None);\n        }\n        // The engine's own choice.\n        TableSettingsForTest::Previous => {}\n    }\n}\n\n", "#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, resources: &StoreResources) {\n    match resources.table_settings {\n        TableSettingsForTest::Designed => set_designed_codecs(options, bottommost),\n        TableSettingsForTest::Uncompressed => {\n            options.set_compression_type(DBCompressionType::None);\n            options.set_bottommost_compression_type(DBCompressionType::None);\n        }\n        // The engine's own choice.\n        TableSettingsForTest::Previous => {}\n    }\n}\n\n#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, _resources: &StoreResources) {\n    set_designed_codecs(options, bottommost);\n}\n\n", "is not one product definition"),
+        ("definitions.rs", "set_codecs(&mut options, profile.bottommost, self);", "", "a family's options are not"),
+        ("definitions.rs", "    options.set_compression_type(DBCompressionType::Lz4);\n    options.set_bottommost_compression_type(bottommost);", "    options.set_bottommost_compression_type(bottommost);", "the designed codecs are not set"),
+        ("definitions.rs", "    options.set_compression_type(DBCompressionType::Lz4);\n    options.set_bottommost_compression_type(bottommost);", "    options.set_compression_type(DBCompressionType::Lz4);", "the designed codecs are not set"),
+        ("definitions.rs", "table.set_bloom_filter(10.0, false);", "", "a family's options are not"),
+        ("definitions.rs", "table.set_bloom_filter(10.0, false);", "table.set_bloom_filter(9.0, false);", "a family's options are not"),
+        ("definitions.rs", "table.set_block_size(profile.block_size);", "table.set_block_size(SCAN_BLOCK_BYTES);", "a family's options are not"),
+        ("definitions.rs", "options.set_optimize_filters_for_hits(profile.skip_bottom_filters);", "", "a family's options are not"),
+        ("definitions.rs", "options.set_level_compaction_dynamic_level_bytes(true);", "", "a family's options are not"),
+        ("definitions.rs", "Some(CfId::Nodes | CfId::Edges) => TableProfile {\n            bottommost: DBCompressionType::Zstd", "Some(CfId::Nodes | CfId::Edges) => TableProfile {\n            bottommost: DBCompressionType::Lz4", "designed table profiles"),
+        ("definitions.rs", "Some(CfId::PropIndex)", "Some(CfId::PropIndex | CfId::Degree)", "designed table profiles"),
+        ("definitions.rs", "bloom_filter: false,\n            skip_bottom_filters: false,\n        },\n        Some(CfId::PropIndex)", "bloom_filter: true,\n            skip_bottom_filters: false,\n        },\n        Some(CfId::PropIndex)", "designed table profiles"),
+        ("definitions.rs", "const POINT_BLOCK_BYTES: usize = 16 * 1024;", "const POINT_BLOCK_BYTES: usize = 4 * 1024;", "designed table profiles"),
+        ("definitions.rs", "const SCAN_BLOCK_BYTES: usize = 4 * 1024;", "const SCAN_BLOCK_BYTES: usize = 16 * 1024;", "designed table profiles"),
         ("owner.rs", "create_reserved(path, options.wal_flush_trigger_bytes, &resources)", "create_reserved(path, options.wal_flush_trigger_bytes, &definitions::default_resources())", "an opener does not build"),
         ("owner.rs", "Ok(Self::from_native(inner, resources))\n    }\n}\n\n#[cfg(test)]", "Ok(Self::from_native(inner, definitions::default_resources()))\n    }\n}\n\n#[cfg(test)]", "an opener does not build"),
         ("definitions.rs", "options.set_max_total_wal_size(wal_flush_trigger_bytes);", "options.set_max_total_wal_size(0);", "recovery_options is not exactly"),

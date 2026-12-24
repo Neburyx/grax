@@ -71,6 +71,9 @@ pub use kv::lifecycle::{
 pub use kv::lifecycle::{BackupProbe, BackupStep, SpaceCheck, StepHook};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
+pub use kv::owner::TableSettingsForTest;
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
 pub use kv::{
     closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, RefusedStore,
     StoreEdit, StoreFingerprint,

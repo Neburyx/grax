@@ -1,6 +1,9 @@
 //! The process log of a host run: installed once the database is open and closed before it is. Each
 //! run is in a bounded child, as a process takes one log.
 
+#[path = "support/stop.rs"]
+mod stop;
+
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,6 +13,7 @@ use std::time::{Duration, Instant};
 use grax_server::{run_host, ExitClass, HostInput, HostRun, ReleaseStatus};
 use grax_storage::Database as Storage;
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use stop::StopAtListening;
 
 const CASE: &str = "GRAX_TEST_LOGGING_CASE";
 const SECRET: &str = "SECRET_LOG_PAYLOAD";
@@ -164,13 +168,19 @@ fn counted() -> (LogFlush, Arc<AtomicUsize>) {
 
 /// A run that does not return fails the test instead of hanging it.
 fn run(fixture: &Fixture, arguments: &[&str], output: Box<Stream>, error: Box<Stream>) -> HostRun {
+    let stop = grax_server::HostStop::new();
+    let listen = ["--set", stop::LISTEN];
     let input = HostInput::new(
-        arguments.iter().map(Into::into).collect(),
+        arguments.iter().chain(&listen).map(Into::into).collect(),
         Vec::new(),
         Some(fixture.directory.clone()),
         output,
-        error,
-    );
+        Box::new(StopAtListening {
+            stream: error,
+            stop: stop.clone(),
+        }),
+    )
+    .with_stop(stop);
     let (done, result) = mpsc::channel();
     std::thread::spawn(move || done.send(run_host(input)));
     result.recv_timeout(BOUND).expect("the run did not end")
@@ -321,7 +331,7 @@ fn a_blocked_log_writer_times_out_and_the_run_returns() {
             );
             // The writer is still inside the stream: the lines after the close are dropped.
             assert!(
-                lines.last().unwrap().starts_with("event=configuration "),
+                lines.last().unwrap().starts_with("event=listening "),
                 "{lines:?}"
             );
             fixture.assert_released();
@@ -343,7 +353,10 @@ fn a_log_to_standard_output_uses_the_output_stream() {
         assert_eq!(run.exit_class(), ExitClass::Clean);
         assert_eq!(on_output.load(Ordering::SeqCst), 1);
         assert_eq!(on_error.load(Ordering::SeqCst), 0);
-        assert_eq!(lines(&written), ["event=identity"]);
+        let logged = lines(&written);
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert_eq!(logged[0], "event=identity");
+        assert!(logged[1].starts_with("event=listening "), "{logged:?}");
     });
 }
 
@@ -386,7 +399,7 @@ fn the_identity_reaches_the_log_and_standard_error_whatever_the_filter() {
             let (output, error) = (text(&on_output), text(&on_error));
             let identity: Vec<_> = error
                 .lines()
-                .filter(|line| line.contains("identity") && line.contains("run_id"))
+                .filter(|line| line.contains("run_id") && !line.contains("listening"))
                 .collect();
             assert_eq!(identity.len(), 1, "{error}");
             let id = run_id(identity[0]);
@@ -398,12 +411,14 @@ fn the_identity_reaches_the_log_and_standard_error_whatever_the_filter() {
             assert_eq!(identity[0], expected);
             // It comes right after the line written before there was a log.
             assert_eq!(error.lines().nth(1), Some(expected.as_str()), "{error}");
-            let on_standard_output = if destination == "stdout" {
-                format!("{expected}\n")
+            if destination == "stdout" {
+                let logged: Vec<_> = output.lines().collect();
+                assert_eq!(logged.len(), 2, "{output}");
+                assert_eq!(logged[0], expected);
+                assert!(logged[1].contains("listening"), "{output}");
             } else {
-                String::new()
-            };
-            assert_eq!(output, on_standard_output);
+                assert_eq!(output, "");
+            }
             println!("case-id={id}");
         },
     );

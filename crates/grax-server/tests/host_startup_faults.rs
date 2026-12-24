@@ -1,6 +1,9 @@
 //! The host entry with output streams that fail or panic. Every scenario runs in a bounded child, as
 //! a contained panic goes through the process panic hook.
 
+#[path = "support/stop.rs"]
+mod stop;
+
 use std::io::{self, Write};
 use std::panic::panic_any;
 use std::path::{Path, PathBuf};
@@ -12,6 +15,7 @@ use std::time::{Duration, Instant};
 use grax_server::{run_host, ExitClass, HostInput};
 use grax_storage::{path_is_claimed_for_test, Database as Storage};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use stop::StopAtListening;
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
 /// The directory the child's runs take as theirs. The parent makes and removes it.
@@ -23,12 +27,14 @@ const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 /// An interruption count no line rides out.
 const ALWAYS: u32 = u32::MAX;
 /// The lines of a clean run of an empty command line: the start, the identity, the database,
-/// fourteen settings, the digest and the release.
-const CLEAN_LINES: usize = 19;
+/// fourteen settings, the digest, the address served, nine shutdown steps, the listener and the
+/// release.
+const CLEAN_LINES: usize = 30;
 /// What stands for the id of a run in the lines kept here: one run's differs from another's.
 const ID: &str = "00000000000000000000000000000000";
-/// The last line is written after the start: it is not one the start depends on.
-const STARTUP_LINES: usize = CLEAN_LINES - 1;
+/// The lines before anything is served. The address line, which ends the start too, is followed by
+/// the shutdown's lines when it fails and has its own test in the host.
+const STARTUP_LINES: usize = CLEAN_LINES - 12;
 /// What a run that acquired the database says after the report of its failure.
 const RELEASED: &str = "engine_identity=rocksdb event=database_close status=released\n";
 
@@ -356,13 +362,19 @@ fn host_taking(
     if database.exists() {
         std::fs::remove_dir_all(database).unwrap();
     }
-    let run = run_host(HostInput::new(
-        arguments.iter().map(Into::into).collect(),
+    let stop = grax_server::HostStop::new();
+    let listen = ["--set", stop::LISTEN];
+    let input = HostInput::new(
+        arguments.iter().chain(&listen).map(Into::into).collect(),
         Vec::new(),
         Some(directory.clone()),
         stream(&[], &released),
-        stream(faults, &seen),
-    ));
+        Box::new(StopAtListening {
+            stream: stream(faults, &seen),
+            stop: stop.clone(),
+        }),
+    );
+    let run = run_host(input.with_stop(stop));
     // With the run still alive, what it created is free to open; the next run deletes it.
     let database = directory.join("grax.db");
     let reopened = database.exists();
@@ -377,6 +389,11 @@ fn host_taking(
     for line in &mut lines {
         if let Some(at) = line.find("run_id=").map(|at| at + "run_id=".len()) {
             line.replace_range(at..at + ID.len(), ID);
+        }
+        // Each run is given another port.
+        if let Some(at) = line.find("address=127.0.0.1:").map(|at| at + 18) {
+            let digits = line[at..].bytes().take_while(u8::is_ascii_digit).count();
+            line.replace_range(at..at + digits, &"0".repeat(digits));
         }
     }
     Outcome {
@@ -510,12 +527,8 @@ fn interruptions_within_the_bound_are_ridden_out() {
                             if !cases.take() {
                                 continue;
                             }
-                            // The log closes after the last startup line, so its flush meets that
-                            // line's fault too.
-                            let mut logged = usize::from(arguments.is_empty());
-                            if matches!(fault, Fault::FlushInterrupted(_)) && line == STARTUP[3] {
-                                logged += more;
-                            }
+                            // A served run's log flushes once more, as it closes.
+                            let logged = usize::from(arguments.is_empty());
                             let outcome = host_taking(at_once, arguments, &[(line, fault)], false);
                             assert_eq!(outcome.class, class, "{fault:?} {line}");
                             assert_eq!(&outcome.lines, lines, "{fault:?} {line}");

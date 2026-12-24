@@ -10,11 +10,11 @@ use grax::Database;
 use grax_storage::{CloseLimits, Database as Storage};
 
 use super::open_tests::{in_module_child, input, Captured, Fixture};
-use super::{run_host, ExitClass, HostInput, HostRun};
+use super::{run_host, ExitClass, HostInput, HostRun, HostStop};
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
 use crate::lifecycle::{DurableOp, FaultPoint};
-use crate::{ExecutionService, ShutdownStatus, ShutdownStep, StepOutcome};
+use crate::{ExecutionService, ListenerOutcome, ShutdownStatus, ShutdownStep, StepOutcome};
 
 const SECRET: &str = "SECRET_SERVING_PAYLOAD";
 /// What no line and nothing a child prints may hold.
@@ -31,7 +31,17 @@ fn input_with(
     output: impl Write + Send + 'static,
     error: impl Write + Send + 'static,
 ) -> HostInput {
-    let arguments = ["--set", "logging.filter=warn", "--set", set];
+    let listen = "server.listen=127.0.0.1:0";
+    let arguments = [
+        "--set",
+        "logging.filter=warn",
+        "--set",
+        set,
+        "--set",
+        listen,
+    ];
+    let stop = HostStop::new();
+    stop.request();
     HostInput::new(
         arguments.iter().map(Into::into).collect(),
         Vec::new(),
@@ -39,6 +49,7 @@ fn input_with(
         Box::new(output),
         Box::new(error),
     )
+    .with_stop(stop)
 }
 
 /// One run over a new database, made by `arm` into the case wanted.
@@ -258,6 +269,8 @@ fn unfinished_work() {
         });
     });
     assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{lines:?}");
+    let waited = "event=waiting detail=unfinished_work".to_owned();
+    assert!(lines.contains(&waited), "{lines:?}");
     let report = run.shutdown_report().unwrap();
     assert_eq!(report.durable_work_settled(), Some(false));
     let late = run.late_close().expect("the late close ran");
@@ -266,7 +279,7 @@ fn unfinished_work() {
     ends_with(
         &lines,
         &[
-            "event=waiting detail=unfinished_work",
+            "event=listener protocol=http outcome=Stopped",
             "event=database_close status=released",
             "event=failed exit=shutdown_step_failed detail=unfinished_work late_close=ran",
         ],
@@ -300,6 +313,11 @@ fn failed_task() {
     assert_eq!(report.durable_work_settled(), Some(false));
     assert!(run.late_close().is_some());
     assert!(released(run.close_status()));
+    assert_eq!(
+        run.http_outcome(),
+        Some(ListenerOutcome::Stopped),
+        "it was not kept"
+    );
     assert_holds(&fixture, 1);
 }
 

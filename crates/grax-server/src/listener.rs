@@ -130,6 +130,16 @@ impl std::error::Error for ListenerError {
     }
 }
 
+/// Where a test of the host has a serving task panic, with what.
+#[cfg(test)]
+pub(crate) static PANIC_IN_LISTENER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static PANIC_IN_CONNECTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) const MARKER: &str = "SECRET_TRANSPORT_PAYLOAD";
+
 /// A move-only handle to one spawned real HTTP serve task (Phase 5 Slice 20.2-S3j), returned by
 /// [`spawn_http_listener`]. The nested result is intentional and never flattened: the outer
 /// [`tokio::task::JoinHandle`] result preserves Tokio cancellation/panic information as a
@@ -471,6 +481,14 @@ pub(crate) async fn spawn_http_listener(
 ) -> Result<HttpListenerJoin, ListenerError> {
     let (listener, addr) = bind_listener(&cfg).await?;
     let graceful = build_http_graceful(listener, service, &cfg); // subscribe + router build run HERE, synchronously
+    #[cfg(test)]
+    let graceful = async move {
+        assert!(
+            !PANIC_IN_LISTENER.load(std::sync::atomic::Ordering::SeqCst),
+            "{MARKER}"
+        );
+        graceful.await
+    };
     let handle = tokio::spawn(logging_failure(graceful));
     Ok(HttpListenerJoin { handle, addr })
 }

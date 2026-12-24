@@ -14,6 +14,8 @@ mod serve;
 mod serve_tests;
 #[cfg(test)]
 mod service_tests;
+#[cfg(test)]
+mod serving_tests;
 #[cfg(unix)]
 mod signals;
 mod stop;
@@ -41,7 +43,7 @@ use crate::hosted::{CloseDetail, LateClose, ReleaseStatus, RetainedDatabase};
 use crate::panic_hook::{
     install_sanitizing_panic_hook, take_stashed_location, ExecutionUnitPanicGuard, GraxThreadScope,
 };
-use crate::{ExecutionService, ShutdownReport};
+use crate::{ExecutionService, ListenerOutcome, ShutdownReport};
 
 /// Everything the host takes from its process, captured by the caller.
 pub struct HostInput {
@@ -50,7 +52,6 @@ pub struct HostInput {
     invocation_directory: Option<PathBuf>,
     output: Box<dyn Write + Send>,
     error: Box<dyn Write + Send>,
-    #[cfg_attr(not(unix), allow(dead_code))] // only signals raise it for now
     stop: HostStop,
     /// Whether the run takes SIGINT and SIGTERM.
     #[cfg(unix)]
@@ -226,6 +227,7 @@ pub struct HostRun {
 struct StoppedService {
     report: ShutdownReport,
     late: Option<LateClose>,
+    http: Option<ListenerOutcome>,
     /// The service of a run whose database was not released and gave back no handle: whatever it
     /// still holds stays held for as long as this run does.
     #[allow(dead_code)] // never read: kept for the ownership it holds
@@ -245,6 +247,11 @@ impl HostRun {
     /// The report of the service's shutdown, or `None` if the run started no service.
     pub fn shutdown_report(&self) -> Option<&ShutdownReport> {
         self.stopped.as_ref().map(|stopped| &stopped.report)
+    }
+
+    /// How the HTTP listener ended, or `None` if none was served or the run lost track of it.
+    pub fn http_outcome(&self) -> Option<ListenerOutcome> {
+        self.stopped.as_ref()?.http
     }
 
     /// What closing the database after unfinished work came to, or `None` if there was none left.
@@ -276,8 +283,15 @@ impl HostRun {
 }
 
 /// Read and validate the configuration, open the database or create it where there is none, report
-/// that on the error stream, start the service over it and shut that down again. No listener is
-/// bound.
+/// that on the error stream, start the service over it, serve it over HTTP on `server.listen` until
+/// a stop is asked for, and shut it down. gRPC is not served yet.
+///
+/// A stop is asked for through [`HostInput::with_stop`] or by a signal; with neither, the run does
+/// not end. Where the service listens is said in a required line, `event=listening`, with the real
+/// port. A second request changes nothing and is said once. After the shutdown each of its steps and
+/// the listener's end are said on the error stream. An address that cannot be bound ends the run as a listener bind failure. The shutdown waits
+/// for the requests of the listener at most `shutdown.transport_join_ms`, and one still being served
+/// then ends the run as a failed shutdown step.
 ///
 /// Once the database is open the process log is installed over the configured stream. The host then
 /// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream
@@ -286,7 +300,8 @@ impl HostRun {
 /// a later run that gets this far is refused as service refused, as is one whose log cannot be
 /// installed or whose service cannot be started. The service closes the log, within
 /// `shutdown.log_join_ms`, once its work is finished and before it closes the database. After a
-/// close that timed out, a line that would wait for the stream the log is still inside is dropped,
+/// close that timed out, or one whose outcome is not known, a line that would wait for the stream the
+/// log may still be inside is dropped,
 /// and that stream is not released when this returns.
 ///
 /// A service that was started is always shut down, whatever fails or panics afterwards, and this
@@ -315,6 +330,8 @@ impl HostRun {
 /// The run builds a runtime of its own, so it is not to be called from inside one. It ends that
 /// runtime once the service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work
 /// still running on its threads.
+/// While a call into the storage engine is stuck, neither the run's class nor a limit on how long
+/// it or the process's exit takes is guaranteed yet.
 ///
 /// Once installed, a panic on a thread whose name starts with `grax-` (a reserved prefix), or on
 /// the calling thread during this call, writes only the thread and the source location to standard
@@ -324,7 +341,8 @@ impl HostRun {
 ///
 /// With [`HostInput::with_signals`], SIGINT and SIGTERM are registered right after the first line,
 /// and the thread that reads them is joined before this returns. A registration that fails ends the
-/// run as service refused. A run does not yet wait for a stop request.
+/// run as service refused. If the thread that reads the signals panics, later signals are swallowed
+/// without a word, and the process must then be killed.
 pub fn run_host(input: HostInput) -> HostRun {
     install_sanitizing_panic_hook();
     // Declared first, so that it covers the drop of everything declared after it.
@@ -344,8 +362,6 @@ pub fn run_host(input: HostInput) -> HostRun {
         unguarded_probe,
         mut probes,
     } = input;
-    #[cfg(not(unix))]
-    let _ = stop;
     let output = logging::SharedStream::new(output);
     let mut diagnostics = Diagnostics {
         stream: logging::SharedStream::new(error),
@@ -363,7 +379,7 @@ pub fn run_host(input: HostInput) -> HostRun {
         diagnostics.startup_line(format_args!("event=starting"))?;
         #[cfg(unix)]
         if signals {
-            signal_thread = Some(listen_for_signals(stop, &probes)?);
+            signal_thread = Some(listen_for_signals(stop.clone(), &probes)?);
         }
         #[cfg(test)]
         if let Some(probe) = startup_probe {
@@ -386,7 +402,14 @@ pub fn run_host(input: HostInput) -> HostRun {
 
     // Outside the guard above, under which a panic in a task of the runtime would not be reported.
     let served = match started {
-        Ok(plan) => running::serve(&plan, &mut holder, &mut log, &mut diagnostics, &mut probes),
+        Ok(plan) => running::serve(
+            &plan,
+            &stop,
+            &mut holder,
+            &mut log,
+            &mut diagnostics,
+            &mut probes,
+        ),
         Err(failure) => running::Served::NoService(Err(failure)),
     };
 
@@ -610,6 +633,16 @@ impl Diagnostics {
     fn write(&mut self, fields: fmt::Arguments<'_>) -> Result<(), WriteFault> {
         let text = format!("engine_identity={} {fields}\n", self.engine);
         write_line(&self.stream, self.abandoned, &text)
+    }
+
+    /// A writer of notices on the error stream that waits for nothing, for use beside this one.
+    fn beside(&self) -> Self {
+        Diagnostics {
+            stream: self.stream.clone(),
+            abandoned: true,
+            required: None,
+            engine: self.engine,
+        }
     }
 
     /// Write one required line to the log destination and, where that is another stream, to the

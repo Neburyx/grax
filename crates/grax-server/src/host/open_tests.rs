@@ -18,7 +18,7 @@ use grax_storage::{
 };
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-use super::{configure, open, run_host, ExitClass, HostInput, HostRun, Probes};
+use super::{configure, open, run_host, ExitClass, HostInput, HostRun, HostStop, Probes};
 use crate::{CloseDetail, ReleaseStatus, RetainedDatabase};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
@@ -114,14 +114,19 @@ impl Captured {
     }
 }
 
+/// A run that is asked to stop as soon as it serves, on any free port.
 pub(super) fn input(directory: &Path, arguments: &[&str], error: &Captured) -> HostInput {
+    let listen = ["--set", "server.listen=127.0.0.1:0"];
+    let stop = HostStop::new();
+    stop.request();
     HostInput::new(
-        arguments.iter().map(Into::into).collect(),
+        arguments.iter().chain(&listen).map(Into::into).collect(),
         Vec::new(),
         Some(directory.to_path_buf()),
         Box::new(io::sink()),
         Box::new(error.clone()),
     )
+    .with_stop(stop)
 }
 
 /// Run `body` in a bounded child of this test binary, as a contained panic goes through the process

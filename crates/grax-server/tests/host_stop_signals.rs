@@ -72,7 +72,7 @@ impl Fixture {
 
     fn input(&self, error: impl Write + Send + 'static) -> HostInput {
         HostInput::new(
-            Vec::new(),
+            vec!["--set".into(), "server.listen=127.0.0.1:0".into()],
             Vec::new(),
             Some(self.root.clone()),
             Box::new(io::sink()),

@@ -709,6 +709,12 @@ pub(crate) fn router_with_request_limit(
 /// state addition, rather than a second independent match here. The service-owned capability state
 /// is validated once and the complete body is encoded beneath its dedicated health ceiling.
 async fn handle_health(State(state): State<AppState>) -> Response {
+    #[cfg(test)]
+    assert!(
+        !crate::listener::PANIC_IN_CONNECTION.load(std::sync::atomic::Ordering::SeqCst),
+        "{}",
+        crate::listener::MARKER
+    );
     // Correlation retrofit (Phase 5 Slice 18.1, decision D7): one `request_id`, an `x-request-id`
     // response header, and exactly one `grax_server::access` event — `/health`'s ENCODING is
     // otherwise unchanged. Snapshot validation or bounded encoding can now fail through the same

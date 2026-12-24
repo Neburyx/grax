@@ -3,8 +3,8 @@
 A pnpm workspace with one application and three packages:
 
 - `apps/browser` (`@grax/browser`): the application. It runs the editor's statement, three at once at most, stops one
-  when asked, and says how each ended; it shows no result rows yet. A `PROFILE` is asked about before it is
-  sent. It keeps 10 results.
+  when asked, and says how each ended; it shows the rows of a statement that writes, as JSON, and those of a
+  read not yet. A `PROFILE` is asked about before it is sent. It keeps 10 results.
   The editor colours a statement, marks control characters, leaves the text as typed and has undo.
 - `packages/language` (`@grax/language`): the editor's look and its colouring.
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.

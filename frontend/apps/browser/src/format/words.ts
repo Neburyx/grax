@@ -59,7 +59,21 @@ function ended(result: RunResult): string[] {
       if (body.kind === 'committed') {
         return ['The statement committed. The server could not return its result details.'];
       }
-      if (body.kind !== 'plan') return [NOT_SHOWN];
+      if (body.kind === 'ddl') return [NOT_SHOWN];
+      if (body.kind !== 'plan') {
+        // A statement that returns nothing answers with no column, and a row of nothing for each.
+        if (body.columns.length === 0 || body.rows.length === 0) {
+          return ['The statement completed with no rows to show.'];
+        }
+        const said: string[] = [];
+        if (result.rowsDropped > 0) {
+          const more = result.rowsDropped.toLocaleString('en-US');
+          const are = result.rowsDropped === 1 ? 'is' : 'are';
+          said.push(`Only the first 10,000 rows are shown; ${more} more ${are} not.`);
+          if (body.kind === 'write') said.push('The write was saved.');
+        }
+        return said;
+      }
       return [
         body.plan.segments.some(({ profile }) => profile)
           ? 'The statement ran; any changes it made were committed.'

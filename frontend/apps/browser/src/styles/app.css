@@ -139,18 +139,51 @@ dialog .actions {
 }
 
 .card pre {
-  max-height: 60px;
   margin: 0 0 6px;
-  overflow: auto;
   color: var(--text-2);
   font: 12px / 1.45 var(--mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
+/* The statement scrolls; what says that it goes on stays in sight under it. */
+.card pre .statement {
+  display: block;
+  max-height: 60px;
+  overflow: auto;
+}
+
 .card h2 {
   margin: 0;
   font-size: 13px;
+}
+
+.lines {
+  max-height: 300px;
+  margin-top: 8px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: 12px / 30px var(--mono);
+}
+
+.lines:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.line {
+  height: 30px;
+  padding: 0 8px;
+  white-space: pre;
+}
+
+.more {
+  color: var(--text-2);
+}
+
+.card pre .more {
+  display: block;
 }
 
 .card button {

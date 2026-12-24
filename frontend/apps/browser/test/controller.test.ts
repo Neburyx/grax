@@ -26,10 +26,13 @@ function fake() {
     },
   });
   /** Ends a run, the newest if none is named, and keeps its place. */
-  const answer = async (run = sent.length) => {
-    const result = { kind: 'failure', failure: 'network', status: null, state: 'unknown' };
-    ends[run - 1]?.(result as RunResult);
+  const give = async (result: RunResult, run = sent.length) => {
+    ends[run - 1]?.(result);
     await Promise.resolve();
+  };
+  const answer = (run = sent.length) => {
+    const result = { kind: 'failure', failure: 'network', status: null, state: 'unknown' };
+    return give(result as RunResult, run);
   };
   const release = async (run = sent.length) => {
     releases[run - 1]?.();
@@ -42,7 +45,7 @@ function fake() {
   const refuse = (error?: Error) => {
     thrown = error;
   };
-  return { controller, sent, asked, answer, release, end, refuse };
+  return { controller, sent, asked, give, answer, release, end, refuse };
 }
 
 describe('the controller', () => {
@@ -169,6 +172,25 @@ describe('the controller', () => {
     refuse();
     controller.run('a');
     expect(controller.get().refused).toBe('');
+  });
+
+  it('keeps the columns and rows of a whole answer, and nothing of another end', async () => {
+    const { controller, give, release } = fake();
+    const rows = [[1]];
+    const body = { kind: 'write', columns: ['a'], rows };
+    const of = async (end: object) => {
+      controller.run('a');
+      await give({ state: 'complete', ...end } as RunResult);
+      await release();
+      return controller.get().entries[0]?.table;
+    };
+    const response = (body: object) => ({ kind: 'response', response: { body }, rowsDropped: 0 });
+    expect(await of(response(body))).toEqual({ columns: ['a'], rows });
+    expect((await of(response(body)))?.rows).toBe(rows);
+    expect(await of(response({ ...body, rows: [] }))).toBeUndefined();
+    expect(await of(response({ ...body, columns: [], rows: [[]] }))).toBeUndefined();
+    expect(await of(response({ kind: 'committed' }))).toBeUndefined();
+    expect(await of({ kind: 'failure', failure: 'network' })).toBeUndefined();
   });
 
   it('passes on what it does not know', () => {

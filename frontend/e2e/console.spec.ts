@@ -4,8 +4,8 @@ import { mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { decodeHealth, encodeQueryHandle, encodeRequest } from '@grax/wire';
-import { expect, type Page } from '@playwright/test';
+import { type Cell, decodeHealth, encodeQueryHandle, encodeRequest } from '@grax/wire';
+import { expect, type Locator, type Page } from '@playwright/test';
 import { APP, OUTPUT } from '../scripts/outputs.ts';
 import { closing } from './closing.ts';
 import { editor, paste, readable } from './editor-page.ts';
@@ -97,7 +97,7 @@ const test = withServer.extend<{ app: Console }>({
 });
 
 /** Asks the database itself, past the page. */
-async function ask(database: string, statement: string) {
+async function ask(database: string, statement: string, params?: Map<string, Cell>) {
   const answer = await fetch(`${database}/query`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -105,7 +105,7 @@ async function ask(database: string, statement: string) {
       queryHandle: encodeQueryHandle(randomBytes(16)),
       statement,
       mode: 'auto',
-      params: undefined,
+      params,
       requestedDeadline: null,
     }),
   });
@@ -132,7 +132,7 @@ async function ended(page: Page, mark: string, ...said: string[]) {
   await expect(card.locator('p')).toHaveText(said);
 }
 
-const NOT_SHOWN = 'Results are not shown yet in this build.';
+const NONE = 'The statement completed with no rows to show.';
 const UNKNOWN =
   'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.';
 const GAVE_UP =
@@ -171,7 +171,7 @@ test('a statement is sent as it is, outside read mode, and a write is saved', as
   const name = label();
   await write(page, `  CREATE (:${name})\r\n `);
   await run(page).click();
-  await ended(page, 'Saved', NOT_SHOWN);
+  await ended(page, 'Saved', NONE);
   expect(sent).toMatchObject([
     {
       statement: `  CREATE (:${name})\n `,
@@ -186,13 +186,13 @@ test('a statement the server refuses is said with its message, and markup stays 
   page,
   app: { sent },
 }) => {
-  const statement = "MATCH ( '<img src=x onerror=alert(1)>\u202e'";
+  const statement = "MATCH ( \u202e '<img src=x onerror=alert(1)>\u202e'";
   await write(page, statement);
   await editor(page).press('ControlOrMeta+Enter');
   await expect(cards(page).getByRole('heading')).toHaveText('Failed');
   await expect(cards(page).locator('p')).toHaveText(/\(SYNTAX_ERROR\)$/);
   await expect(cards(page).locator('pre')).toHaveText(
-    "MATCH ( '<img src=x onerror=alert(1)>\\u202E'",
+    "MATCH ( \\u202E '<img src=x onerror=alert(1)>\\u202E'",
   );
   await expect(page.locator('.feed img')).toHaveCount(0);
   expect(sent.map((each) => each.statement)).toEqual([statement]);
@@ -255,7 +255,7 @@ test('a held key and a double click send one statement each', async ({
   await page.keyboard.down('ControlOrMeta');
   await page.keyboard.down('Enter');
   await expect(cards(page)).toHaveCount(2);
-  await ended(page, 'Saved', NOT_SHOWN);
+  await ended(page, 'Saved', NONE);
   for (let again = 0; again < 3; again++) await page.keyboard.down('Enter');
   await page.keyboard.up('Enter');
   await page.keyboard.up('ControlOrMeta');
@@ -264,10 +264,10 @@ test('a held key and a double click send one statement each', async ({
   await run(page).focus();
   await page.keyboard.down('Enter');
   await expect(cards(page)).toHaveCount(3);
-  await ended(page, 'Saved', NOT_SHOWN);
+  await ended(page, 'Saved', NONE);
   for (let again = 0; again < 3; again++) await page.keyboard.down('Enter');
   await page.keyboard.up('Enter');
-  await ended(page, 'Saved', NOT_SHOWN);
+  await ended(page, 'Saved', NONE);
   await expect(cards(page)).toHaveCount(3);
   expect(sent).toHaveLength(3);
   expect(await stored(database, name)).toBe(3);
@@ -333,7 +333,7 @@ test('a statement that ends for all that Stop was pressed says how it ended', as
   await run(page).click();
   await expect.poll(between.held).toBe(1);
   await stop(page, 1).click();
-  await ended(page, 'Saved', NOT_SHOWN);
+  await ended(page, 'Saved', NONE);
   expect(cancels).toHaveLength(1);
 });
 
@@ -373,6 +373,149 @@ test('an answer lost after the commit is an unknown outcome, sent once', async (
   expect(await stored(database, name)).toBe(1);
   // Nothing on the page offers to run it again.
   await expect(page.getByRole('button')).toHaveText(['Run']);
+});
+
+/** The JSON of a result, and its lines that are in the page. */
+const json = (page: Page, result: number) =>
+  page.getByRole('region', { name: `Result ${result} as JSON` });
+
+test('the rows a write returns are shown as the wire spells them, and as text only', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  const name = label();
+  // Bytes, a map with a key of the wire's own, and keys that look like markup: only a parameter
+  // can bring them in.
+  const hostile = new Map<string, Cell>([
+    ['$grax', 'x'],
+    ['<img src=y>', { type: 'int', value: 1 }],
+  ]);
+  const seeded = await ask(
+    database,
+    `CREATE (:${name}S {b: $b, m: $m})`,
+    new Map<string, Cell>([
+      ['b', { type: 'bytes', value: new Uint8Array([0, 255]) }],
+      ['m', { type: 'map', entries: hostile }],
+    ]),
+  );
+  expect(seeded).toContain('"kind":"write"');
+  await write(page, `MATCH (n:${name}S) SET n.seen = true RETURN n.b, n.m`);
+  await run(page).click();
+  await ended(page, 'Saved');
+  await expect(json(page, 1).locator('.line')).toHaveText([
+    '{"columns":["n.b","n.m"],"rows":[',
+    '[{"$grax":"bytes","v":"AP8="},{"$grax":"map","v":{"$grax":"x","<img src=y>":1}}]',
+    ']}',
+  ]);
+
+  const text = '<img src=x onerror=alert(1)>\u202e';
+  await write(
+    page,
+    `CREATE (a:${name} {v: 9223372036854775807})-[r:T]->(b:${name}) RETURN a, r, 1.0, -0.0, '${text}'`,
+  );
+  await run(page).click();
+  await ended(page, 'Saved');
+  const row = json(page, 2).locator('.line').nth(1);
+  await expect(row).toContainText('"props":{"v":{"$grax":"int","v":"9223372036854775807"}}');
+  await expect(row).toContainText('{"$grax":"edge","v":{"db":"');
+  await expect(row).toContainText(
+    `,1.0,{"$grax":"f64","v":"-0"},"<img src=x onerror=alert(1)>\\u202E"]`,
+  );
+  await expect(row.locator('.escaped')).toHaveText('\\u202E');
+  await expect(page.locator('.feed img')).toHaveCount(0);
+  expect(sent).toHaveLength(2);
+  await picture(page, 'values', [
+    ['.line', '--text'],
+    ['.line .escaped', '--tok-mark'],
+  ]);
+});
+
+/** Where on the screen each of these characters stands. */
+const lefts = (line: Locator, marks: string[]) =>
+  line.evaluate((element, wanted) => {
+    const texts = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    const found = wanted.map(() => Number.NaN);
+    for (let node = texts.nextNode(); node; node = texts.nextNode()) {
+      for (const [n, mark] of wanted.entries()) {
+        const at = node.textContent?.indexOf(mark) ?? -1;
+        if (at < 0) continue;
+        const range = document.createRange();
+        range.setStart(node, at);
+        range.setEnd(node, at + 1);
+        found[n] = range.getBoundingClientRect().left;
+      }
+    }
+    return found;
+  }, marks);
+
+test('letters that read from the right move nothing of the values beside them', async ({
+  page,
+  app: { sent },
+}) => {
+  await write(page, `CREATE (:${label()}) RETURN '\u05d0\u05d1', 1, '\u05d2\u05d3'`);
+  await run(page).click();
+  await ended(page, 'Saved');
+  const row = json(page, 1).locator('.line').nth(1);
+  await expect(row).toHaveText('["\u05d0\u05d1",1,"\u05d2\u05d3"]');
+  // In the row and in the card's statement.
+  for (const drawn of [row, cards(page).locator('pre')]) {
+    const [first = 0, between = 0, last = 0] = await lefts(drawn, ['\u05d0', '1,', '\u05d2']);
+    expect(first).toBeLessThan(between);
+    expect(between).toBeLessThan(last);
+  }
+  expect(sent).toHaveLength(1);
+});
+
+test('more rows than are kept are said, the last kept one is reached, and few are drawn', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  // Ten thousand rows are made, sent and counted.
+  test.setTimeout(90_000);
+  const name = label();
+  // No one statement makes so many, and each request holds only so many patterns.
+  for (let left = 10_001; left > 0; left -= 2_000) {
+    const nodes = Array(Math.min(left, 2_000)).fill(`(:${name})`);
+    expect(await ask(database, `CREATE ${nodes}`)).toContain('"kind":"write"');
+  }
+  // A long name for the column, to make the statement one that the card cuts.
+  const statement = `MATCH (n:${name}) SET n.seen = 1 RETURN 0 AS v${'x'.repeat(1_200)}`;
+  await write(page, statement);
+  await run(page).click();
+  await ended(
+    page,
+    'Saved',
+    'Only the first 10,000 rows are shown; 1 more is not.',
+    'The write was saved.',
+  );
+  expect(sent.map((each) => each.statement)).toEqual([statement]);
+  // The card draws the first 1,000 characters of the statement.
+  await expect(cards(page).locator('pre .statement')).toHaveText(statement.slice(0, 1_000));
+  await expect(cards(page).locator('pre .more')).toHaveText(
+    `… ${(statement.length - 1_000).toLocaleString('en-US')} more characters`,
+  );
+  // Said under the statement's box, not at the end of what scrolls in it.
+  await expect(cards(page).locator('pre .more')).toBeInViewport();
+  const box = json(page, 1);
+  const lines = box.locator('.line');
+  await expect(lines.first()).toContainText('{"columns":["vxxx');
+  expect(await lines.count()).toBeLessThan(40);
+  // By the keyboard.
+  await box.focus();
+  await page.keyboard.press('End');
+  await expect(lines.last()).toHaveText(']}');
+  await expect(lines.last()).toBeInViewport();
+  await expect(lines.nth(-2)).toHaveText('[0]');
+  expect(await lines.count()).toBeLessThan(40);
+  // The header, 10,000 rows and the end, 30 px each.
+  expect(await box.evaluate((element) => element.scrollHeight)).toBe(10_002 * 30);
+  await picture(page, 'rows', [
+    ['.line', '--text'],
+    ['.more', '--text-2'],
+    ['.card p', '--text'],
+  ]);
 });
 
 test('the console is pictured, and what it says can be read', async ({
@@ -424,7 +567,7 @@ test('the console is pictured, and what it says can be read', async ({
   await expect(page.locator('.card button')).toHaveCount(0);
   await write(page, `CREATE (:${label()})`);
   await run(page).click();
-  await ended(page, 'Saved', NOT_SHOWN);
+  await ended(page, 'Saved', NONE);
   await picture(page, 'saved', said);
   await write(page, 'MATCH (');
   await run(page).click();

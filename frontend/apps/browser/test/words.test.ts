@@ -9,8 +9,11 @@ const UNKNOWN =
 const CANCELLED = 'The server ended the answer because the statement was cancelled.';
 const UNCHANGED = 'No nodes, relationships or properties were changed.';
 
-const response = (body: object, state = 'complete') =>
-  ({ kind: 'response', response: { body }, state }) as unknown as RunResult;
+const response = (body: object, state = 'complete', rowsDropped = 0) =>
+  ({ kind: 'response', response: { body }, rowsDropped, state }) as unknown as RunResult;
+const table = (kind: string, rows: unknown[] = [[1]], columns = ['a']) => ({ kind, columns, rows });
+const NONE = 'The statement completed with no rows to show.';
+const DROPPED = 'Only the first 10,000 rows are shown; 1,234 more are not.';
 const stream = (body: object, state: string) =>
   ({ kind: 'stream', end: { body }, state }) as unknown as RunResult;
 const result = (rest: object) => rest as unknown as RunResult;
@@ -18,8 +21,28 @@ const plan = (profile: object | null) => ({ kind: 'plan', plan: { segments: [{ p
 
 describe('the words for an end', () => {
   it.each([
-    ['rows', response({ kind: 'rows' }), 'Complete', [NOT_SHOWN]],
-    ['a write', response({ kind: 'write' }), 'Saved', [NOT_SHOWN]],
+    ['rows', response(table('rows')), 'Complete', []],
+    ['a write', response(table('write')), 'Saved', []],
+    ['a write with no rows', response(table('write', [])), 'Saved', [NONE]],
+    [
+      'a write that returns nothing',
+      response(table('write', [[]], []), 'complete', 1),
+      'Saved',
+      [NONE],
+    ],
+    ['more rows than are kept', response(table('rows'), 'complete', 1234), 'Complete', [DROPPED]],
+    [
+      'one row more than is kept',
+      response(table('rows'), 'complete', 1),
+      'Complete',
+      ['Only the first 10,000 rows are shown; 1 more is not.'],
+    ],
+    [
+      'a write of more rows than are kept',
+      response(table('write'), 'complete', 1234),
+      'Saved',
+      [DROPPED, 'The write was saved.'],
+    ],
     ['an index', response({ kind: 'ddl' }), 'Saved', [NOT_SHOWN]],
     ['a plan', response(plan(null)), 'Complete', ['Plan only, nothing ran.']],
     [

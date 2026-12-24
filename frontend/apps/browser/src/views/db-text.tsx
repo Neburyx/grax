@@ -1,19 +1,82 @@
-import { pieces } from '../format/text.ts';
+import { bounded, parts, pieces, statementParts, unsaid } from '../format/text.ts';
 
-/** Text from a statement or from the server: only ever text, its controls as escapes. */
-export function DbText({ text }: { text: string }) {
+/** A text with what cannot be seen in it as its escape. */
+function Escaped({ text }: { text: string }) {
+  return pieces(text).map((piece, at) =>
+    piece.escaped ? (
+      // biome-ignore lint/suspicious/noArrayIndexKey: the pieces of one text never move.
+      <span className="escaped" key={at}>
+        {piece.text}
+      </span>
+    ) : (
+      piece.text
+    ),
+  );
+}
+
+/** Its direction is its own: it reorders nothing around it. */
+const Isolated = ({ text }: { text: string }) => (
+  <bdi>
+    <Escaped text={text} />
+  </bdi>
+);
+
+const More = ({ more }: { more: number }) =>
+  more > 0 && <span className="more">{unsaid(more)}</span>;
+
+interface Props {
+  text: string;
+  limit: number;
+}
+
+/**
+ * Text from a statement or from the server: only ever text, its controls as escapes, and no more of
+ * it than `limit`.
+ */
+export function DbText({ text, limit }: Props) {
+  const { shown, more } = bounded(text, limit);
   return (
-    <bdi>
-      {pieces(text).map((piece, at) =>
-        piece.escaped ? (
-          // biome-ignore lint/suspicious/noArrayIndexKey: the pieces of one text never move.
-          <span className="escaped" key={at}>
-            {piece.text}
-          </span>
-        ) : (
-          piece.text
-        ),
+    <>
+      <Isolated text={shown} />
+      <More more={more} />
+    </>
+  );
+}
+
+/**
+ * A line of JSON, left to right, with each string isolated: letters of a right-to-left script in
+ * one value move nothing of the next.
+ */
+export function DbJson({ text, limit }: Props) {
+  const { shown, more } = bounded(text, limit);
+  return (
+    <span dir="ltr">
+      {parts(shown).map((part, at) =>
+        // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one line never move.
+        part.string ? <Isolated key={at} text={part.text} /> : part.text,
       )}
-    </bdi>
+      <More more={more} />
+    </span>
+  );
+}
+
+/** A statement, left to right, with each of its strings isolated in the same way. */
+export function DbStatement({ text, limit }: Props) {
+  const { shown, more } = bounded(text, limit);
+  return (
+    <>
+      <span className="statement" dir="ltr">
+        {statementParts(shown).map((part, at) =>
+          part.string ? (
+            // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one statement never move.
+            <Isolated key={at} text={part.text} />
+          ) : (
+            // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one statement never move.
+            <Escaped key={at} text={part.text} />
+          ),
+        )}
+      </span>
+      <More more={more} />
+    </>
   );
 }

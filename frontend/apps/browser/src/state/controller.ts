@@ -1,6 +1,7 @@
 /** The runs of the page: it starts and stops them, and publishes what there is to show. */
-import { type createClient, RunRefused } from '@grax/client';
+import { type createClient, RunRefused, type RunResult } from '@grax/client';
 import { WireError } from '@grax/wire';
+import type { Table } from '../format/json.ts';
 import { type Words, words } from '../format/words.ts';
 
 /** The most results the page keeps. */
@@ -16,6 +17,8 @@ export interface Entry {
   statement: string;
   /** How it ended; none while it runs. */
   end?: Words;
+  /** The rows of an answer that came whole, if it has any. */
+  table?: Table;
   /** Stop has been asked for, and it has not ended yet. */
   stopping?: boolean;
 }
@@ -29,6 +32,15 @@ export interface Snapshot {
   refused: string;
   /** Said once a result has been let go. */
   removed: string;
+}
+
+/** The columns and rows of a whole answer, and nothing else of it. */
+function tableOf(result: RunResult): Table | undefined {
+  if (result.kind !== 'response') return;
+  const { body } = result.response;
+  if (body.kind !== 'rows' && body.kind !== 'write') return;
+  if (body.columns.length === 0 || body.rows.length === 0) return;
+  return { columns: body.columns, rows: body.rows };
 }
 
 export function createController({ start }: Pick<ReturnType<typeof createClient>, 'start'>) {
@@ -91,7 +103,8 @@ export function createController({ start }: Pick<ReturnType<typeof createClient>
       void made.done.then((result) => {
         stops.delete(id);
         const end = words(result);
-        change(id, () => ({ id, statement, end }));
+        const table = tableOf(result);
+        change(id, () => ({ id, statement, end, ...(table && { table }) }));
       });
       void made.released.then(() => {
         places--;

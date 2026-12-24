@@ -1,11 +1,16 @@
 //! Whether the server should be given work, from one set of observations.
 //!
-//! [`assess`] is a pure function: it reads no engine, clock or lock. Whoever takes the observations
-//! decides how old they may be.
+//! [`assess`] answers for observations taken as current, and [`assess_over_time`] for observations of
+//! a given age, holding the conditions that come and go. Both are pure functions: they read no
+//! engine, clock or lock.
 
 use grax::{PressureState, SchedulerObservation, SchedulerState, StallSignal, StorageHealthState};
 
 use crate::ServiceState;
+
+mod hold;
+
+pub use hold::{assess_over_time, Evaluation, HeldCondition, Holds, Limits};
 
 /// What the policy is asked about.
 #[derive(Clone, Copy, Debug)]
@@ -17,7 +22,8 @@ pub struct Observation {
     pub read_check: ReadCheckOutcome,
     pub scheduler: SchedulerState,
     pub scheduler_ticks: SchedulerObservation,
-    pub memory_pressure: PressureState,
+    /// `None` if it could not be read, which counts as pressure.
+    pub memory_pressure: Option<PressureState>,
 }
 
 /// What the policy takes from one reading of the store's health.
@@ -66,10 +72,10 @@ pub enum Reason {
     WriteCheckFailing,
     ReadCheckFailing,
     StorageUnknown,
-    /// The index scheduler has stopped, panicked or been asked to stop under a running service.
-    SchedulerStopped,
     /// Reserved for a database whose writer has stopped. Nothing produces it yet.
     WriterStopped,
+    /// The index scheduler has stopped, panicked or been asked to stop under a running service.
+    SchedulerStopped,
     Stalled,
     MemoryPressure,
     /// The scheduler keeps failing and already waits its longest between attempts.
@@ -90,8 +96,8 @@ impl Reason {
             Reason::WriteCheckFailing => "write_check_failing",
             Reason::ReadCheckFailing => "read_check_failing",
             Reason::StorageUnknown => "storage_unknown",
-            Reason::SchedulerStopped => "scheduler_stopped",
             Reason::WriterStopped => "writer_stopped",
+            Reason::SchedulerStopped => "scheduler_stopped",
             Reason::Stalled => "stalled",
             Reason::MemoryPressure => "memory_pressure",
             Reason::SchedulerFailing => "scheduler_failing",
@@ -168,24 +174,27 @@ pub fn assess(observation: &Observation) -> Assessment {
         storage_unknown.then_some(Reason::StorageUnknown),
         scheduler_stopped.then_some(Reason::SchedulerStopped),
         stalled.then_some(Reason::Stalled),
-        (memory_pressure == PressureState::Pressure).then_some(Reason::MemoryPressure),
+        (memory_pressure != Some(PressureState::Normal)).then_some(Reason::MemoryPressure),
         scheduler_failing.then_some(Reason::SchedulerFailing),
     ]
     .into_iter()
     .flatten()
     .collect();
 
-    let readiness = match reasons.first() {
+    Assessment {
+        readiness: readiness_of(&reasons),
+        health,
+        reasons,
+    }
+}
+
+/// The answer for `reasons`, which are in order of severity.
+fn readiness_of(reasons: &[Reason]) -> Readiness {
+    match reasons.first() {
         None => Readiness::Ready,
         // The least severe reason, so it comes first only when it is alone.
         Some(Reason::SchedulerFailing) => Readiness::Degraded,
         Some(_) => Readiness::NotReady,
-    };
-
-    Assessment {
-        readiness,
-        health,
-        reasons,
     }
 }
 

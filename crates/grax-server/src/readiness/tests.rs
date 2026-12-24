@@ -20,7 +20,7 @@ fn healthy() -> Observation {
         read_check: ReadCheckOutcome::Passed,
         scheduler: SchedulerState::Running,
         scheduler_ticks: SchedulerObservation::default(),
-        memory_pressure: PressureState::Normal,
+        memory_pressure: Some(PressureState::Normal),
     }
 }
 
@@ -180,9 +180,16 @@ fn conditions() -> Vec<Condition> {
             Health::Stalled,
         ),
         condition(
+            "memory pressure unread",
+            Part::Pressure,
+            |o| o.memory_pressure = None,
+            Reason::MemoryPressure,
+            Health::Healthy,
+        ),
+        condition(
             "memory pressure",
             Part::Pressure,
-            |o| o.memory_pressure = PressureState::Pressure,
+            |o| o.memory_pressure = Some(PressureState::Pressure),
             Reason::MemoryPressure,
             Health::Healthy,
         ),
@@ -278,7 +285,7 @@ fn all_conditions_of_different_parts_are_listed_together() {
     observation.read_check = ReadCheckOutcome::Failed;
     observation.scheduler = SchedulerState::Panicked;
     observation.scheduler_ticks = ticks(1, true);
-    observation.memory_pressure = PressureState::Pressure;
+    observation.memory_pressure = Some(PressureState::Pressure);
     let assessment = assess(&observation);
     assert_eq!(assessment.health, StorageHealthState::WriteUnavailable);
     assert_eq!(
@@ -358,8 +365,8 @@ fn the_identifiers_are_fixed() {
         Reason::WriteCheckFailing,
         Reason::ReadCheckFailing,
         Reason::StorageUnknown,
-        Reason::SchedulerStopped,
         Reason::WriterStopped,
+        Reason::SchedulerStopped,
         Reason::Stalled,
         Reason::MemoryPressure,
         Reason::SchedulerFailing,
@@ -377,8 +384,8 @@ fn the_identifiers_are_fixed() {
             "write_check_failing",
             "read_check_failing",
             "storage_unknown",
-            "scheduler_stopped",
             "writer_stopped",
+            "scheduler_stopped",
             "stalled",
             "memory_pressure",
             "scheduler_failing",

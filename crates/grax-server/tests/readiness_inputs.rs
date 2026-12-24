@@ -25,7 +25,10 @@ fn observe(database: &Database) -> Observation {
         read_check: ReadCheckOutcome::Passed,
         scheduler: database.scheduler_state(),
         scheduler_ticks: database.scheduler_observation(),
-        memory_pressure: database.memory_pressure().unwrap().state,
+        memory_pressure: database
+            .memory_pressure()
+            .ok()
+            .map(|pressure| pressure.state),
     }
 }
 

@@ -18,8 +18,9 @@
 //! deferred: the slow-client policy (Slice 15) and transport (Slices 14/19).
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use grax::log::{BoundedLogController, BoundedLogJoinError, BoundedLogStartError, LogConfig};
 use grax::Database;
@@ -540,6 +541,8 @@ pub struct ExecutionService {
     _log_controller: Arc<Mutex<BoundedLogController>>,
     /// For a hosted service, what closes that controller and the host's log at shutdown.
     hosted_logs: Option<Arc<HostedLogs>>,
+    /// The directory a hosted service's backups go under, once its host has given one.
+    backup_root: OnceLock<PathBuf>,
     /// The service's one explicit shutdown owner (Phase 5 Slice 20.2-S3a): the S2 coordinator that
     /// drives the real, now-complete nine-step D7 shutdown (Phase 5 Slice 20.2-S3s) — every action slot
     /// has landed, live or deliberately permanent-no-op. [`ExecutionService::shutdown`] (Phase 5 Slice
@@ -1043,6 +1046,7 @@ impl ExecutionService {
             writer,
             _log_controller: log_controller,
             hosted_logs,
+            backup_root: OnceLock::new(),
             shutdown_coordinator,
             lifecycle,
             listener_control,
@@ -1570,6 +1574,24 @@ impl ExecutionService {
             Some(logs) => logs.adopt(log, || self.shutdown_coordinator.has_begun()),
             None => Err(log),
         }
+    }
+
+    /// Give a hosted service the directory its backups go under. The service takes the path as
+    /// given: the caller has checked it, as the server's own configuration does. The service takes no
+    /// backups yet; it only keeps the path.
+    ///
+    /// Gives the path back if the service already has one, or if it was started with
+    /// [`ExecutionService::start`].
+    pub fn adopt_backup_root(&self, root: PathBuf) -> Result<(), PathBuf> {
+        if self.hosted_logs.is_none() {
+            return Err(root);
+        }
+        self.backup_root.set(root)
+    }
+
+    /// The directory given to [`ExecutionService::adopt_backup_root`], if any.
+    pub fn backup_root(&self) -> Option<&Path> {
+        self.backup_root.get().map(PathBuf::as_path)
     }
 
     /// Finish what a hosted shutdown could not: seal admission, drain commits, and join the

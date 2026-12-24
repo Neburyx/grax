@@ -150,6 +150,11 @@ impl ValidatedBootstrapPlan {
         self.candidate.config().close_time_limit
     }
 
+    /// The validated directory that backups go under, resolved; `None` if none is configured.
+    pub fn backup_root(&self) -> Option<&Path> {
+        self.candidate.config().backup_root.as_deref()
+    }
+
     /// Project the already-validated loopback gRPC listener configuration.
     pub fn grpc_config(&self) -> GrpcConfig {
         self.candidate.config().grpc_config()

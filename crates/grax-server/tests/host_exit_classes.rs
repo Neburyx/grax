@@ -635,7 +635,11 @@ fn a_bad_file_or_resolved_value_is_refused_by_name() {
 
 #[test]
 fn a_bad_backup_root_refuses_the_start_before_the_database() {
-    let fixture = Fixture::new();
+    let Some((fixture, mut cases)) =
+        in_children("a_bad_backup_root_refuses_the_start_before_the_database", 2)
+    else {
+        return;
+    };
     let configure = |root: &str| {
         std::fs::write(
             fixture.root.join("grax.toml"),
@@ -647,23 +651,26 @@ fn a_bad_backup_root_refuses_the_start_before_the_database() {
         run(&fixture, &["--config", "grax.toml"], &[])
     };
 
-    configure("secret_marker").assert_refused(
-        "detail=configuration_file error=SemanticValidation key=storage.backup_root",
-    );
-    assert!(
-        !fixture.root.join("db").exists(),
-        "the database was created"
-    );
-
-    std::fs::create_dir(fixture.root.join("secret_marker")).unwrap();
-    let accepted = configure("secret_marker");
-    assert_eq!(accepted.class, ExitClass::Clean, "{}", accepted.error);
-    assert_eq!(accepted.source_of("storage.backup_root"), "file");
-    assert!(
-        !accepted.error.contains("secret_marker"),
-        "{}",
-        accepted.error
-    );
+    if cases.take() {
+        configure("secret_marker").assert_refused(
+            "detail=configuration_file error=SemanticValidation key=storage.backup_root",
+        );
+        assert!(
+            !fixture.root.join("db").exists(),
+            "the database was created"
+        );
+    }
+    if cases.take() {
+        std::fs::create_dir(fixture.root.join("secret_marker")).unwrap();
+        let accepted = configure("secret_marker");
+        assert_eq!(accepted.class, ExitClass::Clean, "{}", accepted.error);
+        assert_eq!(accepted.source_of("storage.backup_root"), "file");
+        assert!(
+            !accepted.error.contains("secret_marker"),
+            "{}",
+            accepted.error
+        );
+    }
 }
 
 #[test]

@@ -51,6 +51,9 @@ pub struct Supplied {
     pub build_flags: Option<String>,
     /// Named when the program was started through the launcher.
     pub launcher: Option<Launcher>,
+    /// Where to keep a copy of the engine's log; a measuring run of an engine that has one
+    /// needs it. The file must not exist.
+    pub engine_log: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

@@ -1,6 +1,6 @@
 //! The adapter of the `redb-final` tree: what differs between the two builds.
 
-use std::{error::Error, path::Path};
+use std::{error::Error, path::Path, time::Duration};
 
 use grax_core::MemoryOwner;
 use grax_storage::{CommitEffects, Database, EffectsSink, MemoryConfig, StorageError, WriteLimits};
@@ -13,6 +13,15 @@ use crate::paired::{
 
 pub const ARM: &str = "redb";
 pub const HAS_ENGINE_LOG: bool = false;
+/// A drop has no limit; the value is the other arm's.
+pub const CLOSE_LIMIT: Duration = Duration::from_secs(1800);
+pub const QUIESCENCE: &str = "a drop: commits are durable when they return, and no background \
+     work is read";
+
+pub fn close(database: Database, _: Duration) -> Result<(), String> {
+    drop(database);
+    Ok(())
+}
 
 /// What `Database::create` does with a commit's effects: nothing.
 struct Discard;

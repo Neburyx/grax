@@ -1,8 +1,15 @@
 //! What the engine's own log says it wrote to table files, read after the store is closed.
 
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    path::Path,
+};
 
 use serde_json::Value;
+
+use super::identity::sha256_hex;
 
 /// The job that wrote a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +25,8 @@ pub struct Table {
     pub origin: Origin,
     pub family: String,
     pub bytes: u64,
+    /// When the table was finished, in microseconds since 1970.
+    pub at: u64,
 }
 
 /// A job as the log tells of it. An atomic flush is one job that starts and finishes once for
@@ -76,10 +85,12 @@ pub fn tables(log: &str) -> Result<Vec<Table>, String> {
                 let origin = job.origin;
                 let family = event["cf_name"].as_str().ok_or_else(unread)?.into();
                 let bytes = event["file_size"].as_u64().ok_or_else(unread)?;
+                let at = event["time_micros"].as_u64().ok_or_else(unread)?;
                 tables.push(Table {
                     origin,
                     family,
                     bytes,
+                    at,
                 });
                 continue;
             }
@@ -120,24 +131,53 @@ pub fn files(store: &Path) -> io::Result<Files> {
     Ok(files)
 }
 
-/// The bytes of the tables the one open of the store since `before` wrote: flushed, flushed at
-/// the open from the write-ahead log, and compacted.
-pub fn written(store: &Path, before: &Files) -> Result<[u64; 3], String> {
+/// Bytes of tables flushed, flushed at the open from the write-ahead log, and compacted.
+pub type Written = [u64; 3];
+
+/// What the tables the one open of the store since `before` wrote, and of those the tables
+/// finished from `mark` on.
+pub fn written(store: &Path, before: &Files, mark: u64) -> Result<(Written, Written), String> {
     let now = files(store).map_err(|error| error.to_string())?;
     if !now.current || now.old != before.old + usize::from(before.current) {
         return Err("the engine's log was rotated in the run, or there is none".into());
     }
     let log = fs::read(store.join("LOG")).map_err(|error| error.to_string())?;
-    let mut sums = [0u64; 3];
+    let (mut whole, mut later) = (Written::default(), Written::default());
     for table in tables(&String::from_utf8_lossy(&log))? {
-        let sum = &mut sums[match table.origin {
+        let kind = match table.origin {
             Origin::Flush => 0,
             Origin::Recovery => 1,
             Origin::Compaction => 2,
-        }];
-        *sum = sum.checked_add(table.bytes).ok_or("more than 64 bits")?;
+        };
+        let add = |sum: &mut u64| {
+            *sum = sum.checked_add(table.bytes).ok_or("more than 64 bits")?;
+            Ok::<_, &str>(())
+        };
+        add(&mut whole[kind])?;
+        if table.at >= mark {
+            add(&mut later[kind])?;
+        }
     }
-    Ok(sums)
+    Ok((whole, later))
+}
+
+/// The file a copy of the store's log will be kept in: new, and outside the store.
+pub fn target(store: &Path, to: &Path) -> Result<fs::File, String> {
+    let failed = |error: io::Error| format!("the file for the engine's log: {error}");
+    let parent = to.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent = fs::canonicalize(parent.unwrap_or(Path::new("."))).map_err(failed)?;
+    if parent.starts_with(fs::canonicalize(store).map_err(failed)?) {
+        return Err("the file for the engine's log is inside the store".into());
+    }
+    fs::File::create_new(to).map_err(failed)
+}
+
+/// Copies the store's log into `kept` and returns its hash.
+pub fn keep(store: &Path, mut kept: fs::File) -> io::Result<String> {
+    let log = fs::read(store.join("LOG"))?;
+    kept.write_all(&log)?;
+    kept.sync_all()?;
+    Ok(sha256_hex(&log))
 }
 
 #[cfg(test)]
@@ -154,19 +194,19 @@ pub(in crate::paired) mod tests {
         "2026/12/24-13:20:35.638716 1 RocksDB version: 11.8.1\n",
         r#"t 1 EVENT_LOG_v1 {"job": 1, "event": "recovery_started"}"#,
         "\n",
-        r#"t 1 EVENT_LOG_v1 {"cf_name": "meta", "job": 1, "event": "table_file_creation", "file_size": 1500}"#,
+        r#"t 1 EVENT_LOG_v1 {"cf_name": "meta", "job": 1, "event": "table_file_creation", "file_size": 1500, "time_micros": 1}"#,
         "\n",
         r#"t 1 EVENT_LOG_v1 {"job": 1, "event": "recovery_finished"}"#,
         "\n",
         r#"t 1 EVENT_LOG_v1 {"job": 5, "event": "flush_started"}"#,
         "\n",
-        r#"t 1 EVENT_LOG_v1 {"cf_name": "nodes", "job": 5, "event": "table_file_creation", "file_size": 14877}"#,
+        r#"t 1 EVENT_LOG_v1 {"cf_name": "nodes", "job": 5, "event": "table_file_creation", "file_size": 14877, "time_micros": 2}"#,
         "\n",
         r#"t 1 (Original Log Time t) EVENT_LOG_v1 {"job": 5, "event": "flush_finished"}"#,
         "\n",
         r#"t 1 EVENT_LOG_v1 {"job": 6, "event": "compaction_started"}"#,
         "\n",
-        r#"t 1 EVENT_LOG_v1 {"cf_name": "meta", "job": 6, "event": "table_file_creation", "file_size": 1493}"#,
+        r#"t 1 EVENT_LOG_v1 {"cf_name": "meta", "job": 6, "event": "table_file_creation", "file_size": 1493, "time_micros": 3}"#,
         "\n",
         r#"t 1 EVENT_LOG_v1 {"job": 6, "event": "compaction_finished", "num_output_files": 1}"#,
         "\n",
@@ -261,7 +301,7 @@ pub(in crate::paired) mod tests {
             .unwrap_err()
             .contains("no known job"));
         // A flush's table: no count of tables would tell that it was skipped.
-        let broken = LOG.replace("\"file_size\": 14877}", "\"file_si");
+        let broken = LOG.replace("\"file_size\": 14877, ", "\"file_si");
         assert!(tables(&broken).is_err());
     }
 
@@ -272,10 +312,13 @@ pub(in crate::paired) mod tests {
         fs::write(store.join("LOG"), "of the open before").unwrap();
         let before = files(store).unwrap();
         fs::rename(store.join("LOG"), store.join("LOG.old.1")).unwrap();
-        assert!(written(store, &before).is_err(), "no log");
+        assert!(written(store, &before, 0).is_err(), "no log");
         fs::write(store.join("LOG"), LOG).unwrap();
-        assert_eq!(written(store, &before), Ok([14877, 1500, 1493]));
+        assert_eq!(
+            written(store, &before, 2),
+            Ok(([14877, 1500, 1493], [14877, 0, 1493]))
+        );
         fs::write(store.join("LOG.old.2"), "").unwrap();
-        assert!(written(store, &before).unwrap_err().contains("rotated"));
+        assert!(written(store, &before, 0).unwrap_err().contains("rotated"));
     }
 }

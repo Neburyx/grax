@@ -29,6 +29,15 @@ pub const RUN_FIGURES: [&str; 5] = [
     "resident_file_bytes",
     "cgroup_file_bytes",
 ];
+/// A measuring run's two clocks, both from before the first commit, and two spans inside the longer
+/// one: `foreground` to the last commit's return, `end_to_end` unbroken to the close's return, the
+/// close itself, and the sampling between the last phase and the close.
+pub const CLOCK_FIGURES: [&str; 4] = [
+    "foreground_nanos",
+    "end_to_end_nanos",
+    "close_nanos",
+    "end_sampling_nanos",
+];
 /// What each lookup that was taken must have in a measuring run.
 pub const LOOKUP_FIGURE: &str = "p99_nanos";
 
@@ -235,6 +244,10 @@ pub struct Record {
     pub byte_window: Option<String>,
     /// What the byte figures count and which of them compares two runs, when measuring.
     pub byte_notes: Option<String>,
+    /// What the claim that nothing was left running at the end rests on, when measuring.
+    pub quiescence: Option<String>,
+    /// The hash of the kept copy of the engine's log, of an engine that has one.
+    pub engine_log_sha256: Option<String>,
     pub phases: Vec<PhaseRecord>,
 }
 
@@ -363,6 +376,22 @@ impl Record {
             require_figures(&self.figures, &RUN_FIGURES)?;
             require_figures(&self.figures, &memory::names().collect::<Vec<_>>())?;
             require_figures(&self.figures, &disk::names().collect::<Vec<_>>())?;
+            require_figures(&self.figures, &CLOCK_FIGURES)?;
+            let left = |name| matches!(self.figures.get(name), Some(Figure::Inapplicable { .. }));
+            rules(&[
+                (
+                    disk_waits || disk::DEVICE.into_iter().all(left),
+                    "a device figure of a run without disk waits, which is its runner's to read",
+                ),
+                (self.quiescence.is_some(), "no statement of quiescence"),
+                (
+                    match self.build.engine.as_str() {
+                        "rocksdb" => self.engine_log_sha256.as_deref().is_some_and(is_sha256),
+                        _ => self.engine_log_sha256.is_none(),
+                    },
+                    "the engine's log is not kept, or one is named for an engine with none",
+                ),
+            ])?;
             rules(&[
                 (
                     self.build.engine != "rocksdb" || disk::adds_up(&self.figures),
@@ -509,13 +538,16 @@ pub(in crate::paired) mod tests {
             installed: true,
             launcher_sha256: Some("1".repeat(64)),
         });
+        // The device's figures are not this run's to take.
+        assert!(record.check().is_err());
+        disk::leave_device_to_runner(&mut record.figures);
         let text = record.write().unwrap();
         assert_eq!(Record::read(&text).unwrap(), record);
     }
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 34] = [
+        let breaks: [Break; 36] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -549,6 +581,8 @@ pub(in crate::paired) mod tests {
             |r| r.end_memory_at = None,
             |r| r.byte_window = None,
             |r| r.byte_notes = None,
+            |r| r.quiescence = None,
+            |r| r.engine_log_sha256 = (arm::ARM == "redb").then(|| "1".repeat(64)),
             |r| r.pressure = Some(Pressure::Inapplicable(String::new())),
             |r| {
                 r.pressure = Some(Pressure::Read {
@@ -596,7 +630,7 @@ pub(in crate::paired) mod tests {
             reason: reason.into(),
         };
         let run = RUN_FIGURES.into_iter().chain(memory::names());
-        let run = run.chain(disk::names());
+        let run = run.chain(disk::names()).chain(CLOCK_FIGURES);
         let places = run.map(|name| (None, name));
         let applied = COMMIT_FIGURES.into_iter().chain(ENGINE_FIGURES);
         let applied = applied.map(|name| (Some(0), name));

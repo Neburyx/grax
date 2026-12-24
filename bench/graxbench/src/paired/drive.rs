@@ -2,20 +2,28 @@
 //! through either write path, and what the store must hold after each, computed from the input
 //! alone by a process that opens no store.
 
-use std::{collections::BTreeSet, ops::Range, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io::{BufRead, Write},
+    ops::Range,
+    path::Path,
+    time::Duration,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use grax_core::{EdgeId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    disk,
+    disk, engine_log,
     gate::{Mode, Run},
     identity::Host,
     latency::Histogram,
     lookup::{check_sample, expected_answers, read_sample, Answers, Observation},
     memory,
     observe::{open_observed, Sources},
+    record::CLOCK_FIGURES,
     record::{
         measured_identity, require_figures, ApplyDetails, Build, Environment, Figure, Figures,
         Filter, MaintainDetails, PhaseRecord, Record, RunMode, SkippedLookup, TakenLookup,
@@ -237,7 +245,7 @@ fn commit(
     ids: Range<u64>,
     write_path: WritePath,
     mut timed: Option<(&mut dyn FnMut() -> Duration, &mut Histogram)>,
-) -> Outcome<(u64, u64, u64)> {
+) -> Outcome<Committed> {
     let edges = ids
         .filter_map(|id| stream.edge(id))
         .map(|edge| {
@@ -270,13 +278,90 @@ fn commit(
     }
     let first = first.ok_or("a commit with no edge")?;
     let sequence = write.commit()?;
+    let mut span = None;
     if let (Some((clock, histogram)), Some(start)) = (timed, start) {
-        let taken = clock()
-            .checked_sub(start)
-            .ok_or("the clock went backwards")?;
-        histogram.record(taken)?;
+        let end = clock();
+        histogram.record(since(start, end)?)?;
+        span = Some((start, end));
     }
-    Ok((sequence, first, count))
+    Ok(Committed {
+        sequence,
+        first,
+        count,
+        span,
+    })
+}
+
+struct Committed {
+    sequence: u64,
+    /// The first edge it created, and how many.
+    first: u64,
+    count: u64,
+    /// The clock before it began and after it returned, when timed.
+    span: Option<(Duration, Duration)>,
+}
+
+fn since(start: Duration, end: Duration) -> Outcome<Duration> {
+    Ok(end.checked_sub(start).ok_or("the clock went backwards")?)
+}
+
+/// Tells the runner that the run has ended and waits for it to say to go on. Nothing has been
+/// reopened by then.
+pub fn exchange(out: &mut dyn Write, input: &mut dyn BufRead) -> Outcome<()> {
+    writeln!(out, "{ENDED}")?;
+    out.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    if answer != format!("{CONTINUE}\n") {
+        return Err("the runner did not say to go on".into());
+    }
+    Ok(())
+}
+
+/// A table is told to be the close's by the engine's wall-clock time of it. Where the wall clock's
+/// span of the close is not the monotonic one, that telling is marked as not to be had.
+fn judge_wall(figures: &mut Figures, wall: Option<Duration>, monotonic: Duration) {
+    if wall.is_some_and(|wall| wall.abs_diff(monotonic) <= WALL_TOLERANCE) {
+        return;
+    }
+    for name in ["close_engine_flushed_bytes", "close_engine_compacted_bytes"] {
+        if let Some(figure @ Figure::Measured { .. }) = figures.get_mut(name) {
+            let reason = "the wall clock was set during the close".into();
+            *figure = Figure::Inapplicable { reason };
+        }
+    }
+}
+
+/// The run's clocks. `stopped` is read after the last phase, `closing` just before the close and
+/// `closed` just after it. The end-to-end span runs unbroken from the first commit to `closed`, so
+/// it holds the samples taken between `stopped` and `closing`, whose time is a figure of its own.
+fn clocks(
+    commits: Option<(Duration, Duration)>,
+    [stopped, closing, closed]: [Duration; 3],
+) -> Outcome<Figures> {
+    let close = since(closing, closed)?;
+    let sampling = since(stopped, closing)?;
+    let spans = match commits {
+        Some((first, last)) => [Some(since(first, last)?), Some(since(first, closed)?)],
+        None => [None, None],
+    };
+    let [foreground, whole] = spans;
+    Ok(CLOCK_FIGURES
+        .into_iter()
+        .zip([foreground, whole, Some(close), Some(sampling)])
+        .map(|(name, span)| {
+            let figure = match span {
+                Some(span) => Figure::from(
+                    u64::try_from(span.as_nanos())
+                        .map_err(|_| "longer than 64 bits of nanoseconds".to_owned()),
+                ),
+                None => Figure::Inapplicable {
+                    reason: "the run made no commit".into(),
+                },
+            };
+            (name.to_owned(), figure)
+        })
+        .collect())
 }
 
 /// The parts of `range` in runs of `size`.
@@ -287,8 +372,14 @@ fn runs(range: Range<u64>, size: u64) -> impl Iterator<Item = Range<u64>> {
         .map(move |from| from..end.min(from.saturating_add(size)))
 }
 
-/// Makes the base store at `path`, which must not exist.
+/// Makes the base store at `path`, which must not exist, closed with nothing left unflushed.
 pub fn load(path: &Path, settings: &Requested, input: &Input) -> Outcome<()> {
+    let database = fill(path, settings, input)?;
+    Ok(arm::close(database, arm::CLOSE_LIMIT)?)
+}
+
+/// The base store, still open.
+fn fill(path: &Path, settings: &Requested, input: &Input) -> Outcome<Database> {
     let stream = input.stream()?;
     // Refuses a grouping of nothing and a base longer than the stream before a store is made.
     input.loaded(&stream)?;
@@ -306,7 +397,7 @@ pub fn load(path: &Path, settings: &Requested, input: &Input) -> Outcome<()> {
     for ids in runs(0..input.loaded, input.edges_per_commit) {
         commit(&database, &stream, ids, WritePath::Ordinary, None)?;
     }
-    Ok(())
+    Ok(database)
 }
 
 /// What the store holds, read back row by row. A node with a label or a property is refused.
@@ -404,14 +495,27 @@ pub struct Context<'a> {
 const COMMIT_INTERVAL: &str =
     "from before begin_write to the return of commit, the edges prepared \
      before it; not comparable with an earlier figure that timed commit() alone";
-const END_MEMORY_AT: &str = "after the last phase, before the reopen";
+const END_MEMORY_AT: &str = "after the last phase, before the close";
+/// The line a run writes when it has ended, and the one that lets it go on to its checks.
+const ENDED: &str = "ended";
+/// How far the wall clock's span of a close may lie from the monotonic one before it is taken to
+/// have been set in between.
+const WALL_TOLERANCE: Duration = Duration::from_secs(1);
+const CONTINUE: &str = "continue";
 const BYTE_WINDOW: &str = "from before the store is opened to after it is closed, before the \
      reopen; writeback is not waited for, so the device's counters can lack the run's last writes";
 const BYTE_NOTES: &str = "process_wchar_bytes is what the process passed to write calls: two runs \
      are compared on it, and log and everything else is it less the three table figures, by \
      subtraction. process_written_bytes counts pages dirtied, depends on whether writes wait for \
      the drive, and is for write amplification only. Between the two samples the process writes \
-     the store's own files and nothing else";
+     the store's own files and nothing else. A figure named close_ is the close's share of the one \
+     without that prefix: the close is in every other figure but the commit latencies, \
+     foreground_nanos and end_sampling_nanos. A figure less its close_ figure is not the run \
+     without the close in two cases. A table the close finished may have been partly written \
+     before it, which splits that table wrongly. Grown and shrunk are each no less than nothing \
+     over their own span, so take shrunk from grown in both spans before subtracting. The sample \
+     just before the close is of an open store: its allocated size is approximate while a \
+     compaction runs, and so is the close's growth";
 
 /// Said of a warmed lookup after `maintain`.
 const WARMED_AFTER_COMPACTION: &str =
@@ -426,6 +530,7 @@ pub fn drive(
     mode: &Mode,
     context: Context<'_>,
     sources: Sources<'_>,
+    ended: &mut dyn FnMut() -> Outcome<()>,
 ) -> Outcome<Record> {
     let cell = &run.cell;
     if expected.input != cell.input || expected.phases != cell.phases {
@@ -451,6 +556,10 @@ pub fn drive(
             let kernel = kernel.map(|text| text.trim().to_owned());
             let kernel = kernel.filter(|text| !text.is_empty());
             let kernel = kernel.ok_or("no kernel release")?;
+            if arm::HAS_ENGINE_LOG {
+                let to = run.supplied.engine_log.as_deref();
+                to.ok_or("nowhere to keep the engine's log")?;
+            }
             // What the host is asked for at the end is tried now.
             let at_start = memory::start(sources.read)?;
             let started = disk::sample(path, sources.read)?;
@@ -458,6 +567,11 @@ pub fn drive(
         }
     };
     let stream = cell.input.stream()?;
+    // Made empty before the store is opened and filled after the run.
+    let kept = match &run.supplied.engine_log {
+        Some(to) if arm::HAS_ENGINE_LOG => Some(engine_log::target(path, Path::new(to))?),
+        _ => None,
+    };
     let opening = Sources {
         clock: &mut *sources.clock,
         read: sources.read,
@@ -489,6 +603,8 @@ pub fn drive(
     let mut commits = expected.base.commits;
     let mut groupings = Vec::new();
     let mut answers = expected.answers.iter();
+    // The clock before the run's first commit and after its last.
+    let mut written: Option<(Duration, Duration)> = None;
     for &phase in &cell.phases {
         match phase {
             Phase::Apply {
@@ -512,10 +628,12 @@ pub fn drive(
                         }
                         None => None,
                     };
-                    let (sequence, first, count) =
-                        commit(&database, &stream, ids, write_path, timed)?;
-                    commits = sequence - DRIVER_COMMITS;
-                    grouping = grouped(grouping, commits, first, count);
+                    let made = commit(&database, &stream, ids, write_path, timed)?;
+                    if let Some((start, end)) = made.span {
+                        written = Some((written.map_or(start, |span| span.0), end));
+                    }
+                    commits = made.sequence - DRIVER_COMMITS;
+                    grouping = grouped(grouping, commits, made.first, made.count);
                 }
                 groupings.push(grouping);
                 from = end;
@@ -592,6 +710,7 @@ pub fn drive(
             }
         }
     }
+    let stopped = (run_mode == RunMode::Measure).then(|| (sources.clock)());
     // The end of the run's own memory: the reopen and the reading back are not part of it.
     let (mut figures, mut pressure) = (figures, None);
     if run_mode == RunMode::Measure {
@@ -600,13 +719,33 @@ pub fn drive(
         figures.extend(at_start);
         pressure = Some(read);
     }
-    drop(database);
+    // The close, on both arms at this point, with its own samples on either side.
+    let closing = match (&started, stopped) {
+        (Some(_), Some(stopped)) => {
+            let before = disk::sample_open(path, sources.read)?;
+            let mark = SystemTime::now();
+            Some((before, mark, stopped, (sources.clock)()))
+        }
+        _ => None,
+    };
+    arm::close(database, arm::CLOSE_LIMIT)?;
     // The end of the run's bytes: closed, and not yet reopened.
-    if let Some(started) = started {
-        let ended = disk::sample(path, sources.read)?;
+    if let (Some(started), Some((before, mark, stopped, closing))) = (started, closing) {
+        let closed = (sources.clock)();
+        let wall = SystemTime::now().duration_since(mark).ok();
+        let mark = u64::try_from(mark.duration_since(UNIX_EPOCH)?.as_micros())?;
+        let end = disk::sample(path, sources.read)?;
         let edges = from - cell.input.loaded;
-        figures.extend(disk::figures(path, &started, &ended, edges)?);
+        figures.extend(disk::figures(path, &started, &end, edges)?);
+        figures.extend(disk::close_figures(path, &started, &before, &end, mark)?);
+        judge_wall(&mut figures, wall, since(closing, closed)?);
+        if !cell.disk_waits {
+            disk::leave_device_to_runner(&mut figures);
+        }
+        figures.extend(clocks(written, [stopped, closing, closed])?);
     }
+    ended()?;
+    let engine_log = kept.map(|file| engine_log::keep(path, file)).transpose()?;
 
     let database = arm::open(path, &cell.settings)?;
     let found = observed(&database, stream.nodes())?;
@@ -654,6 +793,8 @@ pub fn drive(
         pressure,
         byte_window: (run_mode == RunMode::Measure).then(|| BYTE_WINDOW.into()),
         byte_notes: (run_mode == RunMode::Measure).then(|| BYTE_NOTES.into()),
+        quiescence: (run_mode == RunMode::Measure).then(|| arm::QUIESCENCE.into()),
+        engine_log_sha256: engine_log,
         phases,
     };
     record.check()?;
@@ -735,6 +876,7 @@ pub(in crate::paired) mod tests {
                 driver_source_sha256: Some("1".repeat(64)),
                 build_flags: Some(String::new()),
                 launcher: None,
+                engine_log: None,
             },
         }
     }
@@ -757,7 +899,16 @@ pub(in crate::paired) mod tests {
             &Mode::Check,
             Context::default(),
             sources,
+            &mut || Ok(()),
         )
+    }
+
+    /// The run of `cell` on the store at `path`, with a place beside it for the engine's log.
+    fn asked_at(path: &Path, cell: &Cell) -> Run {
+        let mut run = asked(cell);
+        let kept = path.with_extension("engine-log");
+        run.supplied.engine_log = Some(kept.to_str().unwrap().into());
+        run
     }
 
     /// A measuring run with the given clock.
@@ -780,11 +931,12 @@ pub(in crate::paired) mod tests {
         };
         drive(
             path,
-            &asked(cell),
+            &asked_at(path, cell),
             expected,
             &measuring(cell),
             context,
             sources,
+            &mut || Ok(()),
         )
     }
 
@@ -1007,7 +1159,23 @@ pub(in crate::paired) mod tests {
         };
         let record = measure(&path, &cell, &expected, &mut clock).unwrap();
         // The open, then three commits of 4 edges, then the lookups.
-        assert_eq!(calls, 2 + 2 * 3 + 2 * 12);
+        // The open, then three commits of 4 edges, then the lookups, then the end: after the last
+        // phase, just before the close and just after it.
+        assert_eq!(calls, 2 + 2 * 3 + 2 * 12 + 3);
+        // The n-th reading is at n(n+1)/2: the first commit began at the third, the last returned
+        // at the eighth, the last phase ended at the 33rd and the close took the 35th's step.
+        let clocks = CLOCK_FIGURES.map(|name| record.figures[name].clone());
+        let measured = |value| Figure::Measured { value };
+        assert_eq!(
+            clocks,
+            [36 - 6, 630 - 6, 630 - 595, 595 - 561].map(measured)
+        );
+        if arm::HAS_ENGINE_LOG {
+            let kept = fs::read(path.with_extension("engine-log")).unwrap();
+            assert!(!kept.is_empty());
+            let hash = super::super::identity::sha256_hex(&kept);
+            assert_eq!(record.engine_log_sha256, Some(hash));
+        }
         let measured = |value| Figure::Measured { value };
         assert_eq!(record.phases[1].figures[LOOKUP_FIGURE], measured(32));
         // The commits took 4, 6 and 8.
@@ -1030,18 +1198,21 @@ pub(in crate::paired) mod tests {
         }
         assert!(applied.pressure.is_some() && record.phases[1].pressure.is_none());
         assert_eq!(record.environment.kernel.as_deref(), Some("6.0"));
-        // The counters are read before the store is opened and after it is closed, once each.
-        for (name, value) in [
+        // The counters are read before the store is opened, just before the close and just after
+        // it: a run's figures span two steps of the fake and its close's one.
+        for (name, step) in [
             ("process_read_bytes", 1 << 30),
             ("process_written_bytes", 2 << 30),
             ("process_cancelled_write_bytes", 3 << 30),
             ("device_read_bytes", 2048 * 512),
             ("device_written_bytes", 4096 * 512),
             ("process_wchar_bytes", 4 << 30),
-            ("applied_edges", 23 - 11),
         ] {
-            assert_eq!(record.figures[name], measured(value), "{name}");
+            assert_eq!(record.figures[name], measured(2 * step), "{name}");
+            let close = &record.figures[&format!("close_{name}")];
+            assert_eq!(*close, measured(step), "{name}");
         }
+        assert_eq!(record.figures["applied_edges"], measured(23 - 11));
         assert_eq!(record.byte_window.as_deref(), Some(BYTE_WINDOW));
         assert_eq!(record.byte_notes.as_deref(), Some(BYTE_NOTES));
     }
@@ -1068,11 +1239,13 @@ pub(in crate::paired) mod tests {
             return;
         }
         let scratch = Scratch::new("recovered");
-        // Loaded and closed with nothing flushed, and too little applied to flush.
+        // Too little applied to flush before the close.
         let mut cell = cell(false);
         cell.phases = vec![apply(WritePath::Ordinary, 4, 23)];
         let expected = expected(&cell);
-        let path = loaded(&scratch, &cell);
+        // A base dropped where `load` closes, so that the run's open has its log to replay.
+        let path = scratch.0.join("store");
+        drop(fill(&path, &cell.settings, &cell.input).unwrap());
         let mut clock = || Duration::ZERO;
         let record = measure(&path, &cell, &expected, &mut clock).unwrap();
         let measured = |value| Figure::Measured { value };
@@ -1094,10 +1267,177 @@ pub(in crate::paired) mod tests {
         let held = &record.figures;
         assert_eq!(held["engine_recovery_flushed_bytes"], measured(recovered));
         assert_eq!(held["engine_flushed_bytes"], measured(of(Origin::Flush)));
-        // What the run flushed itself is the open's own small flush, and none of the base.
-        let mut own = tables.iter().filter(|table| table.origin == Origin::Flush);
-        assert!(own.all(|table| table.family == "meta"));
-        assert!(disk::adds_up(&record.figures));
+        assert!(disk::adds_up(held));
+
+        // A base that `load` closed has nothing to replay, and what the run's own close flushes
+        // is the run's, held apart as the close's share.
+        let scratch = Scratch::new("closed-base");
+        let path = loaded(&scratch, &cell);
+        let mut clock = || Duration::ZERO;
+        let held = measure(&path, &cell, &expected, &mut clock)
+            .unwrap()
+            .figures;
+        assert_eq!(held["engine_recovery_flushed_bytes"], measured(0));
+        let Figure::Measured { value: closed } = held["close_engine_flushed_bytes"] else {
+            panic!("{:?}", held["close_engine_flushed_bytes"]);
+        };
+        let Figure::Measured { value: whole } = held["engine_flushed_bytes"] else {
+            panic!("{:?}", held["engine_flushed_bytes"]);
+        };
+        assert!(0 < closed && closed < whole, "{closed} of {whole}");
+    }
+
+    #[test]
+    fn the_runner_is_told_of_the_end_before_the_store_is_reopened() {
+        let scratch = Scratch::new("handshake");
+        let cell = cell(false);
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        // The log files of a RocksDB store; a redb store is one file.
+        let logs = || {
+            let entries = fs::read_dir(&path).into_iter().flatten();
+            let names = entries.map(|entry| entry.unwrap().file_name());
+            names
+                .filter(|name| name.to_string_lossy().starts_with("LOG"))
+                .count()
+        };
+        let before = logs();
+        let samples = std::cell::Cell::new(0);
+        let read = |file: &str| {
+            samples.set(samples.get() + u32::from(file == "/proc/self/io"));
+            proc(file)
+        };
+        let sources = Sources {
+            clock: &mut || Duration::ZERO,
+            read: &read,
+        };
+        let commit = ours();
+        let context = Context {
+            commit: Some(&commit),
+            host: Some(Host {
+                machine: "m".into(),
+                boot: "b".into(),
+                session: "s".into(),
+            }),
+            filter: None,
+        };
+        let asked = asked_at(&path, &cell);
+        let mut told = 0;
+        let mut ended = || {
+            told += 1;
+            // All three samples are taken, the log is not yet copied, and only the run's own
+            // open has set a log aside.
+            assert_eq!(samples.get(), 3);
+            let kept = asked.supplied.engine_log.as_ref().unwrap();
+            let empty = fs::metadata(kept).map(|kept| kept.len()).ok();
+            assert_eq!(empty, arm::HAS_ENGINE_LOG.then_some(0));
+            assert_eq!(logs(), before + usize::from(arm::ARM == "rocksdb"));
+            Err("no answer".into())
+        };
+        let mode = measuring(&cell);
+        let refused = drive(
+            &path, &asked, &expected, &mode, context, sources, &mut ended,
+        );
+        assert_eq!(refused.unwrap_err().to_string(), "no answer");
+        assert_eq!(told, 1);
+        assert_eq!(logs(), before + usize::from(arm::ARM == "rocksdb"));
+    }
+
+    #[test]
+    fn a_wall_clock_set_during_the_close_leaves_its_tables_unmarked() {
+        let close = Duration::from_secs(10);
+        let judged = |wall| {
+            let measured = Figure::Measured { value: 7 };
+            let names = ["close_engine_flushed_bytes", "close_engine_compacted_bytes"];
+            let mut figures = names
+                .iter()
+                .map(|name| ((*name).to_owned(), measured.clone()))
+                .collect::<Figures>();
+            judge_wall(&mut figures, wall, close);
+            names.map(|name| figures[name] == measured)
+        };
+        for wall in [9, 10, 11] {
+            assert_eq!(judged(Some(Duration::from_secs(wall))), [true; 2], "{wall}");
+        }
+        for wall in [None, Some(8), Some(12)] {
+            assert_eq!(
+                judged(wall.map(Duration::from_secs)),
+                [false; 2],
+                "{wall:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_word_to_go_on_lets_a_run_go_on() {
+        let mut said = Vec::new();
+        exchange(&mut said, &mut "continue\n".as_bytes()).unwrap();
+        assert_eq!(said, b"ended\n");
+        for answer in ["", "continue", "stop\n", "continue \n"] {
+            let answered = exchange(&mut Vec::new(), &mut answer.as_bytes());
+            assert!(answered.is_err(), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_without_disk_waits_leaves_the_device_to_its_runner() {
+        let scratch = Scratch::new("no-waits");
+        let mut cell = cell(false);
+        cell.disk_waits = false;
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        let filter = Filter {
+            installed: true,
+            launcher_sha256: Some("1".repeat(64)),
+        };
+        let proofs = serde_json::json!([{
+            "arm": "arm", "binary_sha256": "0".repeat(64),
+            "launcher_sha256": "1".repeat(64), "machine": "m"
+        }]);
+        let mode = authorised(&cell, &filter, Some(&proofs.to_string()));
+        let sources = Sources {
+            clock: &mut || Duration::ZERO,
+            read: &proc,
+        };
+        let commit = ours();
+        let context = Context {
+            commit: Some(&commit),
+            host: Some(Host {
+                machine: "m".into(),
+                boot: "b".into(),
+                session: "s".into(),
+            }),
+            filter: None,
+        };
+        let asked = asked_at(&path, &cell);
+        let ended = &mut || Ok(());
+        let record = drive(&path, &asked, &expected, &mode, context, sources, ended).unwrap();
+        for name in disk::DEVICE {
+            let figure = &record.figures[name];
+            assert!(matches!(figure, Figure::Inapplicable { .. }), "{name}");
+        }
+        let written = &record.figures["process_written_bytes"];
+        assert!(matches!(written, Figure::Measured { .. }));
+    }
+
+    #[test]
+    fn a_close_the_wall_clock_does_not_bear_out_has_no_tables_of_its_own() {
+        if !arm::HAS_ENGINE_LOG {
+            return;
+        }
+        let scratch = Scratch::new("stepped");
+        let cell = cell(false);
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        // Each reading is a minute after the one before, so the close seems to take one.
+        let mut minutes = 0;
+        let mut clock = || {
+            minutes += 1;
+            Duration::from_secs(60 * minutes)
+        };
+        let record = measure(&path, &cell, &expected, &mut clock).unwrap();
+        let figure = &record.figures["close_engine_flushed_bytes"];
+        assert!(matches!(figure, Figure::Inapplicable { .. }), "{figure:?}");
     }
 
     #[test]
@@ -1131,7 +1471,9 @@ pub(in crate::paired) mod tests {
             filter: None,
         };
         let mode = measuring(&cell);
-        let refused = drive(&path, &asked(&cell), &expected, &mode, context, sources);
+        let asked = asked_at(&path, &cell);
+        let ended = &mut || Ok(());
+        let refused = drive(&path, &asked, &expected, &mode, context, sources, ended);
         let refused = refused.unwrap_err().to_string();
         assert!(
             refused.contains("more than the 0 the process passed"),
@@ -1140,20 +1482,18 @@ pub(in crate::paired) mod tests {
     }
 
     fn measuring(cell: &Cell) -> Mode {
+        authorised(cell, &unfiltered(), None)
+    }
+
+    fn authorised(cell: &Cell, filter: &Filter, proofs: Option<&str>) -> Mode {
         let go = serde_json::json!({
             "scope": "test", "repetitions": 1,
             "cells": [cell],
             "binary_sha256": {"arm": "0".repeat(64)},
             "expected_minutes": 1, "disk_bytes": 1, "stop_conditions": ["any"]
         });
-        let authorised = super::super::authorise(
-            &go.to_string(),
-            &asked(cell),
-            "arm",
-            &unfiltered(),
-            "m",
-            None,
-        );
+        let authorised =
+            super::super::authorise(&go.to_string(), &asked(cell), "arm", filter, "m", proofs);
         Mode::Measure(authorised.unwrap())
     }
 
@@ -1200,7 +1540,32 @@ pub(in crate::paired) mod tests {
                 ..Context::default()
             };
             let mode = measuring(&cell);
-            let refused = drive(&path, &asked(&cell), &expected, &mode, context, sources);
+            let asked = asked_at(&path, &cell);
+            let ended = &mut || Ok(());
+            let refused = drive(&path, &asked, &expected, &mode, context, sources, ended);
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(reason), "{refused}");
+            verify(&path, &cell.settings, &expected).unwrap();
+        }
+        // An engine with a log needs somewhere new to keep it.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let taken = asked_at(&path, &cell);
+        fs::write(taken.supplied.engine_log.as_ref().unwrap(), "kept before").unwrap();
+        let cases = [(asked(&cell), "nowhere to keep"), (taken, "File exists")];
+        for (asked, reason) in cases {
+            let sources = Sources {
+                clock: &mut || Duration::ZERO,
+                read: &proc,
+            };
+            let context = Context {
+                commit: Some(&ours),
+                ..Context::default()
+            };
+            let mode = measuring(&cell);
+            let ended = &mut || Ok(());
+            let refused = drive(&path, &asked, &expected, &mode, context, sources, ended);
             let refused = refused.unwrap_err().to_string();
             assert!(refused.contains(reason), "{refused}");
             verify(&path, &cell.settings, &expected).unwrap();
@@ -1247,7 +1612,9 @@ pub(in crate::paired) mod tests {
             filter: None,
         };
         let mode = measuring(&cell);
-        drive(&path, &asked(&cell), &expected, &mode, context, sources).unwrap();
+        let asked = asked_at(&path, &cell);
+        let ended = &mut || Ok(());
+        drive(&path, &asked, &expected, &mode, context, sources, ended).unwrap();
         // The measured open set one log aside, and the reopen after the reading another.
         assert_eq!((read_under.get(), set_aside()), (before + 1, before + 2));
     }
@@ -1282,7 +1649,7 @@ pub(in crate::paired) mod tests {
         assert_eq!(lookups, [skipped, skipped, limited, limited]);
         // Two readings around the open, two for each of the six commits and two for each lookup
         // after compaction: none for the lookups that were not taken.
-        assert_eq!(calls, 2 + 2 * 6 + 2 * 2 * 12);
+        assert_eq!(calls, 2 + 2 * 6 + 2 * 2 * 12 + 3);
     }
 
     #[test]

@@ -15,7 +15,8 @@
 //! - `paired-driver pair <report> <report>` refuses halves of a pair from another machine, boot or
 //!   session.
 //!
-//! `check` and `measure` print the run's record. Only `measure`, which needs a go-ahead that covers
+//! `check` and `measure` close the store, print the line `ended` and wait for the line `continue` on
+//! standard input before they reopen it; then they print the run's record. Only `measure`, which needs a go-ahead that covers
 //! the run, takes figures. Under the launcher's filter it also needs a filter proof of the
 //! program, the launcher and the machine. A build states its commit when `PAIRED_BUILD_COMMIT` is set
 //! while it compiles, which `measure` needs.
@@ -129,7 +130,9 @@ fn drive(
         clock: &mut || start.elapsed(),
         read: &|path| fs::read_to_string(path),
     };
-    let record = paired::drive(store, &run, &expected, &mode, context, sources)?;
+    let ended =
+        &mut || paired::exchange(&mut std::io::stdout().lock(), &mut std::io::stdin().lock());
+    let record = paired::drive(store, &run, &expected, &mode, context, sources, ended)?;
     print(&record.write()?)
 }
 

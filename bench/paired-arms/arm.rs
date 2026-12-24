@@ -1,11 +1,11 @@
 //! The adapter of the current tree (RocksDB): what differs between the two builds.
 
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, fs, path::Path, time::Duration};
 
 use grax_core::MemoryOwner;
 use grax_storage::{
-    Availability, ClassUse, CommitEffects, Database, EffectsSink, MemoryClassName, MemoryConfig,
-    PressureState, RecoveryConfig, StorageError, WriteLimits,
+    Availability, ClassUse, CloseLimits, CommitEffects, Database, EffectsSink, MemoryClassName,
+    MemoryConfig, PressureState, RecoveryConfig, StorageError, WriteLimits,
 };
 
 use crate::paired::{
@@ -17,6 +17,20 @@ use crate::paired::{
 pub const ARM: &str = "rocksdb";
 /// The engine writes, beside its files, a `LOG` of each table it makes.
 pub const HAS_ENGINE_LOG: bool = true;
+/// Long enough for the flush of full write buffers and the compactions it brings on any disk a
+/// run uses; a close that spends it refuses the run.
+pub const CLOSE_LIMIT: Duration = Duration::from_secs(1800);
+/// What the claim that nothing was left running at a run's end rests on.
+pub const QUIESCENCE: &str = "the engine's close, with a limit of 1800 s: the log synced, every \
+     family flushed, the flush and compaction jobs waited for. It rests on that wait alone: no \
+     running job or pending compaction is read";
+
+pub fn close(database: Database, limit: Duration) -> Result<(), String> {
+    let closed = database.close_with(CloseLimits { time_limit: limit });
+    closed
+        .map(drop)
+        .map_err(|refused| format!("the close did not end: {refused}"))
+}
 
 /// What `Database::create` does with a commit's effects: nothing.
 struct Discard;
@@ -283,6 +297,16 @@ pub fn effective(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_close_that_spends_its_limit_is_refused() {
+        let store = std::env::temp_dir().join(format!("paired-close-{}", std::process::id()));
+        let database = create(&store, &Requested::defaults(32 << 20)).unwrap();
+        let refused = close(database, Duration::ZERO);
+        fs::remove_dir_all(&store).unwrap();
+        assert!(refused.unwrap_err().contains("did not end"));
+        assert!(QUIESCENCE.contains(&format!("limit of {} s", CLOSE_LIMIT.as_secs())));
+    }
 
     #[test]
     fn an_options_file_that_differs_or_does_not_say_is_refused() {

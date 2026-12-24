@@ -21,7 +21,7 @@ pub mod record;
 mod second;
 pub mod settings;
 
-pub use drive::{drive, expect, load, verify, Context, Expected};
+pub use drive::{drive, exchange, expect, load, verify, Context, Expected};
 #[cfg(test)]
 use gate::Cell;
 pub use gate::{authorise, covered, filter_state, Mode, Run};

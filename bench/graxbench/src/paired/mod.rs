@@ -20,6 +20,8 @@ mod identity;
 mod latency;
 mod lookup;
 pub mod memory;
+#[cfg(test)]
+mod memory_series;
 mod observe;
 #[cfg(test)]
 mod reads;

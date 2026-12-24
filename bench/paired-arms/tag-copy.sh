@@ -16,7 +16,8 @@ shared=(graxbench/src/bin/paired-driver.rs
     graxbench/src/paired/second/{mod,expected,interval}.rs
     graxbench/src/paired/fixture.rs
     graxbench/src/paired/fixture_store.rs
-    graxbench/src/paired/reads.rs)
+    graxbench/src/paired/reads.rs
+    graxbench/src/paired/memory_series.rs)
 
 if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi
 driver_source() {
@@ -40,5 +41,6 @@ for file in "${shared[@]}"; do
     cp "$bench/$file" "$tree/bench/$file"
 done
 cp "$arms/arm_tag.rs" "$tree/bench/paired-arms/arm.rs"
+cp "$arms/series_arm_tag.rs" "$tree/bench/paired-arms/series_arm.rs"
 
 driver_source "$tree/bench"

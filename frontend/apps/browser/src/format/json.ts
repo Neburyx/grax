@@ -4,7 +4,7 @@ import type { Cell, Plan, PlanNode } from '@grax/wire';
 /** Lines of JSON, each spelled when it is asked for or before. */
 export interface Lines {
   count: number;
-  at: (n: number) => string;
+  spell: (at: number) => string;
 }
 
 export interface Table {
@@ -80,15 +80,18 @@ export function cellJson(cell: Cell): string {
   }
 }
 
-/** The columns, each row, and the end. */
-export const lineCount = ({ rows }: Table) => rows.length + 2;
+/** The columns, each row, and the end once there is one. */
+export const lineCount = (rows: number, ended: boolean) => rows + (ended ? 2 : 1);
 
-/** Spelled when it is asked for: a table is never spelled whole. */
-export function lineAt({ columns, rows }: Table, at: number): string {
+/**
+ * Spelled when it is asked for: a table is never spelled whole. `total` is the rows there will be,
+ * which a running result does not know.
+ */
+export function lineAt({ columns, rows }: Table, at: number, total: number): string {
   if (at === 0) return `{"columns":${strings(columns)},"rows":[`;
   const row = rows[at - 1];
   if (!row) return ']}';
-  return `${list(row.map(cellJson))}${at < rows.length ? ',' : ''}`;
+  return `${list(row.map(cellJson))}${at < total ? ',' : ''}`;
 }
 
 /** An operator up to the list of its children. `profile` is absent from an explained one. */

@@ -8,7 +8,7 @@ export interface Words {
   said: string[];
 }
 
-const NOT_SHOWN = 'Results are not shown yet in this build.';
+const NONE = 'The statement completed with no rows to show.';
 const VERSIONS = 'This server and this page speak different wire versions. Reload the page.';
 
 const MARKS: Record<RunResult['state'], string> = {
@@ -52,7 +52,7 @@ function coded(code: ErrorCode, message: string): string {
   return `${message} (${code})`;
 }
 
-function ended(result: RunResult): string[] {
+function ended(result: RunResult, rows: number): string[] {
   switch (result.kind) {
     case 'response': {
       const { body } = result.response;
@@ -63,7 +63,7 @@ function ended(result: RunResult): string[] {
       if (body.kind !== 'plan') {
         // A statement that returns nothing answers with no column, and a row of nothing for each.
         if (body.columns.length === 0 || body.rows.length === 0) {
-          return ['The statement completed with no rows to show.'];
+          return [NONE];
         }
         const said: string[] = [];
         if (result.rowsDropped > 0) {
@@ -82,12 +82,12 @@ function ended(result: RunResult): string[] {
     }
     case 'cut': {
       const limit = result.limit === 'rows' ? '10,000 rows' : '50 MiB';
-      return [`Cut at ${limit}. There may be more rows.`, NOT_SHOWN];
+      return [`Cut at ${limit}. There may be more rows.`];
     }
     case 'stream':
     case 'terminal': {
       const { body } = result.end;
-      if (body.kind === 'clean') return [NOT_SHOWN];
+      if (body.kind === 'clean') return rows === 0 ? [NONE] : [];
       return [body.kind === 'reason' ? REASONS[body.reason] : coded(body.code, body.message)];
     }
     case 'refused':
@@ -101,9 +101,13 @@ function ended(result: RunResult): string[] {
   }
 }
 
-export function words(result: RunResult): Words {
+/** `rows` is how many the page was given as the answer came; two ends can differ only in that. */
+export function words(result: RunResult, rows: number): Words {
   const saved = result.kind === 'response' && ['write', 'ddl'].includes(result.response.body.kind);
-  const said = ended(result);
+  const said = ended(result, rows);
+  if (rows > 0 && result.state !== 'complete' && result.state !== 'cut') {
+    said.push('Rows may be missing.');
+  }
   // The server's own word that it stopped the statement: then it committed nothing.
   if (result.state === 'stopped' && (result.kind === 'terminal' || result.kind === 'refused')) {
     said.push('No nodes, relationships or properties were changed.');

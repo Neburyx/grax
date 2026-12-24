@@ -2,7 +2,6 @@ import type { RunResult } from '@grax/client';
 import { describe, expect, it } from 'vitest';
 import { words } from '../src/format/words.ts';
 
-const NOT_SHOWN = 'Results are not shown yet in this build.';
 const UNKNOWN =
   'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.';
 
@@ -66,15 +65,15 @@ describe('the words for an end', () => {
       'a cut by rows',
       result({ kind: 'cut', limit: 'rows', state: 'cut' }),
       'Cut',
-      ['Cut at 10,000 rows. There may be more rows.', NOT_SHOWN],
+      ['Cut at 10,000 rows. There may be more rows.'],
     ],
     [
       'a cut by bytes',
       result({ kind: 'cut', limit: 'bytes', state: 'cut' }),
       'Cut',
-      ['Cut at 50 MiB. There may be more rows.', NOT_SHOWN],
+      ['Cut at 50 MiB. There may be more rows.'],
     ],
-    ['a clean stream', stream({ kind: 'clean' }, 'complete'), 'Complete', [NOT_SHOWN]],
+    ['a clean stream with no row', stream({ kind: 'clean' }, 'complete'), 'Complete', [NONE]],
     [
       'a termination',
       stream({ kind: 'reason', reason: 'administrative_termination' }, 'stopped'),
@@ -142,7 +141,28 @@ describe('the words for an end', () => {
       ['Nothing was sent. Reload the page.'],
     ],
   ])('says it of %s', (_, end, mark, said) => {
-    expect(words(end)).toEqual({ mark, said });
+    expect(words(end, 0)).toEqual({ mark, said });
+  });
+
+  const lost = result({ kind: 'failure', failure: 'network', state: 'unknown' });
+  const terminated = stream({ kind: 'reason', reason: 'administrative_termination' }, 'stopped');
+  const MISSING = 'Rows may be missing.';
+
+  it.each<[string, RunResult, string[]]>([
+    ['a clean stream', stream({ kind: 'clean' }, 'complete'), []],
+    [
+      'a cut',
+      result({ kind: 'cut', limit: 'rows', state: 'cut' }),
+      ['Cut at 10,000 rows. There may be more rows.'],
+    ],
+    [
+      'a termination',
+      terminated,
+      ['The server ended the answer because an administrator terminated the statement.', MISSING],
+    ],
+    ['a connection lost', lost, ['The connection to the server broke.', MISSING, UNKNOWN]],
+  ])('says it of %s after rows have come', (_, end, said) => {
+    expect(words(end, 2).said).toEqual(said);
   });
 
   it.each([
@@ -155,7 +175,7 @@ describe('the words for an end', () => {
     ['sink', 'The page could not take the rows.'],
     ['closed', 'The page closed the request.'],
   ])('says of a failure %s what it was, and of a write that it is not known', (failure, said) => {
-    const of = (state: string) => words(result({ kind: 'failure', failure, state }));
+    const of = (state: string) => words(result({ kind: 'failure', failure, state }), 0);
     expect(of('unknown')).toEqual({ mark: 'Outcome unknown', said: [said, UNKNOWN] });
     expect(of('failed')).toEqual({ mark: 'Failed', said: [said] });
   });

@@ -158,6 +158,11 @@ dialog .actions {
   font-size: 13px;
 }
 
+.count {
+  margin-top: 6px;
+  color: var(--text-2);
+}
+
 .lines {
   max-height: 300px;
   margin-top: 8px;

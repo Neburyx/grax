@@ -53,7 +53,8 @@ describe('a value as JSON', () => {
         [null, true],
       ],
     };
-    const lines = Array.from({ length: lineCount(table) }, (_, at) => lineAt(table, at));
+    const count = lineCount(table.rows.length, true);
+    const lines = Array.from({ length: count }, (_, at) => lineAt(table, at, table.rows.length));
     expect(lines).toEqual(['{"columns":["a","b\\""],"rows":[', '[1,"x"],', '[null,true]', ']}']);
     expect(JSON.parse(lines.join(''))).toEqual({
       columns: table.columns,
@@ -62,6 +63,17 @@ describe('a value as JSON', () => {
         [null, true],
       ],
     });
+  });
+});
+
+describe('a table that is still growing', () => {
+  it('has no closing line, and a comma after its last row too', () => {
+    const table = { columns: ['a'], rows: [[int(1)], [int(2)]] };
+    const count = lineCount(table.rows.length, false);
+    const lines = Array.from({ length: count }, (_, at) =>
+      lineAt(table, at, Number.POSITIVE_INFINITY),
+    );
+    expect(lines).toEqual(['{"columns":["a"],"rows":[', '[1],', '[2],']);
   });
 });
 

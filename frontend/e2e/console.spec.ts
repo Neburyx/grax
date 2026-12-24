@@ -9,6 +9,7 @@ import { expect, type Locator, type Page } from '@playwright/test';
 import { APP, OUTPUT } from '../scripts/outputs.ts';
 import { closing } from './closing.ts';
 import { editor, paste, readable } from './editor-page.ts';
+import { holding } from './holding.ts';
 import { OCCUPANTS, occupy } from './occupy.ts';
 import { withServer } from './served.ts';
 import { staticServer } from './static-server.ts';
@@ -115,6 +116,14 @@ async function ask(database: string, statement: string, params?: Map<string, Cel
 const label = () => `L${randomUUID().replaceAll('-', '')}`;
 const stored = async (database: string, name: string) =>
   (await ask(database, `MATCH (n:${name}) RETURN n`)).split(`"${name}"`).length - 1;
+
+/** So many nodes of a label: no one statement makes many, and a request holds only so many. */
+async function fill(database: string, name: string, count: number) {
+  for (let left = count; left > 0; left -= 2_000) {
+    const nodes = Array(Math.min(left, 2_000)).fill(`(:${name})`);
+    expect(await ask(database, `CREATE ${nodes}`)).toContain('"kind":"write"');
+  }
+}
 
 const run = (page: Page) => page.getByRole('button', { name: 'Run', exact: true });
 const cards = (page: Page) => page.getByRole('article');
@@ -475,11 +484,7 @@ test('more rows than are kept are said, the last kept one is reached, and few ar
   // Ten thousand rows are made, sent and counted.
   test.setTimeout(90_000);
   const name = label();
-  // No one statement makes so many, and each request holds only so many patterns.
-  for (let left = 10_001; left > 0; left -= 2_000) {
-    const nodes = Array(Math.min(left, 2_000)).fill(`(:${name})`);
-    expect(await ask(database, `CREATE ${nodes}`)).toContain('"kind":"write"');
-  }
+  await fill(database, name, 10_001);
   // A long name for the column, to make the statement one that the card cuts.
   const statement = `MATCH (n:${name}) SET n.seen = 1 RETURN 0 AS v${'x'.repeat(1_200)}`;
   await write(page, statement);
@@ -530,7 +535,7 @@ test('a plan is shown as JSON, with its counters once it has run', async ({
   app: { sent },
 }) => {
   const name = label();
-  // Markup and a mark that reorders, which the plan's arguments repeat.
+  // Markup, which the plan's arguments repeat.
   const create = `CREATE (:${name} {v: '<img src=x>\u202e'})`;
   await write(page, `EXPLAIN ${create}`);
   await run(page).click();
@@ -589,6 +594,123 @@ test('a write whose answer is too large is said to be committed, without details
   expect(await ask(database, `MATCH (n:${name}) RETURN n.seen`)).toContain('"values":[1]');
   expect(sent).toHaveLength(1);
   await picture(page, 'committed', SHOWN);
+});
+
+test('a read shows its rows and how many, and one with none says so', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  const name = label();
+  await fill(database, name, 3);
+  await write(page, `MATCH (n:${name}) RETURN 7`);
+  await run(page).click();
+  await ended(page, 'Complete');
+  await expect(cards(page).locator('.count')).toHaveText('3 rows');
+  await expect(json(page, 1).locator('.line')).toHaveText([
+    '{"columns":["expr"],"rows":[',
+    '[7],',
+    '[7],',
+    '[7]',
+    ']}',
+  ]);
+  await picture(page, 'read', [['.line', '--text'], ['.count', '--text-2'], ...SHOWN.slice(0, 1)]);
+  await write(page, `MATCH (n:${name}Z) RETURN n`);
+  await run(page).click();
+  await ended(page, 'Complete', NONE);
+  await expect(cards(page).first().getByRole('region')).toHaveCount(0);
+  await expect(cards(page).first().locator('.count')).toHaveCount(0);
+  expect(sent).toHaveLength(2);
+});
+
+/**
+ * Puts the page's own server before a relay that stops an answer after its header and two rows. The
+ * relay of the other cases reads an answer whole before it passes any of it on.
+ */
+async function partway(
+  page: Page,
+  database: string,
+  use: (between: ReturnType<typeof holding>) => Promise<void>,
+) {
+  const between = holding(database, { lines: 3 });
+  const front = createServer(between.listener);
+  await new Promise<void>((done) => front.listen(0, '127.0.0.1', done));
+  const origin = `http://127.0.0.1:${(front.address() as AddressInfo).port}`;
+  const server = await staticServer(APP, origin);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  try {
+    const name = label();
+    await fill(database, name, 3);
+    await page.goto(server.origin);
+    await expect(page.locator('html[data-ready]')).toHaveCount(1);
+    await write(page, `MATCH (n:${name}) RETURN 7`);
+    await run(page).click();
+    await expect(cards(page).locator('.count')).toHaveText('2 rows');
+    await use(between);
+    expect([server.violations, errors]).toEqual([[], []]);
+  } finally {
+    between.close();
+    front.closeAllConnections();
+    front.close();
+    await server.close();
+  }
+}
+
+const HEADER = '{"columns":["expr"],"rows":[';
+
+withServer(
+  'rows are shown before the answer ends, and then the rest',
+  async ({ page, database }) => {
+    await partway(page, database, async (between) => {
+      await ended(page, 'Running');
+      const lines = json(page, 1).locator('.line');
+      // No closing line while there may be more.
+      await expect(lines).toHaveText([HEADER, '[7],', '[7],']);
+      await picture(page, 'arriving', [
+        ['.line', '--text'],
+        ['.count', '--text-2'],
+      ]);
+      for (const handle of between.held()) between.release(handle);
+      await ended(page, 'Complete');
+      await expect(lines).toHaveText([HEADER, '[7],', '[7],', '[7]', ']}']);
+      await expect(cards(page).locator('.count')).toHaveText('3 rows');
+    });
+  },
+);
+
+withServer('rows that came stay after a stop, and may not be all', async ({ page, database }) => {
+  await partway(page, database, async () => {
+    await stop(page, 1).click();
+    // Not a read-only run, so a stop with no end from the server leaves the outcome unknown.
+    await ended(page, 'Outcome unknown', GAVE_UP, 'Rows may be missing.', UNKNOWN);
+    await expect(json(page, 1).locator('.line')).toHaveText([HEADER, '[7],', '[7]', ']}']);
+    await expect(cards(page).locator('.count')).toHaveText('2 rows');
+  });
+});
+
+test('a read of more rows than a result keeps is cut, and said to be', async ({
+  page,
+  database,
+  app: { sent },
+}) => {
+  test.setTimeout(90_000);
+  const name = label();
+  await fill(database, name, 10_001);
+  await write(page, `MATCH (n:${name}) RETURN 7`);
+  await run(page).click();
+  await ended(page, 'Cut', 'Cut at 10,000 rows. There may be more rows.');
+  await expect(cards(page).locator('.count')).toHaveText('10,000 rows');
+  const box = json(page, 1);
+  await box.focus();
+  await page.keyboard.press('End');
+  const lines = box.locator('.line');
+  await expect(lines.last()).toHaveText(']}');
+  await expect(lines.last()).toBeInViewport();
+  await expect(lines.nth(-2)).toHaveText('[7]');
+  expect(await lines.count()).toBeLessThan(40);
+  await picture(page, 'cut', SHOWN);
+  expect(sent).toHaveLength(1);
 });
 
 test('the console is pictured, and what it says can be read', async ({

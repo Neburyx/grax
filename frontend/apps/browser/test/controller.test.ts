@@ -1,7 +1,7 @@
 import { type createClient, RunRefused, type RunResult } from '@grax/client';
 import { WireError } from '@grax/wire';
 import { describe, expect, it } from 'vitest';
-import { createController, KEPT } from '../src/state/controller.ts';
+import { CAP, createController, KEPT } from '../src/state/controller.ts';
 
 type Start = ReturnType<typeof createClient>['start'];
 
@@ -10,13 +10,17 @@ function fake() {
   const sent: Parameters<Start>[0][] = [];
   const ends: ((result: RunResult) => void)[] = [];
   const releases: (() => void)[] = [];
+  const sinks: Parameters<Start>[1][] = [];
+  /** What is to run before the next drawing. */
+  const frames: (() => void)[] = [];
   /** By the number of the run, what was asked of it. */
   const asked: string[] = [];
   let thrown: Error | undefined;
-  const controller = createController({
-    start(input) {
+  const client = {
+    start(...[input, sink]: Parameters<Start>) {
       if (thrown) throw thrown;
       sent.push(input);
+      sinks.push(sink);
       const run = sent.length;
       const done = new Promise<RunResult>((resolve) => ends.push(resolve));
       const released = new Promise<object>((resolve) => releases.push(() => resolve({})));
@@ -24,7 +28,8 @@ function fake() {
       const close = () => asked.push(`close ${run}`);
       return { done, released, stop, close } as unknown as ReturnType<Start>;
     },
-  });
+  };
+  const controller = createController(client, (draw) => frames.push(draw));
   /** Ends a run, the newest if none is named, and keeps its place. */
   const give = async (result: RunResult, run = sent.length) => {
     ends[run - 1]?.(result);
@@ -45,7 +50,7 @@ function fake() {
   const refuse = (error?: Error) => {
     thrown = error;
   };
-  return { controller, sent, asked, give, answer, release, end, refuse };
+  return { sinks, frames, controller, sent, asked, give, answer, release, end, refuse };
 }
 
 describe('the controller', () => {
@@ -215,5 +220,175 @@ describe('the controller', () => {
     const { controller, refuse } = fake();
     refuse(new TypeError('no'));
     expect(() => controller.run('a')).toThrow('no');
+  });
+});
+
+describe('the rows of a read', () => {
+  const ROW = [{ type: 'int' as const, value: 1 }];
+  const complete = { kind: 'stream', state: 'complete', end: { body: { kind: 'clean' } } };
+  const of = () => {
+    const made = fake();
+    let published = 0;
+    made.controller.subscribe(() => published++);
+    /** Starts a run whose header has arrived. */
+    const run = (bytes = 0) => {
+      made.controller.run('a');
+      const sink = made.sinks.at(-1);
+      sink?.header(['a'], bytes);
+      return {
+        rows: (bytes = 0, rows = 1) => sink?.rows(Array(rows).fill(ROW), Array(rows).fill(bytes)),
+      };
+    };
+    const draw = () => {
+      for (const frame of made.frames.splice(0)) frame();
+    };
+    const ids = () => made.controller.get().entries.map(({ id }) => id);
+    return { ...made, run, draw, ids, published: () => published };
+  };
+  const end = (made: ReturnType<typeof of>, n: number) =>
+    made.give(complete as unknown as RunResult, n);
+
+  it('are published once a frame, however many deliveries came before it', () => {
+    const made = of();
+    const first = made.run();
+    const before = made.controller.get().entries[0];
+    const published = made.published();
+    first.rows();
+    first.rows(0, 2);
+    expect([made.frames.length, made.published()]).toEqual([1, published]);
+    expect(made.controller.get().entries[0]).toBe(before);
+    made.draw();
+    expect(made.published()).toBe(published + 1);
+    expect(made.controller.get().entries[0]).toMatchObject({ count: 3 });
+    first.rows();
+    made.draw();
+    expect(made.controller.get().entries[0]).toMatchObject({ count: 4 });
+  });
+
+  it('are all there at the end of the run, frame or no frame', async () => {
+    const made = of();
+    const first = made.run();
+    first.rows(0, 2);
+    await end(made, 1);
+    expect(made.controller.get().entries[0]).toMatchObject({
+      count: 2,
+      table: { columns: ['a'], rows: [ROW, ROW] },
+      end: { mark: 'Complete', said: [] },
+    });
+    const published = made.published();
+    made.draw();
+    expect(made.published()).toBe(published);
+  });
+
+  it('change only their own entry', () => {
+    const made = of();
+    made.run().rows();
+    made.draw();
+    const older = made.controller.get().entries[0];
+    made.run().rows();
+    made.draw();
+    expect(made.controller.get().entries[1]).toBe(older);
+  });
+
+  it('that are none leave no table, and the end says so', async () => {
+    const made = of();
+    made.run();
+    await end(made, 1);
+    const entry = made.controller.get().entries[0];
+    expect(entry?.table).toBeUndefined();
+    expect(entry?.end?.said).toEqual(['The statement completed with no rows to show.']);
+  });
+
+  it('go each to their own table, however the deliveries of three runs are mixed', async () => {
+    const made = fake();
+    const value = (n: number) => [{ type: 'int' as const, value: n }];
+    const run = () => {
+      made.controller.run('a');
+      const sink = made.sinks.at(-1);
+      sink?.header(['a'], 0);
+      return (...values: number[]) =>
+        sink?.rows(
+          values.map(value),
+          values.map(() => 0),
+        );
+    };
+    const first = run();
+    first(11);
+    const second = run();
+    second(21);
+    first(12, 13);
+    const third = run();
+    third(31);
+    second(22);
+    first(14);
+    for (const frame of made.frames.splice(0)) frame();
+    second(23);
+    third(32);
+    for (const n of [2, 3, 1]) await made.give(complete as unknown as RunResult, n);
+    const tables = made.controller.get().entries.map(({ table, count }) => [count, table?.rows]);
+    expect(tables).toEqual([
+      [2, [31, 32].map(value)],
+      [3, [21, 22, 23].map(value)],
+      [4, [11, 12, 13, 14].map(value)],
+    ]);
+  });
+
+  it('that are none count for nothing once the run has ended', async () => {
+    const made = of();
+    made.run(CAP);
+    await end(made, 1);
+    made.run().rows(1);
+    expect([made.ids(), made.controller.get().removed]).toEqual([[2, 1], '']);
+  });
+
+  it('keep to the cap on each delivery, the oldest ended result going first', async () => {
+    const made = of();
+    const part = CAP / 4;
+    for (const n of [1, 2, 3]) {
+      made.run().rows(part);
+      await end(made, n);
+      await made.release(n);
+    }
+    const fourth = made.run();
+    fourth.rows(part);
+    expect([made.ids(), made.controller.get().removed]).toEqual([[4, 3, 2, 1], '']);
+    fourth.rows(1);
+    expect(made.ids()).toEqual([4, 3, 2]);
+    expect(made.controller.get().removed).toBe(
+      'The oldest streamed results were removed. This page keeps at most 150 MiB of streamed result data.',
+    );
+    // A header counts too.
+    made.run(2 * part);
+    expect(made.ids()).toEqual([5, 4]);
+  });
+
+  it('keep a running result, though it is the oldest', async () => {
+    const made = of();
+    const running = made.run();
+    running.rows(CAP / 2);
+    const ended = made.run();
+    ended.rows(CAP / 2);
+    await end(made, 2);
+    await made.release(2);
+    made.run().rows(1);
+    expect(made.ids()).toEqual([3, 1]);
+    made.draw();
+    expect(made.controller.get().entries[1]).toMatchObject({ count: 1 });
+  });
+
+  it('of a result that is let go are not kept, and its release still frees its place', async () => {
+    const made = of();
+    for (let n = 1; n <= KEPT; n++) {
+      made.run().rows(1);
+      await end(made, n);
+      if (n > 1) await made.release(n);
+    }
+    made.run();
+    expect(made.ids()).not.toContain(1);
+    await made.release(1);
+    expect(made.ids()).toHaveLength(KEPT);
+    // Its bytes are gone with it: this fills the cap to the last one, and nothing more goes.
+    made.sinks.at(-1)?.rows([ROW], [CAP - (KEPT - 1)]);
+    expect(made.ids()).toHaveLength(KEPT);
   });
 });

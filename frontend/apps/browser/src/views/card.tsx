@@ -41,19 +41,20 @@ interface StopProps {
   card: RefObject<HTMLElement | null>;
 }
 
-/** The lines of what an entry keeps, the same ones for as long as it keeps it. */
-function useLines({ table, plan }: Entry): Lines | undefined {
-  return useMemo(() => {
-    if (table) return { count: lineCount(table), at: (n: number) => lineAt(table, n) };
-    if (!plan) return;
-    const spelled = planLines(plan);
-    return { count: spelled.length, at: (n: number) => spelled[n] ?? '' };
-  }, [table, plan]);
+/** The lines of what an entry keeps. While rows arrive only their count changes. */
+function useLines({ table, plan, count = 0, end }: Entry): Lines | undefined {
+  const ended = end !== undefined;
+  const total = ended ? count : Number.POSITIVE_INFINITY;
+  const rows = useMemo(() => table && ((at: number) => lineAt(table, at, total)), [table, total]);
+  const planned = useMemo(() => plan && planLines(plan), [plan]);
+  const spelled = useMemo(() => planned && ((at: number) => planned[at] ?? ''), [planned]);
+  if (rows) return { count: lineCount(count, ended), spell: rows };
+  return planned && spelled && { count: planned.length, spell: spelled };
 }
 
 /** Drawn again only when its entry changes, which keeps its view where it was scrolled to. */
 export const Card = memo(function Card({ entry, onStop }: Props) {
-  const { id, statement, end, stopping = false } = entry;
+  const { id, statement, end, count, stopping = false } = entry;
   const lines = useLines(entry);
   const card = useRef<HTMLElement>(null);
   const mark = end?.mark ?? 'Running';
@@ -71,7 +72,13 @@ export const Card = memo(function Card({ entry, onStop }: Props) {
           </p>
         ))}
       </div>
-      {lines && <JsonView id={id} lines={lines} />}
+      {/* Not in the status, which would read it out each time it grows. */}
+      {count !== undefined && (
+        <div className="count">
+          {count.toLocaleString('en-US')} {count === 1 ? 'row' : 'rows'}
+        </div>
+      )}
+      {lines && <JsonView id={id} {...lines} />}
       {!end && <Stop id={id} stopping={stopping} onStop={onStop} card={card} />}
     </article>
   );

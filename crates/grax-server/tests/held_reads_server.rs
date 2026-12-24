@@ -91,6 +91,8 @@ impl Store {
             batch_channel_capacity: 1,
             // A held stream must not be reclaimed as a slow client while the test writes.
             slow_client_timeout: Duration::from_secs(600),
+            // Nor ended by its deadline: the longest the default policy allows.
+            default_query_deadline: Duration::from_secs(300),
             ..ServerConfig::default()
         };
         ExecutionService::start(self.db().clone(), config).expect("start service")
@@ -243,7 +245,14 @@ fn assert_same_rows(rows: &Model, expected: &Model, who: &str) {
 
 // ---- gRPC -------------------------------------------------------------------------------------
 
-async fn open_grpc(adapter: &GrpcAdapter) -> (WireQueryHandle, grpc::GrpcCall) {
+/// A `Run` stream and the rows read from it so far.
+struct GrpcStream {
+    call: grpc::GrpcCall,
+    rows: Model,
+}
+
+/// Start a streaming scan and read its header and first rows.
+async fn open_grpc(adapter: &GrpcAdapter) -> (WireQueryHandle, GrpcStream) {
     let handle = next_handle();
     let request = proto::RunRequest {
         format_version: WIRE_VERSION.0,
@@ -258,18 +267,19 @@ async fn open_grpc(adapter: &GrpcAdapter) -> (WireQueryHandle, grpc::GrpcCall) {
         grpc::frame(&request.encode_to_vec()),
     )
     .await;
-    // The header and first rows: the producer is running and holds its view.
-    for wanted_rows in [false, true] {
-        let batch = next_batch(&mut call).await.expect("a message");
-        match batch.body {
-            Some(proto::row_batch::Body::Header(_)) if !wanted_rows => {}
-            Some(proto::row_batch::Body::Rows(rows)) if wanted_rows => {
-                assert!(!rows.rows.is_empty())
-            }
-            other => panic!("unexpected message: {other:?}"),
-        }
+    // Once rows have arrived the producer is running and holds its view.
+    let header = next_batch(&mut call).await.expect("a header");
+    assert!(matches!(
+        header.body,
+        Some(proto::row_batch::Body::Header(_))
+    ));
+    let mut rows = Model::new();
+    match next_batch(&mut call).await.expect("first rows").body {
+        Some(proto::row_batch::Body::Rows(batch)) => add_rows(&mut rows, batch),
+        other => panic!("unexpected message: {other:?}"),
     }
-    (handle, call)
+    assert!(!rows.is_empty());
+    (handle, GrpcStream { call, rows })
 }
 
 async fn next_batch(call: &mut grpc::GrpcCall) -> Option<proto::RowBatch> {
@@ -277,31 +287,31 @@ async fn next_batch(call: &mut grpc::GrpcCall) -> Option<proto::RowBatch> {
     Some(proto::RowBatch::decode(message).expect("a row batch"))
 }
 
-/// Read the rest of a stream opened by [`open_grpc`], whose first rows message (always unchanged
-/// low `seq`s) is already consumed.
-async fn drain_grpc(mut call: grpc::GrpcCall) -> (Model, WireTerminalBody) {
-    let mut rows = Model::new();
-    while let Some(batch) = next_batch(&mut call).await {
+fn add_rows(rows: &mut Model, batch: proto::Rows) {
+    for row in batch.rows {
+        let values: Vec<i64> = row
+            .values
+            .iter()
+            .map(|value| match value.kind {
+                Some(proto::value::Kind::IntValue(int)) => int,
+                ref other => panic!("unexpected value: {other:?}"),
+            })
+            .collect();
+        match values[..] {
+            [seq, v] => assert!(rows.insert(seq, v).is_none(), "a row arrived twice"),
+            _ => panic!("unexpected row: {values:?}"),
+        }
+    }
+}
+
+/// Read a stream to its end: every row it delivered and how it ended.
+async fn drain_grpc(mut stream: GrpcStream) -> (Model, WireTerminalBody) {
+    while let Some(batch) = next_batch(&mut stream.call).await {
         match batch.body {
-            Some(proto::row_batch::Body::Rows(batch)) => {
-                for row in batch.rows {
-                    let values: Vec<i64> = row
-                        .values
-                        .iter()
-                        .map(|value| match value.kind {
-                            Some(proto::value::Kind::IntValue(int)) => int,
-                            ref other => panic!("unexpected value: {other:?}"),
-                        })
-                        .collect();
-                    assert!(
-                        rows.insert(values[0], values[1]).is_none(),
-                        "a row arrived twice"
-                    );
-                }
-            }
+            Some(proto::row_batch::Body::Rows(batch)) => add_rows(&mut stream.rows, batch),
             Some(proto::row_batch::Body::Terminal(terminal)) => {
                 let envelope = proto::proto_to_terminal_envelope(&terminal).unwrap();
-                return (rows, envelope.body);
+                return (stream.rows, envelope.body);
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -309,16 +319,14 @@ async fn drain_grpc(mut call: grpc::GrpcCall) -> (Model, WireTerminalBody) {
     panic!("the stream ended without a terminal");
 }
 
-/// The rows after the first message are exactly `expected` from that point on.
-async fn assert_grpc_view(call: grpc::GrpcCall, expected: &Model, who: &str) {
-    let (rows, end) = drain_grpc(call).await;
+/// The stream ended cleanly holding exactly `expected`.
+async fn assert_grpc_view(stream: GrpcStream, expected: &Model, who: &str) {
+    let (rows, end) = drain_grpc(stream).await;
     assert!(
         matches!(end, WireTerminalBody::Clean { .. }),
         "{who}: {end:?}"
     );
-    let first = *rows.keys().next().expect("rows after the first message");
-    let tail: Model = expected.range(first..).map(|(k, v)| (*k, *v)).collect();
-    assert_same_rows(&rows, &tail, who);
+    assert_same_rows(&rows, expected, who);
 }
 
 // ---- tests ------------------------------------------------------------------------------------

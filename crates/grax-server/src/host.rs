@@ -5,8 +5,13 @@ mod args;
 mod open;
 #[cfg(test)]
 mod open_tests;
+#[cfg(unix)]
+mod signals;
+mod stop;
 #[cfg(test)]
 mod tests;
+
+pub use stop::HostStop;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -33,6 +38,11 @@ pub struct HostInput {
     invocation_directory: Option<PathBuf>,
     output: Box<dyn Write + Send>,
     error: Box<dyn Write + Send>,
+    #[cfg_attr(not(unix), allow(dead_code))] // only signals raise it for now
+    stop: HostStop,
+    /// Whether the run takes SIGINT and SIGTERM.
+    #[cfg(unix)]
+    signals: bool,
     /// Runs inside the startup path, so a test can make it fail there.
     #[cfg(test)]
     startup_probe: Option<fn()>,
@@ -65,6 +75,9 @@ struct Probes {
     /// Runs inside the boundary around the close, on the limits the close is then given.
     #[cfg(test)]
     close: Option<CloseProbe>,
+    /// Stands in for the registration of the signals, which then fails with this.
+    #[cfg(all(test, unix))]
+    refused_signals: Option<ErrorKind>,
 }
 
 impl HostInput {
@@ -83,10 +96,28 @@ impl HostInput {
             invocation_directory,
             output,
             error,
+            stop: HostStop::new(),
+            #[cfg(unix)]
+            signals: false,
             #[cfg(test)]
             startup_probe: None,
             probes: Probes::default(),
         }
+    }
+
+    /// Let `stop` ask this run to stop.
+    pub fn with_stop(mut self, stop: HostStop) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    /// Make the run take SIGINT and SIGTERM as requests to stop. A run registers no signal
+    /// otherwise. Once it has returned a signal no longer ends the process, though a handler
+    /// installed earlier still runs: the handlers cannot be restored.
+    #[cfg(unix)]
+    pub fn with_signals(mut self) -> Self {
+        self.signals = true;
+        self
     }
 }
 
@@ -200,6 +231,10 @@ impl HostRun {
 /// Once installed, a panic on an index scheduler's thread, of any database in the process, does not
 /// reach a hook the embedding program installed earlier: only its thread and source location are
 /// written to standard error. Such a panic before the installation still reaches that hook.
+///
+/// With [`HostInput::with_signals`], SIGINT and SIGTERM are registered right after the first line,
+/// and the thread that reads them is joined before this returns. A registration that fails ends the
+/// run as service refused. A run does not yet wait for a stop request.
 pub fn run_host(input: HostInput) -> HostRun {
     install_sanitizing_panic_hook();
     let HostInput {
@@ -208,10 +243,15 @@ pub fn run_host(input: HostInput) -> HostRun {
         invocation_directory,
         output,
         error,
+        stop,
+        #[cfg(unix)]
+        signals,
         #[cfg(test)]
         startup_probe,
         mut probes,
     } = input;
+    #[cfg(not(unix))]
+    let _ = stop;
     let mut diagnostics = Diagnostics {
         stream: error,
         engine: EngineIdentity::of_this_build().persisted_name(),
@@ -219,8 +259,14 @@ pub fn run_host(input: HostInput) -> HostRun {
 
     // Outside every unwind boundary, so whatever the start acquired is still here afterwards.
     let mut holder = open::Holder::default();
+    #[cfg(unix)]
+    let mut signal_thread = None;
     let started = contained(|| {
         diagnostics.startup_line(format_args!("event=starting"))?;
+        #[cfg(unix)]
+        if signals {
+            signal_thread = Some(listen_for_signals(stop, &probes)?);
+        }
         #[cfg(test)]
         if let Some(probe) = startup_probe {
             probe();
@@ -247,6 +293,8 @@ pub fn run_host(input: HostInput) -> HostRun {
             (class, release)
         }
     };
+    #[cfg(unix)]
+    let _ = contained(move || drop(signal_thread));
     // Each stream is the caller's code, released on its own so that neither can unwind past the
     // other. The result of the run is already decided.
     let _ = contained(move || drop(diagnostics));
@@ -265,6 +313,22 @@ pub fn run_host(input: HostInput) -> HostRun {
         run.unrecognised = release.closed.unrecognised;
     }
     run
+}
+
+/// Register the signals. Nothing has been acquired when this fails.
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+fn listen_for_signals(stop: HostStop, probes: &Probes) -> Result<signals::SignalThread, Failure> {
+    #[cfg(test)]
+    if let Some(kind) = probes.refused_signals {
+        return Err(refused_signals(kind.into()));
+    }
+    signals::start(stop).map_err(refused_signals)
+}
+
+#[cfg(unix)]
+fn refused_signals(error: std::io::Error) -> Failure {
+    Failure::new("signals", error.kind()).with_class(ExitClass::ServiceRefused)
 }
 
 /// Say why the run failed, and return its class. The class is decided already, so a report that

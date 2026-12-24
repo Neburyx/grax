@@ -62,7 +62,7 @@ pub use bootstrap::{
 pub use config::ServerConfig;
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
 pub use grax_storage::{CloseLimits, CloseStep};
-pub use host::{run_host, ExitClass, HostInput, HostRun};
+pub use host::{run_host, ExitClass, HostInput, HostRun, HostStop};
 pub use host_log::{
     HostLog, HostLogMonitor, HostLogWriter, LogAttachError, LogCloser, LogOutcome, LogOutcomes,
 };

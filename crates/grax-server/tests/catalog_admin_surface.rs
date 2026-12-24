@@ -14,6 +14,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use grax::Database;
 use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfig};
+use grax_storage::IndexJobId;
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
     decode_index_job, decode_index_list, decode_response, decode_schema_response, from_json, proto,
@@ -52,7 +53,10 @@ impl Store {
 impl Drop for Store {
     fn drop(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {
-            let _ = cleanup.checked_cleanup();
+            let removed = cleanup.checked_cleanup();
+            if !std::thread::panicking() {
+                removed.expect("remove the database");
+            }
         }
     }
 }
@@ -175,6 +179,21 @@ impl Server {
         }
     }
 
+    /// Run the job's segments here, with the scheduler stopped, until it reads as `state`.
+    async fn drive_job(&self, id: u32, state: WireIndexJobState) -> WireIndexJob {
+        for _ in 0..100 {
+            self.db
+                .storage()
+                .run_index_job_segment(IndexJobId(id), 100)
+                .expect("run a segment");
+            let job = self.job(id).await;
+            if job.state == state {
+                return job;
+            }
+        }
+        panic!("job {id} did not reach {state:?}");
+    }
+
     async fn schema(&self) -> WireSchemaResponse {
         let (status, bytes) = self.send("GET", "/schema", String::new()).await;
         assert_eq!(status, StatusCode::OK);
@@ -211,6 +230,16 @@ impl Server {
             },
         )
         .await
+    }
+}
+
+/// The code of a failed `/query`.
+fn error_code(bytes: &[u8]) -> WireErrorCode {
+    let text = std::str::from_utf8(bytes).expect("utf8");
+    let envelope: WireTerminalEnvelope = from_json(text).expect("decode error");
+    match envelope.body {
+        WireTerminalBody::Error { code, .. } => code,
+        other => panic!("expected an error, got {other:?}"),
     }
 }
 
@@ -348,11 +377,14 @@ async fn statements_return_the_same_rows_without_an_index_while_it_builds_and_on
         .await;
     check(&server, &[7, 99], true).await;
 
+    stop_scheduler(&server.db);
     let drop = server.ddl("DELETE", "Person", "name").await;
     check(&server, &[7, 99], false).await;
-    server
-        .job_reaches(drop.job, WireIndexJobState::Removed)
-        .await;
+    assert_eq!(
+        server.job(drop.job).await.state,
+        WireIndexJobState::Dropping
+    );
+    server.drive_job(drop.job, WireIndexJobState::Removed).await;
     check(&server, &[7, 99], false).await;
 }
 
@@ -396,20 +428,30 @@ async fn a_pending_build_and_a_pending_drop_are_listed_and_finished_after_a_rest
 }
 
 #[tokio::test]
-async fn a_failed_build_leaves_the_list_and_a_new_create_succeeds() {
+async fn a_failed_build_is_listed_until_reclaimed_and_a_new_create_succeeds() {
     let store = Store::new("failed");
     let server = Server::start(Database::create(store.path()).expect("create"));
     server
         .run("CREATE (:Person {name: [1, 2, 3], age: 36})")
         .await;
+    stop_scheduler(&server.db);
 
     let first = server.ddl("POST", "Person", "name").await;
-    let failed = server
-        .job_reaches(first.job, WireIndexJobState::Failed)
-        .await;
+    let failed = server.drive_job(first.job, WireIndexJobState::Failed).await;
     assert!(failed.error.is_some());
+    assert_eq!(
+        server.indexes().await,
+        [person_name(first, WireIndexState::Failed)]
+    );
+    assert_eq!(
+        server.rows("MATCH (p:Person) RETURN p.age").await,
+        [[WireCell::Int(36)]]
+    );
+    let Server { app, service, db } = server;
+    std::mem::drop((app, service, db));
 
-    // The server's scheduler then reclaims the failed generation; until it has, it reads as failed.
+    // The scheduler of the next server reclaims the failed generation.
+    let server = Server::start(Database::open(store.path()).expect("reopen"));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         server.db.wake();
@@ -421,10 +463,6 @@ async fn a_failed_build_leaves_the_list_and_a_new_create_succeeds() {
         assert!(Instant::now() < deadline, "the failed build stayed listed");
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(
-        server.rows("MATCH (p:Person) RETURN p.age").await,
-        [[WireCell::Int(36)]]
-    );
 
     server
         .run("MATCH (p:Person) WHERE p.age = 36 SET p.name = 'Ada'")
@@ -472,10 +510,11 @@ async fn only_committed_statements_add_schema_names_and_both_transports_list_the
         .rows("MATCH (n:Ghost)-[:HAUNTS]->(m) WHERE n.chill = 1 RETURN n")
         .await;
     // Fails after it has named a new property: Ada still has an edge.
-    let (status, _) = server
+    let (status, bytes) = server
         .query("MATCH (p:Person {name: 'Ada'}) SET p.unsaved = 1 DELETE p")
         .await;
     assert_ne!(status, StatusCode::OK);
+    assert_eq!(error_code(&bytes), WireErrorCode::NodeHasEdges);
     let (status, _) = server.ddl_raw("DELETE", "Phantom", "nothing").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     check(&server, &["Person"], &["KNOWS"], &["name"]).await;
@@ -524,12 +563,7 @@ async fn index_statements_over_grpc_change_what_the_http_admin_routes_show() {
 
         let (status, bytes) = server.query(statement).await;
         assert_ne!(status, StatusCode::OK, "{statement}");
-        let text = std::str::from_utf8(&bytes).expect("utf8");
-        let envelope: WireTerminalEnvelope = from_json(text).expect("decode error");
-        match envelope.body {
-            WireTerminalBody::Error { code: http, .. } => assert_eq!(http, code),
-            other => panic!("{statement}: expected an error, got {other:?}"),
-        }
+        assert_eq!(error_code(&bytes), code, "{statement}");
 
         assert_eq!(server.indexes().await, listed);
     }
@@ -585,6 +619,7 @@ async fn a_registration_that_fails_to_commit_is_listed_nowhere() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let retry = server.ddl("POST", "Company", "founded").await;
+    assert_eq!(retry.job, 0, "the failed registration took no job id");
     assert_eq!(server.indexes().await.len(), 1);
     assert_eq!(
         server.job(retry.job).await.state,

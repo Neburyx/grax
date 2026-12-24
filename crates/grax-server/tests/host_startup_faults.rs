@@ -1,6 +1,9 @@
 //! The host entry with output streams that fail or panic. Every scenario runs in a bounded child, as
 //! a contained panic goes through the process panic hook.
 
+#[path = "support/stop.rs"]
+mod stop;
+
 use std::io::{self, Write};
 use std::panic::panic_any;
 use std::path::{Path, PathBuf};
@@ -12,6 +15,7 @@ use std::time::{Duration, Instant};
 use grax_server::{run_host, ExitClass, HostInput};
 use grax_storage::{path_is_claimed_for_test, Database as Storage};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use stop::StopAtListening;
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
 /// The directory the child's runs take as theirs. The parent makes and removes it.
@@ -22,11 +26,15 @@ const TEST_BOUND: Duration = Duration::from_secs(150);
 const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 /// An interruption count no line rides out.
 const ALWAYS: u32 = u32::MAX;
-/// The lines of a clean run of an empty command line: the start, the database, fourteen settings,
-/// the digest and the release.
-const CLEAN_LINES: usize = 18;
-/// The last line is written after the start: it is not one the start depends on.
-const STARTUP_LINES: usize = CLEAN_LINES - 1;
+/// The lines of a clean run of an empty command line: the start, the identity, the database,
+/// fourteen settings, the digest, two addresses, nine shutdown steps, two listeners and the
+/// release.
+const CLEAN_LINES: usize = 32;
+/// What stands for the id of a run in the lines kept here: one run's differs from another's.
+const ID: &str = "00000000000000000000000000000000";
+/// The lines before anything is served. The address lines, which end the start too, are followed by
+/// the shutdown's lines when they fail and have their own test in the host.
+const STARTUP_LINES: usize = CLEAN_LINES - 14;
 /// What a run that acquired the database says after the report of its failure.
 const RELEASED: &str = "engine_identity=rocksdb event=database_close status=released\n";
 
@@ -354,13 +362,27 @@ fn host_taking(
     if database.exists() {
         std::fs::remove_dir_all(database).unwrap();
     }
-    let run = run_host(HostInput::new(
-        arguments.iter().map(Into::into).collect(),
+    let stop = grax_server::HostStop::new();
+    let listen = stop::ANY_PORTS;
+    // The runs count the calls on a stream, and the readiness events arrive when the service's
+    // threads say.
+    let quiet = ["--set", "logging.filter=info,grax_server::readiness=off"];
+    let input = HostInput::new(
+        arguments
+            .iter()
+            .chain(&listen)
+            .chain(&quiet)
+            .map(Into::into)
+            .collect(),
         Vec::new(),
         Some(directory.clone()),
         stream(&[], &released),
-        stream(faults, &seen),
-    ));
+        Box::new(StopAtListening {
+            stream: stream(faults, &seen),
+            stop: stop.clone(),
+        }),
+    );
+    let run = run_host(input.with_stop(stop));
     // With the run still alive, what it created is free to open; the next run deletes it.
     let database = directory.join("grax.db");
     let reopened = database.exists();
@@ -370,8 +392,18 @@ fn host_taking(
     }
     assert_eq!(seen.released.load(Ordering::SeqCst), 1, "error stream");
     assert_eq!(released.released.load(Ordering::SeqCst), 1, "output stream");
-    let lines = seen.lines.lock().unwrap().clone();
+    let mut lines = seen.lines.lock().unwrap().clone();
     assert!(!lines.concat().contains(SECRET), "{lines:?}");
+    for line in &mut lines {
+        if let Some(at) = line.find("run_id=").map(|at| at + "run_id=".len()) {
+            line.replace_range(at..at + ID.len(), ID);
+        }
+        // Each run is given another port.
+        if let Some(at) = line.find("address=127.0.0.1:").map(|at| at + 18) {
+            let digits = line[at..].bytes().take_while(u8::is_ascii_digit).count();
+            line.replace_range(at..at + digits, &"0".repeat(digits));
+        }
+    }
     Outcome {
         class: run.exit_class(),
         lines,
@@ -432,18 +464,25 @@ fn a_startup_line_that_returns_an_error_refuses_the_service() {
                         (released == 1).then_some(RELEASED),
                         "{fault:?} {line}"
                     );
-                    // Each other line takes one write and one flush.
+                    // Each other line takes one write and one flush, and the log, where there is
+                    // one, one flush as it closes.
                     let (writes, flushes) = fault.calls();
                     let others = line + 1 + released;
                     assert_eq!(
                         outcome.calls(),
-                        (others + writes, others + flushes),
+                        (others + writes, others + flushes + released),
                         "{fault:?} {line}"
                     );
+                    // Once the log is installed the report is a required line, with the id.
+                    let run_id = if line > 0 {
+                        format!(" run_id={ID}")
+                    } else {
+                        String::new()
+                    };
                     assert_eq!(
                         outcome.lines[line + 1],
                         format!(
-                            "engine_identity=rocksdb event=failed exit=service_refused detail=logging error={}\n",
+                            "engine_identity=rocksdb{run_id} event=failed exit=service_refused detail=logging error={}\n",
                             fault.kind()
                         )
                     );
@@ -462,7 +501,8 @@ fn interruptions_within_the_bound_are_ridden_out() {
             if cases.take() {
                 let whole = host(&[], &[], false);
                 let refused = host(&["unknown"], &[], false);
-                assert_eq!(whole.calls(), (CLEAN_LINES, CLEAN_LINES));
+                // One flush more than the lines: the log's, as it closes.
+                assert_eq!(whole.calls(), (CLEAN_LINES, CLEAN_LINES + 1));
                 assert_eq!(refused.calls(), (2, 2));
                 keep_lines("whole", &whole.lines);
                 keep_lines("refused", &refused.lines);
@@ -495,12 +535,14 @@ fn interruptions_within_the_bound_are_ridden_out() {
                             if !cases.take() {
                                 continue;
                             }
+                            // A served run's log flushes once more, as it closes.
+                            let logged = usize::from(arguments.is_empty());
                             let outcome = host_taking(at_once, arguments, &[(line, fault)], false);
                             assert_eq!(outcome.class, class, "{fault:?} {line}");
                             assert_eq!(&outcome.lines, lines, "{fault:?} {line}");
                             assert_eq!(
                                 outcome.calls(),
-                                (writes(lines) + extra.0, lines.len() + extra.1),
+                                (writes(lines) + extra.0, lines.len() + extra.1 + logged),
                                 "{fault:?} {line} {at_once}"
                             );
                         }
@@ -523,7 +565,7 @@ fn a_short_write_is_continued() {
             assert_eq!(pieces.class, ExitClass::Clean);
             assert_eq!(pieces.lines, whole);
             let writes = whole.iter().map(|line| self::pieces(line)).sum();
-            assert_eq!(pieces.calls(), (writes, CLEAN_LINES));
+            assert_eq!(pieces.calls(), (writes, CLEAN_LINES + 1));
         }
         // A stream that takes nothing is an error, not a loop.
         if cases.take() {
@@ -556,12 +598,17 @@ fn a_startup_line_that_panics_ends_the_run_as_a_panic() {
                         "{fault:?} {line}"
                     );
                     let report = &outcome.lines[line + 1];
+                    let run_id = if line > 0 {
+                        format!(" run_id={ID}")
+                    } else {
+                        String::new()
+                    };
                     assert!(
-                    report.starts_with(
-                        "engine_identity=rocksdb event=failed exit=task_panicked detail=startup location="
-                    ),
-                    "{report}"
-                );
+                        report.starts_with(&format!(
+                            "engine_identity=rocksdb{run_id} event=failed exit=task_panicked detail=startup location="
+                        )),
+                        "{report}"
+                    );
                     let location = report.rsplit_once("location=").unwrap().1;
                     assert!(location.starts_with("host_startup_faults.rs:"), "{report}");
                 }
@@ -586,9 +633,10 @@ fn a_release_line_that_cannot_be_written_leaves_the_run_clean() {
                 assert_eq!(outcome.lines.len(), CLEAN_LINES, "{fault:?}");
                 let (writes, flushes) = fault.calls();
                 let others = CLEAN_LINES - 1;
+                // The log's flush as it closes is one more.
                 assert_eq!(
                     outcome.calls(),
-                    (others + writes, others + flushes),
+                    (others + writes, others + flushes + 1),
                     "{fault:?}"
                 );
                 assert!(outcome.reopened, "{fault:?}");

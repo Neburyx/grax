@@ -156,6 +156,7 @@ mod tests {
     /// Run with signals and a handle, and see that the run kept no share of the handle.
     fn run(input: HostInput, expected: ExitClass) {
         let stop = HostStop::new();
+        stop.request();
         let run = run_host(input.with_stop(stop.clone()).with_signals());
         assert_eq!(run.exit_class(), expected);
         assert_eq!(stop.shares(), 1, "the signal thread is alive");
@@ -182,7 +183,13 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let error = Captured::default();
-        run(input(Some(root.clone()), &[], &error), ExitClass::Clean);
+        let listen = [
+            "--set",
+            "server.listen=127.0.0.1:0",
+            "--set",
+            "server.grpc_listen=127.0.0.1:0",
+        ];
+        run(input(Some(root.clone()), &listen, &error), ExitClass::Clean);
         std::fs::remove_dir_all(&root).unwrap();
         cleanup.checked_cleanup().unwrap();
     }

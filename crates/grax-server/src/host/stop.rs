@@ -43,19 +43,16 @@ impl HostStop {
     }
 
     /// Wait until a stop has been asked for.
-    #[allow(dead_code)] // the host's wait for a stop is not built yet
     pub(crate) async fn requested(&self) {
         self.reached(1).await;
     }
 
     /// Wait until a stop has been asked for a second time.
-    #[allow(dead_code)] // the host's wait for a stop is not built yet
     pub(crate) async fn repeated(&self) {
         self.reached(2).await;
     }
 
     /// True for one caller, once a stop has been asked for a second time: the one to report it.
-    #[allow(dead_code)] // the host's wait for a stop is not built yet
     pub(crate) fn claim_repeat_notice(&self) -> bool {
         self.is_repeated() && !self.0.repeat_claimed.swap(true, Ordering::SeqCst)
     }

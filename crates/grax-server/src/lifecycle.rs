@@ -118,6 +118,10 @@ pub(crate) struct WorkRegistration {
 
 impl WorkRegistration {
     pub(crate) fn with_query(mut self, query: crate::query_registry::QueryRegistration) -> Self {
+        // A reader runs on a read snapshot and cannot write.
+        if self.lease.kind.class() == WorkClass::Reader {
+            query.mark_read_only();
+        }
         self.query = Some(query);
         self
     }
@@ -341,7 +345,6 @@ fn class_count(data: &LifecycleData, class: WorkClass) -> usize {
 struct WorkLease {
     lifecycle: Weak<LifecycleInner>,
     id: WorkId,
-    #[cfg(test)] // read only by the test-only `WorkRegistration::class` probe
     kind: WorkKind,
     cancellation: CancellationToken,
 }
@@ -498,7 +501,6 @@ impl Lifecycle {
             lease: Arc::new(WorkLease {
                 lifecycle: Arc::downgrade(&self.inner),
                 id,
-                #[cfg(test)]
                 kind,
                 cancellation,
             }),

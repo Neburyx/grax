@@ -13,8 +13,20 @@ use crate::ServerConfig;
 
 const HANDLE_BYTES: usize = 16;
 const HANDLE_GENERATION_ATTEMPTS: usize = 8;
-const TERMINAL_RETENTION: Duration = Duration::from_secs(30);
+/// How much longer than the longest possible query deadline a finished query's handle is remembered,
+/// so a client resending a request whose response it never saw is refused rather than run again.
+const RETENTION_MARGIN: Duration = Duration::from_secs(60);
+/// The shortest deadline the retention is computed from. A client waits by the deadline it asked
+/// for, not the one the server cut it to, so a server configured with 60 s would otherwise forget a
+/// handle after 120 s while the page still waits up to 305 s before resending.
+const MIN_CLIENT_WAIT: Duration = Duration::from_secs(300);
 const INVALID_REGISTRY_CAPACITY: &str = "query registry capacity overflow";
+
+fn terminal_retention(max_query_deadline: Duration) -> Duration {
+    max_query_deadline
+        .max(MIN_CLIENT_WAIT)
+        .saturating_add(RETENTION_MARGIN)
+}
 
 type FillRandom = dyn Fn(&mut [u8; HANDLE_BYTES]) -> Result<(), ()> + Send + Sync;
 
@@ -110,6 +122,12 @@ impl QueryRegistration {
             return RetireQueryResult::Stale;
         };
         QueryRegistry { inner }.retire_identity(&self.lease.handle, self.lease.generation)
+    }
+
+    /// Record that this query runs on a path that cannot write. Without this call it is assumed
+    /// that it could, and its handle is kept longer when the retained tier is full.
+    pub(crate) fn mark_read_only(&self) {
+        self.lease.terminal.mark_read_only();
     }
 
     /// Claim this query's one terminal. See [`QueryTerminalAuthority`] for the claim-before-signal
@@ -310,6 +328,8 @@ struct QueryTerminalState {
     /// `AdmissionClosed`-class registration failure (pre-registration) both surface through the same
     /// outer `ServerQueryError::Write` wrapper.
     admitted: bool,
+    /// Set once the query is known to run on a path that cannot write.
+    read_only: bool,
     /// The query's already-computed deadline policy, snapshotted at the same admission instant as
     /// `admitted` (S3a-c Story 15's first production reader of `NormalizedQueryDeadline`).
     effective_deadline: Option<NormalizedQueryDeadline>,
@@ -322,6 +342,7 @@ impl QueryTerminalAuthority {
                 winner: None,
                 control_closed: false,
                 admitted: false,
+                read_only: false,
                 effective_deadline: None,
             })),
             cause_claimed: Arc::new(Notify::new()),
@@ -398,6 +419,21 @@ impl QueryTerminalAuthority {
         state.effective_deadline = effective_deadline;
     }
 
+    fn mark_read_only(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .read_only = true;
+    }
+
+    fn may_write(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .read_only
+    }
+
     fn was_admitted(&self) -> bool {
         self.state
             .lock()
@@ -427,8 +463,23 @@ struct SystemClock;
 
 impl RegistryClock for SystemClock {
     fn now(&self) -> Instant {
-        Instant::now()
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + SYSTEM_CLOCK_SKEW.get();
+        now
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYSTEM_CLOCK_SKEW: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Move the system clock forward, as seen by the calling thread only, so a test can age a real
+/// service's retained handles without waiting.
+#[cfg(test)]
+pub(crate) fn advance_system_clock_for_test(by: Duration) {
+    SYSTEM_CLOCK_SKEW.set(SYSTEM_CLOCK_SKEW.get() + by);
 }
 
 #[derive(Clone)]
@@ -450,7 +501,7 @@ struct RegistryInner {
     /// previously conflated (`total_capacity = active_capacity * 2`), which let a completed-query cache
     /// filling up at a modest sustained rate (~34/s at the old defaults) refuse *new* admissions with a
     /// misleading `Busy`/"database is busy" error even though nothing was actually busy (`active == 0`).
-    /// Exceeding this capacity now evicts the oldest retained entry rather than refusing the new
+    /// Exceeding this capacity now evicts a retained entry rather than refusing the new
     /// registration (see `enforce_retained_capacity`): idempotency for a retry is already a best-effort
     /// guarantee bounded by `retention`, so bounding it additionally by load, rather than only by the
     /// clock, is a graceful narrowing of an already-advertised window, not a new weaker contract.
@@ -465,10 +516,10 @@ struct RegistryState {
     /// lock) so `ensure_capacity` is `O(1)` rather than an `O(n)` scan-and-count on every registration.
     active_count: usize,
     retained_count: usize,
-    /// `retire_seq -> handle`, insertion order = retirement order. The oldest (smallest) key is the
-    /// next eviction candidate under retained-capacity pressure — `O(log n)` peek (`iter().next()`)
-    /// + `O(log n)` remove, never a scan of the whole entry map.
-    capacity_order: BTreeMap<u64, WireQueryHandle>,
+    /// `(may_write, retire_seq) -> handle`. The smallest key is the next eviction candidate under
+    /// retained-capacity pressure: every query that could not have written (`false`) sorts before
+    /// every one that could, oldest first within each. `O(log n)` peek and remove, never a scan.
+    capacity_order: BTreeMap<(bool, u64), WireQueryHandle>,
     /// `(evict_at, retire_seq) -> handle` for entries with a real TTL (`evict_at: Some`) — ordered by
     /// actual deadline, NOT by retirement order, so a test/administrative early-expiry that jumps one
     /// entry ahead of an earlier-retired one (see `expire_retained`) is still found in `O(log n)`
@@ -483,15 +534,17 @@ struct RegistryState {
 struct RegistryEntry {
     generation: u64,
     owner: QueryOwner,
-    cancellation: CancellationToken,
     terminal: QueryTerminalAuthority,
     state: EntryState,
 }
 
 #[allow(dead_code)]
 enum EntryState {
+    /// The token lives here so it is freed when the query finishes: only a running query can be
+    /// cancelled, and a full retained tier would otherwise hold 100,000 of them.
     Active {
         cancel_requested: bool,
+        cancellation: CancellationToken,
     },
     /// `retire_seq` is this entry's key in `RegistryState::capacity_order` (and, when `evict_at` is
     /// `Some`, the second component of its key in `ttl_order`) — stored here so any removal or
@@ -521,7 +574,7 @@ impl QueryRegistry {
         Ok(Self::new(
             active_capacity,
             config.max_retained_queries,
-            TERMINAL_RETENTION,
+            terminal_retention(config.max_query_deadline),
             Arc::new(SystemClock),
             QueryHandleSource::system(),
         ))
@@ -532,7 +585,7 @@ impl QueryRegistry {
         Self::new(
             active_capacity,
             retained_capacity,
-            TERMINAL_RETENTION,
+            terminal_retention(ServerConfig::default().max_query_deadline),
             Arc::new(SystemClock),
             QueryHandleSource::system(),
         )
@@ -607,14 +660,18 @@ impl QueryRegistry {
             if entry.owner != owner {
                 return Err(QueryRegistryError::NotControllable);
             }
-            let EntryState::Active { cancel_requested } = &mut entry.state else {
+            let EntryState::Active {
+                cancel_requested,
+                cancellation,
+            } = &mut entry.state
+            else {
                 return Err(QueryRegistryError::NotControllable);
             };
             if *cancel_requested {
                 return Ok(CancelQueryResult::AlreadyRequested);
             }
             *cancel_requested = true;
-            (entry.cancellation.clone(), entry.terminal.clone())
+            (cancellation.clone(), entry.terminal.clone())
         };
         match terminal.claim_cause_and_cancel(
             QueryTerminalOutcome::Reason(WireTerminalReason::Cancelled),
@@ -635,14 +692,15 @@ impl QueryRegistry {
     fn retire_identity(&self, handle: &WireQueryHandle, generation: u64) -> RetireQueryResult {
         let mut state = self.lock_state();
         let now = self.inner.clock.now();
-        {
+        let may_write = {
             let Some(entry) = state.entries.get(handle) else {
                 return RetireQueryResult::Stale;
             };
             if entry.generation != generation || !matches!(entry.state, EntryState::Active { .. }) {
                 return RetireQueryResult::Stale;
             }
-        }
+            entry.terminal.may_write()
+        };
         let evict_at = now.checked_add(self.inner.retention);
         let retire_seq = state.next_retire_seq;
         state.next_retire_seq += 1;
@@ -656,11 +714,18 @@ impl QueryRegistry {
         };
         state.active_count -= 1;
         state.retained_count += 1;
-        state.capacity_order.insert(retire_seq, handle.clone());
+        state
+            .capacity_order
+            .insert((may_write, retire_seq), handle.clone());
         if let Some(deadline) = evict_at {
             state
                 .ttl_order
                 .insert((deadline, retire_seq), handle.clone());
+        }
+        // Expired entries go before live ones are weighed: eviction order alone would keep an
+        // expired write and drop the read that has just finished.
+        if state.retained_count > self.inner.retained_capacity {
+            self.evict_expired(&mut state, now);
         }
         self.enforce_retained_capacity(&mut state);
         RetireQueryResult::Retired
@@ -680,16 +745,18 @@ impl QueryRegistry {
                 state.ttl_order.remove(&(deadline, retire_seq));
             }
         }
-        state.capacity_order.remove(&retire_seq);
+        // `retire_seq` is unique, so at most one of these two keys exists.
+        state.capacity_order.remove(&(false, retire_seq));
+        state.capacity_order.remove(&(true, retire_seq));
         state.retained_count -= 1;
     }
 
-    /// Evict the oldest retained entries (smallest `retire_seq`, i.e. earliest retirement) until
-    /// `retained_count` is back within `retained_capacity`. Called right after a retirement —
+    /// Evict retained entries in `capacity_order` (queries that could not have written first, then
+    /// the rest, oldest first) until `retained_count` is back within `retained_capacity`. Called right after a retirement —
     /// `register` never blocks on this bound, only `ensure_capacity`'s `active_capacity` check does.
     fn enforce_retained_capacity(&self, state: &mut RegistryState) {
         while state.retained_count > self.inner.retained_capacity {
-            let Some((&retire_seq, handle)) = state.capacity_order.iter().next() else {
+            let Some((&(_, retire_seq), handle)) = state.capacity_order.iter().next() else {
                 break; // Defensive: retained_count and capacity_order are kept in lockstep elsewhere.
             };
             let handle = handle.clone();
@@ -725,10 +792,10 @@ impl QueryRegistry {
             RegistryEntry {
                 generation,
                 owner,
-                cancellation,
                 terminal,
                 state: EntryState::Active {
                     cancel_requested: false,
+                    cancellation,
                 },
             },
         );
@@ -753,8 +820,8 @@ impl QueryRegistry {
     /// under `expire_retained`'s test-only out-of-order early expiry, because `ttl_order` is keyed by
     /// the actual deadline value, not by retirement order.
     ///
-    /// Worst case: a registration arriving after `retention` (30s) of total inactivity following a
-    /// busy period can synchronously drain up to `retained_capacity` (100,000 by default) expired
+    /// Worst case: a registration (or a retirement that overflows the tier) arriving after
+    /// `retention` of inactivity following a busy period can synchronously drain up to `retained_capacity` (100,000 by default) expired
     /// entries here, under this call's mutex hold. Bounded — it can never exceed `retained_capacity`,
     /// since `enforce_retained_capacity` never lets `retained_count` exceed it — but real, and worth
     /// profiling if p99 registration latency after an idle period ever matters operationally.
@@ -803,8 +870,7 @@ impl QueryRegistry {
 
     /// Force one retained entry's deadline to `now`, out of band from its real retirement order —
     /// used to prove `evict_expired` finds an early-forced expiry via `ttl_order`'s deadline
-    /// ordering even when an earlier-retired (smaller `retire_seq`) entry is still in front of it in
-    /// `capacity_order`. Must move the entry's `ttl_order` key (`(deadline, retire_seq) -> handle`),
+    /// ordering even when an earlier-retired (smaller `retire_seq`) entry is still retained. Must move the entry's `ttl_order` key (`(deadline, retire_seq) -> handle`),
     /// not just mutate the stored `evict_at` field, or the index would point at a deadline the entry
     /// no longer has and `evict_expired` would never find it.
     #[cfg(test)]
@@ -898,10 +964,10 @@ impl QueryRegistry {
             let Some(entry) = state.entries.get(handle.as_wire()) else {
                 return Err(QueryRegistryError::NotControllable);
             };
-            if !matches!(entry.state, EntryState::Active { .. }) {
+            let EntryState::Active { cancellation, .. } = &entry.state else {
                 return Err(QueryRegistryError::NotControllable);
-            }
-            (entry.cancellation.clone(), entry.terminal.clone())
+            };
+            (cancellation.clone(), entry.terminal.clone())
         };
         Ok(terminal.claim_cause_and_cancel(
             QueryTerminalOutcome::Reason(WireTerminalReason::AdministrativeTermination),
@@ -1799,5 +1865,130 @@ mod tests {
         assert_eq!(registry.state(&later.handle()), QueryEntryState::Active);
         assert!(!later_token.is_cancelled());
         assert_eq!(transitions.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn query_registry_retention_follows_the_query_deadline_with_a_floor() {
+        for (max_deadline, still_held_at, forgotten_at) in
+            [(300, 305, 360), (60, 305, 360), (900, 955, 960)]
+        {
+            let registry = QueryRegistry::for_service(&ServerConfig {
+                max_query_deadline: Duration::from_secs(max_deadline),
+                ..ServerConfig::default()
+            })
+            .unwrap();
+            let owner = QueryOwner::LOOPBACK_ANONYMOUS;
+            let resend = || {
+                registry
+                    .register(handle(1), owner, CancellationToken::new())
+                    .map(drop)
+            };
+            let first = registry
+                .register(handle(1), owner, CancellationToken::new())
+                .unwrap();
+            // A long run: the window counts from the finish, not from the registration.
+            advance_system_clock_for_test(Duration::from_secs(400));
+            assert_eq!(registry.retire(&first), RetireQueryResult::Retired);
+
+            advance_system_clock_for_test(Duration::from_secs(still_held_at));
+            assert_eq!(
+                resend(),
+                Err(QueryRegistryError::Collision),
+                "max deadline {max_deadline}s: refused {still_held_at}s after finishing"
+            );
+            advance_system_clock_for_test(Duration::from_secs(forgotten_at - still_held_at));
+            assert_eq!(
+                resend(),
+                Ok(()),
+                "max deadline {max_deadline}s: forgotten {forgotten_at}s after finishing"
+            );
+        }
+    }
+
+    #[test]
+    fn query_registry_full_retained_tier_evicts_reads_before_writes() {
+        let clock = ManualClock::new();
+        let registry = registry(
+            2,
+            3,
+            Duration::from_secs(360),
+            &clock,
+            QueryHandleSource::system(),
+        );
+        let finish = |value: u8, read_only: bool| {
+            let registration = registry
+                .register(
+                    handle(value),
+                    QueryOwner::LOOPBACK_ANONYMOUS,
+                    CancellationToken::new(),
+                )
+                .unwrap();
+            if read_only {
+                registration.mark_read_only();
+            }
+            assert_eq!(registry.retire(&registration), RetireQueryResult::Retired);
+        };
+        let held = |values: &[u8]| {
+            let state = registry.lock_state();
+            assert_eq!(state.retained_count, values.len());
+            assert_eq!(state.entries.len(), values.len());
+            assert_eq!(state.capacity_order.len(), values.len());
+            assert_eq!(state.ttl_order.len(), values.len());
+            for &value in values {
+                assert!(
+                    state.entries.contains_key(handle(value).as_wire()),
+                    "handle {value} should be retained"
+                );
+            }
+        };
+
+        finish(1, false);
+        for read in 10..30 {
+            finish(read, true);
+        }
+        held(&[1, 28, 29]);
+        finish(2, false);
+        finish(3, false);
+        held(&[1, 2, 3]);
+        // Only writes are left, so a new read is the one to go, and then the oldest write.
+        finish(30, true);
+        held(&[1, 2, 3]);
+        finish(4, false);
+        held(&[2, 3, 4]);
+
+        clock.advance(Duration::from_secs(360));
+        finish(5, true);
+        held(&[5]);
+    }
+
+    #[test]
+    fn query_registry_expired_write_does_not_displace_a_newly_finished_read() {
+        let clock = ManualClock::new();
+        let registry = registry(
+            2,
+            1,
+            Duration::from_secs(360),
+            &clock,
+            QueryHandleSource::system(),
+        );
+        let register = |value: u8| {
+            registry.register(
+                handle(value),
+                QueryOwner::LOOPBACK_ANONYMOUS,
+                CancellationToken::new(),
+            )
+        };
+        let write = register(1).unwrap();
+        assert_eq!(registry.retire(&write), RetireQueryResult::Retired);
+
+        clock.advance(Duration::from_secs(359));
+        let read = register(2).unwrap();
+        read.mark_read_only();
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(registry.retire(&read), RetireQueryResult::Retired);
+
+        assert_eq!(registry.state(&handle(2)), QueryEntryState::Retained);
+        assert_eq!(registry.state(&handle(1)), QueryEntryState::Absent);
+        assert_eq!(register(2).map(drop), Err(QueryRegistryError::Collision));
     }
 }

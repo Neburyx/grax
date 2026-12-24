@@ -117,13 +117,15 @@ pub struct ServerConfig {
     /// **Validated**: non-zero and no larger than `max_write_queue_depth`.
     pub max_write_batch_size: usize,
     /// The bound on the query registry's **retained** tier: the time-windowed idempotency cache of
-    /// already-terminal queries (kept for `TERMINAL_RETENTION` = 30s so a client's retry with the same
-    /// handle is recognized rather than re-executed), as distinct from `max_inflight_reads` +
-    /// `max_write_queue_depth`, which bound *concurrent in-flight* queries — a completely different
+    /// already-terminal queries (kept from the moment each finishes for the larger of
+    /// `max_query_deadline` and 300s, plus 60s: 360s by default. A client waits by the deadline it
+    /// asked for, even where the server cut it shorter, and its retry with the same handle must be
+    /// refused rather than re-executed), as distinct from
+    /// `max_inflight_reads` + `max_write_queue_depth`, which bound *concurrent in-flight* queries — a completely different
     /// quantity (this one is an arrival-rate-times-retention-duration size, not a concurrency size).
-    /// Exceeding this evicts the oldest retained entry rather than refusing a new registration: a
-    /// brand-new query must never be refused merely because the cache of already-completed queries is
-    /// full (see `crate::query_registry::RegistryInner::retained_capacity`'s doc comment for the
+    /// Exceeding this evicts a retained entry rather than refusing a new registration (queries that
+    /// could not have written go first, oldest first, then the rest): a brand-new query must never be
+    /// refused merely because the cache of already-completed queries is full (see `crate::query_registry::RegistryInner::retained_capacity`'s doc comment for the
     /// defect this fixes). No validation floor: `0` is a legitimate, if extreme, "never retain"
     /// configuration — it neither deadlocks nor panics anything, unlike the zero-checked fields above.
     pub max_retained_queries: usize,
@@ -164,16 +166,11 @@ impl Default for ServerConfig {
             // reduction is already captured by a batch this size, and the worst-case added
             // latency at this cap stays in the tens of milliseconds, not seconds.
             max_write_batch_size: 32,
-            // 100_000 entries at ~30s TERMINAL_RETENTION supports >3,000 sustained query
-            // completions/sec before the retained tier's own capacity (not the clock) starts
-            // narrowing the effective idempotency window -- two orders of magnitude above the
-            // ~34/s ceiling the previous `active_capacity * 2` derivation silently imposed. Not
-            // measured against actual `RegistryEntry` size (each entry carries several owned
-            // `String`/`Arc`-backed fields plus its two `BTreeMap` index-node shares, so real
-            // per-entry cost is plausibly higher than a bare scalar count would suggest) -- but
-            // eviction, not refusal, is the overflow behavior regardless of where the true memory
-            // cost lands, so an imprecise estimate here does not risk availability the way the old
-            // `active_capacity * 2` derivation did.
+            // 100_000 entries over the default 360s retention is reached at about 278 query
+            // completions/sec, sustained. Above that rate the retained tier's own capacity (not the
+            // clock) narrows the idempotency window: reads lose it first, and writes only once
+            // writes alone exceed the same rate. Overflow evicts and never refuses a new query. A full
+            // tier costs roughly 75 MB.
             max_retained_queries: 100_000,
             batch_channel_capacity: 8,
             max_batch_bytes: 1 * 1024 * 1024,

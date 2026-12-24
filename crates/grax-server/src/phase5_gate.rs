@@ -3840,6 +3840,11 @@ async fn grpc_response_batch_reservation_lifetime() {
 
     // Dropping the stream releases the retained batch (and the handle lease) back to baseline.
     drop(stream);
+    // The producer holds its database share until just before it returns its permit.
+    assert!(
+        wait_until(|| svc.active_reads() == 0),
+        "dropping the stream ends the producer"
+    );
     assert!(
         wait_until(|| svc
             .governor()
@@ -3908,6 +3913,11 @@ async fn grpc_single_oversize_value_returns_response_buffer_overflow() {
     );
     assert!(stream.next().await.is_none(), "the errored stream ends");
 
+    // The producer holds its database share until just before it returns its permit.
+    assert!(
+        wait_until(|| svc.active_reads() == 0),
+        "the abandoned read ends its producer"
+    );
     drop(svc);
 }
 

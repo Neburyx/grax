@@ -2227,7 +2227,7 @@ mod phase5_tests {
             (
                 active_capacity,
                 retained_capacity,
-                std::time::Duration::from_secs(30)
+                std::time::Duration::from_secs(360)
             )
         );
         assert_eq!(service.shutdown(), ShutdownResult::Stopped);

@@ -152,6 +152,8 @@ pub enum Leg {
     BenchUnit,
     /// `grax-traverse` with its `control-test` feature on, so its gated code is linted.
     ControlTest,
+    /// `grax-storage` and `graxbench` with their `edge-id-skip` feature on, likewise.
+    EdgeIdSkip,
 }
 
 pub fn clippy_args(leg: Leg, selection: &Selection) -> Vec<String> {
@@ -202,6 +204,22 @@ pub fn clippy_args(leg: Leg, selection: &Selection) -> Vec<String> {
                 "--all-targets",
                 "--features",
                 "control-test",
+            ],
+        ),
+        Leg::EdgeIdSkip => push(
+            &mut args,
+            &[
+                "-p",
+                "grax-storage",
+                "-p",
+                "graxbench",
+                "--lib",
+                "--bin",
+                "paired-driver",
+                "--features",
+                "grax-storage/edge-id-skip,graxbench/edge-id-skip",
+                "--profile",
+                "test",
             ],
         ),
     }
@@ -376,6 +394,11 @@ mod tests {
         expect(
             Leg::ControlTest,
             "-p grax-traverse --all-targets --features control-test",
+        );
+        expect(
+            Leg::EdgeIdSkip,
+            "-p grax-storage -p graxbench --lib --bin paired-driver --features \
+             grax-storage/edge-id-skip,graxbench/edge-id-skip --profile test",
         );
     }
 

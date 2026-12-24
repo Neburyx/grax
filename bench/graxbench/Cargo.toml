@@ -4,6 +4,10 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+[features]
+# Test-only, and off by default: see the feature of the same name in grax-storage.
+edge-id-skip = ["grax-storage/edge-id-skip"]
+
 [dependencies]
 grax = { path = "../../crates/grax", default-features = false }
 grax-core = { workspace = true }

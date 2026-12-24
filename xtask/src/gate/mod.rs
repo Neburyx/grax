@@ -68,6 +68,8 @@ pub enum Action {
     Clippy(Leg),
     /// One nextest leg.
     Runtime(RuntimeLeg),
+    /// The product packages resolve no `edge-id-skip`, then its own test runs.
+    EdgeIdSkip,
     /// `cargo test --doc`, one library package per invocation.
     Doctests,
     /// `coverage-produce` in process; both A6 and A5 must be `pass`.
@@ -117,6 +119,7 @@ pub fn stages(release: bool) -> Vec<Stage> {
         clippy("clippy-bench", Leg::Bench),
         clippy("clippy-bench-unit", Leg::BenchUnit),
         clippy("clippy-control-test", Leg::ControlTest),
+        clippy("clippy-edge-id-skip", Leg::EdgeIdSkip),
         Stage {
             name: "feature-policy",
             action: Action::FeaturePolicy,
@@ -159,6 +162,10 @@ pub fn stages(release: bool) -> Vec<Stage> {
         Stage {
             name: "runtime-control-test",
             action: Action::Runtime(RuntimeLeg::ControlTest),
+        },
+        Stage {
+            name: "runtime-edge-id-skip",
+            action: Action::EdgeIdSkip,
         },
         Stage {
             name: "doctests",
@@ -319,6 +326,20 @@ fn control_test_selection(selection: &Selection) -> Result<(), String> {
         extra.len()
     );
     Ok(())
+}
+
+/// Stops at the first failure.
+fn edge_id_skip() -> bool {
+    let absent = crate::feature_policy::edge_id_skip_violations();
+    for violation in &absent {
+        eprintln!("gate: {violation}");
+    }
+    absent.is_empty()
+        && runtime::edge_id_skip_runs().iter().all(|args| {
+            let mut cargo = cargo();
+            cargo.args(args);
+            succeeds(cargo, &format!("cargo {}", args.join(" ")))
+        })
 }
 
 /// Runs `command` to completion with inherited output; a spawn failure is reported and fails.
@@ -499,6 +520,7 @@ impl Runner for SystemRunner {
             Action::WireContract => crate::wire_contract::run(),
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
             Action::Runtime(leg) => runtime_leg(*leg),
+            Action::EdgeIdSkip => edge_id_skip(),
             Action::Doctests => reported(doctests()),
             Action::Coverage => reported(coverage()),
         }
@@ -621,6 +643,7 @@ mod tests {
                 "clippy-bench",
                 "clippy-bench-unit",
                 "clippy-control-test",
+                "clippy-edge-id-skip",
                 "feature-policy",
                 "wire-contract",
                 "wire-corpus-clean",
@@ -629,6 +652,7 @@ mod tests {
                 "runtime-bench",
                 "runtime-query",
                 "runtime-control-test",
+                "runtime-edge-id-skip",
                 "doctests",
                 "coverage"
             ]

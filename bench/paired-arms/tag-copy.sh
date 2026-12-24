@@ -39,5 +39,11 @@ for file in "${shared[@]}"; do
     cp "$bench/$file" "$tree/bench/$file"
 done
 cp "$arms/arm_tag.rs" "$tree/bench/paired-arms/arm.rs"
+cp "$arms/survivor_arm.rs" "$tree/bench/paired-arms/survivor_arm.rs"
+# The one change to the tag's own sources: the test-only call that skips edge ids. A tree that
+# already has it is left as it is.
+change=$arms/survivor_tag.patch
+patch -d "$tree" -p1 -R -f -s --dry-run <"$change" >/dev/null 2>&1 || patch -d "$tree" -p1 -f -s <"$change"
+echo "tag-patch $("${hash[@]}" <"$change" | cut -d' ' -f1)"
 
 driver_source "$tree/bench"

@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use grax::log::{BoundedLogController, BoundedLogJoinError, BoundedLogStartError, LogConfig};
 use grax::Database;
@@ -34,6 +35,8 @@ use grax_storage::{IndexState, JobKind, StorageError};
 
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
+use crate::host_log::{HostLog, HostedLogs};
+use crate::hosted::{DurableWork, HostedOptions, Release};
 use crate::lifecycle::{
     AdmissionError, Lifecycle, LifecycleState, ShutdownActionError, ShutdownActions,
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
@@ -53,7 +56,7 @@ use crate::resolver::ResolvedStatementOutcome;
 use crate::writer::WriterHook;
 #[cfg(test)]
 use crate::writer::WriterJoinError;
-use crate::writer::WriterLane;
+use crate::writer::{WriteRecord, WriterLane};
 use crate::{ServerConfig, ServerReadError, ServerReadHandle, ServerWriteError};
 
 /// The transport-neutral public view of the service's one shared lifecycle (Phase 5 Slice 20.2-S3g).
@@ -534,6 +537,8 @@ pub struct ExecutionService {
     /// or worker; the slot-8 action is the production authority, never the field's own `Drop`.
     /// Held for ownership, not read directly (hence the leading underscore).
     _log_controller: Arc<Mutex<BoundedLogController>>,
+    /// For a hosted service, what closes that controller and the host's log at shutdown.
+    hosted_logs: Option<Arc<HostedLogs>>,
     /// The service's one explicit shutdown owner (Phase 5 Slice 20.2-S3a): the S2 coordinator that
     /// drives the real, now-complete nine-step D7 shutdown (Phase 5 Slice 20.2-S3s) — every action slot
     /// has landed, live or deliberately permanent-no-op. [`ExecutionService::shutdown`] (Phase 5 Slice
@@ -557,6 +562,8 @@ pub struct ExecutionService {
     /// `signal_stop()` call from that action publishes to the same receivers this field's
     /// `subscribe()` hands out.
     listener_control: StopListeners,
+    /// Set for a hosted service; read through [`ExecutionService::hosted_options`].
+    hosted: Option<HostedOptions>,
 }
 
 /// The **process-global** monotonic request-id counter (Phase 5 Slice 16a). Deliberately a single
@@ -622,8 +629,10 @@ impl ExecutionService {
     /// `ServerReadHandle`) to drop; a completed producer task alone does not release the registration
     /// while any such owner remains live. The existing S2 core publishes `Stopping` only after this
     /// action returns, so a live Reader registration keeps the service `Draining`. This closure adds
-    /// no domain-error branch, callback, I/O, or second cancellation authority, so it always returns
-    /// `Ok(())`.
+    /// no callback, I/O, or second cancellation authority, and for a service started with
+    /// [`ExecutionService::start`] it always returns `Ok(())`. A hosted service instead gives up at
+    /// its `reader_drain` deadline and records the step as timed out, with the readers still
+    /// registered.
     ///
     /// Slot 7 (`JoinWriter`, Phase 5 Slice 20.2-S3p) is the fourth live blocking action, after the
     /// slot-4 writer-work drain, slot-5 scheduler stop, and slot-6 reader drain: it owns `writer_lane`, a
@@ -654,7 +663,10 @@ impl ExecutionService {
     /// `Arc<ActiveServiceGuard>` and clears the underlying claim, all while this service, its read
     /// executor, and their introspection remain fully allocated and readable. This is infallible
     /// (dropping an `Option::take()`'d value has no error case) and idempotent (a repeat release finds
-    /// an already-empty cell and does nothing), so this closure always returns `Ok(())`.
+    /// an already-empty cell and does nothing), so for a service started with
+    /// [`ExecutionService::start`] this closure always returns `Ok(())`. A hosted service instead
+    /// closes the database (`Release`), which can fail the step and keep what it did not close; it
+    /// can reach this slot with readers still registered.
     ///
     /// This is the complete, final nine-slot production D7 table (Phase 5 Slice 20.2-S3s): every slot
     /// action is implemented, so nothing here remains a staged placeholder — the two
@@ -680,25 +692,67 @@ impl ExecutionService {
         service_db_cell: DatabaseCell,
         service_guard: ActiveServiceGuardCell,
         read_guard: ActiveServiceGuardCell,
+        write_record: Option<Arc<WriteRecord>>,
+        hosted: Option<HostedOptions>,
+        hosted_logs: Option<Arc<HostedLogs>>,
     ) -> ShutdownCoordinator {
+        let reader_drain = hosted.map(|options| options.deadlines.reader_drain);
+        // A hosted service keeps track of what must finish before anything is closed; its steps
+        // run whatever an earlier step left unfinished.
+        let durable = write_record.clone().map(|record| {
+            Arc::new(DurableWork::new(
+                lifecycle.clone(),
+                service_db_cell.clone(),
+                service_guard.clone(),
+                writer_lane.clone(),
+                record,
+            ))
+        });
+        let (commits, scheduler, readers) = (durable.clone(), durable.clone(), durable.clone());
+        let (writer, log) = (durable.clone(), durable.clone());
+        // A hosted service closes the database; an embedded one only lets go of its own shares.
+        let release = durable.clone().zip(hosted).map(|(durable, options)| {
+            Arc::new(Release::new(
+                durable,
+                read_db_cell.clone(),
+                read_guard.clone(),
+                options.close_limits,
+            ))
+        });
+        let close = release.clone();
+        let close_logs = hosted_logs.clone();
+        let scheduler_db = durable.is_none().then_some(scheduler_db);
+        let close_admission_lifecycle = lifecycle.clone();
+        let close_admission_record = write_record.clone();
         let finish_commits_lifecycle = lifecycle.clone();
         let drain_readers_lifecycle = lifecycle.clone();
+        #[cfg(test)]
+        let deadline_lifecycle = lifecycle.clone();
         let shutdown_actions = ShutdownActions::new(
             Box::new(move || match listener_control.signal_stop() {
                 Ok(SignalStopOutcome::Signalled | SignalStopOutcome::AlreadyStopped) => Ok(()),
                 Err(error) => Err(ShutdownActionError::new(error.to_string())),
             }), // StopListeners
-            // CloseAdmission is deliberately a permanent no-op: `run_shutdown` publishes `Draining`
-            // under the lifecycle admission lock before invoking this action, and `register_work` uses
-            // that same state/lock as the sole D5 fence. Do not add a second admission authority here.
-            Box::new(|| Ok(())), // CloseAdmission
+            // CloseAdmission closes nothing itself: `run_shutdown` publishes `Draining` under the
+            // lifecycle admission lock before invoking this action, and `register_work` uses that
+            // same state/lock as the sole D5 fence. Do not add a second admission authority here. A
+            // hosted service turns its write record on, which needs the seal.
+            Box::new(move || {
+                if let Some(record) = &close_admission_record {
+                    record.turn_on_if_sealed(&close_admission_lifecycle);
+                }
+                Ok(())
+            }), // CloseAdmission
             // CancelWork is deliberately a permanent no-op: `run_shutdown` calls `cancel_registered_work`
             // before invoking this action; it snapshots every registered work entry's `CancellationToken`
             // under the lifecycle state lock, then cancels each outside the lock with per-token panic
             // isolation. Do not add a second cancellation authority here.
             Box::new(|| Ok(())), // CancelWork
             Box::new(move || {
-                finish_commits_lifecycle.wait_for_class_drained(WorkClass::Writer);
+                match &commits {
+                    Some(durable) => durable.drain_commits(),
+                    None => finish_commits_lifecycle.wait_for_class_drained(WorkClass::Writer),
+                }
                 Ok(())
             }), // FinishCommits
             // StopScheduler (Phase 5 Slice 20.2-S3o): request shutdown, THEN block on the true `join`
@@ -708,14 +762,36 @@ impl ExecutionService {
             // the join result): `run_action` remains the sole panic boundary and `run_shutdown` remains
             // the sole failure/barrier authority.
             Box::new(move || {
-                scheduler_db.begin_shutdown();
-                scheduler_db
-                    .join()
+                if let Some(durable) = &scheduler {
+                    return durable.join_scheduler().map_err(ShutdownActionError::new);
+                }
+                let Some(db) = &scheduler_db else {
+                    return Ok(());
+                };
+                db.begin_shutdown();
+                db.join()
                     .map_err(|error| ShutdownActionError::new(error.to_string()))
             }), // StopScheduler
+            // A hosted service gives up on a reader at its deadline; the reader keeps its own shares
+            // of the database. Commits, above, are never given up on.
             Box::new(move || {
-                drain_readers_lifecycle.wait_for_class_drained(WorkClass::Reader);
-                Ok(())
+                if let Some(durable) = &readers {
+                    let _ = durable.join_scheduler();
+                }
+                let Some(limit) = reader_drain else {
+                    drain_readers_lifecycle.wait_for_class_drained(WorkClass::Reader);
+                    return Ok(());
+                };
+                #[cfg(test)]
+                deadline_lifecycle
+                    .emit_event(crate::lifecycle::TestEvent::ReaderDrainBounded(limit));
+                let deadline = Instant::now() + limit;
+                if drain_readers_lifecycle.wait_for_class_drained_until(WorkClass::Reader, deadline)
+                {
+                    Ok(())
+                } else {
+                    Err(ShutdownActionError::timed_out())
+                }
             }), // DrainReaders
             // JoinWriter (Phase 5 Slice 20.2-S3p): explicitly close the dedicated writer-lane clone's
             // submission sender and join its real `grax-writer` OS thread. `writer_lane` is a cheap
@@ -724,10 +800,11 @@ impl ExecutionService {
             // panic surfaces as the writer-local `WriterJoinError`, whose display text becomes this
             // barrier's typed `ShutdownActionError` (mirroring slot 5's adapter boundary) rather than
             // being silently swallowed.
-            Box::new(move || {
-                writer_lane
+            Box::new(move || match &writer {
+                Some(durable) => durable.join_writer().map_err(ShutdownActionError::new),
+                None => writer_lane
                     .close()
-                    .map_err(|error| ShutdownActionError::new(error.to_string()))
+                    .map_err(|error| ShutdownActionError::new(error.to_string())),
             }), // JoinWriter
             // JoinLog (Phase 5 Slice 20.3-Q23): seal the service-owned bounded log controller's
             // submission handoff, drain the channel, flush, and join the worker thread. Runs after slot
@@ -736,6 +813,17 @@ impl ExecutionService {
             // `BoundedLogJoinError` becomes a `ShutdownActionError` at this adapter boundary, mirroring
             // slot 7's writer adapter. Panic recovery remains the S2 coordinator's responsibility (Q24).
             Box::new(move || {
+                if let Some(durable) = &log {
+                    let _ = durable.join_writer();
+                    if !durable.settled() {
+                        // Defensive: the earlier steps leave no way to get here with work unfinished.
+                        return Err(ShutdownActionError::new("durable work is unfinished"));
+                    }
+                }
+                // A hosted service's logs are closed on threads of their own, within a limit.
+                if let Some(logs) = &close_logs {
+                    return logs.close_step();
+                }
                 let mut guard = log_controller
                     .lock()
                     .map_err(|_| ShutdownActionError::new("log controller mutex poisoned"))?;
@@ -746,11 +834,18 @@ impl ExecutionService {
                         ShutdownActionError::new(error.to_string())
                     })
             }), // JoinLog
-            // ReleaseBackend (Q27): release both db clones first, then both guard shares.
-            // Db releases first: by slot-9 entry, admission is sealed and every reader/writer is
-            // drained; clone_db() can never be called again. Guard releases last: db.is_serving()
-            // stays true during the db-clone teardown, clearing only when the last Arc<Guard> drops.
+            // ReleaseBackend (Q27): release both db clones first, then both guard shares. That order
+            // is required: `DatabaseCell::acquire` takes a guard share while it holds a database
+            // cell, and relies on that database cell being emptied before any guard cell is.
+            // Db releases first: by slot-9 entry, admission is sealed and every writer is drained, so
+            // no new database clone can be taken. A hosted drain that timed out leaves readers
+            // registered, each holding its own database and guard shares. Guard releases last:
+            // db.is_serving() stays true during the db-clone teardown, clearing only when the last
+            // Arc<Guard> drops. A hosted service closes the database between the two (`Release`).
             Box::new(move || {
+                if let Some(release) = &close {
+                    return release.run();
+                }
                 read_db_cell.release();
                 service_db_cell.release();
                 read_guard.release();
@@ -758,7 +853,20 @@ impl ExecutionService {
                 Ok(())
             }), // ReleaseBackend
         );
-        ShutdownCoordinator::new(lifecycle, shutdown_actions)
+        let coordinator = ShutdownCoordinator::new(lifecycle, shutdown_actions);
+        if let Some(record) = write_record {
+            coordinator.report_writes_from(record);
+        }
+        if let Some(durable) = durable {
+            coordinator.track_durable_work(durable);
+        }
+        if let Some(release) = release {
+            coordinator.track_release(release);
+        }
+        if let Some(logs) = hosted_logs {
+            coordinator.track_logs(logs);
+        }
+        coordinator
     }
 
     /// Shared post-claim precondition for every `start*` entry point (Phase 5 Slice 20.2): refuse with
@@ -805,6 +913,7 @@ impl ExecutionService {
         writer: WriterLane,
         lifecycle: Lifecycle,
         listener_control: StopListeners,
+        hosted: Option<HostedOptions>,
     ) -> grax::Result<Arc<ExecutionService>> {
         // Resolve injected or construct a default controller from the service's own governor.
         // Map Q21 construction errors to the existing grax error variants.
@@ -821,12 +930,24 @@ impl ExecutionService {
         };
         // Wrap in Arc<Mutex<>> for shared ownership between the service field and the slot-8 closure.
         let log_controller = Arc::new(Mutex::new(controller));
+        // Its closing thread is started now: a shutdown must not depend on starting one.
+        let hosted_logs = hosted
+            .map(|options| {
+                HostedLogs::start(log_controller.clone(), options.deadlines.log_join).map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| grax::Error::Storage(grax_storage::StorageError::Io(e.to_string())))?;
+        #[cfg(test)]
+        if hosted.is_some() {
+            crate::hosted::start_panic_point();
+        }
         let read_guard = read_executor.guard_cell();
         let read_db_cell = read_executor.db_cell();
         // Consume bare db into a DatabaseCell; extract scheduler_db for slot 5 first (Q27).
         let scheduler_db = db.clone();
         let service_db_cell = DatabaseCell::new(db);
         let service_db_for_slot9 = service_db_cell.clone();
+        let write_record = hosted.is_some().then(|| writer.write_record());
         let shutdown_coordinator = Self::default_shutdown_coordinator(
             lifecycle,
             listener_control.clone(),
@@ -837,8 +958,12 @@ impl ExecutionService {
             service_db_for_slot9,
             service_guard.clone(),
             read_guard,
+            write_record,
+            hosted,
+            hosted_logs.clone(),
         );
         Self::finish_start(
+            hosted_logs,
             service_db_cell,
             governor,
             service_guard,
@@ -849,6 +974,7 @@ impl ExecutionService {
             log_controller,
             shutdown_coordinator,
             listener_control,
+            hosted,
         )
     }
 
@@ -876,6 +1002,7 @@ impl ExecutionService {
     /// ordering/observability.
     #[allow(clippy::too_many_arguments)]
     fn finish_start(
+        hosted_logs: Option<Arc<HostedLogs>>,
         db: DatabaseCell,
         governor: MemoryGovernor,
         guard: ActiveServiceGuardCell,
@@ -886,6 +1013,7 @@ impl ExecutionService {
         log_controller: Arc<Mutex<BoundedLogController>>,
         shutdown_coordinator: ShutdownCoordinator,
         listener_control: StopListeners,
+        hosted: Option<HostedOptions>,
     ) -> grax::Result<Arc<ExecutionService>> {
         let query_registry =
             QueryRegistry::for_service(&config).map_err(grax::Error::InvalidServerConfig)?;
@@ -906,9 +1034,11 @@ impl ExecutionService {
             read_executor,
             writer,
             _log_controller: log_controller,
+            hosted_logs,
             shutdown_coordinator,
             lifecycle,
             listener_control,
+            hosted,
         });
         // The process-global hook chains the host hook that existed before the first successful
         // server start. `Once` inside the installer makes subsequent successful starts no-ops.
@@ -930,6 +1060,12 @@ impl ExecutionService {
     /// Consumes `db` by value (ruling #5 — the service owns it). A caller that needs to keep
     /// observing the database after starting passes a `db.clone()`.
     ///
+    /// The first successful start installs the process panic hook, if nothing has yet. Once it is
+    /// installed, a panic on an index scheduler's thread, of any database in the process, does not
+    /// reach a panic hook the embedding program installed earlier: only its thread and source
+    /// location are written to standard error. Such a panic before the installation still reaches
+    /// that hook.
+    ///
     /// # Errors
     /// - `Error::Core(CoreError::AlreadyServing)` (code `AlreadyServing`) if a service is already
     ///   active on `db`.
@@ -943,6 +1079,31 @@ impl ExecutionService {
             db,
             config,
             production_capability_snapshot_state(),
+            None,
+        )
+    }
+
+    /// [`ExecutionService::start`] for a host process that needs a bounded, reported shutdown.
+    ///
+    /// Its shutdown also closes the database, within `options.close_limits`, and reports what became
+    /// of it in [`ShutdownReport::release_status`](crate::ShutdownReport::release_status). Drop every
+    /// clone of `db` before shutting down: the close needs the only one.
+    ///
+    /// Installs the panic hook as `start` does.
+    ///
+    /// # Errors
+    /// Those of [`ExecutionService::start`], and `Error::InvalidServerConfig(_)` if a deadline in
+    /// `options` is outside 1 ms to 1 h.
+    pub fn start_hosted(
+        db: Database,
+        config: ServerConfig,
+        options: HostedOptions,
+    ) -> grax::Result<Arc<ExecutionService>> {
+        Self::start_with_capability_snapshot_state(
+            db,
+            config,
+            production_capability_snapshot_state(),
+            Some(options),
         )
     }
 
@@ -952,6 +1113,7 @@ impl ExecutionService {
         db: Database,
         config: ServerConfig,
         capability_snapshot_state: Arc<CapabilitySnapshotState>,
+        hosted: Option<HostedOptions>,
     ) -> grax::Result<Arc<ExecutionService>> {
         // 1. Derive the diagnostic fingerprint (Slice 09b); this never fails.
         let fingerprint = config.fingerprint();
@@ -967,6 +1129,9 @@ impl ExecutionService {
         // 4. VALIDATE against the live capacity. On `Err`, the `?` drops `guard` here (RAII release),
         //    so a failed start leaves the database idle for a later valid start.
         config.validate(&db.memory_capacity())?;
+        if let Some(options) = &hosted {
+            options.deadlines.validate()?;
+        }
         // 5. Reuse the database's governor by cloning the shared `Arc` (pointer-identical; never a
         //    second budget). Wrap the just-won serving guard in an `Arc` so its lifetime can extend
         //    past this service to cover in-flight reads (Slice 10a): during ordered shutdown (D7), slot
@@ -1009,6 +1174,7 @@ impl ExecutionService {
             writer,
             Lifecycle::new(),
             listener_control,
+            hosted,
         )
     }
 
@@ -1020,7 +1186,7 @@ impl ExecutionService {
         config: ServerConfig,
         capability_snapshot_state: Arc<CapabilitySnapshotState>,
     ) -> grax::Result<Arc<ExecutionService>> {
-        Self::start_with_capability_snapshot_state(db, config, capability_snapshot_state)
+        Self::start_with_capability_snapshot_state(db, config, capability_snapshot_state, None)
     }
 
     /// [`ExecutionService::start`] with deterministic read/writer hooks installed. This test-only
@@ -1061,6 +1227,37 @@ impl ExecutionService {
         writer_hook: WriterHook,
         lifecycle: Lifecycle,
     ) -> grax::Result<Arc<ExecutionService>> {
+        Self::start_hooked(db, config, read_hook, writer_hook, lifecycle, None, None)
+    }
+
+    /// A hosted service with a writer hook and the production action table.
+    #[cfg(test)]
+    pub(crate) fn start_hosted_with_writer_hook(
+        db: Database,
+        config: ServerConfig,
+        writer_hook: WriterHook,
+    ) -> grax::Result<Arc<ExecutionService>> {
+        Self::start_hooked(
+            db,
+            config,
+            TestHook::default(),
+            writer_hook,
+            Lifecycle::new(),
+            Some(HostedOptions::default()),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_hooked(
+        db: Database,
+        config: ServerConfig,
+        read_hook: TestHook,
+        writer_hook: WriterHook,
+        lifecycle: Lifecycle,
+        hosted: Option<HostedOptions>,
+        controller: Option<BoundedLogController>,
+    ) -> grax::Result<Arc<ExecutionService>> {
         let fingerprint = config.fingerprint();
         let guard = db.try_claim_service(fingerprint)?;
         Self::check_scheduler_live(&db)?;
@@ -1077,7 +1274,7 @@ impl ExecutionService {
         let service_guard = ActiveServiceGuardCell::new(guard);
         let listener_control = StopListeners::new();
         Self::start_impl(
-            None,
+            controller,
             db,
             governor,
             service_guard,
@@ -1087,6 +1284,7 @@ impl ExecutionService {
             writer,
             lifecycle,
             listener_control,
+            hosted,
         )
     }
 
@@ -1128,6 +1326,7 @@ impl ExecutionService {
             writer,
             lifecycle,
             listener_control,
+            None,
         )
     }
 
@@ -1184,6 +1383,7 @@ impl ExecutionService {
         // Q27: finish_start now accepts DatabaseCell; wrap db (no cell clone into coordinator here).
         let service_db_cell = DatabaseCell::new(db);
         Self::finish_start(
+            None,
             service_db_cell,
             governor,
             service_guard,
@@ -1194,6 +1394,7 @@ impl ExecutionService {
             log_controller,
             shutdown_coordinator,
             listener_control,
+            None,
         )
     }
 
@@ -1331,6 +1532,45 @@ impl ExecutionService {
         &self.listener_control
     }
 
+    /// Take the database handle a hosted shutdown kept, so that the host can close it once whatever
+    /// held it is gone.
+    ///
+    /// A handle is kept when the close gave one back, and also when reads of the service still held
+    /// the database, so that no close was tried. The first call that finds it transfers ownership
+    /// to the caller: later calls return `None`, and dropping the service no longer releases it. A
+    /// handle that is not taken stays with the service until the service is dropped.
+    ///
+    /// `None` before the release step, after a release, after a close that panicked and for an
+    /// embedded service. `None` also when the durable work was unfinished: nothing was taken from
+    /// the service then, and only dropping the service lets go of the database.
+    pub fn take_retained_database(&self) -> Option<crate::RetainedDatabase> {
+        self.shutdown_coordinator.take_retained()
+    }
+
+    /// Give a hosted service its host's log. The log step of shutdown closes it beside the
+    /// service's own, each within [`ShutdownDeadlines::log_join`](crate::ShutdownDeadlines), and
+    /// [`ShutdownReport::log_outcomes`](crate::ShutdownReport::log_outcomes) reports both.
+    ///
+    /// Gives the log back, untouched, if the service already has one, if its shutdown has begun,
+    /// or if it was started with [`ExecutionService::start`], whose shutdown closes no host log.
+    pub fn adopt_host_log(&self, log: HostLog) -> Result<(), HostLog> {
+        match &self.hosted_logs {
+            Some(logs) => logs.adopt(log, || self.shutdown_coordinator.has_begun()),
+            None => Err(log),
+        }
+    }
+
+    /// Finish what a hosted shutdown could not: seal admission, drain commits, and join the
+    /// scheduler and writer threads, running only what is still missing. Returns whether all of it
+    /// is now done.
+    ///
+    /// It blocks, so call it off the async runtime. Before shutdown has published its result it
+    /// does nothing and returns false, as it always does for a service started with
+    /// [`ExecutionService::start`]. It changes no report, closes no log and releases nothing.
+    pub fn finish_durable_work(&self) -> bool {
+        self.shutdown_coordinator.finish_durable_work()
+    }
+
     /// Run or join this service's one shutdown operation (Phase 5 Slice 20.2-S3b). This synchronous
     /// call BLOCKS the calling thread until the complete D7 sequence finishes (D8: an in-flight commit
     /// is never interrupted, so this may take arbitrarily long). Its two real, live callers both
@@ -1353,6 +1593,15 @@ impl ExecutionService {
     /// clones); the service creates no scheduler of its own.
     pub fn scheduler_id(&self) -> u64 {
         self.cached_scheduler_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_record_for_test(&self) -> Arc<WriteRecord> {
+        self.writer.write_record()
+    }
+
+    pub(crate) fn hosted_options(&self) -> Option<HostedOptions> {
+        self.hosted
     }
 
     /// The service's own database cell (Q26/Q27). Test accessor — the production slot-9 closure
@@ -3330,7 +3579,9 @@ mod phase5_tests {
     fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        Pin::new(fut).poll(&mut cx)
+        // Unconstrained: with the task's cooperative budget used up, a budgeted wait can report
+        // pending without completing, and the no-op waker never polls it again.
+        Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
     }
 
     /// The default coordinator's D7 slot 1 calls the production `signal_stop()` on the
@@ -3560,23 +3811,23 @@ mod phase5_tests {
     }
 
     /// A status injected at the commit of a real server write reaches the typed terminal with the
-    /// stable code and public wording, none of the engine's text, and leaves the writer lane usable.
+    /// stable code and public wording and none of the engine's text. A conflict leaves the writer lane
+    /// usable; a status that says the store can no longer write refuses the next write until reopen.
     /// A commit conflict is the server's existing `WriteLaneBusy` terminal, asserted as it is.
     #[tokio::test(flavor = "current_thread")]
     async fn an_injected_commit_status_reaches_the_write_terminal_with_a_stable_code() {
         use grax_storage::{FaultStatusKind, StorageError};
 
         const ENGINE_TEXT: &str = "ServerEngineText-9c27";
-        let path = tmp_path("injected_commit_status");
-        let _guard = TempPath(path.clone());
-        let (db, plan) = open_gated_backend(&path);
-        let service = ExecutionService::start_with_test_hooks(
-            db.clone(),
-            ServerConfig::default(),
-            TestHook::default(),
-            WriterHook::default(),
-        )
-        .expect("service starts");
+        let start = |db: &Database| {
+            ExecutionService::start_with_test_hooks(
+                db.clone(),
+                ServerConfig::default(),
+                TestHook::default(),
+                WriterHook::default(),
+            )
+            .expect("service starts")
+        };
 
         type Shape = fn(&ServerWriteError) -> bool;
         let cases: [(FaultStatusKind, String, Shape, ErrorCode, &str); 3] = [
@@ -3617,6 +3868,10 @@ mod phase5_tests {
             ),
         ];
         for (n, (kind, message, shape, code, public)) in cases.into_iter().enumerate() {
+            let path = tmp_path("injected_commit_status");
+            let _guard = TempPath(path.clone());
+            let (db, plan) = open_gated_backend(&path);
+            let service = start(&db);
             let sequence = db.storage().commit_seq().unwrap();
             plan.arm_next_commit_failure_with_status(kind, message);
             let error = service
@@ -3631,16 +3886,45 @@ mod phase5_tests {
                 "case {n}: {error:?}"
             );
             assert_eq!(db.storage().commit_seq().unwrap(), sequence, "case {n}");
-            service
-                .execute_write(format!("CREATE (:ServerStatusOk{n})"), HashMap::new())
-                .await
-                .expect("the next write commits");
+            let next = format!("CREATE (:ServerStatusOk{n})");
+            let second = service.execute_write(next.clone(), HashMap::new()).await;
+            let (db, service) = if code == ErrorCode::Busy {
+                second.expect("the next write commits");
+                (db, service)
+            } else {
+                let refusal = second.expect_err("the store can no longer write");
+                assert!(
+                    matches!(
+                        &refusal,
+                        ServerWriteError::Query(grax::Error::Storage(
+                            StorageError::WriteRefused { .. }
+                        ))
+                    ),
+                    "case {n}: {refusal:?}"
+                );
+                assert_eq!(refusal.code(), code, "case {n}");
+                assert_eq!(refusal.code().public_message(), public, "case {n}");
+                assert_eq!(db.storage().commit_seq().unwrap(), sequence, "case {n}");
+                assert_eq!(
+                    service.shutdown_coordinator().shutdown(),
+                    ShutdownResult::Stopped
+                );
+                drop(service);
+                drop(db);
+                let db = Database::open(&path).expect("reopen");
+                let service = start(&db);
+                service
+                    .execute_write(next, HashMap::new())
+                    .await
+                    .expect("a reopened store takes writes");
+                (db, service)
+            };
             assert_eq!(db.storage().commit_seq().unwrap(), sequence + 1, "case {n}");
+            assert_eq!(
+                service.shutdown_coordinator().shutdown(),
+                ShutdownResult::Stopped
+            );
         }
-        assert_eq!(
-            service.shutdown_coordinator().shutdown(),
-            ShutdownResult::Stopped
-        );
     }
 
     /// D7 slot 4 (`FinishCommits`)

@@ -5,13 +5,16 @@
 use std::path::Path;
 
 use rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBRecoveryMode, InfoLogger, LogLevel,
-    MultiThreaded, OptimisticTransactionDB, Options, Transaction, WriteBufferManager,
-    DEFAULT_COLUMN_FAMILY_NAME,
+    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, DBRecoveryMode,
+    InfoLogger, LogLevel, MultiThreaded, OptimisticTransactionDB, Options, Transaction,
+    WriteBufferManager, DEFAULT_COLUMN_FAMILY_NAME,
 };
 
 use crate::kv::{family::CfId, identity::LayoutFinding, owner::StoreOptions};
 use crate::StorageError;
+
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::owner::TableSettingsForTest;
 
 use super::{
     status::{engine_status, Site},
@@ -25,9 +28,95 @@ pub(super) const fn column_family_name(id: CfId) -> &'static str {
     id.descriptor().name
 }
 
-/// `default` first, then the 24 families in `CfId::ALL` order.
+/// `default` (`None`) first, then the 25 families in `CfId::ALL` order.
+fn families() -> impl Iterator<Item = Option<CfId>> {
+    std::iter::once(None).chain(CfId::ALL.map(Some))
+}
+
+const fn family_name(family: Option<CfId>) -> &'static str {
+    match family {
+        Some(id) => column_family_name(id),
+        None => DEFAULT_COLUMN_FAMILY_NAME,
+    }
+}
+
+/// The names of [`families`], in the same order.
 pub(super) fn family_names() -> impl Iterator<Item = &'static str> {
-    std::iter::once(DEFAULT_COLUMN_FAMILY_NAME).chain(CfId::ALL.map(column_family_name))
+    families().map(family_name)
+}
+
+/// The block size of the families read by whole key: larger blocks make a smaller index.
+const POINT_BLOCK_BYTES: usize = 16 * 1024;
+/// The block size of every other family: a short scan reads few entries.
+const SCAN_BLOCK_BYTES: usize = 4 * 1024;
+
+/// The table settings that differ between families.
+struct TableProfile {
+    /// The codec of the bottom level; the levels above it are always LZ4.
+    bottommost: DBCompressionType,
+    block_size: usize,
+    bloom_filter: bool,
+    /// For a family whose reads nearly always hit: no filter is built for a compaction output
+    /// whose key range nothing deeper can hold, at any level, so a lookup of an absent key there
+    /// can read a data block. A `get` also ignores a filter that does exist at the deepest
+    /// non-empty level (if that is level 0, in the last file searched).
+    skip_bottom_filters: bool,
+}
+
+/// The profile of one family, `None` being `default`. The families that are only scanned and
+/// blind-written carry no filter: without a prefix extractor an iterator never consults one.
+/// Adding a point read on one of them calls for a filter here.
+const fn table_profile(family: Option<CfId>) -> TableProfile {
+    match family {
+        Some(CfId::Nodes | CfId::Edges) => TableProfile {
+            bottommost: DBCompressionType::Zstd,
+            block_size: POINT_BLOCK_BYTES,
+            bloom_filter: true,
+            skip_bottom_filters: true,
+        },
+        Some(CfId::OutAdj | CfId::InAdj | CfId::OutPair | CfId::LabelIndex) => TableProfile {
+            bottommost: DBCompressionType::Zstd,
+            block_size: SCAN_BLOCK_BYTES,
+            bloom_filter: false,
+            skip_bottom_filters: false,
+        },
+        Some(CfId::PropIndex | CfId::StatIndexValueCount) => TableProfile {
+            bottommost: DBCompressionType::Zstd,
+            block_size: SCAN_BLOCK_BYTES,
+            bloom_filter: true,
+            skip_bottom_filters: false,
+        },
+        Some(
+            CfId::Meta
+            | CfId::LabelFwd
+            | CfId::LabelRev
+            | CfId::ReltypeFwd
+            | CfId::ReltypeRev
+            | CfId::PropkeyFwd
+            | CfId::PropkeyRev
+            | CfId::Degree
+            | CfId::StatLabelCount
+            | CfId::StatReltypeCount
+            | CfId::SelfLoopDegree
+            | CfId::IndexByDefinition
+            | CfId::IndexCatalog
+            | CfId::IndexNextGeneration
+            | CfId::StatIndexEntryCount
+            | CfId::StatIndexDistinctCount
+            | CfId::IndexJobs,
+        ) => TableProfile {
+            bottommost: DBCompressionType::Lz4,
+            block_size: SCAN_BLOCK_BYTES,
+            bloom_filter: true,
+            skip_bottom_filters: false,
+        },
+        None => TableProfile {
+            bottommost: DBCompressionType::Lz4,
+            block_size: SCAN_BLOCK_BYTES,
+            bloom_filter: false,
+            skip_bottom_filters: false,
+        },
+    }
 }
 
 /// The native memory objects one store is built on: one block cache of the combined store budget,
@@ -58,6 +147,9 @@ pub(super) struct StoreResources {
     /// Set by a test that opens a tracked store without the record an open leaves.
     #[cfg(any(test, feature = "fault-injection"))]
     pub(super) no_open_record: bool,
+    /// The table settings a test asks for.
+    #[cfg(any(test, feature = "fault-injection"))]
+    table_settings: TableSettingsForTest,
 }
 
 impl StoreResources {
@@ -88,19 +180,31 @@ impl StoreResources {
             no_automatic_compaction: options.no_automatic_compaction,
             #[cfg(any(test, feature = "fault-injection"))]
             no_open_record: options.no_open_record,
+            #[cfg(any(test, feature = "fault-injection"))]
+            table_settings: options.table_settings,
         }
     }
 
     /// The options of one family: the shared cache, index and filter blocks held in it at high
-    /// priority, level-0 index and filter blocks pinned, and a write buffer of the configured size.
-    pub(super) fn family_options(&self) -> Options {
+    /// priority, level-0 index and filter blocks pinned, a write buffer of the configured size,
+    /// and the codecs, block size and filter of its [`table_profile`]. The codecs are set rather
+    /// than left to the engine's defaults, which depend on its build and version.
+    pub(super) fn family_options(&self, family: Option<CfId>) -> Options {
+        let profile = table_profile_for(family, self);
         let mut table = BlockBasedOptions::default();
         table.set_block_cache(&self.cache);
         table.set_cache_index_and_filter_blocks(true);
         table.set_cache_index_and_filter_blocks_with_high_priority(true);
         table.set_pin_l0_filter_and_index_blocks_in_cache(true);
+        table.set_block_size(profile.block_size);
+        if profile.bloom_filter {
+            table.set_bloom_filter(10.0, false);
+        }
         let mut options = Options::default();
         options.set_block_based_table_factory(&table);
+        set_codecs(&mut options, profile.bottommost, self);
+        options.set_optimize_filters_for_hits(profile.skip_bottom_filters);
+        options.set_level_compaction_dynamic_level_bytes(true);
         options.set_write_buffer_size(self.family_buffer);
         options.set_max_write_buffer_number(2);
         // Explicit and positive: the transaction database otherwise retains
@@ -113,10 +217,56 @@ impl StoreResources {
     }
 }
 
+/// LZ4 above the bottom level, `bottommost` at it.
+fn set_designed_codecs(options: &mut Options, bottommost: DBCompressionType) {
+    options.set_compression_type(DBCompressionType::Lz4);
+    options.set_bottommost_compression_type(bottommost);
+}
+
+// The first of each pair is what a product build compiles.
+#[cfg(not(any(test, feature = "fault-injection")))]
+fn table_profile_for(family: Option<CfId>, _resources: &StoreResources) -> TableProfile {
+    table_profile(family)
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn table_profile_for(family: Option<CfId>, resources: &StoreResources) -> TableProfile {
+    let designed = table_profile(family);
+    match resources.table_settings {
+        TableSettingsForTest::Designed | TableSettingsForTest::Uncompressed => designed,
+        TableSettingsForTest::Previous => TableProfile {
+            block_size: SCAN_BLOCK_BYTES,
+            bloom_filter: false,
+            skip_bottom_filters: false,
+            ..designed
+        },
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+fn set_codecs(options: &mut Options, bottommost: DBCompressionType, _resources: &StoreResources) {
+    set_designed_codecs(options, bottommost);
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn set_codecs(options: &mut Options, bottommost: DBCompressionType, resources: &StoreResources) {
+    match resources.table_settings {
+        TableSettingsForTest::Designed => set_designed_codecs(options, bottommost),
+        TableSettingsForTest::Uncompressed => {
+            options.set_compression_type(DBCompressionType::None);
+            options.set_bottommost_compression_type(DBCompressionType::None);
+        }
+        // The engine's own choice.
+        TableSettingsForTest::Previous => {}
+    }
+}
+
 /// The engine requires `default` to be opened on every open; Grax never writes it.
 pub(super) fn column_family_descriptors(resources: &StoreResources) -> Vec<ColumnFamilyDescriptor> {
-    family_names()
-        .map(|name| ColumnFamilyDescriptor::new(name, resources.family_options()))
+    families()
+        .map(|family| {
+            ColumnFamilyDescriptor::new(family_name(family), resources.family_options(family))
+        })
         .collect()
 }
 
@@ -130,7 +280,7 @@ pub(super) fn is_complete_family_set(listed: &[String]) -> bool {
     first_missing_family(listed).is_none() && listed.len() == family_names().count()
 }
 
-/// Compare the listed family names to the layout: exactly `default` and the 24 Grax families and
+/// Compare the listed family names to the layout: exactly `default` and the 25 Grax families and
 /// nothing else. Any required name that is absent is `Missing`, with the first in inventory order
 /// (`default` first), and wins over `Extra`, the count of listed names the layout does not define.
 /// Names are compared whole and case-sensitively, and on-disk names are never carried in the
@@ -192,9 +342,9 @@ pub(super) fn default_resources() -> StoreResources {
 pub(super) const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 =
     crate::RecoveryConfig::DEFAULT_WAL_FLUSH_TRIGGER_BYTES;
 
-/// The options every open that replays the write-ahead log starts from. A clean close does not
-/// flush when the log is enabled, so acknowledged commits may require log replay after a clean
-/// close; under strict consistency a truncated or malformed log record the engine detects fails the open
+/// The options every open that replays the write-ahead log starts from. A clean close flushes what
+/// is held in memory, but a store whose process ended without one, or whose handle was dropped, may
+/// require log replay; under strict consistency a truncated or malformed log record the engine detects fails the open
 /// instead of being skipped, so replay never continues past a damaged record.
 ///
 /// Atomic flush makes the flushes the engine starts itself, and the preliminary flush of a manual
@@ -207,13 +357,18 @@ pub(super) const DEFAULT_WAL_FLUSH_TRIGGER_BYTES: u64 =
 /// files no longer match what it recorded of its logs. `track_and_verify_wals` has no setter, and
 /// reading it from a string returns a new `Options`, so it comes first and everything else is set
 /// on the result.
+///
+/// The engine's destructor is told never to flush. It would otherwise flush every family, with no
+/// bound, once any write that skips the log had been made. A close flushes in a step of its own,
+/// inside its limit, and what is not flushed is in the log. That setting has no setter either.
 pub(super) fn recovery_options(
     wal_flush_trigger_bytes: u64,
     resources: &StoreResources,
 ) -> Result<Options, rocksdb::Error> {
     let track = tracks_logs(resources);
-    let mut options =
-        Options::default().get_options_from_string(format!("track_and_verify_wals={track}"))?;
+    let mut options = Options::default().get_options_from_string(format!(
+        "track_and_verify_wals={track};avoid_flush_during_shutdown=true"
+    ))?;
     options.set_track_and_verify_wals_in_manifest(track);
     options.set_write_buffer_manager(&resources.write_buffers);
     record_statistics(&mut options, resources);
@@ -424,7 +579,7 @@ mod tests {
     use crate::kv::identity::{EngineIdentity, RecordedEngine};
     use crate::kv::lifecycle::DatabaseTargetKind;
 
-    const EXPECTED_NAMES: [&str; 24] = [
+    const EXPECTED_NAMES: [&str; 25] = [
         "meta",
         "nodes",
         "edges",
@@ -449,6 +604,7 @@ mod tests {
         "stat_index_entry_count",
         "stat_index_distinct_count",
         "index_jobs",
+        "stat_index_value_count",
     ];
 
     fn expected_with_default() -> BTreeSet<String> {
@@ -464,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn cf_names_are_the_24_descriptor_names_in_inventory_order() {
+    fn cf_names_are_the_25_descriptor_names_in_inventory_order() {
         assert_eq!(CfId::ALL.map(column_family_name), EXPECTED_NAMES);
         for id in CfId::ALL {
             assert_eq!(column_family_name(id), id.descriptor().name);
@@ -477,29 +633,29 @@ mod tests {
             .into_iter()
             .map(|id| (column_family_name(id), id))
             .collect();
-        assert_eq!(inverse.len(), 24);
+        assert_eq!(inverse.len(), 25);
         assert!(!inverse.contains_key(DEFAULT_COLUMN_FAMILY_NAME));
         assert_eq!(EXPECTED_NAMES.map(|name| inverse[name]), CfId::ALL);
     }
 
     #[test]
-    fn descriptor_list_is_default_plus_the_24_families() {
+    fn descriptor_list_is_default_plus_the_25_families() {
         let descriptors = column_family_descriptors(&default_resources());
         let names: Vec<&str> = descriptors
             .iter()
             .map(ColumnFamilyDescriptor::name)
             .collect();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 26);
         assert_eq!(names[0], DEFAULT_COLUMN_FAMILY_NAME);
         assert_eq!(names[1..], EXPECTED_NAMES);
     }
 
     #[test]
-    fn created_store_lists_exactly_the_24_families_and_default() {
+    fn created_store_lists_exactly_the_25_families_and_default() {
         let dir = ScratchDir::new();
         drop(open_or_create_native(&dir.store()).unwrap());
         let names = listed(&dir.store());
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 26);
         assert_eq!(
             names.into_iter().collect::<BTreeSet<_>>(),
             expected_with_default()
@@ -588,7 +744,7 @@ mod tests {
     #[test]
     fn family_inventory_accepts_exactly_the_expected_set() {
         let listed: Vec<String> = family_names().map(str::to_owned).collect();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert_eq!(family_inventory(&listed), Ok(()));
         // The order the engine lists them in does not matter.
         let mut reversed = listed;
@@ -635,13 +791,13 @@ mod tests {
         assert_eq!(
             family_inventory(&[]),
             Err(LayoutFinding::Missing {
-                count: 25,
+                count: 26,
                 first: DEFAULT_COLUMN_FAMILY_NAME
             })
         );
 
         // A near miss does not stand in for the family it resembles, and a renamed family keeps
-        // the total at 25 without making the set right.
+        // the total at 26 without making the set right.
         for near_miss in ["node", "nodes_x", "Nodes", "nodes ", " nodes", "Default"] {
             let mut listed = names_without(&["nodes"]);
             listed.push(near_miss.to_owned());
@@ -656,7 +812,7 @@ mod tests {
         }
         let mut renamed = names_without(&["edges"]);
         renamed.push("edges_renamed".to_owned());
-        assert_eq!(renamed.len(), 25);
+        assert_eq!(renamed.len(), 26);
         assert_eq!(
             family_inventory(&renamed),
             Err(LayoutFinding::Missing {

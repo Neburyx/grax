@@ -9,6 +9,7 @@
 use std::time::{Duration, Instant};
 
 use crate::StorageError;
+use grax_core::CancellationToken;
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 pub(crate) use anchored::backup_store;
@@ -206,7 +207,7 @@ impl std::fmt::Debug for BackupProbe {
     }
 }
 
-/// The time bounds of one backup and the probe that watches them.
+/// The time bounds of one backup, what may cancel it and the probe that watches them.
 #[cfg_attr(
     not(any(target_vendor = "apple", target_os = "linux", target_os = "android")),
     allow(
@@ -217,6 +218,7 @@ impl std::fmt::Debug for BackupProbe {
 pub(crate) struct Bounds<'a> {
     total: Instant,
     lane: Instant,
+    stop: Option<CancellationToken>,
     probe: &'a mut BackupProbe,
 }
 
@@ -238,8 +240,15 @@ impl<'a> Bounds<'a> {
         Ok(Self {
             total,
             lane: at(lane_wait)?.min(total),
+            stop: None,
             probe,
         })
+    }
+
+    /// The same bounds, with `stop`, if any, cancelling the call wherever the limit is judged.
+    pub(crate) fn stopped_by(mut self, stop: Option<&CancellationToken>) -> Self {
+        self.stop = stop.cloned();
+        self
     }
 
     #[cfg_attr(
@@ -259,7 +268,7 @@ impl<'a> Bounds<'a> {
         tell(self.probe, step);
     }
 
-    /// Records `step`, and refuses to go on when the total limit is spent.
+    /// Records `step`, and refuses to go on when the call is cancelled or the total limit is spent.
     pub(crate) fn reach(&mut self, step: BackupStep) -> Result<(), StorageError> {
         self.enter(step);
         self.judge(step)
@@ -272,8 +281,16 @@ impl<'a> Bounds<'a> {
         self.observe(step);
     }
 
-    /// Refuses when the total limit is spent or `step` is the one a test made expire.
+    /// Refuses when the call is cancelled, and otherwise when the total limit is spent or `step`
+    /// is the one a test made expire.
     pub(crate) fn judge(&self, step: BackupStep) -> Result<(), StorageError> {
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(StorageError::Cancelled);
+        }
         if self.probe.expire_at == Some(step) || self.probe.expired || Instant::now() >= self.total
         {
             Err(StorageError::DeadlineExceeded)

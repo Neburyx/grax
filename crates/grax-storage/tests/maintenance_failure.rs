@@ -122,6 +122,20 @@ fn each_injected_status_at_each_step_is_the_classified_outcome_and_leaves_the_st
         // A failed run returns no report, so no figure was read for it.
         assert_eq!(db.maintenance_figure_reads_for_test(), figure_reads);
         assert_live_handle_recovered(db, &rows);
+        // A status about the store is remembered; a status about this call alone is not.
+        let remembered = match db.write_refusal() {
+            None => None,
+            Some(StorageError::WriteRefused { cause }) => Some(cause.to_string()),
+            Some(other) => panic!("not a refusal: {other:?}"),
+        };
+        let store_level = !matches!(error, StorageError::Io(_));
+        assert_eq!(
+            remembered,
+            store_level.then(|| error.to_string()),
+            "{:?} {:?}",
+            case.step,
+            case.kind
+        );
 
         // The failure was one-shot: the next run is admitted (the claim was released) and ends.
         db.maintain_with(zero()).unwrap();
@@ -138,12 +152,12 @@ fn a_step_that_fails_after_earlier_steps_did_work_still_leaves_the_store_whole()
     // third family (which holds none), so the steps before it, for meta and nodes, ran: both have a
     // table file and the failing step added none. A compaction step's preliminary flush is atomic
     // across the families holding rows, so with only these two holding data the written set is the
-    // same whichever of the two steps wrote it. A flush at skip 24 is the first flush of the
+    // same whichever of the two steps wrote it. A flush at skip 25 is the first flush of the
     // second pass. The store starts with no table file.
     for (step, skip, operation) in [
         (Compaction, 2, "compaction"),
         (Flush, 2, "flush"),
-        (Flush, 24, "flush"),
+        (Flush, 25, "flush"),
     ] {
         let plan = FaultPlan::new();
         let store = create("maintenance-failure-later", &plan);
@@ -177,16 +191,16 @@ fn an_armed_skip_spans_a_completed_run_and_fires_at_the_expected_step_of_the_nex
     let plan = FaultPlan::new();
     let store = create("maintenance-failure-across", &plan);
     let db = store.owned.handle();
-    // Settle the store: a run at the fixed point is one pass, 24 flush steps and 24 compaction
+    // Settle the store: a run at the fixed point is one pass, 25 flush steps and 25 compaction
     // steps.
     db.maintain_with(zero()).unwrap();
     assert_eq!(
         db.maintain_with(zero()).unwrap().end,
         Completed(MaintenanceOutcome::AlreadyAtFixedPoint)
     );
-    // Skip 25: the 24 flushes of the next run pass, then the first flush (meta) of the run after
+    // Skip 26: the 25 flushes of the next run pass, then the first flush (meta) of the run after
     // it, and the second (nodes) fails.
-    plan.arm_maintenance_step_failure(MaintenanceStep::Flush, 25, FaultStatusKind::Io, "IO error");
+    plan.arm_maintenance_step_failure(MaintenanceStep::Flush, 26, FaultStatusKind::Io, "IO error");
     assert_eq!(
         db.maintain_with(zero()).unwrap().end,
         Completed(MaintenanceOutcome::AlreadyAtFixedPoint)

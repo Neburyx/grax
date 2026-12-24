@@ -4,6 +4,7 @@ use std::path::Path;
 
 use std::time::Instant;
 
+use grax_core::CancellationToken;
 use rocksdb::{properties::ESTIMATE_LIVE_DATA_SIZE, WaitForCompactOptions};
 
 use crate::{
@@ -42,7 +43,7 @@ use super::{
 
 /// The families whose stored bytes make up the backend's stored-byte total, the same set the
 /// snapshot's stored-byte diagnostic answers for.
-const STORED_BYTES_FAMILIES: [CfId; 11] = [
+const STORED_BYTES_FAMILIES: [CfId; 12] = [
     CfId::Nodes,
     CfId::Edges,
     CfId::OutAdj,
@@ -54,6 +55,7 @@ const STORED_BYTES_FAMILIES: [CfId; 11] = [
     CfId::StatLabelCount,
     CfId::StatReltypeCount,
     CfId::PropIndex,
+    CfId::StatIndexValueCount,
 ];
 
 impl DatabaseOwner for RocksDatabaseOwner {
@@ -101,22 +103,31 @@ impl DatabaseOwner for RocksDatabaseOwner {
         Ok(RocksWriteSession::begin(self))
     }
 
+    fn admit_write(&self) -> Result<(), StorageError> {
+        self.latch.admit_write()
+    }
+
     /// Flushes and compacts every family until a pass leaves the table-file layout as it found
-    /// it, in at most eight passes. A flush error, and a compaction failure the engine records as
-    /// a background error, are returned, and win over a stop. Refused while a snapshot lease is
-    /// alive, before the limit is looked at.
+    /// it, in at most eight passes. A failure of a step this run started (a flush error, or a
+    /// compaction failure the engine records as a background error) is returned and wins over a
+    /// stop. A stop before a compaction does not ask the engine for background errors. Refused
+    /// while a snapshot lease is alive, before the limit is looked at.
     ///
-    /// The limit is checked before each step, the first one included, and so before each pass
-    /// after the first. A run that stops reports the pass, the family and the kind of step it did
-    /// not start, and whether the table files changed since it began; the step that was running is
-    /// finished first.
+    /// The limit and the token are checked before each step, the first one included, and so before
+    /// each pass after the first; a step is not interrupted. A run that stops reports the pass, the
+    /// family and the kind of step it did not start, and whether the table files changed since it
+    /// began; the step that was running is finished first.
     ///
     /// `AlreadyAtFixedPoint` here means that a flush and a manual compaction pass of every family
     /// completed with no recorded background error and no change in the live table-file list. It
     /// is weaker than a proof that nothing was left to compact: the engine can decline or abort a
     /// manual compaction without recording an error, and the pinned binding does not expose the
     /// status of a compaction call.
-    fn maintain_until(&self, limit: Option<Instant>) -> Result<RunEnd, StorageError> {
+    fn maintain_until(
+        &self,
+        limit: Option<Instant>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<RunEnd, StorageError> {
         if self.leases.live() > 0 {
             return Err(StorageError::Busy {
                 reason: "maintenance requires that no snapshot lease is alive".to_owned(),
@@ -124,13 +135,13 @@ impl DatabaseOwner for RocksDatabaseOwner {
         }
         #[cfg(any(test, feature = "fault-injection"))]
         self.pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::InRun);
-        let mut control = RunControl::new(limit);
-        // A run whose limit has already run out stops before its first step even when the files
-        // cannot be listed: the stop is kept, and whether the files changed is then unknown. A run
-        // with time left that cannot list them fails, before any step.
+        let mut control = RunControl::new(limit).cancelled_by(cancel);
+        // A run that may not start a step, its limit spent or its token cancelled, stops before its
+        // first one even when the files cannot be listed: the stop is kept, and whether the files
+        // changed is then unknown. Any other run that cannot list them fails, before any step.
         let baseline = match self.table_files() {
             Ok(files) => Some(files),
-            Err(_) if control.is_expired() => None,
+            Err(_) if control.must_stop() => None,
             Err(error) => return Err(error),
         };
         let outcome = maintain_to_fixed_point(|| self.maintenance_pass(&mut control))?;
@@ -146,11 +157,19 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.engine_memory_from(&|family, property| self.engine_property(family, property))
     }
 
+    fn latest_commit_failed_io(&self) -> bool {
+        self.latch.commit_failed_io()
+    }
+
+    fn storage_health(&self) -> crate::StorageHealth {
+        self.health_from(&|family, property| self.engine_property(family, property))
+    }
+
     fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
         self.collect_maintenance_figures(store)
     }
 
-    /// The engine's own figures: the stored bytes of the eleven record, adjacency, index and
+    /// The engine's own figures: the stored bytes of the twelve record, adjacency, index and
     /// counter families, an estimate of live data and the table-file count over every family, and the
     /// write-ahead-log bytes of the canonical store directory, observed last and exact for a quiet store.
     fn backend_measurements(
@@ -172,7 +191,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
             let estimate = self
                 .inner
                 .property_int_value_cf(&handle, ESTIMATE_LIVE_DATA_SIZE.as_c_str())
-                .map_err(|error| engine_status(&error, Site::Measure))?
+                .map_err(|error| self.latch.engine_status(&error, Site::Measure))?
                 .ok_or_else(|| {
                     StorageError::Io(format!(
                         "the engine reported no {} for column family {}",
@@ -187,7 +206,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
         let files = self
             .inner
             .live_files()
-            .map_err(|error| engine_status(&error, Site::Measure))?
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))?
             .len() as u64;
         let wal = measure_target_wal_bytes(&resolve_portable_target(canonical_store)?)?;
         Ok(BackendMeasurements {
@@ -204,11 +223,8 @@ impl DatabaseOwner for RocksDatabaseOwner {
 
     #[cfg(any(test, feature = "fault-injection"))]
     fn checkpoint_status(&self, status: &str) -> StorageError {
-        super::status::classify(
-            &rocksdb::ErrorKind::IOError,
-            status,
-            super::status::Site::Checkpoint,
-        )
+        self.latch
+            .classify(&rocksdb::ErrorKind::IOError, status, Site::Checkpoint)
     }
 
     fn memtable_bytes(&self) -> Result<u64, StorageError> {
@@ -227,6 +243,12 @@ impl DatabaseOwner for RocksDatabaseOwner {
         #[cfg(any(test, feature = "fault-injection"))]
         self.close_sync_hook()?;
         self.native_sync_log()
+    }
+
+    fn request_flush(&self) -> Result<(), StorageError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        self.close_flush_hook()?;
+        self.native_request_flush()
     }
 
     fn wait_background(&self, timeout_micros: u64) -> Result<(), WaitFailure> {
@@ -266,10 +288,11 @@ fn layout_rejection(finding: LayoutFinding) -> StorageError {
 /// A step a run did not start: the pass, the family and the kind of step.
 type Stop = (u32, CfId, RunStage);
 
-/// What a run carries from one pass to the next: its limit, the pass it is in, and where it
-/// stopped.
+/// What a run carries from one pass to the next: its limit and token, the pass it is in, and
+/// where it stopped.
 pub(super) struct RunControl {
     limit: Option<Instant>,
+    cancel: Option<CancellationToken>,
     pass: u32,
     stop: Option<Stop>,
 }
@@ -278,35 +301,50 @@ impl RunControl {
     fn new(limit: Option<Instant>) -> Self {
         Self {
             limit,
+            cancel: None,
             pass: 0,
             stop: None,
         }
     }
 
-    /// Makes the limit run out now.
-    #[cfg(any(test, feature = "fault-injection"))]
-    pub(super) fn run_out(&mut self) {
-        self.limit = Some(Instant::now());
+    /// The run also stops once `cancel`, if any, is cancelled.
+    fn cancelled_by(mut self, cancel: Option<&CancellationToken>) -> Self {
+        self.cancel = cancel.cloned();
+        self
     }
 
-    /// Whether the limit has run out.
-    fn is_expired(&self) -> bool {
+    /// Makes the run stop at its next check: cancels its token if it has one, and otherwise makes
+    /// the limit run out now.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(super) fn run_out(&mut self) {
+        match &self.cancel {
+            Some(cancel) => cancel.cancel(),
+            None => self.limit = Some(Instant::now()),
+        }
+    }
+
+    /// Whether the limit has run out or the token is cancelled.
+    fn must_stop(&self) -> bool {
         self.limit.is_some_and(|limit| Instant::now() >= limit)
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
 
     /// Whether the step may start. A step that may not is recorded as where the run stopped.
     fn admit(&mut self, family: CfId, stage: RunStage) -> bool {
-        let expired = self.is_expired();
-        if expired {
+        let stopped = self.must_stop();
+        if stopped {
             self.stop = Some((self.pass, family, stage));
         }
-        !expired
+        !stopped
     }
 }
 
-/// Begins a pass: numbers it and checks the limit for the pass's first step before the table files
-/// are listed, so a run whose limit has run out stops even when the listing would fail. Returns
-/// the listing, or `None` when the run stopped.
+/// Begins a pass: numbers it and checks the limit and the token for the pass's first step before
+/// the table files are listed, so a run that must stop does so even when the listing would fail.
+/// Returns the listing, or `None` when the run stopped.
 fn start_pass<T>(
     control: &mut RunControl,
     inventory: impl FnOnce() -> Result<T, StorageError>,
@@ -339,9 +377,9 @@ fn stopped_at(
 
 impl RocksDatabaseOwner {
     /// One flush step and one compaction step of every family, in the order of the families, each
-    /// started only if the run's limit allows it. A pass that stops returns `false`. Whether the
-    /// pass changed anything is read from the engine's table-file list before and after, never
-    /// assumed. A step that fails ends the pass with its error.
+    /// started only if the run's limit and token allow it. A pass that stops returns `false`.
+    /// Whether the pass changed anything is read from the engine's table-file list before and
+    /// after, never assumed. A step that fails ends the pass with its error.
     fn maintenance_pass(&self, control: &mut RunControl) -> Result<bool, StorageError> {
         let Some(before) = start_pass(control, || self.table_files())? else {
             return Ok(false);
@@ -351,6 +389,8 @@ impl RocksDatabaseOwner {
                 return Ok(false);
             }
             self.flush_step(family)?;
+            #[cfg(any(test, feature = "fault-injection"))]
+            self.pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::BetweenSteps);
             if !self.admit_step(control, family, RunStage::Compaction) {
                 return Ok(false);
             }
@@ -359,8 +399,8 @@ impl RocksDatabaseOwner {
         Ok(before != self.table_files()?)
     }
 
-    /// Checks the limit before a step. A test can arm the run to run out right after a step of a
-    /// kind has passed this check, so the step runs and the next check stops.
+    /// Checks the limit and the token before a step. A test can arm the run to run out right after
+    /// a step of a kind has passed this check, so the step runs and the next check stops.
     fn admit_step(&self, control: &mut RunControl, family: CfId, stage: RunStage) -> bool {
         let admitted = control.admit(family, stage);
         #[cfg(any(test, feature = "fault-injection"))]
@@ -377,7 +417,7 @@ impl RocksDatabaseOwner {
         let result = self
             .inner
             .flush_cf(&handle)
-            .map_err(|error| engine_status(&error, Site::Flush));
+            .map_err(|error| self.latch.engine_status(&error, Site::Flush));
         #[cfg(any(test, feature = "fault-injection"))]
         let result = self.step_result(MaintenanceStep::Flush, Site::Flush, result);
         result
@@ -397,7 +437,7 @@ impl RocksDatabaseOwner {
         let result = self
             .inner
             .wait_for_compact(&WaitForCompactOptions::default())
-            .map_err(|error| engine_status(&error, Site::Compact));
+            .map_err(|error| self.latch.engine_status(&error, Site::Compact));
         #[cfg(any(test, feature = "fault-injection"))]
         let result = self.step_result(MaintenanceStep::Compaction, Site::Compact, result);
         result
@@ -418,7 +458,7 @@ impl RocksDatabaseOwner {
         let mut files: Vec<_> = self
             .inner
             .live_files()
-            .map_err(|error| engine_status(&error, Site::Measure))?
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))?
             .into_iter()
             .map(|file| (file.column_family_name, file.name, file.level))
             .collect();
@@ -501,8 +541,9 @@ mod tests {
         },
         fixtures::{
             assert_layout_rejection, expect_err, fresh_owner, raw_default_put, raw_default_rows,
-            raw_delete, raw_put, raw_rows, write_all_samples,
+            raw_delete, raw_put, raw_rows, write_all_samples, STORED_BYTES,
         },
+        rejection_fixtures::rocks_fingerprint,
         scratch::{fabricate_store, tree_contents, ScratchDir},
     };
     use super::*;
@@ -625,6 +666,7 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(error.code(), grax_core::ErrorCode::IoError);
+        assert!(owner.admit_write().is_err(), "the failure is recorded");
         assert!(
             !error.to_string().contains("sst") && !format!("{error:?}").contains("sst"),
             "{error:?}"
@@ -648,6 +690,7 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(error.code(), grax_core::ErrorCode::IoError);
+        assert!(owner.admit_write().is_err(), "the failure is recorded");
         assert!(
             !error.to_string().contains("sst") && !format!("{error:?}").contains("sst"),
             "{error:?}"
@@ -725,14 +768,14 @@ mod tests {
         let snapshot = owner.begin_read().unwrap();
         // The public path refuses earlier, so only the owner shows that a live lease beats a limit
         // that has already run out.
-        let outcome = owner.maintain_until(Some(Instant::now()));
+        let outcome = owner.maintain_until(Some(Instant::now()), None);
         assert!(
             matches!(outcome, Err(StorageError::Busy { .. })),
             "{outcome:?}"
         );
         drop(snapshot);
         assert!(matches!(
-            owner.maintain_until(Some(Instant::now())).unwrap(),
+            owner.maintain_until(Some(Instant::now()), None).unwrap(),
             RunEnd::Stopped(_)
         ));
     }
@@ -772,6 +815,26 @@ mod tests {
         // All eight passes may run; a limit that runs out in the eighth stops nothing either.
         let (outcome, stop) = stub_run(8, 8);
         assert_eq!((outcome, stop), (MaintenanceOutcome::WorkPerformed, None));
+    }
+
+    #[test]
+    fn a_token_cancelled_in_the_last_step_of_a_changing_pass_stops_the_next_pass() {
+        let token = CancellationToken::new();
+        let mut control = RunControl::new(None).cancelled_by(Some(&token));
+        maintain_to_fixed_point(|| {
+            control.pass += 1;
+            for family in CfId::ALL {
+                for stage in [RunStage::Flush, RunStage::Compaction] {
+                    if !control.admit(family, stage) {
+                        return Ok(false);
+                    }
+                }
+            }
+            token.cancel();
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(control.stop, Some((2, CfId::Meta, RunStage::Flush)));
     }
 
     #[test]
@@ -831,7 +894,8 @@ mod tests {
 
         let store = dir.store();
         let measured = owner.backend_measurements(&snapshot, &store).unwrap();
-        let expected_stored: u64 = STORED_BYTES_FAMILIES
+        // The test's own list, so that a family left out of the total is seen.
+        let expected_stored: u64 = STORED_BYTES
             .into_iter()
             .map(|family| snapshot.family_stored_bytes(family).unwrap())
             .sum();
@@ -1119,33 +1183,6 @@ mod tests {
         assert!(raw_rows(&native, CfId::Meta).is_empty());
     }
 
-    /// The identity-relevant state of a closed store: its listed families, every row of every
-    /// family, and the rows of `default`. Never the tree's bytes, since the engine writes
-    /// housekeeping files on every open.
-    #[derive(Debug, PartialEq)]
-    struct RocksFingerprint {
-        families: Vec<String>,
-        rows: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
-        default_rows: Vec<(Vec<u8>, Vec<u8>)>,
-    }
-
-    fn rocks_fingerprint(path: &std::path::Path) -> RocksFingerprint {
-        let mut families = listed_families(path).unwrap();
-        families.sort();
-        let native =
-            open_native(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
-        let rows = CfId::ALL
-            .into_iter()
-            .map(|family| raw_rows(&native, family))
-            .collect();
-        let default_rows = raw_default_rows(&native);
-        RocksFingerprint {
-            families,
-            rows,
-            default_rows,
-        }
-    }
-
     #[test]
     fn engine_key_classes_are_rejected_for_a_rocksdb_store() {
         let classes: [(Option<&[u8]>, RecordedEngine); 4] = [
@@ -1185,7 +1222,7 @@ mod tests {
                         expected,
                         compatibility,
                     } => {
-                        assert_eq!((*found, *expected), (4, SCHEMA_VERSION as u64));
+                        assert_eq!((*found, *expected), (5, SCHEMA_VERSION as u64));
                         assert_eq!(
                             **compatibility,
                             CompatibilityMismatch {
@@ -1248,7 +1285,7 @@ mod tests {
         fabricate_store(&path, None, Some("extra_family"));
         let mut listed_before = listed_families(&path).unwrap();
         listed_before.sort();
-        assert_eq!(listed_before.len(), 26);
+        assert_eq!(listed_before.len(), 27);
 
         // Byte-for-byte: the native open, which writes housekeeping files, is never reached.
         assert_rejected_open_is_inert(&path, tree_contents, |error| {
@@ -1434,7 +1471,7 @@ mod tests {
         drop(second);
 
         let listed = listed_families(&path).unwrap();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert!(is_complete_family_set(&listed));
         let native =
             open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
@@ -1537,7 +1574,7 @@ mod tests {
         assert_eq!(meta.keys().collect::<Vec<_>>(), expected);
 
         assert_eq!(tables::M_STORAGE_ENGINE, "storage_engine");
-        assert_eq!(meta[tables::M_SCHEMA_VERSION], 4u64.to_be_bytes());
+        assert_eq!(meta[tables::M_SCHEMA_VERSION], 5u64.to_be_bytes());
         assert_eq!(meta[tables::M_STORAGE_ENGINE], b"rocksdb");
         assert_eq!(meta[tables::M_COMMIT_SEQ], 0u64.to_be_bytes());
         let uuid = &meta[tables::M_UUID];
@@ -1562,9 +1599,9 @@ mod tests {
         set_meta(&path, tables::M_STORAGE_ENGINE, Some(b"redb"));
         assert_identity_rejection(
             &expect_err(Database::open(&path).map(drop)),
-            4,
+            5,
             RecordedEngine::Recorded(EngineIdentity::Redb),
-            Some(4),
+            Some(5),
         );
     }
 
@@ -1591,7 +1628,7 @@ mod tests {
             );
             assert_eq!(
                 error.to_string(),
-                "migration required: on-disk schema 3, expected 4"
+                "migration required: on-disk schema 3, expected 5"
             );
         });
 

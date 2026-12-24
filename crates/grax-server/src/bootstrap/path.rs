@@ -91,6 +91,24 @@ impl fmt::Display for DatabasePathError {
 
 impl std::error::Error for DatabasePathError {}
 
+/// A refused database path and, when there is one, the target that may be examined further.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct DatabasePathRefusal {
+    pub(crate) error: DatabasePathError,
+    /// Present only for an existing target that was resolved, and contained when the path was
+    /// relative, and then refused for its kind or access.
+    pub(crate) target: Option<PathBuf>,
+}
+
+impl From<DatabasePathError> for DatabasePathRefusal {
+    fn from(error: DatabasePathError) -> Self {
+        Self {
+            error,
+            target: None,
+        }
+    }
+}
+
 /// Validate and canonicalize a database open-or-create target without opening it.
 ///
 /// The returned path is the canonical existing parent joined to the configured final component.
@@ -105,9 +123,17 @@ pub fn validate_database_path(
     configured: &Path,
     context: &DatabasePathContext,
 ) -> Result<ValidatedDatabasePath, DatabasePathError> {
+    classify_database_path(configured, context).map_err(|refusal| refusal.error)
+}
+
+/// [`validate_database_path`], keeping the refused target where there is one.
+pub(crate) fn classify_database_path(
+    configured: &Path,
+    context: &DatabasePathContext,
+) -> Result<ValidatedDatabasePath, DatabasePathRefusal> {
     let final_component = match configured.components().next_back() {
         Some(Component::Normal(component)) => component,
-        _ => return Err(DatabasePathError::InvalidTarget),
+        _ => return Err(DatabasePathError::InvalidTarget.into()),
     };
     let configured_parent = configured.parent().unwrap_or_else(|| Path::new(""));
 
@@ -124,13 +150,13 @@ pub fn validate_database_path(
         .map_err(|_| DatabasePathError::InvalidParent)?
         .is_dir()
     {
-        return Err(DatabasePathError::InvalidParent);
+        return Err(DatabasePathError::InvalidParent.into());
     }
     if relative_base
         .as_ref()
         .is_some_and(|base| !canonical_parent.starts_with(base))
     {
-        return Err(DatabasePathError::RelativeEscape);
+        return Err(DatabasePathError::RelativeEscape.into());
     }
     require_parent_access(&canonical_parent, false)?;
 
@@ -143,7 +169,7 @@ pub fn validate_database_path(
                 .as_ref()
                 .is_some_and(|base| !canonical_target.starts_with(base))
             {
-                return Err(DatabasePathError::RelativeEscape);
+                return Err(DatabasePathError::RelativeEscape.into());
             }
             validate_existing_target(&canonical_target)?;
         }
@@ -153,13 +179,13 @@ pub fn validate_database_path(
         Err(error) if error.kind() == ErrorKind::NotFound => {
             require_parent_access(&canonical_parent, true)?;
         }
-        Err(_) => return Err(DatabasePathError::InvalidExistingTarget),
+        Err(_) => return Err(DatabasePathError::InvalidExistingTarget.into()),
     }
 
     Ok(ValidatedDatabasePath { target })
 }
 
-fn validate_existing_target(target: &Path) -> Result<(), DatabasePathError> {
+fn validate_existing_target(target: &Path) -> Result<(), DatabasePathRefusal> {
     validate_existing_target_with(
         target,
         grax_storage::selected_database_accepts_existing_target_kind,
@@ -169,7 +195,7 @@ fn validate_existing_target(target: &Path) -> Result<(), DatabasePathError> {
 fn validate_existing_target_with(
     target: &Path,
     accepts_kind: impl FnOnce(grax_storage::DatabaseTargetKind) -> bool,
-) -> Result<(), DatabasePathError> {
+) -> Result<(), DatabasePathRefusal> {
     let metadata = fs::metadata(target).map_err(|_| DatabasePathError::InvalidExistingTarget)?;
     let kind = if metadata.is_file() {
         grax_storage::DatabaseTargetKind::File
@@ -179,7 +205,10 @@ fn validate_existing_target_with(
         grax_storage::DatabaseTargetKind::Other
     };
     if !accepts_kind(kind) || !target_is_read_write_accessible(target, &metadata) {
-        return Err(DatabasePathError::InvalidExistingTarget);
+        return Err(DatabasePathRefusal {
+            error: DatabasePathError::InvalidExistingTarget,
+            target: Some(target.to_path_buf()),
+        });
     }
     Ok(())
 }
@@ -696,7 +725,48 @@ mod tests {
         validate_existing_target_with(&target, |kind| kind == OTHER_KIND).unwrap();
         assert_eq!(
             validate_existing_target(&target),
-            Err(DatabasePathError::InvalidExistingTarget)
+            Err(DatabasePathRefusal {
+                error: DatabasePathError::InvalidExistingTarget,
+                target: Some(target.clone()),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_resolved_and_contained_target_is_carried_for_probing() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("carried-target");
+        let base = fixture.mkdir("base");
+        let outside = fixture.file("outside.db");
+        let wrong = fixture.wrong_kind("base/wrong.db");
+        symlink("../outside.db", base.join("out")).unwrap();
+        symlink("absent", base.join("dangling")).unwrap();
+        symlink("loop", base.join("loop")).unwrap();
+        let context = DatabasePathContext::invocation_directory(&base);
+        let refusal = |path: &str| classify_database_path(Path::new(path), &context).unwrap_err();
+
+        use DatabasePathError::{InvalidExistingTarget, InvalidParent, RelativeEscape};
+        let long = "n".repeat(300);
+        for (path, error) in [
+            ("absent/db", InvalidParent),
+            ("wrong.db/db", InvalidParent),
+            ("../outside.db", RelativeEscape),
+            ("out", RelativeEscape),
+            ("dangling", InvalidExistingTarget),
+            ("loop", InvalidExistingTarget),
+            (long.as_str(), InvalidExistingTarget),
+        ] {
+            let refused = refusal(path);
+            assert_eq!(refused.error, error, "{path}");
+            assert!(refused.target.is_none(), "{path}: {:?}", refused.target);
+        }
+        assert!(outside.is_file(), "the escaped target exists");
+        // The control: a target that was resolved is carried.
+        assert_eq!(
+            refusal("wrong.db").target,
+            Some(fs::canonicalize(wrong).unwrap())
         );
     }
 
@@ -720,7 +790,10 @@ mod tests {
                 assert_eq!(kind, grax_storage::DatabaseTargetKind::Other);
                 grax_storage::selected_database_accepts_existing_target_kind(kind)
             }),
-            Err(DatabasePathError::InvalidExistingTarget)
+            Err(DatabasePathRefusal {
+                error: DatabasePathError::InvalidExistingTarget,
+                target: Some(fifo.clone()),
+            })
         );
         assert_eq!(
             validate_database_path(

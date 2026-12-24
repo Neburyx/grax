@@ -12,6 +12,7 @@ use crate::{
         batch::MutationBatch,
         codec::LogicalValue,
         family::CfId,
+        latch::WriteLatch,
         point::PointRead,
         traversal::{BorrowingTraversal, TraversalBounds},
     },
@@ -22,9 +23,10 @@ use super::{
     codec_error,
     definitions::NativeTxn,
     read::{read_guard, RocksValueGuard},
-    status::{engine_status, Site},
+    status::Site,
     traversal::{
-        batch_traversal_supported, unsupported_borrowing_family, LiveReads, RocksBorrowingTraversal,
+        batch_traversal_supported, unsupported_borrowing_family, LiveReads,
+        RocksBorrowingTraversal, Scan,
     },
     RocksDatabaseOwner,
 };
@@ -55,7 +57,8 @@ fn batch_family(family: CfId) -> BatchFamily {
         | CfId::PropIndex
         | CfId::StatIndexEntryCount
         | CfId::StatIndexDistinctCount
-        | CfId::IndexJobs => BatchFamily::Extended,
+        | CfId::IndexJobs
+        | CfId::StatIndexValueCount => BatchFamily::Extended,
         CfId::LabelFwd
         | CfId::LabelRev
         | CfId::ReltypeFwd
@@ -122,7 +125,8 @@ pub(crate) struct RocksMutationBatch<'session> {
     staged: &'session StagedRows,
     txn: &'session NativeTxn<'session>,
     live: &'session LiveReads,
-    handles: [Option<Arc<BoundColumnFamily<'session>>>; 24],
+    latch: &'session Arc<WriteLatch>,
+    handles: [Option<Arc<BoundColumnFamily<'session>>>; 25],
 }
 
 impl<'session> RocksMutationBatch<'session> {
@@ -134,7 +138,7 @@ impl<'session> RocksMutationBatch<'session> {
         core_only: bool,
     ) -> Result<Self, StorageError> {
         live.refuse_write()?;
-        let mut handles: [Option<Arc<BoundColumnFamily<'session>>>; 24] =
+        let mut handles: [Option<Arc<BoundColumnFamily<'session>>>; 25] =
             std::array::from_fn(|_| None);
         for family in CfId::ALL {
             let open = match batch_family(family) {
@@ -150,6 +154,7 @@ impl<'session> RocksMutationBatch<'session> {
             staged,
             txn,
             live,
+            latch: &owner.latch,
             handles,
         })
     }
@@ -176,7 +181,7 @@ impl<'session> RocksMutationBatch<'session> {
         let handle = self.handle(family)?;
         self.live.refuse_write()?;
         let prior = if capture_prior {
-            read_guard(self.txn, handle, key.as_bytes())?
+            read_guard(self.latch, self.txn, handle, key.as_bytes())?
         } else {
             None
         };
@@ -184,7 +189,7 @@ impl<'session> RocksMutationBatch<'session> {
         self.staged.check_fault()?;
         self.txn
             .put_cf(handle, key.as_bytes(), value.as_bytes())
-            .map_err(|error| engine_status(&error, Site::Write))?;
+            .map_err(|error| self.latch.engine_status(&error, Site::Write))?;
         self.staged.record();
         Ok(prior)
     }
@@ -199,7 +204,7 @@ impl<'session> RocksMutationBatch<'session> {
         let handle = self.handle(family)?;
         self.live.refuse_write()?;
         let prior = if capture_prior {
-            read_guard(self.txn, handle, key.as_bytes())?
+            read_guard(self.latch, self.txn, handle, key.as_bytes())?
         } else {
             None
         };
@@ -207,7 +212,7 @@ impl<'session> RocksMutationBatch<'session> {
         self.staged.check_fault()?;
         self.txn
             .delete_cf(handle, key.as_bytes())
-            .map_err(|error| engine_status(&error, Site::Write))?;
+            .map_err(|error| self.latch.engine_status(&error, Site::Write))?;
         self.staged.record();
         Ok(prior)
     }
@@ -224,7 +229,7 @@ impl PointRead for RocksMutationBatch<'_> {
         #[cfg(test)]
         crate::kv::read_fault::check(family)?;
         let key = family.descriptor().key.encode(key).map_err(codec_error)?;
-        read_guard(self.txn, self.handle(family)?, key.as_bytes())
+        read_guard(self.latch, self.txn, self.handle(family)?, key.as_bytes())
     }
 }
 
@@ -274,7 +279,13 @@ impl BorrowingTraversal for RocksMutationBatch<'_> {
         if !batch_traversal_supported(family) {
             return Err(unsupported_borrowing_family(family));
         }
-        RocksBorrowingTraversal::open(self.txn, self.live, self.handle(family)?, family, bounds)
+        let scan = Scan::new(family, bounds, Arc::clone(self.latch))?;
+        Ok(RocksBorrowingTraversal::open(
+            self.txn,
+            self.live,
+            self.handle(family)?,
+            scan,
+        ))
     }
 }
 
@@ -355,8 +366,8 @@ mod tests {
     }
 
     #[test]
-    fn mutation_batch_supports_exactly_seventeen_families() {
-        assert_eq!(BATCH_FAMILIES.len(), 17);
+    fn mutation_batch_supports_exactly_eighteen_families() {
+        assert_eq!(BATCH_FAMILIES.len(), 18);
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         let session = owner.begin_write().unwrap();
@@ -371,8 +382,8 @@ mod tests {
     }
 
     #[test]
-    fn core_only_batch_skips_exactly_eight_families() {
-        assert_eq!(BATCH_EXTENDED.len(), 8);
+    fn core_only_batch_skips_exactly_nine_families() {
+        assert_eq!(BATCH_EXTENDED.len(), 9);
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         let session = owner.begin_write().unwrap();
@@ -518,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_writes_all_seventeen_families_that_a_reader_then_sees() {
+    fn a_batch_writes_all_eighteen_families_that_a_reader_then_sees() {
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         write_all_samples(&owner);

@@ -60,7 +60,9 @@ pub const M_MAX_DEGREE_BASELINE_CREATED: &str = "stat_max_degree_baseline_edges_
 ///
 /// Version 4 counts the edges ever created in their own `meta` key, anchors the degree baseline to
 /// that count instead of to the edge-id allocator, and drops the unused upper-bound key.
-pub const SCHEMA_VERSION: u32 = 4;
+///
+/// Version 5 stores the number of entries of each indexed value in its own family.
+pub const SCHEMA_VERSION: u32 = 5;
 
 // ---- key codecs (big-endian => byte order == numeric order) --------------------------------
 #[inline]

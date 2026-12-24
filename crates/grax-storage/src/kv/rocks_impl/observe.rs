@@ -2,11 +2,7 @@
 
 use rocksdb::{IteratorMode, ReadOptions, WaitForCompactOptions};
 
-use super::{
-    definitions::column_family_name,
-    status::{engine_status, Site},
-    RocksDatabaseOwner,
-};
+use super::{definitions::column_family_name, status::Site, RocksDatabaseOwner};
 use crate::{
     db::StoreRows,
     kv::{family::CfId, fault::LiveTableFile},
@@ -41,7 +37,7 @@ impl RocksDatabaseOwner {
         let mut files: Vec<_> = self
             .inner
             .live_files()
-            .map_err(|error| engine_status(&error, Site::Measure))?
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))?
             .into_iter()
             .map(|file| LiveTableFile {
                 family: file.column_family_name,
@@ -70,11 +66,11 @@ impl RocksDatabaseOwner {
                 error.kind() != rocksdb::ErrorKind::TimedOut,
                 "the engine's background work did not settle within 60 seconds: {error}"
             );
-            engine_status(&error, Site::Measure)
+            self.latch.engine_status(&error, Site::Measure)
         })
     }
 
-    /// Every row of the 24 families, read at one snapshot, in `CfId::ALL` order. The `default`
+    /// Every row of the 25 families, read at one snapshot, in `CfId::ALL` order. The `default`
     /// family, which Grax never writes, is not read.
     pub(crate) fn store_rows_for_test(&self) -> Result<StoreRows, StorageError> {
         let snapshot = self.inner.snapshot();
@@ -89,7 +85,7 @@ impl RocksDatabaseOwner {
                     .iterator_cf_opt(&handle, options, IteratorMode::Start)
                     .map(|row| {
                         row.map(|(k, v)| (k.to_vec(), v.to_vec()))
-                            .map_err(|error| engine_status(&error, Site::Read))
+                            .map_err(|error| self.latch.engine_status(&error, Site::Read))
                     })
                     .collect::<Result<_, _>>()?;
                 Ok((column_family_name(family), rows))
@@ -112,7 +108,7 @@ mod tests {
         let owner = fresh_owner(&dir);
         write_all_samples(&owner);
         let rows = owner.store_rows_for_test().unwrap();
-        assert_eq!(rows.len(), 24);
+        assert_eq!(rows.len(), 25);
         for (sample, (name, family_rows)) in samples().iter().zip(&rows) {
             assert_eq!(sample.family.descriptor().name, *name);
             assert!(

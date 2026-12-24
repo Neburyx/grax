@@ -15,7 +15,9 @@ use crate::kv::{
 use crate::IndexReadProduct as _;
 
 mod cleanup_resume;
+mod no_search;
 mod same_value;
+mod scan_end;
 
 const LABEL: LabelId = LabelId(1);
 const PROP: PropKeyId = PropKeyId(1);
@@ -62,6 +64,8 @@ fn key_bytes(key: LogicalValue<'_>) -> Vec<u8> {
     match key {
         LogicalValue::Bytes(bytes) => bytes.to_vec(),
         LogicalValue::U32(id) => id.to_be_bytes().to_vec(),
+        LogicalValue::U64(id) => id.to_be_bytes().to_vec(),
+        LogicalValue::Utf8(name) => name.as_bytes().to_vec(),
         other => panic!("unexpected key kind {other:?}"),
     }
 }
@@ -435,9 +439,9 @@ fn the_drop_scan_is_released_before_the_first_mutation_on_exhaustion() {
     // Counted, then collected: two traversals of the list's own family, both released before the
     // first mutation.
     assert_eq!(report.scans, 2);
-    // Three removals with their two statistic updates each, the catalog and two statistic removals,
-    // and the job row.
-    assert_eq!(report.mutations, 13);
+    // Three removals with their value count and two statistic updates each, the catalog and two
+    // statistic removals, and the job row.
+    assert_eq!(report.mutations, 16);
     assert!(report.live_at_mutation.iter().all(|live| *live == 0));
     assert_eq!(report.live_at_return, 0);
     assert!(report.after.is_ok());
@@ -491,8 +495,9 @@ fn the_backfill_scan_is_released_before_the_first_mutation_on_exhaustion() {
     // Counted, then collected: two traversals of the list's own family, both released before the
     // first mutation.
     assert_eq!(report.scans, 2);
-    // Five insertions with their two statistic updates each, then the catalog and job rows.
-    assert_eq!(report.mutations, 17);
+    // Five insertions with their value count and two statistic updates each, then the catalog and
+    // job rows.
+    assert_eq!(report.mutations, 22);
     assert!(report.live_at_mutation.iter().all(|live| *live == 0));
     assert_eq!(report.live_at_return, 0);
     assert!(report.after.is_ok());
@@ -569,20 +574,20 @@ fn entry_costs_stay_inside_the_constants_segment_sizing_relies_on() {
         cost(first),
         (
             PROP_INDEX_ENTRY_MAX_MUTATIONS,
-            key + PROP_INDEX_ENTRY_FIXED_BYTES
+            2 * key + PROP_INDEX_ENTRY_FIXED_BYTES
         )
     );
-    assert_eq!(cost(repeat), (2, key + 8));
+    assert_eq!(cost(repeat), (3, 2 * key + 8));
 
-    let whole = ValueCheck::Whole;
-    let gone = batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, 2, whole).unwrap();
-    let last = batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, 1, whole).unwrap();
-    assert_eq!(cost(gone), (2, key + 8));
+    let mut remove =
+        |node| batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, node, Removal::Write);
+    let (gone, last) = (remove(2).unwrap(), remove(1).unwrap());
+    assert_eq!(cost(gone), (3, 2 * key + 8));
     assert_eq!(
         cost(last),
         (
             PROP_INDEX_ENTRY_MAX_MUTATIONS,
-            key + PROP_INDEX_ENTRY_FIXED_BYTES
+            2 * key + PROP_INDEX_ENTRY_FIXED_BYTES
         )
     );
 }
@@ -746,7 +751,8 @@ fn the_reserve_covers_every_bookkeeping_write_a_segment_can_end_with() {
 
 #[test]
 fn the_byte_room_holds_exactly_the_entries_that_provably_fit() {
-    let entry = |value: Value| 8 + order_key::encode(&value).unwrap().len() as u64 + 8 + 16;
+    // The entry and its value's count, as long, and the two statistics.
+    let entry = |value: Value| 2 * (8 + order_key::encode(&value).unwrap().len() as u64 + 8) + 16;
     for cleanup in [true, false] {
         // The first two entries in the order each segment takes them.
         let two = if cleanup {
@@ -770,7 +776,7 @@ fn the_byte_room_holds_exactly_the_entries_that_provably_fit() {
             let (outcome, (mutations, used)) = run_sized(db, f.job, cleanup, limits);
             assert_eq!(outcome, SegmentOutcome::Progressed, "cleanup={cleanup}");
             assert!(used <= bytes, "cleanup={cleanup}: {used} > {bytes}");
-            (mutations - 2) / 3
+            (mutations - 2) / 4
         };
         assert_eq!(
             at(reserve + two),
@@ -829,7 +835,7 @@ fn choosing_the_affordable_prefix_of_a_huge_batch_is_linear() {
     let mut recording = WriteCost::default();
     recording.add(2, 100);
     let budget = SegmentBudget::sized(WriteLimits {
-        max_write_mutations: 3 * 100_000 + 2,
+        max_write_mutations: 4 * 100_000 + 2,
         ..WriteLimits::default()
     });
     let started = std::time::Instant::now();

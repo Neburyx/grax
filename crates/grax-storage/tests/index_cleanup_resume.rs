@@ -445,8 +445,8 @@ fn observe(s: &Store) -> Observed {
 
 #[test]
 fn a_resumed_cleanup_does_and_reserves_exactly_what_a_from_start_one_does() {
-    // Eight mutations cut some lists short, and leave the last entry no room to also finish.
-    let limits = limits(8, DEFAULT_BYTES);
+    // Eleven mutations cut some lists short, and leave the last entry no room to also finish.
+    let limits = limits(11, DEFAULT_BYTES);
     let entries = runs(&[(1, 3), (2, 3), (3, 1), (4, 1), (5, 1), (6, 1)]);
     let resumed = store("twin-resumed", limits, &entries);
     let mut reopened = store("twin-reopened", limits, &entries);
@@ -518,7 +518,7 @@ fn assert_retried(
 fn a_segment_that_commits_nothing_leaves_the_position_where_it_was() {
     let mut live = runs(&[(1, 4), (2, 4), (3, 4), (4, 4), (5, 4), (6, 4)]);
     let total = live.len();
-    let s = store("refused", limits(12, DEFAULT_BYTES), &live);
+    let s = store("refused", limits(14, DEFAULT_BYTES), &live);
     assert_eq!(s.step(3).unwrap(), Progressed);
     live.drain(..3);
     assert_eq!(s.position(), Some(s.key((1, 3))));

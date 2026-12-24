@@ -50,7 +50,7 @@ pub fn seeded_mixed_operations() -> Vec<String> {
     reopened_dump_probing(probes, build_seeded_mixed_operations)
 }
 
-fn run_job(db: &Database, job: IndexJobId) -> Result<(), StorageError> {
+pub(super) fn run_job(db: &Database, job: IndexJobId) -> Result<(), StorageError> {
     for _ in 0..SEGMENT_LIMIT {
         match db.run_index_job_segment(job, SEGMENT_BATCH)? {
             SegmentOutcome::Progressed => {}

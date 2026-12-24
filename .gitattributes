@@ -1,2 +1,5 @@
 # The file header prefix holds CR LF bytes and no NUL, so Git would treat it as text.
 testkit/reference/**/*.bin binary
+# Reference files are pinned by a digest of their bytes.
+testkit/reference/**/*.json text eol=lf
+testkit/reference-pins/*.txt text eol=lf

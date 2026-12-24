@@ -22,6 +22,8 @@ use crate::kv::lifecycle::{
     database_physical_bytes, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
     MeasurementAvailability, SelectedDatabaseLifecycle,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::owner::TableSettingsForTest;
 use crate::kv::owner::{
     DatabaseOwner, InitializationSession, OpenObservation, SelectedDatabaseOwner,
     SelectedInitializationSession, SelectedSnapshot, StoreOptions,
@@ -46,6 +48,7 @@ use crate::prop_index::{
 use crate::read::IndexJobRead;
 use crate::record::{decode, encode, EdgeRecord, NodeRecord};
 use crate::registry::{TxnKind, TxnRegistry};
+use crate::scheduler::gate::SchedulerGate;
 use crate::scheduler::SchedulerShared;
 use crate::tables::*;
 use crate::{
@@ -65,6 +68,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
+mod health;
 mod resume;
 use resume::{Resume, ResumePositions};
 #[cfg(test)]
@@ -106,8 +110,8 @@ pub struct SpaceReport {
     pub stats_meta: u64,
     /// `prop_index` (P3 scope item 7's "index write-amplification" gate): every physical entry's
     /// full key length (`k_gen`'s 8-byte prefix + the encoded `OrderKey` + the trailing 8-byte
-    /// `NodeId`) across every generation currently on disk, `Online` or not — the value type is
-    /// `()`, so the key length is the entire logical cost. Isolated from the B+E fields above since
+    /// `NodeId`) across every generation currently on disk, `Online` or not (the value type is
+    /// `()`), and for each indexed value the key and value of its count. Isolated from the B+E fields above since
     /// it scales with indexed properties, not with the base graph.
     pub prop_index: u64,
 }
@@ -360,6 +364,20 @@ pub struct CommitEffects {
 /// the `WriteGate` permit is still held).
 pub trait EffectsSink: Send + Sync {
     fn consume(&self, effects: CommitEffects);
+
+    /// Called by a compaction run on its own thread once it holds the write lane, so no
+    /// [`consume`](Self::consume) runs until [`resume`](Self::resume). It must not fail, panic or
+    /// call into the database: a write would wait for the lane the run holds. No bound of the run
+    /// and no token of its caller covers it, so a sink with a worker of its own bounds its own
+    /// wait. The default does nothing.
+    fn quiesce(&self) {}
+
+    /// Ends a [`quiesce`](Self::quiesce), on every way out of the run, a panic included. The run
+    /// still holds the write lane, so this must not call into the database either. It must not
+    /// fail or panic. If `quiesce` panics, no `resume` follows. A panic from `resume` reaches the
+    /// run's caller, with the lane, the scheduler pause and the claim still let go, unless the run
+    /// was already panicking, which aborts the process. The default does nothing.
+    fn resume(&self) {}
 }
 
 /// The P1 stub consumer: discards everything. P7 implements the real cache-invalidation sink.
@@ -773,6 +791,8 @@ struct DatabaseInner {
     /// (upgraded and notified after a successful `create_index`/`drop_index` commit). It never owns
     /// the scheduler, so the facade→scheduler→`Arc<Database>`→core graph cannot cycle.
     scheduler_hook: Mutex<Option<Weak<SchedulerShared>>>,
+    /// Pauses the index scheduler of this database, whichever one is registered.
+    scheduler_gate: SchedulerGate,
     /// The one-active-service claim of this open database, see [`Database::serving_claim`].
     serving_claim: ActiveServiceClaim,
     /// Count of post-commit scheduler wakes published (Slice 02 observability): incremented once per
@@ -1104,6 +1124,65 @@ impl Database {
             options.no_automatic_compaction = true;
             options.no_open_record = true;
         })
+    }
+
+    /// **Test seam**: [`Database::create_with_recovery_config`] with the given table settings and,
+    /// unless `automatic_compaction`, the engine's automatic compaction off.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn create_with_table_settings_for_test(
+        path: impl AsRef<Path>,
+        settings: TableSettingsForTest,
+        automatic_compaction: bool,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        recovery: RecoveryConfig,
+    ) -> Result<Self, StorageError> {
+        Self::create_admitted(
+            path.as_ref(),
+            limits,
+            Budget {
+                governor: MemoryGovernor::new(memory.total_ceiling),
+                memory,
+            },
+            recovery,
+            Box::new(NoopEffectsSink),
+            |target, mut options| {
+                options.table_settings = settings;
+                options.no_automatic_compaction = !automatic_compaction;
+                SelectedDatabaseOwner::create(target, options)
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// **Test seam**: [`Database::open_with_recovery_config`] with the given table settings and,
+    /// unless `automatic_compaction`, the engine's automatic compaction off. The settings are not
+    /// recorded in the store, so every open that needs them passes them.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn open_with_table_settings_for_test(
+        path: impl AsRef<Path>,
+        settings: TableSettingsForTest,
+        automatic_compaction: bool,
+        limits: WriteLimits,
+        memory: MemoryConfig,
+        recovery: RecoveryConfig,
+    ) -> Result<Self, StorageError> {
+        Self::open_admitted(
+            path.as_ref(),
+            limits,
+            memory,
+            recovery,
+            Box::new(NoopEffectsSink),
+            None,
+            MemoryGovernor::new(memory.total_ceiling),
+            |options| {
+                options.table_settings = settings;
+                options.no_automatic_compaction = !automatic_compaction;
+            },
+            |_| {},
+        )
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -1553,11 +1632,15 @@ impl Database {
             meta_bytes += entry.key().len() as u64 + entry.value().len() as u64;
         }
         // `prop_index` keys are variable-length (`k_gen`'s 8-byte prefix + the encoded `OrderKey` +
-        // an 8-byte NodeId tiebreaker); the value is `()`, so the key length is the whole cost.
+        // an 8-byte NodeId tiebreaker); the value is `()`, so the key length is the whole cost. Each value also has a count row.
         let mut prop_index_bytes = 0u64;
         let mut cursor = lease.traverse(CfId::PropIndex, TraversalBounds::UNBOUNDED)?;
         while let Some(entry) = cursor.next_entry()? {
             prop_index_bytes += entry.key().len() as u64;
+        }
+        let mut cursor = lease.traverse(CfId::StatIndexValueCount, TraversalBounds::UNBOUNDED)?;
+        while let Some(entry) = cursor.next_entry()? {
+            prop_index_bytes += (entry.key().len() + entry.value().len()) as u64;
         }
         Ok(SpaceReport {
             node_records: sum_records(CfId::Nodes)?,
@@ -1798,6 +1881,7 @@ impl Database {
                 _path_lock: path_lock,
                 txn_registry: TxnRegistry::new(limits.max_open_read_txns),
                 scheduler_hook: Mutex::new(None),
+                scheduler_gate: SchedulerGate::default(),
                 serving_claim: ActiveServiceClaim::new(),
                 post_commit_wakes: AtomicU64::new(0),
                 seg_gate: SegmentGate::new(),
@@ -2073,6 +2157,24 @@ impl Database {
         *self.core.scheduler_hook.lock().unwrap() = None;
     }
 
+    pub(crate) fn scheduler_gate(&self) -> &SchedulerGate {
+        &self.core.scheduler_gate
+    }
+
+    /// Whether the index scheduler is paused, as it is while a compaction or a backup runs: true
+    /// from the moment a pause is asked for, when a tick may still be finishing, until the last
+    /// pause ends.
+    pub fn scheduler_paused(&self) -> bool {
+        self.core.scheduler_gate.paused()
+    }
+
+    /// Whether new reads are refused for maintenance: true from the moment a compaction closes
+    /// them until it admits them again, and for good when a seal keeps them closed. Answers from
+    /// the transaction registry alone and never calls the engine.
+    pub fn reads_held_by_maintenance(&self) -> bool {
+        self.core.txn_registry.reads_held()
+    }
+
     /// Number of post-commit scheduler wakes published — DDL registrations plus foreground mutations
     /// that created cleanup work (Slice 02 observability/tests); published by the commit path via
     /// `DatabaseInner::publish_scheduler_wake`.
@@ -2181,6 +2283,13 @@ impl Database {
         self.core.owner.lease_observation_for_test()
     }
 
+    /// Read leases opened so far, released or not, for tests that prove a refusal made no read.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn reads_opened_for_test(&self) -> u64 {
+        self.core.owner.leases_opened_for_test()
+    }
+
     /// Leased snapshot iterators requested on the owner so far, for tests that prove a refusal came
     /// first.
     #[cfg(test)]
@@ -2188,8 +2297,8 @@ impl Database {
         self.core.owner.iterators_opened_for_test()
     }
 
-    /// How many times a maintenance run has gone to sleep waiting for open reads to end; read
-    /// under the registry lock, so a nonzero value means the waiter has released it by sleeping.
+    /// How many times a maintenance run has decided to park until the open reads end. A waiter
+    /// counted here may not be asleep yet, and a wake sent from now on is remembered.
     #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn read_drain_waits_for_test(&self) -> u64 {
@@ -2221,7 +2330,11 @@ impl Database {
     /// writes (read-your-own-writes, ADR-065); `commit_seq` advances by one at commit. This is the
     /// uncancelled/no-deadline embedded convenience wrapper over the one controlled write machinery
     /// (an inert control context) — there is no second gate or bypass path.
+    ///
+    /// Once a failure has said the store can no longer write, this and every other write entrance
+    /// answer [`StorageError::WriteRefused`] until the store is reopened.
     pub fn begin_write(&self) -> Result<WriteTxn<'_>, StorageError> {
+        self.core.owner.admit_write()?;
         let permit = self
             .core
             .gate
@@ -2232,7 +2345,9 @@ impl Database {
     /// Begin an explicit write transaction that is cancellable and/or deadline-bounded *while waiting
     /// for the shared write lane* (Phase 5 Slice 03, ADR-025/037/049). A cancelled token or expired
     /// deadline observed before the permit is acquired fails with typed [`StorageError::Cancelled`] /
-    /// [`StorageError::DeadlineExceeded`] and never mutates. The same token/deadline is re-checked
+    /// [`StorageError::DeadlineExceeded`] and never mutates, except that once the store can no longer
+    /// write the answer is [`StorageError::WriteRefused`], whatever the token or deadline says. The
+    /// same token/deadline is re-checked
     /// **once**, immediately before durable commit begins in [`WriteTxn::commit`]; once the durable
     /// commit/fsync starts it is never interrupted or reinterpreted (a durable success is never turned
     /// into cancellation/timeout). Uses the identical permit and commit machinery as [`begin_write`],
@@ -2254,6 +2369,7 @@ impl Database {
         cancel: &CancellationToken,
         deadline: Option<Deadline>,
     ) -> Result<WriteTxn<'_>, StorageError> {
+        self.core.owner.admit_write()?;
         let permit = self
             .core
             .gate
@@ -2265,8 +2381,8 @@ impl Database {
     /// still fair-FIFO once queued) for a maintenance transaction. Not `pub` — the only callers are
     /// the maintenance drivers; a maintenance slot is not something arbitrary multi-statement
     /// callers should be able to claim. `cancel` makes only the lane **wait**
-    /// cancellable: the scheduler passes its shutdown token so a maintenance acquisition still
-    /// queued when shutdown is requested is removed promptly instead of blocking behind a
+    /// cancellable: the scheduler passes its tick's token so a maintenance acquisition still
+    /// queued when a shutdown or a pause is asked for is removed promptly instead of blocking behind a
     /// foreground writer; `None` leaves the wait uncancellable. An already-acquired permit is
     /// unaffected either way: a commit once begun is not interrupted, and its result is never
     /// reinterpreted as a cancellation or an expiry. A failure before the engine's commit changed
@@ -2298,6 +2414,7 @@ impl Database {
                 cap: self.core.governor.cap(),
             }));
         }
+        self.core.owner.admit_write()?;
         let permit = self
             .core
             .gate
@@ -2330,6 +2447,8 @@ impl Database {
                 "injected store begin_write failure (test)".to_string(),
             ));
         }
+        // The latch may have been set while this writer waited for the permit.
+        self.core.owner.admit_write()?;
         let session = self.core.owner.begin_write()?;
         let reg_id = self.core.txn_registry.register(TxnKind::Write, 0)?;
         Ok(WriteTxn {
@@ -2553,11 +2672,12 @@ impl Database {
     }
 
     /// [`Database::run_index_job_segment`] whose maintenance-slot **wait** is cancellable (Slice 03):
-    /// the scheduler passes its shutdown token so a segment still queued for the lane when shutdown is
-    /// requested is dropped promptly. Once the permit is acquired, cancellation no longer affects the
-    /// segment: a commit once begun is not interrupted, and its result is never reinterpreted as a
-    /// cancellation or an expiry. A failure before the engine's commit changed nothing; an error from
-    /// that commit leaves the outcome unknown. Crate-private: the scheduler is the only caller.
+    /// the scheduler passes its tick's token so a segment still queued for the lane when a shutdown or
+    /// a pause is asked for is dropped promptly. Once the permit is acquired, cancellation no
+    /// longer affects the segment: a commit once begun is not interrupted, and its result is never
+    /// reinterpreted as a cancellation or an expiry. A failure before the engine's commit changed
+    /// nothing; an error from that commit leaves the outcome unknown. Crate-private: the scheduler
+    /// is the only caller.
     pub(crate) fn run_index_job_segment_controlled(
         &self,
         job_id: IndexJobId,
@@ -2823,19 +2943,21 @@ impl Database {
     /// ([`WriteLimits::max_write_mutations`], [`WriteLimits::max_write_bytes`]) ask for, with the
     /// write lane released between them. Each is read again in the transaction that retires it: one
     /// that is no longer `Failed`, or whose job record is gone, is left alone. One that fails after
-    /// the listing waits for the next call. With nothing to retire no write transaction is opened.
+    /// the listing waits for the next call. With nothing to retire no write transaction is opened,
+    /// but once the store can no longer write the call is refused with
+    /// [`StorageError::WriteRefused`] before anything is read, whatever there is to retire.
     ///
     /// A generation whose own writes do not fit a limit is left `Failed`, with no job id taken for
     /// it, and the others are still retired. Once the whole list has been gone through, the call
     /// returns [`StorageError::WriteTooLarge`] for the first such generation. It is retired by a
     /// call made after the store is reopened with limits that admit it. While such a generation can
     /// still be listed (it is `Failed` and its job record is present), every scheduler tick whose
-    /// reclamation gets as far as it, and that no other failure or shutdown ends, is a refused
-    /// tick: the failure count grows, the base wait doubles up to its ceiling (the jitter added to
-    /// each wait can make it a quarter longer), and neither the idle count nor the completed wake
-    /// is published. The rest of the tick's work, the cleanup jobs just created included, still
-    /// runs unless a failure that ends the tick (one that is not a single job's own) or a shutdown
-    /// stops it, and a new wake cuts the wait short.
+    /// reclamation gets as far as it, and that no other failure, pause or shutdown ends, is a
+    /// refused tick: the failure count grows, the base wait doubles up to its ceiling (the jitter
+    /// added to each wait can make it a quarter longer), and neither the idle count nor the
+    /// completed wake is published. The rest of the tick's work, the cleanup jobs just created
+    /// included, still runs unless a failure that ends the tick (one that is not a single job's
+    /// own), a pause or a shutdown stops it, and a new wake cuts the wait short.
     ///
     /// The lists are held under [`MemoryOwner::JobStaging`]: eight bytes for each listed generation
     /// and four for its new job id. If both do not fit, the call is refused whole with
@@ -2887,6 +3009,8 @@ impl Database {
         &self,
         cancel: Option<&CancellationToken>,
     ) -> Result<Vec<IndexJobId>, StorageError> {
+        // Before the candidates are read, so a failed store answers with the refusal.
+        self.core.owner.admit_write()?;
         let mut slot = None;
         match self.reclaim_failed_generations_inner(cancel, Some(&mut slot), None) {
             Ok(ids) => Ok(ids.map_or_else(Vec::new, |ids| ids.items)),
@@ -3071,7 +3195,8 @@ impl Database {
     /// wait for the next call. The result counts the rows this call deleted. Under limits that admit
     /// not even one deletion, the first deletion a call attempts refuses it with
     /// [`StorageError::WriteTooLarge`], nothing deleted; a call that finds nothing to delete still
-    /// returns `Ok(0)`.
+    /// returns `Ok(0)`, unless the store can no longer write, when it is refused with
+    /// [`StorageError::WriteRefused`] before anything is read.
     /// A cheap read-only pre-check skips opening a write transaction on a tick where the bound
     /// already holds, which is the common case once a database is caught up.
     ///
@@ -3112,6 +3237,8 @@ impl Database {
 
     /// The public call, with `cancel` on every wait for the write lane.
     fn prune_reporting(&self, cancel: Option<&CancellationToken>) -> Result<u64, StorageError> {
+        // Before the candidates are read, as for reclamation.
+        self.core.owner.admit_write()?;
         let mut slot = None;
         self.prune_in_chunks(cancel, Some(&mut slot), None)
             .map_err(|stop| {
@@ -5362,7 +5489,7 @@ impl<'db> WriteTxn<'db> {
                 generation.get(),
                 order_key,
                 node.get(),
-                ValueCheck::Whole,
+                Removal::Write,
             )
         })?;
         self.charge(cost)?;
@@ -5851,8 +5978,8 @@ fn batch_apply_delete_edge(
 }
 
 /// Bounded existence check over `node`'s incident adjacency rows (Phase R Slice 5 sub-slice 5b
-/// Story 4), mirroring `batch_prop_index_any`'s exact existing pattern: a short-circuiting bounded
-/// traversal per family, each cursor dropped before any subsequent mutation.
+/// Story 4): a short-circuiting bounded traversal per family, each cursor dropped before any
+/// subsequent mutation.
 fn batch_node_has_edges(tables: &impl MutationBatch, node: u64) -> Result<bool, StorageError> {
     let lo = k_out(node, 0, 0);
     let hi = k_out(node, u32::MAX, u64::MAX);
@@ -5983,8 +6110,6 @@ fn batch_apply_prop_index_insert(
     order_key_bytes: &[u8],
     node: u64,
 ) -> Result<WriteCost, StorageError> {
-    let is_new_value = !batch_prop_index_any(tables, index_id, generation, order_key_bytes, None)?;
-
     let mut cost = WriteCost::default();
     let key = k_prop_index(index_id, generation, order_key_bytes, node);
     let entry_is_new = tables
@@ -6004,6 +6129,23 @@ fn batch_apply_prop_index_insert(
         k_gen(index_id, generation),
     )?;
     cost.add(1, 8);
+    let value_key = k_value_count(index_id, generation, order_key_bytes);
+    let row = batch_value_row(tables, &value_key)?;
+    let is_new_value = matches!(row, ValueRow::Absent);
+    let count = match row {
+        ValueRow::Absent => 1,
+        ValueRow::Count(count) => count
+            .checked_add(1)
+            .ok_or_else(|| damaged_value_count(index_id, generation))?,
+        ValueRow::Damaged => return Err(damaged_value_count(index_id, generation)),
+    };
+    tables.blind_put(
+        CfId::StatIndexValueCount,
+        LogicalValue::Bytes(&value_key),
+        LogicalValue::U64(count),
+    )?;
+    // The row's key and value together are as long as the entry's key.
+    cost.add(1, key.len() as u64);
     if is_new_value {
         batch_stat_inc_gen(
             tables,
@@ -6015,16 +6157,14 @@ fn batch_apply_prop_index_insert(
     Ok(cost)
 }
 
-/// How a removal finds out whether it took the last entry of its value.
+/// What a removal does with a count that is not there or cannot be read.
 #[derive(Debug, Clone, Copy)]
-enum ValueCheck {
-    /// Look for any entry of the value.
-    Whole,
-    /// The caller knows the value has another entry: the one it removes next.
-    Held,
-    /// Look only above the removed key. Right only while no live entry of the generation sorts
-    /// below that key.
-    After,
+enum Removal {
+    /// An ordinary write: refuse rather than guess.
+    Write,
+    /// Cleanup of a generation: take the count as already gone and go on. `value_goes_on` says
+    /// that the next entry has this entry's value, so a count of one is too low to be used.
+    Cleanup { value_goes_on: bool },
 }
 
 fn batch_apply_prop_index_remove(
@@ -6033,7 +6173,7 @@ fn batch_apply_prop_index_remove(
     generation: u32,
     order_key_bytes: &[u8],
     node: u64,
-    check: ValueCheck,
+    removal: Removal,
 ) -> Result<WriteCost, StorageError> {
     let mut cost = WriteCost::default();
     let key = k_prop_index(index_id, generation, order_key_bytes, node);
@@ -6050,16 +6190,35 @@ fn batch_apply_prop_index_remove(
         k_gen(index_id, generation),
     )?;
     cost.add(1, 8);
-    let now_empty = match check {
-        ValueCheck::Held => false,
-        ValueCheck::Whole => {
-            !batch_prop_index_any(tables, index_id, generation, order_key_bytes, None)?
-        }
-        ValueCheck::After => {
-            !batch_prop_index_any(tables, index_id, generation, order_key_bytes, Some(node))?
+    let value_key = k_value_count(index_id, generation, order_key_bytes);
+    // `None` is a count that could not be used: what is left of its row goes, and the total of
+    // different values stays as it is.
+    let left = match (batch_value_row(tables, &value_key)?, removal) {
+        // Lowering the total here as well would be a change the segment has not priced.
+        (
+            ValueRow::Count(1),
+            Removal::Cleanup {
+                value_goes_on: true,
+            },
+        ) => None,
+        (ValueRow::Count(count), _) => Some(count - 1),
+        (ValueRow::Absent | ValueRow::Damaged, Removal::Cleanup { .. }) => None,
+        (ValueRow::Absent | ValueRow::Damaged, Removal::Write) => {
+            return Err(damaged_value_count(index_id, generation));
         }
     };
-    if now_empty {
+    match left {
+        Some(left @ 1..) => tables.blind_put(
+            CfId::StatIndexValueCount,
+            LogicalValue::Bytes(&value_key),
+            LogicalValue::U64(left),
+        )?,
+        Some(0) | None => {
+            tables.blind_delete(CfId::StatIndexValueCount, LogicalValue::Bytes(&value_key))?
+        }
+    }
+    cost.add(1, key.len() as u64);
+    if left == Some(0) {
         batch_stat_dec_gen(
             tables,
             CfId::StatIndexDistinctCount,
@@ -6068,30 +6227,6 @@ fn batch_apply_prop_index_remove(
         cost.add(1, 8);
     }
     Ok(cost)
-}
-
-/// Whether the value has a live entry: any at all, or with `after`, one above that node's key.
-fn batch_prop_index_any(
-    tables: &impl MutationBatch,
-    index_id: u32,
-    generation: u32,
-    order_key_bytes: &[u8],
-    after: Option<u64>,
-) -> Result<bool, StorageError> {
-    let from = k_prop_index(index_id, generation, order_key_bytes, after.unwrap_or(0));
-    let hi = k_prop_index(index_id, generation, order_key_bytes, u64::MAX);
-    let start = match after {
-        Some(_) => TraversalBound::Excluded(LogicalValue::Bytes(&from)),
-        None => TraversalBound::Included(LogicalValue::Bytes(&from)),
-    };
-    let mut cursor = tables.traverse(
-        CfId::PropIndex,
-        TraversalBounds {
-            start,
-            end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
-        },
-    )?;
-    Ok(cursor.next_entry()?.is_some())
 }
 
 fn batch_stat_dec_gen(
@@ -6115,6 +6250,40 @@ fn batch_stat_dec_gen(
     } else {
         tables.blind_put(family, LogicalValue::Bytes(&key), LogicalValue::U64(next))
     }
+}
+
+/// The key of a value's entry count: a `prop_index` key without the node.
+fn k_value_count(index_id: u32, generation: u32, order_key_bytes: &[u8]) -> Vec<u8> {
+    [&k_gen(index_id, generation)[..], order_key_bytes].concat()
+}
+
+/// The stored entry count of a value.
+enum ValueRow {
+    Absent,
+    /// Never zero.
+    Count(u64),
+    /// Not eight bytes, or zero.
+    Damaged,
+}
+
+/// Read as bytes, not decoded by the adapter: damage found here concerns one value and must not
+/// mark the store unusable.
+fn batch_value_row(tables: &impl MutationBatch, key: &[u8]) -> Result<ValueRow, StorageError> {
+    let Some(guard) = tables.point_get(CfId::StatIndexValueCount, LogicalValue::Bytes(key))? else {
+        return Ok(ValueRow::Absent);
+    };
+    Ok(
+        match <[u8; 8]>::try_from(guard.as_bytes()).map(u64::from_be_bytes) {
+            Ok(count) if count > 0 => ValueRow::Count(count),
+            _ => ValueRow::Damaged,
+        },
+    )
+}
+
+fn damaged_value_count(index_id: u32, generation: u32) -> StorageError {
+    StorageError::Corrupt(format!(
+        "{DAMAGED_VALUE_COUNT}index {index_id}, generation {generation}"
+    ))
 }
 
 fn batch_apply_set_index_catalog(
@@ -6234,7 +6403,7 @@ fn batch_maintain_prop_index_entry(
                 generation,
                 &enc,
                 node,
-                ValueCheck::Whole,
+                Removal::Write,
             )?);
         }
     }
@@ -6479,6 +6648,8 @@ fn batch_apply_set_label(
 const CATALOG_ROW_MISSING: &str = "index_catalog missing a row for ";
 const LABEL_INDEX_KEY_LEN: &str = "label_index key not 12 bytes";
 const PROP_INDEX_KEY_SHORT: &str = "property-index key shorter than its fixed parts";
+/// A value count of one generation that cannot be used.
+const DAMAGED_VALUE_COUNT: &str = "stat_index_value_count is missing or damaged in ";
 /// Names the per-generation entry counter, whose overflow is one job's.
 const INDEX_COUNT_STAT: &str = "stat_index_count";
 
@@ -6494,6 +6665,7 @@ pub(crate) fn is_job_error(error: &StorageError) -> bool {
         | StorageError::IndexJobNotFound { .. } => true,
         StorageError::Corrupt(text) => {
             text.starts_with(CATALOG_ROW_MISSING)
+                || text.starts_with(DAMAGED_VALUE_COUNT)
                 || text == LABEL_INDEX_KEY_LEN
                 || text == PROP_INDEX_KEY_SHORT
         }
@@ -7475,10 +7647,10 @@ fn decode_label_frontier_node(entry: TraversalEntry<'_>) -> Result<u64, StorageE
 /// least one more matching key exists beyond them. The scan starts just after `after`, a key
 /// earlier segments removed everything up to, or else at the prefix. Neutral replacement for the
 /// former raw `scan_generation_prefix`: reads through the existing `CfId::PropIndex` borrowing traversal arm, generic over `impl
-/// BorrowingTraversal` (mirroring `scan_label_from_neutral`'s own generalization). The upper bound
-/// stays unbounded (a `prop_index` key's suffix bytes make a fixed upper bound impossible to
-/// construct directly), so the manual `starts_with` prefix check that stops the scan is preserved
-/// exactly, byte for byte, from the raw version.
+/// BorrowingTraversal` (mirroring `scan_label_from_neutral`'s own generalization). The scan ends
+/// before the prefix's successor, so the engine does not walk removed entries of what follows; only
+/// the all-`0xFF` prefix has no successor and is left unbounded. The `starts_with` check stays as a
+/// guard.
 fn scan_generation_prefix_neutral(
     local: &impl BorrowingTraversal,
     index_id: u32,
@@ -7493,14 +7665,14 @@ fn scan_generation_prefix_neutral(
         Some(key) => TraversalBound::Excluded(LogicalValue::Bytes(key)),
         None => TraversalBound::Included(LogicalValue::Bytes(&prefix)),
     };
+    let past_prefix = order_key::successor(&prefix);
+    let end = past_prefix
+        .as_deref()
+        .map_or(TraversalBound::Unbounded, |key| {
+            TraversalBound::Excluded(LogicalValue::Bytes(key))
+        });
     let walk = |take: &mut dyn FnMut(&[u8]) -> bool| -> Result<bool, StorageError> {
-        let mut cursor = local.traverse(
-            CfId::PropIndex,
-            TraversalBounds {
-                start,
-                end: TraversalBound::Unbounded,
-            },
-        )?;
+        let mut cursor = local.traverse(CfId::PropIndex, TraversalBounds { start, end })?;
         segment_budget::note_list_scan()?;
         while let Some(entry) = cursor.next_entry()? {
             let key = entry.key();
@@ -7522,7 +7694,7 @@ fn scan_generation_prefix_neutral(
     let room = budget.staging_room();
     let more = walk(&mut |key| {
         // The least a removal can cost; the caller prices the keys exactly and cuts back.
-        let cost = key.len() as u64 + PROP_INDEX_ENTRY_MIN_FIXED_BYTES;
+        let cost = 2 * key.len() as u64 + PROP_INDEX_ENTRY_MIN_FIXED_BYTES;
         let held = size_of::<Vec<u8>>() + key.len();
         let fits = count == 0
             || (spent.saturating_add(cost) <= byte_room && staged.saturating_add(held) <= room);
@@ -7534,17 +7706,21 @@ fn scan_generation_prefix_neutral(
         }
     })?;
     budget.stage("keys", staged)?;
-    let mut out = Vec::with_capacity(count as usize);
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(count as usize);
+    let mut value_goes_on = false;
     walk(&mut |key| {
         let more = (out.len() as u64) < count;
         if more {
             out.push(key.to_vec());
+        } else {
+            value_goes_on = out.last().is_some_and(|last| same_value(last, key));
         }
         more
     })?;
     Ok(DropList {
         keys: out,
         more,
+        value_goes_on,
         staged,
     })
 }
@@ -7554,6 +7730,8 @@ fn scan_generation_prefix_neutral(
 struct DropList {
     keys: Vec<Vec<u8>>,
     more: bool,
+    /// The first key after the list has the value of the last one in it.
+    value_goes_on: bool,
     staged: usize,
 }
 
@@ -7573,7 +7751,7 @@ fn list_drop_segment(
     let (recording, finishing) = drop_segment_routes(row, job)?;
     let mut least = recording;
     least.bytes = least.bytes.min(finishing.bytes);
-    let (scan_entries, scan_room) = budget.plan_for(batch_size, least, 2);
+    let (scan_entries, scan_room) = budget.plan_for(batch_size, least, 3);
     let mut list = scan_generation_prefix_neutral(
         tables,
         job.index_id.get(),
@@ -7592,6 +7770,7 @@ fn list_drop_segment(
     if !all_then_finish {
         let keep = affordable_prefix(&list.keys, batch_size, recording, budget)?;
         if keep < list.keys.len() {
+            list.value_goes_on = same_value(&list.keys[keep - 1], &list.keys[keep]);
             list.keys.truncate(keep);
             list.more = true;
         }
@@ -7851,8 +8030,9 @@ fn run_create_segment(
         };
         match order_key::encode(value) {
             Ok(enc) => {
-                // The entry key is `8 + enc + 8` bytes, known before anything is written.
-                let cost = enc.len() as u64 + 16 + PROP_INDEX_ENTRY_FIXED_BYTES;
+                // The entry key is `8 + enc + 8` bytes and its value's count as many, both known
+                // before anything is written.
+                let cost = 2 * (enc.len() as u64 + 16) + PROP_INDEX_ENTRY_FIXED_BYTES;
                 // The first entry is always taken, so a segment always makes progress and is
                 // charged exactly. A later one that would not fit waits for the next segment, with
                 // the watermark left at the last node handled.
@@ -8031,11 +8211,18 @@ fn drop_segment_routes(
     Ok((recording, drop_terminal_cost(job, 0)?))
 }
 
+/// Whether two checked entry keys of one generation hold the same value: they differ at most in the
+/// node id at the end.
+fn same_value(a: &[u8], b: &[u8]) -> bool {
+    a[..a.len() - 8] == b[..b.len() - 8]
+}
+
 /// Prices removing each prefix of `keys` (in key order, the first `limit`), one pass, and hands
 /// `visit` the length, the cost, and the cost with what closes the last value: a removal writes the
-/// entry and entry-count update, and a value's last entry also the distinct-count update, so equal
-/// values share one (priced as the end of its value when the next key is unseen). `visit` returns
-/// `false` to stop. Returns the closed cost of the last prefix visited.
+/// entry, the value's count and the entry-count update, and a value's last entry also the
+/// distinct-count update, so equal values share one (priced as the end of its value when the next
+/// key is unseen). `visit` returns `false` to stop. Returns the closed cost of the last prefix
+/// visited.
 fn for_each_prefix_cost(
     keys: &[Vec<u8>],
     limit: usize,
@@ -8050,7 +8237,7 @@ fn for_each_prefix_cost(
         if previous.is_some_and(|prior| prior != order_key_bytes) {
             running.add(1, 8);
         }
-        running.add(2, key.len() as u64 + 8);
+        running.add(3, 2 * key.len() as u64 + 8);
         previous = Some(order_key_bytes);
         closed = running;
         let ends = match keys.get(n) {
@@ -8194,28 +8381,25 @@ fn run_drop_segment(
         }
     }
     budget.lists_staged();
-    let DropList { mut keys, more, .. } = list;
+    let DropList {
+        mut keys,
+        more,
+        value_goes_on,
+        ..
+    } = list;
     let mut removed = row.watermark.unwrap_or(0);
-    // `keys` is every live entry after the position, or from the prefix, up to the last one listed;
-    // nothing live sorts at or below a position and the keys are removed in order, so nothing live
-    // sorts below the key just removed.
     for (at, key) in keys.iter().enumerate() {
         let (order_key_bytes, node) = checked_prop_index_parts(key)?;
-        let held = match keys.get(at + 1) {
-            Some(next) => checked_prop_index_parts(next)?.0 == order_key_bytes,
-            None => false,
-        };
+        let value_goes_on = keys
+            .get(at + 1)
+            .map_or(value_goes_on, |next| same_value(key, next));
         budget.charge(batch_apply_prop_index_remove(
             tables,
             index_id,
             generation,
             order_key_bytes,
             node,
-            if held {
-                ValueCheck::Held
-            } else {
-                ValueCheck::After
-            },
+            Removal::Cleanup { value_goes_on },
         )?)?;
         removed += 1;
     }

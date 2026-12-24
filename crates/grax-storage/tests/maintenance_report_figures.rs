@@ -8,7 +8,7 @@ use grax_storage::{
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 /// The number of families a report sums over, one reading each.
-const FAMILIES: usize = 24;
+const FAMILIES: usize = 25;
 const HEADROOM: u64 = 4_242;
 
 /// A store with `rows` nodes in it and its fault plan.
@@ -35,8 +35,8 @@ fn arm(plan: &FaultPlan, property: FigureProperty, bytes: impl Fn(usize) -> u64)
     }
 }
 
-/// Answers every reading, so no figure depends on the engine: reclaimable `24 * 800`, pending
-/// `24 * 5`.
+/// Answers every reading, so no figure depends on the engine: reclaimable `25 * 800`, pending
+/// `25 * 5`.
 fn arm_baseline(plan: &FaultPlan) {
     arm(plan, FigureProperty::TableFiles, |_| 900);
     arm(plan, FigureProperty::LiveData, |_| 100);
@@ -69,11 +69,11 @@ fn unavailable(figure: &MaintenanceFigure) {
 }
 
 fn assert_baseline_estimate(report: &MaintenanceReport) {
-    assert_eq!(bytes(&report.reclaimable_estimate), 24 * 800);
+    assert_eq!(bytes(&report.reclaimable_estimate), 25 * 800);
 }
 
 fn assert_baseline_pending(report: &MaintenanceReport) {
-    assert_eq!(bytes(&report.pending_compaction), 24 * 5);
+    assert_eq!(bytes(&report.pending_compaction), 25 * 5);
 }
 
 fn assert_baseline_headroom(report: &MaintenanceReport) {
@@ -94,9 +94,9 @@ fn assert_overflow(figure: &MaintenanceFigure) {
 fn the_estimate_is_the_difference_of_the_two_complete_sums() {
     let (mut owned, plan) = create("figures-sums", 0);
     let db = owned.handle_mut();
-    // Files: 20_000 + 3 * family, summed 480_828. Live data: 6_000 + 5 * family for even families
-    // (summed 72_660) and 30_000 + 2 * family for odd ones (summed 360_288), 432_948 in all. Each odd
-    // family holds more than its files, so clamping family by family would give 167_736.
+    // Files: 20_000 + 3 * family, summed 500_900. Live data: 6_000 + 5 * family for even families
+    // (summed 78_780) and 30_000 + 2 * family for odd ones (summed 360_288), 439_068 in all. Each odd
+    // family holds more than its files, so clamping family by family would give 181_688.
     arm(&plan, FigureProperty::TableFiles, |f| 20_000 + 3 * f as u64);
     arm(&plan, FigureProperty::LiveData, |f| {
         if f % 2 == 0 {
@@ -111,8 +111,8 @@ fn the_estimate_is_the_difference_of_the_two_complete_sums() {
     plan.arm_headroom_answer(FigureAnswer::Bytes(HEADROOM));
 
     let report = report(db);
-    assert_eq!(bytes(&report.reclaimable_estimate), 47_880);
-    assert_eq!(bytes(&report.pending_compaction), 30_276);
+    assert_eq!(bytes(&report.reclaimable_estimate), 61_832);
+    assert_eq!(bytes(&report.pending_compaction), 32_800);
     assert_baseline_headroom(&report);
     owned.close().unwrap();
 }
@@ -121,8 +121,8 @@ fn the_estimate_is_the_difference_of_the_two_complete_sums() {
 fn armed_answers_stay_until_replaced_across_runs() {
     let (mut owned, plan) = create("figures-persist", 0);
     let db = owned.handle_mut();
-    // Files 1_000 + f sum to 24_276; live data 400 + 2 * f sum to 10_152; pending 11 * (f + 1)
-    // sum to 3_300.
+    // Files 1_000 + f sum to 25_300; live data 400 + 2 * f sum to 10_600; pending 11 * (f + 1)
+    // sum to 3_575.
     arm(&plan, FigureProperty::TableFiles, |f| 1_000 + f as u64);
     arm(&plan, FigureProperty::LiveData, |f| 400 + 2 * f as u64);
     arm(&plan, FigureProperty::PendingCompaction, |f| {
@@ -132,8 +132,8 @@ fn armed_answers_stay_until_replaced_across_runs() {
 
     for run in 0..3 {
         let report = report(db);
-        assert_eq!(bytes(&report.reclaimable_estimate), 14_124, "run {run}");
-        assert_eq!(bytes(&report.pending_compaction), 3_300, "run {run}");
+        assert_eq!(bytes(&report.reclaimable_estimate), 14_700, "run {run}");
+        assert_eq!(bytes(&report.pending_compaction), 3_575, "run {run}");
         assert_eq!(bytes(&report.disk_headroom), 777, "run {run}");
     }
     owned.close().unwrap();
@@ -272,20 +272,20 @@ fn each_sum_that_passes_the_largest_figure_is_a_typed_error_for_its_own_figure()
     plan.arm_figure_answer(
         FigureProperty::PendingCompaction,
         0,
-        FigureAnswer::Bytes(u64::MAX - 23 * 5),
+        FigureAnswer::Bytes(u64::MAX - 24 * 5),
     );
     let report_at_largest = report(db);
     assert_eq!(bytes(&report_at_largest.pending_compaction), u64::MAX);
     assert_baseline_estimate(&report_at_largest);
 
-    // One byte past the largest figure, in each sum on its own (23 baseline readings).
+    // One byte past the largest figure, in each sum on its own (24 baseline readings).
     for (property, baseline) in [
         (FigureProperty::PendingCompaction, 5),
         (FigureProperty::TableFiles, 900),
         (FigureProperty::LiveData, 100),
     ] {
         arm_baseline(&plan);
-        let over = u64::MAX - 23 * baseline + 1;
+        let over = u64::MAX - 24 * baseline + 1;
         plan.arm_figure_answer(property, 22, FigureAnswer::Bytes(over));
         let report = report(db);
         assert_baseline_headroom(&report);

@@ -15,8 +15,9 @@
 //!   owns the fixed nine-step D7 order, records each barrier strictly *after* its operation completes
 //!   (D10), contains action failures and panics so every later release step is still attempted,
 //!   retains the *first* failure, and publishes a terminal `Stopped`/`Failed` **only after** all nine
-//!   barrier attempts have completed. Concurrent callers join the one operation and all receive
-//!   the identical terminal result.
+//!   barrier attempts have completed. An unwind of the coordinator itself resumes from the recorded
+//!   progress and makes the result `Failed`. Concurrent callers join the one operation and all
+//!   receive the identical terminal result.
 //!
 //! Boundaries: no `unsafe` (the crate is `#![forbid(unsafe_code)]`); no Tokio/Tonic/Axum edge and
 //! no async runtime (`std` + `grax_core` only); `grax-wire` is untouched; the one dependency edge is
@@ -28,10 +29,14 @@
 //! `ShutdownCoordinator`/`Lifecycle`) a real, live, non-test caller. Any item still dead after that
 //! wiring carries its own narrow, individually justified `#[allow(dead_code)]`.
 
+use crate::host_log::{HostedLogs, LogOutcomes};
+use crate::hosted::{CloseDetail, DurableWork, Release, ReleaseStatus, RetainedDatabase};
+use crate::writer::{WriteRecord, WritesAtShutdown};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
 
@@ -298,6 +303,28 @@ struct LifecycleInner {
     handoff_changed: Condvar,
     #[cfg(test)]
     hook: Option<TestHook>,
+    #[cfg(test)]
+    durable: Mutex<DurableTest>,
+}
+
+/// One of the operations a hosted shutdown must finish before anything is closed.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DurableOp {
+    Seal,
+    Cancel,
+    Commits,
+    Scheduler,
+    Writer,
+    /// After the release step's close, before the serving claim's shares go.
+    Close,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct DurableTest {
+    faults: Vec<(DurableOp, Option<Arc<TestGate>>, bool)>,
+    ran: Vec<DurableOp>,
 }
 
 struct LifecycleData {
@@ -310,7 +337,7 @@ struct LifecycleData {
     /// observation compiled out of production; not consulted by any admission/drain/shutdown decision.
     #[cfg(test)]
     registration_kind_history: Vec<WorkKind>,
-    /// Monotonic: set once by `publish_draining` while still `Running`, never reset (Phase 5 Slice
+    /// Monotonic: set by `seal_admission`, never reset (Phase 5 Slice
     /// 20.3-Q02). Once true, every subsequent `begin_submission`/new registration is rejected without
     /// acquiring anything.
     handoffs_sealed: bool,
@@ -400,6 +427,8 @@ impl Lifecycle {
                 handoff_changed: Condvar::new(),
                 #[cfg(test)]
                 hook,
+                #[cfg(test)]
+                durable: Mutex::default(),
             }),
         }
     }
@@ -560,6 +589,19 @@ impl Lifecycle {
         class_count(&lock_state(&self.inner), class)
     }
 
+    /// The number of registered writers, or `None` while admission is not sealed: a registration
+    /// could still succeed, or a submission handoff is still active.
+    pub(crate) fn sealed_writer_count(&self) -> Option<usize> {
+        let data = lock_state(&self.inner);
+        let sealed = data.handoffs_sealed && data.active_handoffs.is_empty();
+        sealed.then(|| {
+            data.work
+                .values()
+                .filter(|work| work.kind.class() == WorkClass::Writer)
+                .count()
+        })
+    }
+
     /// Block until the lifecycle's `class` registry is empty (Phase 5 Slice 20.2-S3n4): the production
     /// D7 slot-4 (`FinishCommits`) drain primitive. Standard condvar predicate loop: the predicate
     /// check and the transition into [`Condvar::wait`] share one guard, so a registration removal can
@@ -578,16 +620,161 @@ impl Lifecycle {
     /// that takes; a leaked registration must surface as a shutdown that never completes, never a
     /// falsely completed barrier.
     pub(crate) fn wait_for_class_drained(&self, class: WorkClass) {
+        self.wait_for_class(class, None);
+    }
+
+    /// The bounded form, for work a hosted shutdown may give up on. False if `class` still has a
+    /// registration at `deadline`.
+    pub(crate) fn wait_for_class_drained_until(&self, class: WorkClass, deadline: Instant) -> bool {
+        self.wait_for_class(class, Some(deadline))
+    }
+
+    fn wait_for_class(&self, class: WorkClass, deadline: Option<Instant>) -> bool {
         let mut data = lock_state(&self.inner);
         while class_count(&data, class) != 0 {
+            let remaining = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+            if remaining == Some(Duration::ZERO) {
+                return false;
+            }
             #[cfg(test)]
             self.emit_event(TestEvent::ClassWaitParked(class));
-            data = wait_state(&self.inner.work_changed, data);
+            data = match remaining {
+                None => wait_state(&self.inner.work_changed, data),
+                Some(remaining) => {
+                    self.inner
+                        .work_changed
+                        .wait_timeout(data, remaining)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+        true
+    }
+
+    /// Seal admission, wait out the submissions already won, and publish `Running → Draining`.
+    /// Safe to repeat in any state.
+    ///
+    /// Phase 5 Slice 20.3-Q02: sealing and publication are no longer one instant. Once `Running` is
+    /// observed, `handoffs_sealed` is set FIRST (permanently — no later registration/handoff can ever
+    /// win again), then this waits for every currently WON `SubmissionGuard` to drop before writing
+    /// `Draining`. A winning guard therefore always completes its nonblocking submission strictly
+    /// before `Draining` becomes visible; a handoff that loses the seal race is rejected immediately
+    /// and never waits or retries. Pending (not-yet-activated) handoffs are deliberately excluded from
+    /// this predicate — see `LifecycleData::active_handoffs`'s own doc comment.
+    pub(crate) fn seal_admission(&self) {
+        #[cfg(test)]
+        self.durable_fault_point(DurableOp::Seal);
+        #[cfg(test)]
+        let gate = self.closure_gate();
+        #[cfg(test)]
+        self.emit_event(TestEvent::ClosureLockAttempted);
+        {
+            let mut data = lock_state(&self.inner);
+            #[cfg(test)]
+            if let Some(gate) = &gate {
+                gate.enter();
+            }
+            data.handoffs_sealed = true;
+            #[cfg(test)]
+            self.emit_event(TestEvent::HandoffsSealed);
+            while !data.active_handoffs.is_empty() {
+                #[cfg(test)]
+                self.emit_event(TestEvent::HandoffSealWaitParked(data.active_handoffs.len()));
+                data = wait_state(&self.inner.handoff_changed, data);
+            }
+            if data.state == LifecycleState::Running {
+                data.state = LifecycleState::Draining;
+            }
+        }
+        #[cfg(test)]
+        self.durable_ran(DurableOp::Seal);
+    }
+
+    /// True once no registration can succeed and no submission handoff is active.
+    pub(crate) fn admission_sealed(&self) -> bool {
+        self.sealed_writer_count().is_some()
+    }
+
+    /// Snapshot every registered token under the lock, release it, then cancel
+    /// each token outside the lock with a per-token panic boundary. Returns whether every cancellation
+    /// completed without unwinding. The barrier is recorded by the caller only after this returns, so
+    /// the record is causally later than the whole cancellation fan-out (D10).
+    pub(crate) fn cancel_registered_work(&self) -> bool {
+        let snapshot: Vec<CancellationToken> = {
+            let data = lock_state(&self.inner);
+            data.work
+                .values()
+                .map(|work| work.cancellation.clone())
+                .collect()
+        };
+        let mut ok = true;
+        for token in snapshot {
+            if !isolate(|| token.cancel()) {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// Make the next `op` wait at `hold`, then panic if `panic`, before it does anything.
+    #[cfg(test)]
+    pub(crate) fn arm_durable_fault(
+        &self,
+        op: DurableOp,
+        hold: Option<Arc<TestGate>>,
+        panic: bool,
+    ) {
+        let mut test = self
+            .inner
+            .durable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        test.faults.push((op, hold, panic));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn durable_fault_point(&self, op: DurableOp) {
+        let fault = {
+            let mut test = self
+                .inner
+                .durable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let armed = test.faults.iter().position(|fault| fault.0 == op);
+            armed.map(|index| test.faults.remove(index))
+        };
+        if let Some((_, hold, panic)) = fault {
+            if let Some(hold) = hold {
+                hold.enter();
+            }
+            assert!(!panic, "injected fault in {op:?}");
         }
     }
 
     #[cfg(test)]
-    fn emit_event(&self, event: TestEvent) {
+    pub(crate) fn durable_ran(&self, op: DurableOp) {
+        let mut test = self
+            .inner
+            .durable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        test.ran.push(op);
+    }
+
+    /// The operations that really ran, in order.
+    #[cfg(test)]
+    pub(crate) fn durable_runs(&self) -> Vec<DurableOp> {
+        let test = self
+            .inner
+            .durable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        test.ran.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emit_event(&self, event: TestEvent) {
         emit_event(&self.inner, event);
     }
 
@@ -648,12 +835,33 @@ impl ShutdownStep {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ShutdownActionError {
     message: Arc<str>,
+    timed_out: bool,
+    /// Why a close did not release the database.
+    close: Option<CloseDetail>,
 }
 
 impl ShutdownActionError {
     pub(crate) fn new(message: impl Into<Arc<str>>) -> Self {
         ShutdownActionError {
             message: message.into(),
+            timed_out: false,
+            close: None,
+        }
+    }
+
+    /// The database did not close.
+    pub(crate) fn close(detail: CloseDetail) -> Self {
+        ShutdownActionError {
+            close: Some(detail),
+            ..Self::new("the database did not close")
+        }
+    }
+
+    /// The step gave up waiting at its deadline.
+    pub(crate) fn timed_out() -> Self {
+        ShutdownActionError {
+            timed_out: true,
+            ..Self::new("shutdown step deadline reached")
         }
     }
 }
@@ -663,6 +871,7 @@ impl ShutdownActionError {
 pub(crate) enum ShutdownStepOutcome {
     Completed,
     Failed(ShutdownActionError),
+    TimedOut,
     Panicked,
     Invariant(&'static str),
 }
@@ -678,6 +887,7 @@ pub(crate) struct ShutdownBarrier {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ShutdownFailureCause {
     Action(ShutdownActionError),
+    TimedOut,
     Panicked,
     Invariant(&'static str),
 }
@@ -705,36 +915,111 @@ pub enum ShutdownStatus {
     Failed,
 }
 
-/// An immutable, public, post-hoc snapshot of one completed shutdown run (Phase 5 Slice 20.2-S4a1,
-/// S4a2): its terminal [`ShutdownStatus`], the first failed D7 step if any, and the exact
-/// [`ShutdownStep`] order its barriers were recorded in. Exposes neither the internal failure cause/
-/// message nor per-step outcomes — only the minimal vocabulary the approved public shutdown facade
-/// needs.
+/// How one shutdown step ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum StepOutcome {
+    Completed,
+    Failed(FailureCause),
+    /// The step gave up waiting at its deadline.
+    TimedOut,
+    /// No outcome was recorded for the step.
+    NotRun,
+}
+
+/// Why a shutdown step failed. Carries no message or panic payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum FailureCause {
+    ActionFailed,
+    Panicked,
+    SchedulerWorkerPanicked,
+    WriterThreadPanicked,
+    LogFailed,
+    /// The database did not close.
+    Close(CloseDetail),
+}
+
+/// An immutable, public, post-hoc snapshot of one completed shutdown run: its terminal
+/// [`ShutdownStatus`], the first failed step if any, the exact
+/// [`ShutdownStep`] order its barriers were recorded in, and each step's [`StepOutcome`]. Exposes no
+/// internal failure message or panic payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShutdownReport {
     status: ShutdownStatus,
     failed_step: Option<ShutdownStep>,
     barrier_steps: Vec<ShutdownStep>,
+    step_outcomes: Vec<(ShutdownStep, StepOutcome)>,
+    writes_at_shutdown: Option<WritesAtShutdown>,
+    durable_work_settled: Option<bool>,
+    steps_finished_late: Option<Vec<ShutdownStep>>,
+    release_status: Option<ReleaseStatus>,
+    log_outcomes: Option<LogOutcomes>,
 }
 
 impl ShutdownReport {
+    /// What became of each log, as of when the report was made: a log that timed out is still being
+    /// closed. `None` for a service started with
+    /// [`ExecutionService::start`](crate::ExecutionService::start), and if the log step did not
+    /// close them: for example because the durable work was unfinished, when the service still
+    /// holds both, or because the step never ran or unwound first.
+    pub fn log_outcomes(&self) -> Option<LogOutcomes> {
+        self.log_outcomes
+    }
+
+    /// What became of the database. It records what the close did, whatever the steps and
+    /// [`status`](Self::status) say. `None` for a service started with
+    /// [`ExecutionService::start`](crate::ExecutionService::start).
+    pub fn release_status(&self) -> Option<ReleaseStatus> {
+        self.release_status
+    }
+
+    /// The steps whose work was still missing when they ended and was done by a later step, as of
+    /// when the report was made. A step that failed only after its work is not listed. `None` for a
+    /// service started with [`ExecutionService::start`](crate::ExecutionService::start).
+    pub fn steps_finished_late(&self) -> Option<&[ShutdownStep]> {
+        self.steps_finished_late.as_deref()
+    }
+
+    /// Whether, when the report was made, admission was sealed, commits were drained and the
+    /// scheduler and writer threads were joined. It can be true with a failed step, when a later
+    /// step finished the work. `None` for a service started with
+    /// [`ExecutionService::start`](crate::ExecutionService::start).
+    pub fn durable_work_settled(&self) -> Option<bool> {
+        self.durable_work_settled
+    }
+
+    /// The writes a hosted shutdown waited for, and how each ended. `None` for a service started
+    /// with [`ExecutionService::start`](crate::ExecutionService::start), and for a run in which
+    /// admission was never confirmed sealed.
+    pub fn writes_at_shutdown(&self) -> Option<&WritesAtShutdown> {
+        self.writes_at_shutdown.as_ref()
+    }
+
     /// The completed run's terminal classification.
     pub fn status(&self) -> ShutdownStatus {
         self.status
     }
 
-    /// The first D7 step whose action failed, or `None` for a clean `Stopped` run (Phase 5 Slice
-    /// 20.2-S4a2). Never exposes the failure's cause, message, or panic payload — only which step it
-    /// occurred at.
+    /// The first step that failed, or `None` for a clean `Stopped` run.
+    /// A run that failed only because the coordinator itself panicked names the step it was at.
     pub fn failed_step(&self) -> Option<ShutdownStep> {
         self.failed_step
     }
 
-    /// The exact D7 steps whose barriers were recorded, in the order they were recorded. Always the
-    /// complete nine-step sequence for a terminal report — barriers are recorded only after their
-    /// action completes (D10), and a report is never projected before terminal publication.
+    /// The exact steps whose barriers were recorded, in the order they were recorded. A barrier is
+    /// recorded only after its action completes. All nine are present unless the coordinator
+    /// panicked again while recovering from its own panic.
     pub fn barrier_steps(&self) -> &[ShutdownStep] {
         &self.barrier_steps
+    }
+
+    /// One outcome per step, all nine in canonical order, whether or not an earlier step failed.
+    /// [`status`](Self::status) can be `Failed` with all nine `Completed`, when the coordinator
+    /// itself panicked or its final state check failed; [`failed_step`](Self::failed_step) names
+    /// the step it was at, `ReleaseBackend` for the final check.
+    pub fn step_outcomes(&self) -> &[(ShutdownStep, StepOutcome)] {
+        &self.step_outcomes
     }
 }
 
@@ -799,6 +1084,18 @@ impl ShutdownActions {
     }
 }
 
+impl Drop for ShutdownActions {
+    /// Actions still here are being discarded, possibly during an unwind, where a second panic
+    /// would abort.
+    fn drop(&mut self) {
+        for step in ShutdownStep::ALL {
+            if let Some(action) = self.slot(step).take() {
+                isolate(move || drop(action));
+            }
+        }
+    }
+}
+
 /// The explicit, idempotent shutdown coordinator. Owns the fixed D7 order, joins concurrent callers,
 /// and publishes one retained terminal result.
 #[derive(Clone)]
@@ -816,6 +1113,77 @@ struct ShutdownRun {
     phase: ShutdownPhase,
     actions: Option<ShutdownActions>,
     barriers: Vec<ShutdownBarrier>,
+    /// Of the step `ShutdownStep::ALL[barriers.len()]`; kept here so a resumed run can read it.
+    progress: StepProgress,
+    /// The last step entered, which is where a coordinator panic is attributed.
+    current_step: ShutdownStep,
+    /// Set for a hosted service.
+    write_record: Option<Arc<WriteRecord>>,
+    /// Taken from the record as the result is published.
+    writes_at_shutdown: Option<WritesAtShutdown>,
+    /// Set for a hosted service.
+    durable: Option<Arc<DurableWork>>,
+    /// Set for a hosted service. It keeps what its close could not give up.
+    release: Option<Arc<Release>>,
+    /// Read from it as the result is published.
+    release_status: Option<ReleaseStatus>,
+    /// Set for a hosted service.
+    logs: Option<Arc<HostedLogs>>,
+    /// Read from them as the result is published.
+    log_outcomes: Option<LogOutcomes>,
+    /// Steps that ended with their own durable work not done.
+    missed: Vec<ShutdownStep>,
+    /// Read from it as the result is published, like `steps_finished_late`.
+    durable_work_settled: Option<bool>,
+    steps_finished_late: Option<Vec<ShutdownStep>>,
+    #[cfg(test)]
+    faults: Vec<FaultPoint>,
+    /// Entered by the first fault to fire, before it panics.
+    #[cfg(test)]
+    fault_hold: Option<Arc<TestGate>>,
+    /// Entered between the two writes of [`ShutdownCoordinator::publish`].
+    #[cfg(test)]
+    publish_hold: Option<Arc<TestGate>>,
+}
+
+#[derive(Clone)]
+enum StepProgress {
+    NotStarted,
+    /// The core operation before the action is done; holds whether it succeeded.
+    CoreDone(bool),
+    /// The action may or may not have been invoked.
+    Started,
+    Returned(ShutdownStepOutcome),
+}
+
+/// Where a test can make the coordinator itself panic. Each armed point fires once.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FaultPoint {
+    Leadership,
+    BeforeCore(ShutdownStep),
+    AfterCore(ShutdownStep),
+    ActionReturned(ShutdownStep),
+    BeforeBarrier(ShutdownStep),
+    AfterFinish(ShutdownStep),
+    BarrierRecorded(ShutdownStep),
+}
+
+/// Publishes a failed result if the leader unwinds out of [`ShutdownCoordinator::shutdown`], so no
+/// follower waits forever.
+struct LeaderGuard<'a>(&'a ShutdownCoordinator);
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        let step = {
+            let run = lock_run(&self.0.inner);
+            if !matches!(run.phase, ShutdownPhase::Running) {
+                return;
+            }
+            run.current_step
+        };
+        self.0.publish(self.0.terminal_result(Some(step)));
+    }
 }
 
 enum ShutdownPhase {
@@ -847,10 +1215,72 @@ impl ShutdownCoordinator {
                     phase: ShutdownPhase::Ready,
                     actions: Some(actions),
                     barriers: Vec::with_capacity(ShutdownStep::ALL.len()),
+                    progress: StepProgress::NotStarted,
+                    current_step: ShutdownStep::StopListeners,
+                    write_record: None,
+                    writes_at_shutdown: None,
+                    durable: None,
+                    release: None,
+                    release_status: None,
+                    logs: None,
+                    log_outcomes: None,
+                    missed: Vec::new(),
+                    durable_work_settled: None,
+                    steps_finished_late: None,
+                    #[cfg(test)]
+                    faults: Vec::new(),
+                    #[cfg(test)]
+                    fault_hold: None,
+                    #[cfg(test)]
+                    publish_hold: None,
                 }),
                 complete: Condvar::new(),
             }),
         }
+    }
+
+    /// Have the report carry what `record` holds when the result is published.
+    pub(crate) fn report_writes_from(&self, record: Arc<WriteRecord>) {
+        lock_run(&self.inner).write_record = Some(record);
+    }
+
+    /// Track the durable work of a hosted service.
+    pub(crate) fn track_durable_work(&self, durable: Arc<DurableWork>) {
+        lock_run(&self.inner).durable = Some(durable);
+    }
+
+    /// Report the release status of a hosted service.
+    pub(crate) fn track_release(&self, release: Arc<Release>) {
+        lock_run(&self.inner).release = Some(release);
+    }
+
+    /// Track the logs of a hosted service.
+    pub(crate) fn track_logs(&self, logs: Arc<HostedLogs>) {
+        lock_run(&self.inner).logs = Some(logs);
+    }
+
+    /// Whether shutdown has been started.
+    pub(crate) fn has_begun(&self) -> bool {
+        !matches!(lock_run(&self.inner).phase, ShutdownPhase::Ready)
+    }
+
+    /// The handle a hosted service's close did not give up, once.
+    pub(crate) fn take_retained(&self) -> Option<RetainedDatabase> {
+        let release = lock_run(&self.inner).release.clone();
+        release.and_then(|release| release.take_retained())
+    }
+
+    /// Finish what a completed run left unfinished. False before the result is published, so this
+    /// never starts or races a shutdown.
+    pub(crate) fn finish_durable_work(&self) -> bool {
+        let durable = {
+            let run = lock_run(&self.inner);
+            if !matches!(run.phase, ShutdownPhase::Complete(_)) {
+                return false;
+            }
+            run.durable.clone()
+        };
+        durable.is_some_and(|durable| durable.finish())
     }
 
     /// A clone of the one state/admission object owned by this coordinator.
@@ -886,11 +1316,64 @@ impl ShutdownCoordinator {
             ShutdownResult::Failed(failure) => (ShutdownStatus::Failed, Some(failure.step)),
         };
         let barrier_steps = run.barriers.iter().map(|barrier| barrier.step).collect();
+        let step_outcomes = ShutdownStep::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let outcome = run
+                    .barriers
+                    .get(index)
+                    .map_or(StepOutcome::NotRun, public_outcome);
+                (step, outcome)
+            })
+            .collect();
         ShutdownReport {
             status,
             failed_step,
             barrier_steps,
+            step_outcomes,
+            writes_at_shutdown: run.writes_at_shutdown.clone(),
+            durable_work_settled: run.durable_work_settled,
+            steps_finished_late: run.steps_finished_late.clone(),
+            release_status: run.release_status,
+            log_outcomes: run.log_outcomes,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_fault_for_test(&self, point: FaultPoint) {
+        lock_run(&self.inner).faults.push(point);
+    }
+
+    #[cfg(test)]
+    fn hold_fault_for_test(&self, gate: Arc<TestGate>) {
+        lock_run(&self.inner).fault_hold = Some(gate);
+    }
+
+    #[cfg(test)]
+    fn hold_publication_for_test(&self, gate: Arc<TestGate>) {
+        lock_run(&self.inner).publish_hold = Some(gate);
+    }
+
+    #[cfg(test)]
+    fn unfired_faults(&self) -> Vec<FaultPoint> {
+        lock_run(&self.inner).faults.clone()
+    }
+
+    #[cfg(test)]
+    fn fault_point(&self, point: FaultPoint) {
+        let hold = {
+            let mut run = lock_run(&self.inner);
+            let Some(index) = run.faults.iter().position(|armed| *armed == point) else {
+                return;
+            };
+            run.faults.remove(index);
+            run.fault_hold.take()
+        };
+        if let Some(gate) = hold {
+            gate.enter();
+        }
+        panic!("injected coordinator panic at {point:?}");
     }
 
     /// Replace exactly one action slot of an already-built, otherwise-real coordinator (Phase 5
@@ -967,159 +1450,233 @@ impl ShutdownCoordinator {
         };
 
         // Leader: drive all nine steps outside the `run` lock, then publish and store the result.
-        let result = self.run_shutdown(&mut actions);
-        {
-            let mut run = lock_run(&self.inner);
-            run.phase = ShutdownPhase::Complete(result.clone());
-        }
-        self.inner.complete.notify_all();
+        let guard = LeaderGuard(self);
+        let first = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            self.fault_point(FaultPoint::Leadership);
+            self.run_shutdown(&mut actions, None)
+        }));
+        let result = match first {
+            Ok(result) => result,
+            Err(payload) => {
+                dispose_payload(payload);
+                let step = lock_run(&self.inner).current_step;
+                self.run_shutdown(&mut actions, Some(step))
+            }
+        };
+        self.publish(result.clone());
+        drop(guard);
         result
     }
 
-    fn run_shutdown(&self, actions: &mut ShutdownActions) -> ShutdownResult {
-        let mut first_failure: Option<ShutdownFailure> = None;
-
-        for (index, step) in ShutdownStep::ALL.into_iter().enumerate() {
-            let outcome = match step {
-                ShutdownStep::CloseAdmission => {
-                    // Core first atomically publishes `Draining` (closing admission), then the action.
-                    let pre_ok = self.publish_draining();
-                    let action = run_action(actions.slot(step));
-                    if pre_ok {
-                        action
-                    } else {
-                        ShutdownStepOutcome::Panicked
-                    }
-                }
-                ShutdownStep::CancelWork => {
-                    // Core snapshots and cancels every registered token outside the lock, then action.
-                    let pre_ok = self.cancel_registered_work();
-                    let action = run_action(actions.slot(step));
-                    if pre_ok {
-                        action
-                    } else {
-                        ShutdownStepOutcome::Panicked
-                    }
-                }
-                ShutdownStep::DrainReaders => {
-                    // Action drains readers; core then publishes `Stopping` (after draining, per S1).
-                    let action = run_action(actions.slot(step));
-                    let post_ok = self.publish_stopping();
-                    if action != ShutdownStepOutcome::Completed {
-                        action
-                    } else if post_ok {
-                        ShutdownStepOutcome::Completed
-                    } else {
-                        ShutdownStepOutcome::Panicked
-                    }
-                }
-                _ => run_action(actions.slot(step)),
+    /// Run every step not yet recorded, then classify the run. `fault` is the step at which an
+    /// earlier call unwound.
+    fn run_shutdown(
+        &self,
+        actions: &mut ShutdownActions,
+        fault: Option<ShutdownStep>,
+    ) -> ShutdownResult {
+        loop {
+            let (step, progress) = {
+                let mut run = lock_run(&self.inner);
+                let Some(&step) = ShutdownStep::ALL.get(run.barriers.len()) else {
+                    break;
+                };
+                run.current_step = step;
+                (step, run.progress.clone())
             };
+            let outcome = match progress {
+                StepProgress::NotStarted => {
+                    #[cfg(test)]
+                    self.fault_point(FaultPoint::BeforeCore(step));
+                    let core_ok = self.run_core(step);
+                    lock_run(&self.inner).progress = StepProgress::CoreDone(core_ok);
+                    #[cfg(test)]
+                    self.fault_point(FaultPoint::AfterCore(step));
+                    self.invoke(step, core_ok, actions)
+                }
+                StepProgress::CoreDone(core_ok) => self.invoke(step, core_ok, actions),
+                // The action may have run; running it again is not safe.
+                StepProgress::Started => ShutdownStepOutcome::Panicked,
+                StepProgress::Returned(outcome) => outcome,
+            };
+            #[cfg(test)]
+            self.fault_point(FaultPoint::BeforeBarrier(step));
+            let outcome = self.finish_step(step, outcome);
+            #[cfg(test)]
+            self.fault_point(FaultPoint::AfterFinish(step));
+            self.record_barrier(step, outcome);
+        }
+        self.terminal_result(fault)
+    }
 
-            self.record_barrier(index, step, outcome.clone());
-
-            if first_failure.is_none() && outcome != ShutdownStepOutcome::Completed {
-                first_failure = Some(ShutdownFailure {
-                    step,
-                    cause: failure_cause(outcome),
-                });
+    /// The core operation that precedes a step's action. It must stay safe to repeat.
+    fn run_core(&self, step: ShutdownStep) -> bool {
+        match step {
+            // Core atomically publishes `Draining`, closing admission.
+            ShutdownStep::CloseAdmission => self.publish_draining(),
+            // Core snapshots and cancels every registered token outside the lock.
+            ShutdownStep::CancelWork => {
+                let durable = lock_run(&self.inner).durable.clone();
+                let Some(durable) = durable else {
+                    return self.inner.lifecycle.cancel_registered_work();
+                };
+                // A hosted service cancels nothing until the seal is confirmed and the write
+                // record is on.
+                let mut clean = false;
+                isolate(|| clean = durable.seal()) && clean
             }
+            _ => true,
+        }
+    }
+
+    /// Invoke a step's action, never invoked before, and store its outcome.
+    fn invoke(
+        &self,
+        step: ShutdownStep,
+        core_ok: bool,
+        actions: &mut ShutdownActions,
+    ) -> ShutdownStepOutcome {
+        lock_run(&self.inner).progress = StepProgress::Started;
+        let action = run_action(actions.slot(step));
+        let outcome = if core_ok {
+            action
+        } else {
+            ShutdownStepOutcome::Panicked
+        };
+        #[cfg(test)]
+        self.fault_point(FaultPoint::ActionReturned(step));
+        lock_run(&self.inner).progress = StepProgress::Returned(outcome.clone());
+        outcome
+    }
+
+    /// The core operation that follows a step's action. It must stay safe to repeat.
+    fn finish_step(&self, step: ShutdownStep, action: ShutdownStepOutcome) -> ShutdownStepOutcome {
+        // Readers are drained first; only then does core publish `Stopping`.
+        if step != ShutdownStep::DrainReaders {
+            return action;
+        }
+        if self.publish_stopping() || action != ShutdownStepOutcome::Completed {
+            action
+        } else {
+            ShutdownStepOutcome::Panicked
+        }
+    }
+
+    /// The terminal result the recorded barriers and `fault` add up to.
+    fn terminal_result(&self, fault: Option<ShutdownStep>) -> ShutdownResult {
+        let first_failure = lock_run(&self.inner)
+            .barriers
+            .iter()
+            .find(|barrier| barrier.outcome != ShutdownStepOutcome::Completed)
+            .map(|barrier| ShutdownFailure {
+                step: barrier.step,
+                cause: failure_cause(barrier.outcome.clone()),
+            });
+        if let Some(failure) = first_failure {
+            return ShutdownResult::Failed(failure);
+        }
+        if let Some(step) = fault {
+            return ShutdownResult::Failed(ShutdownFailure {
+                step,
+                cause: ShutdownFailureCause::Panicked,
+            });
         }
 
-        // Terminal publication: only now, after all nine barrier attempts, is a terminal state
-        // published. The barrier trace is complete by construction (the leader recorded all nine).
         let (is_stopping, registry_empty) = {
             let data = lock_state(&self.inner.lifecycle.inner);
             (data.state == LifecycleState::Stopping, data.work.is_empty())
         };
-
-        let result = if let Some(failure) = first_failure {
-            self.publish_terminal(LifecycleState::Failed);
-            ShutdownResult::Failed(failure)
-        } else if is_stopping && registry_empty {
-            self.publish_terminal(LifecycleState::Stopped);
-            ShutdownResult::Stopped
+        if is_stopping && registry_empty {
+            return ShutdownResult::Stopped;
+        }
+        let cause = if !is_stopping {
+            ShutdownFailureCause::Invariant("shutdown completed without reaching Stopping")
         } else {
-            let cause = if !is_stopping {
-                ShutdownFailureCause::Invariant("shutdown completed without reaching Stopping")
-            } else {
-                ShutdownFailureCause::Invariant("work registry not empty at shutdown completion")
-            };
-            self.publish_terminal(LifecycleState::Failed);
-            ShutdownResult::Failed(ShutdownFailure {
-                step: ShutdownStep::ReleaseBackend,
-                cause,
-            })
+            ShutdownFailureCause::Invariant("work registry not empty at shutdown completion")
         };
-
-        #[cfg(test)]
-        self.inner
-            .lifecycle
-            .emit_event(TestEvent::TerminalStored(result.clone()));
-        result
-    }
-
-    /// Step 2 core operation: atomically publish `Running → Draining` under the admission lock.
-    /// Returns whether the operation completed without unwinding.
-    ///
-    /// Phase 5 Slice 20.3-Q02: sealing and publication are no longer one instant. Once `Running` is
-    /// observed, `handoffs_sealed` is set FIRST (permanently — no later registration/handoff can ever
-    /// win again), then this waits for every currently WON `SubmissionGuard` to drop before writing
-    /// `Draining`. A winning guard therefore always completes its nonblocking submission strictly
-    /// before `Draining` becomes visible; a handoff that loses the seal race is rejected immediately
-    /// and never waits or retries. Pending (not-yet-activated) handoffs are deliberately excluded from
-    /// this predicate — see `LifecycleData::active_handoffs`'s own doc comment.
-    fn publish_draining(&self) -> bool {
-        isolate(|| {
-            let lifecycle = &self.inner.lifecycle;
-            #[cfg(test)]
-            let gate = lifecycle.closure_gate();
-            #[cfg(test)]
-            lifecycle.emit_event(TestEvent::ClosureLockAttempted);
-            {
-                let mut data = lock_state(&lifecycle.inner);
-                #[cfg(test)]
-                if let Some(gate) = &gate {
-                    gate.enter();
-                }
-                if data.state == LifecycleState::Running {
-                    data.handoffs_sealed = true;
-                    #[cfg(test)]
-                    lifecycle.emit_event(TestEvent::HandoffsSealed);
-                    while !data.active_handoffs.is_empty() {
-                        #[cfg(test)]
-                        lifecycle.emit_event(TestEvent::HandoffSealWaitParked(
-                            data.active_handoffs.len(),
-                        ));
-                        data = wait_state(&lifecycle.inner.handoff_changed, data);
-                    }
-                    data.state = LifecycleState::Draining;
-                }
-            }
-            #[cfg(test)]
-            lifecycle.emit_event(TestEvent::StatePublished(LifecycleState::Draining));
+        ShutdownResult::Failed(ShutdownFailure {
+            step: ShutdownStep::ReleaseBackend,
+            cause,
         })
     }
 
-    /// Step 3 core operation: snapshot every registered token under the lock, release it, then cancel
-    /// each token outside the lock with a per-token panic boundary. Returns whether every cancellation
-    /// completed without unwinding. The barrier is recorded by the caller only after this returns, so
-    /// the record is causally later than the whole cancellation fan-out (D10).
-    fn cancel_registered_work(&self) -> bool {
-        let snapshot: Vec<CancellationToken> = {
-            let data = lock_state(&self.inner.lifecycle.inner);
-            data.work
-                .values()
-                .map(|work| work.cancellation.clone())
-                .collect()
+    /// Publish the terminal state and result, then wake followers. Both locks are held across both
+    /// writes, so neither can be observed without the other; this is the one place they nest, always
+    /// `run` before `state`.
+    fn publish(&self, result: ShutdownResult) {
+        let state = match result {
+            ShutdownResult::Stopped => LifecycleState::Stopped,
+            ShutdownResult::Failed(_) => LifecycleState::Failed,
         };
-        let mut ok = true;
-        for token in snapshot {
-            if !isolate(|| token.cancel()) {
-                ok = false;
+        // Read before the state lock is taken: the record's lock comes first.
+        let record = lock_run(&self.inner).write_record.clone();
+        let (writes, overflow) = match record.and_then(|record| record.snapshot()) {
+            Some((writes, overflow)) => (Some(writes), overflow),
+            None => (None, 0),
+        };
+        let (durable, mut late) = {
+            let run = lock_run(&self.inner);
+            (run.durable.clone(), run.missed.clone())
+        };
+        let settled = durable.as_ref().map(|durable| durable.settled());
+        let release = lock_run(&self.inner).release.clone();
+        let release_status = release.map(|release| release.status());
+        let logs = lock_run(&self.inner).logs.clone();
+        let log_outcomes = logs.and_then(|logs| logs.outcomes());
+        let late = durable.map(|durable| {
+            late.retain(|&step| durable.done(step) == Some(true));
+            late
+        });
+        {
+            let mut run = lock_run(&self.inner);
+            let mut data = lock_state(&self.inner.lifecycle.inner);
+            data.state = state;
+            run.durable_work_settled = settled;
+            run.steps_finished_late = late;
+            run.release_status = release_status;
+            run.log_outcomes = log_outcomes;
+            run.writes_at_shutdown = writes;
+            #[cfg(test)]
+            if let Some(gate) = run.publish_hold.take() {
+                gate.enter();
+            }
+            run.phase = ShutdownPhase::Complete(result.clone());
+        }
+        self.inner.complete.notify_all();
+        #[cfg(test)]
+        {
+            self.inner
+                .lifecycle
+                .emit_event(TestEvent::StatePublished(state));
+            self.inner
+                .lifecycle
+                .emit_event(TestEvent::TerminalStored(result));
+        }
+        // Last: a subscriber may call back into shutdown, or panic.
+        if overflow > 0 {
+            let report = || {
+                tracing::error!(
+                    overflow,
+                    "the record of writes awaited at shutdown was too small"
+                )
+            };
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(report)) {
+                dispose_payload(payload);
             }
         }
-        ok
+    }
+
+    /// Step 2 core operation: seal admission and publish `Draining`. Returns whether it completed
+    /// without unwinding.
+    fn publish_draining(&self) -> bool {
+        isolate(|| {
+            self.inner.lifecycle.seal_admission();
+            #[cfg(test)]
+            self.inner
+                .lifecycle
+                .emit_event(TestEvent::StatePublished(LifecycleState::Draining));
+        })
     }
 
     /// Step 6 core operation: publish `Draining → Stopping` after the reader-drain action.
@@ -1137,32 +1694,25 @@ impl ShutdownCoordinator {
         })
     }
 
-    fn publish_terminal(&self, state: LifecycleState) {
-        {
-            let mut data = lock_state(&self.inner.lifecycle.inner);
-            data.state = state;
-        }
-        #[cfg(test)]
-        self.inner
-            .lifecycle
-            .emit_event(TestEvent::StatePublished(state));
-    }
-
-    fn record_barrier(&self, index: usize, step: ShutdownStep, outcome: ShutdownStepOutcome) {
+    fn record_barrier(&self, step: ShutdownStep, outcome: ShutdownStepOutcome) {
         let barrier = ShutdownBarrier { step, outcome };
+        let durable = lock_run(&self.inner).durable.clone();
+        let missed = durable.is_some_and(|durable| durable.done(step) == Some(false));
         {
             let mut run = lock_run(&self.inner);
-            debug_assert_eq!(
-                run.barriers.len(),
-                index,
-                "barrier trace must be the expected strict prefix"
-            );
+            if missed {
+                run.missed.push(step);
+            }
             run.barriers.push(barrier.clone());
+            run.progress = StepProgress::NotStarted;
         }
         #[cfg(test)]
-        self.inner
-            .lifecycle
-            .emit_event(TestEvent::BarrierRecorded(barrier));
+        {
+            self.inner
+                .lifecycle
+                .emit_event(TestEvent::BarrierRecorded(barrier));
+            self.fault_point(FaultPoint::BarrierRecorded(step));
+        }
     }
 
     /// Construct a coordinator around a fresh, standalone, hook-bearing `Lifecycle`. Phase 5 Slice
@@ -1245,15 +1795,47 @@ fn failure_cause(outcome: ShutdownStepOutcome) -> ShutdownFailureCause {
             unreachable!("failure_cause is only called for a non-Completed outcome")
         }
         ShutdownStepOutcome::Failed(error) => ShutdownFailureCause::Action(error),
+        ShutdownStepOutcome::TimedOut => ShutdownFailureCause::TimedOut,
         ShutdownStepOutcome::Panicked => ShutdownFailureCause::Panicked,
         ShutdownStepOutcome::Invariant(reason) => ShutdownFailureCause::Invariant(reason),
+    }
+}
+
+fn public_outcome(barrier: &ShutdownBarrier) -> StepOutcome {
+    match barrier.outcome {
+        ShutdownStepOutcome::Completed => StepOutcome::Completed,
+        ShutdownStepOutcome::Failed(ref error) => StepOutcome::Failed(
+            error
+                .close
+                .map_or_else(|| action_failure_cause(barrier.step), FailureCause::Close),
+        ),
+        ShutdownStepOutcome::TimedOut => StepOutcome::TimedOut,
+        ShutdownStepOutcome::Panicked => StepOutcome::Failed(FailureCause::Panicked),
+        ShutdownStepOutcome::Invariant(_) => StepOutcome::Failed(FailureCause::ActionFailed),
+    }
+}
+
+/// What an action's error means at each step. The production scheduler and writer actions have only
+/// the one way to fail. The log action also reports unfinished durable work, a defensive case that
+/// is classed as a log failure too.
+fn action_failure_cause(step: ShutdownStep) -> FailureCause {
+    match step {
+        ShutdownStep::StopScheduler => FailureCause::SchedulerWorkerPanicked,
+        ShutdownStep::JoinWriter => FailureCause::WriterThreadPanicked,
+        ShutdownStep::JoinLog => FailureCause::LogFailed,
+        ShutdownStep::StopListeners
+        | ShutdownStep::CloseAdmission
+        | ShutdownStep::CancelWork
+        | ShutdownStep::FinishCommits
+        | ShutdownStep::DrainReaders
+        | ShutdownStep::ReleaseBackend => FailureCause::ActionFailed,
     }
 }
 
 /// Dispose of a caught panic payload in a second, nested isolation boundary (mirrors
 /// `grax_core::cancel::run_isolated`): an ordinary payload is freed here, and only a payload whose own
 /// destructor *also* panics is finally leaked, so a double-panicking payload can never unwind out.
-fn dispose_payload(payload: Box<dyn Any + Send>) {
+pub(crate) fn dispose_payload(payload: Box<dyn Any + Send>) {
     if let Err(doomed) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         std::mem::forget(doomed);
     }
@@ -1293,7 +1875,11 @@ fn run_action(slot: &mut Option<ShutdownAction>) -> ShutdownStepOutcome {
             if let Err(payload) = drop_result {
                 dispose_payload(payload);
             }
-            ShutdownStepOutcome::Failed(error)
+            if error.timed_out {
+                ShutdownStepOutcome::TimedOut
+            } else {
+                ShutdownStepOutcome::Failed(error)
+            }
         }
         Err(payload) => {
             dispose_payload(payload);
@@ -1357,6 +1943,8 @@ pub(crate) enum TestEvent {
     /// the state mutex has next been acquired and released by some other operation (e.g. a
     /// `WorkLease::drop`), giving a race-free ordering anchor with no timeout/poll.
     ClassWaitParked(WorkClass),
+    /// The reader drain of the default actions is about to wait with a deadline.
+    ReaderDrainBounded(Duration),
     /// Emitted from [`WorkHandoff::begin_submission`] (Phase 5 Slice 20.3-Q02) under the lifecycle
     /// mutex, immediately after the winning `WorkId` is inserted into the active-handoff set.
     HandoffActivated(WorkId),
@@ -1440,6 +2028,13 @@ impl TestGate {
 #[cfg(test)]
 mod phase5_tests {
     use super::*;
+    use crate::writer::WriterHook;
+    use crate::{ExecutionService, ServerConfig};
+    use grax::log::{BoundedLogController, LogConfig};
+    use grax::Database;
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
     use std::time::Duration;
@@ -2027,6 +2622,7 @@ mod phase5_tests {
         assert_eq!(report.status(), ShutdownStatus::Stopped);
         assert_eq!(report.failed_step(), None);
         assert_eq!(report.barrier_steps(), ShutdownStep::ALL.as_slice());
+        assert_eq!(report.step_outcomes(), all_completed());
 
         let events = drain_all(&rx);
 
@@ -2406,5 +3002,592 @@ mod phase5_tests {
             .recv_timeout(FAILSAFE)
             .expect("the waiter must wake once the final writer registration drops");
         waiter.join().expect("the waiter thread must not panic");
+    }
+
+    // Step outcomes and coordinator panics ---------------------------------
+
+    use ShutdownStep::{
+        CancelWork, CloseAdmission, DrainReaders, FinishCommits, JoinLog, JoinWriter,
+        ReleaseBackend, StopListeners, StopScheduler,
+    };
+
+    fn all_completed() -> Vec<(ShutdownStep, StepOutcome)> {
+        ShutdownStep::ALL
+            .map(|step| (step, StepOutcome::Completed))
+            .to_vec()
+    }
+
+    fn with_outcome(
+        mut outcomes: Vec<(ShutdownStep, StepOutcome)>,
+        step: ShutdownStep,
+        outcome: StepOutcome,
+    ) -> Vec<(ShutdownStep, StepOutcome)> {
+        let slot = outcomes.iter_mut().find(|(at, _)| *at == step);
+        slot.expect("every step is listed").1 = outcome;
+        outcomes
+    }
+
+    #[test]
+    fn the_seal_is_confirmed_before_draining_is_published() {
+        let lifecycle = Lifecycle::new();
+        let (_writer, handoff) = lifecycle
+            .register_work_with_handoff(WorkKind::PlainWrite, CancellationToken::new())
+            .expect("registered");
+        let submission = handoff.begin_submission().expect("not sealed yet");
+        lock_state(&lifecycle.inner).handoffs_sealed = true;
+        assert_eq!(lifecycle.sealed_writer_count(), None, "handoff active");
+        drop(submission);
+        assert_eq!(lifecycle.sealed_writer_count(), Some(1));
+        assert_eq!(lifecycle.state(), LifecycleState::Running);
+    }
+
+    /// Run `scenario` on its own thread so a deadlock fails the test instead of hanging it.
+    fn bounded(scenario: impl FnOnce() + Send + 'static) {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let runner = thread::spawn(move || {
+            let _done = done_tx;
+            scenario();
+        });
+        assert_eq!(
+            done_rx.recv_timeout(FAILSAFE * 3),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "scenario did not finish"
+        );
+        if let Err(payload) = runner.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    fn report_lists_every_step_outcome_with_its_cause() {
+        bounded(|| {
+            let (tx, _rx) = channel();
+            let mut actions = recording_actions(&tx);
+            for index in [0, 4, 6, 7] {
+                actions[index] = Box::new(|| Err(ShutdownActionError::new("secret detail")));
+            }
+            actions[8] = Box::new(|| panic!("secret detail"));
+            let coord = ShutdownCoordinator::new_with_test_hook(
+                into_actions(actions),
+                hook(&tx, None, None),
+            );
+            coord.shutdown();
+
+            let report = coord.project_shutdown_report();
+            assert_eq!(report.status(), ShutdownStatus::Failed);
+            assert_eq!(report.failed_step(), Some(StopListeners));
+            assert_eq!(report.barrier_steps(), ShutdownStep::ALL.as_slice());
+            let failed = StepOutcome::Failed;
+            assert_eq!(
+                report.step_outcomes(),
+                [
+                    (StopListeners, failed(FailureCause::ActionFailed)),
+                    (CloseAdmission, StepOutcome::Completed),
+                    (CancelWork, StepOutcome::Completed),
+                    (FinishCommits, StepOutcome::Completed),
+                    (StopScheduler, failed(FailureCause::SchedulerWorkerPanicked)),
+                    (DrainReaders, StepOutcome::Completed),
+                    (JoinWriter, failed(FailureCause::WriterThreadPanicked)),
+                    (JoinLog, failed(FailureCause::LogFailed)),
+                    (ReleaseBackend, failed(FailureCause::Panicked)),
+                ]
+            );
+            assert!(!format!("{report:?}").contains("secret detail"));
+        });
+    }
+
+    struct OpenGateOnDrop(Arc<TestGate>);
+    impl Drop for OpenGateOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// Actions that count their own invocations; `failing` returns an error.
+    fn counting_actions(
+        counts: &Arc<Mutex<[usize; 9]>>,
+        failing: Option<ShutdownStep>,
+    ) -> ShutdownActions {
+        let mut index = 0;
+        into_actions(ShutdownStep::ALL.map(|step| {
+            let (counts, at) = (counts.clone(), index);
+            index += 1;
+            Box::new(move || {
+                counts.lock().unwrap_or_else(PoisonError::into_inner)[at] += 1;
+                if failing == Some(step) {
+                    return Err(ShutdownActionError::new("boom"));
+                }
+                Ok(())
+            }) as ShutdownAction
+        }))
+    }
+
+    type Called = thread::Result<(ShutdownResult, ShutdownReport)>;
+
+    fn call_and_project(
+        coord: &ShutdownCoordinator,
+    ) -> thread::JoinHandle<(ShutdownResult, ShutdownReport)> {
+        let coord = coord.clone();
+        thread::spawn(move || {
+            let result = coord.shutdown();
+            (result, coord.project_shutdown_report())
+        })
+    }
+
+    /// Lead and follow one shutdown with `faults` armed. The leader is held at the first fault until
+    /// the follower is parked.
+    fn run_faulted(
+        faults: &[FaultPoint],
+        failing: Option<ShutdownStep>,
+    ) -> (ShutdownCoordinator, [usize; 9], Called, Called) {
+        let (tx, rx) = channel();
+        let counts = Arc::new(Mutex::new([0usize; 9]));
+        let coord = ShutdownCoordinator::new_with_test_hook(
+            counting_actions(&counts, failing),
+            hook(&tx, None, None),
+        );
+        for &fault in faults {
+            coord.arm_fault_for_test(fault);
+        }
+        let hold = TestGate::new();
+        let _open = OpenGateOnDrop(hold.clone());
+        coord.hold_fault_for_test(hold.clone());
+
+        let leader = call_and_project(&coord);
+        hold.wait_until_arrived();
+        let follower = call_and_project(&coord);
+        drain_until(&rx, |event| *event == TestEvent::WaiterParked);
+        hold.open();
+
+        let leader = leader.join();
+        let follower = follower.join();
+        let counts = *counts.lock().unwrap_or_else(PoisonError::into_inner);
+        (coord, counts, leader, follower)
+    }
+
+    #[test]
+    fn coordinator_unwind_resumes_and_fails_the_run() {
+        bounded(|| {
+            let panicked = StepOutcome::Failed(FailureCause::Panicked);
+            // (fault, failing action and its cause, reported failed step, step recorded as panicked)
+            let mut cases = vec![(FaultPoint::Leadership, None, StopListeners, None)];
+            for step in ShutdownStep::ALL {
+                cases.push((FaultPoint::BeforeCore(step), None, step, None));
+                cases.push((FaultPoint::AfterCore(step), None, step, None));
+                cases.push((FaultPoint::ActionReturned(step), None, step, Some(step)));
+                cases.push((FaultPoint::BeforeBarrier(step), None, step, None));
+                cases.push((FaultPoint::AfterFinish(step), None, step, None));
+                cases.push((FaultPoint::BarrierRecorded(step), None, step, None));
+            }
+            let earlier = Some((CancelWork, FailureCause::ActionFailed));
+            cases.push((
+                FaultPoint::BeforeBarrier(JoinLog),
+                earlier,
+                CancelWork,
+                None,
+            ));
+            for (step, cause) in [
+                (CancelWork, FailureCause::ActionFailed),
+                (DrainReaders, FailureCause::ActionFailed),
+                (JoinWriter, FailureCause::WriterThreadPanicked),
+            ] {
+                let failing = Some((step, cause));
+                cases.push((FaultPoint::BeforeBarrier(step), failing, step, None));
+            }
+
+            for (fault, failing, failed_step, lost) in cases {
+                let (coord, counts, leader, follower) =
+                    run_faulted(&[fault], failing.map(|(step, _)| step));
+                let mut outcomes = all_completed();
+                if let Some(step) = lost {
+                    outcomes = with_outcome(outcomes, step, panicked);
+                }
+                if let Some((step, cause)) = failing {
+                    outcomes = with_outcome(outcomes, step, StepOutcome::Failed(cause));
+                }
+                let cause = match failing {
+                    Some(_) => ShutdownFailureCause::Action(ShutdownActionError::new("boom")),
+                    None => ShutdownFailureCause::Panicked,
+                };
+                let result = ShutdownResult::Failed(ShutdownFailure {
+                    step: failed_step,
+                    cause,
+                });
+                let report = ShutdownReport {
+                    status: ShutdownStatus::Failed,
+                    failed_step: Some(failed_step),
+                    barrier_steps: ShutdownStep::ALL.to_vec(),
+                    step_outcomes: outcomes,
+                    writes_at_shutdown: None,
+                    durable_work_settled: None,
+                    steps_finished_late: None,
+                    release_status: None,
+                    log_outcomes: None,
+                };
+                let expected = (result, report);
+
+                assert_eq!(leader.expect("leader returns"), expected, "{fault:?}");
+                assert_eq!(follower.expect("follower returns"), expected, "{fault:?}");
+                assert_eq!(coord.unfired_faults(), [], "{fault:?}");
+                assert_eq!(counts, [1; 9], "{fault:?}");
+                assert_eq!(coord.lifecycle().state(), LifecycleState::Failed);
+            }
+        });
+    }
+
+    #[test]
+    fn recovery_seals_admission_before_the_writer_wait() {
+        bounded(|| {
+            let (tx, rx) = channel();
+            let lifecycle = Lifecycle::new_with_test_hook(hook(&tx, None, None));
+            let mut actions = recording_actions(&tx);
+            let waiting = lifecycle.clone();
+            actions[3] = Box::new(move || {
+                waiting.wait_for_class_drained(WorkClass::Writer);
+                Ok(())
+            });
+            let coord = ShutdownCoordinator::new(lifecycle.clone(), into_actions(actions));
+            coord.arm_fault_for_test(FaultPoint::BeforeCore(CloseAdmission));
+            let writer = lifecycle
+                .register_work(WorkKind::PlainWrite, CancellationToken::new())
+                .expect("writer admitted");
+
+            let leader = call_and_project(&coord);
+            drain_until(&rx, |event| {
+                *event == TestEvent::ClassWaitParked(WorkClass::Writer)
+            });
+            assert!(matches!(
+                lifecycle.register_work(WorkKind::PlainWrite, CancellationToken::new()),
+                Err(AdmissionError::NotRunning(LifecycleState::Draining))
+            ));
+            drop(writer);
+
+            let (_, report) = leader.join().expect("leader returns");
+            assert_eq!(report.failed_step(), Some(CloseAdmission));
+            assert_eq!(report.step_outcomes(), all_completed());
+            assert_eq!(coord.unfired_faults(), []);
+        });
+    }
+
+    #[test]
+    fn recovery_cancels_registered_work_before_the_reader_wait() {
+        bounded(|| {
+            let (tx, _rx) = channel();
+            let lifecycle = Lifecycle::new();
+            let mut actions = recording_actions(&tx);
+            let waiting = lifecycle.clone();
+            actions[5] = Box::new(move || {
+                waiting.wait_for_class_drained(WorkClass::Reader);
+                Ok(())
+            });
+            let coord = ShutdownCoordinator::new(lifecycle.clone(), into_actions(actions));
+            coord.arm_fault_for_test(FaultPoint::BeforeCore(CancelWork));
+
+            // The reader lets go only when cancelled.
+            let token = CancellationToken::new();
+            let held = Arc::new(Mutex::new(Some(
+                lifecycle
+                    .register_work(WorkKind::StreamingRead, token.clone())
+                    .expect("reader admitted"),
+            )));
+            let _subscription = token.register(move || {
+                held.lock().unwrap_or_else(PoisonError::into_inner).take();
+            });
+
+            coord.shutdown();
+
+            assert!(token.is_cancelled());
+            let report = coord.project_shutdown_report();
+            assert_eq!(report.failed_step(), Some(CancelWork));
+            assert_eq!(report.step_outcomes(), all_completed());
+            assert_eq!(coord.unfired_faults(), []);
+        });
+    }
+
+    #[test]
+    fn recovery_publishes_stopping_before_the_next_step() {
+        bounded(|| {
+            let (tx, _rx) = channel();
+            let lifecycle = Lifecycle::new();
+            let seen = Arc::new(Mutex::new(None));
+            let mut actions = recording_actions(&tx);
+            let (at, observed) = (lifecycle.clone(), seen.clone());
+            actions[6] = Box::new(move || {
+                *observed.lock().unwrap_or_else(PoisonError::into_inner) = Some(at.state());
+                Ok(())
+            });
+            let coord = ShutdownCoordinator::new(lifecycle, into_actions(actions));
+            coord.arm_fault_for_test(FaultPoint::BeforeBarrier(DrainReaders));
+
+            coord.shutdown();
+
+            assert_eq!(
+                *seen.lock().unwrap_or_else(PoisonError::into_inner),
+                Some(LifecycleState::Stopping)
+            );
+            assert_eq!(coord.unfired_faults(), []);
+        });
+    }
+
+    #[test]
+    fn terminal_state_and_report_are_published_together() {
+        bounded(|| {
+            let recovered = FaultPoint::BeforeBarrier(CancelWork);
+            let again = FaultPoint::BarrierRecorded(FinishCommits);
+            let cases: [(&[FaultPoint], LifecycleState, ShutdownStatus); 3] = [
+                (&[], LifecycleState::Stopped, ShutdownStatus::Stopped),
+                (&[recovered], LifecycleState::Failed, ShutdownStatus::Failed),
+                (
+                    &[recovered, again],
+                    LifecycleState::Failed,
+                    ShutdownStatus::Failed,
+                ),
+            ];
+            for (faults, state, status) in cases {
+                let (tx, _rx) = channel();
+                let coord = ShutdownCoordinator::new_with_test_hook(
+                    into_actions(recording_actions(&tx)),
+                    hook(&tx, None, None),
+                );
+                for &fault in faults {
+                    coord.arm_fault_for_test(fault);
+                }
+                let hold = TestGate::new();
+                let _open = OpenGateOnDrop(hold.clone());
+                coord.hold_publication_for_test(hold.clone());
+
+                let runner = coord.clone();
+                let leader = thread::spawn(move || runner.shutdown());
+                hold.wait_until_arrived();
+                // Half published: neither lock can be taken, so nothing can be read.
+                assert!(
+                    matches!(
+                        coord.inner.lifecycle.inner.state.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ),
+                    "{faults:?}"
+                );
+                assert!(
+                    matches!(
+                        coord.inner.run.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ),
+                    "{faults:?}"
+                );
+                let observing = coord.clone();
+                let observer = thread::spawn(move || {
+                    let state = observing.lifecycle().state();
+                    let report = observing.project_shutdown_report();
+                    (state, report.status(), observing.shutdown())
+                });
+                hold.open();
+
+                let (seen_state, seen_status, retained) = observer.join().expect("observer");
+                assert_eq!((seen_state, seen_status), (state, status), "{faults:?}");
+                let led = leader.join();
+                assert_eq!(led.is_err(), faults.len() == 2, "{faults:?}");
+                if let Ok(result) = led {
+                    assert_eq!(result, retained, "{faults:?}");
+                }
+                assert_eq!(coord.unfired_faults(), [], "{faults:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_second_coordinator_unwind_still_publishes_and_wakes_followers() {
+        bounded(|| {
+            let faults = [
+                FaultPoint::BeforeBarrier(CancelWork),
+                FaultPoint::BarrierRecorded(FinishCommits),
+            ];
+            let (coord, counts, leader, follower) = run_faulted(&faults, None);
+            let result = ShutdownResult::Failed(ShutdownFailure {
+                step: FinishCommits,
+                cause: ShutdownFailureCause::Panicked,
+            });
+            let mut outcomes = all_completed();
+            for (_, outcome) in &mut outcomes[4..] {
+                *outcome = StepOutcome::NotRun;
+            }
+            let report = ShutdownReport {
+                status: ShutdownStatus::Failed,
+                failed_step: Some(FinishCommits),
+                barrier_steps: ShutdownStep::ALL[..4].to_vec(),
+                step_outcomes: outcomes,
+                writes_at_shutdown: None,
+                durable_work_settled: None,
+                steps_finished_late: None,
+                release_status: None,
+                log_outcomes: None,
+            };
+
+            assert!(leader.is_err(), "the second unwind reaches the leader");
+            assert_eq!(
+                follower.expect("follower returns"),
+                (result.clone(), report)
+            );
+            assert_eq!(coord.shutdown(), result);
+            assert_eq!(coord.unfired_faults(), []);
+            assert_eq!(counts, [1, 1, 1, 1, 0, 0, 0, 0, 0]);
+            assert_eq!(coord.lifecycle().state(), LifecycleState::Failed);
+        });
+    }
+
+    struct SetOnDrop(Arc<Mutex<bool>>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        }
+    }
+
+    #[test]
+    fn a_second_unwind_drops_pending_actions_one_at_a_time() {
+        bounded(|| {
+            let (tx, _rx) = channel();
+            let mut actions = recording_actions(&tx);
+            for index in [4, 6] {
+                let poison = PanicOnDrop;
+                actions[index] = Box::new(move || {
+                    let _keep = &poison;
+                    Ok(())
+                });
+            }
+            let dropped = Arc::new(Mutex::new(false));
+            let witness = SetOnDrop(dropped.clone());
+            actions[8] = Box::new(move || {
+                let _keep = &witness;
+                Ok(())
+            });
+            let coord = ShutdownCoordinator::new_with_test_hook(
+                into_actions(actions),
+                hook(&tx, None, None),
+            );
+            coord.arm_fault_for_test(FaultPoint::BeforeBarrier(CancelWork));
+            coord.arm_fault_for_test(FaultPoint::BarrierRecorded(FinishCommits));
+
+            let runner = coord.clone();
+            assert!(thread::spawn(move || runner.shutdown()).join().is_err());
+
+            assert!(*dropped.lock().unwrap_or_else(PoisonError::into_inner));
+            assert_eq!(
+                coord.shutdown(),
+                ShutdownResult::Failed(ShutdownFailure {
+                    step: FinishCommits,
+                    cause: ShutdownFailureCause::Panicked,
+                })
+            );
+        });
+    }
+
+    /// A log writer that reports when its worker thread lets go of it.
+    struct SignalOnDrop(Sender<()>);
+    impl std::io::Write for SignalOnDrop {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for SignalOnDrop {
+        fn drop(&mut self) {
+            // Slow, so that a shutdown not waiting for this thread returns before the signal.
+            thread::sleep(Duration::from_millis(200));
+            let _ = self.0.send(());
+        }
+    }
+
+    #[test]
+    fn coordinator_unwind_still_stops_listeners_and_joins_threads() {
+        bounded(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let cleanup = TemporaryCleanupAuthority::new(
+                    TemporaryDatabaseTarget::reserve("lifecycle-coordinator-unwind").unwrap(),
+                );
+                let owned = OwnedTemporaryDatabase::create(&cleanup, |path| Database::create(path))
+                    .expect("create db");
+                let db = owned.handle().clone();
+                let (writer_exited_tx, writer_exited) = mpsc::channel();
+                let (log_closed_tx, log_closed) = mpsc::channel();
+                let controller = BoundedLogController::with_writer(
+                    &db.governor().clone(),
+                    LogConfig::default(),
+                    SignalOnDrop(log_closed_tx),
+                )
+                .expect("log controller");
+                let service = ExecutionService::start_with_test_hooks_and_controller(
+                    db.clone(),
+                    ServerConfig::default(),
+                    crate::read_executor::TestHook::default(),
+                    WriterHook {
+                        exited: Some(writer_exited_tx),
+                        ..WriterHook::default()
+                    },
+                    Lifecycle::new(),
+                    controller,
+                )
+                .expect("service starts");
+                assert_eq!(writer_exited.try_recv(), Err(mpsc::TryRecvError::Empty));
+                assert_eq!(log_closed.try_recv(), Err(mpsc::TryRecvError::Empty));
+                let loopback = "127.0.0.1:0".parse().expect("address");
+                let http = crate::listener::spawn_http_listener(
+                    Arc::clone(&service),
+                    crate::HttpConfig {
+                        bind_addr: loopback,
+                        allow_insecure_remote: false,
+                        max_response_bytes: 1_000_000,
+                        max_request_bytes: crate::http::DEFAULT_MAX_REQUEST_BYTES,
+                    },
+                )
+                .await
+                .expect("HTTP listener starts");
+                let grpc = crate::grpc::spawn_grpc_listener(
+                    Arc::clone(&service),
+                    crate::GrpcConfig {
+                        bind_addr: loopback,
+                        ..crate::GrpcConfig::default()
+                    },
+                )
+                .await
+                .expect("gRPC listener starts");
+                let coord = service.shutdown_coordinator().clone();
+                coord.arm_fault_for_test(FaultPoint::BeforeBarrier(StopListeners));
+
+                let outcome = crate::runtime_bridge::shutdown_and_join(
+                    Arc::clone(&service),
+                    Some(http),
+                    Some(grpc),
+                )
+                .await;
+                let Ok(outcome) = outcome else {
+                    panic!("the coordinator task must complete");
+                };
+
+                assert_eq!(
+                    outcome.shutdown,
+                    ShutdownResult::Failed(ShutdownFailure {
+                        step: StopListeners,
+                        cause: ShutdownFailureCause::Panicked,
+                    })
+                );
+                assert!(matches!(outcome.http, Some(Ok(Ok(())))));
+                assert!(matches!(outcome.grpc, Some(Ok(Ok(())))));
+                assert_eq!(coord.unfired_faults(), []);
+                let report = coord.project_shutdown_report();
+                assert_eq!(report.step_outcomes(), all_completed());
+                assert_eq!(db.scheduler_state(), grax::SchedulerState::Stopped);
+                // Without waiting: both threads had finished when shutdown returned.
+                assert_eq!(writer_exited.try_recv(), Ok(()));
+                assert_eq!(log_closed.try_recv(), Ok(()));
+                assert!(!db.is_serving(), "the serving claim is released");
+                drop((service, db));
+                owned.close().expect("close temporary database");
+            });
+        });
     }
 }

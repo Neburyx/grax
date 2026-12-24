@@ -87,12 +87,25 @@ pub fn state(db: &Database, of: Target) -> State {
     }
 }
 
-/// How many statistic rows are stored for the generation, which a count of zero does not tell.
+/// How many total rows are stored for the generation, which a count of zero does not tell.
 pub fn statistic_rows(db: &Database, of: Target) -> usize {
+    rows_of(
+        db,
+        of,
+        &["stat_index_entry_count", "stat_index_distinct_count"],
+    )
+}
+
+/// How many count rows the generation's indexed values have.
+pub fn value_rows(db: &Database, of: Target) -> usize {
+    rows_of(db, of, &["stat_index_value_count"])
+}
+
+fn rows_of(db: &Database, of: Target, families: &[&str]) -> usize {
     let prefix = k_gen(of.index.get(), of.generation.get());
     let rows = db.store_rows_for_test().unwrap();
     rows.iter()
-        .filter(|(name, _)| name.starts_with("stat_index_"))
+        .filter(|(name, _)| families.contains(name))
         .flat_map(|(_, rows)| rows)
         .filter(|(key, _)| key.starts_with(&prefix))
         .count()

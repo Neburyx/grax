@@ -9,11 +9,7 @@ use rocksdb::properties::{
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::fault::{FaultPlan, FigureProperty};
 
-use super::{
-    bound_family,
-    status::{engine_status, Site},
-    RocksDatabaseOwner,
-};
+use super::{bound_family, status::Site, RocksDatabaseOwner};
 use crate::{
     kv::{family::CfId, lifecycle::MeasurementAvailability, owner::MaintenanceFigures},
     maintenance::MaintenanceFigure,
@@ -116,7 +112,7 @@ impl RocksDatabaseOwner {
         let handle = bound_family(&self.inner, family)?;
         self.inner
             .property_int_value_cf(&handle, engine.as_c_str())
-            .map_err(|error| engine_status(&error, Site::Measure))
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))
     }
 
     /// The disk headroom: the file system's, or the answer a test armed.

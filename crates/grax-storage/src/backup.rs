@@ -59,7 +59,8 @@ pub struct BackupCost {
 /// the call even when the write lane is free, so a zero `lane_wait` always refuses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BackupLimits {
-    /// How long the call may wait for the write lane.
+    /// How long the call may wait for the index scheduler's running tick and then for the write
+    /// lane.
     pub lane_wait: Duration,
     /// How long the whole call may take. It is checked between the steps of the call; the
     /// engine's checkpoint, once started, is not interrupted.

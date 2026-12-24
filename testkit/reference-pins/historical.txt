@@ -1,0 +1,164 @@
+# Files and rows recorded before the reference engine was removed. Frozen: the digest of
+# this file is checked, so later recordings go in tag-recorded.txt.
+file fnv1a64:876d5aab33e518bf errors/cancelled_write.json
+file fnv1a64:7d7d01edf7520004 errors/capacity_error.json
+file fnv1a64:ad9e07e21632157b errors/codec_error.json
+file fnv1a64:a761497f4d530f6a errors/corrupt_content.json
+file fnv1a64:1e0bae4775303586 errors/create_at_fifo.json
+file fnv1a64:4cc6ff8c41d7987c errors/create_over_database.json
+file fnv1a64:d5bb552f58cf08d0 errors/create_over_empty_directory.json
+file fnv1a64:83bb7bb2d73559dc errors/create_over_foreign_file.json
+file fnv1a64:ebcc25d9755fd3d7 errors/create_through_symlink_to_database.json
+file fnv1a64:d71c3b60d449a6a3 errors/deadline_exceeded.json
+file fnv1a64:885b244f465e2d02 errors/index_already_exists.json
+file fnv1a64:edb5512787f2c57c errors/index_job_not_found.json
+file fnv1a64:ca938576271c0c86 errors/index_not_found.json
+file fnv1a64:cfbe29758186d2d2 errors/invalid_memory_config.json
+file fnv1a64:dc3cbe40180d3091 errors/memory_governor_refusal.json
+file fnv1a64:70438d31e2613afe errors/missing_edge.json
+file fnv1a64:822e4d65f49798bd errors/missing_endpoint.json
+file fnv1a64:ca456e072247375e errors/missing_node.json
+file fnv1a64:90aabf64cf2528fd errors/nested_ingest.json
+file fnv1a64:848611ea861f96fa errors/node_has_edges.json
+file fnv1a64:8ae7f0ba6a692654 errors/open_empty_target.json
+file fnv1a64:f642aa7af0ac356b errors/open_fifo.json
+file fnv1a64:2ca133a901322bce errors/open_garbage_target.json
+file fnv1a64:b8dd6e8ffce0783b errors/open_missing_path.json
+file fnv1a64:9a0544c63decaaa8 errors/open_newer_schema.json
+file fnv1a64:8b1a12ef5d14ce7c errors/open_non_database_target.json
+file fnv1a64:1163b64b8022ef3f errors/open_older_schema.json
+file fnv1a64:919a6be059f8c75d errors/open_while_already_open.json
+file fnv1a64:36dade47d9f50c71 errors/read_transaction_limit.json
+file fnv1a64:932014d8eae50c25 errors/referential_corruption.json
+file fnv1a64:cd549bc6361480d7 errors/second_scheduler.json
+file fnv1a64:ca409600e4cc62f6 errors/unencodable_indexed_value.json
+file fnv1a64:aac87713690c3f26 errors/write_stop.json
+file fnv1a64:275929687c07dc14 errors/write_too_large.json
+file fnv1a64:365c81a305d2f127 errors/write_waiter_limit.json
+file fnv1a64:0bd79cb91444cf66 header/redb-magic.bin
+file fnv1a64:9efbaddc87106581 header/redb-magic.json
+file fnv1a64:146243a09b8b775e queries/create_then_read.json
+file fnv1a64:5dc89a4012057f0b queries/delete_detach_then_read.json
+file fnv1a64:3723254f4a0cecb3 queries/distinct.json
+file fnv1a64:41c3f3e828f1c68e queries/grouped_count.json
+file fnv1a64:e1ca2e2e919ee479 queries/incoming_expand.json
+file fnv1a64:6be24c790761741b queries/index_equality.json
+file fnv1a64:7861019b683061de queries/index_range.json
+file fnv1a64:b0ce1c1a36f03c8e queries/label_scan.json
+file fnv1a64:457a7857c9cc2b89 queries/min_max_collect.json
+file fnv1a64:1a49bbe26de0c285 queries/order_skip_limit.json
+file fnv1a64:95e8ffd92d6f6f3b queries/outgoing_expand.json
+file fnv1a64:03f4362046a4f5db queries/parameters.json
+file fnv1a64:9d8f8c0b46ae4525 queries/property_filter.json
+file fnv1a64:76596a5c0f5c2420 queries/set_remove_then_read.json
+file fnv1a64:20afc1b4d13a8ce6 queries/starts_with.json
+file fnv1a64:1857cdfa82cb4e32 queries/sum_avg.json
+file fnv1a64:62fac24ea341500b queries/undirected_expand.json
+file fnv1a64:cfc47cd792e74857 queries/unwind.json
+file fnv1a64:3f73e57578ca962f queries/variable_length.json
+file fnv1a64:4d96698de87a26d8 queries/with_pipeline.json
+file fnv1a64:c15fe54f3a322d94 recovery/blocked_commit_cancelled.json
+file fnv1a64:20801d9f1eee4669 recovery/blocked_commit_released.json
+file fnv1a64:c795a64ba8aa8a37 recovery/durability_stage_panic.json
+file fnv1a64:30ece49bcf554ec2 recovery/intermittent_foreground_write.json
+file fnv1a64:daaf12ba5b00907f recovery/intermittent_index_backfill.json
+file fnv1a64:aeeff35827ec49a1 recovery/named_thread_commit_panic.json
+file fnv1a64:4c7dec87cf2a15d6 recovery/no_space_write_rejected.json
+file fnv1a64:bcb91d10726e3bff recovery/one_shot_index_registration.json
+file fnv1a64:f26f6369acba12d1 recovery/one_shot_ingest_batch.json
+file fnv1a64:79a79152bf5bd575 recovery/one_shot_single_commit.json
+file fnv1a64:c7886a6f17705f03 state/all_value_types.json
+file fnv1a64:a82e56ad5e7e9fac state/chain.json
+file fnv1a64:7d84e5cf139b0723 state/complete_graph.json
+file fnv1a64:b06969a59543aef0 state/dictionary_names.json
+file fnv1a64:aa04826089b4e96d state/empty.json
+file fnv1a64:cdbf915974adcf64 state/index_build_failed_and_reclaimed.json
+file fnv1a64:01116387c61516d7 state/index_dropped_and_rebuilt.json
+file fnv1a64:559ddecdc3dcdc1e state/index_online.json
+file fnv1a64:0854229c31160c38 state/mutations_and_deletes.json
+file fnv1a64:fcc5d6bd7166a9ae state/parallel_edges_and_self_loops.json
+file fnv1a64:9cca304423bcb681 state/seeded_mixed_operations.json
+file fnv1a64:4e6a9c8b040fa05c state/supernode.json
+file fnv1a64:c431ea0c6a0da657 state/tree.json
+file fnv1a64:2a97ecb7fe2f0ebd state/wide_properties.json
+row state empty empty
+row state chain chain
+row state wide_properties wide_properties
+row state supernode supernode
+row state tree tree
+row state complete_graph complete_graph
+row state parallel_edges_and_self_loops parallel_edges_and_self_loops
+row state all_value_types all_value_types
+row state mutations_and_deletes mutations_and_deletes
+row state dictionary_names dictionary_names
+row state index_online index_online
+row state index_dropped_and_rebuilt index_dropped_and_rebuilt
+row state index_build_failed_and_reclaimed index_build_failed_and_reclaimed
+row state seeded_mixed_operations seeded_mixed_operations
+row header open redb-magic
+row header create redb-magic
+row errors create_over_database create_over_database
+row errors create_over_foreign_file create_over_foreign_file
+row errors create_over_empty_directory create_over_empty_directory
+row errors create_through_symlink_to_database create_through_symlink_to_database
+row errors create_at_fifo create_at_fifo
+row errors open_fifo open_fifo
+row errors open_missing_path open_missing_path
+row errors open_while_already_open open_while_already_open
+row errors open_older_schema open_older_schema
+row errors open_newer_schema open_newer_schema
+row errors open_empty_target open_empty_target
+row errors open_garbage_target open_garbage_target
+row errors open_non_database_target open_non_database_target
+row errors invalid_memory_config invalid_memory_config
+row errors memory_governor_refusal memory_governor_refusal
+row errors read_transaction_limit read_transaction_limit
+row errors write_waiter_limit write_waiter_limit
+row errors nested_ingest nested_ingest
+row errors cancelled_write cancelled_write
+row errors deadline_exceeded deadline_exceeded
+row errors write_too_large write_too_large
+row errors missing_endpoint missing_endpoint
+row errors missing_node missing_node
+row errors missing_edge missing_edge
+row errors node_has_edges node_has_edges
+row errors index_already_exists index_already_exists
+row errors index_not_found index_not_found
+row errors index_job_not_found index_job_not_found
+row errors unencodable_indexed_value unencodable_indexed_value
+row errors second_scheduler second_scheduler
+row errors referential_corruption referential_corruption
+row errors capacity_error capacity_error
+row errors codec_error codec_error
+row errors corrupt_content corrupt_content
+row errors write_stop write_stop
+row queries label_scan label_scan
+row queries property_filter property_filter
+row queries index_equality index_equality
+row queries index_range index_range
+row queries starts_with starts_with
+row queries outgoing_expand outgoing_expand
+row queries incoming_expand incoming_expand
+row queries undirected_expand undirected_expand
+row queries variable_length variable_length
+row queries grouped_count grouped_count
+row queries sum_avg sum_avg
+row queries min_max_collect min_max_collect
+row queries order_skip_limit order_skip_limit
+row queries distinct distinct
+row queries with_pipeline with_pipeline
+row queries unwind unwind
+row queries parameters parameters
+row queries create_then_read create_then_read
+row queries set_remove_then_read set_remove_then_read
+row queries delete_detach_then_read delete_detach_then_read
+row recovery one_shot_single_commit one_shot_single_commit
+row recovery one_shot_index_registration one_shot_index_registration
+row recovery one_shot_ingest_batch one_shot_ingest_batch
+row recovery intermittent_foreground_write intermittent_foreground_write
+row recovery intermittent_index_backfill intermittent_index_backfill
+row recovery no_space_write_rejected no_space_write_rejected
+row recovery blocked_commit_released blocked_commit_released
+row recovery blocked_commit_cancelled blocked_commit_cancelled
+row recovery named_thread_commit_panic named_thread_commit_panic
+row recovery durability_stage_panic durability_stage_panic

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::{cell::Cell, marker::PhantomData, ops::Bound, rc::Rc};
 
-use rocksdb::{AsColumnFamilyRef, DBAccess, DBRawIteratorWithThreadMode};
+use rocksdb::{AsColumnFamilyRef, DBAccess, DBRawIteratorWithThreadMode, ReadOptions};
 
 use crate::{
     kv::{
@@ -135,8 +135,9 @@ enum Position {
     Done,
 }
 
-/// Where one forward scan is and where it stops. It enforces both endpoints itself rather than
-/// through engine read options, and is driven one entry at a time over any raw iterator.
+/// Where one forward scan is and where it stops, driven one entry at a time over any raw
+/// iterator. It enforces the start itself. It enforces the end too, until [`Self::bound_engine`]
+/// hands the end to the engine; from then on only that iterator's bound does.
 pub(super) struct Scan {
     #[cfg(test)]
     family: CfId,
@@ -161,6 +162,23 @@ impl Scan {
             end: encode_bound(family, bounds.end)?,
             unit_values: family.descriptor().value == Codec::Unit,
         })
+    }
+
+    /// Moves the end into `options` as the engine's exclusive iterate bound, so that the engine
+    /// does not walk the removed entries past it in search of the next live key, and the end is
+    /// held once. The scan keeps no end after this: it must be driven over an iterator opened
+    /// with these options. Keys order bytewise, so no key lies between an included end and that
+    /// end followed by a zero byte.
+    pub(super) fn bound_engine(&mut self, options: &mut ReadOptions) {
+        match std::mem::replace(&mut self.end, Bound::Unbounded) {
+            Bound::Included(mut end) => {
+                end.reserve_exact(1);
+                end.push(0);
+                options.set_iterate_upper_bound(end);
+            }
+            Bound::Excluded(end) => options.set_iterate_upper_bound(end),
+            Bound::Unbounded => {}
+        }
     }
 
     pub(super) fn step<'i, D: DBAccess>(
@@ -224,7 +242,7 @@ impl Scan {
         TraversalEntry::new(key, if self.unit_values { &[] } else { value })
     }
 
-    /// Ends the scan for good and frees the owned end bound.
+    /// Ends the scan for good and frees an end it still owns.
     pub(super) fn finish(&mut self) {
         self.position = Position::Done;
         self.end = Bound::Unbounded;
@@ -254,10 +272,12 @@ impl<'a> RocksBorrowingTraversal<'a> {
         txn: &'a NativeTxn<'a>,
         live: &'a LiveReads,
         handle: &impl AsColumnFamilyRef,
-        scan: Scan,
+        mut scan: Scan,
     ) -> Self {
+        let mut options = ReadOptions::default();
+        scan.bound_engine(&mut options);
         Self {
-            iter: txn.raw_iterator_cf(handle),
+            iter: txn.raw_iterator_cf_opt(handle, options),
             scan,
             _live: live.enter(),
             _not_send: PhantomData,
@@ -277,6 +297,9 @@ impl BorrowingCursor for RocksBorrowingTraversal<'_> {
         self.scan.step(&mut self.iter)
     }
 }
+
+#[cfg(test)]
+mod bound_tests;
 
 #[cfg(test)]
 mod tests {

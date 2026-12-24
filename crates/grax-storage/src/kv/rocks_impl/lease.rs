@@ -235,7 +235,12 @@ pub(super) struct LeasedIter {
 }
 
 impl LeasedIter {
-    pub(super) fn open(handle: &RocksSnapshotHandle, family: CfId) -> Result<Self, StorageError> {
+    /// The iterator takes over the end of `scan`, which is the only scan to drive it with.
+    pub(super) fn open(
+        handle: &RocksSnapshotHandle,
+        family: CfId,
+        scan: &mut Scan,
+    ) -> Result<Self, StorageError> {
         let lease = Arc::clone(&handle.lease);
         #[cfg(test)]
         lease
@@ -244,7 +249,8 @@ impl LeasedIter {
             .iterators
             .fetch_add(1, Ordering::SeqCst);
         let db = Arc::clone(lease.db());
-        let read_options = lease.read_options();
+        let mut read_options = lease.read_options();
+        scan.bound_engine(&mut read_options);
         let inner = CursorInnerTryBuilder {
             lease,
             db,

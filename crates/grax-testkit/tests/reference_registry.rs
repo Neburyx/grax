@@ -1,8 +1,10 @@
-//! The registry of reference rows and the files under `testkit/reference/` name the same set.
+//! The registry of reference rows and the files under `testkit/reference/` name the same set, and
+//! the files are the fixed record.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use grax_testkit::reference::provenance::{self, Pins};
 use grax_testkit::reference::{self, REFERENCE_DIR, ROWS};
 
 fn files(dir: &Path, found: &mut BTreeSet<PathBuf>) {
@@ -45,6 +47,8 @@ fn registry_equals_the_fixture_files() {
         let first = shared.entry(row.path(root)).or_insert(kind);
         assert_eq!(*first, kind, "{}: rows sharing a fixture differ", row.row);
     }
+
+    assert_eq!(provenance::check(root, ROWS, &Pins::committed()), []);
 }
 
 #[test]

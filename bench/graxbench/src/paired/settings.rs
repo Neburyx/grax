@@ -3,9 +3,11 @@
 use std::fmt;
 
 use grax_storage::WriteLimits;
+use serde::Deserialize;
 
 /// The settings a run names. An arm ignores, and reports as inapplicable, what its engine has not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Requested {
     pub store_cache_bytes: usize,
     pub total_ceiling_bytes: usize,

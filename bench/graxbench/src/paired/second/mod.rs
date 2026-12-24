@@ -4,9 +4,12 @@
 
 mod expected;
 mod interval;
+#[path = "../mix.rs"]
+mod mix;
 
 pub use expected::{expected_state, Component, State, StateBuilder};
 pub use interval::{Base, Grouping, Interval, Loaded, Refused};
+use mix::mix;
 
 /// Where edges point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,14 +81,6 @@ impl std::fmt::Display for Invalid {
 }
 
 impl std::error::Error for Invalid {}
-
-/// The SplitMix64 step: the one mixing function of the draws and the digests.
-fn mix(value: u64) -> u64 {
-    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
 
 const SOURCE: u64 = 1;
 const DESTINATION: u64 = 2;

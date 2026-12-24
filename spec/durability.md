@@ -164,7 +164,7 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   in a file operation, the close returns at its limit, but dropping the handle it returned blocks
   until that operation ends. A normal process exit can wait in the same way, because the engine
   joins its worker threads then; `process::exit` does too. No acknowledged commit is at risk in
-  either wait, since the log was synced first, and killing such a process is safe. Destroying a
+  either wait, since the log was synced first, and killing such a process loses no acknowledged commit; as with any kill, see §2. Destroying a
   handle never starts a flush, whether it
   follows a close, a failed close or no close: the engine is opened with
   `avoid_flush_during_shutdown`, and without it a write that skipped the log would make the

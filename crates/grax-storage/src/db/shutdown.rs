@@ -96,7 +96,8 @@ impl Database {
     /// bound, for any job still running: after a spent limit, dropping the returned handle blocks
     /// for as long as that job is stuck in a file operation. A normal process exit can wait the
     /// same way, since the engine joins its worker threads then. No acknowledged commit is at
-    /// risk, and killing such a process is safe. Then the free bytes of
+    /// risk, and killing such a process loses none; as with any kill, see section 2 of
+    /// `spec/durability.md`. Then the free bytes of
     /// the disk are read, after a limit check of their own. The reading is informational: a
     /// reading that fails or is unavailable is a field of the report and never refuses the close.
     /// The limit is checked a last time. After that nothing can refuse: the handle is destroyed, which closes the engine and

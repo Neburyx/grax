@@ -339,14 +339,20 @@ mod failed_close {
             }
             for entry in std::fs::read_dir(&self.store).unwrap() {
                 let entry = entry.unwrap();
-                if std::os::unix::fs::FileTypeExt::is_fifo(&entry.file_type().unwrap()) {
+                // The engine may remove a pipe at any point here.
+                let gone = |error: std::io::Error| {
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+                };
+                let Ok(kind) = entry.file_type().map_err(gone) else {
+                    continue;
+                };
+                if std::os::unix::fs::FileTypeExt::is_fifo(&kind) {
                     let pipe = std::fs::OpenOptions::new()
                         .read(true)
                         .write(true)
-                        .open(entry.path())
-                        .unwrap();
-                    self.held.push(pipe);
-                    std::fs::remove_file(entry.path()).unwrap();
+                        .open(entry.path());
+                    self.held.extend(pipe.map_err(gone).ok());
+                    let _ = std::fs::remove_file(entry.path()).map_err(gone);
                 }
             }
         }

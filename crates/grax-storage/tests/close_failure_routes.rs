@@ -262,6 +262,21 @@ fn a_flush_that_fails_after_it_was_accepted_is_reported_by_the_wait() {
     closes_and_frees(&mut target, db, &before);
 }
 
+/// Opens a pipe for both ends and takes its name away. `None` if the engine removed it first.
+fn release(pipe: &std::path::Path) -> Option<std::fs::File> {
+    let gone = |error: std::io::Error| {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+    };
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe)
+        .map_err(gone)
+        .ok();
+    let _ = std::fs::remove_file(pipe).map_err(gone);
+    held
+}
+
 /// The engine accepts the flush and its write does not return: its table files are pipes that
 /// nothing reads until the close has given up.
 #[test]
@@ -286,18 +301,7 @@ fn a_flush_that_runs_past_the_limit_is_a_spent_limit_at_the_wait() {
     );
     // Holding each pipe open lets the blocked write go on, and taking its name away makes the
     // engine's later read of the file fail, so the job ends.
-    let held: Vec<_> = pipes
-        .iter()
-        .map(|pipe| {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(pipe)
-                .unwrap();
-            std::fs::remove_file(pipe).unwrap();
-            file
-        })
-        .collect();
+    let held: Vec<_> = pipes.iter().filter_map(|pipe| release(pipe)).collect();
     drop(error.into_database());
     drop(held);
     let db = Database::open(target.path()).unwrap();

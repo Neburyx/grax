@@ -512,6 +512,7 @@ mod tests {
             assert_layout_rejection, expect_err, fresh_owner, raw_default_put, raw_default_rows,
             raw_delete, raw_put, raw_rows, write_all_samples,
         },
+        rejection_fixtures::rocks_fingerprint,
         scratch::{fabricate_store, tree_contents, ScratchDir},
     };
     use super::*;
@@ -1128,33 +1129,6 @@ mod tests {
         let native =
             open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
         assert!(raw_rows(&native, CfId::Meta).is_empty());
-    }
-
-    /// The identity-relevant state of a closed store: its listed families, every row of every
-    /// family, and the rows of `default`. Never the tree's bytes, since the engine writes
-    /// housekeeping files on every open.
-    #[derive(Debug, PartialEq)]
-    struct RocksFingerprint {
-        families: Vec<String>,
-        rows: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
-        default_rows: Vec<(Vec<u8>, Vec<u8>)>,
-    }
-
-    fn rocks_fingerprint(path: &std::path::Path) -> RocksFingerprint {
-        let mut families = listed_families(path).unwrap();
-        families.sort();
-        let native =
-            open_native(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
-        let rows = CfId::ALL
-            .into_iter()
-            .map(|family| raw_rows(&native, family))
-            .collect();
-        let default_rows = raw_default_rows(&native);
-        RocksFingerprint {
-            families,
-            rows,
-            default_rows,
-        }
     }
 
     #[test]

@@ -15,25 +15,28 @@ mod validation;
 
 pub use effective::{
     bootstrap_sensitivity, BootstrapConfigDigest, BootstrapSensitivity, EffectiveBootstrapConfig,
-    EffectiveBootstrapEntry, EffectiveBootstrapSummary, SCHEMA_V1_VALUE_KEYS,
+    EffectiveBootstrapEntry, EffectiveBootstrapSummary, ExtendedBootstrapEntry,
+    SCHEMA_V1_VALUE_KEYS,
 };
 pub(crate) use model::BootstrapConfig;
 pub use model::{
     BootstrapDatabaseLayer, BootstrapFileLayer, BootstrapLoggingLayer, BootstrapQueryLayer,
-    BootstrapSchemaVersion, BootstrapServerLayer,
+    BootstrapSchemaVersion, BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits,
+    BootstrapStorageLayer,
 };
 pub use overrides::{
     BootstrapOverride, BootstrapOverrideError, BootstrapOverrideErrorKind, BootstrapOverrideSource,
 };
 pub use parser::{
     parse_bootstrap_file_layer, BootstrapConfigError, BootstrapConfigErrorKind, BootstrapConfigKey,
-    BootstrapConfigSource,
+    BootstrapConfigSource, BootstrapExtendedKey,
 };
 pub use path::{
     validate_database_path, DatabasePathContext, DatabasePathError, ValidatedDatabasePath,
 };
 pub use resolver::{resolve_bootstrap_layers, BootstrapValueSource, ResolvedBootstrapCandidate};
 pub use restart::{compare_restart_required, RestartRequiredDiff};
+pub(crate) use validation::{classify_bootstrap, BootstrapRefusal};
 pub use validation::{
     resolve_and_validate_bootstrap, validate_bootstrap_listener, BootstrapListenerError,
     BootstrapResolutionContext, BootstrapValidationError, ValidatedBootstrapPlan,

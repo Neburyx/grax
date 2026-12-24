@@ -317,6 +317,7 @@ fn removed_entries_past_the_end_are_not_walked() {
                         start: TraversalBound::Included(LogicalValue::Bytes(&low)),
                         end: TraversalBound::Included(LogicalValue::Bytes(&high)),
                     },
+                    std::sync::Arc::default(),
                 )
                 .unwrap();
                 while scan.step(&mut iter).unwrap().is_some() {}

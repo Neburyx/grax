@@ -228,6 +228,10 @@ pub fn dispatch_parsed_statement<'db>(
         StatementClass::Ddl => {
             // DDL plans over a temporary counted read snapshot and returns with no WriteTxn; the
             // snapshot is released before returning. Execution stays on the atomic auto-commit path.
+            // A store that refuses writes answers first: its snapshot could fail with another error.
+            if let (None, Some(refusal)) = (parsed.modifier, db.write_refusal()) {
+                return Err(DispatchError::Storage(refusal));
+            }
             let snapshot = db.snapshot_read().map_err(DispatchError::Storage)?;
             let prepared = prepare_statement_with_product(&parsed, &snapshot)
                 .map_err(DispatchError::Prepare)?;

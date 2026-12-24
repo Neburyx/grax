@@ -9,6 +9,7 @@ pub(crate) mod family;
 #[cfg(any(test, feature = "fault-injection"))]
 pub(crate) mod fault;
 pub(crate) mod identity;
+pub(crate) mod latch;
 pub(crate) mod lifecycle;
 #[cfg(test)]
 mod ordering_cases;

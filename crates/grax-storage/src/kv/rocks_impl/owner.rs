@@ -101,6 +101,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
         Ok(RocksWriteSession::begin(self))
     }
 
+    fn admit_write(&self) -> Result<(), StorageError> {
+        self.latch.admit_write()
+    }
+
     /// Flushes and compacts every family until a pass leaves the table-file layout as it found
     /// it, in at most eight passes. A flush error, and a compaction failure the engine records as
     /// a background error, are returned, and win over a stop. Refused while a snapshot lease is
@@ -146,6 +150,14 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.engine_memory_from(&|family, property| self.engine_property(family, property))
     }
 
+    fn latest_commit_failed_io(&self) -> bool {
+        self.latch.commit_failed_io()
+    }
+
+    fn storage_health(&self) -> crate::StorageHealth {
+        self.health_from(&|family, property| self.engine_property(family, property))
+    }
+
     fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
         self.collect_maintenance_figures(store)
     }
@@ -172,7 +184,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
             let estimate = self
                 .inner
                 .property_int_value_cf(&handle, ESTIMATE_LIVE_DATA_SIZE.as_c_str())
-                .map_err(|error| engine_status(&error, Site::Measure))?
+                .map_err(|error| self.latch.engine_status(&error, Site::Measure))?
                 .ok_or_else(|| {
                     StorageError::Io(format!(
                         "the engine reported no {} for column family {}",
@@ -187,7 +199,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
         let files = self
             .inner
             .live_files()
-            .map_err(|error| engine_status(&error, Site::Measure))?
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))?
             .len() as u64;
         let wal = measure_target_wal_bytes(&resolve_portable_target(canonical_store)?)?;
         Ok(BackendMeasurements {
@@ -204,11 +216,8 @@ impl DatabaseOwner for RocksDatabaseOwner {
 
     #[cfg(any(test, feature = "fault-injection"))]
     fn checkpoint_status(&self, status: &str) -> StorageError {
-        super::status::classify(
-            &rocksdb::ErrorKind::IOError,
-            status,
-            super::status::Site::Checkpoint,
-        )
+        self.latch
+            .classify(&rocksdb::ErrorKind::IOError, status, Site::Checkpoint)
     }
 
     fn memtable_bytes(&self) -> Result<u64, StorageError> {
@@ -377,7 +386,7 @@ impl RocksDatabaseOwner {
         let result = self
             .inner
             .flush_cf(&handle)
-            .map_err(|error| engine_status(&error, Site::Flush));
+            .map_err(|error| self.latch.engine_status(&error, Site::Flush));
         #[cfg(any(test, feature = "fault-injection"))]
         let result = self.step_result(MaintenanceStep::Flush, Site::Flush, result);
         result
@@ -397,7 +406,7 @@ impl RocksDatabaseOwner {
         let result = self
             .inner
             .wait_for_compact(&WaitForCompactOptions::default())
-            .map_err(|error| engine_status(&error, Site::Compact));
+            .map_err(|error| self.latch.engine_status(&error, Site::Compact));
         #[cfg(any(test, feature = "fault-injection"))]
         let result = self.step_result(MaintenanceStep::Compaction, Site::Compact, result);
         result
@@ -418,7 +427,7 @@ impl RocksDatabaseOwner {
         let mut files: Vec<_> = self
             .inner
             .live_files()
-            .map_err(|error| engine_status(&error, Site::Measure))?
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))?
             .into_iter()
             .map(|file| (file.column_family_name, file.name, file.level))
             .collect();
@@ -626,6 +635,7 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(error.code(), grax_core::ErrorCode::IoError);
+        assert!(owner.admit_write().is_err(), "the failure is recorded");
         assert!(
             !error.to_string().contains("sst") && !format!("{error:?}").contains("sst"),
             "{error:?}"
@@ -649,6 +659,7 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(error.code(), grax_core::ErrorCode::IoError);
+        assert!(owner.admit_write().is_err(), "the failure is recorded");
         assert!(
             !error.to_string().contains("sst") && !format!("{error:?}").contains("sst"),
             "{error:?}"

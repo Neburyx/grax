@@ -23,9 +23,14 @@
 //! the scheduler's shared state (the post-commit wake target), so there is no `Arc` cycle: the
 //! scheduler strongly owns the storage handle and its worker; the core does not own the scheduler.
 
+mod observation;
+
+pub use observation::SchedulerObservation;
+
 use crate::db::{is_job_error, SegmentOutcome, Skipped, Start};
 use crate::{Database, Generation, IndexId, IndexJobId, StorageError};
 use grax_core::{CancellationToken, ErrorCode, MemoryOwner, Reservation};
+use observation::FailureStreak;
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -186,7 +191,7 @@ pub(crate) struct SchedulerShared {
     wake: WakeSignal,
     /// [`SchedulerState`] rank; advanced monotonically by `begin_shutdown`/`join`.
     state: AtomicU8,
-    consecutive_failures: AtomicU64,
+    consecutive_failures: FailureStreak,
     /// Incremented each time the worker enters its *idle* wait (nothing due) — lets a test observe
     /// "the worker is parked" deterministically without a sleep.
     idle_waits: AtomicU64,
@@ -213,7 +218,7 @@ impl SchedulerShared {
             shutdown: CancellationToken::new(),
             wake: WakeSignal::new(),
             state: AtomicU8::new(SchedulerState::Running.rank()),
-            consecutive_failures: AtomicU64::new(0),
+            consecutive_failures: FailureStreak::default(),
             idle_waits: AtomicU64::new(0),
             notified_post_commit_wake: AtomicU64::new(0),
             completed_post_commit_wake: AtomicU64::new(0),
@@ -482,6 +487,12 @@ impl IndexScheduler {
         self.shared.consecutive_failures.load(Ordering::Acquire)
     }
 
+    /// [`IndexScheduler::consecutive_failures`] together with whether the back-off has reached
+    /// its ceiling, so that a caller never pairs values of two ticks.
+    pub fn observation(&self) -> SchedulerObservation {
+        self.shared.consecutive_failures.observe()
+    }
+
     /// `CREATE INDEX` through the storage handle (which itself wakes this scheduler post-commit).
     pub fn create_index(
         &self,
@@ -746,7 +757,8 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// A resource refusal of any step is noted and the sweep carries on with the rest, as it does past a
 /// segment that failed on its own job's data ([`is_job_error`]), a catalog row or job record that
 /// cannot be read and a generation whose own records cannot be, which are left as they are; any
-/// other error ends it.
+/// other error ends it. That includes a refusal of writes ([`StorageError::WriteRefused`]),
+/// whatever its cause, so a store that no longer takes writes records no job error.
 /// `position` is where the next sweep must begin: the start
 /// of the batch being consumed, then the key after the last one examined; a sweep that ends early
 /// leaves it at the first job it did not finish, and a complete one resets it.
@@ -1014,7 +1026,9 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
-                shared.consecutive_failures.fetch_add(1, Ordering::AcqRel);
+                shared
+                    .consecutive_failures
+                    .failed(backoff >= config.max_backoff);
                 shared.wake.wait(jittered(backoff));
                 backoff = (backoff * 2).min(config.max_backoff);
             }
@@ -1025,7 +1039,7 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
-                shared.consecutive_failures.store(0, Ordering::Release);
+                shared.consecutive_failures.succeeded();
                 backoff = config.base_backoff;
                 if !progressed && swept {
                     // The complete sweep that began after `observed_post_commit_wake` found no work and
@@ -1049,7 +1063,9 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
-                shared.consecutive_failures.fetch_add(1, Ordering::AcqRel);
+                shared
+                    .consecutive_failures
+                    .failed(backoff >= config.max_backoff);
                 shared.wake.wait(jittered(backoff));
                 backoff = (backoff * 2).min(config.max_backoff);
             }
@@ -1803,6 +1819,8 @@ mod phase5_tests {
                 shared.consecutive_failures.load(Ordering::Acquire) == refused
                     && shared.wake.waiters.load(Ordering::Acquire) == 1
             }));
+            let observed = shared.consecutive_failures.observe();
+            assert_eq!(observed.backoff_at_ceiling, base == config.max_backoff);
             let asked = *shared.wake.asked.lock().unwrap();
             assert!(
                 base <= asked && asked <= base + base / 4,
@@ -1858,6 +1876,8 @@ mod phase5_tests {
                 shared.consecutive_failures.load(Ordering::Acquire) == failed
                     && shared.wake.waiters.load(Ordering::Acquire) == 1
             }));
+            let observed = shared.consecutive_failures.observe();
+            assert_eq!(observed.backoff_at_ceiling, base == config.max_backoff);
             let asked = *shared.wake.asked.lock().unwrap();
             assert!(
                 base <= asked && asked <= base + base / 4,
@@ -2068,6 +2088,8 @@ mod phase5_tests {
         db.refuse_next_maintenance_admission_for_test();
         let s = IndexScheduler::spawn_with_config(db.clone(), config).unwrap();
         assert!(wait_until(|| s.consecutive_failures() == 1));
+        // The base delay is the ceiling here, so the first failed tick is already at it.
+        assert!(s.observation().backoff_at_ceiling);
         // A second refused tick, now with a wake noted before it: it must not be completed.
         s.note_post_commit_wake_for_test(7);
         db.refuse_next_maintenance_admission_for_test();
@@ -2080,7 +2102,7 @@ mod phase5_tests {
 
         s.wake();
         assert!(wait_until(|| s.completed_post_commit_wake() == 7));
-        assert_eq!(s.consecutive_failures(), 0);
+        assert_eq!(s.observation(), SchedulerObservation::default());
         assert!(!present(jobs[0]) && present(jobs[1]));
         s.begin_shutdown();
         s.join().unwrap();

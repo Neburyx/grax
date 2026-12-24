@@ -65,7 +65,9 @@ impl Database {
     /// keeps.
     ///
     /// When nothing holds the database the close goes on in steps, each of which can still refuse
-    /// and return the handle usable: the sync of the write-ahead log, then the wait for the
+    /// and return the handle. A storage failure at a step can leave that handle refusing every write
+    /// until a new open (see [`write_refusal`](Self::write_refusal)); dropping it frees the path. The
+    /// steps are: the sync of the write-ahead log, then the wait for the
     /// engine's outstanding flush and compaction jobs, which is given the time left of the limit.
     /// A wait that runs out of time is a spent limit at that step, any other failure is the step's
     /// error, which includes paused background work. No memtable flush is started: recovery replays

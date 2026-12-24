@@ -66,6 +66,7 @@ fn a_limit_that_ran_out_at_admission_stops_before_the_first_flush_and_changes_no
     assert!(report.reclaimable_estimate.is_ok() && report.pending_compaction.is_ok());
     assert!(names(db).is_empty());
     assert_live_handle_recovered(db, &rows);
+    assert!(db.write_refusal().is_none());
 
     // The same on a store with nothing to do: a stopped run is never a fixed point.
     db.maintain_with(zero()).unwrap();

@@ -158,7 +158,9 @@ fn refused_storage(error: &StorageError) -> Failure {
         | StorageError::NoSpace
         | StorageError::BackgroundFailure(_)
         | StorageError::WriteStopped
-        | StorageError::CommitSequenceExhausted => (ExitClass::StorageRefused, "io"),
+        | StorageError::CommitSequenceExhausted
+        // Whatever the earlier failure was, the line claims nothing of it.
+        | StorageError::WriteRefused { .. } => (ExitClass::StorageRefused, "io"),
     };
     let mut failure = refused(class, detail, error);
     if let Some(compatibility) = compared(error) {
@@ -459,6 +461,15 @@ mod tests {
                 ExitClass::StorageRefused,
                 "lock_conflict",
                 "error=DatabaseBusy",
+            ),
+            (
+                // An earlier corruption does not make this refusal one.
+                StorageError::WriteRefused {
+                    cause: Box::new(StorageError::Corrupt(reason())),
+                },
+                ExitClass::StorageRefused,
+                "io",
+                "error=WriteRefused",
             ),
         ] {
             let failure = refused_storage(&error);

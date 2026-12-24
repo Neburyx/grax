@@ -7,9 +7,9 @@ mod bounded_support;
 use bounded_support::{lane_is_free, Scheduler};
 use grax_core::{CancellationToken, Deadline, LabelId, MemoryOwner, PropKeyId, Reservation};
 use grax_storage::{
-    CatalogRow, CommitOutcome, Database, FaultPlan, Generation, IndexId, IndexJobId, IndexState,
-    JobKind, JobRecord, JobStatus, MaintenanceProgress, MemoryConfig, SchedulerConfig,
-    StorageError, WriteLimits,
+    CatalogRow, CommitOutcome, Database, FaultPlan, FaultStatusKind, Generation, IndexId,
+    IndexJobId, IndexState, JobKind, JobRecord, JobStatus, MaintenanceProgress, MemoryConfig,
+    SchedulerConfig, StorageError, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -244,6 +244,39 @@ fn a_failed_commit_after_a_chunk_reports_the_chunk_alone() {
     assert!(matches!(cause, StorageError::Io(_)), "{cause:?}");
     // The list was freed before the failed chunk gave up its permit.
     assert_eq!(Database::take_staging_at_write_end_for_test(), Some(SLOT));
+}
+
+#[test]
+fn a_refusal_after_a_chunk_reports_the_chunk() {
+    let (owned, plan) = seeded("chunk-latched", 0, 2, 6);
+    let db = owned.handle();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let (seen, in_the_gap) = mpsc::channel();
+    in_gap(db, 1, move |db| {
+        plan.arm_next_commit_failure_with_status(
+            FaultStatusKind::Io,
+            "IO error: No space left on device: planted",
+        );
+        let failed = db.create_node(vec![], Default::default());
+        assert!(matches!(failed, Err(StorageError::NoSpace)), "{failed:?}");
+        // A cancelled wait must not hide the refusal.
+        token.cancel();
+        seen.send(state(db)).unwrap();
+    });
+
+    let result = db.prune_index_job_history_controlled_for_test(&cancel);
+
+    let cause = stopped_after(result, 2);
+    assert!(
+        matches!(&cause, StorageError::WriteRefused { cause }
+            if matches!(**cause, StorageError::NoSpace)),
+        "{cause:?}"
+    );
+    assert!(state(db) == in_the_gap.try_recv().unwrap());
+    assert_eq!(left(db, 7), [ACTIVE, 4, 5, 6, 7]);
+    assert_eq!(staged(db), 0);
+    owned.close().unwrap();
 }
 
 #[test]

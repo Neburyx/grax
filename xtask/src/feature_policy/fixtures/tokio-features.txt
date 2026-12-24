@@ -8,6 +8,7 @@ tokio-feature net
 tokio-feature rt
 tokio-feature socket2
 tokio-feature sync
+tokio-feature test-util
 tokio-feature time
 tokio-feature tokio-macros
 tokio-feature windows-sys

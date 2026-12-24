@@ -85,6 +85,8 @@ pub enum BootstrapExtendedKey {
     ShutdownLogJoinMs,
     /// `storage.close_time_limit_ms`. Set in the configuration file only.
     StorageCloseTimeLimitMs,
+    /// `storage.backup_root`. Set in the configuration file only.
+    StorageBackupRoot,
 }
 
 impl BootstrapExtendedKey {
@@ -96,6 +98,7 @@ impl BootstrapExtendedKey {
             Self::ShutdownRuntimeTeardownMs => "shutdown.runtime_teardown_ms",
             Self::ShutdownLogJoinMs => "shutdown.log_join_ms",
             Self::StorageCloseTimeLimitMs => "storage.close_time_limit_ms",
+            Self::StorageBackupRoot => "storage.backup_root",
         }
     }
 
@@ -108,6 +111,7 @@ impl BootstrapExtendedKey {
             Self::ShutdownRuntimeTeardownMs => ExtendedSlot::Shutdown(2),
             Self::ShutdownLogJoinMs => ExtendedSlot::Shutdown(3),
             Self::StorageCloseTimeLimitMs => ExtendedSlot::CloseTimeLimit,
+            Self::StorageBackupRoot => ExtendedSlot::BackupRoot,
         }
     }
 }
@@ -118,13 +122,19 @@ pub(super) enum ExtendedSlot {
     GrpcListen,
     Shutdown(usize),
     CloseTimeLimit,
+    BackupRoot,
 }
 
 /// The number of `shutdown.*` keys.
 pub(super) const SHUTDOWN_KEY_COUNT: usize = 4;
 
-/// The one key of the `storage` table.
+/// The keys of the `storage` table.
 const CLOSE_TIME_LIMIT_LEAF: &str = "close_time_limit_ms";
+const BACKUP_ROOT_LEAF: &str = "backup_root";
+const BACKUP_ROOT: Location = (
+    BootstrapConfigKey::Root,
+    Some(BootstrapExtendedKey::StorageBackupRoot),
+);
 
 /// The `shutdown` table's keys, in slot order.
 const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
@@ -144,13 +154,14 @@ const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
 ];
 
 /// The one canonical order of the extended values.
-pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 2 + SHUTDOWN_KEY_COUNT] = [
+pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 3 + SHUTDOWN_KEY_COUNT] = [
     BootstrapExtendedKey::ServerGrpcListen,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
     BootstrapExtendedKey::ShutdownRuntimeTeardownMs,
     BootstrapExtendedKey::ShutdownLogJoinMs,
     BootstrapExtendedKey::StorageCloseTimeLimitMs,
+    BootstrapExtendedKey::StorageBackupRoot,
 ];
 
 /// A schema location: the nearest [`BootstrapConfigKey`], and the extended key when there is one.
@@ -208,6 +219,11 @@ pub struct BootstrapConfigError {
 }
 
 impl BootstrapConfigError {
+    /// The refusal of a configured backup root that is not a usable directory.
+    pub(super) fn unusable_backup_root() -> Self {
+        Self::at(BACKUP_ROOT, BootstrapConfigErrorKind::SemanticValidation)
+    }
+
     fn selected(key: BootstrapConfigKey, kind: BootstrapConfigErrorKind) -> Self {
         Self {
             source: BootstrapConfigSource::SelectedFile,
@@ -622,6 +638,7 @@ fn bounded_location(path: &[String]) -> Location {
                 Some(BootstrapExtendedKey::StorageCloseTimeLimitMs),
             );
         }
+        [root, leaf, ..] if root == "storage" && leaf == BACKUP_ROOT_LEAF => return BACKUP_ROOT,
         [root, leaf, ..] if root == "database" && leaf == "path" => {
             BootstrapConfigKey::DatabasePath
         }
@@ -785,7 +802,20 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     }
 
     if let Some(storage) = storage {
-        validate_known_keys(storage, &[CLOSE_TIME_LIMIT_LEAF], BootstrapConfigKey::Root)?;
+        validate_known_keys(
+            storage,
+            &[CLOSE_TIME_LIMIT_LEAF, BACKUP_ROOT_LEAF],
+            BootstrapConfigKey::Root,
+        )?;
+        if storage
+            .get(BACKUP_ROOT_LEAF)
+            .is_some_and(|value| !value.is_str())
+        {
+            return Err(BootstrapConfigError::at(
+                BACKUP_ROOT,
+                BootstrapConfigErrorKind::InvalidType,
+            ));
+        }
         validate_optional_u64(
             storage,
             CLOSE_TIME_LIMIT_LEAF,
@@ -959,7 +989,9 @@ impl BootstrapIngress {
                 .with_log_join_ms(shutdown.log_join_ms),
         )
         .with_storage(
-            BootstrapStorageLayer::default().with_close_time_limit_ms(storage.close_time_limit_ms),
+            BootstrapStorageLayer::default()
+                .with_close_time_limit_ms(storage.close_time_limit_ms)
+                .with_backup_root(storage.backup_root.map(PathBuf::from)),
         ))
     }
 }
@@ -1030,6 +1062,7 @@ struct ShutdownIngress {
 #[serde(deny_unknown_fields)]
 struct StorageIngress {
     close_time_limit_ms: Option<u64>,
+    backup_root: Option<String>,
 }
 
 #[derive(Default, Deserialize)]

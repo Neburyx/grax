@@ -69,13 +69,14 @@ impl Drop for Fixture {
 }
 
 /// Every extended key in the order it is reported.
-const ORDER: [BootstrapExtendedKey; 6] = [
+const ORDER: [BootstrapExtendedKey; 7] = [
     EXTENDED,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
     BootstrapExtendedKey::ShutdownRuntimeTeardownMs,
     BootstrapExtendedKey::ShutdownLogJoinMs,
     BootstrapExtendedKey::StorageCloseTimeLimitMs,
+    BootstrapExtendedKey::StorageBackupRoot,
 ];
 
 /// The `shutdown` table's key names, their public keys and their default milliseconds.
@@ -844,4 +845,191 @@ fn a_changed_close_time_limit_changes_the_digest_and_needs_a_restart() {
     let shown = shown.replace(&digest, "");
     assert!(!shown.contains(changed), "{shown}");
     assert!(!shown.contains(&as_duration), "{shown}");
+}
+
+const BACKUP_KEY: &str = "storage.backup_root";
+const BACKUP: BootstrapExtendedKey = BootstrapExtendedKey::StorageBackupRoot;
+
+/// A selected file with the database at `db` beside it and this backup root.
+fn rooted(root: &str) -> String {
+    format!("config_version = 1\n[database]\npath = \"db\"\n[storage]\nbackup_root = '{root}'\n")
+}
+
+impl Fixture {
+    fn accept_root(&self, root: &str) -> ValidatedBootstrapPlan {
+        self.resolve(Some(&rooted(root)), &[], &[])
+            .unwrap_or_else(|error| panic!("{root} was refused: {error:?}"))
+    }
+
+    #[track_caller]
+    fn refuse_root(&self, root: &str) {
+        let Err(BootstrapValidationError::SelectedFile(error)) =
+            self.resolve(Some(&rooted(root)), &[], &[])
+        else {
+            panic!("{root} was not refused as a backup root");
+        };
+        assert_eq!(error.kind(), BootstrapConfigErrorKind::SemanticValidation);
+        assert_eq!(error.extended_key(), Some(BACKUP));
+        let shown = format!("{error} {error:?}");
+        assert!(shown.contains(BACKUP_KEY), "{shown}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains(self.root.to_str().unwrap()), "{shown}");
+    }
+}
+
+#[test]
+fn the_backup_root_comes_from_the_file_only_and_is_absent_by_default() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.root.join("secret_backups")).unwrap();
+
+    let plan = fixture.resolve(None, &[], &[]).unwrap();
+    assert_eq!(
+        source_of(&plan, BACKUP),
+        BootstrapValueSource::CompiledDefault
+    );
+    let plan = fixture.accept_root("secret_backups");
+    assert_eq!(source_of(&plan, BACKUP), BootstrapValueSource::SelectedFile);
+    assert_eq!(
+        source_of(&plan, CLOSE),
+        BootstrapValueSource::CompiledDefault
+    );
+
+    let layer = parse_bootstrap_file_layer(&rooted("secret_backups")).unwrap();
+    assert_eq!(
+        layer.storage().backup_root(),
+        Some(std::path::Path::new("secret_backups"))
+    );
+    let shown = format!("{layer:?}");
+    assert!(!shown.contains("secret_backups"), "{shown}");
+
+    let layer = [BootstrapOverride::new(BACKUP_KEY, "secret_backups")];
+    for (environment, cli) in [(&layer[..], &[][..]), (&[][..], &layer[..])] {
+        let Err(BootstrapValidationError::Override(error)) =
+            fixture.resolve(None, environment, cli)
+        else {
+            panic!("an override of a file-only key was accepted");
+        };
+        assert_eq!(error.kind(), BootstrapOverrideErrorKind::NonAllowlistedKey);
+    }
+
+    let error = parse_bootstrap_file_layer(&storage_file("backup_root = 2718281")).unwrap_err();
+    assert_eq!(error.kind(), BootstrapConfigErrorKind::InvalidType);
+    assert_eq!(error.extended_key(), Some(BACKUP));
+    let error = parse_bootstrap_file_layer(&storage_file("backup_roots = 'a'")).unwrap_err();
+    assert_eq!(error.kind(), BootstrapConfigErrorKind::UnknownKey);
+}
+
+#[test]
+fn a_backup_root_that_is_not_a_directory_apart_from_the_database_is_refused() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    std::fs::create_dir_all(root.join("db/secret_inside")).unwrap();
+    std::fs::write(root.join("secret_file"), b"").unwrap();
+    let absolute = |name: &str| root.join(name).to_str().unwrap().to_owned();
+
+    for refused in [
+        "",
+        "secret_missing",
+        "secret_file",
+        "db",
+        "db/",
+        "db/secret_inside",
+    ] {
+        fixture.refuse_root(refused);
+    }
+    fixture.refuse_root(&absolute("secret_missing"));
+    fixture.refuse_root(&absolute("db"));
+    fixture.refuse_root(&absolute("db/secret_inside"));
+    // A relative root stays under the directory of the selected file; an absolute one need not.
+    fixture.refuse_root("..");
+    fixture.accept_root(root.parent().unwrap().to_str().unwrap());
+}
+
+/// A name that begins with the database's is another directory.
+#[test]
+fn a_directory_beside_the_database_is_accepted() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.root.join("db")).unwrap();
+    std::fs::create_dir(fixture.root.join("db-backups")).unwrap();
+    fixture.accept_root("db-backups");
+    // The directory that holds the database is not inside it.
+    fixture.accept_root(".");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_final_symlink_is_refused_and_a_symlinked_parent_is_resolved() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    std::fs::create_dir_all(root.join("real/backups")).unwrap();
+    symlink(root.join("real/backups"), root.join("secret_link")).unwrap();
+    symlink(root.join("real"), root.join("parent")).unwrap();
+
+    for refused in ["secret_link", "secret_link/", "secret_link/."] {
+        fixture.refuse_root(refused);
+    }
+    // Both spellings are kept as the same resolved root.
+    let direct = fixture.accept_root("real/backups").effective_config();
+    let through = fixture.accept_root("parent/backups").effective_config();
+    assert_eq!(direct.digest(), through.digest());
+    assert!(!compare_restart_required(&direct, &through).is_required());
+}
+
+/// The database path may be a symlink, and a root inside what it leads to is inside the database.
+#[cfg(unix)]
+#[test]
+fn a_backup_root_inside_a_symlinked_database_is_refused() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.root.join("data/secret_inside")).unwrap();
+    std::os::unix::fs::symlink(fixture.root.join("data"), fixture.root.join("db")).unwrap();
+    fixture.refuse_root("data");
+    fixture.refuse_root("data/secret_inside");
+}
+
+/// The default file system of this platform takes either case for one directory.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_database_directory_in_another_case_is_refused() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.root.join("db/secret_inside")).unwrap();
+    if fixture.root.join("DB").is_dir() {
+        fixture.refuse_root("DB");
+        fixture.refuse_root("DB/secret_inside");
+    }
+}
+
+#[test]
+fn a_backup_root_is_reported_redacted_and_changes_the_digest_only_when_set() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.root.join("secret_one")).unwrap();
+    std::fs::create_dir(fixture.root.join("secret_two")).unwrap();
+    let effective = |selected: &str| {
+        fixture
+            .resolve(Some(selected), &[], &[])
+            .unwrap()
+            .effective_config()
+    };
+    let without = effective("config_version = 1\n[database]\npath = \"db\"\n");
+    let (one, two) = (
+        effective(&rooted("secret_one")),
+        effective(&rooted("secret_two")),
+    );
+
+    assert_ne!(without.digest(), one.digest());
+    assert_ne!(one.digest(), two.digest());
+    for (active, candidate) in [(&without, &one), (&one, &two)] {
+        let diff = compare_restart_required(active, candidate);
+        assert_eq!(diff.changed_keys(), &[]);
+        assert_eq!(diff.extended_changes(), &[BACKUP]);
+        let shown = format!("{diff} {diff:?} {candidate:?} {:?}", candidate.summary());
+        assert!(!shown.contains("secret_"), "{shown}");
+    }
+    let entry = one
+        .extended_entries()
+        .iter()
+        .find(|entry| entry.key() == BACKUP)
+        .unwrap();
+    assert_eq!(entry.sensitivity(), BootstrapSensitivity::Redacted);
 }

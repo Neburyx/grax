@@ -23,7 +23,7 @@ const DIRECTORY: &str = "GRAX_TEST_EXIT_DIRECTORY";
 
 /// The keys in the order they are reported, each with a valid value. `config_version` has none: only
 /// a file sets it.
-const KEYS: [(&str, Option<&str>); 14] = [
+const KEYS: [(&str, Option<&str>); 15] = [
     ("config_version", None),
     // Needs IPv6 loopback. Not the value the other runs take, so its digest differs.
     ("server.listen", Some("[::1]:0")),
@@ -40,6 +40,7 @@ const KEYS: [(&str, Option<&str>); 14] = [
     ("shutdown.runtime_teardown_ms", Some("103")),
     ("shutdown.log_join_ms", Some("104")),
     ("storage.close_time_limit_ms", None),
+    ("storage.backup_root", None),
 ];
 
 struct Fixture {
@@ -646,6 +647,46 @@ fn a_bad_file_or_resolved_value_is_refused_by_name() {
     }
     run(&fixture, &["--set", "logging.filter=secret_marker["], &[])
         .assert_refused("detail=logging error=InvalidFilter");
+}
+
+#[test]
+fn a_bad_backup_root_refuses_the_start_before_the_database() {
+    let Some((fixture, mut cases)) =
+        in_children("a_bad_backup_root_refuses_the_start_before_the_database", 2)
+    else {
+        return;
+    };
+    let configure = |root: &str| {
+        std::fs::write(
+            fixture.root.join("grax.toml"),
+            format!(
+                "config_version = 1\n[database]\npath = \"db\"\n[storage]\nbackup_root = \"{root}\"\n"
+            ),
+        )
+        .unwrap();
+        run(&fixture, &["--config", "grax.toml"], &[])
+    };
+
+    if cases.take() {
+        configure("secret_marker").assert_refused(
+            "detail=configuration_file error=SemanticValidation key=storage.backup_root",
+        );
+        assert!(
+            !fixture.root.join("db").exists(),
+            "the database was created"
+        );
+    }
+    if cases.take() {
+        std::fs::create_dir(fixture.root.join("secret_marker")).unwrap();
+        let accepted = configure("secret_marker");
+        assert_eq!(accepted.class, ExitClass::Clean, "{}", accepted.error);
+        assert_eq!(accepted.source_of("storage.backup_root"), "file");
+        assert!(
+            !accepted.error.contains("secret_marker"),
+            "{}",
+            accepted.error
+        );
+    }
 }
 
 #[test]

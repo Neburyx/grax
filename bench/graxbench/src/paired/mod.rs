@@ -27,6 +27,9 @@ use gate::Cell;
 pub use gate::{authorise, covered, filter_state, Mode, Run};
 pub use identity::{identify, pair};
 pub use observe::Sources;
+pub use record::publish;
+#[cfg(test)]
+pub use record::{Reached, Record};
 use settings::Requested;
 
 type Outcome<T> = Result<T, Box<dyn Error>>;

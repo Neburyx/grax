@@ -94,6 +94,49 @@ for mode in plain filtered; do
     fi
 done
 
+# The run that a measurement is made of: `check` under the filter, which tells of its end, waits to
+# be told to go on and publishes its record. Its store and its record are its own.
+cat >"$work/run.json" <<END
+{"scope":"proof","repetition":0,"session":"proof","binary_sha256":"",
+ "cell":{"name":"proof","warm":false,"disk_waits":false,
+  "settings":{"store_cache_bytes":$cache,"total_ceiling_bytes":1073741824,
+   "write_buffer_percent":25,"log_flush_trigger_bytes":536870912},
+  "input":{"profile":"tuning","payload":"one_property","edges":2000,
+   "nodes_per_commit":10,"edges_per_commit":20,"loaded":1000},
+  "phases":[{"kind":"apply","write_path":"ordinary","edges_per_commit":20,"end":2000}]},
+ "supplied":{"record":"$work/record","engine_log":"$work/check-engine-log",
+  "launcher":{"report":"$work/check-report","sha256":"$(sha256sum "$launcher" | cut -d' ' -f1)"}}}
+END
+under_filter=("$launcher" --report "$work/check-report" -- "$driver" check)
+under_filter+=("$work/check-store" "$work/run.json" "$work/expected.json")
+"$driver" load "$work/check-store" "$work/run.json" 2>"$work/check.err" &&
+    "$driver" expect "$work/run.json" >"$work/expected.json" 2>>"$work/check.err"
+check "check: a base and its expectations are made" test $? -eq 0
+cp -R "$work/check-store" "$work/unanswered-store"
+echo continue | timeout -k 10 1800 strace -f -qq -o "$work/check.trace" "${under_filter[@]}" \
+    >"$work/check.out" 2>>"$work/check.err"
+status=$?
+check "check: the run survives the filter" test "$status" -eq 0
+[[ $status -eq 0 ]] || tail -n 5 "$work/check.err"
+check "check: it tells of its end" grep -qx ended "$work/check.out"
+check "check: it publishes its record, under the filter" \
+    grep -q '"filter":{"installed":true' "$work/record"
+check "check: nothing unfinished is left" test ! -e "$work/record.part"
+if [[ $arm == rocksdb ]]; then
+    check "check: it keeps a copy of the engine's log" test -s "$work/check-engine-log"
+fi
+check "check: no route to disk but the listed sync calls" \
+    awk -f "$here/check-trace.awk" "$work/check.trace"
+# The launcher and the driver each refuse to write over a file of the run before.
+rm -f "$work/record" "$work/check-report" "$work/check-engine-log"
+under_filter[6]=$work/unanswered-store
+timeout -k 10 1800 "${under_filter[@]}" </dev/null >"$work/check.out" 2>"$work/check.err"
+check "check: a run that is not told to go on fails" test $? -ne 0
+check "check: it had told of its end" grep -qx ended "$work/check.out"
+check "check: and failed for want of the answer" \
+    grep -q 'the runner did not say to go on' "$work/check.err"
+check "check: and publishes nothing" test ! -e "$work/record"
+
 check "the launcher installed its filter" grep -q '^syncfilter 1 seccomp_filters ' "$work/report"
 check "the same rows with and without the filter" cmp "$work/plain.rows" "$work/filtered.rows"
 echo "rows $arm $(sha256sum "$work/filtered.rows" | cut -d' ' -f1)"

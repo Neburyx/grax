@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Validate and assemble the bounded R15-specific cell/provenance handoff."""
+"""Validate and assemble the bounded R15-specific cell/provenance handoff.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 from __future__ import annotations
 

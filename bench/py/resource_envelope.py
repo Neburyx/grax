@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Verify a live Grax benchmark scope before replacing this process with its payload."""
+"""Verify a live Grax benchmark scope before replacing this process with its payload.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 from __future__ import annotations
 

@@ -161,14 +161,28 @@ pub fn written(store: &Path, before: &Files, mark: u64) -> Result<(Written, Writ
     Ok((whole, later))
 }
 
+/// The folder a file is named in.
+pub(super) fn folder(file: &Path) -> &Path {
+    let parent = file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    parent.unwrap_or(Path::new("."))
+}
+
+/// Refuses a file named inside the store, or in a folder that is not there.
+pub(super) fn outside(store: &Path, file: &Path, what: &str) -> Result<(), String> {
+    let failed = |error: io::Error| format!("{what}: {error}");
+    let parent = fs::canonicalize(folder(file)).map_err(failed)?;
+    if parent.starts_with(fs::canonicalize(store).map_err(failed)?) {
+        return Err(format!("{what} is inside the store"));
+    }
+    Ok(())
+}
+
 /// The file a copy of the store's log will be kept in: new, and outside the store.
 pub fn target(store: &Path, to: &Path) -> Result<fs::File, String> {
     let failed = |error: io::Error| format!("the file for the engine's log: {error}");
-    let parent = to.parent().filter(|parent| !parent.as_os_str().is_empty());
-    let parent = fs::canonicalize(parent.unwrap_or(Path::new("."))).map_err(failed)?;
-    if parent.starts_with(fs::canonicalize(store).map_err(failed)?) {
-        return Err("the file for the engine's log is inside the store".into());
-    }
+    outside(store, to, "the file for the engine's log")?;
     fs::File::create_new(to).map_err(failed)
 }
 

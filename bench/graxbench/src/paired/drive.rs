@@ -23,6 +23,7 @@ use super::{
     lookup::{check_sample, expected_answers, read_sample, Answers, Observation},
     memory,
     observe::{open_observed, Sources},
+    record::publishable,
     record::CLOCK_FIGURES,
     record::{
         measured_identity, require_figures, ApplyDetails, Build, Environment, Figure, Figures,
@@ -536,6 +537,9 @@ pub fn drive(
     if expected.input != cell.input || expected.phases != cell.phases {
         return Err("the expectations were made for another input or phase list".into());
     }
+    if run.runs == 0 {
+        return Err("no run stands behind the result".into());
+    }
     let build = Build {
         engine: arm::ARM.into(),
         commit: context.commit.map(str::to_owned),
@@ -560,6 +564,8 @@ pub fn drive(
                 let to = run.supplied.engine_log.as_deref();
                 to.ok_or("nowhere to keep the engine's log")?;
             }
+            let record = run.supplied.record.as_deref();
+            record.ok_or("nowhere to publish the record")?;
             // What the host is asked for at the end is tried now.
             let at_start = memory::start(sources.read)?;
             let started = disk::sample(path, sources.read)?;
@@ -572,6 +578,10 @@ pub fn drive(
         Some(to) if arm::HAS_ENGINE_LOG => Some(engine_log::target(path, Path::new(to))?),
         _ => None,
     };
+    // After the log's file is made, so that one name cannot serve both.
+    if let Some(to) = &run.supplied.record {
+        publishable(path, Path::new(to))?;
+    }
     let opening = Sources {
         clock: &mut *sources.clock,
         read: sources.read,
@@ -763,6 +773,7 @@ pub fn drive(
     let record = Record {
         version: 1,
         mode: run_mode,
+        runs: run.runs,
         build,
         commits: run.supplied.commits.clone(),
         driver_source_sha256: run.supplied.driver_source_sha256.clone(),
@@ -803,6 +814,8 @@ pub fn drive(
 
 #[cfg(test)]
 pub(in crate::paired) mod tests {
+    use std::path::PathBuf;
+
     use std::{
         fs, io,
         sync::atomic::{AtomicU32, Ordering},
@@ -866,6 +879,7 @@ pub(in crate::paired) mod tests {
             scope: "test".into(),
             cell: cell.clone(),
             repetition: 0,
+            runs: 1,
             session: "s".into(),
             binary_sha256: "0".repeat(64),
             supplied: Supplied {
@@ -877,6 +891,7 @@ pub(in crate::paired) mod tests {
                 build_flags: Some(String::new()),
                 launcher: None,
                 engine_log: None,
+                record: None,
             },
         }
     }
@@ -908,6 +923,8 @@ pub(in crate::paired) mod tests {
         let mut run = asked(cell);
         let kept = path.with_extension("engine-log");
         run.supplied.engine_log = Some(kept.to_str().unwrap().into());
+        let record = path.with_extension("record");
+        run.supplied.record = Some(record.to_str().unwrap().into());
         run
     }
 
@@ -1409,9 +1426,11 @@ pub(in crate::paired) mod tests {
             }),
             filter: None,
         };
-        let asked = asked_at(&path, &cell);
+        let mut asked = asked_at(&path, &cell);
+        asked.runs = 3;
         let ended = &mut || Ok(());
         let record = drive(&path, &asked, &expected, &mode, context, sources, ended).unwrap();
+        assert_eq!(record.runs, 3);
         for name in disk::DEVICE {
             let figure = &record.figures[name];
             assert!(matches!(figure, Figure::Inapplicable { .. }), "{name}");
@@ -1547,14 +1566,44 @@ pub(in crate::paired) mod tests {
             assert!(refused.contains(reason), "{refused}");
             verify(&path, &cell.settings, &expected).unwrap();
         }
+        // A record needs a new place outside the store, and a result at least one run.
+        let record_at = |name: PathBuf| {
+            let mut run = asked_at(&path, &cell);
+            run.supplied.record = Some(name.to_str().unwrap().into());
+            run
+        };
+        let (published, unfinished) = (scratch.0.join("published"), scratch.0.join("unfinished"));
+        fs::write(&published, "kept before").unwrap();
+        fs::write(scratch.0.join("unfinished.part"), "kept before").unwrap();
+        let mut unnamed = asked_at(&path, &cell);
+        unnamed.supplied.record = None;
+        let mut behind_none = asked_at(&path, &cell);
+        behind_none.runs = 0;
+        let mut cases = vec![
+            (unnamed, "nowhere to publish"),
+            (record_at(published), "published: exists"),
+            (record_at(unfinished), "unfinished.part: exists"),
+            (behind_none, "no run stands"),
+        ];
         // An engine with a log needs somewhere new to keep it.
-        if arm::ARM == "redb" {
-            return;
+        if arm::HAS_ENGINE_LOG {
+            cases.push((record_at(path.join("record")), "inside the store"));
+            let taken = asked_at(&path, &cell);
+            let kept = taken.supplied.engine_log.clone().unwrap();
+            let mut without = asked_at(&path, &cell);
+            without.supplied.engine_log = None;
+            cases.push((without, "nowhere to keep"));
+            cases.push((record_at(kept.clone().into()), "engine-log: exists"));
+            cases.push((taken, "File exists"));
         }
-        let taken = asked_at(&path, &cell);
-        fs::write(taken.supplied.engine_log.as_ref().unwrap(), "kept before").unwrap();
-        let cases = [(asked(&cell), "nowhere to keep"), (taken, "File exists")];
         for (asked, reason) in cases {
+            // A case before this one may have made the log's file.
+            if let Some(kept) = &asked.supplied.engine_log {
+                let _ = fs::remove_file(kept);
+                if reason == "File exists" {
+                    fs::write(kept, "kept before").unwrap();
+                }
+            }
             let sources = Sources {
                 clock: &mut || Duration::ZERO,
                 read: &proc,

@@ -34,6 +34,10 @@ pub struct Run {
     pub cell: Cell,
     /// Counted from 0.
     pub repetition: u32,
+    /// How many finished runs stand behind the result this one belongs to, as whoever starts it
+    /// says.
+    #[serde(default = "one_run")]
+    pub runs: u32,
     /// The runner's name for the set of runs this one belongs to.
     pub session: String,
     /// The program's hash, supplied by whoever starts it: the program does not compute its own.
@@ -41,6 +45,10 @@ pub struct Run {
     /// What else whoever starts the program tells it of the programs it runs.
     #[serde(default)]
     pub supplied: Supplied,
+}
+
+fn one_run() -> u32 {
+    1
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -54,6 +62,9 @@ pub struct Supplied {
     /// Where to keep a copy of the engine's log; a measuring run of an engine that has one
     /// needs it. The file must not exist.
     pub engine_log: Option<String>,
+    /// Where to publish the record; a measuring run needs it. Neither the file nor the one of
+    /// the same name ending in `.part` may exist.
+    pub record: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -251,6 +262,7 @@ mod tests {
                 phases: Vec::new(),
             },
             repetition: 1,
+            runs: 1,
             session: "s".into(),
             binary_sha256: "a".repeat(64),
             supplied: Supplied::default(),

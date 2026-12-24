@@ -1,5 +1,7 @@
 //! P0C smoke benchmark (criterion). Exercises the comparison hot path so the bench harness is
 //! wired from day one; real micro/macro benches land per phase on the dedicated bench host.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use grax_core::cmp;

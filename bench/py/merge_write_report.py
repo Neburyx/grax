@@ -1,4 +1,7 @@
-"""Atomically restore one separately timed leg to a canonical write report."""
+"""Atomically restore one separately timed leg to a canonical write report.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 import argparse
 import json

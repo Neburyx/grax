@@ -250,6 +250,7 @@ mod tests {
                 phases: Vec::new(),
             },
             repetition: 0,
+            runs: 1,
             session: "s".into(),
             binary_sha256: "0".repeat(64),
             supplied: Default::default(),

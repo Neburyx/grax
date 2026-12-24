@@ -16,8 +16,9 @@
 //!   session.
 //!
 //! `check` and `measure` close the store, print the line `ended` and wait for the line `continue` on
-//! standard input before they reopen it; then they print the run's record. Only `measure`, which needs a go-ahead that covers
-//! the run, takes figures. Under the launcher's filter it also needs a filter proof of the
+//! standard input before they reopen it; then they publish the run's record, whole or not at all, at
+//! the place the run file names, or print it if it names none. Only `measure`, which needs a go-ahead
+//! that covers the run and a named place, takes figures. Under the launcher's filter it also needs a filter proof of the
 //! program, the launcher and the machine. A build states its commit when `PAIRED_BUILD_COMMIT` is set
 //! while it compiles, which `measure` needs.
 #![forbid(unsafe_code)]
@@ -133,7 +134,14 @@ fn drive(
     let ended =
         &mut || paired::exchange(&mut std::io::stdout().lock(), &mut std::io::stdin().lock());
     let record = paired::drive(store, &run, &expected, &mode, context, sources, ended)?;
-    print(&record.write()?)
+    match &run.supplied.record {
+        Some(to) => {
+            paired::publish(&record.write()?, Path::new(to), &mut |_| {})?;
+            eprintln!("arm {}", arm::ARM);
+            Ok(())
+        }
+        None => print(&record.write()?),
+    }
 }
 
 fn exercise(store: &Path, numbers: &[OsString]) -> Result<(), Box<dyn Error>> {
@@ -175,11 +183,154 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
+
     use super::*;
 
     fn outcome(arguments: &[&str]) -> String {
         let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
         run(&arguments).unwrap_err().to_string()
+    }
+
+    /// What the kill test tells the program it starts to do, one argument to a line.
+    const CHILD: &str = "PAIRED_KILL_TEST_CHILD";
+
+    /// Writes a line to the real standard output, which the test harness does not capture.
+    fn say(line: &str) {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").and_then(|()| out.flush()).unwrap();
+    }
+
+    /// Not a test of its own: the process that the kill test starts and stops. It runs the
+    /// program's commands, or publishes and waits at the point it is told.
+    #[test]
+    fn the_child_of_the_kill_test() {
+        let Ok(told) = std::env::var(CHILD) else {
+            return;
+        };
+        let told: Vec<&str> = told.split('\n').collect();
+        if let ["publish", at, from, to] = told.as_slice() {
+            let text = fs::read_to_string(from).unwrap();
+            let wait = &mut |reached: paired::Reached| {
+                if format!("{reached:?}") == *at {
+                    say("reached");
+                    std::io::stdin().read_line(&mut String::new()).unwrap();
+                }
+            };
+            paired::publish(&text, Path::new(to), wait).unwrap();
+        } else {
+            let arguments: Vec<OsString> = told.iter().map(OsString::from).collect();
+            run(&arguments).unwrap();
+        }
+    }
+
+    /// Starts the child and, once a line of its output ends with `until`, either kills it or
+    /// tells it to go on and waits for it to end well.
+    fn child(told: &[&str], until: &str, kill: bool) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::the_child_of_the_kill_test",
+                "--nocapture",
+            ])
+            .env(CHILD, told.join("\n"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let reached = lines.any(|line| line.unwrap().ends_with(until));
+        assert!(reached, "the child never wrote {until}");
+        if kill {
+            // Held until the child is gone: a signal can arrive after its pipe has closed, and
+            // the child would then go on.
+            let held = child.stdin.take();
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+            drop(held);
+        } else {
+            writeln!(child.stdin.take().unwrap(), "continue").unwrap();
+            // The harness's own last lines need somewhere to go.
+            lines.for_each(drop);
+            assert!(child.wait().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn a_killed_process_leaves_no_partial_record() {
+        let folder = std::env::temp_dir().join(format!("paired-kill-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let file = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+        let (store, run_file) = (file("store"), file("run"));
+        let (expected, record) = (file("expected"), file("record"));
+        let asked = serde_json::json!({
+            "scope": "s", "repetition": 0, "session": "n", "binary_sha256": "",
+            "cell": {
+                "name": "c", "warm": false, "disk_waits": true,
+                "settings": {
+                    "store_cache_bytes": 32 << 20, "total_ceiling_bytes": 1 << 30,
+                    "write_buffer_percent": 25, "log_flush_trigger_bytes": 512 << 20
+                },
+                "input": {
+                    "profile": "tuning", "payload": "one_property", "edges": 40,
+                    "nodes_per_commit": 2, "edges_per_commit": 7, "loaded": 11
+                },
+                "phases": [
+                    {"kind": "apply", "write_path": "ordinary", "edges_per_commit": 4, "end": 23}
+                ]
+            },
+            "supplied": {"record": record}
+        });
+        fs::write(&run_file, asked.to_string()).unwrap();
+        let asked: paired::Run = serde_json::from_value(asked).unwrap();
+        let made = paired::expect(&asked.cell.input, &asked.cell.phases).unwrap();
+        fs::write(&expected, serde_json::to_string(&made).unwrap()).unwrap();
+        let load = || paired::load(Path::new(&store), &asked.cell.settings, &asked.cell.input);
+        let check = ["check", &store, &run_file, &expected];
+        let (published, unfinished) = (Path::new(&record), folder.join("record.part"));
+
+        // Killed while it waits to be told to go on.
+        load().unwrap();
+        child(&check, "ended", true);
+        assert!(!published.exists() && !unfinished.exists());
+
+        // Told to go on, the same run publishes its record.
+        fs::remove_dir_all(&store)
+            .or_else(|_| fs::remove_file(&store))
+            .unwrap();
+        load().unwrap();
+        child(&check, "ended", false);
+        let whole = fs::read_to_string(published).unwrap();
+        assert_eq!(paired::Record::read(&whole).unwrap().runs, 1);
+        assert!(!unfinished.exists());
+
+        // Killed at each point of a publication.
+        let from = file("record-of-before");
+        fs::write(&from, &whole).unwrap();
+        for at in ["HalfWritten", "Written", "Named"] {
+            let to = folder.join(at);
+            let part = folder.join(format!("{at}.part"));
+            child(
+                &["publish", at, &from, to.to_str().unwrap()],
+                "reached",
+                true,
+            );
+            assert_eq!(to.exists(), at == "Named", "{at}");
+            if at == "Named" {
+                assert_eq!(fs::read_to_string(&to).unwrap(), whole);
+            }
+            // A name the run does not give: a half of a record does not read as one.
+            let left = fs::read_to_string(part).unwrap();
+            assert_eq!(
+                paired::Record::read(&left).is_ok(),
+                at != "HalfWritten",
+                "{at}"
+            );
+        }
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

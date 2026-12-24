@@ -6,6 +6,8 @@
 //! 64 MiB response) and the frozen write caps, on a current-thread runtime. It runs until it is
 //! killed; every write is a durable commit before it is acknowledged, so a killed host loses no
 //! acknowledged write. If serving itself fails, the public shutdown seam runs before a nonzero exit.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax_server::{serve_http, ExecutionService, HttpConfig, ServerConfig};

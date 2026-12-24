@@ -19,6 +19,8 @@
 //! `--edge-order sorted-by-dst` opts into the separately labeled locality order.
 //!
 //! The report goes to stdout and, with `--out`, to that file. Progress goes to stderr.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax_storage::MeasurementAvailability;

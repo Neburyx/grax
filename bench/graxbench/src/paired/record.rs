@@ -1,7 +1,12 @@
 //! The record of one run: what ran, where, with what, and what it found. Writing and reading apply
 //! the same rules, so a record that could not be written cannot be read either.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -9,6 +14,7 @@ use serde_json::Value;
 use super::{
     disk,
     drive::WritePath,
+    engine_log,
     identity::{is_sha256, Host},
     latency::COMMIT_FIGURES,
     lookup::Observation,
@@ -213,6 +219,8 @@ pub struct SkippedLookup {
 pub struct Record {
     pub version: u32,
     pub mode: RunMode,
+    /// How many finished runs stand behind the result this run belongs to, as the run file said.
+    pub runs: u32,
     pub build: Build,
     pub commits: Option<Commits>,
     pub driver_source_sha256: Option<String>,
@@ -321,6 +329,52 @@ fn rules(rules: &[(bool, &str)]) -> Result<(), String> {
     }
 }
 
+/// How far a publication has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reached {
+    HalfWritten,
+    Written,
+    Named,
+}
+
+/// The name a record is written under before it has its own.
+fn part(to: &Path) -> PathBuf {
+    let mut name = to.as_os_str().to_owned();
+    name.push(".part");
+    name.into()
+}
+
+/// Refuses, before a run, a place its record could not be published at.
+pub fn publishable(store: &Path, to: &Path) -> Result<(), String> {
+    engine_log::outside(store, to, "the file for the record")?;
+    for name in [to, &part(to)] {
+        match name.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("the file for the record: {error}")),
+            Ok(_) => return Err(format!("{}: exists", name.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Puts `text` at `to`, whole or not at all, and never over what is there: it is written under
+/// another name and then linked, which fails if `to` exists. Where flushes to disk are answered
+/// without running, this holds against a stopped process and not against a lost machine.
+pub fn publish(text: &str, to: &Path, reached: &mut dyn FnMut(Reached)) -> io::Result<()> {
+    let part = part(to);
+    let mut file = File::create_new(&part)?;
+    let (first, rest) = text.as_bytes().split_at(text.len() / 2);
+    file.write_all(first)?;
+    reached(Reached::HalfWritten);
+    file.write_all(rest)?;
+    file.sync_all()?;
+    reached(Reached::Written);
+    fs::hard_link(&part, to)?;
+    reached(Reached::Named);
+    fs::remove_file(&part)?;
+    File::open(engine_log::folder(to))?.sync_all()
+}
+
 impl Record {
     pub fn write(&self) -> Outcome<String> {
         self.check()?;
@@ -334,6 +388,9 @@ impl Record {
     }
 
     pub fn check(&self) -> Result<(), String> {
+        if self.runs == 0 {
+            return Err("no run stands behind the result".into());
+        }
         let warm = self.cell["warm"].as_bool().ok_or("a cell with no warmth")?;
         let disk_waits = self.cell["disk_waits"]
             .as_bool()
@@ -508,7 +565,10 @@ impl Record {
 pub(in crate::paired) mod tests {
     use serde_json::json;
 
-    use super::{super::drive::tests::recorded, *};
+    use super::{
+        super::{drive::tests::recorded, tests::Scratch},
+        *,
+    };
     use crate::arm;
 
     pub(in crate::paired) fn measured() -> Record {
@@ -546,8 +606,19 @@ pub(in crate::paired) mod tests {
     }
 
     #[test]
+    fn a_record_is_not_published_over_what_is_there() {
+        let scratch = Scratch::new("publish");
+        let to = scratch.0.join("record");
+        publish("first\n", &to, &mut |_| {}).unwrap();
+        assert!(!part(&to).exists());
+        let refused = publish("second\n", &to, &mut |_| {}).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "first\n");
+    }
+
+    #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 36] = [
+        let breaks: [Break; 37] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -582,6 +653,7 @@ pub(in crate::paired) mod tests {
             |r| r.byte_window = None,
             |r| r.byte_notes = None,
             |r| r.quiescence = None,
+            |r| r.runs = 0,
             |r| r.engine_log_sha256 = (arm::ARM == "redb").then(|| "1".repeat(64)),
             |r| r.pressure = Some(Pressure::Inapplicable(String::new())),
             |r| {

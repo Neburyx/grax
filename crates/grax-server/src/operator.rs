@@ -4,11 +4,13 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use grax::{MaintenanceError, MaintenanceLimits, MaintenanceReport};
+use grax::{MaintenanceEnd, MaintenanceError, MaintenanceLimits, MaintenanceReport};
 use tokio::sync::oneshot;
 
 use crate::lifecycle::{isolate, WorkRegistration};
+use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 
 /// Why [`ExecutionService::compact`](crate::ExecutionService::compact) gave no report.
@@ -53,6 +55,40 @@ impl std::error::Error for CompactionError {
     }
 }
 
+/// An operation that was running when a hosted shutdown came to cancel it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct OperationAtShutdown {
+    pub kind: OperationKind,
+    /// From the cancellation until the operation had ended and let go of the database, or, if it
+    /// had not ended ([`OperationOutcome::Unfinished`]), until the report was made. It includes
+    /// storage's reading of the figures of its report. The time of the step which was under way,
+    /// and could not be interrupted, is not measured on its own.
+    pub waited: Duration,
+    pub outcome: OperationOutcome,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum OperationKind {
+    Compaction,
+}
+
+/// How an operation that shutdown cancelled ended, as of when the report was made.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum OperationOutcome {
+    /// It ran to its own end: its passes left nothing more to change, or reached their limit.
+    Completed,
+    /// It ended early, with a report.
+    Stopped,
+    /// It ended with no report: storage refused or failed it, or it was cancelled before it began.
+    Refused,
+    Panicked,
+    /// It had not ended.
+    Unfinished,
+}
+
 /// What the caller of a compaction is sent.
 pub(crate) type Compacted = Result<MaintenanceReport, CompactionError>;
 
@@ -87,6 +123,15 @@ struct Slot {
     /// The last operation's thread, until it is joined. One replaced here had given up its share of
     /// the database before the slot was free.
     thread: Option<JoinHandle<()>>,
+    /// Set once, if shutdown found an operation running. None starts after that.
+    cancelled: Option<Cancelled>,
+}
+
+/// When shutdown cancelled the running operation, and when and how that ended.
+#[derive(Clone, Copy)]
+struct Cancelled {
+    at: Instant,
+    ended: Option<(Instant, OperationOutcome)>,
 }
 
 impl Operator {
@@ -114,19 +159,42 @@ impl Operator {
         let thread = std::thread::Builder::new()
             .name("grax-operator".to_owned())
             .spawn(move || {
+                // The hook says nothing of a panic under this guard: it is contained here, and
+                // no panic of a server thread.
+                let guard = ExecutionUnitPanicGuard::new();
                 let mut ran = None;
                 // False if it unwound, which leaves `ran` empty.
-                isolate(|| {
+                let ran_clean = isolate(|| {
                     #[cfg(test)]
                     run_probe(&operator.before_run);
                     let stop = registration.cancellation();
                     ran = Some(db.maintain_with_cancel(MaintenanceLimits::default(), stop));
                 });
+                let outcome = match &ran {
+                    Some(Ok(report)) => match report.end {
+                        MaintenanceEnd::Completed(_) => OperationOutcome::Completed,
+                        _ => OperationOutcome::Stopped,
+                    },
+                    Some(Err(_)) => OperationOutcome::Refused,
+                    None => OperationOutcome::Panicked,
+                };
                 // The close needs the only handle, so these go before anyone can see this ended.
-                drop(db);
-                drop(share);
-                // Free before the caller hears, so that its next request is admitted.
-                operator.lock().busy = false;
+                // A panic in either is contained, so that the end is still recorded.
+                let released = isolate(move || drop((db, share)));
+                drop(guard);
+                // Taken on every path, so that none is left for a later panic to be reported with.
+                let location = take_stashed_location();
+                // Free before the caller hears, so that its next request is admitted, and before
+                // the event, whose subscriber may be slow.
+                operator.end(outcome);
+                if !(ran_clean && released) {
+                    let error_kind = if ran_clean {
+                        "release_panicked"
+                    } else {
+                        "operation_panicked"
+                    };
+                    log_panic(error_kind, location.as_deref().unwrap_or(""));
+                }
                 drop(registration);
                 let ran = match ran {
                     Some(ran) => ran.map_err(CompactionError::Refused),
@@ -147,6 +215,39 @@ impl Operator {
         Ok(result)
     }
 
+    /// Free the slot, and record the end of an operation that shutdown cancelled.
+    fn end(&self, outcome: OperationOutcome) {
+        let mut slot = self.lock();
+        slot.busy = false;
+        if let Some(cancelled) = &mut slot.cancelled {
+            cancelled.ended = Some((Instant::now(), outcome));
+        }
+    }
+
+    /// Note that shutdown is about to cancel the running operation, if there is one.
+    pub(crate) fn note_cancellation(&self) {
+        let mut slot = self.lock();
+        if slot.busy {
+            slot.cancelled.get_or_insert(Cancelled {
+                at: Instant::now(),
+                ended: None,
+            });
+        }
+    }
+
+    /// The operation [`Operator::note_cancellation`] found, as it stands now.
+    pub(crate) fn at_shutdown(&self) -> Option<OperationAtShutdown> {
+        let cancelled = self.lock().cancelled?;
+        let (ended, outcome) = cancelled
+            .ended
+            .unwrap_or_else(|| (Instant::now(), OperationOutcome::Unfinished));
+        Some(OperationAtShutdown {
+            kind: OperationKind::Compaction,
+            waited: ended.saturating_duration_since(cancelled.at),
+            outcome,
+        })
+    }
+
     /// Wait, without limit, for the thread of the last operation to end.
     pub(crate) fn join(&self) {
         let _one = self.joining.lock().unwrap_or_else(PoisonError::into_inner);
@@ -160,6 +261,21 @@ impl Operator {
     fn lock(&self) -> MutexGuard<'_, Slot> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Log a contained panic of an operation, without its payload. The subscriber may be another
+/// program's and may panic, which is contained too.
+fn log_panic(error_kind: &str, location: &str) {
+    let _guard = ExecutionUnitPanicGuard::new();
+    isolate(|| {
+        tracing::warn!(
+            target: "grax_server::operation",
+            operation = "compaction",
+            error_kind,
+            panic_location = location,
+        );
+    });
+    let _ = take_stashed_location();
 }
 
 #[cfg(test)]

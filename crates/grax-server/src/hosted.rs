@@ -17,7 +17,7 @@ use crate::lifecycle::{
     dispose_payload, isolate, FailureCause, Lifecycle, ShutdownActionError, ShutdownStep,
     StepOutcome, WorkClass,
 };
-use crate::operator::Operator;
+use crate::operator::{OperationAtShutdown, Operator};
 use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 use crate::readiness::Poller;
@@ -153,11 +153,17 @@ impl DurableWork {
         }
         #[cfg(test)]
         self.lifecycle.durable_fault_point(DurableOp::Cancel);
+        self.operator.note_cancellation();
         let clean = self.lifecycle.cancel_registered_work();
         #[cfg(test)]
         self.lifecycle.durable_ran(DurableOp::Cancel);
         self.cancelled.store(true, Ordering::SeqCst);
         clean && sealed
+    }
+
+    /// The operation that was running when its cancellation was due, if one was.
+    pub(crate) fn operation_at_shutdown(&self) -> Option<OperationAtShutdown> {
+        self.operator.at_shutdown()
     }
 
     /// Whether the work `step` is there to do has been done, or `None` if it has none of this kind.
@@ -776,11 +782,13 @@ mod tests {
         DurableOp, FailureCause, FaultPoint, Lifecycle, ShutdownReport, ShutdownResult,
         ShutdownStatus, ShutdownStep, StepOutcome, TestEvent, TestGate, WorkClass, WorkKind,
     };
+    use crate::panic_hook::tests::{in_child, MARKER};
     use crate::read_executor::TestHook;
     use crate::writer::WriterHook;
     use crate::{CompactionError, ExecutionService, QueryMode, ServerConfig};
     use crate::{HostLog, HostLogWriter, LogCloser};
     use crate::{LogOutcome, LogOutcomes};
+    use crate::{OperationAtShutdown, OperationKind, OperationOutcome};
     use crate::{ServerWriteError, WriteStatus};
     use grax::log::{BoundedLogController, LogConfig, LogSink};
     use grax::{Database, MaintenanceEnd, MaintenanceError, MaintenanceReport};
@@ -789,6 +797,7 @@ mod tests {
     use grax_storage::{MaintenancePause, MaintenancePoint};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::collections::HashMap;
+    use std::fmt::Debug;
     use std::future::Future;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
@@ -1819,7 +1828,10 @@ mod tests {
     }
 
     /// Every step completed but those in `panicked`, and the database closed.
-    fn assert_shut_down(report: Receiver<ShutdownReport>, panicked: &[ShutdownStep]) {
+    fn assert_shut_down(
+        report: Receiver<ShutdownReport>,
+        panicked: &[ShutdownStep],
+    ) -> ShutdownReport {
         let report = report.recv_timeout(BOUND).expect("shutdown returns");
         let panicked: Vec<_> = panicked.iter().map(|&step| (step, PANICKED)).collect();
         assert_eq!(report.step_outcomes(), steps_except(&panicked));
@@ -1827,6 +1839,7 @@ mod tests {
         if panicked.is_empty() {
             assert_eq!(report.status(), ShutdownStatus::Stopped);
         }
+        report
     }
 
     #[test]
@@ -2071,7 +2084,9 @@ mod tests {
             commits.open();
 
             assert_stopped(running);
-            assert_shut_down(shutdown, &[ShutdownStep::CancelWork]);
+            let report = assert_shut_down(shutdown, &[ShutdownStep::CancelWork]);
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(operation.outcome, OperationOutcome::Stopped);
         });
     }
 
@@ -2143,6 +2158,99 @@ mod tests {
         });
     }
 
+    /// The lines of the operation events of this process, from every thread.
+    static OPERATION_EVENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Makes the subscriber panic on each of them.
+    static OPERATION_EVENTS_PANIC: AtomicBool = AtomicBool::new(false);
+
+    struct OperationEvents;
+
+    impl tracing::Subscriber for OperationEvents {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "grax_server::operation"
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            OPERATION_EVENTS.lock().unwrap().push(line.0);
+            assert!(!OPERATION_EVENTS_PANIC.load(Ordering::SeqCst), "{MARKER}");
+        }
+    }
+
+    fn panicked_compaction_with_events() {
+        tracing::subscriber::set_global_default(OperationEvents).expect("the only subscriber");
+        let run = Run::new("logged-panic");
+        *run.service.operator().before_run.lock().unwrap() = Some(Box::new(|| panic!("{MARKER}")));
+
+        let result = runtime().block_on(run.service.compact());
+
+        assert!(
+            matches!(result, Err(CompactionError::Panicked)),
+            "{result:?}"
+        );
+        let lines = OPERATION_EVENTS.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("operation_panicked")
+                && lines[0].contains("hosted.rs:")
+                && !lines[0].contains(MARKER),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_panicked_compaction_is_logged_once_and_the_hook_says_nothing() {
+        if let Some(lines) = in_child(
+            "hosted::tests::a_panicked_compaction_is_logged_once_and_the_hook_says_nothing",
+            panicked_compaction_with_events,
+        ) {
+            assert_eq!(lines, Vec::<String>::new());
+        }
+    }
+
+    fn panicked_compaction_with_a_panicking_subscriber() {
+        OPERATION_EVENTS_PANIC.store(true, Ordering::SeqCst);
+        tracing::subscriber::set_global_default(OperationEvents).expect("the only subscriber");
+        let run = Run::new("panicking-subscriber");
+        *run.service.operator().before_run.lock().unwrap() = Some(Box::new(|| panic!("{MARKER}")));
+
+        let result = runtime().block_on(run.service.compact());
+
+        assert!(
+            matches!(result, Err(CompactionError::Panicked)),
+            "{result:?}"
+        );
+        assert_eq!(OPERATION_EVENTS.lock().unwrap().len(), 1);
+        runtime()
+            .block_on(run.service.compact())
+            .expect("the next compaction");
+        assert_shut_down(shut_down(&run.service), &[]);
+    }
+
+    #[test]
+    fn a_subscriber_that_panics_on_the_operation_event_harms_nothing() {
+        if let Some(lines) = in_child(
+            "hosted::tests::a_subscriber_that_panics_on_the_operation_event_harms_nothing",
+            panicked_compaction_with_a_panicking_subscriber,
+        ) {
+            assert_eq!(lines, Vec::<String>::new());
+        }
+    }
+
     #[test]
     fn a_compaction_that_panics_during_shutdown_still_lets_it_close() {
         bounded(|| {
@@ -2172,6 +2280,194 @@ mod tests {
             );
             assert_shut_down(shutdown, &[]);
             run.assert_released();
+        });
+    }
+
+    /// The report of a shutdown that completed, and what it says of the operation it found.
+    fn operation_reported(
+        shutdown: Receiver<ShutdownReport>,
+    ) -> (ShutdownReport, OperationAtShutdown) {
+        let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+        assert_eq!(report.step_outcomes(), steps_except(&[]));
+        let operation = report.operation_at_shutdown().expect("an operation");
+        assert_eq!(operation.kind, OperationKind::Compaction);
+        (report, operation)
+    }
+
+    /// A compaction held on its thread before storage is called, to be refused or to panic.
+    fn compaction_held_before_the_engine(
+        run: &mut Run,
+        panics: bool,
+    ) -> (Arc<TestGate>, Compaction) {
+        let held = TestGate::new();
+        run.release.1.push(Arc::clone(&held));
+        let gate = Arc::clone(&held);
+        *run.service.operator().before_run.lock().unwrap() = Some(Box::new(move || {
+            gate.enter();
+            assert!(!panics, "injected operation panic");
+        }));
+        let mut running = compaction(&run.service);
+        assert!(poll_once(&mut running).is_pending());
+        held.wait_until_arrived();
+        (held, running)
+    }
+
+    #[test]
+    fn the_shutdown_report_says_how_long_it_waited_for_a_stopped_compaction() {
+        bounded(|| {
+            let mut run = Run::new("reported-stopped");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            let commits = run.hold(DurableOp::Commits, false);
+            // Reached once the thread has been joined.
+            let later = run.hold(DurableOp::Scheduler, false);
+
+            let started = Instant::now();
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            commits.open();
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            pause.release();
+            later.wait_until_arrived();
+            let joined = started.elapsed();
+            // Time that is no part of the wait.
+            assert!(shutdown.recv_timeout(DEADLINE).is_err(), "not held");
+            later.open();
+
+            assert_stopped(running);
+            let (_, operation) = operation_reported(shutdown);
+            assert_eq!(operation.outcome, OperationOutcome::Stopped);
+            assert!(
+                operation.waited >= DEADLINE && operation.waited <= joined,
+                "{:?} of {joined:?}",
+                operation.waited
+            );
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_that_a_compaction_past_its_work_completed() {
+        bounded(|| {
+            let mut run = Run::new("reported-completed");
+            run.commit(&runtime());
+            let pause = run
+                .release
+                .0
+                .arm_maintenance_pause(MaintenancePoint::AfterLaneRelease);
+            let mut running = compaction(&run.service);
+            assert!(poll_once(&mut running).is_pending());
+            assert!(pause.wait_until_paused(BOUND), "the run did not arrive");
+            let commits = run.hold(DurableOp::Commits, false);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            commits.open();
+            pause.release();
+
+            let report = runtime().block_on(running).expect("a report");
+            assert!(matches!(report.end, MaintenanceEnd::Completed(_)));
+            let (_, operation) = operation_reported(shutdown);
+            assert_eq!(operation.outcome, OperationOutcome::Completed);
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_that_a_compaction_was_refused_or_panicked() {
+        bounded(|| {
+            for (panics, outcome) in [
+                (false, OperationOutcome::Refused),
+                (true, OperationOutcome::Panicked),
+            ] {
+                let mut run = Run::new("reported-no-report");
+                let (held, running) = compaction_held_before_the_engine(&mut run, panics);
+                let commits = run.hold(DurableOp::Commits, false);
+
+                let shutdown = shut_down(&run.service);
+                commits.wait_until_arrived();
+                commits.open();
+                held.open();
+
+                runtime().block_on(running).expect_err("no report");
+                assert_eq!(operation_reported(shutdown).1.outcome, outcome);
+            }
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_that_a_compaction_had_not_ended() {
+        bounded(|| {
+            let mut run = Run::new("reported-unfinished");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // One for each step that would make the wait, the first held after the cancellation.
+            let commits = run.hold(DurableOp::Commits, true);
+            for _ in 0..4 {
+                run.fail(DurableOp::Commits);
+            }
+
+            let started = Instant::now();
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            assert!(shutdown.recv_timeout(DEADLINE).is_err(), "not held");
+            commits.open();
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+
+            assert_eq!(report.durable_work_settled(), Some(false));
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(operation.outcome, OperationOutcome::Unfinished);
+            assert!(
+                operation.waited >= DEADLINE && operation.waited <= started.elapsed(),
+                "{:?}",
+                operation.waited
+            );
+            pause.release();
+            assert_stopped(running);
+            assert!(matches!(
+                run.service.close_after_settlement(),
+                LateCloseStatus::Ran(_)
+            ));
+            // The published report stands.
+            assert_eq!(run.report().operation_at_shutdown(), Some(operation));
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_nothing_of_a_compaction_it_never_cancelled() {
+        bounded(|| {
+            let run = Run::new("reported-uncancelled");
+            run.commit(&runtime());
+            let (pause, mut running) = held_compaction(&run);
+
+            // One for each step that would make the cancellation.
+            let report = run.shut_down_unfinished(DurableOp::Cancel, 6);
+
+            assert_eq!(report.operation_at_shutdown(), None);
+            assert!(poll_once(&mut running).is_pending(), "the run ended");
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            assert!(matches!(
+                run.service.close_after_settlement(),
+                LateCloseStatus::Ran(_)
+            ));
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_nothing_of_a_compaction_that_had_ended() {
+        bounded(|| {
+            let run = Run::new("reported-none");
+            runtime()
+                .block_on(run.service.compact())
+                .expect("a compaction");
+
+            let report = shut_down(&run.service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+
+            assert_eq!(report.operation_at_shutdown(), None);
         });
     }
 

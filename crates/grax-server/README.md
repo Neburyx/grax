@@ -439,6 +439,10 @@ lane new reads are refused and writes wait, and readiness still answers ready. A
 and waits for it, without limit, before anything is closed; a step of the run already in the engine
 finishes first. A service started with `ExecutionService::start` refuses it.
 
+If a shutdown found a compaction running, `ShutdownReport::operation_at_shutdown` gives how long it
+waited from the cancellation and how the run ended, or that it had not ended. The wait includes
+storage's reading of figures; the time of the step that could not be interrupted is not measured.
+
 `clean()` is true only if the report is `Stopped` and every listener given to the call stopped.
 What a run that could not finish leaves:
 

@@ -213,15 +213,6 @@ fn check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal(
         "the adapter batch",
     );
 
-    let presence = region(
-        database,
-        "fn batch_prop_index_any(",
-        "fn batch_stat_dec_gen(",
-    );
-    assert_holds(presence, &["tables.traverse("], "batch_prop_index_any");
-    assert_free_of(presence, &ENGINE_ACCESS, "batch_prop_index_any");
-    assert_free_of(presence, &[".range("], "batch_prop_index_any");
-
     let ingest = region(database, "pub fn ingest<F, T>", "pub fn catalog(");
     let order = [
         "let flush_result = batch.counters.flush(&mut batch.tables);",

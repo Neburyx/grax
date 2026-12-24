@@ -1,5 +1,6 @@
-//! A cleanup's same-value check: where it starts, how often it runs, and what it leaves in the
-//! statistics. Every segment here commits, and expected values come from the rows each test wrote.
+//! A cleanup over values with several entries: what its scans open and step over, and what it leaves
+//! in the statistics. Every segment here commits, and expected values come from the rows each test
+//! wrote.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -335,7 +336,7 @@ fn the_skipped_deletion_counter_sees_the_entries_a_cleanup_walk_steps_over() {
 }
 
 #[test]
-fn each_segment_of_one_shared_value_checks_once_from_the_last_removed_key() {
+fn each_segment_of_one_shared_value_only_walks_the_list() {
     const ENTRIES: u64 = 650;
     const SIZE: u64 = 64;
     let c = cleaning("one-value", &runs(&[(7, ENTRIES)]));
@@ -345,13 +346,11 @@ fn each_segment_of_one_shared_value_checks_once_from_the_last_removed_key() {
         let segment = c.segment(SIZE, None);
         let end = ENTRIES.min(before + SIZE);
         assert_eq!(segment.removed(), c.keys(before as usize..end as usize));
-        // The list is counted and then collected from the prefix; the value has one run, so one
-        // check follows.
+        // The list is counted and then collected from the prefix, and no removal searches.
         let walk = (CfId::PropIndex, Start::Included(prefix.clone()));
-        let check = Start::Excluded(c.entries[end as usize - 1].1.clone());
         assert_eq!(
             segment.opened(),
-            vec![walk.clone(), walk, (CfId::PropIndex, check)],
+            vec![walk.clone(), walk],
             "after {before} removals"
         );
         assert!(
@@ -502,6 +501,50 @@ fn assert_first_segment(c: &Cleaning, limits: WriteLimits, keep: usize, ended: u
         + progress_rows(c, &segment.record, keep);
     assert_eq!(segment.accounted, (mutations, bytes), "{limits:?}");
     c.assert_left(keep);
+}
+
+/// Sets the count of `value` to one, whatever the number of its entries.
+fn count_one(c: &Cleaning, value: i64) {
+    let w = c
+        .db()
+        .begin_maintenance_write_maybe_controlled(None)
+        .unwrap();
+    let mut tables = w.session().mutation_batch().unwrap();
+    let key = k_value_count(c.index.get(), c.generation.get(), &int(value));
+    tables
+        .blind_put(
+            CfId::StatIndexValueCount,
+            LogicalValue::Bytes(&key),
+            LogicalValue::U64(1),
+        )
+        .unwrap();
+    drop(tables);
+    w.commit().unwrap();
+}
+
+#[test]
+fn a_count_lower_than_its_entries_leaves_cleanup_inside_its_price() {
+    let rows = runs(&[(1, 1), (2, 1), (3, 1), (4, 3), (5, 3)]);
+    let limits = WriteLimits {
+        max_write_mutations: 17,
+        ..WriteLimits::default()
+    };
+    // The first entry of the value with the low count ends the segment: by the write cap, with the
+    // next entry listed and cut off, and by the batch size, with the next entry only looked at.
+    for by_size in [false, true] {
+        let c = cleaning(&format!("low-count-{by_size}"), &rows);
+        count_one(&c, 4);
+        if by_size {
+            let segment = c.segment(4, None);
+            assert_eq!(segment.removed(), c.keys(0..4));
+            c.assert_left(4);
+        } else {
+            assert_first_segment(&c, limits, 4, 3);
+        }
+        let finished = (0..MAX_SEGMENTS)
+            .any(|_| c.segment(512, Some(limits)).outcome == SegmentOutcome::Completed);
+        assert!(finished, "{by_size}");
+    }
 }
 
 #[test]

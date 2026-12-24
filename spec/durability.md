@@ -540,13 +540,24 @@ Scheduler pause, cache builds and reset and effect-consumer quiescence remain th
   - **History:** a measurement on redb, which RocksDB replaced, found the file at ~4× logical after
     in-place compaction, against ~1.06× layout framing. It does not describe the current engine, whose
     on-disk footprint is still to be measured.
+- **Reads after many deletes** — after many deletes, a read can be slower until the engine has
+  rewritten its files in the background, because it steps over the removed entries. Results stay
+  correct. A maintenance compaction (`Database::maintain` in the storage library; the server and the
+  REPL have no command for it) clears them, once no older read still needs them. Where it only moves
+  a table file to the bottom level, the removed entries in it are cleared in the background after a
+  later read has finished. Deletes not yet committed in your own transaction are stepped over too, so a
+  very large job is faster split into several transactions.
 - **Migration** — ordinary `open` returns **`MigrationRequired`** for an old supported Grax schema
   (never an automatic surprise). Explicit `grax migrate` / `open_with_migrate` requires a **verified
   offline backup + free-space preflight**, then runs **registered, journaled,
   `(from,to,state,watermark,generation)`, bounded, crash-resumable** steps. Unknown/downgrade refuses
   clearly.
   - **Current boundary:** schema version **5** adds the `stat_index_value_count` family, which holds
-    one entry count for each indexed value of a generation. It otherwise keeps what version 4 holds.
+    one entry count for each indexed value of a generation; an index write reads that count and
+    searches no range. A count that is lost leaves the index's total of different values wrong once
+    another entry of its value is added, and a later ordinary removal of that value is refused as
+    `Corrupt`; dropping and creating the index again rebuilds the counts. Version 5 otherwise keeps
+    what version 4 holds.
     **A store created before schema version 5 cannot be opened and no migration exists: create a new
     store and load the data again.** Version 4 keeps the version 2 layout (no `in_pair` or
     `node_total_degree` table) and, as version 3 introduced, records which storage engine created

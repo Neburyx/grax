@@ -15,6 +15,7 @@ use crate::kv::{
 use crate::IndexReadProduct as _;
 
 mod cleanup_resume;
+mod no_search;
 mod same_value;
 mod scan_end;
 
@@ -63,6 +64,8 @@ fn key_bytes(key: LogicalValue<'_>) -> Vec<u8> {
     match key {
         LogicalValue::Bytes(bytes) => bytes.to_vec(),
         LogicalValue::U32(id) => id.to_be_bytes().to_vec(),
+        LogicalValue::U64(id) => id.to_be_bytes().to_vec(),
+        LogicalValue::Utf8(name) => name.as_bytes().to_vec(),
         other => panic!("unexpected key kind {other:?}"),
     }
 }
@@ -576,10 +579,8 @@ fn entry_costs_stay_inside_the_constants_segment_sizing_relies_on() {
     );
     assert_eq!(cost(repeat), (3, 2 * key + 8));
 
-    let whole = ValueCheck::Whole;
-    let mut remove = |node| {
-        batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, node, whole, Removal::Write)
-    };
+    let mut remove =
+        |node| batch_apply_prop_index_remove(&mut tables, 900, 1, &enc, node, Removal::Write);
     let (gone, last) = (remove(2).unwrap(), remove(1).unwrap());
     assert_eq!(cost(gone), (3, 2 * key + 8));
     assert_eq!(

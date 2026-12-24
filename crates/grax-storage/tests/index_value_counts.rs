@@ -284,14 +284,40 @@ fn a_bad_value_row_refuses_an_ordinary_write_and_the_store_stays_healthy() {
     }
 }
 
+/// The first index's total of different values.
+fn distinct(db: &Database) -> Vec<u64> {
+    let rows = family(db, "stat_index_distinct_count").into_values();
+    rows.map(|row| u64::from_be_bytes(row.try_into().unwrap()))
+        .collect()
+}
+
 #[test]
-fn an_add_over_a_lost_row_counts_the_value_from_one() {
+fn a_lost_row_leaves_the_counts_wrong_until_the_index_is_dropped_and_created() {
     let mut target = target("value-lost");
-    let (db, _) = indexed(&target, &[1, 1]);
+    let (db, nodes) = indexed(&target, &[1, 1]);
     let db = damaged(db, target.path(), 1, None);
+    assert_eq!(distinct(&db), [1]);
+
+    // The value counts from one again, and is taken for a new one.
     node(&db, 1);
     let counts: Vec<Vec<u8>> = family(&db, COUNTS).into_values().collect();
     assert_eq!(counts, [1u64.to_be_bytes().to_vec()]);
+    assert_eq!(distinct(&db), [2]);
+    // One removal uses up the count; the next finds none.
+    db.delete_node(nodes[0]).unwrap();
+    let refused = db.delete_node(nodes[1]);
+    assert!(
+        matches!(&refused, Err(StorageError::Corrupt(text)) if text.starts_with(COUNTS)),
+        "{refused:?}"
+    );
+
+    run(&db, db.drop_index(LABEL, PROP).unwrap(), 512);
+    let job = db.create_index(LABEL, PROP).unwrap();
+    run(&db, job, 512);
+    assert_counts(&db, "a rebuilt index");
+    assert_eq!(distinct(&db), [1]);
+    db.delete_node(nodes[1]).unwrap();
+    assert_counts(&db, "a removal after the rebuild");
     drop(db);
     target.cleanup().unwrap();
 }
@@ -313,6 +339,12 @@ fn drop_index_and_reclaim_finish_over_bad_value_rows() {
                 vec![db.drop_index(LABEL, PROP).unwrap()]
             };
             assert_eq!(jobs.len(), 1);
+            if size == 1 {
+                // The entry over the bad row goes first and leaves the total as it was.
+                let total = distinct(&db);
+                db.run_index_job_segment(jobs[0], size).unwrap();
+                assert_eq!(distinct(&db), total, "{damage:?} {reclaim}");
+            }
             let finished = (0..20).any(|_| {
                 db.run_index_job_segment(jobs[0], size).unwrap() == SegmentOutcome::Completed
             });

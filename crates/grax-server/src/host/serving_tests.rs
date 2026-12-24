@@ -174,6 +174,36 @@ fn partial() {
 }
 
 in_a_child!(
+    a_panic_after_a_failed_bind_keeps_the_first_failure,
+    panic_after_refusal
+);
+
+fn panic_after_refusal() {
+    let fixture = Fixture::new("panic-after-refusal");
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let set = format!("server.listen={}", held.local_addr().unwrap());
+    let error = Captured::default();
+    let mut input = input(&fixture.root, &[], &error);
+    *input.arguments.last_mut().unwrap() = set.into();
+    input.probes.stopping = Some(Box::new(|| panic!("{MARKER}")));
+    let run = run_host(input);
+    let lines = error.lines();
+    assert_eq!(
+        run.exit_class(),
+        ExitClass::ListenerBindFailure,
+        "{lines:?}"
+    );
+    let starting = |start: &str| lines.iter().filter(|line| line.starts_with(start)).count();
+    assert_eq!(starting("event=failed "), 1, "{lines:?}");
+    assert_eq!(starting("event=waiting "), 1, "it did not panic: {lines:?}");
+    assert_eq!(starting("event=shutdown_step "), 9, "{lines:?}");
+    assert_eq!(
+        lines.last().unwrap(),
+        "event=database_close status=released"
+    );
+}
+
+in_a_child!(
     a_grpc_call_that_outlasts_the_deadline_fails_the_run,
     grpc_outlasts
 );

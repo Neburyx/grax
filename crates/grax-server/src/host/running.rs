@@ -108,6 +108,10 @@ pub(super) fn serve(
             // The cause is said first: the shutdown may have to wait.
             Err(failure) => failed = Some(report_failure(diagnostics, failure)),
         }
+        #[cfg(test)]
+        if let Some(probe) = probes.stopping.take() {
+            probe();
+        }
         let notice = diagnostics.beside();
         let stopping = stop_until_reported(started, log, &mut listeners, diagnostics);
         Ok(Some(noting_repeats(stop_request, notice, stopping).await))
@@ -120,8 +124,11 @@ pub(super) fn serve(
     let mut stopped = match first {
         Ok(stopped) => stopped,
         Err(mut failure) => {
-            failure.detail = "serving";
-            failed = Some(report_failure(diagnostics, failure));
+            // An earlier failure is the run's cause, and is already said.
+            if failed.is_none() {
+                failure.detail = "serving";
+                failed = Some(report_failure(diagnostics, failure));
+            }
             None
         }
     };

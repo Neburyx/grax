@@ -104,6 +104,9 @@ struct Probes {
     /// Runs with the service started and the log still in the host's hands.
     #[cfg(test)]
     before_handover: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs in the host's own future once a failed start of the listeners is said.
+    #[cfg(test)]
+    stopping: Option<Box<dyn FnOnce() + Send>>,
     /// Starts no service, which leaves the run on the route of a start that fails before one.
     #[cfg(test)]
     no_service: bool,

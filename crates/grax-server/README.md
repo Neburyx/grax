@@ -88,15 +88,15 @@ the code location, never your configuration values or paths, apart from the addr
 on, stored data or panic messages. A listener that stops serving by itself is not restarted: the
 server keeps waiting for a stop, and then exits with `7`. The same entry point is available as
 `grax_server::run_host`, which runs until the `HostStop` given with `with_stop` is raised. It
-builds a runtime of its own, so do not call it from inside one, and ends that runtime before it
-closes, waiting at most `shutdown.runtime_teardown_ms` for work still running on its threads. Its
-first call installs the process panic hook the server uses, which keeps the message of a panic it
-contains off standard error. Once the hook is installed, by this entry or by starting a service, a
-panic on a thread whose name starts with `grax-` (reserved for Grax), or on the calling thread
-during `run_host`, writes only the thread and the code location to standard error and does not
-reach a panic hook your program installed earlier. Other threads are unaffected, and a runtime you
-build is yours. A process that replaces the hook afterwards loses the protection. While a call into
-the storage engine is stuck, neither the exit number nor a limit on how long the exit takes is
+builds a runtime of its own, so do not call it from inside one, and ends that runtime once the
+service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work still running on its
+threads. Its first call installs the process panic hook the server uses, which keeps the message of
+a panic it contains off standard error. Once the hook is installed, by this entry or by starting a
+service, a panic on a thread whose name starts with `grax-` (reserved for Grax), or on the calling
+thread during `run_host`, writes only the thread and the code location to standard error and does
+not reach a panic hook your program installed earlier. Other threads are unaffected, and a runtime
+you build is yours. A process that replaces the hook afterwards loses the protection. While a call
+into the storage engine is stuck, neither the exit number nor a limit on how long the exit takes is
 guaranteed yet.
 
 ## Constructing a service
@@ -160,8 +160,8 @@ convenience `router` wrapper) build the complete route surface:
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
 
-`serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — this crate
-starts no runtime of its own. `HttpConfig` controls binding:
+`serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — these
+functions start no runtime. `HttpConfig` controls binding:
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
@@ -196,7 +196,7 @@ actually passed to `serve_grpc`:
 | `Health` | unary | Service health/introspection |
 
 `serve_grpc`/`bind_grpc_listener` run on the **caller's** current-thread `tokio` runtime, exactly
-like HTTP — this crate starts no runtime of its own for either transport. `GrpcConfig` mirrors
+like HTTP — these functions start no runtime for either transport. `GrpcConfig` mirrors
 `HttpConfig`'s safety posture by design (D11):
 
 | Field | Type | Default | Meaning |
@@ -365,16 +365,19 @@ What a run that could not finish leaves:
 - **The database held elsewhere:** `release_status()` is `Refused`. Drop every other clone of the
   `Database` before shutting down.
 - **Durable work unfinished** (`durable_work_settled()` is `Some(false)`): no log is closed and the
-  database is not closed. `finish_durable_work()` retries the work, but closes and releases nothing.
+  database is not closed. `finish_durable_work()` retries the work, but closes and releases
+  nothing. `close_after_settlement()` finishes it and then closes the logs and the database; it
+  blocks, so call it off the async runtime. It can return `Unsettled` with nothing closed; call it
+  again later.
 - **A log that did not close in time:** `log_outcomes()` says so, and its closing goes on in the
   background.
 - **A listener still serving at the deadline:** it is reported as `TimedOut` and left to finish what
   it accepted, keeping its handle on the service.
 
 The report's `release_status()` says whether the database closed. Whatever the service did not
-release it holds until it is dropped. If the shutdown task itself fails, the error returns both
-listeners; calling `shutdown` on the service then runs the shutdown if it never started, and
-otherwise returns its report.
+release it holds until it is dropped, unless `close_after_settlement()` closes it. If the shutdown
+task itself fails, the error returns both listeners; calling `shutdown` on the service then runs
+the shutdown if it never started, and otherwise returns its report.
 
 ## Performance evidence
 

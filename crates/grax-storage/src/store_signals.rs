@@ -9,10 +9,12 @@ use crate::Figure;
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct StoreSignals {
-    /// The engine's estimate of the bytes compaction has yet to rewrite, over every family.
+    /// The engine's estimate of the bytes compaction has yet to rewrite, over every family. Zero
+    /// does not prove a quiet store.
     pub pending_compaction_bytes: Figure<u64>,
     /// The engine's estimate of the keys held, memtables included, over every family: records,
-    /// indexes and counters alike, so it is no count of nodes or edges.
+    /// indexes and counters alike, so it is no count of nodes or edges. It is no exact key count
+    /// either: overwrites inflate it, and after deletes it can read zero before compaction.
     pub estimated_entries: Figure<u64>,
     /// The engine's estimate of the bytes of live data in table files, over every family. It runs
     /// low before compaction: of files that overlap, not all are counted.
@@ -30,19 +32,24 @@ pub struct StoreSignals {
     /// deletes can free until compaction has rewritten them, and it can overstate while files
     /// overlap, as live data in some of them is left out.
     pub reclaimable_estimate_bytes: Figure<u64>,
-    /// Compactions running now.
+    /// Compactions running now. Queued jobs are not counted and the figures are read one after
+    /// another, so zero compactions, flushes and pending bytes do not prove a quiet store.
     pub running_compactions: Figure<u64>,
-    /// Flushes running now.
+    /// Flushes running now, on the same terms as [`Self::running_compactions`].
     pub running_flushes: Figure<u64>,
     /// Flush attempts that ran since this open, failed ones and ones that wrote no file included,
     /// counted once for each column family a flush covers: one flush of five families counts five.
     /// It includes the flush an open makes for its own record and leaves out the recovery flush
     /// that replays the log at open.
     pub keyspace_flushes: Figure<u64>,
-    /// Whether the engine has stopped writes.
+    /// Whether the engine has stopped writes for backpressure. It stays false when a background
+    /// failure makes the engine refuse writes; see [`crate::Database::storage_health`] and
+    /// [`crate::Database::write_refusal`].
     pub write_stopped: Figure<bool>,
     /// The rate, in bytes a second, the engine is delaying writes to. Zero when no family is
-    /// delayed; it can be non-zero while another family has stopped writes.
+    /// delayed; it can be non-zero while another family has stopped writes. Like
+    /// [`Self::write_stopped`], it reports backpressure only and says nothing of a background
+    /// failure.
     pub delayed_write_rate: Figure<u64>,
     /// How often the engine has set a family to delay writes since this open, summed over the
     /// families. One spell of delay can count more than once.

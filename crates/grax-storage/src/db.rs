@@ -109,8 +109,8 @@ pub struct SpaceReport {
     pub stats_meta: u64,
     /// `prop_index` (P3 scope item 7's "index write-amplification" gate): every physical entry's
     /// full key length (`k_gen`'s 8-byte prefix + the encoded `OrderKey` + the trailing 8-byte
-    /// `NodeId`) across every generation currently on disk, `Online` or not — the value type is
-    /// `()`, so the key length is the entire logical cost. Isolated from the B+E fields above since
+    /// `NodeId`) across every generation currently on disk, `Online` or not (the value type is
+    /// `()`), and for each indexed value the key and value of its count. Isolated from the B+E fields above since
     /// it scales with indexed properties, not with the base graph.
     pub prop_index: u64,
 }
@@ -1615,11 +1615,15 @@ impl Database {
             meta_bytes += entry.key().len() as u64 + entry.value().len() as u64;
         }
         // `prop_index` keys are variable-length (`k_gen`'s 8-byte prefix + the encoded `OrderKey` +
-        // an 8-byte NodeId tiebreaker); the value is `()`, so the key length is the whole cost.
+        // an 8-byte NodeId tiebreaker); the value is `()`, so the key length is the whole cost. Each value also has a count row.
         let mut prop_index_bytes = 0u64;
         let mut cursor = lease.traverse(CfId::PropIndex, TraversalBounds::UNBOUNDED)?;
         while let Some(entry) = cursor.next_entry()? {
             prop_index_bytes += entry.key().len() as u64;
+        }
+        let mut cursor = lease.traverse(CfId::StatIndexValueCount, TraversalBounds::UNBOUNDED)?;
+        while let Some(entry) = cursor.next_entry()? {
+            prop_index_bytes += (entry.key().len() + entry.value().len()) as u64;
         }
         Ok(SpaceReport {
             node_records: sum_records(CfId::Nodes)?,

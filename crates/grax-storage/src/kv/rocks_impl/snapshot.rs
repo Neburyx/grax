@@ -88,6 +88,7 @@ fn stored_bytes_supported(family: CfId) -> bool {
             | CfId::StatLabelCount
             | CfId::StatReltypeCount
             | CfId::PropIndex
+            | CfId::StatIndexValueCount
     )
 }
 
@@ -708,8 +709,8 @@ mod tests {
     }
 
     #[test]
-    fn family_stored_bytes_supports_exactly_eleven_families() {
-        assert_eq!(STORED_BYTES.len(), 11);
+    fn family_stored_bytes_supports_exactly_twelve_families() {
+        assert_eq!(STORED_BYTES.len(), 12);
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         write_all_samples(&owner);

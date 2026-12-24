@@ -394,6 +394,18 @@ fn a_store_with_value_counts_backs_up_copies_and_destroys() {
     copy.cleanup().unwrap();
 }
 
+#[test]
+fn the_space_report_counts_each_value_row_once() {
+    let mut target = target("value-space");
+    let (db, _) = indexed(&target, &[1, 1, 1, 2]);
+    // An entry key: index, generation, the value, node. A count row is as long, key and value.
+    let entry = 16 + order_key::encode(&Value::Int(1)).unwrap().len() as u64;
+    let report = db.space_report_for_test().unwrap();
+    assert_eq!(report.prop_index, 4 * entry + 2 * entry);
+    drop(db);
+    target.cleanup().unwrap();
+}
+
 /// Applies one raw index write in a store reopened under `limits`, returning whether it was admitted.
 fn admitted(seed: &[u64], node: u64, remove: bool, mutations: u64, bytes: u64) -> bool {
     let mut target = target("value-charge");

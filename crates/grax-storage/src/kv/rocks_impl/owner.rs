@@ -42,7 +42,7 @@ use super::{
 
 /// The families whose stored bytes make up the backend's stored-byte total, the same set the
 /// snapshot's stored-byte diagnostic answers for.
-const STORED_BYTES_FAMILIES: [CfId; 11] = [
+const STORED_BYTES_FAMILIES: [CfId; 12] = [
     CfId::Nodes,
     CfId::Edges,
     CfId::OutAdj,
@@ -54,6 +54,7 @@ const STORED_BYTES_FAMILIES: [CfId; 11] = [
     CfId::StatLabelCount,
     CfId::StatReltypeCount,
     CfId::PropIndex,
+    CfId::StatIndexValueCount,
 ];
 
 impl DatabaseOwner for RocksDatabaseOwner {
@@ -162,7 +163,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.collect_maintenance_figures(store)
     }
 
-    /// The engine's own figures: the stored bytes of the eleven record, adjacency, index and
+    /// The engine's own figures: the stored bytes of the twelve record, adjacency, index and
     /// counter families, an estimate of live data and the table-file count over every family, and the
     /// write-ahead-log bytes of the canonical store directory, observed last and exact for a quiet store.
     fn backend_measurements(
@@ -510,7 +511,7 @@ mod tests {
         },
         fixtures::{
             assert_layout_rejection, expect_err, fresh_owner, raw_default_put, raw_default_rows,
-            raw_delete, raw_put, raw_rows, write_all_samples,
+            raw_delete, raw_put, raw_rows, write_all_samples, STORED_BYTES,
         },
         scratch::{fabricate_store, tree_contents, ScratchDir},
     };
@@ -842,7 +843,8 @@ mod tests {
 
         let store = dir.store();
         let measured = owner.backend_measurements(&snapshot, &store).unwrap();
-        let expected_stored: u64 = STORED_BYTES_FAMILIES
+        // The test's own list, so that a family left out of the total is seen.
+        let expected_stored: u64 = STORED_BYTES
             .into_iter()
             .map(|family| snapshot.family_stored_bytes(family).unwrap())
             .sum();

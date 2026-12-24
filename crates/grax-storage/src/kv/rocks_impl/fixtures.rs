@@ -160,7 +160,7 @@ pub(super) const ENTRY_COUNT: [CfId; 14] = [
 ];
 
 /// The families whose stored bytes a snapshot reports (the other thirteen fail closed).
-pub(super) const STORED_BYTES: [CfId; 11] = [
+pub(super) const STORED_BYTES: [CfId; 12] = [
     CfId::Nodes,
     CfId::Edges,
     CfId::OutAdj,
@@ -172,6 +172,7 @@ pub(super) const STORED_BYTES: [CfId; 11] = [
     CfId::StatLabelCount,
     CfId::StatReltypeCount,
     CfId::PropIndex,
+    CfId::StatIndexValueCount,
 ];
 
 /// Asserts at compile time that `$ty` does not implement `$bound`.

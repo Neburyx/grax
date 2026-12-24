@@ -7,6 +7,7 @@ import {
 } from '@codemirror/commands';
 import { EditorState, Prec } from '@codemirror/state';
 import { drawSelection, EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view';
+import { DEFAULT_DEADLINE_MS } from '@grax/client';
 import { controls, highlight, LIMIT, theme } from '@grax/language';
 import { type RefObject, useEffect, useRef } from 'react';
 import { FULL } from './state/controller.ts';
@@ -37,6 +38,9 @@ function held() {
   );
 }
 
+/** The time limits offered, in seconds; the first is the usual one. */
+const LIMITS = [20, 60, 120, 300];
+
 const extensions = [
   lineNumbers(),
   history(),
@@ -62,6 +66,9 @@ interface Props {
   /** Whether the next run is sent in read mode. */
   readOnly: boolean;
   onReadOnly: (readOnly: boolean) => void;
+  /** The time limit of the next run, which a run in read mode has no say in. */
+  limitMs: number;
+  onLimit: (limitMs: number) => void;
   /** Holds, while there is an editor, what puts a statement in the place of its text. */
   puts: RefObject<((statement: string) => void) | null>;
 }
@@ -70,7 +77,18 @@ interface Props {
  * The editor lives in a shadow root: there its styles are adopted sheets, which the content policy
  * allows, where in the document they would be a `<style>` element, which it refuses.
  */
-export function Editor({ onReady, onLong, onRun, busy, stale, readOnly, onReadOnly, puts }: Props) {
+export function Editor({
+  onReady,
+  onLong,
+  onRun,
+  busy,
+  stale,
+  readOnly,
+  onReadOnly,
+  limitMs,
+  onLimit,
+  puts,
+}: Props) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView>(null);
   const run = () => {
@@ -154,10 +172,33 @@ export function Editor({ onReady, onLong, onRun, busy, stale, readOnly, onReadOn
           <i />
           Read-only
         </button>
+        {!readOnly && (
+          <>
+            <label htmlFor="limit">Time limit</label>
+            <select
+              id="limit"
+              aria-describedby="limit-said"
+              value={limitMs}
+              onChange={(event) => onLimit(Number(event.target.value))}
+            >
+              {LIMITS.map((seconds) => (
+                <option key={seconds} value={seconds * 1000}>
+                  {seconds} s{seconds * 1000 === DEFAULT_DEADLINE_MS && ' (normal)'}
+                </option>
+              ))}
+            </select>
+            <p id="limit-said">For the next run only. Up to 300 s.</p>
+          </>
+        )}
         <p id="busy" role="status">
           {busy && !stale ? FULL : ''}
         </p>
       </div>
+      <p className="notice raised t-warn" role="status">
+        {limitMs > DEFAULT_DEADLINE_MS
+          ? `Next run only: ${limitMs / 1000} s. With a limit this long, a broken connection could, rarely, run the statement twice.`
+          : ''}
+      </p>
     </>
   );
 }

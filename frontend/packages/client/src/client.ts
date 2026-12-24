@@ -260,7 +260,7 @@ function accepts(run: Live, data: FromWorker): boolean {
 
 /** The deadline sent where a run that may write asks for none, and the least it may ask for. */
 export const DEFAULT_DEADLINE_MS = 20_000;
-/** The server's own maximum. */
+/** The server's own maximum, unless it is configured otherwise. */
 const MAX_DEADLINE = 300_000;
 
 /** The deadline to send. A read's is the most there is, and is not to be asked for. */

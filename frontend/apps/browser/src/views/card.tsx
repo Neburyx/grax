@@ -34,6 +34,9 @@ function Stop({ id, stopping, onStop, card }: StopProps) {
 
 interface Props {
   entry: Entry;
+  /** Whether it has the button that turns Read-only on: one value, so that no other card changes. */
+  offers: boolean;
+  onReadOnly: (readOnly: boolean) => void;
   onStop: (id: number) => void;
   onClose: (id: number) => void;
   onPut: (statement: string) => void;
@@ -67,8 +70,12 @@ function useLines({ table, plan, count = 0, end }: Entry): Lines | undefined {
   return rows ? { count: lineCount(count, ended), ...rows } : planned;
 }
 
-/** Drawn again only when its entry changes, which keeps its view where it was scrolled to. */
-export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props) {
+/**
+ * Drawn again only when its entry changes, or whether it offers Read-only does: its view stays where
+ * it was scrolled to.
+ */
+export const Card = memo(function Card(props: Props) {
+  const { entry, offers, onReadOnly, onStop, onClose, onPut } = props;
   const { id, statement, readOnly, end, table, count, stopping = false } = entry;
   const lines = useLines(entry);
   const [folded, setFolded] = useState(false);
@@ -172,6 +179,20 @@ export const Card = memo(function Card({ entry, onStop, onClose, onPut }: Props)
           >
             Close
           </button>
+          {/* It runs nothing. It goes once pressed, and the focus stays with the card: last in the
+              row, so that no other button moves to where it was. */}
+          {offers && (
+            <button
+              type="button"
+              aria-label={`Turn on Read-only, offered by result ${id}`}
+              onClick={() => {
+                card.current?.focus();
+                onReadOnly(true);
+              }}
+            >
+              Turn on Read-only
+            </button>
+          )}
         </div>
       )}
     </article>

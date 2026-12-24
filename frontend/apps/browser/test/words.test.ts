@@ -121,7 +121,10 @@ describe('the words for an end', () => {
       'a deadline as a code',
       stream({ kind: 'error', code: 'DEADLINE_EXCEEDED', message: 'x' }, 'deadline'),
       'Time limit reached',
-      [ASKED],
+      [
+        ASKED,
+        'If this statement only reads, turn on Read-only and run it again. A read-only run asks for up to 5 minutes.',
+      ],
     ],
     [
       'a refusal',
@@ -155,7 +158,8 @@ describe('the words for an end', () => {
   ])('says it of %s', (_, end, mark, said) => {
     // An answer with rows dropped is whole in its mark and not in its rows.
     const partial = said[0]?.startsWith('Only the first') ? { partial: true } : {};
-    expect(words(end, AUTO, 0)).toStrictEqual({ mark, said, ...partial });
+    const suggest = mark === 'Time limit reached' ? { suggest: true } : {};
+    expect(words(end, AUTO, 0)).toStrictEqual({ mark, said, ...partial, ...suggest });
   });
 
   const lost = result({ kind: 'failure', failure: 'network', state: 'unknown' });
@@ -238,6 +242,13 @@ const stateOf = (ran: RunEnd, sent: Sent) => classify(sent.mode, ran).state;
 const readOnly = (body: object, column: 0 | 1) =>
   'code' in body && body.code === 'INVALID_QUERY' && column === 0 ? [READ_REFUSES] : [];
 
+const NARROW = 'The console asks for up to 5 minutes. Narrow the statement or add a LIMIT.';
+const SUGGESTS =
+  'If this statement only reads, turn on Read-only and run it again. A read-only run asks for up to 5 minutes.';
+/** What a reached limit adds, after everything else: what to do, by the mode sent. */
+const late = (state: State, column: 0 | 1) =>
+  state === 'deadline' ? [[NARROW, SUGGESTS][column]] : [];
+
 /**
  * An end that says one sentence of its own, in every way there is to get it: as a refusal or a lone
  * terminal, and after a header, which only a read has sent, with rows and with none.
@@ -254,17 +265,26 @@ function server(refusal: RunEnd | undefined, body: object, sentence: (column: 0 
           ...readOnly(body, column),
           ...ADDED[state][column],
           ...(doubt ? [REFUSED] : []),
+          ...late(state, column),
         ],
+        ...(state === 'deadline' && column === 1 && { suggest: true }),
       });
     }
     // Its verdict is a read's whatever was sent, and it says nothing of what was not changed.
     const stream = terminal('stream', body);
     const state = stateOf(stream, sent);
     const said = [sentence(column), ...readOnly(body, column)];
-    expect(of(stream, sent)).toEqual({ mark: MARKS[state], said });
+    const offered = state === 'deadline' && column === 1 && { suggest: true };
+    const last = late(state, column);
+    expect(of(stream, sent)).toEqual({
+      mark: MARKS[state],
+      said: [...said, ...last],
+      ...offered,
+    });
     expect(of(stream, sent, 2)).toEqual({
       mark: state === 'failed' ? 'Ended early' : MARKS[state],
-      said: [...said, MISSING],
+      said: [...said, MISSING, ...last],
+      ...offered,
     });
   }
 }
@@ -446,6 +466,36 @@ describe('the words for every end', () => {
       for (const rows of [0, 2]) {
         const ran = end({ kind: 'cut', limit });
         expect(of(ran, sent, rows)).toEqual({ mark: 'Cut', said: [sentence, KEEPS] });
+      }
+    }
+  });
+
+  it('offers Read-only for the usual limit only, and for no other end', () => {
+    const reached = terminal('terminal', { kind: 'reason', reason: 'deadline' });
+    const usual = of(reached, AUTO);
+    expect([usual.suggest, usual.said.at(-1)]).toEqual([true, SUGGESTS]);
+    // A limit that was raised, or that the server cut below what was raised.
+    const raised: Sent = { mode: 'auto', deadlineMs: 60_000 };
+    const cut = terminal(
+      'terminal',
+      { kind: 'reason', reason: 'deadline' },
+      { timeoutMs: 5_000n, clamped: true },
+    );
+    for (const ran of [reached, cut]) {
+      expect(of(ran, raised).suggest).toBeUndefined();
+      expect(of(ran, raised).said).not.toContain(SUGGESTS);
+    }
+    // The server's cut of the usual one still counts.
+    expect(of(cut, AUTO).suggest).toBe(true);
+    for (const ran of [
+      end({ kind: 'cut', limit: 'rows' }),
+      end({ kind: 'failure', failure: 'overdue' }),
+      end({ kind: 'failure', failure: 'network' }),
+    ]) {
+      for (const sent of [AUTO, READ]) {
+        expect(of(ran, sent).suggest).toBeUndefined();
+        expect(of(ran, sent).said).not.toContain(NARROW);
+        expect(of(ran, sent).said).not.toContain(SUGGESTS);
       }
     }
   });

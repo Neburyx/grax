@@ -30,7 +30,7 @@ function fake(storage?: Parameters<typeof createController>[2]) {
       const close = () => asked.push(`close ${run}`);
       // As the client's: a read is sent the most, every other mode the client's default.
       const { mode } = input;
-      const deadlineMs = mode === 'read' ? 300_000 : 20_000;
+      const deadlineMs = mode === 'read' ? 300_000 : (input.deadlineMs ?? 20_000);
       return { mode, deadlineMs, done, released, stop, close } as unknown as ReturnType<Start>;
     },
   };
@@ -74,6 +74,7 @@ describe('the controller', () => {
     expect(controller.get().entries[0]?.end?.said).toEqual([
       'The server ended the answer at the time limit. The page asked for 20 s.',
       'No nodes, relationships or properties were changed.',
+      'If this statement only reads, turn on Read-only and run it again. A read-only run asks for up to 5 minutes.',
     ]);
   });
 
@@ -528,6 +529,7 @@ describe('read-only', () => {
     // Outside read mode this end would go on to say that nothing was changed.
     expect(controller.get().entries[0]?.end?.said).toEqual([
       'The server ended the answer at the time limit. The page asked for 300 s.',
+      'The console asks for up to 5 minutes. Narrow the statement or add a LIMIT.',
     ]);
   });
 });
@@ -602,5 +604,63 @@ describe('once the server speaks another wire version', () => {
     controller.close(1);
     await release(1, MISMATCH);
     expect(controller.get()).toMatchObject({ stale: true, entries: [] });
+  });
+});
+
+describe('a raised time limit', () => {
+  it('is sent with the next run that is started, and with no other', () => {
+    const { controller, sent } = fake();
+    expect(controller.get().limitMs).toBe(20_000);
+    controller.setLimit(60_000);
+    controller.run('a');
+    expect(controller.get().limitMs).toBe(20_000);
+    controller.run('b');
+    expect(sent).toEqual([
+      { statement: 'a', mode: 'auto', deadlineMs: 60_000 },
+      { statement: 'b', mode: 'auto' },
+    ]);
+  });
+
+  it.each([
+    ['refuses the run', new RunRefused()],
+    ['cannot send it', new WireError('invalid-member')],
+  ])('is kept where the client %s', (_, error) => {
+    const { controller, sent, refuse } = fake();
+    controller.setLimit(120_000);
+    refuse(error);
+    controller.run('a');
+    expect(controller.get().limitMs).toBe(120_000);
+    refuse();
+    controller.run('a');
+    expect(sent).toEqual([{ statement: 'a', mode: 'auto', deadlineMs: 120_000 }]);
+  });
+
+  it('is kept while nothing is sent: every place taken, or the page stale', async () => {
+    const full = fake();
+    for (const statement of ['a', 'b', 'c']) full.controller.run(statement);
+    full.controller.setLimit(60_000);
+    full.controller.run('d');
+    expect([full.sent.length, full.controller.get().limitMs]).toEqual([3, 60_000]);
+
+    const stale = fake();
+    stale.controller.run('a');
+    await stale.give({ kind: 'version-mismatch', source: 'answer', state: 'unknown' } as never);
+    stale.controller.setLimit(60_000);
+    stale.controller.run('b');
+    expect([stale.sent.length, stale.controller.get().limitMs]).toEqual([1, 60_000]);
+  });
+
+  it('is given up when Read-only is turned on, and a read is sent none', () => {
+    const { controller, sent } = fake();
+    controller.setLimit(300_000);
+    controller.setReadOnly(true);
+    expect(controller.get().limitMs).toBe(20_000);
+    controller.run('a');
+    controller.setReadOnly(false);
+    controller.run('b');
+    expect(sent).toEqual([
+      { statement: 'a', mode: 'read' },
+      { statement: 'b', mode: 'auto' },
+    ]);
   });
 });

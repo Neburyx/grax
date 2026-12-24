@@ -1497,6 +1497,50 @@ test('read-only is off in a new tab, and on it sends every run to be read only',
   expect(sent.at(-1)?.mode).toBe('auto');
 });
 
+test('a raised time limit is warned of, sent with one run, and not there in read-only', async ({
+  page,
+  app: { sent },
+}) => {
+  const limit = page.getByRole('combobox', { name: 'Time limit' });
+  const warned = page.locator('.raised');
+  await expect(limit).toHaveValue('20000');
+  await expect(limit).toHaveAccessibleDescription('For the next run only. Up to 300 s.');
+  await expect(limit.locator('option')).toHaveText(['20 s (normal)', '60 s', '120 s', '300 s']);
+  await expect(warned).toHaveText('');
+  await limit.selectOption('60000');
+  await expect(warned).toHaveText(
+    'Next run only: 60 s. With a limit this long, a broken connection could, rarely, run the statement twice.',
+  );
+  // A PROFILE that is not confirmed was not run.
+  await write(page, 'PROFILE MATCH (n:None) RETURN n');
+  await run(page).click();
+  await dialog(page).getByRole('button', { name: 'Cancel' }).click();
+  await expect(limit).toHaveValue('60000');
+  await picture(page, 'limit', [
+    ['.raised', '--warn'],
+    ['#limit-said', '--text-2'],
+    ['select', '--text'],
+  ]);
+  await write(page, 'MATCH (n:None) RETURN n');
+  await run(page).click();
+  await expect(limit).toHaveValue('20000');
+  await expect(warned).toHaveText('');
+  await run(page).click();
+  // Both answered, so both requests have been seen.
+  await expect(cards(page).getByRole('heading')).toHaveText(['Complete', 'Complete']);
+  expect(sent.map((body) => body.requested_deadline)).toEqual([
+    { timeout_ms: 60_000 },
+    { timeout_ms: 20_000 },
+  ]);
+  await limit.selectOption('300000');
+  await readOnly(page).click();
+  await expect(limit).toHaveCount(0);
+  await expect(page.locator('#limit-said')).toHaveCount(0);
+  await expect(warned).toHaveText('');
+  await readOnly(page).click();
+  await expect(limit).toHaveValue('20000');
+});
+
 test('an unknown outcome is offered nothing that runs it again', async ({
   page,
   app: { between, sent },

@@ -1,5 +1,5 @@
 /** What a card says of how a run ended. It says no more than is known. */
-import type { RunResult } from '@grax/client';
+import { DEFAULT_DEADLINE_MS, type RunResult } from '@grax/client';
 import type {
   ErrorCode,
   ResponseBody,
@@ -27,6 +27,8 @@ export interface Words {
   said: string[];
   /** A whole answer of which not every row is kept. */
   partial?: true;
+  /** Read-only is offered: the run may have written and had the usual time limit, which it reached. */
+  suggest?: true;
 }
 
 /** What was sent with the statement, as far as the words turn on it. */
@@ -38,6 +40,9 @@ export interface Sent {
 const NONE = 'The statement completed with no rows to show.';
 /** Said beside the code a refused change has, which other statements get too: not as the cause. */
 const READ_REFUSES = 'This run was read-only: a statement that changes data is refused.';
+const NARROW = 'The console asks for up to 5 minutes. Narrow the statement or add a LIMIT.';
+const SUGGESTS =
+  'If this statement only reads, turn on Read-only and run it again. A read-only run asks for up to 5 minutes.';
 export const VERSIONS = 'This server and this page speak different wire versions. Reload the page.';
 
 const MARKS: Record<RunResult['state'], Words['mark']> = {
@@ -201,11 +206,17 @@ export function words(result: RunResult, sent: Sent, rows: number): Words {
     // The client's own words say when the refusal may be of a second copy.
     if (result.text) said.push('The statement was refused or may already have run.');
   }
+  // Only the server's own word says that a limit was reached.
+  const late = result.state === 'deadline';
+  // Not with a raised limit, where the user has already chosen to wait.
+  const suggest = late && sent.mode !== 'read' && sent.deadlineMs === DEFAULT_DEADLINE_MS;
+  if (late && sent.mode === 'read') said.push(NARROW);
+  if (suggest) said.push(SUGGESTS);
   const early = result.state === 'failed' && rows > 0;
   const mark = saved ? 'Saved' : early ? 'Ended early' : MARKS[result.state];
   const dropped = result.kind === 'response' && result.rowsDropped > 0;
   // A statement that returns nothing has no table to lack a row.
   const body = dropped ? result.response.body : undefined;
   const partial = body !== undefined && 'columns' in body && body.columns.length > 0;
-  return { mark, said, ...(partial && { partial: true }) };
+  return { mark, said, ...(partial && { partial: true }), ...(suggest && { suggest: true }) };
 }

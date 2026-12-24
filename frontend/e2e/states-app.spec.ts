@@ -39,6 +39,12 @@ async function occupied(own: Own, page: Page, replace: [string, string]) {
   return { between, served, errors };
 }
 
+const SUGGESTS =
+  'If this statement only reads, turn on Read-only and run it again. A read-only run asks for up to 5 minutes.';
+const offered = (page: Page) =>
+  page.getByRole('button', { name: 'Turn on Read-only, offered by result 1' });
+const readOnly = (page: Page) => page.getByRole('switch', { name: 'Read-only' });
+
 test('a statement past its deadline says the limit that the server had', async ({ page }) => {
   test.setTimeout(120_000);
   await closing(
@@ -53,6 +59,7 @@ test('a statement past its deadline says the limit that the server had', async (
       await expect(card.locator('p')).toHaveText([
         'The server ended the answer at the 8 s time limit.',
         'No nodes, relationships or properties were changed.',
+        SUGGESTS,
       ]);
       expect(rig.between.replaced()).toBe(1);
       await expect(card.locator('.box')).toHaveCSS(
@@ -67,6 +74,7 @@ test('a statement past its deadline says the limit that the server had', async (
         await readable(page, [
           ['.card h2 .end', '--warn'],
           ['.card p', '--text'],
+          ['.tools button', '--text'],
         ]);
         for (const width of [1440, 800]) {
           await page.setViewportSize({ width, height: 900 });
@@ -75,6 +83,44 @@ test('a statement past its deadline says the limit that the server had', async (
           });
         }
       }
+      // The button turns the switch on and runs nothing; it is there while the switch is off.
+      await expect(readOnly(page)).toHaveAttribute('aria-checked', 'false');
+      // Not in the status, which is read out as the answer's words.
+      await expect(card.getByRole('status').getByRole('button')).toHaveCount(0);
+      await offered(page).press('Enter');
+      await expect(readOnly(page)).toHaveAttribute('aria-checked', 'true');
+      await expect(offered(page)).toHaveCount(0);
+      await expect(card).toBeFocused();
+      await expect(card).toHaveCount(1);
+      expect(rig.between.replaced()).toBe(1);
+      await readOnly(page).click();
+      await expect(offered(page)).toBeVisible();
+      expect([rig.served.violations, rig.errors]).toEqual([[], []]);
+    },
+    (close) => {
+      leftOpen = close;
+    },
+  );
+});
+
+test('a read past its deadline says what to do, and offers no switch', async ({ page }) => {
+  test.setTimeout(120_000);
+  await closing(
+    async (own) => {
+      const rig = await occupied(own, page, ['"timeout_ms":300000', '"timeout_ms":8000']);
+      await readOnly(page).click();
+      await editor(page).click();
+      await paste(page, 'RETURN 1 AS v');
+      await page.getByRole('button', { name: 'Run', exact: true }).click();
+      const card = page.getByRole('article');
+      await expect(card.getByRole('heading')).toHaveText('Time limit reached', { timeout: 15_000 });
+      await expect(card.locator('p')).toHaveText([
+        'The server ended the answer at the 8 s time limit.',
+        'The console asks for up to 5 minutes. Narrow the statement or add a LIMIT.',
+      ]);
+      expect(rig.between.replaced()).toBe(1);
+      await readOnly(page).click();
+      await expect(offered(page)).toHaveCount(0);
       expect([rig.served.violations, rig.errors]).toEqual([[], []]);
     },
     (close) => {

@@ -85,6 +85,30 @@ main {
   padding: 6px 14px;
 }
 
+/* The sentences beside the buttons, and the limit's, go to a second line where one is too short. */
+.actions {
+  flex-wrap: wrap;
+}
+
+select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.raised:not(:empty) {
+  color: var(--tone);
+}
+
 .actions p {
   margin: 0;
   color: var(--text-2);

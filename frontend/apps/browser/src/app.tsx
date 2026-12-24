@@ -51,6 +51,8 @@ export function App({ controller }: { controller: Controller }) {
             stale={shown.stale}
             readOnly={shown.readOnly}
             onReadOnly={controller.setReadOnly}
+            limitMs={shown.limitMs}
+            onLimit={controller.setLimit}
             puts={puts}
           />
           <p className="notice" id="long" role="status">
@@ -71,6 +73,8 @@ export function App({ controller }: { controller: Controller }) {
             <Card
               key={entry.id}
               entry={entry}
+              offers={entry.end?.suggest === true && !shown.readOnly}
+              onReadOnly={controller.setReadOnly}
               onStop={controller.stop}
               onClose={controller.close}
               onPut={put}

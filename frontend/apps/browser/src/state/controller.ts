@@ -1,5 +1,5 @@
 /** The runs of the page: it starts and stops them, keeps their rows and publishes what there is. */
-import { type createClient, RunRefused, type RunResult } from '@grax/client';
+import { type createClient, DEFAULT_DEADLINE_MS, RunRefused, type RunResult } from '@grax/client';
 import { type Cell, type Plan, WireError } from '@grax/wire';
 import type { Table } from '../format/json.ts';
 import { VERSIONS, type Words, words } from '../format/words.ts';
@@ -46,6 +46,8 @@ export interface Snapshot {
   removed: string;
   /** Whether the next run is sent in read mode. */
   readOnly: boolean;
+  /** The time limit of the next run, if it may write: the usual one but for a run that it was raised for. */
+  limitMs: number;
   /** The server speaks another wire version: nothing more is sent until the page is loaded again. */
   stale: boolean;
 }
@@ -94,6 +96,7 @@ export function createController(
     removed: '',
     readOnly: kept(storage),
     stale: false,
+    limitMs: DEFAULT_DEADLINE_MS,
   };
   let ids = 0;
   /**
@@ -190,8 +193,11 @@ export function createController(
       if (shown.stale || places >= PLACES) return;
       let made: ReturnType<typeof start>;
       const id = ids + 1;
+      // Where it was not raised, the client's own default is left to hold.
+      const raised = shown.limitMs !== DEFAULT_DEADLINE_MS && { deadlineMs: shown.limitMs };
+      const mode = shown.readOnly ? 'read' : 'auto';
       try {
-        made = start({ statement, mode: shown.readOnly ? 'read' : 'auto' }, sinkOf(id));
+        made = start({ statement, mode, ...raised }, sinkOf(id));
       } catch (error) {
         if (error instanceof RunRefused) publish({ refused: FULL });
         else if (error instanceof WireError) {
@@ -213,7 +219,8 @@ export function createController(
       const removed = over
         ? `The oldest result was removed. This page keeps ${KEPT}.`
         : shown.removed;
-      publish({ entries, refused: '', removed });
+      // A raised limit is for one run, and this was it.
+      publish({ entries, refused: '', removed, limitMs: DEFAULT_DEADLINE_MS });
       void made.done.then((result) => {
         stops.delete(id);
         const stream = streams.get(id);
@@ -241,7 +248,11 @@ export function createController(
       } catch {
         // Not kept: the switch still holds while the page does.
       }
-      publish({ readOnly });
+      // A read takes no limit of the user's: what was chosen is not kept for later.
+      publish({ readOnly, ...(readOnly && { limitMs: DEFAULT_DEADLINE_MS }) });
+    },
+    setLimit(limitMs: number) {
+      publish({ limitMs });
     },
     /** Asks once to stop the run, which ends as the server and the client then say. */
     stop(id: number) {

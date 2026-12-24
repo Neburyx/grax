@@ -46,6 +46,7 @@ use crate::prop_index::{
 use crate::read::IndexJobRead;
 use crate::record::{decode, encode, EdgeRecord, NodeRecord};
 use crate::registry::{TxnKind, TxnRegistry};
+use crate::scheduler::gate::SchedulerGate;
 use crate::scheduler::SchedulerShared;
 use crate::tables::*;
 use crate::{
@@ -774,6 +775,8 @@ struct DatabaseInner {
     /// (upgraded and notified after a successful `create_index`/`drop_index` commit). It never owns
     /// the scheduler, so the facade→scheduler→`Arc<Database>`→core graph cannot cycle.
     scheduler_hook: Mutex<Option<Weak<SchedulerShared>>>,
+    /// Pauses the index scheduler of this database, whichever one is registered.
+    scheduler_gate: SchedulerGate,
     /// The one-active-service claim of this open database, see [`Database::serving_claim`].
     serving_claim: ActiveServiceClaim,
     /// Count of post-commit scheduler wakes published (Slice 02 observability): incremented once per
@@ -1799,6 +1802,7 @@ impl Database {
                 _path_lock: path_lock,
                 txn_registry: TxnRegistry::new(limits.max_open_read_txns),
                 scheduler_hook: Mutex::new(None),
+                scheduler_gate: SchedulerGate::default(),
                 serving_claim: ActiveServiceClaim::new(),
                 post_commit_wakes: AtomicU64::new(0),
                 seg_gate: SegmentGate::new(),
@@ -2074,6 +2078,16 @@ impl Database {
         *self.core.scheduler_hook.lock().unwrap() = None;
     }
 
+    pub(crate) fn scheduler_gate(&self) -> &SchedulerGate {
+        &self.core.scheduler_gate
+    }
+
+    /// Whether the index scheduler is paused, as it is while a compaction runs: true from the
+    /// moment a pause is asked for, when a tick may still be finishing, until the last pause ends.
+    pub fn scheduler_paused(&self) -> bool {
+        self.core.scheduler_gate.paused()
+    }
+
     /// Number of post-commit scheduler wakes published — DDL registrations plus foreground mutations
     /// that created cleanup work (Slice 02 observability/tests); published by the commit path via
     /// `DatabaseInner::publish_scheduler_wake`.
@@ -2196,8 +2210,8 @@ impl Database {
         self.core.owner.iterators_opened_for_test()
     }
 
-    /// How many times a maintenance run has gone to sleep waiting for open reads to end; read
-    /// under the registry lock, so a nonzero value means the waiter has released it by sleeping.
+    /// How many times a maintenance run has decided to park until the open reads end. A waiter
+    /// counted here may not be asleep yet, and a wake sent from now on is remembered.
     #[cfg(any(test, feature = "fault-injection"))]
     #[doc(hidden)]
     pub fn read_drain_waits_for_test(&self) -> u64 {
@@ -2280,8 +2294,8 @@ impl Database {
     /// still fair-FIFO once queued) for a maintenance transaction. Not `pub` — the only callers are
     /// the maintenance drivers; a maintenance slot is not something arbitrary multi-statement
     /// callers should be able to claim. `cancel` makes only the lane **wait**
-    /// cancellable: the scheduler passes its shutdown token so a maintenance acquisition still
-    /// queued when shutdown is requested is removed promptly instead of blocking behind a
+    /// cancellable: the scheduler passes its tick's token so a maintenance acquisition still
+    /// queued when a shutdown or a pause is asked for is removed promptly instead of blocking behind a
     /// foreground writer; `None` leaves the wait uncancellable. An already-acquired permit is
     /// unaffected either way: a commit once begun is not interrupted, and its result is never
     /// reinterpreted as a cancellation or an expiry. A failure before the engine's commit changed
@@ -2571,8 +2585,8 @@ impl Database {
     }
 
     /// [`Database::run_index_job_segment`] whose maintenance-slot **wait** is cancellable (Slice 03):
-    /// the scheduler passes its shutdown token so a segment still queued for the lane when shutdown is
-    /// requested is dropped promptly. Once the permit is acquired, cancellation no longer affects the
+    /// the scheduler passes its tick's token so a segment still queued for the lane when a shutdown or
+    /// a pause is asked for is dropped promptly. Once the permit is acquired, cancellation no longer affects the
     /// segment: a commit once begun is not interrupted, and its result is never reinterpreted as a
     /// cancellation or an expiry. A failure before the engine's commit changed nothing; an error from
     /// that commit leaves the outcome unknown. Crate-private: the scheduler is the only caller.

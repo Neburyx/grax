@@ -1,5 +1,6 @@
 //! Manual maintenance on a live database: admission, then the engine's flush and compaction.
 
+use std::sync::{PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use grax_core::{CancellationToken, Deadline};
@@ -15,14 +16,54 @@ use crate::{
         MaintenanceLimits, MaintenanceReport, MaintenanceStage, Observed, StoppedAt,
     },
     registry::{Drain, MaintenanceHold},
+    scheduler::gate::PauseWait,
     Database, StorageError,
 };
 
+use super::DatabaseInner;
+
+/// A pause of the database's index scheduler, ended on drop.
+pub(super) struct SchedulerPause<'a>(&'a DatabaseInner);
+
+impl<'a> SchedulerPause<'a> {
+    /// Asks for the pause, which cancels the running tick's waits; [`Self::wait`] for it to end.
+    pub(super) fn take(core: &'a DatabaseInner) -> Self {
+        core.scheduler_gate.hold();
+        Self(core)
+    }
+
+    pub(super) fn wait(
+        &self,
+        deadline: Option<Instant>,
+        stop: Option<&CancellationToken>,
+    ) -> Result<(), PauseWait> {
+        self.0.scheduler_gate.wait_idle(deadline, stop)
+    }
+}
+
+impl Drop for SchedulerPause<'_> {
+    fn drop(&mut self) {
+        if !self.0.scheduler_gate.release() {
+            return;
+        }
+        let hook = self
+            .0
+            .scheduler_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(scheduler) = hook.as_ref().and_then(Weak::upgrade) {
+            scheduler.resume();
+        }
+    }
+}
+
 /// What an admitted run holds. On every route out, reads are admitted again first, then the lane
-/// is released, and the claim ends last: a writer woken by the release never meets a lingering
-/// refusal, and a second run cannot claim while this one still holds the lane.
+/// is released, the scheduler resumes, and the claim ends last: a writer woken by the release
+/// never meets a lingering refusal, and a second run cannot claim while this one still holds the
+/// lane.
 struct Admitted<'a> {
     permit: Option<WritePermit>,
+    _pause: SchedulerPause<'a>,
     hold: MaintenanceHold<'a>,
     #[cfg(any(test, feature = "fault-injection"))]
     owner: &'a SelectedDatabaseOwner,
@@ -62,7 +103,12 @@ impl Database {
 
     /// Flushes and compacts every family on the live database.
     ///
-    /// Handles and clones may exist. The call claims the maintenance slot, then waits for the
+    /// Handles and clones may exist. The call claims the maintenance slot, then pauses the index
+    /// scheduler: no tick starts until the call is over, the running tick's waits for the write
+    /// lane are cancelled, and a segment or chunk it has already been admitted for finishes. The
+    /// wait for that tick shares the deadline below and is refused with
+    /// [`MaintenanceCause::SchedulerOutlivedBound`] when it runs out (a zero timeout refuses a
+    /// running tick at once). The scheduler resumes on every route out. Then the call waits for the
     /// write lane, behind any queued writer, until `limits.drain_timeout` after the call began
     /// (a zero timeout takes the lane only if it is free at once). Reads stay admitted during
     /// that wait. Once the lane is held, new reads are refused until the run is over, and the
@@ -92,11 +138,11 @@ impl Database {
     }
 
     /// [`maintain_with`](Self::maintain_with) that `stop` can end before the run begins. The token
-    /// is read at entry, in the wait for the write lane, once the lane is held, in the wait for the
-    /// open reads and once they have drained; a cancelled call is
-    /// [`StorageError::Cancelled`] and holds nothing. Cancelling ends either wait at once, without
-    /// a time bound too. Once the run has begun the token is not read: it is not stopped between or
-    /// inside engine steps.
+    /// is read at entry, in the wait for the scheduler, in the wait for the write lane, once the
+    /// lane is held, in the wait for the open reads and once they have drained; a cancelled call is
+    /// [`StorageError::Cancelled`] and holds nothing. Cancelling ends any of these waits at once,
+    /// without a time bound too. Once the run has begun the token is not read: it is not stopped
+    /// between or inside engine steps.
     pub fn maintain_with_cancel(
         &self,
         limits: MaintenanceLimits,
@@ -164,6 +210,16 @@ impl Database {
             )
         })?;
         let deadline = started.checked_add(limits.drain_timeout);
+        // Before the lane, which a tick's segment may be queued for. Dropped before the claim.
+        let pause = SchedulerPause::take(&self.core);
+        pause.wait(deadline, stop).map_err(|wait| match wait {
+            PauseWait::Cancelled => cancelled(),
+            PauseWait::Expired => refused(
+                MaintenanceCause::SchedulerOutlivedBound,
+                Observed::NotExamined,
+                self.core.txn_registry.view().oldest_read_age,
+            ),
+        })?;
         let mut lane = LaneSeen::default();
         let acquired = if limits.drain_timeout.is_zero() {
             self.core
@@ -188,6 +244,7 @@ impl Database {
         })?;
         let admitted = Admitted {
             permit: Some(permit),
+            _pause: pause,
             hold,
             #[cfg(any(test, feature = "fault-injection"))]
             owner: &self.core.owner,

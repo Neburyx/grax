@@ -130,6 +130,8 @@ pub struct MaintenanceReport {
 pub enum MaintenanceCause {
     #[error("another maintenance run is in progress")]
     AlreadyRunning,
+    #[error("the index scheduler did not pause within the bound")]
+    SchedulerOutlivedBound,
     #[error("the write lane was not acquired within the bound")]
     WriterOutlivedBound,
     #[error("the write queue is full")]

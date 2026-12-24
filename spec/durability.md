@@ -181,7 +181,7 @@ loss or a crash at an arbitrary point.
 | `copy`, `destroy` | a closed store | none | `copy`: typed refusals; after a failed cleanup or rollback, a retained staging or `.grax-destroy-<id>` directory that the error names. `destroy`: typed refusals; a file the engine does not own stays, with the directory, and the error says so |
 | `measure` | a closed store, or an open one | the filesystem walks only: 256 levels, 1,000,000 entries. `Database::lifecycle_measurements` also reads the logical space with unbounded traversals | typed refusals |
 | `backup`, `backup_with`, `backup_with_cancel` | an open store, no other backup of it running, a free read slot | `BackupLimits` and a space check; `Busy` otherwise. `backup_with_cancel` also takes a token, read until publication begins | `BackupReport`, or `Cancelled` from `backup_with_cancel`; a failed cleanup can keep the staging directory, named in the error |
-| `maintain`, `maintain_with`, `maintain_with_cancel` | an open store; reads stay admitted while the call waits for the write lane, then existing reads are drained against the same deadline and new reads are refused until the run ends | `MaintenanceLimits` (the defaults for `maintain`, caller-supplied otherwise), checked between steps, at most eight passes; the observations after a stop are unbounded. `maintain_with_cancel` also takes a token, read until the run begins | `maintain` returns `MaintenanceOutcome` (`WorkPerformed` or `AlreadyAtFixedPoint`) or a `StorageError`; `maintain_with` returns a `MaintenanceReport` (a stopped run names its pass, family and stage), or `MaintenanceError::Busy` or `Storage`; `maintain_with_cancel` returns the same, with `Storage(Cancelled)` for a cancelled call |
+| `maintain`, `maintain_with`, `maintain_with_cancel` | an open store; the call pauses the index scheduler, reads stay admitted while it waits for the write lane, then existing reads are drained against the same deadline and new reads are refused until the run ends | `MaintenanceLimits` (the defaults for `maintain`, caller-supplied otherwise), checked between steps, at most eight passes; the observations after a stop are unbounded. `maintain_with_cancel` also takes a token, read until the run begins | `maintain` returns `MaintenanceOutcome` (`WorkPerformed` or `AlreadyAtFixedPoint`) or a `StorageError`; `maintain_with` returns a `MaintenanceReport` (a stopped run names its pass, family and stage), or `MaintenanceError::Busy` or `Storage`; `maintain_with_cancel` returns the same, with `Storage(Cancelled)` for a cancelled call |
 
 A close that goes ahead syncs the log, waits for background work to finish, and destroys the handle. It starts no memtable flush (a flush already running may finish during the wait), so the first
 open after it may replay the log. `open_reported` shows that: its `log_bytes_before_open` is the
@@ -414,11 +414,20 @@ within three runs of the first, and then on every run until the store changes. A
 or platform has no value for is `Unavailable` as a whole; one whose reading failed is an error
 inside the report, which still carries the rest. A failed flush or compaction returns an error and
 no report. Each figure is read before the lane is handed back. `maintain` returns the outcome alone.
+A compaction first pauses the index scheduler: no tick starts, the running tick's waits for the write
+lane are cancelled, and a segment or chunk already admitted finishes. The wait for it shares the drain
+deadline; when it runs out the run is refused (`SchedulerOutlivedBound`), at once for a tick in progress
+under a zero timeout. The scheduler resumes on every way out, though after a step failure that makes the
+store refuse writes its ticks are refused theirs until reopen. Resuming wakes it only if the pause
+cancelled a tick or turned the worker away: an idle scheduler is not set running, and a back-off the
+pause did not touch runs on. The pause belongs to the database, so a scheduler started meanwhile waits
+too.
 `Database::maintain_with_cancel` takes a `CancellationToken` that can end the call before the run
-begins: it is read at entry, in the lane wait, once the lane is held, in the drain and after it, and
-either wait ends at once, whatever its bound. A cancelled call returns `StorageError::Cancelled` and
-releases everything as a refusal does. Once the run has begun the token is not read.
-Scheduler pause, cache builds and reset and effect-consumer quiescence remain the design.
+begins: it is read at entry, in the wait for the scheduler, in the lane wait, once the lane is held, in
+the drain and after it, and each wait ends at once, whatever its bound. A cancelled call returns
+`StorageError::Cancelled` and releases everything as a refusal does. Once the run has begun the token is
+not read.
+Cache builds and reset and effect-consumer quiescence remain the design.
 
 - **Copy — supported for a closed database.** `copy_database` takes the source's engine lock for the
   whole call (another process holding it is `DatabaseBusy`), copies only the engine's own files into a

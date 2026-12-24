@@ -23,23 +23,38 @@ pub struct Commit {
     pub sequence: u64,
 }
 
+/// Why a write stopped.
+#[derive(Debug)]
+pub enum Fault {
+    /// The store answered with something the workload does not expect: a verdict on the product.
+    Differs(String),
+    /// An operation failed, which says nothing about what the store holds.
+    Failed(String),
+}
+
+impl From<StorageError> for Fault {
+    fn from(error: StorageError) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
 /// Create `count` empty nodes on an empty store, check their ids run from 0, and return the commit
 /// sequence they leave.
-pub fn bootstrap_nodes(db: &Database, count: u64) -> Result<u64, String> {
+pub fn bootstrap_nodes(db: &Database, count: u64) -> Result<u64, Fault> {
     let mut next = 0;
     while next < count {
         let end = count.min(next + NODES_PER_COMMIT);
-        let txn = db.begin_write().map_err(text)?;
+        let txn = db.begin_write()?;
         for expected in next..end {
-            let id = txn.create_node(Vec::new(), PropMap::new()).map_err(text)?;
+            let id = txn.create_node(Vec::new(), PropMap::new())?;
             if id.0 != expected {
-                return Err(format!("node {expected} was given id {id}"));
+                return Err(Fault::Differs(format!("node {expected} was given id {id}")));
             }
         }
-        txn.commit().map_err(text)?;
+        txn.commit()?;
         next = end;
     }
-    db.commit_seq().map_err(text)
+    Ok(db.commit_seq()?)
 }
 
 /// Commit each transaction in order. Relationship types and property keys go in as raw ids, so the
@@ -48,16 +63,17 @@ pub fn write_transactions(
     db: &Database,
     transactions: &[Transaction],
     payload: PayloadKind,
-) -> Result<Vec<Commit>, String> {
+) -> Result<Vec<Commit>, Fault> {
     let mut commits = Vec::with_capacity(transactions.len());
     for transaction in transactions {
         let writes = transaction
             .edges
             .iter()
             .map(|&edge| edge_write(edge, payload))
-            .collect::<Result<Vec<_>, _>>()?;
-        let before = db.edge_count().map_err(text)?;
-        let txn = db.begin_write().map_err(text)?;
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Fault::Failed)?;
+        let before = db.edge_count()?;
+        let txn = db.begin_write()?;
         let ids = match transaction.regime {
             Regime::Server => writes
                 .into_iter()
@@ -69,18 +85,18 @@ pub fn write_transactions(
                     .map(|(src, dst, ty, props)| batch.create_edge(src, dst, ty, props))
                     .collect::<Result<Vec<_>, StorageError>>()
             }),
-        }
-        .map_err(text)?;
+        }?;
         for (id, edge) in ids.iter().zip(&transaction.edges) {
             if id.0 != edge.edge_id {
-                return Err(format!("edge {} was given id {id}", edge.edge_id));
+                let found = format!("edge {} was given id {id}", edge.edge_id);
+                return Err(Fault::Differs(found));
             }
         }
-        let sequence = txn.commit().map_err(text)?;
-        let after = db.edge_count().map_err(text)?;
-        let edges = after
-            .checked_sub(before)
-            .ok_or_else(|| format!("the edge count fell from {before} to {after}"))?;
+        let sequence = txn.commit()?;
+        let after = db.edge_count()?;
+        let edges = after.checked_sub(before).ok_or_else(|| {
+            Fault::Differs(format!("the edge count fell from {before} to {after}"))
+        })?;
         commits.push(Commit { edges, sequence });
     }
     Ok(commits)
@@ -111,8 +127,4 @@ pub fn product_value(value: StoredValue) -> Result<Value, String> {
         StoredValue::Int(value) => Ok(Value::Int(value)),
         other => Err(format!("{other:?} is not a payload value")),
     }
-}
-
-fn text(error: StorageError) -> String {
-    error.to_string()
 }

@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 //! Replays a small input derived from the frozen logical workload on the product storage, against
 //! expectations the workload crate computes without the product.
+//!
+//! The ignored tests replay the same edges on the frozen node domain, run once by hand. They need
+//! `GRAX_REPLAY_STORES`, a folder for the stores, and `GRAX_REPLAY_LOGS`, a folder that survives
+//! the machine stopping.
 
 #[path = "../../../bench/frozen-replay/mapping.rs"]
 #[allow(dead_code, reason = "shared with another build that uses other parts")]
@@ -12,8 +16,12 @@ mod observe;
 #[allow(dead_code, reason = "shared with another build that uses other parts")]
 mod projection;
 
-use std::path::Path;
+mod frozen_replay_case;
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use frozen_replay_case::{run_case, Case, Folders, Plant};
 use grax_storage::Database;
 use grax_testkit::TemporaryDatabaseTarget;
 use mapping::{Commit, NODES_PER_COMMIT};
@@ -512,4 +520,176 @@ fn each_planted_difference_is_refused_and_named() {
     )
     .unwrap_err();
     assert!(found.starts_with("component edge_records: "), "{found}");
+}
+
+#[test]
+#[ignore = "run once by hand: a store of 1,628,665 nodes"]
+fn replay_frozen_prefix_imdb_edge_by_edge() {
+    replay_on_the_frozen_domain(&frozen_replay_case::IMDB_EDGE_BY_EDGE);
+}
+
+#[test]
+#[ignore = "run once by hand: a store of 1,628,665 nodes"]
+fn replay_frozen_prefix_imdb_bulk_ingest() {
+    replay_on_the_frozen_domain(&frozen_replay_case::IMDB_BULK);
+}
+
+#[test]
+#[ignore = "run once by hand: a store of 1,628,665 nodes"]
+fn replay_frozen_prefix_graxbench_edge_by_edge() {
+    replay_on_the_frozen_domain(&frozen_replay_case::GRAXBENCH_EDGE_BY_EDGE);
+}
+
+#[test]
+#[ignore = "run once by hand: a store of 1,628,665 nodes"]
+fn replay_frozen_prefix_graxbench_bulk_ingest() {
+    replay_on_the_frozen_domain(&frozen_replay_case::GRAXBENCH_BULK);
+}
+
+fn replay_on_the_frozen_domain(case: &Case) {
+    let folder = |name: &str| {
+        PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} must be set")))
+    };
+    let folders = Folders {
+        stores: folder("GRAX_REPLAY_STORES"),
+        logs: folder("GRAX_REPLAY_LOGS"),
+    };
+    let nodes = Manifest::frozen().node_count().unwrap();
+    assert_eq!(
+        run_case(nodes, case, &folders, Plant::Nothing),
+        "RESULT PASS"
+    );
+}
+
+/// A folder of this process's own, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let name = format!("grax-frozen-replay-{tag}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        std::fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    fn folders(&self) -> Folders {
+        Folders {
+            stores: self.0.join("stores"),
+            logs: self.0.join("logs"),
+        }
+    }
+
+    fn log(&self, case: &Case) -> String {
+        std::fs::read_to_string(self.0.join("logs").join(format!("{}.log", case.name))).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn every_case_passes_on_the_small_domain_and_removes_its_store() {
+    let scratch = Scratch::new("pass");
+    let folders = scratch.folders();
+    for case in [
+        frozen_replay_case::IMDB_EDGE_BY_EDGE,
+        frozen_replay_case::IMDB_BULK,
+        frozen_replay_case::GRAXBENCH_EDGE_BY_EDGE,
+        frozen_replay_case::GRAXBENCH_BULK,
+    ] {
+        let result = run_case(REMAPPED_NODES, &case, &folders, Plant::Nothing);
+        assert_eq!(result, "RESULT PASS", "{}", case.name);
+        let log = scratch.log(&case);
+        assert!(
+            log.ends_with("compared\nRESULT PASS\nstore removed\n"),
+            "{log}"
+        );
+        assert!(!folders.stores.join(case.name).exists());
+    }
+}
+
+#[test]
+fn a_difference_keeps_the_store_and_copies_it_beside_the_log() {
+    let scratch = Scratch::new("difference");
+    let folders = scratch.folders();
+    for (case, plant, found) in [
+        (
+            frozen_replay_case::IMDB_BULK,
+            Plant::ChangedRecord,
+            "family edges, key 0000000000000003: ",
+        ),
+        (
+            frozen_replay_case::GRAXBENCH_BULK,
+            Plant::StrayNode,
+            "node 0 was given id 1",
+        ),
+    ] {
+        let result = run_case(REMAPPED_NODES, &case, &folders, plant);
+        assert!(
+            result.starts_with(&format!("RESULT DIFFERENCE: {found}")),
+            "{result}"
+        );
+        let copy = folders.logs.join(format!("{}-store", case.name));
+        let log = scratch.log(&case);
+        let copied = format!("{result}\nkept store copied to {}\n", copy.display());
+        assert!(log.ends_with(&copied), "{log}");
+        assert!(folders.stores.join(case.name).exists());
+        // The copy is a whole store.
+        Database::open(&copy).unwrap().close().unwrap();
+    }
+}
+
+#[test]
+fn a_failed_copy_is_logged_after_the_result_and_does_not_replace_it() {
+    let scratch = Scratch::new("copy");
+    let folders = scratch.folders();
+    let case = frozen_replay_case::IMDB_EDGE_BY_EDGE;
+    std::fs::create_dir(&folders.logs).unwrap();
+    std::fs::write(folders.logs.join(format!("{}-store", case.name)), "taken").unwrap();
+    let result = run_case(REMAPPED_NODES, &case, &folders, Plant::ChangedRecord);
+    assert!(result.starts_with("RESULT DIFFERENCE: "), "{result}");
+    let log = scratch.log(&case);
+    assert!(log.contains(&format!("{result}\nCOPY FAILED: ")), "{log}");
+    assert!(folders.stores.join(case.name).exists());
+}
+
+#[test]
+fn a_failed_operation_is_an_error_and_not_a_difference() {
+    let scratch = Scratch::new("error");
+    let folders = scratch.folders();
+    let case = frozen_replay_case::IMDB_EDGE_BY_EDGE;
+    // A file where the stores' folder should be.
+    std::fs::write(&folders.stores, "").unwrap();
+    let result = run_case(REMAPPED_NODES, &case, &folders, Plant::Nothing);
+    assert!(result.starts_with("RESULT ERROR: "), "{result}");
+    assert!(scratch.log(&case).ends_with(&format!("{result}\n")));
+}
+
+#[test]
+fn a_process_that_stops_leaves_a_log_without_a_result() {
+    const CHILD: &str = "GRAX_REPLAY_ABORT_UNDER";
+    const NAME: &str = "a_process_that_stops_leaves_a_log_without_a_result";
+    let case = frozen_replay_case::IMDB_BULK;
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let folders = Folders {
+            stores: root.join("stores"),
+            logs: root.join("logs"),
+        };
+        run_case(REMAPPED_NODES, &case, &folders, Plant::Abort);
+        unreachable!("the case aborts the process");
+    }
+    let scratch = Scratch::new("abort");
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME])
+        .env(CHILD, &scratch.0)
+        .output()
+        .unwrap();
+    assert!(!child.status.success());
+    let log = scratch.log(&case);
+    assert!(log.ends_with("bootstrapped\nwritten\n"), "{log}");
+    assert!(!log.contains("RESULT"), "{log}");
 }

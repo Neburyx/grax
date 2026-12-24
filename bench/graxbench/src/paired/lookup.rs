@@ -29,24 +29,24 @@ pub enum Observation {
     AfterCompaction,
 }
 
-impl Observation {
-    pub fn name(self) -> &'static str {
-        match self {
-            Observation::PostBurst => "post_burst",
-            Observation::AfterCompaction => "after_compaction",
-        }
-    }
-}
-
 /// What the lookups of one sample returned: how many edges, and a digest of each answer in turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Answers {
+    pub found: Found,
+    /// How many different nodes the sample reads.
+    pub distinct: u64,
+}
+
+/// What a sample of lookups returned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Found {
     pub edges: u64,
     pub digest: u64,
 }
 
-impl Answers {
+impl Found {
     /// Adds the answer for `node`: `(edge, relationship type, destination)` by edge id.
     fn add(&mut self, node: u64, out: &[(u64, u64, u64)]) {
         self.edges += out.len() as u64;
@@ -73,8 +73,7 @@ fn sample_nodes(seed: u64, count: u64, nodes: u64) -> impl Iterator<Item = u64> 
     (0..count).map(move |read| mix(start.wrapping_add(read)) % nodes)
 }
 
-/// How many different nodes the sample reads.
-pub fn distinct_nodes(seed: u64, count: u64, nodes: u64) -> u64 {
+fn distinct_nodes(seed: u64, count: u64, nodes: u64) -> u64 {
     sample_nodes(seed, count, nodes)
         .collect::<BTreeSet<_>>()
         .len() as u64
@@ -91,11 +90,14 @@ pub fn expected_answers(stream: &Stream, edges: u64, seed: u64, count: u64) -> A
                 .push((edge.id, edge.relation, edge.dst));
         }
     }
-    let mut answers = Answers::default();
+    let mut found = Found::default();
     for node in sample_nodes(seed, count, stream.nodes()) {
-        answers.add(node, out.get(&node).map_or(&[], Vec::as_slice));
+        found.add(node, out.get(&node).map_or(&[], Vec::as_slice));
     }
-    answers
+    Answers {
+        found,
+        distinct: distinct_nodes(seed, count, stream.nodes()),
+    }
 }
 
 /// The nearest-rank 99th percentile.
@@ -113,9 +115,9 @@ pub fn read_sample(
     seed: u64,
     count: u64,
     mut clock: Option<&mut dyn FnMut() -> Duration>,
-) -> Outcome<(Answers, Option<Duration>)> {
+) -> Outcome<(Found, Option<Duration>)> {
     let mut latencies = Vec::with_capacity(if clock.is_some() { count as usize } else { 0 });
-    let mut answers = Answers::default();
+    let mut answers = Found::default();
     for node in sample_nodes(seed, count, nodes) {
         let start = clock.as_mut().map(|clock| clock());
         let found = database.out_neighbors(NodeId(node))?;
@@ -180,7 +182,7 @@ mod tests {
     #[test]
     fn expected_answers_are_the_stream_s_edges_of_each_sampled_node() {
         let stream = Stream::new(TUNING, 30, Payload::OneProperty).unwrap();
-        let mut by_hand = Answers::default();
+        let mut by_hand = Found::default();
         for node in sample_nodes(7, 6, stream.nodes()) {
             let out: Vec<_> = (0..20)
                 .filter_map(|id| stream.edge(id))
@@ -189,18 +191,21 @@ mod tests {
                 .collect();
             by_hand.add(node, &out);
         }
-        assert_eq!(expected_answers(&stream, 20, 7, 6), by_hand);
+        let expected = expected_answers(&stream, 20, 7, 6);
+        assert_eq!(expected.found, by_hand);
+        let sampled: BTreeSet<_> = sample_nodes(7, 6, stream.nodes()).collect();
+        assert_eq!(expected.distinct, sampled.len() as u64);
         assert!(by_hand.edges > 0);
         // Another prefix, another seed and another count each answer otherwise.
-        assert_ne!(expected_answers(&stream, 30, 7, 6), by_hand);
-        assert_ne!(expected_answers(&stream, 20, 8, 6), by_hand);
-        assert_ne!(expected_answers(&stream, 20, 7, 5), by_hand);
+        assert_ne!(expected_answers(&stream, 30, 7, 6).found, by_hand);
+        assert_ne!(expected_answers(&stream, 20, 8, 6).found, by_hand);
+        assert_ne!(expected_answers(&stream, 20, 7, 5).found, by_hand);
     }
 
     #[test]
     fn each_word_of_an_answer_counts() {
         let answer = |node, out: &[(u64, u64, u64)]| {
-            let mut answers = Answers::default();
+            let mut answers = Found::default();
             answers.add(node, out);
             answers
         };

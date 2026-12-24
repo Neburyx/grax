@@ -1,15 +1,16 @@
 //! A fresh open of an existing store: its settings, what opening cost when measuring, and the
 //! read-only warm-up.
 
-use std::{fmt::Write as _, io, path::Path, time::Duration};
+use std::{io, path::Path, time::Duration};
 
 use grax_core::NodeId;
 use grax_storage::Database;
 
 use super::{
-    gate::{Authorised, Mode},
+    gate::Mode,
+    record::{Agreed, Figure, Figures, WarmUp},
     second::mix::mix,
-    settings::{Requested, Setting},
+    settings::{Requested, Setting, SettingRecord},
     Outcome,
 };
 use crate::arm;
@@ -45,7 +46,7 @@ pub struct Opened {
     database: Database,
     settings: Vec<Setting>,
     /// What was agreed, when measuring.
-    agreed: Option<String>,
+    agreed: Option<Agreed>,
     opening: Option<Opening>,
     warmed: bool,
 }
@@ -81,7 +82,12 @@ pub fn open_observed(
         database,
         agreed: match mode {
             Mode::Check => None,
-            Mode::Measure(authorised) => Some(agreed(authorised)),
+            Mode::Measure(authorised) => Some(Agreed {
+                repetitions: authorised.repetitions,
+                expected_minutes: authorised.expected_minutes,
+                disk_bytes: authorised.disk_bytes,
+                stop_conditions: authorised.stop_conditions.clone(),
+            }),
         },
         opening,
         warmed: false,
@@ -115,61 +121,39 @@ impl Opened {
         Ok(seen)
     }
 
-    pub fn report(&self) -> String {
-        let mode = if self.opening.is_some() {
-            "measure"
-        } else {
-            "check"
-        };
-        let mut report = format!("mode {mode}\n");
-        // Writing to a `String` cannot fail.
-        for setting in &self.settings {
-            let _ = writeln!(report, "{setting}");
-        }
-        let _ = if self.warmed {
-            writeln!(
-                report,
-                "warm-up seed {WARM_UP_SEED} count {WARM_UP_READS} distribution uniform-nodes"
-            )
-        } else {
-            writeln!(report, "warm-up none")
-        };
-        report += self.agreed.as_deref().unwrap_or("");
-        if let Some(opening) = &self.opening {
-            let _ = writeln!(report, "open_nanos {}", opening.open.as_nanos());
-            let before = ("cgroup_file_bytes_before_open", &opening.cgroup_file_before);
-            let after = opening
-                .resident
-                .iter()
-                .map(|(name, figure)| (*name, figure));
-            for (name, figure) in std::iter::once(before).chain(after) {
-                let _ = match figure {
-                    Ok(bytes) => writeln!(report, "{name} {bytes}"),
-                    Err(reason) => writeln!(report, "{name} failed {reason}"),
-                };
-            }
-        }
-        report
+    pub(super) fn settings(&self) -> Vec<SettingRecord> {
+        self.settings.iter().map(SettingRecord::from).collect()
     }
-}
 
-/// The terms the run was authorised under, and whether it has disk waits.
-fn agreed(authorised: &Authorised) -> String {
-    let mut lines = format!(
-        "filter {}\nagreed repetitions {} expected_minutes {} disk_bytes {}\n",
-        if authorised.filtered {
-            "installed"
-        } else {
-            "absent"
-        },
-        authorised.repetitions,
-        authorised.expected_minutes,
-        authorised.disk_bytes,
-    );
-    for condition in &authorised.stop_conditions {
-        lines += &format!("stop_condition {condition:?}\n");
+    pub(super) fn agreed(&self) -> Option<Agreed> {
+        self.agreed.clone()
     }
-    lines
+
+    pub(super) fn warmed(&self) -> Option<WarmUp> {
+        self.warmed.then(|| WarmUp {
+            seed: WARM_UP_SEED,
+            count: WARM_UP_READS,
+            distribution: "uniform-nodes".into(),
+        })
+    }
+
+    /// What opening cost; nothing when checking.
+    pub(super) fn figures(&self) -> Figures {
+        let Some(opening) = &self.opening else {
+            return Figures::new();
+        };
+        let open = u64::try_from(opening.open.as_nanos())
+            .map_err(|_| "longer than 64 bits of nanoseconds".to_owned());
+        let before = (
+            "cgroup_file_bytes_before_open",
+            opening.cgroup_file_before.clone(),
+        );
+        [("open_nanos", open), before]
+            .into_iter()
+            .chain(opening.resident.iter().cloned())
+            .map(|(name, read)| (name.to_owned(), Figure::from(read)))
+            .collect()
+    }
 }
 
 /// The value of the line `name`, in bytes: `/proc` status files state kibibytes.
@@ -220,7 +204,10 @@ fn resident(read: &dyn Fn(&str) -> io::Result<String>) -> [(&'static str, Result
 #[cfg(test)]
 mod tests {
     use super::{
-        super::{authorise, dump, settings::tests::written_out, tests::Scratch, Cell, Names, Run},
+        super::{
+            authorise, dump, record::Filter, settings::tests::written_out, tests::Scratch, Cell,
+            Names, Run,
+        },
         *,
     };
 
@@ -260,6 +247,7 @@ mod tests {
             repetition: 0,
             session: "s".into(),
             binary_sha256: "0".repeat(64),
+            supplied: Default::default(),
         };
         let go = serde_json::json!({
             "scope": "test", "repetitions": 1,
@@ -270,12 +258,20 @@ mod tests {
             "binary_sha256": {"arm": "0".repeat(64)},
             "expected_minutes": 1, "disk_bytes": 1, "stop_conditions": ["any"]
         });
-        let status = Ok("Seccomp: 0\n".into());
-        Mode::Measure(authorise(&go.to_string(), &run, "arm", status, None).unwrap())
+        let filter = Filter {
+            installed: false,
+            launcher_sha256: None,
+        };
+        Mode::Measure(authorise(&go.to_string(), &run, "arm", &filter, "m", None).unwrap())
+    }
+
+    fn settings(opened: &Opened) -> String {
+        let lines = opened.settings.iter();
+        lines.map(|setting| format!("{setting}\n")).collect()
     }
 
     #[test]
-    fn checking_reports_the_settings_and_takes_no_figure() {
+    fn checking_holds_the_settings_and_takes_no_figure() {
         let scratch = Scratch::new("check");
         let path = scratch.0.join("store");
         store(&path, 4);
@@ -285,15 +281,15 @@ mod tests {
         };
         let requested = Requested::defaults(32 << 20);
         let mut opened = open_observed(&path, &requested, &Mode::Check, sources).unwrap();
-        assert!(opened.report().ends_with("\nwarm-up none\n"));
+        assert_eq!(settings(&opened), written_out());
+        assert_eq!(opened.settings().len(), written_out().lines().count());
+        assert_eq!((opened.warmed(), opened.agreed()), (None, None));
+        assert!(opened.figures().is_empty());
         opened.warm_up().unwrap();
+        let warm_up = opened.warmed().unwrap();
         assert_eq!(
-            opened.report(),
-            format!(
-                "mode check\n{}warm-up seed 6287397046883188739 count 10000 \
-                 distribution uniform-nodes\n",
-                written_out()
-            )
+            (warm_up.seed, warm_up.count, &*warm_up.distribution),
+            (6_287_397_046_883_188_739, 10_000, "uniform-nodes")
         );
     }
 
@@ -314,15 +310,24 @@ mod tests {
         };
         let requested = Requested::defaults(32 << 20);
         let opened = open_observed(&path, &requested, &measuring(), sources).unwrap();
+        let figures: Vec<_> = opened.figures().into_iter().collect();
+        let written = [
+            ("cgroup_file_bytes", 4096),
+            ("cgroup_file_bytes_before_open", 4096),
+            ("open_nanos", 5),
+            ("resident_bytes", 3072),
+            ("resident_file_bytes", 2048),
+        ]
+        .map(|(name, value)| (name.to_owned(), Figure::Measured { value }));
+        assert_eq!(figures, written);
         assert_eq!(
-            opened.report(),
-            format!(
-                "mode measure\n{}warm-up none\nfilter absent\n\
-                 agreed repetitions 1 expected_minutes 1 disk_bytes 1\nstop_condition \"any\"\n\
-                 open_nanos 5\ncgroup_file_bytes_before_open 4096\nresident_bytes 3072\n\
-                 resident_file_bytes 2048\ncgroup_file_bytes 4096\n",
-                written_out()
-            )
+            opened.agreed().unwrap(),
+            Agreed {
+                repetitions: 1,
+                expected_minutes: 1,
+                disk_bytes: 1,
+                stop_conditions: vec!["any".into()],
+            }
         );
     }
 

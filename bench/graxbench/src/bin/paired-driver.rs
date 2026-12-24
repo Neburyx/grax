@@ -15,8 +15,10 @@
 //! - `paired-driver pair <report> <report>` refuses halves of a pair from another machine, boot or
 //!   session.
 //!
-//! Only `measure`, which needs a go-ahead that covers the run, takes and prints figures. Under a
-//! seccomp filter it also needs the program's hash among the filter proofs.
+//! `check` and `measure` print the run's record. Only `measure`, which needs a go-ahead that covers
+//! the run, takes figures. Under the launcher's filter it also needs a filter proof of the
+//! program, the launcher and the machine. A build states its commit when `PAIRED_BUILD_COMMIT` is set
+//! while it compiles, which `measure` needs.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -84,20 +86,42 @@ fn drive(
 ) -> Result<(), Box<dyn Error>> {
     let run: paired::Run = read_json(run)?;
     let expected: paired::Expected = read_json(expected)?;
-    // Both are decided before the store is touched.
-    let (mode, host) = match permission {
-        None => (paired::Mode::Check, None),
+    // All of it is decided before the store is touched.
+    let filter = || {
+        paired::filter_state(
+            run.supplied.launcher.as_ref(),
+            fs::read_to_string("/proc/self/status"),
+            &|path| fs::read_to_string(path),
+        )
+    };
+    let mut context = paired::Context {
+        commit: option_env!("PAIRED_BUILD_COMMIT"),
+        ..paired::Context::default()
+    };
+    let mode = match permission {
+        None => {
+            // A check needs no filter state, and not every system has a process status.
+            if run.supplied.launcher.is_some() {
+                context.filter = Some(filter()?);
+            }
+            paired::Mode::Check
+        }
         Some((go_ahead, proofs)) => {
+            let go_ahead = fs::read_to_string(go_ahead)?;
+            paired::covered(&go_ahead, &run, arm::ARM)?;
             let proofs = proofs.map(fs::read_to_string).transpose()?;
+            let host = paired::identify(&|path| fs::read_to_string(path), &run.session)?;
+            let filter = filter()?;
             let authorised = paired::authorise(
-                &fs::read_to_string(go_ahead)?,
+                &go_ahead,
                 &run,
                 arm::ARM,
-                fs::read_to_string("/proc/self/status"),
+                &filter,
+                &host.machine,
                 proofs.as_deref(),
             )?;
-            let host = paired::identify(&|path| fs::read_to_string(path), &run.session)?;
-            (paired::Mode::Measure(authorised), Some(host))
+            context.host = Some(host);
+            paired::Mode::Measure(authorised)
         }
     };
     let start = Instant::now();
@@ -105,14 +129,8 @@ fn drive(
         clock: &mut || start.elapsed(),
         read: &|path| fs::read_to_string(path),
     };
-    print(&paired::drive(
-        store,
-        &run.cell,
-        &expected,
-        &mode,
-        host.as_ref(),
-        sources,
-    )?)
+    let record = paired::drive(store, &run, &expected, &mode, context, sources)?;
+    print(&record.write()?)
 }
 
 fn exercise(store: &Path, numbers: &[OsString]) -> Result<(), Box<dyn Error>> {

@@ -3,10 +3,10 @@
 use std::fmt;
 
 use grax_storage::WriteLimits;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The settings a run names. An arm ignores, and reports as inapplicable, what its engine has not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requested {
     pub store_cache_bytes: usize,
@@ -46,6 +46,35 @@ impl fmt::Display for Setting {
             Ok(Reading::Configured(value)) => write!(out, "setting {name} configured {value}"),
             Ok(Reading::Observed(value)) => write!(out, "setting {name} observed {value}"),
             Err(reason) => write!(out, "setting {name} inapplicable {reason}"),
+        }
+    }
+}
+
+/// A [`Setting`] as a record holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingRecord {
+    pub name: String,
+    pub value: SettingValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingValue {
+    Configured(u64),
+    Observed(u64),
+    Inapplicable(String),
+}
+
+impl From<&Setting> for SettingRecord {
+    fn from(setting: &Setting) -> Self {
+        SettingRecord {
+            name: setting.0.into(),
+            value: match setting.1 {
+                Ok(Reading::Configured(value)) => SettingValue::Configured(value),
+                Ok(Reading::Observed(value)) => SettingValue::Observed(value),
+                Err(reason) => SettingValue::Inapplicable(reason.into()),
+            },
         }
     }
 }

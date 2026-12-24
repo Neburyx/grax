@@ -13,13 +13,14 @@ mod gate;
 mod identity;
 mod lookup;
 mod observe;
+mod record;
 mod second;
 pub mod settings;
 
-pub use drive::{drive, expect, load, verify, Expected};
+pub use drive::{drive, expect, load, verify, Context, Expected};
 #[cfg(test)]
 use gate::Cell;
-pub use gate::{authorise, Mode, Run};
+pub use gate::{authorise, covered, filter_state, Mode, Run};
 pub use identity::{identify, pair};
 pub use observe::Sources;
 use settings::Requested;

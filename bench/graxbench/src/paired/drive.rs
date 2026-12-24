@@ -9,10 +9,15 @@ use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    gate::{Cell, Mode},
+    gate::{Mode, Run},
     identity::Host,
-    lookup::{check_sample, distinct_nodes, expected_answers, read_sample, Answers, Observation},
+    lookup::{check_sample, expected_answers, read_sample, Answers, Observation},
     observe::{open_observed, Sources},
+    record::{
+        measured_identity, require_figures, ApplyDetails, Build, Environment, Figure, Figures,
+        Filter, MaintainDetails, PhaseRecord, Record, RunMode, SkippedLookup, TakenLookup,
+        LOOKUP_FIGURE, RUN_FIGURES,
+    },
     second::{
         Base, Edge, Grouping, Interval, Loaded, Payload, Property, State, StateBuilder, Stream,
         HOLDOUT, RELATION_TYPES, TUNING,
@@ -372,19 +377,55 @@ pub fn verify(path: &Path, settings: &Requested, expected: &Expected) -> Outcome
     Ok(())
 }
 
-/// Runs the cell's phases on a freshly opened base store and checks what a reopen then finds.
-/// `host` is stated in the report when there is one.
+/// What the process that runs knows of itself, beside its run file.
+#[derive(Debug, Default)]
+pub struct Context<'a> {
+    /// The commit the program was built from.
+    pub commit: Option<&'a str>,
+    pub host: Option<Host>,
+    pub filter: Option<Filter>,
+}
+
+/// Said of a warmed lookup after `maintain`.
+const WARMED_AFTER_COMPACTION: &str =
+    "maintenance rewrites files after the warm-up, so warmed and unwarmed may differ little";
+
+/// Runs the run's phases on a freshly opened base store, checks what a reopen then finds and
+/// returns the record, which is refused when a required part of it is missing.
 pub fn drive(
     path: &Path,
-    cell: &Cell,
+    run: &Run,
     expected: &Expected,
     mode: &Mode,
-    host: Option<&Host>,
+    context: Context<'_>,
     sources: Sources<'_>,
-) -> Outcome<String> {
+) -> Outcome<Record> {
+    let cell = &run.cell;
     if expected.input != cell.input || expected.phases != cell.phases {
         return Err("the expectations were made for another input or phase list".into());
     }
+    let build = Build {
+        engine: arm::ARM.into(),
+        commit: context.commit.map(str::to_owned),
+        debug: cfg!(debug_assertions),
+    };
+    // Before the store is opened: a run that lacks one of these can make no record.
+    let (run_mode, kernel) = match mode {
+        Mode::Check => (RunMode::Check, None),
+        Mode::Measure(_) => {
+            measured_identity(
+                &build,
+                &run.binary_sha256,
+                run.supplied.driver_source_sha256.as_deref(),
+                run.supplied.build_flags.as_deref(),
+                run.supplied.commits.as_ref(),
+            )?;
+            let kernel = (sources.read)("/proc/sys/kernel/osrelease").ok();
+            let kernel = kernel.map(|text| text.trim().to_owned());
+            let kernel = kernel.filter(|text| !text.is_empty());
+            (RunMode::Measure, Some(kernel.ok_or("no kernel release")?))
+        }
+    };
     let stream = cell.input.stream()?;
     let opening = Sources {
         clock: &mut *sources.clock,
@@ -399,10 +440,14 @@ pub fn drive(
     if cell.warm {
         opened.warm_up()?;
     }
-    let mut report = opened.report();
-    if let Some(host) = host {
-        report += &host.line()?;
+    let (settings, warm_up) = (opened.settings(), opened.warmed());
+    let (agreed, figures) = (opened.agreed(), opened.figures());
+    // Before anything is written: a run that lacks one of these can make no record.
+    if run_mode == RunMode::Measure {
+        require_figures(&figures, &RUN_FIGURES)?;
     }
+    let base_commits = commits;
+    let mut phases = Vec::new();
 
     // The fresh-open value ends here, so nothing can warm the store after a write.
     let mut database = opened.hand_over();
@@ -428,16 +473,19 @@ pub fn drive(
                 }
                 groupings.push(grouping);
                 from = end;
-                let path = match write_path {
-                    WritePath::Ordinary => "ordinary",
-                    WritePath::Ingest => "ingest",
+                let details = ApplyDetails {
+                    write_path,
+                    edges_per_commit,
+                    end,
+                    commits,
+                    grouping: format!("{grouping:016x}"),
                 };
-                report +=
-                    &format!("phase apply {path} commits {commits} grouping {grouping:016x}\n");
+                phases.push(PhaseRecord::new("apply", &details, Figures::new())?);
             }
             Phase::Maintain {} => {
                 arm::maintain(&mut database)?;
-                report += "phase maintain\n";
+                let none = MaintainDetails {};
+                phases.push(PhaseRecord::new("maintain", &none, Figures::new())?);
             }
             Phase::Lookup {
                 observation,
@@ -445,10 +493,15 @@ pub fn drive(
                 count,
             } => {
                 let wanted = *answers.next().ok_or("a lookup with no expected answers")?;
-                let name = observation.name();
                 // A warm-up leaves no cache state a post-burst read could be compared by.
                 if cell.warm && observation == Observation::PostBurst {
-                    report += &format!("phase lookup {name} n/a warmed\n");
+                    let skipped = SkippedLookup {
+                        observation,
+                        seed,
+                        count,
+                        skipped: "warmed".into(),
+                    };
+                    phases.push(PhaseRecord::new("lookup", &skipped, Figures::new())?);
                     continue;
                 }
                 let clock: Option<&mut dyn FnMut() -> Duration> = match mode {
@@ -456,19 +509,29 @@ pub fn drive(
                     Mode::Measure(_) => Some(&mut *sources.clock),
                 };
                 let (found, p99) = read_sample(&database, stream.nodes(), seed, count, clock)?;
-                if found != wanted {
+                if found != wanted.found {
                     return Err("the lookups did not return the expected answers".into());
                 }
-                report += &format!(
-                    "phase lookup {name} seed {seed} count {count} distinct {} distribution \
-                     uniform-nodes edges {} digest {:016x}\n",
-                    distinct_nodes(seed, count, stream.nodes()),
-                    found.edges,
-                    found.digest
-                );
-                if let Some(p99) = p99 {
-                    report += &format!("lookup_p99_nanos {}\n", p99.as_nanos());
-                }
+                let taken = TakenLookup {
+                    observation,
+                    seed,
+                    count,
+                    distinct: wanted.distinct,
+                    distribution: "uniform-nodes".into(),
+                    edges: found.edges,
+                    digest: format!("{:016x}", found.digest),
+                    limit: (cell.warm && observation == Observation::AfterCompaction)
+                        .then(|| WARMED_AFTER_COMPACTION.into()),
+                };
+                let figures = p99
+                    .map(|p99| {
+                        let read = u64::try_from(p99.as_nanos())
+                            .map_err(|_| "longer than 64 bits of nanoseconds".to_owned());
+                        (LOOKUP_FIGURE.to_owned(), Figure::from(read))
+                    })
+                    .into_iter()
+                    .collect();
+                phases.push(PhaseRecord::new("lookup", &taken, figures)?);
             }
         }
     }
@@ -487,19 +550,56 @@ pub fn drive(
     {
         return Err("the commits were not grouped as expected".into());
     }
-    let state = found.state;
-    report += &format!(
-        "state nodes {} edges {} rows {:016x} out {:016x} in {:016x} commits {}\n",
-        state.nodes, state.edges, state.rows, state.out_adjacency, state.in_degrees, found.commits
-    );
-    Ok(report)
+    let record = Record {
+        version: 1,
+        mode: run_mode,
+        build,
+        commits: run.supplied.commits.clone(),
+        driver_source_sha256: run.supplied.driver_source_sha256.clone(),
+        build_flags: run.supplied.build_flags.clone(),
+        binary_sha256: run.binary_sha256.clone(),
+        scope: run.scope.clone(),
+        repetition: run.repetition,
+        cell: serde_json::to_value(cell)?,
+        host: context.host,
+        environment: Environment {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            kernel,
+        },
+        // A measuring run's is the one it was authorised under.
+        filter: match mode {
+            Mode::Check => context.filter,
+            Mode::Measure(authorised) => Some(authorised.filter.clone()),
+        },
+        agreed,
+        settings,
+        warm_up,
+        base_commits,
+        end: found,
+        figures,
+        phases,
+    };
+    record.check()?;
+    Ok(record)
 }
 
 #[cfg(test)]
 pub(in crate::paired) mod tests {
-    use std::{io, time::Duration};
+    use std::{
+        io,
+        sync::atomic::{AtomicU32, Ordering},
+        time::Duration,
+    };
 
-    use super::{super::tests::Scratch, *};
+    use super::{
+        super::{
+            gate::{Cell, Supplied},
+            record::Commits,
+            tests::Scratch,
+        },
+        *,
+    };
 
     pub(in crate::paired) fn input() -> Input {
         Input {
@@ -540,17 +640,118 @@ pub(in crate::paired) mod tests {
         serde_json::from_str(&serde_json::to_string(&made).unwrap()).unwrap()
     }
 
-    fn run(path: &Path, cell: &Cell, expected: &Expected) -> Outcome<String> {
-        let host = Host {
-            machine: "m".into(),
-            boot: "b".into(),
+    fn asked(cell: &Cell) -> Run {
+        Run {
+            scope: "test".into(),
+            cell: cell.clone(),
+            repetition: 0,
             session: "s".into(),
-        };
+            binary_sha256: "0".repeat(64),
+            supplied: Supplied {
+                commits: Some(Commits {
+                    redb: "a".repeat(40),
+                    rocksdb: "b".repeat(40),
+                }),
+                driver_source_sha256: Some("1".repeat(64)),
+                build_flags: Some(String::new()),
+                launcher: None,
+            },
+        }
+    }
+
+    /// The commit of this build's arm.
+    fn ours() -> String {
+        if arm::ARM == "redb" { "a" } else { "b" }.repeat(40)
+    }
+
+    fn check(path: &Path, cell: &Cell, expected: &Expected) -> Outcome<Record> {
         let sources = Sources {
             clock: &mut || Duration::ZERO,
             read: &|_| Err(io::ErrorKind::NotFound.into()),
         };
-        drive(path, cell, expected, &Mode::Check, Some(&host), sources)
+        let asked = asked(cell);
+        drive(
+            path,
+            &asked,
+            expected,
+            &Mode::Check,
+            Context::default(),
+            sources,
+        )
+    }
+
+    /// A host that answers every read a measuring run makes.
+    fn proc(path: &str) -> io::Result<String> {
+        Ok(match path {
+            "/proc/self/status" => "VmRSS: 3 kB\nRssFile: 2 kB\n",
+            "/proc/self/cgroup" => "0::/a\n",
+            "/sys/fs/cgroup/a/memory.stat" => "file 4096\n",
+            "/proc/sys/kernel/osrelease" => "6.0\n",
+            other => return Err(io::Error::other(other.to_owned())),
+        }
+        .into())
+    }
+
+    /// A measuring run with the given clock.
+    pub(in crate::paired) fn measure(
+        path: &Path,
+        cell: &Cell,
+        expected: &Expected,
+        clock: &mut dyn FnMut() -> Duration,
+    ) -> Outcome<Record> {
+        let sources = Sources { clock, read: &proc };
+        let commit = ours();
+        let context = Context {
+            commit: Some(&commit),
+            host: Some(Host {
+                machine: "m".into(),
+                boot: "b".into(),
+                session: "s".into(),
+            }),
+            filter: None,
+        };
+        drive(
+            path,
+            &asked(cell),
+            expected,
+            &measuring(cell),
+            context,
+            sources,
+        )
+    }
+
+    /// A record from a run of the lookup cell on a store made for it.
+    pub(in crate::paired) fn recorded(warm: bool, measuring: bool) -> Record {
+        static STORES: AtomicU32 = AtomicU32::new(0);
+        let store = STORES.fetch_add(1, Ordering::Relaxed);
+        let scratch = Scratch::new(&format!("record-{store}"));
+        let cell = with_lookups(warm);
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        if measuring {
+            let mut now = Duration::ZERO;
+            let mut clock = || {
+                now += Duration::from_nanos(1);
+                now
+            };
+            measure(&path, &cell, &expected, &mut clock).unwrap()
+        } else {
+            check(&path, &cell, &expected).unwrap()
+        }
+    }
+
+    fn unfiltered() -> Filter {
+        Filter {
+            installed: false,
+            launcher_sha256: None,
+        }
+    }
+
+    fn details<T: serde::de::DeserializeOwned>(record: &Record, kind: &str) -> Vec<T> {
+        let phases = record.phases.iter().filter(|phase| phase.kind == kind);
+        phases
+            .map(|phase| T::deserialize(&phase.details).unwrap())
+            .collect()
     }
 
     fn loaded(scratch: &Scratch, cell: &Cell) -> std::path::PathBuf {
@@ -575,33 +776,22 @@ pub(in crate::paired) mod tests {
 
         let path = loaded(&scratch, &cell);
         verify(&path, &cell.settings, &expected).unwrap();
-        let report = run(&path, &cell, &expected).unwrap();
-        let host = r#"host {"machine":"m","boot":"b","session":"s"}"#;
-        assert!(report.lines().any(|line| line == host), "{report}");
-        let ending: Vec<_> = report
-            .lines()
-            .skip_while(|line| !line.starts_with("phase"))
+        let record = check(&path, &cell, &expected).unwrap();
+        let applied: Vec<_> = details::<ApplyDetails>(&record, "apply")
+            .into_iter()
+            .map(|phase| (phase.write_path, phase.commits, phase.grouping))
             .collect();
-        let state = expected.after[1].at.state;
+        let grouping = |phase: usize| format!("{:016x}", expected.after[phase].grouping);
         assert_eq!(
-            ending,
+            applied,
             [
-                format!(
-                    "phase apply ordinary commits 8 grouping {:016x}",
-                    expected.after[0].grouping
-                ),
-                format!(
-                    "phase apply ingest commits 11 grouping {:016x}",
-                    expected.after[1].grouping
-                ),
-                format!(
-                    "state nodes 5 edges 40 rows {:016x} out {:016x} in {:016x} commits 11",
-                    state.rows, state.out_adjacency, state.in_degrees
-                ),
+                (WritePath::Ordinary, 8, grouping(0)),
+                (WritePath::Ingest, 11, grouping(1)),
             ]
         );
+        assert_eq!((record.base_commits, record.end), (5, expected.after[1].at));
         // It is no longer the base, and a second run is refused before it writes.
-        let refused = run(&path, &cell, &expected).unwrap_err().to_string();
+        let refused = check(&path, &cell, &expected).unwrap_err().to_string();
         assert!(refused.contains("not the base"), "{refused}");
         assert!(verify(&path, &cell.settings, &expected).is_err());
     }
@@ -626,16 +816,13 @@ pub(in crate::paired) mod tests {
         assert_eq!(expected.base.commits, 8);
         let path = loaded(&scratch, &cell);
         verify(&path, &cell.settings, &expected).unwrap();
-        let report = run(&path, &cell, &expected).unwrap();
-        assert!(
-            report.contains("\nphase apply ingest commits 12 "),
-            "{report}"
-        );
-        assert!(
-            report.contains("\nphase apply ordinary commits 17 "),
-            "{report}"
-        );
-        assert!(report.contains("\nstate nodes 5 edges 100 "), "{report}");
+        let record = check(&path, &cell, &expected).unwrap();
+        let applied: Vec<_> = details::<ApplyDetails>(&record, "apply")
+            .into_iter()
+            .map(|phase| phase.commits)
+            .collect();
+        assert_eq!(applied, [12, 17]);
+        assert_eq!((record.end.state.nodes, record.end.state.edges), (5, 100));
     }
 
     #[test]
@@ -657,7 +844,7 @@ pub(in crate::paired) mod tests {
         let path = loaded(&scratch, &cell);
         let mut wrong = expected(&cell);
         wrong.after[1].grouping ^= 1;
-        let refused = run(&path, &cell, &wrong).unwrap_err().to_string();
+        let refused = check(&path, &cell, &wrong).unwrap_err().to_string();
         assert!(refused.contains("grouped"), "{refused}");
     }
 
@@ -668,7 +855,7 @@ pub(in crate::paired) mod tests {
         let path = loaded(&scratch, &cell);
         let mut other = cell.clone();
         other.input.loaded = 10;
-        let refused = run(&path, &cell, &expected(&other))
+        let refused = check(&path, &cell, &expected(&other))
             .unwrap_err()
             .to_string();
         assert!(refused.contains("another input"), "{refused}");
@@ -676,7 +863,7 @@ pub(in crate::paired) mod tests {
         verify(&path, &cell.settings, &expected(&cell)).unwrap();
         let mut wrong = expected(&cell);
         wrong.after[1].at.state.rows ^= 1;
-        assert!(run(&path, &cell, &wrong).is_err());
+        assert!(check(&path, &cell, &wrong).is_err());
         // Another payload shape: the same counts and other rows.
         let mut other = cell.clone();
         other.input.payload = Payload::OneProperty;
@@ -705,13 +892,6 @@ pub(in crate::paired) mod tests {
         cell
     }
 
-    fn lines<'a>(report: &'a str, start: &str) -> Vec<&'a str> {
-        report
-            .lines()
-            .filter(|line| line.starts_with(start))
-            .collect()
-    }
-
     #[test]
     fn lookups_find_the_expected_answers_and_change_nothing() {
         let scratch = Scratch::new("lookups");
@@ -727,26 +907,17 @@ pub(in crate::paired) mod tests {
         assert_ne!(at(23, 7), at(40, 7));
         let path = loaded(&scratch, &cell);
         // The run ends by comparing the whole store, so the lookups and `maintain` changed nothing.
-        let report = run(&path, &cell, &expected).unwrap();
-        let line = |name: &str, seed: u64, answers: Answers| {
-            format!(
-                "phase lookup {name} seed {seed} count 12 distinct {} distribution uniform-nodes \
-                 edges {} digest {:016x}",
-                distinct_nodes(seed, 12, stream.nodes()),
-                answers.edges,
-                answers.digest
-            )
-        };
-        assert_eq!(
-            lines(&report, "phase lookup"),
-            [
-                line("post_burst", 7, expected.answers[0]),
-                line("post_burst", 8, expected.answers[1]),
-                line("after_compaction", 9, expected.answers[2]),
-                line("after_compaction", 10, expected.answers[3]),
-            ]
-        );
-        assert!(!report.contains("nanos"), "{report}");
+        let record = check(&path, &cell, &expected).unwrap();
+        let taken: Vec<_> = details::<TakenLookup>(&record, "lookup")
+            .into_iter()
+            .map(|taken| (taken.seed, taken.distinct, taken.edges, taken.digest))
+            .collect();
+        let answered = (7..).zip(&expected.answers).map(|(seed, answers)| {
+            let digest = format!("{:016x}", answers.found.digest);
+            (seed, answers.distinct, answers.found.edges, digest)
+        });
+        assert_eq!(taken, answered.collect::<Vec<_>>());
+        assert_eq!(record.phases.len(), cell.phases.len());
     }
 
     #[test]
@@ -762,41 +933,79 @@ pub(in crate::paired) mod tests {
         // The n-th reading is n later than the one before, so the k-th lookup takes 2k + 2: 4, 6
         // and so on up to 26.
         let (mut reading, mut calls) = (0, 0);
-        let sources = Sources {
-            clock: &mut || {
-                calls += 1;
-                reading += calls;
-                Duration::from_nanos(reading)
-            },
-            read: &|_| Err(io::ErrorKind::NotFound.into()),
+        let mut clock = || {
+            calls += 1;
+            reading += calls;
+            Duration::from_nanos(reading)
         };
-        let mode = measuring(&cell);
-        let report = drive(&path, &cell, &expected, &mode, None, sources).unwrap();
+        let record = measure(&path, &cell, &expected, &mut clock).unwrap();
         assert_eq!(calls, 2 + 2 * 12);
-        assert_eq!(lines(&report, "lookup_p99_nanos"), ["lookup_p99_nanos 26"]);
+        assert_eq!(
+            record.phases[1].figures[LOOKUP_FIGURE],
+            Figure::Measured { value: 26 }
+        );
+        assert_eq!(record.environment.kernel.as_deref(), Some("6.0"));
     }
 
     fn measuring(cell: &Cell) -> Mode {
-        let run = super::super::gate::Run {
-            scope: "test".into(),
-            cell: cell.clone(),
-            repetition: 0,
-            session: "s".into(),
-            binary_sha256: "0".repeat(64),
-        };
         let go = serde_json::json!({
             "scope": "test", "repetitions": 1,
-            "cells": [{"name": cell.name, "warm": cell.warm, "disk_waits": true,
-                "settings": {
-                    "store_cache_bytes": 33554432, "total_ceiling_bytes": 1073741824,
-                    "write_buffer_percent": 25, "log_flush_trigger_bytes": 536870912
-                },
-                "input": cell.input, "phases": cell.phases}],
+            "cells": [cell],
             "binary_sha256": {"arm": "0".repeat(64)},
             "expected_minutes": 1, "disk_bytes": 1, "stop_conditions": ["any"]
         });
-        let status = Ok("Seccomp: 0\n".into());
-        Mode::Measure(super::super::authorise(&go.to_string(), &run, "arm", status, None).unwrap())
+        let authorised = super::super::authorise(
+            &go.to_string(),
+            &asked(cell),
+            "arm",
+            &unfiltered(),
+            "m",
+            None,
+        );
+        Mode::Measure(authorised.unwrap())
+    }
+
+    type Read<'a> = &'a dyn Fn(&str) -> io::Result<String>;
+
+    #[test]
+    fn a_measuring_run_that_could_make_no_record_writes_nothing() {
+        let scratch = Scratch::new("unrecordable");
+        let cell = cell(false);
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        let (ours, other) = (ours(), "c".repeat(40));
+        let none = |_: &str| Err(io::ErrorKind::NotFound.into());
+        let no_kernel = |path: &str| match path {
+            "/proc/sys/kernel/osrelease" => Ok("\n".into()),
+            other => proc(other),
+        };
+        let no_residency = |path: &str| match path {
+            "/proc/sys/kernel/osrelease" => proc(path),
+            _ => none(path),
+        };
+        // A program built from another commit, a host that gives no kernel release at all or a
+        // blank one, and one that gives no residency figure.
+        let cases: [(&String, Read<'_>, &str); 4] = [
+            (&other, &proc, "arm's commit"),
+            (&ours, &none, "kernel release"),
+            (&ours, &no_kernel, "kernel release"),
+            (&ours, &no_residency, "figure"),
+        ];
+        for (commit, read, reason) in cases {
+            let sources = Sources {
+                clock: &mut || Duration::ZERO,
+                read,
+            };
+            let context = Context {
+                commit: Some(commit),
+                ..Context::default()
+            };
+            let mode = measuring(&cell);
+            let refused = drive(&path, &asked(&cell), &expected, &mode, context, sources);
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(reason), "{refused}");
+            verify(&path, &cell.settings, &expected).unwrap();
+        }
     }
 
     #[test]
@@ -806,23 +1015,30 @@ pub(in crate::paired) mod tests {
         let expected = expected(&cell);
         let path = loaded(&scratch, &cell);
         let mut calls = 0;
-        let sources = Sources {
-            clock: &mut || {
-                calls += 1;
-                Duration::from_nanos(calls)
-            },
-            read: &|_| Err(io::ErrorKind::NotFound.into()),
+        let mut clock = || {
+            calls += 1;
+            Duration::from_nanos(calls)
         };
-        let mode = measuring(&cell);
-        let report = drive(&path, &cell, &expected, &mode, None, sources).unwrap();
-        let taken = lines(&report, "phase lookup");
-        assert_eq!(taken[..2], ["phase lookup post_burst n/a warmed"; 2]);
-        assert!(taken[2].starts_with("phase lookup after_compaction seed 9 "));
-        assert_eq!(taken.len(), 4);
+        let record = measure(&path, &cell, &expected, &mut clock).unwrap();
+        let lookups: Vec<_> = record
+            .phases
+            .iter()
+            .filter(|phase| phase.kind == "lookup")
+            .map(|phase| {
+                let limit = phase.details["limit"].as_str();
+                (
+                    phase.details["skipped"].as_str(),
+                    limit,
+                    phase.figures.len(),
+                )
+            })
+            .collect();
+        let skipped = (Some("warmed"), None, 0);
+        let limited = (None, Some(WARMED_AFTER_COMPACTION), 1);
+        assert_eq!(lookups, [skipped, skipped, limited, limited]);
         // Two readings around the open and two for each lookup after compaction: none for the
         // lookups that were not taken.
         assert_eq!(calls, 2 + 2 * 2 * 12);
-        assert_eq!(lines(&report, "lookup_p99_nanos").len(), 2);
     }
 
     #[test]
@@ -831,8 +1047,8 @@ pub(in crate::paired) mod tests {
         let cell = with_lookups(false);
         let path = loaded(&scratch, &cell);
         let mut wrong = expected(&cell);
-        wrong.answers[2].digest ^= 1;
-        let refused = run(&path, &cell, &wrong).unwrap_err().to_string();
+        wrong.answers[2].found.digest ^= 1;
+        let refused = check(&path, &cell, &wrong).unwrap_err().to_string();
         assert!(refused.contains("expected answers"), "{refused}");
 
         let ingest = apply(WritePath::Ingest, 6, 40);

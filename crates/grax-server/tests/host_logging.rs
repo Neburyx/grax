@@ -202,6 +202,9 @@ fn lines(written: &Mutex<Vec<u8>>) -> Vec<String> {
 
 const RELEASED: &str = "event=database_close status=released";
 
+const FAILED_RESULT: &str =
+    "event=exit exit=shutdown_step_failed result=failed_steps release=released";
+
 fn failed_log(outcome: &str) -> String {
     format!("event=failed exit=shutdown_step_failed detail=log_close log={outcome}")
 }
@@ -257,8 +260,12 @@ fn a_log_writer_that_panics_writes_nothing_and_fails_the_run() {
             let (run, lines) = run_with_log_flush(&fixture, &[], Box::new(|| panic!("{SECRET}")));
             assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
             assert_eq!(
-                lines[lines.len() - 2..],
-                [RELEASED.to_owned(), failed_log("panicked")]
+                lines[lines.len() - 3..],
+                [
+                    RELEASED.to_owned(),
+                    failed_log("panicked"),
+                    FAILED_RESULT.to_owned()
+                ]
             );
             assert_eq!(EARLIER.load(Ordering::SeqCst), 0);
             fixture.assert_released();
@@ -281,8 +288,12 @@ fn a_log_writer_that_errors_fails_a_successful_run_and_keeps_a_failed_class() {
             if case == 0 {
                 assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
                 assert_eq!(
-                    lines[lines.len() - 2..],
-                    [RELEASED.to_owned(), failed_log("failed")]
+                    lines[lines.len() - 3..],
+                    [
+                        RELEASED.to_owned(),
+                        failed_log("failed"),
+                        FAILED_RESULT.to_owned()
+                    ]
                 );
                 // Said after the log was closed: not a required line.
                 let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();

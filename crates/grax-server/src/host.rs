@@ -8,6 +8,9 @@ mod open;
 mod open_tests;
 #[cfg(test)]
 mod panic_tests;
+mod report;
+#[cfg(test)]
+mod report_tests;
 mod running;
 mod serve;
 #[cfg(test)]
@@ -297,11 +300,13 @@ impl HostRun {
 ///
 /// A stop is asked for through [`HostInput::with_stop`] or by a signal; with neither, the run does
 /// not end. Where the service listens is said in a required line for each, `event=listening`, with
-/// the real port. A second request changes nothing and is said once. After the shutdown each of its
-/// steps and each listener's end are said on the error stream. An address that cannot be bound ends
-/// the run as a listener bind failure, and nothing stays bound. The shutdown waits for the requests
-/// of the listeners at most `shutdown.transport_join_ms`, and one still being served then ends the
-/// run as a failed shutdown step.
+/// the real port. A second request changes nothing and is said once. After the shutdown, and the
+/// late close where one ran, the error stream gets each step, each listener's and each log's end,
+/// each write the shutdown waited for with the id of its request, what became of the database and,
+/// last, `event=exit` with the class, the shutdown's result and the release. An address that cannot
+/// be bound ends the run as a listener bind failure, and nothing stays bound. The shutdown waits for
+/// the requests of the listeners at most `shutdown.transport_join_ms`, and one still being served
+/// then ends the run as a failed shutdown step.
 ///
 /// Once the database is open the process log is installed over the configured stream. The host then
 /// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream

@@ -27,14 +27,14 @@ const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 /// An interruption count no line rides out.
 const ALWAYS: u32 = u32::MAX;
 /// The lines of a clean run of an empty command line: the start, the identity, the database,
-/// fourteen settings, the digest, two addresses, nine shutdown steps, two listeners and the
-/// release.
-const CLEAN_LINES: usize = 32;
+/// fourteen settings, the digest, two addresses, nine shutdown steps, two listeners, two
+/// logs, the writes, the release and the result.
+const CLEAN_LINES: usize = 36;
 /// What stands for the id of a run in the lines kept here: one run's differs from another's.
 const ID: &str = "00000000000000000000000000000000";
 /// The lines before anything is served. The address lines, which end the start too, are followed by
 /// the shutdown's lines when they fail and have their own test in the host.
-const STARTUP_LINES: usize = CLEAN_LINES - 14;
+const STARTUP_LINES: usize = CLEAN_LINES - 18;
 /// What a run that acquired the database says after the report of its failure.
 const RELEASED: &str = "engine_identity=rocksdb event=database_close status=released\n";
 
@@ -610,9 +610,9 @@ fn a_startup_line_that_panics_ends_the_run_as_a_panic() {
 }
 
 #[test]
-fn a_release_line_that_cannot_be_written_leaves_the_run_clean() {
+fn a_last_line_that_cannot_be_written_leaves_the_run_clean() {
     in_children(
-        "a_release_line_that_cannot_be_written_leaves_the_run_clean",
+        "a_last_line_that_cannot_be_written_leaves_the_run_clean",
         14,
         |cases| {
             for fault in ERRORS.into_iter().chain(PANICS) {

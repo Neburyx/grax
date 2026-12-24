@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    logging, open, report_failure, serve, Diagnostics, ExitClass, Failure, HostRun, HostStop,
-    KeptService, Probes, StoppedService,
+    logging, open, report, report_failure, serve, Diagnostics, ExitClass, Failure, HostRun,
+    HostStop, KeptService, Probes, StoppedService,
 };
 use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::host_log::LogOutcome;
@@ -351,10 +351,7 @@ impl Stopped {
             Some(late) => late.close_detail(),
             None => close_detail(&report),
         };
-        let logs = late
-            .as_ref()
-            .and_then(LateClose::log_outcomes)
-            .or_else(|| report.log_outcomes());
+        let logs = report::log_outcomes(&report, late.as_ref());
         diagnostics.abandoned = log_unfinished(logs);
         // The shutdown stopped before the step that closes the database.
         let not_run = late.is_none()
@@ -366,17 +363,9 @@ impl Stopped {
             line.push_str(" close=not_run");
         }
         // Notices: the class is decided by what happened, not by whether it can be said.
-        for &(step, outcome) in report.step_outcomes() {
-            let outcome = open::variant(&outcome);
-            let _ = diagnostics.write(format_args!(
-                "event=shutdown_step step={step:?} outcome={outcome}"
-            ));
-        }
-        for (protocol, ended) in listeners.bound() {
-            let ended = outcome_name(ended);
-            let _ = diagnostics.write(format_args!(
-                "event=listener protocol={protocol} outcome={ended}"
-            ));
+        let bound: Vec<_> = listeners.bound().collect();
+        for said in report::lines(&report, late.as_ref(), &bound) {
+            let _ = diagnostics.write(format_args!("{said}"));
         }
         let _ = diagnostics.write(format_args!("{line}"));
 
@@ -401,7 +390,8 @@ impl Stopped {
         } else if late.is_some() {
             Some(("unfinished_work", "late_close=ran".to_owned()))
         } else if let Some((protocol, ended)) = unstopped {
-            let fields = format!("protocol={protocol} outcome={}", outcome_name(ended));
+            let ended = report::outcome_name(ended);
+            let fields = format!("protocol={protocol} outcome={ended}");
             Some(("listener", fields))
         } else if report.status() != ShutdownStatus::Stopped {
             let step = report
@@ -423,6 +413,9 @@ impl Stopped {
             ),
             (None, None) => ExitClass::Clean,
         };
+        let result = report::result(&report, late.as_ref(), &bound);
+        let exit = report::exit_line(run.exit_class, result, status);
+        let _ = diagnostics.write(format_args!("{exit}"));
         run.close_status = Some(status);
         run.close_detail = detail;
         run.retained = service.take_retained_database();
@@ -436,10 +429,6 @@ impl Stopped {
             kept,
         }));
     }
-}
-
-fn outcome_name(ended: Option<ListenerOutcome>) -> String {
-    ended.map_or_else(|| "unknown".to_owned(), |ended| format!("{ended:?}"))
 }
 
 /// Why the release step left the database open, if it said.

@@ -124,7 +124,16 @@ fn clean_run() {
     assert_eq!(logs.service, LogOutcome::Completed);
     assert!(released(run.close_status()));
     assert!(run.late_close().is_none());
-    ends_with(&lines, &["event=database_close status=released"]);
+    ends_with(
+        &lines,
+        &[
+            "event=log_close log=service outcome=Completed",
+            "event=log_close log=host outcome=Completed",
+            "event=writes recorded=0 unpublished=0",
+            "event=database_close status=released",
+            "event=exit exit=clean result=clean release=released",
+        ],
+    );
     assert_holds(&fixture, 2);
 }
 
@@ -175,6 +184,7 @@ fn refused_release() {
         &[
             "event=database_close status=refused close=FacadeHeld",
             "event=failed exit=shutdown_step_failed detail=database_close close=FacadeHeld",
+            "event=exit exit=shutdown_step_failed result=failed_steps release=refused",
         ],
     );
     let Some(RetainedDatabase::Facade(retained)) = run.take_retained_database() else {
@@ -242,6 +252,10 @@ fn panic_while_serving() {
     assert!(at("event=waiting detail=shutdown") < at("event=database_close"));
     let said = lines.iter().filter(|line| line.starts_with("event=failed"));
     assert_eq!(said.count(), 1, "{lines:?}");
+    ends_with(
+        &lines,
+        &["event=exit exit=task_panicked result=failed_steps release=released"],
+    );
     assert_holds(&fixture, 1);
 }
 
@@ -273,9 +287,10 @@ fn unfinished_work() {
     ends_with(
         &lines,
         &[
-            "event=listener protocol=grpc outcome=Stopped",
+            "event=writes recorded=0 unpublished=0",
             "event=database_close status=released",
             "event=failed exit=shutdown_step_failed detail=unfinished_work late_close=ran",
+            "event=exit exit=shutdown_step_failed result=failed_steps release=released",
         ],
     );
     assert_holds(&fixture, 1);
@@ -349,11 +364,16 @@ fn twice_panicked() {
     assert_eq!(report.log_outcomes(), None);
     assert!(run.late_close().is_none());
     assert_eq!(run.close_status(), Some(ReleaseStatus::NotCompleted));
+    for log in ["service", "host"] {
+        let unknown = format!("event=log_close log={log} outcome=unknown");
+        assert!(lines.contains(&unknown), "{lines:?}");
+    }
     ends_with(
         &lines,
         &[
             "event=database_close status=not_completed close=not_run",
             "event=failed exit=shutdown_step_failed detail=database_close close=not_run",
+            "event=exit exit=shutdown_step_failed result=failed_steps release=not_completed",
         ],
     );
     // The log is not closed, and neither line was sent its way.
@@ -361,7 +381,9 @@ fn twice_panicked() {
     assert!(
         !logged
             .iter()
-            .any(|line| line.contains("database_close") || line.contains("event=failed")),
+            .any(|line| ["database_close", "event=failed", "event=exit"]
+                .iter()
+                .any(|event| line.contains(event))),
         "{logged:?}"
     );
     // The run still holds the service, and with it the database.

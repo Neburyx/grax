@@ -137,8 +137,11 @@ fn taken() {
             .to_owned()
     ));
     assert_eq!(
-        lines.last().unwrap(),
-        "event=database_close status=released"
+        lines[lines.len() - 2..],
+        [
+            "event=database_close status=released",
+            "event=exit exit=listener_bind_failure result=clean release=released",
+        ]
     );
 }
 
@@ -168,8 +171,11 @@ fn partial() {
     let http = lines.iter().find_map(|line| line.strip_prefix(start));
     assert_unbound(&[http.expect("HTTP was bound").parse().unwrap()]);
     assert_eq!(
-        lines.last().unwrap(),
-        "event=database_close status=released"
+        lines[lines.len() - 2..],
+        [
+            "event=database_close status=released",
+            "event=exit exit=listener_bind_failure result=clean release=released",
+        ]
     );
 }
 
@@ -198,8 +204,11 @@ fn panic_after_refusal() {
     assert_eq!(starting("event=waiting "), 1, "it did not panic: {lines:?}");
     assert_eq!(starting("event=shutdown_step "), 9, "{lines:?}");
     assert_eq!(
-        lines.last().unwrap(),
-        "event=database_close status=released"
+        lines[lines.len() - 2..],
+        [
+            "event=database_close status=released",
+            "event=exit exit=listener_bind_failure result=clean release=released",
+        ]
     );
 }
 
@@ -221,9 +230,13 @@ fn grpc_outlasts() {
     let run = run.join().unwrap();
     assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
     assert_eq!(run.grpc_outcome(), Some(ListenerOutcome::TimedOut));
+    let lines = error.lines();
     assert_eq!(
-        error.lines().last().unwrap(),
-        "event=failed exit=shutdown_step_failed detail=listener protocol=grpc outcome=TimedOut"
+        lines[lines.len() - 2..],
+        [
+            "event=failed exit=shutdown_step_failed detail=listener protocol=grpc outcome=TimedOut",
+            "event=exit exit=shutdown_step_failed result=failed_steps release=released",
+        ]
     );
 }
 
@@ -262,8 +275,11 @@ fn outlasts() {
         .filter(|line| line.starts_with("event=shutdown_step "));
     assert_eq!(steps.count(), 9, "{lines:?}");
     assert_eq!(
-        lines.last().unwrap(),
-        "event=failed exit=shutdown_step_failed detail=listener protocol=http outcome=TimedOut"
+        lines[lines.len() - 2..],
+        [
+            "event=failed exit=shutdown_step_failed detail=listener protocol=http outcome=TimedOut",
+            "event=exit exit=shutdown_step_failed result=failed_steps release=released",
+        ]
     );
 }
 
@@ -386,8 +402,11 @@ fn refused_line(name: &str, refused: &'static str) -> (HostRun, Vec<String>) {
     assert_eq!(run.exit_class(), ExitClass::ServiceRefused, "{lines:?}");
     assert_eq!(run.http_outcome(), Some(ListenerOutcome::Stopped));
     assert_eq!(
-        lines.last().unwrap(),
-        "event=database_close status=released"
+        lines[lines.len() - 2..],
+        [
+            "event=database_close status=released",
+            "event=exit exit=service_refused result=clean release=released",
+        ]
     );
     (run, lines)
 }

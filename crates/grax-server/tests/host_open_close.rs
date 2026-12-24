@@ -132,8 +132,11 @@ fn assert_run(text: &str, state: &str) {
         format!("engine_identity=rocksdb database={state}")
     );
     assert_eq!(
-        *lines.last().unwrap(),
-        "engine_identity=rocksdb event=database_close status=released",
+        lines[lines.len() - 2..],
+        [
+            "engine_identity=rocksdb event=database_close status=released",
+            "engine_identity=rocksdb event=exit exit=clean result=clean release=released",
+        ],
         "{text}"
     );
 }

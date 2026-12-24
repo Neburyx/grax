@@ -210,5 +210,4 @@ fn outdated(observation: &Observation) -> Observation {
 }
 
 #[cfg(test)]
-#[path = "hold_tests.rs"]
 mod tests;

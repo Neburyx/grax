@@ -587,9 +587,7 @@ impl LogKey {
 }
 
 #[cfg(test)]
-#[path = "poller_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "shutdown_tests.rs"]
 mod shutdown_tests;

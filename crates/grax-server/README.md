@@ -3,9 +3,10 @@
 `grax-server` runs the P5 HTTP and gRPC surfaces over the in-process [`grax`](../grax/README.md)
 facade. One `Arc<ExecutionService>` is shared by both transports; every read runs on a
 semaphore-bounded `spawn_blocking` executor, and every write runs on one dedicated writer thread
-(a single writer lane over a bounded FIFO submission queue). `grax-server` owns no runtime of its
-own — `serve_http`/`serve_grpc` drive their listeners on the **caller's** current-thread `tokio`
-runtime, and the read executor uses `spawn_blocking` on that same runtime.
+(a single writer lane over a bounded FIFO submission queue). The service and its listeners own no
+runtime: `serve_http`/`serve_grpc` drive their listeners on the **caller's** current-thread `tokio`
+runtime, and the read executor uses `spawn_blocking` on that same runtime. Only the host entry,
+`run_host`, builds one.
 
 See [the wire format specification](../../spec/wire-format.md) for the normative JSON/protobuf
 contract both transports speak, including the transport-neutral consumer seam and the logical
@@ -42,7 +43,8 @@ close_time_limit_ms = 30000
 
 It exits with `0` when the configuration is valid and the database was opened or created and
 released, and with `2` when the configuration is refused. The gRPC address and the `shutdown.*`
-settings other than `shutdown.log_join_ms` are so far only validated and reported. A database path that
+settings other than `shutdown.log_join_ms` and `shutdown.runtime_teardown_ms` are so far only
+validated and reported. A database path that
 holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
 source data, as there is no migration tool.
 
@@ -68,7 +70,9 @@ output. A log that cannot be installed exits with `4`; a process takes one. The 
 that would otherwise succeed exits with `7` if its log did not close cleanly and in time.
 Diagnostics name keys, error kinds, what was detected of a refused database and, for a panic, the
 code location, never your configuration values or paths,
-stored data or panic messages. The same entry point is available as `grax_server::run_host`; its
+stored data or panic messages. The same entry point is available as `grax_server::run_host`. It
+builds a runtime of its own, so do not call it from inside one, and ends that runtime before it
+closes, waiting at most `shutdown.runtime_teardown_ms` for work still running on its threads. Its
 first call installs the process panic hook the server uses, which keeps the message of a panic it
 contains off standard error. Once the hook is installed, by this
 entry or by starting a service, a panic on a thread whose name starts with `grax-` (reserved for

@@ -22,6 +22,9 @@ use crate::coverage_diff::test_only::{cfg_requires_test, is_test_only};
 /// The prefix of every thread name the hook knows as Grax's.
 const PREFIX: &str = "grax-";
 
+/// The one file that may build a runtime, and only once, naming its threads.
+const HOST_RUNTIME: &str = "crates/grax-server/src/host/serve.rs";
+
 /// Crates that are not scanned: `(name, why)`.
 const EXEMPT: [(&str, &str); 2] = [
     ("grax-cli", "another program, which never installs the hook"),
@@ -60,6 +63,8 @@ pub struct Scan {
     pub violations: Vec<Violation>,
     /// The literal names given to threads.
     pub names: BTreeSet<String>,
+    /// Whether the one runtime that is allowed has been seen.
+    runtime: bool,
 }
 
 /// The violations of one file, its test-only items left out.
@@ -169,7 +174,7 @@ fn inspect(path: &str, file: &syn::File, scan: &mut Scan) {
 struct Inspector<'a> {
     path: &'a str,
     scan: &'a mut Scan,
-    /// The `thread::Builder::new` paths at the root of a chain that names its thread.
+    /// The builder paths at the root of a chain that names its threads.
     named: HashSet<*const syn::Path>,
 }
 
@@ -285,6 +290,13 @@ impl<'ast> Visit<'ast> for Inspector<'_> {
                 self.scan.names.insert(name);
             }
         }
+        if call.method == "build" && self.path == HOST_RUNTIME && !self.scan.runtime {
+            if let Some((builder, name)) = runtime_builder(&call.receiver) {
+                self.named.insert(builder);
+                self.scan.names.insert(name);
+                self.scan.runtime = true;
+            }
+        }
         visit::visit_expr_method_call(self, call);
     }
 
@@ -299,7 +311,10 @@ impl<'ast> Visit<'ast> for Inspector<'_> {
             Some(("Runtime", "new")) => self.fail("a runtime"),
             _ => {}
         }
-        if pairs.contains(&("runtime", "Builder")) || pairs.contains(&("runtime", "Runtime")) {
+        if (pairs.contains(&("runtime", "Builder"))
+            && !self.named.contains(&std::ptr::from_ref(path)))
+            || pairs.contains(&("runtime", "Runtime"))
+        {
             self.fail("a runtime");
         }
         if pairs.contains(&("thread", "Builder")) && !self.named.contains(&std::ptr::from_ref(path))
@@ -357,6 +372,36 @@ fn named_builder(mut expr: &Expr) -> Option<(*const syn::Path, String)> {
     }
 }
 
+/// The path and the thread name of a chain that starts at
+/// `tokio::runtime::Builder::new_current_thread`, if the name in effect is a literal with the prefix.
+fn runtime_builder(mut expr: &Expr) -> Option<(*const syn::Path, String)> {
+    let mut name = None;
+    loop {
+        match expr {
+            Expr::MethodCall(call) => {
+                if call.method == "thread_name_fn" {
+                    return None;
+                }
+                if call.method == "thread_name" && name.is_none() {
+                    name = Some(call.args.first().and_then(literal));
+                }
+                expr = &call.receiver;
+            }
+            Expr::Call(call) => {
+                let Expr::Path(function) = call.func.as_ref() else {
+                    return None;
+                };
+                let name = name??;
+                return (segments(&function.path)
+                    == ["tokio", "runtime", "Builder", "new_current_thread"]
+                    && name.starts_with(PREFIX))
+                .then(|| (std::ptr::from_ref(&function.path), name));
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// A string literal, as it is or made owned.
 fn literal(expr: &Expr) -> Option<String> {
     match expr {
@@ -402,6 +447,31 @@ mod tests {
     }
 
     #[test]
+    fn a_runtime_is_built_only_in_the_host_s_file_once_and_with_named_threads() {
+        const GOOD: &str = "tokio::runtime::Builder::new_current_thread()\
+            .thread_name(\"grax-a\").enable_time().build()";
+        let built = |path: &str, chains: &[&str]| {
+            let source = format!("fn f() {{ {}; }}", chains.join("; "));
+            check_source(path, &syn::parse_file(&source).expect("parses"))
+                .into_iter()
+                .map(|violation| violation.rule)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(built(HOST_RUNTIME, &[GOOD]), Vec::<&str>::new());
+        assert_eq!(built("planted.rs", &[GOOD]), ["a runtime"]);
+        assert_eq!(built(HOST_RUNTIME, &[GOOD, GOOD]), ["a runtime"]);
+        for chain in [
+            GOOD.replace(".thread_name(\"grax-a\")", ""),
+            GOOD.replace("\"grax-a\"", "\"worker\""),
+            GOOD.replace("\"grax-a\"", "NAME"),
+            GOOD.replace(".enable_time()", ".thread_name_fn(next)"),
+            GOOD.replace("new_current_thread", "new_multi_thread"),
+        ] {
+            assert_eq!(built(HOST_RUNTIME, &[&chain]), ["a runtime"], "{chain}");
+        }
+    }
+
+    #[test]
     fn the_tree_starts_only_covered_threads() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let scan = scan(&root).expect("the tree is read");
@@ -411,6 +481,7 @@ mod tests {
             names,
             [
                 "grax-bounded-log-writer",
+                "grax-host-worker",
                 "grax-index-scheduler",
                 "grax-log-closer",
                 "grax-log-writer",

@@ -6,6 +6,9 @@ mod logging;
 mod open;
 #[cfg(test)]
 mod open_tests;
+mod serve;
+#[cfg(test)]
+mod serve_tests;
 #[cfg(unix)]
 mod signals;
 mod stop;
@@ -80,6 +83,9 @@ struct Probes {
     /// Runs inside the boundary around the close, on the limits the close is then given.
     #[cfg(test)]
     close: Option<CloseProbe>,
+    /// Runs as the host's own future, on its runtime.
+    #[cfg(test)]
+    serving: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     /// Stands in for the registration of the signals, which then fails with this.
     #[cfg(all(test, unix))]
     refused_signals: Option<ErrorKind>,
@@ -244,6 +250,10 @@ impl HostRun {
 /// The first call installs the process panic hook the server uses. A hook installed later replaces
 /// it: later runs then lose its protection and report a contained panic's location as unknown.
 ///
+/// The run builds a runtime of its own, so it is not to be called from inside one. It ends that
+/// runtime before it closes anything, waiting at most `shutdown.runtime_teardown_ms` for work still
+/// running on its threads.
+///
 /// Once installed, a panic on a thread whose name starts with `grax-` (a reserved prefix), or on
 /// the calling thread during this call, writes only the thread and the source location to standard
 /// error and does not reach a hook installed earlier; a panic the server contains writes nothing
@@ -307,11 +317,27 @@ pub fn run_host(input: HostInput) -> HostRun {
         diagnostics.required = Some(logging::RequiredLines::new(&plan, &output)?);
         diagnostics.startup_required_line("event=identity")?;
         diagnostics.startup_line(format_args!("database={state}"))?;
-        report(&mut diagnostics, &plan)
+        report(&mut diagnostics, &plan)?;
+        Ok((
+            plan.server_config().max_read_concurrency,
+            plan.shutdown_limits().runtime_teardown(),
+        ))
     })
     .unwrap_or_else(|location| Err(Failure::panicked(location)));
 
-    let (exit_class, release) = match started {
+    // Outside the guard above, under which a panic in a task of the runtime would not be reported.
+    let served = started.and_then(|(read_slots, teardown)| {
+        #[cfg(test)]
+        let work = probes.serving.take();
+        serve::run(read_slots, teardown, async move {
+            #[cfg(test)]
+            if let Some(work) = work {
+                work.await;
+            }
+        })
+    });
+
+    let (exit_class, release) = match served {
         Ok(()) => {
             let (closed, release) = wind_down(&mut holder, log, &mut diagnostics, &mut probes);
             let failure = release
@@ -425,6 +451,11 @@ fn report_failure(diagnostics: &mut Diagnostics, failure: Failure) -> ExitClass 
 /// Run `work` and contain a panic in it, returning where it happened and nothing else of it.
 fn contained<T>(work: impl FnOnce() -> T) -> Result<T, Option<String>> {
     let _guard = ExecutionUnitPanicGuard::new();
+    caught(work)
+}
+
+/// As [`contained`], but the panic hook reports the panic unless something inside `work` guards it.
+fn caught<T>(work: impl FnOnce() -> T) -> Result<T, Option<String>> {
     // The hook leaves the location in a per-thread place. It is emptied on the way in and on the way
     // out, so that a panic that bypasses the hook is never given an earlier one's location.
     let _ = take_stashed_location();

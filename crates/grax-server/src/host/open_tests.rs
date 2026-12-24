@@ -53,13 +53,13 @@ impl Drop for Cases {
     }
 }
 
-struct Fixture {
-    root: PathBuf,
+pub(super) struct Fixture {
+    pub(super) root: PathBuf,
     cleanup: TemporaryCleanupAuthority,
 }
 
 impl Fixture {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         let cleanup = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve(&format!("host-release-{label}")).unwrap(),
         );
@@ -82,7 +82,7 @@ impl Drop for Fixture {
 }
 
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Captured {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -97,7 +97,7 @@ impl Write for Captured {
 
 impl Captured {
     /// The lines written so far, without the prefix they all carry.
-    fn lines(&self) -> Vec<String> {
+    pub(super) fn lines(&self) -> Vec<String> {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -114,7 +114,7 @@ impl Captured {
     }
 }
 
-fn input(directory: &Path, arguments: &[&str], error: &Captured) -> HostInput {
+pub(super) fn input(directory: &Path, arguments: &[&str], error: &Captured) -> HostInput {
     HostInput::new(
         arguments.iter().map(Into::into).collect(),
         Vec::new(),
@@ -128,11 +128,17 @@ fn input(directory: &Path, arguments: &[&str], error: &Captured) -> HostInput {
 /// panic hook. `test` is the calling test's name in this module. The parent gets what the child
 /// wrote, the secret of no panic in it.
 fn in_child(test: &str, body: fn()) -> Option<String> {
+    in_module_child("open_tests", test, body)
+}
+
+/// [`in_child`] for a test of another module of the host.
+pub(super) fn in_module_child(module: &str, test: &str, body: fn()) -> Option<String> {
     if std::env::var_os(CHILD).is_some() {
         body();
         return None;
     }
-    Some(child(test, 0, Instant::now() + TEST_BOUND))
+    let test = format!("{module}::{test}");
+    Some(child(&test, 0, Instant::now() + TEST_BOUND))
 }
 
 /// Run `body` in `count` such children, each taking one of the cases, so that no process opens a
@@ -149,17 +155,14 @@ fn in_children(test: &str, count: usize, body: fn(&mut Cases)) -> Option<String>
         return None;
     }
     let bound = Instant::now() + TEST_BOUND;
-    Some((0..count).map(|case| child(test, case, bound)).collect())
+    let test = format!("open_tests::{test}");
+    Some((0..count).map(|case| child(&test, case, bound)).collect())
 }
 
 /// One child, killed at its own bound or at the whole test's.
 fn child(test: &str, case: usize, test_bound: Instant) -> String {
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("host::open_tests::{test}"),
-            "--nocapture",
-        ])
+        .args(["--exact", &format!("host::{test}"), "--nocapture"])
         .env(CHILD, "1")
         .env(CASE, case.to_string())
         .env("RUST_BACKTRACE", "0")

@@ -81,11 +81,12 @@ enum Failing {
     HttpTaken,
     GrpcTaken,
     GrpcAddressLine,
+    ReportLine,
     BeforeHandover,
     WhileServing,
 }
 
-const FAILING: [Failing; 12] = [
+const FAILING: [Failing; 13] = [
     Failing::FacadeRefused,
     Failing::PanicBeforeFacade,
     Failing::LogInstalled,
@@ -96,6 +97,7 @@ const FAILING: [Failing; 12] = [
     Failing::HttpTaken,
     Failing::GrpcTaken,
     Failing::GrpcAddressLine,
+    Failing::ReportLine,
     Failing::BeforeHandover,
     Failing::WhileServing,
 ];
@@ -161,6 +163,7 @@ fn failed_start(failing: Failing, existing: bool) {
             input.arguments[grpc] = format!("server.grpc_listen={address}").into();
         }
         Failing::GrpcAddressLine => refuse(&mut input, &error, "protocol=grpc address="),
+        Failing::ReportLine => refuse(&mut input, &error, "event=startup_report"),
         Failing::BeforeHandover => {
             input.probes.before_handover = Some(Box::new(|| panic!("injected")));
         }
@@ -191,7 +194,9 @@ fn failed_start(failing: Failing, existing: bool) {
             let detail = "listener protocol=grpc error=AddrInUse";
             (bind, detail, (stopped, None))
         }
-        Failing::GrpcAddressLine => (refused, "logging error=BrokenPipe", (stopped, stopped)),
+        Failing::GrpcAddressLine | Failing::ReportLine => {
+            (refused, "logging error=BrokenPipe", (stopped, stopped))
+        }
         Failing::BeforeHandover => (panicked, "serving location=", none),
         // The runtime ends with the listeners' tasks still on it.
         Failing::WhileServing => (panicked, "serving location=", (cancelled, cancelled)),
@@ -204,6 +209,9 @@ fn failed_start(failing: Failing, existing: bool) {
         // The host's own log fitted.
         assert_eq!(said(&lines, "event=identity"), 1, "{context}: {lines:?}");
     }
+    // A start that failed before the report has none; the run that serves wrote it.
+    let served = matches!(failing, Failing::WhileServing);
+    assert_eq!(reported(&lines), served, "{context}: {lines:?}");
     let outcomes = (run.http_outcome(), run.grpc_outcome());
     assert_eq!(outcomes, ended, "{context}: {lines:?}");
     assert!(released(&run), "{context}: {lines:?}");
@@ -211,6 +219,12 @@ fn failed_start(failing: Failing, existing: bool) {
     drop(claim.lock().unwrap().take());
     drop(filled.lock().unwrap().take());
     assert_free(&fixture.database());
+}
+
+fn reported(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .any(|line| line.contains("event=startup_report "))
 }
 
 fn name(class: ExitClass) -> &'static str {
@@ -323,6 +337,8 @@ fn stopped_start(at: At, existing: bool) {
     let grpc = at == At::AfterGrpc;
     assert_eq!(listening(&lines, "http"), http, "{context}");
     assert_eq!(listening(&lines, "grpc"), grpc, "{context}");
+    // Only a start that bound both addresses is reported.
+    assert_eq!(reported(&lines), grpc, "{context}");
     let stopped = |bound: bool| bound.then_some(ListenerOutcome::Stopped);
     assert_eq!(run.http_outcome(), stopped(http), "{context}");
     assert_eq!(run.grpc_outcome(), stopped(grpc), "{context}");

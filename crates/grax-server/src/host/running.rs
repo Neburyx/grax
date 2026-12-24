@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    logging, open, report, report_failure, serve, stopped_in_start, Diagnostics, ExitClass,
-    Failure, HostRun, HostStop, KeptService, Probes, StoppedService,
+    logging, open, report, report_failure, serve, startup, stopped_in_start, Diagnostics,
+    ExitClass, Failure, HostRun, HostStop, KeptService, Probes, StoppedService,
 };
 use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::host_log::LogOutcome;
@@ -73,6 +73,7 @@ impl Listeners {
 #[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
 pub(super) fn serve(
     plan: &ValidatedBootstrapPlan,
+    state: &'static str,
     stop_request: &HostStop,
     holder: &mut open::Holder,
     log: &mut Option<logging::Logging>,
@@ -92,6 +93,8 @@ pub(super) fn serve(
         }
         let started = start(plan, holder)?;
         let started = service.insert(started);
+        let open = holder.open_report.take();
+        let database = startup::Database { state, open };
         holder.let_go();
         #[cfg(test)]
         if let Some(probe) = probes.before_handover.take() {
@@ -101,7 +104,16 @@ pub(super) fn serve(
         let listening = if stopped_in_start(stop_request, diagnostics) {
             Ok(())
         } else {
-            listen(plan, started, stop_request, &mut listeners, diagnostics).await
+            let listeners = &mut listeners;
+            listen(
+                plan,
+                &database,
+                started,
+                stop_request,
+                listeners,
+                diagnostics,
+            )
+            .await
         };
         #[cfg(test)]
         if probes.stop_when_served && listening.is_ok() {
@@ -174,10 +186,12 @@ pub(super) fn serve(
     }))
 }
 
-/// Bind the listeners, HTTP first, and say where each listens. Each is served whenever the host
-/// waits. One that was bound before a failure or a stop is stopped by the shutdown.
+/// Bind the listeners, HTTP first, say where each listens and then write the startup report. Each
+/// is served whenever the host waits. One that was bound before a failure or a stop is stopped by
+/// the shutdown.
 async fn listen(
     plan: &ValidatedBootstrapPlan,
+    database: &startup::Database,
     service: &Arc<ExecutionService>,
     stop: &HostStop,
     listeners: &mut Listeners,
@@ -188,6 +202,7 @@ async fn listen(
         ListenerError::Io(error) => refused("http", format_args!("{:?}", error.kind())),
         ListenerError::InvalidConfiguration => refused("http", "InvalidConfiguration"),
     })?;
+    let http = listener.bound_addr();
     say_listening("http", &mut listeners.http, listener, diagnostics)?;
     if stopped_in_start(stop, diagnostics) {
         return Ok(());
@@ -198,7 +213,9 @@ async fn listen(
         GrpcListenerError::InvalidConfiguration => refused("grpc", "InvalidConfiguration"),
         GrpcListenerError::Transport(_) => refused("grpc", "Transport"),
     })?;
-    say_listening("grpc", &mut listeners.grpc, listener, diagnostics)
+    let grpc = listener.bound_addr();
+    say_listening("grpc", &mut listeners.grpc, listener, diagnostics)?;
+    diagnostics.startup_required_line(&startup::line(database, plan, http, grpc))
 }
 
 fn refused(protocol: &str, error: impl fmt::Display) -> Failure {

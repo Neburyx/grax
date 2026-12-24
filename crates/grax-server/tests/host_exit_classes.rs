@@ -190,6 +190,9 @@ impl Outcome {
                     if line.contains(r#""event":"listening""#) {
                         return "event=listening in json";
                     }
+                    if line.contains(r#""event":"startup_report""#) {
+                        return "event=startup_report in json";
+                    }
                     assert!(line.ends_with(r#"","event":"identity"}"#), "{line}");
                     return "event=identity";
                 }
@@ -271,7 +274,8 @@ fn host_as_given(
     // Only a log on standard output puts anything there: the identity, said on both streams.
     let shown = output.text();
     let identity = |line: &str| {
-        let required = line.contains("event=identity") || line.contains("listening");
+        let said = ["event=identity", "listening", "startup_report"];
+        let required = said.iter().any(|said| line.contains(said));
         required && error.text().contains(line)
     };
     assert!(shown.lines().all(identity), "{shown}");
@@ -335,10 +339,11 @@ fn startup_and_close(outcome: &Outcome) -> Vec<&str> {
         "event=log_close ",
         "event=writes ",
         "event=exit ",
+        "event=startup_report ",
     ];
     let all = lines.len();
     lines.retain(|line| !serving.iter().any(|said| line.starts_with(said)));
-    assert_eq!(all - lines.len(), 17, "{}", outcome.error);
+    assert_eq!(all - lines.len(), 18, "{}", outcome.error);
     lines
 }
 
@@ -702,7 +707,7 @@ fn accepted_values_never_appear() {
     assert_eq!(outcome.source_of("storage.close_time_limit_ms"), "file");
 
     // The digest is hexadecimal and may hold any run of digits; nothing else is left out.
-    let digest = outcome.error.rsplit_once("digest=").unwrap().1;
+    let digest = outcome.error.rsplit_once("schema=1 digest=").unwrap().1;
     let digest = digest.split_once('\n').unwrap().0;
     assert_eq!(digest.len(), 16);
     let shown = outcome.error.replace(digest, "");

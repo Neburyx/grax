@@ -24,9 +24,7 @@ const SETTLEMENT_PAUSE: Duration = Duration::from_secs(1);
 pub(super) struct Holder {
     /// The storage handle until the facade is built over it, then the facade.
     database: Option<(RetainedDatabase, CloseLimits)>,
-    /// What the open reported; `None` for a database this run created. It is for the startup
-    /// report, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// What the open reported, for the startup report; `None` for a database this run created.
     pub(super) open_report: Option<OpenReport>,
 }
 

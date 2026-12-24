@@ -342,7 +342,7 @@ fn a_blocked_log_writer_times_out_and_the_run_returns() {
             );
             // The writer is still inside the stream: the lines after the close are dropped.
             assert!(
-                lines.last().unwrap().starts_with("event=listening "),
+                lines.last().unwrap().starts_with("event=startup_report "),
                 "{lines:?}"
             );
             fixture.assert_released();
@@ -365,7 +365,7 @@ fn a_log_to_standard_output_uses_the_output_stream() {
         assert_eq!(on_output.load(Ordering::SeqCst), 1);
         assert_eq!(on_error.load(Ordering::SeqCst), 0);
         let logged = lines(&written);
-        assert_eq!(logged.len(), 3, "{logged:?}");
+        assert_eq!(logged.len(), 4, "{logged:?}");
         assert_eq!(logged[0], "event=identity");
         assert!(logged[1].starts_with("event=listening "), "{logged:?}");
     });
@@ -410,7 +410,8 @@ fn the_identity_reaches_the_log_and_standard_error_whatever_the_filter() {
             let (output, error) = (text(&on_output), text(&on_error));
             let identity: Vec<_> = error
                 .lines()
-                .filter(|line| line.contains("run_id") && !line.contains("listening"))
+                .filter(|line| line.contains("run_id"))
+                .filter(|line| !line.contains("listening") && !line.contains("startup_report"))
                 .collect();
             assert_eq!(identity.len(), 1, "{error}");
             let id = run_id(identity[0]);
@@ -424,7 +425,7 @@ fn the_identity_reaches_the_log_and_standard_error_whatever_the_filter() {
             assert_eq!(error.lines().nth(1), Some(expected.as_str()), "{error}");
             if destination == "stdout" {
                 let logged: Vec<_> = output.lines().collect();
-                assert_eq!(logged.len(), 3, "{output}");
+                assert_eq!(logged.len(), 4, "{output}");
                 assert_eq!(logged[0], expected);
                 assert!(logged[1].contains("listening"), "{output}");
             } else {

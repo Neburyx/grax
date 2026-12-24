@@ -23,6 +23,7 @@ mod serving_tests;
 mod signals;
 #[cfg(test)]
 mod start_tests;
+mod startup;
 mod stop;
 #[cfg(test)]
 mod tests;
@@ -309,8 +310,10 @@ impl HostRun {
 /// after it is, after the log is installed, after the service has started and after each address is
 /// bound; a call under way is not interrupted. Where it is seen before both addresses are bound,
 /// `event=stopping phase=startup` says so. Where the service listens is said in a required line for
-/// each, `event=listening`, with the real port. A second request changes nothing, and the shutdown
-/// of a service says so once. After the shutdown, and the
+/// each, `event=listening`, with the real port. Once both are bound, one more required line,
+/// `event=startup_report`, says whether the database was created or opened, the configuration's
+/// digest, both addresses and, for a database that was opened, what the open measured. A second
+/// request changes nothing, and the shutdown of a service says so once. After the shutdown, and the
 /// late close where one ran, the error stream gets each step, each listener's and each log's end,
 /// each write the shutdown waited for with the id of its request, what became of the database and,
 /// last, `event=exit` with the class, the shutdown's result and the release. An address that cannot
@@ -427,14 +430,16 @@ pub fn run_host(input: HostInput) -> HostRun {
         diagnostics.startup_required_line("event=identity")?;
         diagnostics.startup_line(format_args!("database={state}"))?;
         report(&mut diagnostics, &plan)?;
-        Ok((!stopped_in_start(&stop, &mut diagnostics)).then_some(plan))
+        let started = (!stopped_in_start(&stop, &mut diagnostics)).then_some((plan, state));
+        Ok(started)
     })
     .unwrap_or_else(|location| Err(Failure::panicked(location)));
 
     // Outside the guard above, under which a panic in a task of the runtime would not be reported.
     let served = match started {
-        Ok(Some(plan)) => running::serve(
+        Ok(Some((plan, state))) => running::serve(
             &plan,
+            state,
             &stop,
             &mut holder,
             &mut log,

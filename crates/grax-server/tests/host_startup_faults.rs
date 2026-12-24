@@ -28,13 +28,13 @@ const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 const ALWAYS: u32 = u32::MAX;
 /// The lines of a clean run of an empty command line: the start, the identity, the database,
 /// fifteen settings, the digest, two addresses, nine shutdown steps, two listeners, two
-/// logs, the writes, the release and the result.
-const CLEAN_LINES: usize = 37;
+/// logs, the writes, the release, the result and the startup report.
+const CLEAN_LINES: usize = 38;
 /// What stands for the id of a run in the lines kept here: one run's differs from another's.
 const ID: &str = "00000000000000000000000000000000";
 /// The lines before anything is served. The address lines, which end the start too, are followed by
 /// the shutdown's lines when they fail and have their own test in the host.
-const STARTUP_LINES: usize = CLEAN_LINES - 18;
+const STARTUP_LINES: usize = CLEAN_LINES - 19;
 /// What a run that acquired the database says after the report of its failure.
 const RELEASED: &str = "engine_identity=rocksdb event=database_close status=released\n";
 
@@ -391,7 +391,11 @@ fn host_taking(
             line.replace_range(at..at + ID.len(), ID);
         }
         // Each run is given another port.
-        if let Some(at) = line.find("address=127.0.0.1:").map(|at| at + 18) {
+        let ports: Vec<_> = line
+            .match_indices("127.0.0.1:")
+            .map(|(at, _)| at + 10)
+            .collect();
+        for at in ports {
             let digits = line[at..].bytes().take_while(u8::is_ascii_digit).count();
             line.replace_range(at..at + digits, &"0".repeat(digits));
         }

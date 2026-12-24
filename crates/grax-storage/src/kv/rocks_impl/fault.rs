@@ -348,6 +348,25 @@ impl RocksDatabaseOwner {
         Ok(())
     }
 
+    /// Runs the plan's armed faults at the head of a close's flush request: a panic, or a failure
+    /// classified as a real flush failure is.
+    pub(super) fn close_flush_hook(&self) -> Result<(), StorageError> {
+        let Some(plan) = &self.faults else {
+            return Ok(());
+        };
+        if plan.take_close_panic(CloseFaultPoint::FlushMemtables) {
+            panic!("injected panic before the close's flush request");
+        }
+        if plan.take_close_flush_failure() {
+            return Err(self.latch.classify(
+                &ErrorKind::IOError,
+                "injected flush failure",
+                Site::Flush,
+            ));
+        }
+        Ok(())
+    }
+
     /// Runs the plan's armed faults at the head of a close's wait: a panic, or a status that goes
     /// through the one mapping a real wait failure goes through.
     pub(super) fn close_wait_hook(&self) -> Result<(), WaitFailure> {

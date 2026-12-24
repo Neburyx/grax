@@ -480,19 +480,22 @@ fn check_backup_sources_name_no_engine_type_or_access(sources: &Sources) {
 }
 
 #[test]
-fn close_sources_sync_and_wait_and_nothing_else() {
-    check_close_sources_sync_and_wait_and_nothing_else(&Sources::committed());
+fn close_sources_sync_flush_and_wait_and_nothing_else() {
+    check_close_sources_sync_flush_and_wait_and_nothing_else(&Sources::committed());
 }
 
 /// The close runner names no engine type, and neither close source reads the commit sequence,
-/// flushes a memtable, compacts, cancels background work or passes a zero (unbounded) timeout. The
-/// adapter syncs the log and waits for background work without a flush of its own.
-fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
+/// compacts, cancels background work or passes a zero (unbounded) timeout. The adapter syncs the
+/// log, asks once for a flush of every family without waiting for it, and waits for background work
+/// without a flush of its own.
+fn check_close_sources_sync_flush_and_wait_and_nothing_else(sources: &Sources) {
     let runner = production(&sources.close_runner);
     let adapter = production(&sources.close_adapter);
     assert_free_of(&runner, &ENGINE_TYPES, "db/shutdown.rs");
     assert_free_of(&runner, &ENGINE_ACCESS, "db/shutdown.rs");
-    for (name, source) in [("db/shutdown.rs", &runner), ("shutdown.rs", &adapter)] {
+    // The one permitted flush call, pinned below.
+    let others = adapter.replacen("flush_cfs_opt(", "", 1);
+    for (name, source) in [("db/shutdown.rs", &runner), ("shutdown.rs", &others)] {
         assert_free_of(
             source,
             &[
@@ -537,6 +540,17 @@ fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
         sync, "{self.inner.flush_wal(true).map_err(|error|self.latch.engine_status(&error,Site::LogSync))}",
         "shutdown.rs: the log sync is not pinned"
     );
+    let flush = body(
+        &production(&sources.close_adapter),
+        "fn native_request_flush(",
+    )
+    .map(compact)
+    .unwrap_or_default();
+    assert_eq!(
+        flush,
+        "{lethandles=CfId::ALL.into_iter().map(|family|self.family_handle(family)).collect::<Result<Vec<_>,_>>()?;lethandles:Vec<_>=handles.iter().collect();letmutoptions=FlushOptions::default();options.set_wait(false);self.inner.flush_cfs_opt(&handles,&options).map_err(|error|self.latch.engine_status(&error,Site::Flush))}",
+        "shutdown.rs: the flush request is not pinned"
+    );
     // The forwarders add nothing but the fault hook, which is test-only code.
     let forward = production(&sources.close_forward);
     let forwarded = |header: &str, hook: &str| {
@@ -556,6 +570,11 @@ fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
         "{self.native_sync_log()}",
         "owner.rs: the log sync is not forwarded unchanged"
     );
+    assert_eq!(
+        forwarded("fn request_flush(", "self.close_flush_hook()?;"),
+        "{self.native_request_flush()}",
+        "owner.rs: the flush request is not forwarded unchanged"
+    );
     let runner = compact(&runner);
     let derived = runner.matches("wait_background(").count() == 1
         && runner.contains("letremaining=deadline.saturating_duration_since(Instant::now());letSome(wait)=native_wait_micros(remaining)else")
@@ -564,6 +583,12 @@ fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
     assert!(
         derived,
         "{name}: the wait is not the time derived from the deadline"
+    );
+    let waited = "self.wait_for_jobs(deadline)";
+    let ordered = runner.split_once("self.core.owner.request_flush()");
+    assert!(
+        ordered.is_some_and(|(before, after)| before.contains(waited) && after.contains(waited)),
+        "{name}: the flush request is not between two waits"
     );
 }
 
@@ -610,7 +635,7 @@ fn check_an_ordinary_open_observes_nothing(sources: &Sources) {
 #[test]
 fn every_seam_scan_rejects_a_mutated_source() {
     type Case = (fn(&Sources), fn(&mut Sources), &'static str);
-    let cases: [Case; 23] = [
+    let cases: [Case; 25] = [
         (
             check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal,
             |s| s.batch_contract.push_str("\nfn f(_: rocksdb::Error) {}\n"),
@@ -751,7 +776,7 @@ struct RocksWriteSession;
             "owner.rs: the walk or the clock is not conditional",
         ),
         (
-            check_close_sources_sync_and_wait_and_nothing_else,
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
             |s| {
                 s.close_runner
                     .push_str("\nfn f(db: &Db) { db.cancel_all_background_work(true); }\n")
@@ -759,7 +784,7 @@ struct RocksWriteSession;
             "db/shutdown.rs: found `cancel_all_background_work`",
         ),
         (
-            check_close_sources_sync_and_wait_and_nothing_else,
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
             |s| {
                 s.close_adapter = s
                     .close_adapter
@@ -768,7 +793,7 @@ struct RocksWriteSession;
             "shutdown.rs: missing `set_flush(false)`",
         ),
         (
-            check_close_sources_sync_and_wait_and_nothing_else,
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
             |s| {
                 s.close_adapter = s.close_adapter.replacen(
                     "options.set_flush(false);",
@@ -779,7 +804,7 @@ struct RocksWriteSession;
             "shutdown.rs: the wait is not configured as pinned",
         ),
         (
-            check_close_sources_sync_and_wait_and_nothing_else,
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
             |s| {
                 s.close_adapter = s.close_adapter.replacen(
                     "options.set_abort_on_pause(true);",
@@ -790,13 +815,31 @@ struct RocksWriteSession;
             "shutdown.rs: the wait is not configured as pinned",
         ),
         (
-            check_close_sources_sync_and_wait_and_nothing_else,
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
             |s| {
                 s.close_runner =
                     s.close_runner
                         .replacen("wait_background(wait)", "wait_background(0)", 1)
             },
             "db/shutdown.rs: the wait is not the time derived from the deadline",
+        ),
+        (
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
+            |s| {
+                s.close_runner =
+                    s.close_runner
+                        .replacen("self.wait_for_jobs(deadline)", "Ok(())", 1)
+            },
+            "db/shutdown.rs: the flush request is not between two waits",
+        ),
+        (
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
+            |s| {
+                s.close_adapter = s
+                    .close_adapter
+                    .replacen("set_wait(false)", "set_wait(true)", 1)
+            },
+            "shutdown.rs: the flush request is not pinned",
         ),
     ];
     for (scan, mutate, expected) in cases {
@@ -1264,7 +1307,7 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     count("set_wal_recovery_mode(") == 1 && count("set_atomic_flush(") == 1 && count("set_max_total_wal_size(") == 1
         && count("get_options_from_string(") == 1 && count("set_track_and_verify_wals_in_manifest(") == 1
         // `production` blanks string literals, so the option string is matched in the source itself.
-        && files.iter().any(|(n, s)| *n == "definitions.rs" && s.contains("format!(\"track_and_verify_wals={track}\")"))
+        && files.iter().any(|(n, s)| *n == "definitions.rs" && s.contains("\"track_and_verify_wals={track};avoid_flush_during_shutdown=true\""))
         && packed_body("definitions.rs", "fn recovery_options(") == "{lettrack=tracks_logs(resources);letmutoptions=Options::default().get_options_from_string(format!())?;options.set_track_and_verify_wals_in_manifest(track);options.set_write_buffer_manager(&resources.write_buffers);record_statistics(&mutoptions,resources);options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options.set_atomic_flush(true);options.set_max_total_wal_size(wal_flush_trigger_bytes);Ok(options)}"
         // The first definition is the one a build without the test feature compiles.
         && packed_body("definitions.rs", "fn tracks_logs(") == "{true}",
@@ -1490,7 +1533,7 @@ fn commit_path_guard_rejects_each_mutation() {
         ("definitions.rs", "resources)\n        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))?;", "resources)\n        .map(|_| other)\n        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))?;", "fn open_native("),
         ("definitions.rs", "fn limit_compaction(_options: &mut Options, _resources: &StoreResources) {}", "fn limit_compaction(options: &mut Options, _resources: &StoreResources) {\n    options.set_disable_auto_compactions(true);\n}", "a family's options are not"),
         ("definitions.rs", "options.set_track_and_verify_wals_in_manifest(track);", "", "recovery_options is not exactly"),
-        ("definitions.rs", "\"track_and_verify_wals={track}\"", "\"track_and_verify_wals=false\"", "recovery_options is not exactly"),
+        ("definitions.rs", "avoid_flush_during_shutdown=true", "avoid_flush_during_shutdown=false", "recovery_options is not exactly"),
         ("definitions.rs", "fn tracks_logs(_resources: &StoreResources) -> bool {\n    true", "fn tracks_logs(_resources: &StoreResources) -> bool {\n    false", "recovery_options is not exactly"),
         ("mod.rs", "txn.put_cf(&meta, key, value)", "txn.put_cf(&meta, tables::M_COMMIT_SEQ, value)", "the open record does not follow its order"),
         ("mod.rs", ".flush_cf(&meta)", ".cf_handle(\"meta\")", "the open record does not follow its order"),
@@ -1837,8 +1880,8 @@ fn the_latch_guard_rejects_each_mutation() {
         ),
         (
             "shutdown.rs",
-            "latch.classify(&other, message, Site::Compact)",
-            "classify(&other, message, Site::Compact)",
+            "latch.classify(&other, message, Site::CloseWait)",
+            "classify(&other, message, Site::CloseWait)",
         ),
         (
             "write.rs",

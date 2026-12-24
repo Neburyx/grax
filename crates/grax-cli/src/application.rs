@@ -134,10 +134,43 @@ pub(crate) enum PreparedTarget {
 /// calls it repeatedly, via the one shared `run_switching_loop` below (Story 16's own round-3 review
 /// fix extracted what were three separate, identical copies of this loop into that single function),
 /// rather than the single call `main()` used to make directly.
-fn visit_target<R>(target: PreparedTarget, f: impl FnOnce(&dyn backend::Backend) -> R) -> R {
-    match target {
+fn visit_target<R>(
+    target: PreparedTarget,
+    f: impl FnOnce(&dyn backend::Backend) -> R,
+) -> (R, PreparedTarget) {
+    let result = match &target {
         PreparedTarget::Embedded(database) => database.visit(|backend| f(backend)),
-        PreparedTarget::Remote(remote_backend) => f(&remote_backend),
+        PreparedTarget::Remote(remote_backend) => f(remote_backend),
+    };
+    (result, target)
+}
+
+/// Close what a target owns once nothing borrows it. A remote target owns no database.
+fn close_target(target: PreparedTarget) -> Result<(), Box<dyn std::fmt::Display>> {
+    match target {
+        PreparedTarget::Embedded(database) => database
+            .close()
+            .map_err(|error| Box::new(error) as Box<dyn std::fmt::Display>),
+        PreparedTarget::Remote(_) => Ok(()),
+    }
+}
+
+/// [`close_target`] for a target that is given up on an error path: a failure is reported and
+/// whether there was one is returned.
+fn close_abandoned(target: PreparedTarget, out: &mut dyn OutputSink) -> bool {
+    let closed = close_target(target);
+    if let Err(error) = &closed {
+        out.write_line_err(&format!("error: failed to close the database: {error}"));
+    }
+    closed.is_err()
+}
+
+/// A session in which a candidate it gave up could not be closed does not end in success.
+fn fail_if_unclosed(code: ExitCode, state: &shell_state::PersistentShellState) -> ExitCode {
+    if state.close_failed && code == ExitCode::SUCCESS {
+        ExitCode::FAILURE
+    } else {
+        code
     }
 }
 
@@ -146,9 +179,8 @@ fn visit_target<R>(target: PreparedTarget, f: impl FnOnce(&dyn backend::Backend)
 /// `LeaveReason::CleanQuit`/`Other`, handled exactly as each caller already did before this story), or
 /// the residence ended because of a successful `:connect`/`:open` -- the owned candidate target the
 /// caller's own outer target-switching loop must now visit instead, ending the old borrow (by simply
-/// letting `visit_target`'s own call return), dropping the old owned target (by reassigning the
-/// loop's own `target` local, ordinary Rust move semantics -- no `unsafe`, no manual drop), and
-/// installing the candidate owner in its place.
+/// letting `visit_target`'s own call return), closing the old owned target, and installing the
+/// candidate owner in its place.
 enum TargetResult {
     Exit(ExitCode),
     Switch(PreparedTarget),
@@ -164,12 +196,30 @@ enum TargetResult {
 /// identically in production and in that test.
 fn run_switching_loop(
     mut target: PreparedTarget,
-    mut visit: impl FnMut(&dyn backend::Backend) -> TargetResult,
+    out: &mut dyn OutputSink,
+    mut visit: impl FnMut(&dyn backend::Backend, &mut dyn OutputSink) -> TargetResult,
 ) -> ExitCode {
+    let mut departed_unclosed = false;
     loop {
-        match visit_target(target, &mut visit) {
-            TargetResult::Exit(code) => return code,
-            TargetResult::Switch(candidate) => target = candidate,
+        let (result, visited) = visit_target(target, |backend| visit(backend, &mut *out));
+        match result {
+            TargetResult::Exit(code) => {
+                let unclosed = close_abandoned(visited, out);
+                return if (unclosed || departed_unclosed) && code == ExitCode::SUCCESS {
+                    ExitCode::FAILURE
+                } else {
+                    code
+                };
+            }
+            TargetResult::Switch(candidate) => {
+                if let Err(error) = close_target(visited) {
+                    out.write_line_err(&format!(
+                        "warning: failed to close the departing database: {error}"
+                    ));
+                    departed_unclosed = true;
+                }
+                target = candidate;
+            }
         }
     }
 }
@@ -201,7 +251,7 @@ fn run_switching_loop(
 /// records the terminal state, whether the join observes `Ok` or a panic -- so by the time this
 /// specific error reaches here, the old backend's own SCHEDULER resources are ALREADY fully released
 /// (the owned database handle itself still lives on, normally, until the old `PreparedTarget` value is
-/// later dropped); refusing would provide no additional safety benefit and would instead trap the user
+/// later closed); refusing would provide no additional safety benefit and would instead trap the user
 /// forever, since `SchedulerState` never regresses from `Panicked` and every future switch attempt from
 /// this same backend would rediscover the identical state. `shutdown_and_exit` -- reached from every
 /// orderly exit path, controlled and terminal alike -- is unaffected: reporting a non-zero `ExitCode`
@@ -210,6 +260,7 @@ fn attempt_switch(
     old_backend: &dyn backend::Backend,
     candidate: PreparedTarget,
     out: &mut dyn OutputSink,
+    close_failed: &mut bool,
 ) -> Result<PreparedTarget, backend::BackendError> {
     old_backend.rollback_transaction();
     match old_backend.shutdown() {
@@ -221,7 +272,10 @@ fn attempt_switch(
                  resume correctly if it is reopened)");
             Ok(candidate)
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            *close_failed |= close_abandoned(candidate, out);
+            Err(error)
+        }
     }
 }
 
@@ -700,6 +754,7 @@ fn run_command(
             && probe.state() == grax_cli::AccumulatorState::Active
         {
             out.write_line_err("error: -c accepts exactly one statement");
+            close_abandoned(target, out);
             return ExitCode::FAILURE;
         }
     }
@@ -719,17 +774,18 @@ fn run_command(
     // boundary on its own.
     let mut command = Some(command);
     let mut overall_failure = RecoverableFailure::None;
-    run_switching_loop(target, |backend| {
+    let code = run_switching_loop(target, out, |backend, out| {
         run_command_target(
             backend,
             &control,
             &mut state,
             &mut overall_failure,
             command.take(),
-            &mut *out,
+            out,
             tap,
         )
-    })
+    });
+    fail_if_unclosed(code, &state)
 }
 
 /// Run one target's `-c`-supplied one-shot dispatch to completion (Phase 6 Slice 5, sub-slice 5d,
@@ -827,6 +883,7 @@ fn run_terminal_shell(
         Ok(Some(warning)) => out.write_line_err(&format!("warning: {warning}")),
         Err(message) => {
             out.write_line_err(&format!("error: {message}"));
+            close_abandoned(target, out);
             return ExitCode::FAILURE;
         }
     }
@@ -846,15 +903,17 @@ fn run_terminal_shell(
         out.write_line_err(&format!(
             "error: failed to install the Ctrl-C handler: {message}"
         ));
+        close_abandoned(target, out);
         return ExitCode::FAILURE;
     }
     let mut state = shell_state::PersistentShellState::new();
 
     // Phase 6 Slice 5, sub-slice 5d, Story 4: the real outer target-switching loop, reusing the same
     // `control`/`state`/`terminal` across however many targets this session ever visits.
-    run_switching_loop(target, |backend| {
-        run_terminal_target(backend, &control, &mut state, terminal, &mut *out, tap)
-    })
+    let code = run_switching_loop(target, out, |backend, out| {
+        run_terminal_target(backend, &control, &mut state, terminal, out, tap)
+    });
+    fail_if_unclosed(code, &state)
 }
 
 /// Run one target's terminal read-eval loop to completion (Phase 6 Slice 5, sub-slice 5d, Story 1):
@@ -975,17 +1034,18 @@ fn run_plain_shell(
 
     // Phase 6 Slice 5, sub-slice 5d, Story 4: the real outer target-switching loop, reusing the same
     // `control`/`state`/`reader`/`overall_failure` across however many targets this session visits.
-    run_switching_loop(target, |backend| {
+    let code = run_switching_loop(target, out, |backend, out| {
         run_plain_target(
             backend,
             &control,
             &mut state,
             reader,
             &mut overall_failure,
-            &mut *out,
+            out,
             tap,
         )
-    })
+    });
+    fail_if_unclosed(code, &state)
 }
 
 /// Run one target's piped-input read loop to completion (Phase 6 Slice 5, sub-slice 5d, Story 2a):
@@ -1412,7 +1472,12 @@ pub(crate) fn dispatch_line(
                         return LineOutcome::Continue(RecoverableFailure::Occurred);
                     }
                 };
-                return match attempt_switch(session.backend, candidate, session.out) {
+                return match attempt_switch(
+                    session.backend,
+                    candidate,
+                    session.out,
+                    &mut session.state.close_failed,
+                ) {
                     Ok(candidate) => LineOutcome::Leave(
                         LeaveReason::Switch(candidate),
                         ExitCode::SUCCESS,
@@ -1455,7 +1520,12 @@ pub(crate) fn dispatch_line(
                         return LineOutcome::Continue(RecoverableFailure::Occurred);
                     }
                 };
-                return match attempt_switch(session.backend, candidate, session.out) {
+                return match attempt_switch(
+                    session.backend,
+                    candidate,
+                    session.out,
+                    &mut session.state.close_failed,
+                ) {
                     Ok(candidate) => LineOutcome::Leave(
                         LeaveReason::Switch(candidate),
                         ExitCode::SUCCESS,
@@ -6424,15 +6494,10 @@ mod tests {
 
         let target =
             PreparedTarget::Embedded(embedded_backend::open_prepared_database(&path1).unwrap());
-        let _ = run_switching_loop(target, |backend| {
+        let _ = run_switching_loop(target, &mut captured_out, |backend, out| {
             let tap = discard_tap();
-            let mut session = shell_state::ShellSession::new(
-                &control,
-                backend,
-                &mut state,
-                &mut captured_out,
-                &tap,
-            );
+            let mut session =
+                shell_state::ShellSession::new(&control, backend, &mut state, out, &tap);
             residence += 1;
             if residence == 1 {
                 // A real, completed statement on the OLD target: its own generation is
@@ -6824,15 +6889,10 @@ mod tests {
 
         let target =
             PreparedTarget::Embedded(embedded_backend::open_prepared_database(&path_a).unwrap());
-        let _ = run_switching_loop(target, |backend| {
+        let _ = run_switching_loop(target, &mut captured_out, |backend, out| {
             let tap = discard_tap();
-            let mut session = shell_state::ShellSession::new(
-                &control,
-                backend,
-                &mut state,
-                &mut captured_out,
-                &tap,
-            );
+            let mut session =
+                shell_state::ShellSession::new(&control, backend, &mut state, out, &tap);
             residence += 1;
             match residence {
                 1 => {

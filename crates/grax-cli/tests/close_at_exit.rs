@@ -1,0 +1,321 @@
+//! The shell closes the database it opened however the session ends, so a store it wrote holds no
+//! commit that is only in its log.
+#![forbid(unsafe_code)]
+
+use std::io::Cursor;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use grax_cli::{
+    execute_command, execute_piped, execute_terminal, LineEvent, OutputSink, TargetSpec,
+    TerminalAdapter,
+};
+use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+
+#[derive(Default)]
+struct Output(String);
+
+impl OutputSink for Output {
+    fn write_line_out(&mut self, _: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn write_line_err(&mut self, text: &str) {
+        self.0.push_str(text);
+        self.0.push('\n');
+    }
+
+    fn write_err_raw(&mut self, text: &str) {
+        self.0.push_str(text);
+    }
+}
+
+fn tap() -> grax_cli::ObservationTap {
+    grax_cli::ObservationTap::new(grax_cli::DiscardObservation)
+}
+
+/// Empties every write-ahead log, which loses whatever is only there.
+fn empty_logs(path: &Path) {
+    for entry in std::fs::read_dir(path).unwrap() {
+        let file = entry.unwrap().path();
+        if file.extension().is_some_and(|e| e == "log") {
+            std::fs::File::create(file).unwrap();
+        }
+    }
+}
+
+/// An empty, closed store.
+fn store(tag: &str) -> TemporaryCleanupAuthority {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    let database = grax_storage::Database::create(authority.path().unwrap()).unwrap();
+    database.close().unwrap();
+    authority
+}
+
+fn nodes(path: &Path) -> usize {
+    let mut out = Count(0);
+    let code = execute_command(
+        TargetSpec::Open(path.to_path_buf()),
+        "MATCH (n:Kept) RETURN n;",
+        &mut out,
+        &tap(),
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+    out.0
+}
+
+/// Counts the output lines that show a node of the label.
+struct Count(usize);
+
+impl OutputSink for Count {
+    fn write_line_out(&mut self, text: &str) -> std::io::Result<()> {
+        self.0 += text.matches("Kept").count();
+        Ok(())
+    }
+
+    fn write_line_err(&mut self, _: &str) {}
+
+    fn write_err_raw(&mut self, _: &str) {}
+}
+
+/// Ends a session that wrote one node in the way `run` does, and checks what is on disk.
+fn leaves_nothing_in_the_log(tag: &str, run: impl FnOnce(TargetSpec, &mut Output)) {
+    let authority = store(tag);
+    let path = authority.path().unwrap();
+    let mut out = Output::default();
+    run(TargetSpec::Open(path.clone()), &mut out);
+    empty_logs(&path);
+    assert_eq!(nodes(&path), 1, "{}", out.0);
+    authority.checked_cleanup().unwrap();
+}
+
+fn piped(target: TargetSpec, input: &str, out: &mut Output) {
+    let mut reader = Cursor::new(input.as_bytes().to_vec());
+    let _ = execute_piped(target, &mut reader, out, &tap());
+}
+
+#[test]
+fn a_one_shot_command_closes_the_database() {
+    leaves_nothing_in_the_log("close-command", |target, out| {
+        let _ = execute_command(target, "CREATE (n:Kept);", out, &tap());
+    });
+}
+
+#[test]
+fn a_session_ended_by_quit_closes_the_database() {
+    leaves_nothing_in_the_log("close-quit", |target, out| {
+        piped(target, "CREATE (n:Kept);\n:quit\n", out);
+    });
+}
+
+#[test]
+fn a_session_ended_by_end_of_input_closes_the_database() {
+    leaves_nothing_in_the_log("close-eof", |target, out| {
+        piped(target, "CREATE (n:Kept);\n", out);
+    });
+}
+
+#[test]
+fn a_session_ended_by_an_incomplete_statement_closes_the_database() {
+    leaves_nothing_in_the_log("close-incomplete", |target, out| {
+        piped(target, "CREATE (n:Kept);\nMATCH (n)\n", out);
+    });
+}
+
+#[test]
+fn a_switch_closes_the_departed_database() {
+    let second = store("close-switch-second");
+    let next = second.path().unwrap();
+    leaves_nothing_in_the_log("close-switch-first", |target, out| {
+        piped(
+            target,
+            &format!("CREATE (n:Kept);\n:open {}\n:quit\n", next.display()),
+            out,
+        );
+    });
+    second.checked_cleanup().unwrap();
+}
+
+#[test]
+fn a_refused_second_statement_ends_in_failure_and_releases_the_database() {
+    let authority = store("close-refused");
+    let path = authority.path().unwrap();
+    let mut out = Output::default();
+    let code = execute_command(
+        TargetSpec::Open(path.clone()),
+        "RETURN 1; RETURN 2;",
+        &mut out,
+        &tap(),
+    );
+    assert_eq!(code, ExitCode::FAILURE);
+    let database = grax_storage::Database::open(&path).unwrap();
+    database.close().unwrap();
+    authority.checked_cleanup().unwrap();
+}
+
+/// Ends a terminal session over `target` whose lines are `lines`, with the given outcomes of its
+/// two set-up callbacks.
+fn terminal(
+    target: TargetSpec,
+    lines: &[&str],
+    init: Result<Option<String>, String>,
+    install: Result<(), String>,
+    out: &mut Output,
+) -> ExitCode {
+    let mut lines = lines.iter();
+    let mut init = || init.clone();
+    let mut read_line = || match lines.next() {
+        Some(line) => LineEvent::Submitted((*line).to_string()),
+        None => LineEvent::Eof,
+    };
+    let mut install_sigint = |_: Arc<dyn Fn() + Send + Sync>| install.clone();
+    let mut record_dispatched = |_: &str| {};
+    let mut clean_quit = || Ok(());
+    let adapter = TerminalAdapter {
+        init: &mut init,
+        read_line: &mut read_line,
+        install_sigint: &mut install_sigint,
+        record_dispatched: &mut record_dispatched,
+        clean_quit: &mut clean_quit,
+    };
+    execute_terminal(target, adapter, out, &tap())
+}
+
+#[test]
+fn a_terminal_session_ended_by_quit_or_end_of_input_closes_the_database() {
+    for (tag, lines) in [
+        ("close-terminal-quit", &["CREATE (n:Kept);", ":quit"][..]),
+        ("close-terminal-eof", &["CREATE (n:Kept);"][..]),
+    ] {
+        leaves_nothing_in_the_log(tag, |target, out| {
+            let _ = terminal(target, lines, Ok(None), Ok(()), out);
+        });
+    }
+}
+
+#[test]
+fn a_terminal_session_closes_the_database_it_switches_away_from() {
+    let second = store("close-terminal-switch-second");
+    let open = format!(":open {}", second.path().unwrap().display());
+    leaves_nothing_in_the_log("close-terminal-switch-first", |target, out| {
+        let lines = ["CREATE (n:Kept);", &open, ":quit"];
+        let _ = terminal(target, &lines, Ok(None), Ok(()), out);
+    });
+    second.checked_cleanup().unwrap();
+}
+
+/// A session that never starts has written nothing, so its close shows only in that the session
+/// fails for its own reason and the database is released.
+#[test]
+fn a_terminal_session_that_cannot_start_releases_the_database() {
+    let failed = Err("unavailable".to_string());
+    for (init, install) in [
+        (failed.clone().map(|()| None), Ok(())),
+        (Ok(None), failed.clone()),
+    ] {
+        let authority = store("close-terminal-start");
+        let path = authority.path().unwrap();
+        let mut out = Output::default();
+        let code = terminal(TargetSpec::Open(path.clone()), &[], init, install, &mut out);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.0.contains("unavailable"), "{}", out.0);
+        assert!(!out.0.contains("failed to close"), "{}", out.0);
+        grax_storage::Database::open(&path)
+            .unwrap()
+            .close()
+            .unwrap();
+        authority.checked_cleanup().unwrap();
+    }
+}
+
+/// A close whose flush fails: directories stand where the table files would go, which stops a
+/// privileged user too.
+mod failed_close {
+    use super::*;
+    use std::io::{BufReader, Read};
+    use std::path::PathBuf;
+
+    /// Runs its action once, between the two parts of a session's input.
+    struct Between<F>(Option<F>);
+
+    impl<F: FnOnce()> Read for Between<F> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(action) = self.0.take() {
+                action();
+            }
+            Ok(0)
+        }
+    }
+
+    /// Takes every table file number the store's next flush can use.
+    fn block_table_files(path: &Path) -> Vec<PathBuf> {
+        let newest = std::fs::read_dir(path)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                // The engine's numbered files; its old information logs end in a time stamp.
+                let number = name
+                    .strip_suffix(".sst")
+                    .or_else(|| name.strip_suffix(".log"))
+                    .or_else(|| name.strip_prefix("MANIFEST-"))
+                    .or_else(|| name.strip_prefix("OPTIONS-"))?;
+                number.parse::<u64>().ok()
+            })
+            .max()
+            .unwrap();
+        (newest + 1..=newest + 40)
+            .map(|number| {
+                let file = path.join(format!("{number:06}.sst"));
+                std::fs::create_dir(&file).unwrap();
+                file
+            })
+            .collect()
+    }
+
+    /// Writes one node, stops the store's flushes from succeeding, then ends with `rest`.
+    fn end_unable_to_flush(tag: &str, rest: &str) {
+        let authority = store(tag);
+        let path = authority.path().unwrap();
+        let mut blocked = Vec::new();
+        let block = Between(Some(|| blocked = block_table_files(&path)));
+        let mut reader = BufReader::new(
+            Cursor::new(b"CREATE (n:Kept);\n".to_vec())
+                .chain(block)
+                .chain(Cursor::new(rest.as_bytes().to_vec())),
+        );
+        let mut out = Output::default();
+        let code = execute_piped(
+            TargetSpec::Open(path.clone()),
+            &mut reader,
+            &mut out,
+            &tap(),
+        );
+        drop(reader);
+        assert!(!blocked.is_empty());
+        for file in blocked {
+            std::fs::remove_dir(file).unwrap();
+        }
+        assert_eq!(code, ExitCode::FAILURE, "{}", out.0);
+        assert!(out.0.contains("failed to close"), "{}", out.0);
+        assert!(out.0.contains("synced write-ahead log"), "{}", out.0);
+        assert_eq!(nodes(&path), 1, "the commit is kept");
+        authority.checked_cleanup().unwrap();
+    }
+
+    #[test]
+    fn at_the_end_of_a_session_it_is_reported_and_the_exit_is_a_failure() {
+        end_unable_to_flush("close-fails-at-exit", ":quit\n");
+    }
+
+    #[test]
+    fn at_a_switch_it_is_reported_at_once_and_the_session_ends_in_failure() {
+        let second = store("close-fails-switch-second");
+        let next = second.path().unwrap();
+        end_unable_to_flush(
+            "close-fails-switch-first",
+            &format!(":open {}\n:quit\n", next.display()),
+        );
+        second.checked_cleanup().unwrap();
+    }
+}

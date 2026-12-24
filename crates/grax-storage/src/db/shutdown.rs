@@ -50,6 +50,22 @@ impl Database {
         }
     }
 
+    /// Waits for the engine's outstanding flush and compaction jobs for the time left of the limit.
+    fn wait_for_jobs(&self, deadline: Instant) -> Result<(), CloseCause> {
+        let step = CloseStep::WaitBackground;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(wait) = native_wait_micros(remaining) else {
+            return Err(CloseCause::LimitSpent(step));
+        };
+        self.core
+            .owner
+            .wait_background(wait)
+            .map_err(|failure| match failure {
+                WaitFailure::TimedOut => CloseCause::LimitSpent(step),
+                WaitFailure::Other(error) => CloseCause::Storage { step, error },
+            })
+    }
+
     /// [`close_with`](Self::close_with) under the default [`CloseLimits`]: thirty seconds.
     pub fn close(self) -> Result<CloseReport, CloseError> {
         self.close_with(CloseLimits::default())
@@ -67,11 +83,18 @@ impl Database {
     /// When nothing holds the database the close goes on in steps, each of which can still refuse
     /// and return the handle. A storage failure at a step can leave that handle refusing every write
     /// until a new open (see [`write_refusal`](Self::write_refusal)); dropping it frees the path. The
-    /// steps are: the sync of the write-ahead log, then the wait for the
-    /// engine's outstanding flush and compaction jobs, which is given the time left of the limit.
-    /// A wait that runs out of time is a spent limit at that step, any other failure is the step's
-    /// error, which includes paused background work. No memtable flush is started: recovery replays
-    /// the log, though a flush already running can finish during the wait. Then the free bytes of
+    /// steps are: the sync of the write-ahead log; the request for one flush of everything held in
+    /// memory to the table files; then the wait for the engine's outstanding flush and compaction
+    /// jobs, that flush among them. The jobs already outstanding are also waited for before the
+    /// request, so that no write stall refuses it or holds it back. Each wait is given the time
+    /// left of the limit. A wait that runs out of time is a spent limit at
+    /// [`CloseStep::WaitBackground`], any other failure is that step's error, which includes a
+    /// failed flush and paused background work. The log is synced before the flush is
+    /// asked for, so a flush that fails or does not finish loses nothing: the next open replays
+    /// the log. After a flush error the returned handle can refuse writes. Destroying a handle
+    /// never starts a flush, after such a failure or without any close. It does wait, with no
+    /// bound, for any job still running: after a spent limit, dropping the returned handle blocks
+    /// for as long as that job is stuck in a file operation. Then the free bytes of
     /// the disk are read, after a limit check of their own. The reading is informational: a
     /// reading that fails or is unavailable is a field of the report and never refuses the close.
     /// The limit is checked a last time. After that nothing can refuse: the handle is destroyed, which closes the engine and
@@ -120,18 +143,18 @@ impl Database {
             let step = CloseStep::SyncLog;
             return Err(refuse(self, CloseCause::Storage { step, error }));
         }
+        self = open(self, CloseStep::FlushMemtables)?;
+        // A stalled engine refuses a flush request or holds it back with no bound. With no writer,
+        // a stall is left only by a job still outstanding, so those are waited for first.
+        if let Err(cause) = self.wait_for_jobs(deadline) {
+            return Err(refuse(self, cause));
+        }
+        if let Err(error) = self.core.owner.request_flush() {
+            let step = CloseStep::FlushMemtables;
+            return Err(refuse(self, CloseCause::Storage { step, error }));
+        }
         self = open(self, CloseStep::WaitBackground)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Some(wait) = native_wait_micros(remaining) else {
-            let spent = CloseCause::LimitSpent(CloseStep::WaitBackground);
-            return Err(refuse(self, spent));
-        };
-        if let Err(failure) = self.core.owner.wait_background(wait) {
-            let step = CloseStep::WaitBackground;
-            let cause = match failure {
-                WaitFailure::TimedOut => CloseCause::LimitSpent(step),
-                WaitFailure::Other(error) => CloseCause::Storage { step, error },
-            };
+        if let Err(cause) = self.wait_for_jobs(deadline) {
             return Err(refuse(self, cause));
         }
         self = open(self, CloseStep::DiskHeadroom)?;

@@ -1,6 +1,6 @@
 //! A close that fails before its last step returns the handle usable with the path still held, and
 //! a retry closes. Failures are injected at each step: a log sync that fails, a wait that times out
-//! or fails otherwise, a limit that is spent at each check, and a panic at either engine step.
+//! or fails otherwise, a limit that is spent at each check, and a panic at each engine step.
 #![cfg(unix)]
 
 mod close_support;
@@ -10,8 +10,8 @@ use close_support::{close_within_bound, refused, vector, OWNERS};
 use commit_matrix::Rows;
 use grax_core::PropMap;
 use grax_storage::{
-    CloseCause, CloseError, CloseFaultPoint, CloseStep, Database, FaultPlan, FaultStatusKind,
-    StorageError,
+    CloseCause, CloseError, CloseFaultPoint, CloseLimits, CloseStep, Database, FaultPlan,
+    FaultStatusKind, StorageError,
 };
 use grax_testkit::TemporaryDatabaseTarget;
 use std::sync::mpsc;
@@ -62,6 +62,31 @@ fn closes_and_frees(target: &mut TemporaryDatabaseTarget, db: Database, before: 
     assert_eq!(&state(&reopened), before, "the reopen shows the same store");
     drop(reopened);
     target.cleanup().unwrap();
+}
+
+#[test]
+fn a_failed_flush_request_is_reported_and_the_commits_are_kept() {
+    let (mut target, db, plan, before) = armed("close-flush-failure");
+    plan.arm_close_flush_failure();
+    let error = refused(close_within_bound(db));
+    assert!(matches!(
+        error.cause(),
+        CloseCause::Storage {
+            step: CloseStep::FlushMemtables,
+            ..
+        }
+    ));
+    assert!(
+        error
+            .to_string()
+            .ends_with("; commits not yet in table files stay in the synced write-ahead log"),
+        "{error}"
+    );
+    // Dropping the handle releases the path, and the log still holds what was not flushed.
+    drop(error.into_database());
+    let db = Database::open(target.path()).unwrap();
+    assert_eq!(state(&db), before);
+    closes_and_frees(&mut target, db, &before);
 }
 
 #[test]
@@ -134,6 +159,7 @@ fn a_limit_spent_at_any_check_returns_the_handle_and_the_next_close_goes_on() {
     for step in [
         CloseStep::Entry,
         CloseStep::SyncLog,
+        CloseStep::FlushMemtables,
         CloseStep::WaitBackground,
         CloseStep::DiskHeadroom,
         CloseStep::BeforeTeardown,
@@ -150,8 +176,12 @@ fn a_limit_spent_at_any_check_returns_the_handle_and_the_next_close_goes_on() {
 }
 
 #[test]
-fn a_panic_at_either_engine_step_releases_the_path_and_the_governor_once() {
-    for point in [CloseFaultPoint::SyncLog, CloseFaultPoint::WaitBackground] {
+fn a_panic_at_each_engine_step_releases_the_path_and_the_governor_once() {
+    for point in [
+        CloseFaultPoint::SyncLog,
+        CloseFaultPoint::FlushMemtables,
+        CloseFaultPoint::WaitBackground,
+    ] {
         let (mut target, db, plan, before) = armed("close-panic");
         let governor = db.governor().clone();
         plan.arm_close_panic(point);
@@ -169,6 +199,7 @@ fn a_panic_at_either_engine_step_releases_the_path_and_the_governor_once() {
         let said = payload.downcast_ref::<&str>().copied().unwrap_or_default();
         let at = match point {
             CloseFaultPoint::SyncLog => "log sync",
+            CloseFaultPoint::FlushMemtables => "flush request",
             CloseFaultPoint::WaitBackground => "wait",
         };
         assert!(said.contains(at), "{point:?}: {said}");
@@ -178,4 +209,98 @@ fn a_panic_at_either_engine_step_releases_the_path_and_the_governor_once() {
         drop(reopened);
         target.cleanup().unwrap();
     }
+}
+
+/// Every table file number the store's next flush can use, as paths not yet taken.
+fn next_table_files(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let newest = std::fs::read_dir(path)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            // The engine's numbered files; its old information logs end in a time stamp.
+            let number = name
+                .strip_suffix(".sst")
+                .or_else(|| name.strip_suffix(".log"))
+                .or_else(|| name.strip_prefix("MANIFEST-"))
+                .or_else(|| name.strip_prefix("OPTIONS-"))?;
+            number.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap();
+    (newest + 1..=newest + 40)
+        .map(|number| path.join(format!("{number:06}.sst")))
+        .collect()
+}
+
+/// The engine accepts the flush and then cannot write it: directories stand where its table files
+/// would go, which stops a privileged user too.
+#[test]
+fn a_flush_that_fails_after_it_was_accepted_is_reported_by_the_wait() {
+    let (mut target, db, _plan, before) = armed("close-flush-job-failure");
+    let blocked = next_table_files(target.path());
+    for file in &blocked {
+        std::fs::create_dir(file).unwrap();
+    }
+    let error = refused(close_within_bound(db));
+    assert!(
+        matches!(
+            error.cause(),
+            CloseCause::Storage {
+                step: CloseStep::WaitBackground,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("flush or compaction"), "{error}");
+    drop(error.into_database());
+    for file in &blocked {
+        std::fs::remove_dir(file).unwrap();
+    }
+    let db = Database::open(target.path()).unwrap();
+    assert_eq!(state(&db), before);
+    closes_and_frees(&mut target, db, &before);
+}
+
+/// The engine accepts the flush and its write does not return: its table files are pipes that
+/// nothing reads until the close has given up.
+#[test]
+fn a_flush_that_runs_past_the_limit_is_a_spent_limit_at_the_wait() {
+    let (mut target, db, _plan, before) = armed("close-flush-job-slow");
+    let pipes = next_table_files(target.path());
+    let made = std::process::Command::new("mkfifo")
+        .args(&pipes)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let limits = CloseLimits {
+        time_limit: Duration::from_secs(2),
+    };
+    let error = refused(db.close_with(limits));
+    assert!(
+        matches!(
+            error.cause(),
+            CloseCause::LimitSpent(CloseStep::WaitBackground)
+        ),
+        "{error}"
+    );
+    // Holding each pipe open lets the blocked write go on, and taking its name away makes the
+    // engine's later read of the file fail, so the job ends.
+    let held: Vec<_> = pipes
+        .iter()
+        .map(|pipe| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(pipe)
+                .unwrap();
+            std::fs::remove_file(pipe).unwrap();
+            file
+        })
+        .collect();
+    drop(error.into_database());
+    drop(held);
+    let db = Database::open(target.path()).unwrap();
+    assert_eq!(state(&db), before);
+    closes_and_frees(&mut target, db, &before);
 }

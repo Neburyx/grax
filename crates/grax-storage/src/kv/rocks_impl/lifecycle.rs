@@ -582,13 +582,13 @@ mod tests {
                     expected,
                     compatibility,
                 } => {
-                    assert_eq!((*found, *expected), (0, 4));
+                    assert_eq!((*found, *expected), (0, 5));
                     assert_eq!(
                         **compatibility,
                         CompatibilityMismatch {
                             intended: IntendedIdentity {
                                 engine: EngineIdentity::RocksDb,
-                                schema: 4,
+                                schema: 5,
                             },
                             detected: DetectedIdentity {
                                 target_kind: Some(DatabaseTargetKind::File),

@@ -380,11 +380,18 @@ fn chunked_reclamation_of_failed_backfills_ends_like_one_commit() {
     let seq = db.commit_seq().unwrap();
     assert_eq!(twin.commit_seq().unwrap(), seq);
 
-    for (store, commits) in [(db, 3), (twin, 1)] {
+    let reclaim = |store: &Database, commits| {
         let before = store.commit_seq().unwrap();
         let cleanups = store.reclaim_failed_generations().unwrap();
         assert_eq!(store.commit_seq().unwrap() - before, commits);
         assert_eq!(cleanups.len(), 3);
+        cleanups
+    };
+    let (cleanups, twin_cleanups) = (reclaim(db, 3), reclaim(twin, 1));
+    // A cleanup segment needs more room than the cap the reclamation ran under.
+    reopen(&mut chunked, WriteLimits::default());
+    let db = chunked.handle();
+    for (store, cleanups) in [(db, cleanups), (twin, twin_cleanups)] {
         for job in cleanups {
             run_to_removed(store, job);
         }

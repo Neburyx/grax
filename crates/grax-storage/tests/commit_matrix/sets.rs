@@ -167,6 +167,12 @@ fn index_setup(db: &Database) {
     assert_eq!(row.state, IndexState::Online);
 }
 
+/// The key of the count row of the indexed value `value`.
+fn value_row(value: i64) -> Vec<u8> {
+    let order = order_key::encode(&Value::Int(value)).unwrap();
+    [&k_gen(INDEX.0, INDEX.1)[..], &order].concat()
+}
+
 fn index_expected() -> Change {
     let entry = k_prop_index(
         INDEX.0,
@@ -179,6 +185,7 @@ fn index_expected() -> Change {
         .add("prop_index", &entry, &[])
         .alter("stat_index_entry_count", &counter, &be8(1), &be8(2))
         .alter("stat_index_distinct_count", &counter, &be8(1), &be8(2))
+        .add("stat_index_value_count", &value_row(8), &be8(1))
         .sorted()
 }
 
@@ -322,7 +329,8 @@ fn delete_expected() -> Change {
         change = change
             .remove("nodes", &be8(id), &record(id as i64))
             .remove("label_index", &k_label(1, id), &[])
-            .remove("prop_index", &entry, &[]);
+            .remove("prop_index", &entry, &[])
+            .remove("stat_index_value_count", &value_row(id as i64), &be8(1));
     }
     for (edge_id, src, dst) in [(0u64, 0u64, 1u64), (1, 2, 3)] {
         change = change

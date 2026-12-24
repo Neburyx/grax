@@ -12,8 +12,8 @@ mod segment_support;
 use bounded_support::{run_within, Scheduler};
 use grax_core::{LabelId, MemoryOwner, Reservation, Value};
 use grax_storage::{
-    Database, IndexJobId, IndexReadProduct, IndexScheduler, JobKind, JobStatus, SchedulerState,
-    StorageError, WriteLimits,
+    Database, Generation, IndexId, IndexJobId, IndexReadProduct, IndexScheduler, JobKind,
+    JobStatus, SchedulerState, StorageError, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use segment_support::*;
@@ -393,6 +393,19 @@ fn two_cleanups(tag: &str) -> (OwnedTemporaryDatabase<Arc<Database>>, [IndexJobI
             finish(&db, build);
         }
         jobs = db.reclaim_failed_generations()?;
+        // Only progress rows keep the retained error: it is made long enough that one key with
+        // them outweighs both keys, each written with its value's count, and the closing rows.
+        for index in [0, 1] {
+            let view = db.snapshot_read()?;
+            let mut row = view
+                .index_catalog(index, 0)?
+                .expect("a failed generation's row");
+            drop(view);
+            row.error = row.error.map(|error| error + &" ".repeat(64));
+            let write = db.begin_write()?;
+            write.set_index_catalog(IndexId(index), Generation(0), &row)?;
+            write.commit()?;
+        }
         db.arm_segment_log_for_test(8);
         Ok::<_, StorageError>(Arc::new(db))
     })

@@ -157,6 +157,7 @@ fn a_build_dropped_part_way_never_reaches_the_index_that_replaces_it() {
     };
     assert_eq!(state(db, cancelled), gone);
     assert_eq!(statistic_rows(db, cancelled), 0);
+    assert_eq!(value_rows(db, cancelled), 0);
     let removed = record(cancelled, JobKind::Drop, JobStatus::Removed, Some(2));
     assert_eq!(job(db, cleanup), removed);
     assert_eq!(job(db, build), stopped);

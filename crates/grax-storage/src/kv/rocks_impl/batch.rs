@@ -57,7 +57,8 @@ fn batch_family(family: CfId) -> BatchFamily {
         | CfId::PropIndex
         | CfId::StatIndexEntryCount
         | CfId::StatIndexDistinctCount
-        | CfId::IndexJobs => BatchFamily::Extended,
+        | CfId::IndexJobs
+        | CfId::StatIndexValueCount => BatchFamily::Extended,
         CfId::LabelFwd
         | CfId::LabelRev
         | CfId::ReltypeFwd
@@ -125,7 +126,7 @@ pub(crate) struct RocksMutationBatch<'session> {
     txn: &'session NativeTxn<'session>,
     live: &'session LiveReads,
     latch: &'session Arc<WriteLatch>,
-    handles: [Option<Arc<BoundColumnFamily<'session>>>; 24],
+    handles: [Option<Arc<BoundColumnFamily<'session>>>; 25],
 }
 
 impl<'session> RocksMutationBatch<'session> {
@@ -137,7 +138,7 @@ impl<'session> RocksMutationBatch<'session> {
         core_only: bool,
     ) -> Result<Self, StorageError> {
         live.refuse_write()?;
-        let mut handles: [Option<Arc<BoundColumnFamily<'session>>>; 24] =
+        let mut handles: [Option<Arc<BoundColumnFamily<'session>>>; 25] =
             std::array::from_fn(|_| None);
         for family in CfId::ALL {
             let open = match batch_family(family) {
@@ -365,8 +366,8 @@ mod tests {
     }
 
     #[test]
-    fn mutation_batch_supports_exactly_seventeen_families() {
-        assert_eq!(BATCH_FAMILIES.len(), 17);
+    fn mutation_batch_supports_exactly_eighteen_families() {
+        assert_eq!(BATCH_FAMILIES.len(), 18);
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         let session = owner.begin_write().unwrap();
@@ -381,8 +382,8 @@ mod tests {
     }
 
     #[test]
-    fn core_only_batch_skips_exactly_eight_families() {
-        assert_eq!(BATCH_EXTENDED.len(), 8);
+    fn core_only_batch_skips_exactly_nine_families() {
+        assert_eq!(BATCH_EXTENDED.len(), 9);
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         let session = owner.begin_write().unwrap();
@@ -528,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_writes_all_seventeen_families_that_a_reader_then_sees() {
+    fn a_batch_writes_all_eighteen_families_that_a_reader_then_sees() {
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         write_all_samples(&owner);

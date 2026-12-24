@@ -343,7 +343,7 @@ fn a_native_open_followed_by_a_schema_rejection_preserves_the_rows_and_the_famil
     *meta(&mut expected1, "schema_version") = 1u64.to_be_bytes().to_vec();
     *meta(&mut expected1, "commit_seq") = sequence.checked_add(1).unwrap().to_be_bytes().to_vec();
     assert_eq!(rows1, expected1);
-    assert_eq!(rows0.len(), 24);
+    assert_eq!(rows0.len(), 25);
 
     let files0 = snapshot(&store);
     assert!(

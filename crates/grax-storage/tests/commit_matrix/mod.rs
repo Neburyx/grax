@@ -54,8 +54,8 @@ impl Change {
     }
 }
 
-/// The 24 families, spelled out here and not taken from the store.
-pub const FAMILIES: [&str; 24] = [
+/// The 25 families, spelled out here and not taken from the store.
+pub const FAMILIES: [&str; 25] = [
     "meta",
     "nodes",
     "edges",
@@ -80,9 +80,10 @@ pub const FAMILIES: [&str; 24] = [
     "stat_index_entry_count",
     "stat_index_distinct_count",
     "index_jobs",
+    "stat_index_value_count",
 ];
 
-/// The observation covers exactly the 24 families, in order.
+/// The observation covers exactly the 25 families, in order.
 pub fn assert_inventory(rows: &Rows) {
     assert_eq!(
         rows.iter().map(|(name, _)| *name).collect::<Vec<_>>(),

@@ -16,6 +16,7 @@ use crate::IndexReadProduct as _;
 
 mod cleanup_resume;
 mod same_value;
+mod scan_end;
 
 const LABEL: LabelId = LabelId(1);
 const PROP: PropKeyId = PropKeyId(1);

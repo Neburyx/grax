@@ -516,7 +516,7 @@ fn build_after_removals() {
 
 /// The index's keys from `low` to `high`, both included, read by the engine alone and at most
 /// `take` of them, with the removed entries it skipped. `bounded` gives the iterator an upper
-/// bound just past `high`, which the database's own reads do not set.
+/// bound just past `high`, as the database's own reads do.
 fn engine_read(
     engine: &rocksdb::DB,
     low: &[u8],
@@ -550,9 +550,12 @@ fn engine_read(
 #[derive(Clone, Copy, PartialEq)]
 enum ReadCheck {
     Reported,
-    /// A first entry that lies before every removed entry: flat however it is read.
+    /// A first entry that lies before every removed entry: the database's cursor skips none, and
+    /// the engine alone stays flat with or without a bound. A read that stops at its first entry
+    /// never reaches them, so these rows pass without a bound too.
     FirstEntry,
-    /// The removed entries all lie past the range: none is skipped under an upper bound.
+    /// The removed entries all lie past the range: neither the database's cursor nor a bounded
+    /// engine iterator skips any.
     PastBound,
 }
 
@@ -613,10 +616,11 @@ fn count_read(
     match check {
         ReadCheck::Reported => {}
         ReadCheck::FirstEntry => {
-            let counts = [database, unbounded, bounded];
+            assert_eq!(database, 0);
+            let counts = [unbounded, bounded];
             assert!(counts.iter().all(|&count| count <= FLAT), "{counts:?}");
         }
-        ReadCheck::PastBound => assert_eq!(bounded, 0),
+        ReadCheck::PastBound => assert_eq!((database, bounded), (0, 0)),
     }
 }
 
@@ -688,24 +692,23 @@ fn reads_with_removed_entries_behind() {
                 );
             };
             let top = live.iter().map(|&(value, _)| value).max().unwrap();
-            read(
-                "equality, the lowest value",
-                (0, 0),
-                usize::MAX,
-                ReadCheck::Reported,
-            );
+            // Where values are shared, the removed entries have the live values too, so they lie
+            // inside these ranges and not past them. With all values different, the highest-value
+            // and whole-range rows fail without the database's bound; the lowest-value row does
+            // not, its next live entry coming before the removed ones.
+            let check = if matches!(data, Data::AllDifferent) {
+                ReadCheck::PastBound
+            } else {
+                ReadCheck::Reported
+            };
+            read("equality, the lowest value", (0, 0), usize::MAX, check);
             read(
                 "equality, the highest live value",
                 (top, top),
                 usize::MAX,
-                ReadCheck::Reported,
+                check,
             );
-            read(
-                "range, all live values",
-                (0, top),
-                usize::MAX,
-                ReadCheck::Reported,
-            );
+            read("range, all live values", (0, top), usize::MAX, check);
             read(
                 "first entry of all live values",
                 (0, top),

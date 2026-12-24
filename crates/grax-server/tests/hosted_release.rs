@@ -7,8 +7,9 @@ use std::time::Duration;
 use grax::{Database, Value};
 use grax_core::ErrorCode;
 use grax_server::{
-    shutdown, ExecutionService, FailureCause, HostedOptions, ReleaseStatus, ServerConfig,
-    ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome,
+    shutdown, CloseDetail, CloseLimits, ExecutionService, FailureCause, HostedOptions,
+    ReleaseStatus, RetainedDatabase, ServerConfig, ShutdownReport, ShutdownStatus, ShutdownStep,
+    StepOutcome,
 };
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -114,9 +115,9 @@ fn a_handle_held_outside_keeps_the_database_open() {
         assert_eq!(report.failed_step(), Some(ShutdownStep::ReleaseBackend));
         assert_eq!(
             release_outcome(&report),
-            StepOutcome::Failed(FailureCause::ActionFailed)
+            StepOutcome::Failed(FailureCause::Close(CloseDetail::FacadeHeld))
         );
-        assert_eq!(report.release_status(), Some(ReleaseStatus::NotCompleted));
+        assert_eq!(report.release_status(), Some(ReleaseStatus::Refused));
         assert_eq!(report.durable_work_settled(), Some(true));
         assert!(!db.is_serving(), "the claim is let go");
         assert_eq!(count(&db), 1);
@@ -129,6 +130,34 @@ fn a_handle_held_outside_keeps_the_database_open() {
         ));
         drop(service);
         drop(Database::open(&path).expect("dropping the service releases it"));
+        cleanup.checked_cleanup().expect("clean up");
+    });
+}
+
+#[test]
+fn the_host_takes_the_kept_handle_and_closes_it() {
+    bounded(|| {
+        let cleanup = temporary("taken");
+        let path = cleanup.path().expect("reserved path");
+        let db = Database::create(&path).expect("create database");
+        let service = ExecutionService::start_hosted(
+            db.clone(),
+            ServerConfig::default(),
+            HostedOptions::default(),
+        )
+        .expect("hosted start");
+        assert!(service.take_retained_database().is_none(), "nothing yet");
+        write_and_shut_down(&service);
+
+        let Some(RetainedDatabase::Facade(kept)) = service.take_retained_database() else {
+            panic!("the facade was not kept");
+        };
+        assert!(service.take_retained_database().is_none(), "given once");
+        drop(service);
+        drop(db);
+        kept.close_with(CloseLimits::default())
+            .expect("the only handle closes");
+        drop(Database::open(&path).expect("closed"));
         cleanup.checked_cleanup().expect("clean up");
     });
 }

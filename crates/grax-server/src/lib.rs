@@ -58,8 +58,8 @@ pub use bootstrap::{
 };
 pub use config::ServerConfig;
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
-pub use grax_storage::CloseLimits;
-pub use hosted::{HostedOptions, ReleaseStatus, ShutdownDeadlines};
+pub use grax_storage::{CloseLimits, CloseStep};
+pub use hosted::{CloseDetail, HostedOptions, ReleaseStatus, RetainedDatabase, ShutdownDeadlines};
 // The minimal public shutdown facade: the step names, their
 // outcomes and causes, the closed terminal status, an immutable post-hoc report, and one
 // listener-free async trigger. Deliberately narrower than the internal `lifecycle`/
@@ -107,5 +107,5 @@ pub use service::{ExecutionService, QueryMode, QueryOutcome, ServerQueryError, S
 // through `ExecutionService::execute_write`). A successful write carries the core-owned
 // `StatementOutcome::Write`, re-exported here so the write outcome is nameable at the server surface
 // without reaching for `grax_core` directly (Slice 11b).
-pub use grax_core::StatementOutcome;
+pub use grax_core::{ErrorCode, StatementOutcome};
 pub use writer::{AwaitedWrite, ServerWriteError, WriteStatus, WritesAtShutdown};

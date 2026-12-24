@@ -29,7 +29,7 @@
 //! `ShutdownCoordinator`/`Lifecycle`) a real, live, non-test caller. Any item still dead after that
 //! wiring carries its own narrow, individually justified `#[allow(dead_code)]`.
 
-use crate::hosted::{DurableWork, Release, ReleaseStatus};
+use crate::hosted::{CloseDetail, DurableWork, Release, ReleaseStatus, RetainedDatabase};
 use crate::writer::{WriteRecord, WritesAtShutdown};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -833,6 +833,8 @@ impl ShutdownStep {
 pub(crate) struct ShutdownActionError {
     message: Arc<str>,
     timed_out: bool,
+    /// Why a close did not release the database.
+    close: Option<CloseDetail>,
 }
 
 impl ShutdownActionError {
@@ -840,6 +842,15 @@ impl ShutdownActionError {
         ShutdownActionError {
             message: message.into(),
             timed_out: false,
+            close: None,
+        }
+    }
+
+    /// The database did not close.
+    pub(crate) fn close(detail: CloseDetail) -> Self {
+        ShutdownActionError {
+            close: Some(detail),
+            ..Self::new("the database did not close")
         }
     }
 
@@ -922,6 +933,8 @@ pub enum FailureCause {
     SchedulerWorkerPanicked,
     WriterThreadPanicked,
     LogFailed,
+    /// The database did not close.
+    Close(CloseDetail),
 }
 
 /// An immutable, public, post-hoc snapshot of one completed shutdown run: its terminal
@@ -1220,6 +1233,12 @@ impl ShutdownCoordinator {
     /// Report the release status of a hosted service.
     pub(crate) fn track_release(&self, release: Arc<Release>) {
         lock_run(&self.inner).release = Some(release);
+    }
+
+    /// The handle a hosted service's close did not give up, once.
+    pub(crate) fn take_retained(&self) -> Option<RetainedDatabase> {
+        let release = lock_run(&self.inner).release.clone();
+        release.and_then(|release| release.take_retained())
     }
 
     /// Finish what a completed run left unfinished. False before the result is published, so this
@@ -1752,7 +1771,11 @@ fn failure_cause(outcome: ShutdownStepOutcome) -> ShutdownFailureCause {
 fn public_outcome(barrier: &ShutdownBarrier) -> StepOutcome {
     match barrier.outcome {
         ShutdownStepOutcome::Completed => StepOutcome::Completed,
-        ShutdownStepOutcome::Failed(_) => StepOutcome::Failed(action_failure_cause(barrier.step)),
+        ShutdownStepOutcome::Failed(ref error) => StepOutcome::Failed(
+            error
+                .close
+                .map_or_else(|| action_failure_cause(barrier.step), FailureCause::Close),
+        ),
         ShutdownStepOutcome::TimedOut => StepOutcome::TimedOut,
         ShutdownStepOutcome::Panicked => StepOutcome::Failed(FailureCause::Panicked),
         ShutdownStepOutcome::Invariant(_) => StepOutcome::Failed(FailureCause::ActionFailed),
@@ -1778,7 +1801,7 @@ fn action_failure_cause(step: ShutdownStep) -> FailureCause {
 /// Dispose of a caught panic payload in a second, nested isolation boundary (mirrors
 /// `grax_core::cancel::run_isolated`): an ordinary payload is freed here, and only a payload whose own
 /// destructor *also* panics is finally leaked, so a double-panicking payload can never unwind out.
-fn dispose_payload(payload: Box<dyn Any + Send>) {
+pub(crate) fn dispose_payload(payload: Box<dyn Any + Send>) {
     if let Err(doomed) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         std::mem::forget(doomed);
     }

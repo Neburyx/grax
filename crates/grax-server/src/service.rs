@@ -830,7 +830,7 @@ impl ExecutionService {
             // Arc<Guard> drops. A hosted service closes the database between the two (`Release`).
             Box::new(move || {
                 if let Some(release) = &close {
-                    return release.run().map_err(ShutdownActionError::new);
+                    return release.run();
                 }
                 read_db_cell.release();
                 service_db_cell.release();
@@ -1493,6 +1493,21 @@ impl ExecutionService {
     /// publish through (Phase 5 Slice 20.2-S3m).
     pub(crate) fn listener_control(&self) -> &StopListeners {
         &self.listener_control
+    }
+
+    /// Take the database handle a hosted shutdown kept, so that the host can close it once whatever
+    /// held it is gone.
+    ///
+    /// A handle is kept when the close gave one back, and also when reads of the service still held
+    /// the database, so that no close was tried. The first call that finds it transfers ownership
+    /// to the caller: later calls return `None`, and dropping the service no longer releases it. A
+    /// handle that is not taken stays with the service until the service is dropped.
+    ///
+    /// `None` before the release step, after a release, after a close that panicked and for an
+    /// embedded service. `None` also when the durable work was unfinished: nothing was taken from
+    /// the service then, and only dropping the service lets go of the database.
+    pub fn take_retained_database(&self) -> Option<crate::RetainedDatabase> {
+        self.shutdown_coordinator.take_retained()
     }
 
     /// Finish what a hosted shutdown could not: seal admission, drain commits, and join the

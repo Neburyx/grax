@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use grax::{Database, DatabaseCloseError};
-use grax_storage::CloseLimits;
+use grax_core::ErrorCode;
+use grax_storage::{CloseCause, CloseError, CloseLimits, CloseStep};
 
 #[cfg(test)]
 use crate::lifecycle::DurableOp;
-use crate::lifecycle::{Lifecycle, ShutdownStep, WorkClass};
+use crate::lifecycle::{dispose_payload, Lifecycle, ShutdownActionError, ShutdownStep, WorkClass};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 use crate::writer::{WriteRecord, WriterLane};
 
@@ -220,66 +221,171 @@ impl DurableWork {
 pub enum ReleaseStatus {
     /// The database closed. `overran` if that took longer than its time limit.
     Released { overran: bool },
-    /// The close was not attempted or did not complete. A handle it did not give up stays with the
-    /// service until the service is dropped.
+    /// Something else still held the database, so it was not closed.
+    Refused,
+    /// The close was not attempted or did not complete.
     NotCompleted,
 }
 
-/// A database that is still to be closed, or that a close did not give up.
-pub(crate) enum RetainedDatabase {
+/// Why a database did not close.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CloseDetail {
+    /// Another handle of the database facade, or a read opened through it, exists.
+    FacadeHeld,
+    /// Storage found itself still in use. Each field says one way in which it was.
+    StorageRefused {
+        shared_handle: bool,
+        open_reads: bool,
+        writer_active: bool,
+        scheduler_registered: bool,
+    },
+    /// Reads of the service had not let go of the database, so no close was tried.
+    ReadersOutstanding,
+    /// The close's time limit was spent at or before `step`.
+    LimitSpent { step: CloseStep },
+    /// Storage failed at `step`.
+    StorageFailed { step: CloseStep, code: ErrorCode },
+    /// The close panicked. Nothing is claimed about the path.
+    Panicked,
+    /// A reason this server does not know.
+    Unrecognised,
+}
+
+/// A database that is still to be closed, or that a close did not give up. A handle kept by a
+/// service is taken with
+/// [`ExecutionService::take_retained_database`](crate::ExecutionService::take_retained_database).
+#[non_exhaustive]
+pub enum RetainedDatabase {
+    /// The database facade.
     Facade(Database),
     /// The storage handle, where there is no facade or the facade is already gone.
     Storage(grax_storage::Database),
 }
 
+impl std::fmt::Debug for RetainedDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Facade(_) => "RetainedDatabase::Facade",
+            Self::Storage(_) => "RetainedDatabase::Storage",
+        })
+    }
+}
+
 pub(crate) struct Closed {
     pub(crate) status: ReleaseStatus,
-    #[allow(dead_code)] // never read: kept for the ownership it holds
+    /// `None` exactly when the database is released.
+    pub(crate) detail: Option<CloseDetail>,
     pub(crate) retained: Option<RetainedDatabase>,
     /// A refusal of a kind not known here. It owns whatever it did not give up.
-    #[allow(dead_code)]
-    unrecognised: Option<DatabaseCloseError>,
+    #[allow(dead_code)] // never read: kept for the ownership it holds
+    pub(crate) unrecognised: Option<DatabaseCloseError>,
 }
 
 impl Closed {
-    fn not_completed(retained: Option<RetainedDatabase>) -> Closed {
+    /// A close that succeeded, having taken `elapsed` of its `limit`.
+    pub(crate) fn released(elapsed: Duration, limit: Duration) -> Closed {
         Closed {
-            status: ReleaseStatus::NotCompleted,
+            status: ReleaseStatus::Released {
+                overran: elapsed > limit,
+            },
+            detail: None,
+            retained: None,
+            unrecognised: None,
+        }
+    }
+
+    fn kept(
+        status: ReleaseStatus,
+        detail: CloseDetail,
+        retained: Option<RetainedDatabase>,
+    ) -> Closed {
+        Closed {
+            status,
+            detail: Some(detail),
             retained,
             unrecognised: None,
         }
     }
+
+    fn storage(error: CloseError) -> Closed {
+        let (cause, database) = error.into_parts();
+        let (status, detail) = match cause {
+            CloseCause::Refused(alive) => (
+                ReleaseStatus::Refused,
+                CloseDetail::StorageRefused {
+                    shared_handle: alive.shared_core
+                        || alive.other_holders.is_some_and(|holders| holders > 0),
+                    open_reads: alive.open_reads > 0,
+                    writer_active: alive.writer_active,
+                    scheduler_registered: alive.scheduler_registered,
+                },
+            ),
+            CloseCause::LimitSpent(step) => (
+                ReleaseStatus::NotCompleted,
+                CloseDetail::LimitSpent { step },
+            ),
+            CloseCause::Storage { step, error } => (
+                ReleaseStatus::NotCompleted,
+                CloseDetail::StorageFailed {
+                    step,
+                    code: grax::Error::Storage(error).code(),
+                },
+            ),
+            _ => (ReleaseStatus::NotCompleted, CloseDetail::Unrecognised),
+        };
+        Closed::kept(status, detail, Some(RetainedDatabase::Storage(database)))
+    }
 }
 
 /// Close `database` and say what became of it. It takes nothing of a service's, so it serves as
-/// well where there is none.
+/// well where there is none. A scheduler to be settled first is the caller's to settle. A close
+/// that panics is caught and reported, with nothing kept.
 pub(crate) fn close_database(database: RetainedDatabase, limits: CloseLimits) -> Closed {
-    let storage_result = match database {
+    match catch_unwind(AssertUnwindSafe(|| close_and_classify(database, limits))) {
+        Ok(closed) => closed,
+        Err(payload) => {
+            #[cfg(test)]
+            CAUGHT_CLOSE_PANIC.set(payload.downcast_ref::<&str>().copied());
+            dispose_payload(payload);
+            Closed::kept(ReleaseStatus::NotCompleted, CloseDetail::Panicked, None)
+        }
+    }
+}
+
+fn close_and_classify(database: RetainedDatabase, limits: CloseLimits) -> Closed {
+    let result = match database {
         RetainedDatabase::Facade(db) => match db.close_with(limits) {
             Ok(report) => Ok(report),
             Err(DatabaseCloseError::Storage(error)) => Err(error),
+            // The holder counts may read zero by now, so nothing is made of them.
             Err(DatabaseCloseError::Held { database, .. }) => {
-                return Closed::not_completed(Some(RetainedDatabase::Facade(database)));
+                return Closed::kept(
+                    ReleaseStatus::Refused,
+                    CloseDetail::FacadeHeld,
+                    Some(RetainedDatabase::Facade(database)),
+                );
             }
             Err(other) => {
                 return Closed {
                     unrecognised: Some(other),
-                    ..Closed::not_completed(None)
+                    ..Closed::kept(ReleaseStatus::NotCompleted, CloseDetail::Unrecognised, None)
                 };
             }
         },
         RetainedDatabase::Storage(storage) => storage.close_with(limits),
     };
-    match storage_result {
-        Ok(report) => Closed {
-            status: ReleaseStatus::Released {
-                overran: report.elapsed > report.limit,
-            },
-            retained: None,
-            unrecognised: None,
-        },
-        Err(error) => Closed::not_completed(Some(RetainedDatabase::Storage(error.into_database()))),
+    match result {
+        Ok(report) => Closed::released(report.elapsed, report.limit),
+        Err(error) => Closed::storage(error),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The message of the last close panic caught on this thread.
+    static CAUGHT_CLOSE_PANIC: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The release step of a hosted shutdown. What it cannot give up it keeps, for as long as the
@@ -313,7 +419,12 @@ impl Release {
             read_db,
             read_guard,
             limits,
-            outcome: Mutex::new(Closed::not_completed(None)),
+            outcome: Mutex::new(Closed {
+                status: ReleaseStatus::NotCompleted,
+                detail: None,
+                retained: None,
+                unrecognised: None,
+            }),
         }
     }
 
@@ -324,32 +435,42 @@ impl Release {
             .status
     }
 
+    /// The handle a close did not give up, once.
+    pub(crate) fn take_retained(&self) -> Option<RetainedDatabase> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retained
+            .take()
+    }
+
     /// Close the database if the durable work is done and no reader still holds it. The error says
     /// why it is still held.
-    pub(crate) fn run(&self) -> Result<(), &'static str> {
+    pub(crate) fn run(&self) -> Result<(), ShutdownActionError> {
         if !self.durable.settled() {
-            return Err("durable work is unfinished");
+            return Err(ShutdownActionError::new("durable work is unfinished"));
         }
         let _guards = GuardsLast([&self.read_guard, &self.durable.guard]);
         let (read_db, read_readers) = self.read_db.take();
         // The close needs the only handle.
         drop(read_db);
         let (db, readers) = self.durable.db.take();
-        let db = db.ok_or("the database was already released")?;
+        let db = db.ok_or_else(|| ShutdownActionError::new("the database was already released"))?;
         let database = RetainedDatabase::Facade(db);
         let closed = if read_readers + readers > 0 {
-            Closed::not_completed(Some(database))
+            Closed::kept(
+                ReleaseStatus::NotCompleted,
+                CloseDetail::ReadersOutstanding,
+                Some(database),
+            )
         } else {
             close_database(database, self.limits)
         };
-        let status = closed.status;
+        let detail = closed.detail;
         *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = closed;
         #[cfg(test)]
         self.durable.lifecycle.durable_fault_point(DurableOp::Close);
-        match status {
-            ReleaseStatus::Released { .. } => Ok(()),
-            ReleaseStatus::NotCompleted => Err("the database did not close"),
-        }
+        detail.map_or(Ok(()), |detail| Err(ShutdownActionError::close(detail)))
     }
 }
 
@@ -404,7 +525,8 @@ mod tests {
     use crate::{ExecutionService, QueryMode, ServerConfig, ServerWriteError, WriteStatus};
     use grax::log::{BoundedLogController, LogConfig};
     use grax::Database;
-    use grax_core::{ActiveServiceClaim, ErrorCode};
+    use grax_core::ActiveServiceClaim;
+    use grax_storage::{path_is_claimed_for_test, CloseFaultPoint};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::collections::HashMap;
     use std::future::Future;
@@ -478,7 +600,10 @@ mod tests {
         let (report_tx, report) = mpsc::channel();
         std::thread::spawn(move || {
             service.shutdown();
-            report_tx.send(service.shutdown_coordinator().project_shutdown_report())
+            let report = service.shutdown_coordinator().project_shutdown_report();
+            // Gone before the report is out, so that the test's handle is the last one.
+            drop(service);
+            report_tx.send(report)
         });
         report
     }
@@ -509,53 +634,67 @@ mod tests {
     #[test]
     fn a_parked_read_times_out_the_drain_and_later_steps_run() {
         bounded(|| {
-            let cleanup = temporary("parked-read");
-            let path = cleanup.path().expect("reserved path");
-            let db = Database::create(&path).expect("create database");
-            let _scratch = Scratch(cleanup);
-            let service =
-                ExecutionService::start_hosted(db, ServerConfig::default(), reader_drain(DEADLINE))
-                    .expect("hosted start");
-            let runtime = runtime();
-            let hold = service.hold_reads_until_dropped();
-            let _context = runtime.enter();
-            let mut read = Box::pin(service.execute_read("RETURN 1".to_owned(), HashMap::new()));
-            assert!(poll_once(&mut read).is_pending());
-            while hold.parked() != 1 {
-                std::thread::yield_now();
+            for taken in [false, true] {
+                parked_read(taken);
             }
-
-            let started = Instant::now();
-            let report = shut_down(&service)
-                .recv_timeout(BOUND)
-                .expect("shutdown returns over a parked read");
-
-            assert!(started.elapsed() >= DEADLINE);
-            assert_eq!(report.failed_step(), Some(ShutdownStep::DrainReaders));
-            assert_eq!(
-                report.step_outcomes(),
-                steps_except(&[
-                    (ShutdownStep::DrainReaders, StepOutcome::TimedOut),
-                    UNRELEASED
-                ])
-            );
-            assert_eq!(report.release_status(), Some(ReleaseStatus::NotCompleted));
-            assert_eq!(hold.parked(), 1, "the read was not interrupted");
-            drop(hold);
-            drop(runtime.block_on(read));
-            drop(_context);
-            drop(runtime);
-
-            // With no reader left the path is still held: the service kept the database.
-            assert!(
-                matches!(Database::open(&path), Err(error) if error.code() == ErrorCode::DatabaseBusy)
-            );
-            while Arc::strong_count(&service) != 1 {
-                std::thread::yield_now();
-            }
-            drop(service);
-            drop(Database::open(&path).expect("dropping the service releases it"));
         });
+    }
+
+    fn parked_read(taken: bool) {
+        let cleanup = temporary("parked-read");
+        let path = cleanup.path().expect("reserved path");
+        let db = Database::create(&path).expect("create database");
+        let _scratch = Scratch(cleanup);
+        let service =
+            ExecutionService::start_hosted(db, ServerConfig::default(), reader_drain(DEADLINE))
+                .expect("hosted start");
+        let runtime = runtime();
+        let hold = service.hold_reads_until_dropped();
+        let _context = runtime.enter();
+        let mut read = Box::pin(service.execute_read("RETURN 1".to_owned(), HashMap::new()));
+        assert!(poll_once(&mut read).is_pending());
+        while hold.parked() != 1 {
+            std::thread::yield_now();
+        }
+
+        let started = Instant::now();
+        let report = shut_down(&service)
+            .recv_timeout(BOUND)
+            .expect("shutdown returns over a parked read");
+
+        assert!(started.elapsed() >= DEADLINE);
+        assert_eq!(report.failed_step(), Some(ShutdownStep::DrainReaders));
+        assert_eq!(
+            report.step_outcomes(),
+            steps_except(&[
+                (ShutdownStep::DrainReaders, StepOutcome::TimedOut),
+                unreleased(CloseDetail::ReadersOutstanding)
+            ])
+        );
+        assert_eq!(report.release_status(), Some(ReleaseStatus::NotCompleted));
+        assert_eq!(hold.parked(), 1, "the read was not interrupted");
+        drop(hold);
+        drop(runtime.block_on(read));
+        drop(_context);
+        drop(runtime);
+
+        // With no reader left the path is still held: the service kept the database.
+        assert!(
+            matches!(Database::open(&path), Err(error) if error.code() == ErrorCode::DatabaseBusy)
+        );
+        while Arc::strong_count(&service) != 1 {
+            std::thread::yield_now();
+        }
+        if taken {
+            let handle = service.take_retained_database().expect("kept");
+            assert!(matches!(handle, RetainedDatabase::Facade(_)));
+            assert!(service.take_retained_database().is_none(), "given once");
+            let closed = close_database(handle, CloseLimits::default());
+            assert_eq!(closed.status, RELEASED);
+            drop(Database::open(&path).expect("the taken handle closed it"));
+        }
+        drop(service);
+        drop(Database::open(&path).expect("dropping the service releases it"));
     }
 
     #[test]
@@ -861,6 +1000,15 @@ mod tests {
 
     impl Run {
         fn start(tag: &str, writer_hook: WriterHook, plan: grax_storage::FaultPlan) -> Run {
+            Run::start_with(tag, writer_hook, plan, HostedOptions::default())
+        }
+
+        fn start_with(
+            tag: &str,
+            writer_hook: WriterHook,
+            plan: grax_storage::FaultPlan,
+            options: HostedOptions,
+        ) -> Run {
             let cleanup = temporary(tag);
             let path = cleanup.path().expect("reserved path");
             let storage =
@@ -882,7 +1030,7 @@ mod tests {
                 TestHook::default(),
                 writer_hook,
                 Lifecycle::new_with_test_event_sender(events_tx),
-                Some(HostedOptions::default()),
+                Some(options),
                 Some(controller),
             )
             .expect("hosted start");
@@ -948,6 +1096,44 @@ mod tests {
             write
         }
 
+        /// Shut down, expecting only the release step to fail, on `detail`, and the claim to go.
+        fn shut_down_unreleased(&self, status: ReleaseStatus, detail: CloseDetail) {
+            let report = shut_down(&self.service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+            self.assert_unreleased(&report, status, detail);
+        }
+
+        fn assert_unreleased(
+            &self,
+            report: &ShutdownReport,
+            status: ReleaseStatus,
+            detail: CloseDetail,
+        ) {
+            assert_eq!(report.failed_step(), Some(ShutdownStep::ReleaseBackend));
+            assert_eq!(report.step_outcomes(), steps_except(&[unreleased(detail)]));
+            assert_eq!(report.release_status(), Some(status));
+            assert!(!self.claim.is_active(), "the claim is held");
+        }
+
+        /// Take the storage handle a close gave back, see that it reads, and close it.
+        fn close_retained_storage(&self) {
+            assert!(path_is_claimed_for_test(&self.path).expect("resolve"));
+            let Some(RetainedDatabase::Storage(storage)) = self.service.take_retained_database()
+            else {
+                panic!("the storage handle was not kept");
+            };
+            assert!(
+                self.service.take_retained_database().is_none(),
+                "given once"
+            );
+            drop(storage.begin_read().expect("the kept handle still reads"));
+            let database = RetainedDatabase::Storage(storage);
+            let closed = close_database(database, CloseLimits::default());
+            assert_eq!(closed.status, RELEASED);
+            assert!(!path_is_claimed_for_test(&self.path).expect("resolve"));
+        }
+
         /// Through a handle that is gone again when this returns.
         fn scheduler_state(&self) -> grax::SchedulerState {
             self.service.db_cell().clone_db().scheduler_state()
@@ -990,6 +1176,16 @@ mod tests {
 
     const RELEASED: ReleaseStatus = ReleaseStatus::Released { overran: false };
     const PANICKED: StepOutcome = StepOutcome::Failed(FailureCause::Panicked);
+    const SHARED: CloseDetail = CloseDetail::StorageRefused {
+        shared_handle: true,
+        open_reads: false,
+        writer_active: false,
+        scheduler_registered: false,
+    };
+    const fn unreleased(detail: CloseDetail) -> (ShutdownStep, StepOutcome) {
+        let cause = FailureCause::Close(detail);
+        (ShutdownStep::ReleaseBackend, StepOutcome::Failed(cause))
+    }
     const UNRELEASED: (ShutdownStep, StepOutcome) = (
         ShutdownStep::ReleaseBackend,
         StepOutcome::Failed(FailureCause::ActionFailed),
@@ -1138,6 +1334,24 @@ mod tests {
             assert!(run.service.finish_durable_work());
             assert_eq!(run.report(), report, "the report is as published");
             run.assert_left_open();
+
+            // Nothing was closed, so there is nothing to take, and only the service lets go.
+            assert!(run.service.take_retained_database().is_none());
+            drop(report);
+            run.assert_left_open();
+            let Run {
+                service,
+                claim,
+                path,
+                ..
+            } = run;
+            while Arc::strong_count(&service) != 1 {
+                std::thread::yield_now();
+            }
+            assert!(path_is_claimed_for_test(&path).expect("resolve"));
+            drop(service);
+            assert!(!claim.is_active(), "the claim outlived the service");
+            assert!(!path_is_claimed_for_test(&path).expect("resolve"));
         });
     }
 
@@ -1256,7 +1470,11 @@ mod tests {
             let finish = |service: &Arc<ExecutionService>| {
                 let service = Arc::clone(service);
                 let (done_tx, done) = mpsc::channel();
-                std::thread::spawn(move || done_tx.send(service.finish_durable_work()));
+                std::thread::spawn(move || {
+                    let finished = service.finish_durable_work();
+                    drop(service);
+                    done_tx.send(finished)
+                });
                 done
             };
             let first = finish(&run.service);
@@ -1334,7 +1552,8 @@ mod tests {
             let limits = CloseLimits::default();
             let close_storage = |database| {
                 let closed = close_database(database, limits);
-                assert_eq!(closed.status, ReleaseStatus::NotCompleted);
+                assert_eq!(closed.status, ReleaseStatus::Refused);
+                assert_eq!(closed.detail, Some(SHARED));
                 let Some(RetainedDatabase::Storage(storage)) = closed.retained else {
                     panic!("the storage handle was not given back");
                 };
@@ -1368,6 +1587,7 @@ mod tests {
                 let closed = close_database(database, limits);
 
                 assert_eq!(closed.status, RELEASED);
+                assert_eq!(closed.detail, None);
                 assert!(closed.retained.is_none());
             }
             drop(Database::open(&path).expect("the path is free"));
@@ -1393,6 +1613,7 @@ mod tests {
                 steps_except(&[(ShutdownStep::ReleaseBackend, PANICKED)])
             );
             run.assert_released();
+            assert!(run.service.take_retained_database().is_none());
         });
     }
 
@@ -1521,6 +1742,192 @@ mod tests {
             db.session()
                 .run("RETURN 1", HashMap::new())
                 .expect("the clone works");
+        });
+    }
+
+    #[test]
+    fn an_external_read_transaction_is_refused_after_a_timed_out_drain() {
+        bounded(|| {
+            let cleanup = temporary("external-read");
+            let path = cleanup.path().expect("reserved path");
+            let _scratch = Scratch(cleanup);
+            let db = Database::create(&path).expect("create database");
+            let outside = db.begin_read().expect("read transaction");
+            let (done_tx, done) = mpsc::channel();
+            let mut read_hook = TestHook::default();
+            read_hook.completed = Some(done_tx);
+            let service = ExecutionService::start_hooked(
+                db,
+                ServerConfig::default(),
+                read_hook,
+                WriterHook::default(),
+                Lifecycle::new(),
+                Some(reader_drain(DEADLINE)),
+                None,
+            )
+            .expect("hosted start");
+            let runtime = runtime();
+            let _stream = runtime
+                .block_on(service.execute_read("RETURN 1".to_owned(), HashMap::new()))
+                .expect("read");
+            done.recv_timeout(BOUND).expect("the producer exits");
+
+            let report = shut_down(&service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+
+            assert_eq!(
+                report.step_outcomes(),
+                steps_except(&[
+                    (ShutdownStep::DrainReaders, StepOutcome::TimedOut),
+                    unreleased(CloseDetail::FacadeHeld)
+                ])
+            );
+            assert_eq!(report.release_status(), Some(ReleaseStatus::Refused));
+            outside
+                .run("RETURN 1", HashMap::new())
+                .expect("the outside read still works");
+            let handle = service.take_retained_database().expect("kept");
+            assert!(matches!(handle, RetainedDatabase::Facade(_)));
+            assert!(service.take_retained_database().is_none(), "given once");
+            drop(outside);
+            let closed = close_database(handle, CloseLimits::default());
+            assert_eq!(closed.status, RELEASED);
+            drop(Database::open(&path).expect("closed"));
+        });
+    }
+
+    #[test]
+    fn an_early_failure_does_not_hide_a_refusal() {
+        bounded(|| {
+            let run = Run::new("failure-then-refusal");
+            run.fail(DurableOp::Scheduler);
+            let outside = run.service.db_cell().clone_db();
+
+            let report = shut_down(&run.service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+
+            assert_eq!(report.failed_step(), Some(ShutdownStep::StopScheduler));
+            assert_eq!(
+                report.step_outcomes(),
+                steps_except(&[
+                    (ShutdownStep::StopScheduler, PANICKED),
+                    unreleased(CloseDetail::FacadeHeld)
+                ])
+            );
+            assert_eq!(report.release_status(), Some(ReleaseStatus::Refused));
+            drop(outside);
+        });
+    }
+
+    #[test]
+    fn a_storage_handle_held_outside_is_reported_and_the_handle_kept() {
+        bounded(|| {
+            let run = Run::new("storage-held");
+            let outside = run.service.db_cell().clone_db().storage().clone();
+
+            run.shut_down_unreleased(ReleaseStatus::Refused, SHARED);
+
+            drop(outside);
+            run.close_retained_storage();
+        });
+    }
+
+    #[test]
+    fn a_close_that_does_not_complete_keeps_a_handle_that_reads() {
+        bounded(|| {
+            let mut options = HostedOptions::default();
+            options.close_limits.time_limit = Duration::ZERO;
+            let run = Run::start_with(
+                "no-time",
+                WriterHook::default(),
+                grax_storage::FaultPlan::new(),
+                options,
+            );
+            let spent = CloseDetail::LimitSpent {
+                step: CloseStep::Entry,
+            };
+            run.shut_down_unreleased(ReleaseStatus::NotCompleted, spent);
+            run.close_retained_storage();
+
+            let plan = grax_storage::FaultPlan::new();
+            let run = Run::start("sync-failure", WriterHook::default(), plan.clone());
+            plan.arm_close_sync_failure();
+            let failed = CloseDetail::StorageFailed {
+                step: CloseStep::SyncLog,
+                code: ErrorCode::IoError,
+            };
+            run.shut_down_unreleased(ReleaseStatus::NotCompleted, failed);
+            run.close_retained_storage();
+        });
+    }
+
+    #[test]
+    fn a_success_past_its_limit_is_released_and_says_so() {
+        let limit = Duration::from_millis(1);
+        for (elapsed, overran) in [(limit, false), (limit * 2, true)] {
+            let closed = Closed::released(elapsed, limit);
+            assert_eq!(closed.status, ReleaseStatus::Released { overran });
+            assert_eq!(closed.detail, None);
+            assert!(closed.retained.is_none());
+        }
+    }
+
+    #[test]
+    fn a_close_that_panics_is_reported_and_keeps_nothing() {
+        bounded(|| {
+            for (point, said) in [
+                (CloseFaultPoint::SyncLog, "log sync"),
+                (CloseFaultPoint::WaitBackground, "wait"),
+            ] {
+                // Called directly, so the payload caught is on this thread.
+                let cleanup = temporary("close-panic-direct");
+                let path = cleanup.path().expect("reserved path");
+                let _scratch = Scratch(cleanup);
+                let plan = grax_storage::FaultPlan::new();
+                let storage =
+                    grax_storage::Database::create_with_fault_plan_for_test(&path, plan.clone())
+                        .expect("create gated storage");
+                plan.arm_close_panic(point);
+                let database = RetainedDatabase::Storage(storage);
+                let closed = close_database(database, CloseLimits::default());
+                let payload = CAUGHT_CLOSE_PANIC.take().expect("a panic was caught");
+                assert!(payload.contains(said), "{point:?}: {payload}");
+                assert_eq!(closed.status, ReleaseStatus::NotCompleted);
+                assert_eq!(closed.detail, Some(CloseDetail::Panicked));
+                assert!(closed.retained.is_none());
+
+                let plan = grax_storage::FaultPlan::new();
+                let run = Run::start("close-panic", WriterHook::default(), plan.clone());
+                run.commit(&runtime());
+                plan.arm_close_panic(point);
+                // The coordinator runs on its caller's thread, so what it caught is read there.
+                let service = Arc::clone(&run.service);
+                let (report_tx, hosted) = mpsc::channel();
+                std::thread::spawn(move || {
+                    service.shutdown();
+                    let report = service.shutdown_coordinator().project_shutdown_report();
+                    drop(service);
+                    report_tx
+                        .send((report, CAUGHT_CLOSE_PANIC.take()))
+                        .expect("the test waits");
+                });
+                let (report, payload) = hosted.recv_timeout(BOUND).expect("shutdown returns");
+
+                let payload = payload.expect("the hosted close panicked");
+                assert!(payload.contains(said), "{point:?}: {payload}");
+                run.assert_unreleased(&report, ReleaseStatus::NotCompleted, CloseDetail::Panicked);
+                assert!(run.service.take_retained_database().is_none());
+                // Storage releases the path as its own unwind passes, with the service alive.
+                assert!(!path_is_claimed_for_test(&run.path).expect("resolve"));
+                let reopened = Database::open(&run.path).expect("the path reopens");
+                let nodes = reopened
+                    .session()
+                    .run("MATCH (n:L) RETURN n", HashMap::new())
+                    .expect("read");
+                assert_eq!(nodes.rows.len(), 1, "{point:?}");
+            }
         });
     }
 

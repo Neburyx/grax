@@ -36,10 +36,13 @@ The command line overrides the environment, which overrides the file.
 `storage.close_time_limit_ms`, how long a database close may take before it is refused, is set in
 the configuration file only: 30000 by default, from 1000 to 3600000. A close first writes the data
 still held in memory to the database's table files, so it takes longer the more unsaved data there
-is. If the time runs out, the close is reported as not completed and no commit is lost. The process
-exit that follows can still wait for a disk operation that is stuck; no commit is at risk and the
-process may be killed. A process blocked in an uninterruptible disk call ends only when that call returns, even with
-`kill -9`.
+is. If the time runs out, the close is reported as not completed and no commit is lost.
+
+A server that ends with the database not released, for that reason or another, writes its lines and
+then ends at once with its exit number. It does not run the process's exit handlers, which would wait
+for the storage engine's threads, one of which may be stuck. This does not bound a close that never
+returns: the server then keeps running, no commit is at risk and the process may be killed. A process
+blocked in an uninterruptible disk call ends only when that call returns, even with `kill -9`.
 
 `storage.backup_root`, the directory that backups go under, is also set in the configuration file only,
 with no default. It must be an existing directory that is not a symlink, outside the database
@@ -136,9 +139,11 @@ a panic it contains off standard error. Once the hook is installed, by this entr
 service, a panic on a thread whose name starts with `grax-` (reserved for Grax), or on the calling
 thread during `run_host`, writes only the thread and the code location to standard error and does
 not reach a panic hook your program installed earlier. Other threads are unaffected, and a runtime
-you build is yours. A process that replaces the hook afterwards loses the protection. While a call
-into the storage engine is stuck, neither the exit number nor a limit on how long the exit takes is
-guaranteed yet.
+you build is yours. A process that replaces the hook afterwards loses the protection. A close that
+gave up on a stuck disk operation returns with the database still held: dropping what `run_host`
+returned, or an ordinary process exit, can then wait without limit, which the binary avoids as
+described above. While a call into the storage engine has not returned at all, neither the exit
+number nor a limit on how long the exit takes is guaranteed.
 
 ## Constructing a service
 

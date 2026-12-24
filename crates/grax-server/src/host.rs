@@ -368,8 +368,10 @@ impl HostRun {
 /// The run builds a runtime of its own, so it is not to be called from inside one. It ends that
 /// runtime once the service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work
 /// still running on its threads.
-/// While a call into the storage engine is stuck, neither the run's class nor a limit on how long
-/// it or the process's exit takes is guaranteed yet.
+/// A close that gave up on a stuck disk operation returns with the database still held. Dropping
+/// the returned value, or an ordinary process exit, can then wait without limit; the `grax-server`
+/// binary ends without either. While a call into the storage engine has not returned at all,
+/// neither the run's class nor a limit on how long it or the process's exit takes is guaranteed.
 ///
 /// Once installed, a panic on a thread whose name starts with `grax-` (a reserved prefix), or on
 /// the calling thread during this call, writes only the thread and the source location to standard

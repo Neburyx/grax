@@ -25,6 +25,7 @@ mod registry;
 mod scheduler;
 mod shutdown;
 mod stats;
+mod store_signals;
 pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
@@ -109,6 +110,7 @@ pub use scheduler::{
 };
 pub use shutdown::{Alive, CloseCause, CloseError, CloseLimits, CloseReport, CloseStep};
 pub use stats::StoreGraphStats;
+pub use store_signals::{StoreFileSignals, StoreSignals};
 
 use crate::kv::{
     codec::{DecodedValue, LogicalValue},

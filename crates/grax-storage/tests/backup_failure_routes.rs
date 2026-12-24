@@ -323,6 +323,8 @@ fn a_full_device_at_the_checkpoint_is_typed_through_the_engine_adapter() {
         failed.text()
     );
     assert_eq!(failed.probe.engine_calls, 1);
+    // The full device may be the destination's, so the source still takes writes.
+    assert!(fixture.database.write_refusal().is_none());
 }
 
 type Plant = Box<dyn Fn(&Path, &Path) + Send>;

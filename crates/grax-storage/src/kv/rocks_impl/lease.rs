@@ -19,16 +19,11 @@ use rocksdb::{
 };
 
 use crate::{
-    kv::{family::CfId, traversal::TraversalEntry},
+    kv::{family::CfId, latch::WriteLatch, traversal::TraversalEntry},
     StorageError,
 };
 
-use super::{
-    bound_family,
-    definitions::NativeDb,
-    status::{engine_status, Site},
-    traversal::Scan,
-};
+use super::{bound_family, definitions::NativeDb, status::Site, traversal::Scan};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -40,7 +35,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) struct LeaseRegistry {
     live: AtomicUsize,
     /// Leases ever opened, released or not.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     opened: AtomicUsize,
     /// Leased snapshot iterators ever requested, whether or not the open succeeded. Transaction-local
     /// iterators are not counted.
@@ -55,7 +50,7 @@ impl LeaseRegistry {
         self.live.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     pub(super) fn opened(&self) -> usize {
         self.opened.load(Ordering::SeqCst)
     }
@@ -74,7 +69,7 @@ pub(super) struct Registration {
 impl Registration {
     fn new(registry: &Arc<LeaseRegistry>) -> Self {
         registry.live.fetch_add(1, Ordering::SeqCst);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-injection"))]
         registry.opened.fetch_add(1, Ordering::SeqCst);
         Self {
             registry: Arc::clone(registry),
@@ -107,11 +102,17 @@ struct LeaseCore {
 /// released the snapshot.
 struct Lease {
     core: LeaseCore,
+    /// The owner's latch: a lease reads the engine after the owner may be gone.
+    latch: Arc<WriteLatch>,
     _registration: Registration,
 }
 
 impl Lease {
-    fn register(db: Arc<NativeDb>, registry: &Arc<LeaseRegistry>) -> Arc<Self> {
+    fn register(
+        db: Arc<NativeDb>,
+        registry: &Arc<LeaseRegistry>,
+        latch: Arc<WriteLatch>,
+    ) -> Arc<Self> {
         // Counted before the snapshot exists, so the count is never zero while one is held.
         let registration = Registration::new(registry);
         Arc::new(Self {
@@ -120,6 +121,7 @@ impl Lease {
                 snapshot_builder: |db: &Arc<NativeDb>| Mutex::new(db.snapshot()),
             }
             .build(),
+            latch,
             _registration: registration,
         })
     }
@@ -150,15 +152,23 @@ pub(crate) struct RocksSnapshotHandle {
 
 impl RocksSnapshotHandle {
     /// Takes one native snapshot of `db` and counts it.
-    pub(super) fn register(db: &Arc<NativeDb>, registry: &Arc<LeaseRegistry>) -> Self {
+    pub(super) fn register(
+        db: &Arc<NativeDb>,
+        registry: &Arc<LeaseRegistry>,
+        latch: &Arc<WriteLatch>,
+    ) -> Self {
         Self {
-            lease: Lease::register(Arc::clone(db), registry),
+            lease: Lease::register(Arc::clone(db), registry, Arc::clone(latch)),
             _exclusive: PhantomData,
         }
     }
 
     pub(super) fn db(&self) -> &NativeDb {
         self.lease.db()
+    }
+
+    pub(super) fn latch(&self) -> &Arc<WriteLatch> {
+        &self.lease.latch
     }
 
     /// The value stored under `key` in `family` at this lease's snapshot. The read options that
@@ -168,7 +178,7 @@ impl RocksSnapshotHandle {
         let db = self.db();
         let family_handle = bound_family(db, family)?;
         db.get_cf_opt(&family_handle, key, &self.lease.read_options())
-            .map_err(|error| engine_status(&error, Site::Read))
+            .map_err(|error| self.lease.latch.engine_status(&error, Site::Read))
     }
 
     /// As [`Self::get`], but lends the engine-pinned bytes to `inspect` instead of copying them.
@@ -182,7 +192,7 @@ impl RocksSnapshotHandle {
         let family_handle = bound_family(db, family)?;
         let value = db
             .get_pinned_cf_opt(&family_handle, key, &self.lease.read_options())
-            .map_err(|error| engine_status(&error, Site::Read))?;
+            .map_err(|error| self.lease.latch.engine_status(&error, Site::Read))?;
         inspect(value.as_deref())
     }
 
@@ -198,7 +208,7 @@ impl RocksSnapshotHandle {
             iter.next();
         }
         iter.status()
-            .map_err(|error| engine_status(&error, Site::Read))?;
+            .map_err(|error| self.lease.latch.engine_status(&error, Site::Read))?;
         Ok(count)
     }
 }

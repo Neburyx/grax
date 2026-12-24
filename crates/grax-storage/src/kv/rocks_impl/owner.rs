@@ -42,7 +42,7 @@ use super::{
 
 /// The families whose stored bytes make up the backend's stored-byte total, the same set the
 /// snapshot's stored-byte diagnostic answers for.
-const STORED_BYTES_FAMILIES: [CfId; 11] = [
+const STORED_BYTES_FAMILIES: [CfId; 12] = [
     CfId::Nodes,
     CfId::Edges,
     CfId::OutAdj,
@@ -54,6 +54,7 @@ const STORED_BYTES_FAMILIES: [CfId; 11] = [
     CfId::StatLabelCount,
     CfId::StatReltypeCount,
     CfId::PropIndex,
+    CfId::StatIndexValueCount,
 ];
 
 impl DatabaseOwner for RocksDatabaseOwner {
@@ -101,6 +102,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
         Ok(RocksWriteSession::begin(self))
     }
 
+    fn admit_write(&self) -> Result<(), StorageError> {
+        self.latch.admit_write()
+    }
+
     /// Flushes and compacts every family until a pass leaves the table-file layout as it found
     /// it, in at most eight passes. A flush error, and a compaction failure the engine records as
     /// a background error, are returned, and win over a stop. Refused while a snapshot lease is
@@ -146,11 +151,19 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.engine_memory_from(&|family, property| self.engine_property(family, property))
     }
 
+    fn latest_commit_failed_io(&self) -> bool {
+        self.latch.commit_failed_io()
+    }
+
+    fn storage_health(&self) -> crate::StorageHealth {
+        self.health_from(&|family, property| self.engine_property(family, property))
+    }
+
     fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
         self.collect_maintenance_figures(store)
     }
 
-    /// The engine's own figures: the stored bytes of the eleven record, adjacency, index and
+    /// The engine's own figures: the stored bytes of the twelve record, adjacency, index and
     /// counter families, an estimate of live data and the table-file count over every family, and the
     /// write-ahead-log bytes of the canonical store directory, observed last and exact for a quiet store.
     fn backend_measurements(
@@ -172,7 +185,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
             let estimate = self
                 .inner
                 .property_int_value_cf(&handle, ESTIMATE_LIVE_DATA_SIZE.as_c_str())
-                .map_err(|error| engine_status(&error, Site::Measure))?
+                .map_err(|error| self.latch.engine_status(&error, Site::Measure))?
                 .ok_or_else(|| {
                     StorageError::Io(format!(
                         "the engine reported no {} for column family {}",
@@ -187,7 +200,7 @@ impl DatabaseOwner for RocksDatabaseOwner {
         let files = self
             .inner
             .live_files()
-            .map_err(|error| engine_status(&error, Site::Measure))?
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))?
             .len() as u64;
         let wal = measure_target_wal_bytes(&resolve_portable_target(canonical_store)?)?;
         Ok(BackendMeasurements {
@@ -204,11 +217,8 @@ impl DatabaseOwner for RocksDatabaseOwner {
 
     #[cfg(any(test, feature = "fault-injection"))]
     fn checkpoint_status(&self, status: &str) -> StorageError {
-        super::status::classify(
-            &rocksdb::ErrorKind::IOError,
-            status,
-            super::status::Site::Checkpoint,
-        )
+        self.latch
+            .classify(&rocksdb::ErrorKind::IOError, status, Site::Checkpoint)
     }
 
     fn memtable_bytes(&self) -> Result<u64, StorageError> {
@@ -377,7 +387,7 @@ impl RocksDatabaseOwner {
         let result = self
             .inner
             .flush_cf(&handle)
-            .map_err(|error| engine_status(&error, Site::Flush));
+            .map_err(|error| self.latch.engine_status(&error, Site::Flush));
         #[cfg(any(test, feature = "fault-injection"))]
         let result = self.step_result(MaintenanceStep::Flush, Site::Flush, result);
         result
@@ -397,7 +407,7 @@ impl RocksDatabaseOwner {
         let result = self
             .inner
             .wait_for_compact(&WaitForCompactOptions::default())
-            .map_err(|error| engine_status(&error, Site::Compact));
+            .map_err(|error| self.latch.engine_status(&error, Site::Compact));
         #[cfg(any(test, feature = "fault-injection"))]
         let result = self.step_result(MaintenanceStep::Compaction, Site::Compact, result);
         result
@@ -418,7 +428,7 @@ impl RocksDatabaseOwner {
         let mut files: Vec<_> = self
             .inner
             .live_files()
-            .map_err(|error| engine_status(&error, Site::Measure))?
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))?
             .into_iter()
             .map(|file| (file.column_family_name, file.name, file.level))
             .collect();
@@ -501,8 +511,9 @@ mod tests {
         },
         fixtures::{
             assert_layout_rejection, expect_err, fresh_owner, raw_default_put, raw_default_rows,
-            raw_delete, raw_put, raw_rows, write_all_samples,
+            raw_delete, raw_put, raw_rows, write_all_samples, STORED_BYTES,
         },
+        rejection_fixtures::rocks_fingerprint,
         scratch::{fabricate_store, tree_contents, ScratchDir},
     };
     use super::*;
@@ -625,6 +636,7 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(error.code(), grax_core::ErrorCode::IoError);
+        assert!(owner.admit_write().is_err(), "the failure is recorded");
         assert!(
             !error.to_string().contains("sst") && !format!("{error:?}").contains("sst"),
             "{error:?}"
@@ -648,6 +660,7 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(error.code(), grax_core::ErrorCode::IoError);
+        assert!(owner.admit_write().is_err(), "the failure is recorded");
         assert!(
             !error.to_string().contains("sst") && !format!("{error:?}").contains("sst"),
             "{error:?}"
@@ -831,7 +844,8 @@ mod tests {
 
         let store = dir.store();
         let measured = owner.backend_measurements(&snapshot, &store).unwrap();
-        let expected_stored: u64 = STORED_BYTES_FAMILIES
+        // The test's own list, so that a family left out of the total is seen.
+        let expected_stored: u64 = STORED_BYTES
             .into_iter()
             .map(|family| snapshot.family_stored_bytes(family).unwrap())
             .sum();
@@ -1119,33 +1133,6 @@ mod tests {
         assert!(raw_rows(&native, CfId::Meta).is_empty());
     }
 
-    /// The identity-relevant state of a closed store: its listed families, every row of every
-    /// family, and the rows of `default`. Never the tree's bytes, since the engine writes
-    /// housekeeping files on every open.
-    #[derive(Debug, PartialEq)]
-    struct RocksFingerprint {
-        families: Vec<String>,
-        rows: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
-        default_rows: Vec<(Vec<u8>, Vec<u8>)>,
-    }
-
-    fn rocks_fingerprint(path: &std::path::Path) -> RocksFingerprint {
-        let mut families = listed_families(path).unwrap();
-        families.sort();
-        let native =
-            open_native(path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
-        let rows = CfId::ALL
-            .into_iter()
-            .map(|family| raw_rows(&native, family))
-            .collect();
-        let default_rows = raw_default_rows(&native);
-        RocksFingerprint {
-            families,
-            rows,
-            default_rows,
-        }
-    }
-
     #[test]
     fn engine_key_classes_are_rejected_for_a_rocksdb_store() {
         let classes: [(Option<&[u8]>, RecordedEngine); 4] = [
@@ -1185,7 +1172,7 @@ mod tests {
                         expected,
                         compatibility,
                     } => {
-                        assert_eq!((*found, *expected), (4, SCHEMA_VERSION as u64));
+                        assert_eq!((*found, *expected), (5, SCHEMA_VERSION as u64));
                         assert_eq!(
                             **compatibility,
                             CompatibilityMismatch {
@@ -1248,7 +1235,7 @@ mod tests {
         fabricate_store(&path, None, Some("extra_family"));
         let mut listed_before = listed_families(&path).unwrap();
         listed_before.sort();
-        assert_eq!(listed_before.len(), 26);
+        assert_eq!(listed_before.len(), 27);
 
         // Byte-for-byte: the native open, which writes housekeeping files, is never reached.
         assert_rejected_open_is_inert(&path, tree_contents, |error| {
@@ -1434,7 +1421,7 @@ mod tests {
         drop(second);
 
         let listed = listed_families(&path).unwrap();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert!(is_complete_family_set(&listed));
         let native =
             open_native(&path, DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &default_resources()).unwrap();
@@ -1537,7 +1524,7 @@ mod tests {
         assert_eq!(meta.keys().collect::<Vec<_>>(), expected);
 
         assert_eq!(tables::M_STORAGE_ENGINE, "storage_engine");
-        assert_eq!(meta[tables::M_SCHEMA_VERSION], 4u64.to_be_bytes());
+        assert_eq!(meta[tables::M_SCHEMA_VERSION], 5u64.to_be_bytes());
         assert_eq!(meta[tables::M_STORAGE_ENGINE], b"rocksdb");
         assert_eq!(meta[tables::M_COMMIT_SEQ], 0u64.to_be_bytes());
         let uuid = &meta[tables::M_UUID];
@@ -1562,9 +1549,9 @@ mod tests {
         set_meta(&path, tables::M_STORAGE_ENGINE, Some(b"redb"));
         assert_identity_rejection(
             &expect_err(Database::open(&path).map(drop)),
-            4,
+            5,
             RecordedEngine::Recorded(EngineIdentity::Redb),
-            Some(4),
+            Some(5),
         );
     }
 
@@ -1591,7 +1578,7 @@ mod tests {
             );
             assert_eq!(
                 error.to_string(),
-                "migration required: on-disk schema 3, expected 4"
+                "migration required: on-disk schema 3, expected 5"
             );
         });
 

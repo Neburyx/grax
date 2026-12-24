@@ -11,6 +11,63 @@ See [the wire format specification](../../spec/wire-format.md) for the normative
 contract both transports speak, including the transport-neutral consumer seam and the logical
 JSON/protobuf parity guarantee.
 
+## The `grax-server` binary
+
+The binary reads its configuration, validates it, opens or creates the database, reports on
+standard error, closes the database and exits. It does **not** serve yet.
+
+```sh
+grax-server [--config <file>] [--set <key>=<value>]...
+```
+
+No configuration file is looked for unless `--config` names one; a relative file name is taken from
+the directory the command was started in. Keys are the schema-v1 names, such as `server.listen`.
+The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`,
+`GRAX_DATABASE_PATH`, `GRAX_LOGGING_FILTER`, `GRAX_LOGGING_FORMAT`, `GRAX_LOGGING_DESTINATION`,
+`GRAX_QUERY_DEFAULT_DEADLINE_MS`, `GRAX_QUERY_MAX_DEADLINE_MS`, `GRAX_SHUTDOWN_READER_DRAIN_MS`,
+`GRAX_SHUTDOWN_TRANSPORT_JOIN_MS`, `GRAX_SHUTDOWN_RUNTIME_TEARDOWN_MS` and
+`GRAX_SHUTDOWN_LOG_JOIN_MS`; any other name starting with `GRAX_SERVER_`, `GRAX_DATABASE_`,
+`GRAX_LOGGING_`, `GRAX_QUERY_`, `GRAX_SHUTDOWN_` or `GRAX_STORAGE_` is refused.
+The command line overrides the environment, which overrides the file.
+
+`storage.close_time_limit_ms`, how long a database close may take before it is refused, is set in
+the configuration file only: 30000 by default, from 1000 to 3600000.
+
+```toml
+config_version = 1
+
+[storage]
+close_time_limit_ms = 30000
+```
+
+It exits with `0` when the configuration is valid and the database was opened or created and
+released, and with `2` when the configuration is refused. The gRPC address and the `shutdown.*`
+settings are so far only validated and reported. A database path that
+holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
+source data, as there is no migration tool.
+
+A valid configuration opens the database at `database.path`, or creates it where there is none, says
+which with `database=opened` or `database=created`, and closes it again. A database that cannot be
+opened or created exits with `3`, or with `4` when the refusal is a resource limit or the memory
+settings. The line of a refusal names what was detected where that is known: the engine, the layout
+finding, and in `detected_schema` the schema number the store holds. A database that another process
+or handle holds also exits with `3`, with `detail=lock_conflict`; its holder is not disturbed.
+While another process is still creating a database, the refusal can name another detail; the start
+can be tried again. It
+exits with `7` when the close does not release the database, and also when settling the scheduler
+panicked before it succeeded or the scheduler had itself panicked, even though the database was then
+released. If the scheduler cannot be started, or a line of the report cannot be written, it also
+exits with `4`, and after a panic during the start with `6`; a failure while a refusal is being
+reported keeps the refusal's number. Diagnostics name keys, error kinds, what was detected of a
+refused database and, for a panic, the code location, never your configuration values or paths,
+stored data or panic messages. The same entry point is available as `grax_server::run_host`; its
+first call installs the process panic hook the server uses, which keeps the message of a panic it
+contains off standard error. It does the same for a panic on an index scheduler's thread, of any
+database in the process, writing only the thread and the code location, and passes every other panic
+on. So once the hook is installed, by this entry or by starting a service, a scheduler panic does
+not reach a panic hook your program installed earlier; one before the installation still does. A
+process that replaces that hook afterwards loses the protection in later runs.
+
 ## Constructing a service
 
 ```rust
@@ -215,7 +272,8 @@ coordinator onto `tokio::task::spawn_blocking` (**never** on the calling async t
 then returns the coordinator's terminal `ShutdownReport`; it is idempotent and single-flight (a
 second concurrent call observes the same result rather than re-running the coordinator). A caller
 that also owns real HTTP/gRPC listener tasks runs them on its own `tokio::spawn` tasks and awaits
-them independently — this function's signature does not change to accommodate that.
+them independently — this function's signature does not change to accommodate that. A host can
+instead serve through `Listener` and use `shutdown_hosted` (below).
 
 The coordinator runs, in this exact order, the nine fixed steps (`ShutdownStep::ALL`):
 
@@ -231,15 +289,61 @@ The coordinator runs, in this exact order, the nine fixed steps (`ShutdownStep::
 
 Cancellation during shutdown is cooperative — an in-progress durable commit is allowed to finish
 (consistent with the commit-truth guarantee above): `FinishCommits` blocks, with no timeout, until
-every registered writer-class entry has drained, and `DrainReaders` similarly drains reader
-registrations, before `ReleaseBackend` ever runs. Only after both drains have already completed
+every registered writer-class entry has drained. For a service from `ExecutionService::start`,
+`DrainReaders` similarly drains reader registrations, with no timeout, and only after both drains
 does `ReleaseBackend` release the two remaining long-lived backend shares — never forcibly
-invalidating retained work, because by that point none remains to invalidate.
+invalidating retained work, because by that point none remains to invalidate. A hosted service
+differs in both steps (below).
 
-`ShutdownReport` exposes the minimal public vocabulary a caller needs: `status()` (`Stopped` or
-`Failed` — `ShutdownStatus` has no other variant), `failed_step()` (the first step whose action
-failed, or `None` for a clean run), and `barrier_steps()` (the exact `ShutdownStep` order the run's
-barriers were recorded in — always the complete nine-step sequence for a terminal report).
+`ShutdownReport` exposes what a caller needs: `status()` (`Stopped` or `Failed` — `ShutdownStatus`
+has no other variant), `failed_step()` (the first failed step, or `None` for a clean run),
+`step_outcomes()` (one outcome per step), and `barrier_steps()` (the order in which the steps'
+barriers were recorded: all nine, unless the coordinator panicked again while recovering from its
+own panic).
+
+The coordinator needs a free thread of Tokio's blocking pool, which reads also use, so size the pool
+above `max_read_concurrency`.
+
+## Hosted shutdown
+
+A process that serves the database itself can ask for a bounded shutdown that ends by closing it:
+
+```rust
+use grax_server::{shutdown_hosted, ExecutionService, HostedOptions, Listener};
+
+let service = ExecutionService::start_hosted(db, config, HostedOptions::default())?;
+let http = Listener::bind_http(service.clone(), http_config).await?;
+let grpc = Listener::bind_grpc(service.clone(), grpc_config).await?;
+// ... serve until asked to stop ...
+let outcome = shutdown_hosted(&service, Some(http), Some(grpc)).await?;
+let clean = outcome.clean();
+```
+
+The service runs the same nine steps, and a later step first finishes any work an earlier one left
+undone. `HostedOptions` limits the reader drain (30 s by default), each log's close (5 s), the wait
+for the listeners (30 s, one deadline for both) and the database close (`close_limits`; a close can
+overrun its limit and still succeed). Commits, the scheduler and the writer thread are waited for
+without limit. `adopt_host_log` hands the service the host's own log to close beside its own.
+
+`clean()` is true only if the report is `Stopped` and every listener given to the call stopped.
+What a run that could not finish leaves:
+
+- **Reads still holding the database at the drain deadline:** `DrainReaders` is `TimedOut`. If they
+  still hold it at the release step, the database is not closed and
+  `take_retained_database()` hands the kept handle to the caller, once.
+- **The database held elsewhere:** `release_status()` is `Refused`. Drop every other clone of the
+  `Database` before shutting down.
+- **Durable work unfinished** (`durable_work_settled()` is `Some(false)`): no log is closed and the
+  database is not closed. `finish_durable_work()` retries the work, but closes and releases nothing.
+- **A log that did not close in time:** `log_outcomes()` says so, and its closing goes on in the
+  background.
+- **A listener still serving at the deadline:** it is reported as `TimedOut` and left to finish what
+  it accepted, keeping its handle on the service.
+
+The report's `release_status()` says whether the database closed. Whatever the service did not
+release it holds until it is dropped. If the shutdown task itself fails, the error returns both
+listeners; calling `shutdown` on the service then runs the shutdown if it never started, and
+otherwise returns its report.
 
 ## Performance evidence
 

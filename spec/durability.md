@@ -24,6 +24,12 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   for the engine's own figures, so the memory ceiling in `perf-contract.md` is not established.
 - **Larger-than-RAM:** data is on disk; performance depends on the hot set, which is to be measured,
   never assumed.
+- **Table settings:** each column family's codecs, block size and filter apply to a table file when
+  the file is written. A store made with other settings opens and reads as it is, and its files take
+  the current settings only when the engine rewrites them. `maintain` does not force a rewrite of a
+  file already at the bottom level that nothing overlaps, so such a file can keep its old settings
+  indefinitely; the engine may still rewrite it on its own, for example after a snapshot is
+  released.
 
 ## 2. Durability = synced commits (ADR-018)
 
@@ -42,6 +48,18 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   engine's commit itself therefore does not say whether the transaction is durable. The two public
   maintenance calls say so in the error they return (§5). A simulated failure, reported after a
   commit that did apply, is used only to test how such an error is reported.
+- **Writes refused after a store-level failure.** An open store remembers a failure that says it can
+  no longer write: engine-reported corruption, a full device, a flush or compaction that failed with
+  an I/O error where a caller received it (`BackgroundFailure`), a commit refused because the engine
+  had stopped writes for lack of space (`WriteStopped`), and an exhausted commit sequence. From then
+  on every new write transaction is refused with `StorageError::WriteRefused`, which carries that
+  failure, and only opening the database again clears it; one already open finishes or fails on its
+  own. A plain I/O error, a commit conflict, a full device reported
+  by the backup's checkpoint, and corruption found by Grax's own checks of stored rows do not latch.
+  A failure of the engine's own background work that reaches no caller in one of these forms is not
+  remembered, so a store can fail writes without refusing them. Reads, `maintain`, `backup` and
+  `close` are not refused on this ground, though each can still fail for its own reason.
+  `Database::write_refusal` returns the refusal a write would get, without calling the engine.
 - **Crash model precision** — the process-abort and `SIGKILL` tests exercise **process crashes**
   only. They are not a crash qualification, and **power-loss / device** durability is not verified: it
   rests on the engine's synced write-ahead log and on the operating system and device below it.
@@ -124,7 +142,9 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   long to add to the clock, or above 2^62 microseconds (itself accepted), is an I/O error. That
   figure is the API's conservative safety ceiling, and acceptance below it also depends on the
   clock's representable range. When nothing holds the database the close goes on in steps that can
-  still refuse and return the handle usable: a sync of the write-ahead log, then a wait for the
+  still refuse and return the handle. A storage failure at a step can leave that handle refusing
+  every write until the database is opened again (§2; `Database::write_refusal` says whether it
+  does), and dropping the handle frees the path. The steps are: a sync of the write-ahead log, then a wait for the
   engine's outstanding flush and compaction jobs that is given the time left of the limit (never
   open-ended; a wait that runs out of time is a spent limit, any other failure is the step's error),
   then a limit check and an informational reading of the disk's free bytes, whose failure or
@@ -144,7 +164,7 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   without the Grax initialization, which `open` rejects (as not a Grax store, or as lacking its
   schema); or a complete store (ended after the initialization commit was durable). `destroy` removes
   a directory only if the engine can read its family inventory and it is exactly the Grax families
-  plus the engine's own `default` family (24 plus `default`); it refuses anything else, and `create`
+  plus the engine's own `default` family (25 plus `default`); it refuses anything else, and `create`
   never adopts any of them. Only a directory confirmed to be the leftover of an interrupted create
   (empty, or engine files without the Grax initialization, as described above) that `destroy`
   refuses is **deleted by hand**; Grax writes no marker file in it. A refusal because the store is
@@ -228,8 +248,8 @@ reported open and refuses nothing; only backup's space preflight enforces.
   In an explicit `WriteTxn`, crossing a cap makes the txn **rollback-only** (commit cannot preserve
   an earlier prefix).
 - **One job's own failure.** A segment of an index job that fails on that job's data (a row that
-  cannot be decoded, a missing row, node or job record, a damaged key, an entry count at its
-  maximum) commits nothing, and the scheduler goes on with the other jobs and with history pruning.
+  cannot be decoded, a missing row, node or job record, a damaged key, a damaged count of an indexed
+  value, an entry count at its maximum) commits nothing, and the scheduler goes on with the other jobs and with history pruning.
   The tick counts and backs off like a refused one. A resource refusal is noted and the rest of the
   work goes on; any other failure ends the tick, a corruption reported by the engine included.
   `IndexScheduler::failures` lists at most sixteen failing or
@@ -515,23 +535,37 @@ Scheduler pause, cache builds and reset and effect-consumer quiescence remain th
     `BackgroundFailure("flush")` or `BackgroundFailure("compaction")` by step; every other status
     (`Busy`, `TryAgain`, `Incomplete` and the rest) is a generic I/O error. A failed step, injected or
     real, leaves the store consistent and reopenable, releases the lane and the maintenance claim, and
-    returns no report.
+    returns no report. A `Corrupt`, `NoSpace` or `BackgroundFailure` from a step also makes the open
+    store refuse later writes (§2).
   - **History:** a measurement on redb, which RocksDB replaced, found the file at ~4× logical after
     in-place compaction, against ~1.06× layout framing. It does not describe the current engine, whose
     on-disk footprint is still to be measured.
+- **Reads after many deletes** — after many deletes, a read can be slower until the engine has
+  rewritten its files in the background, because it steps over the removed entries. Results stay
+  correct. A maintenance compaction (`Database::maintain` in the storage library; the server and the
+  REPL have no command for it) clears them, once no older read still needs them. Where it only moves
+  a table file to the bottom level, the removed entries in it are cleared in the background after a
+  later read has finished. Deletes not yet committed in your own transaction are stepped over too, so a
+  very large job is faster split into several transactions.
 - **Migration** — ordinary `open` returns **`MigrationRequired`** for an old supported Grax schema
   (never an automatic surprise). Explicit `grax migrate` / `open_with_migrate` requires a **verified
   offline backup + free-space preflight**, then runs **registered, journaled,
   `(from,to,state,watermark,generation)`, bounded, crash-resumable** steps. Unknown/downgrade refuses
   clearly.
-  - **Current boundary:** schema version **4** keeps the version 2 layout (no `in_pair` or
+  - **Current boundary:** schema version **5** adds the `stat_index_value_count` family, which holds
+    one entry count for each indexed value of a generation; an index write reads that count and
+    searches no range. A count that is lost leaves the index's total of different values wrong once
+    another entry of its value is added, and a later ordinary removal of that value is refused as
+    `Corrupt`; dropping and creating the index again rebuilds the counts. Version 5 otherwise keeps
+    what version 4 holds.
+    **A store created before schema version 5 cannot be opened and no migration exists: create a new
+    store and load the data again.** Version 4 keeps the version 2 layout (no `in_pair` or
     `node_total_degree` table) and, as version 3 introduced, records which storage engine created
     the database in the `storage_engine` metadata key (`rocksdb`, as plain UTF-8 text, written in
     the same commit that initialises the database). Version 4 counts the edges ever created in the
     `stat_edges_created` metadata key, which the degree bound reads in place of the edge-id
-    allocator, and drops the unused `stat_max_degree_upper_bound` key. **A store created before
-    schema version 4 cannot be opened and no migration exists: create a new store and load the data
-    again.** A database of an older schema is never opened interchangeably: `open`
+    allocator, and drops the unused `stat_max_degree_upper_bound` key. A database of an older schema
+    is never opened interchangeably: `open`
     returns **`MigrationRequired`**, whose diagnostic names the engine and schema this build expects
     and the target kind, schema and recorded engine it found. A build that expects an older schema
     likewise rejects a newer database. `open` also rejects, with the same diagnostic, a database whose
@@ -596,7 +630,12 @@ store was closed or its process killed. This rests on the engine option
 
 - **A truncated or emptied live log** can lose confirmed commits with no error; an emptied log may
   instead be refused. It takes damage to the file system or an incomplete copy, not a process crash.
-  The engine records closed logs only. The loss of one newer log among several has not been tested.
+  The engine records closed logs only.
+- **The loss of the newer of two live logs.** With two live logs, removing or emptying the newer one
+  can open the store with no error and without the commits that log held, as it did in the case
+  tested; removing the older one is refused as `StorageError::Corrupt`. A maintenance run that
+  stopped on its run limit can leave two live logs, and a clean close keeps both. More than two live
+  logs has not been tested. Tested on macOS and Linux.
 - **A kill during an open, then damage.** From the engine's rewrite of the `MANIFEST` until the
   open's own record is durable, the store is not yet covered: a process killed in that window,
   followed by a cut of the `MANIFEST`, can open with rows missing. Every open of an existing store

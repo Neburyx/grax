@@ -80,6 +80,10 @@ impl Database {
     /// handed back, and both of its times are counted from the instant the call began, which is also
     /// the start of the deadline. A figure that cannot be read is an error in the report, not in
     /// the call. A flush or compaction that fails is an error and no report.
+    ///
+    /// A step that fails with corruption, a full device or a background failure also makes the
+    /// store refuse writes until a new open (see [`write_refusal`](Self::write_refusal)); a store
+    /// that already refuses writes is not refused maintenance for that.
     pub fn maintain_with(
         &self,
         limits: MaintenanceLimits,

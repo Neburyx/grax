@@ -4581,7 +4581,8 @@ mod embedded_gate {
 
     /// An engine-shaped status injected at the commit of a facade write reaches the public error as
     /// the stable classified outcome: the right code and public message, none of the engine's text,
-    /// the commit sequence and rows unchanged, and the next write committing normally.
+    /// and the commit sequence and rows unchanged. After a failure of one request the next write
+    /// commits; after one that says the store can no longer write, it is refused until reopen.
     #[test]
     fn an_injected_commit_status_reaches_the_public_error_as_a_stable_outcome() {
         use grax_query::ExecError;
@@ -4624,22 +4625,33 @@ mod embedded_gate {
             ),
         ];
 
-        let authority = TemporaryCleanupAuthority::new(
-            TemporaryDatabaseTarget::reserve("facade-injected-status").unwrap(),
-        );
-        let plan = grax_storage::FaultPlan::new();
-        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
-            let storage =
-                grax_storage::Database::create_with_fault_plan_for_test(path, plan.clone())
-                    .unwrap();
-            grax::Database::from_storage_for_test(storage)
-        })
-        .unwrap();
-        let db = owned.handle();
-        db.begin_shutdown();
-        db.join().unwrap();
+        let faulted = || {
+            let authority = TemporaryCleanupAuthority::new(
+                TemporaryDatabaseTarget::reserve("facade-injected-status").unwrap(),
+            );
+            let plan = grax_storage::FaultPlan::new();
+            let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+                let storage =
+                    grax_storage::Database::create_with_fault_plan_for_test(path, plan.clone())
+                        .unwrap();
+                grax::Database::from_storage_for_test(storage)
+            })
+            .unwrap();
+            owned.handle().begin_shutdown();
+            owned.handle().join().unwrap();
+            (authority, plan, owned)
+        };
+        let reopen = |authority: &TemporaryCleanupAuthority| {
+            let owned =
+                OwnedTemporaryDatabase::create(authority, |path| Database::open(path)).unwrap();
+            owned.handle().begin_shutdown();
+            owned.handle().join().unwrap();
+            owned
+        };
 
         for (n, (kind, message, shape, code, public)) in cases.into_iter().enumerate() {
+            let (authority, plan, owned) = faulted();
+            let db = owned.handle();
             let sequence = db.storage().commit_seq().unwrap();
             let nodes = db.storage().node_count().unwrap();
             plan.arm_next_commit_failure_with_status(kind, message);
@@ -4660,11 +4672,38 @@ mod embedded_gate {
             assert_eq!(db.storage().commit_seq().unwrap(), sequence, "case {n}");
             assert_eq!(db.storage().node_count().unwrap(), nodes, "case {n}");
 
-            db.session()
-                .run(&format!("CREATE (:FaultCase{n}Ok {{n: {n}}})"), params! {})
-                .expect("the next write commits");
+            let next = format!("CREATE (:FaultCase{n}Ok {{n: {n}}})");
+            let second = db.session().run(&next, params! {});
+            // Only the busy conflict is a failure of its own request alone.
+            let owned = if code == grax::ErrorCode::Busy {
+                second.expect("the next write commits");
+                owned
+            } else {
+                let refusal = second.expect_err("the store can no longer write");
+                assert!(
+                    matches!(
+                        &refusal,
+                        grax::Error::Storage(StorageError::WriteRefused { cause })
+                            if shape(cause)
+                    ),
+                    "case {n}: {refusal:?}"
+                );
+                assert_eq!(refusal.code(), code, "case {n}");
+                assert_eq!(refusal.code().public_message(), public, "case {n}");
+                assert_eq!(db.storage().commit_seq().unwrap(), sequence, "case {n}");
+                drop(owned);
+                let reopened = reopen(&authority);
+                reopened
+                    .handle()
+                    .session()
+                    .run(&next, params! {})
+                    .expect("a reopened store takes writes");
+                reopened
+            };
+            let db = owned.handle();
             assert_eq!(db.storage().commit_seq().unwrap(), sequence + 1, "case {n}");
             assert_eq!(db.storage().node_count().unwrap(), nodes + 1, "case {n}");
+            owned.close().unwrap();
         }
 
         // Index DDL collapses a commit failure to its code, with the same public message.
@@ -4684,6 +4723,8 @@ mod embedded_gate {
                 "FaultDdlB",
             ),
         ] {
+            let (authority, plan, owned) = faulted();
+            let db = owned.handle();
             let sequence = db.storage().commit_seq().unwrap();
             let nodes = db.storage().node_count().unwrap();
             plan.arm_next_commit_failure_with_status(kind, message);
@@ -4705,22 +4746,55 @@ mod embedded_gate {
             assert!(db.indexes().unwrap().value().is_empty(), "{name}");
             assert_eq!(db.storage().commit_seq().unwrap(), sequence, "{name}");
             assert_eq!(db.storage().node_count().unwrap(), nodes, "{name}");
-            db.session()
-                .run(&format!("CREATE (:{name}Ok {{n: 1}})"), params! {})
-                .expect("the next write commits");
-            assert_eq!(db.storage().commit_seq().unwrap(), sequence + 1, "{name}");
-        }
+            let next = format!("CREATE (:{name}Ok {{n: 1}})");
+            let refusal = db
+                .session()
+                .run(&next, params! {})
+                .expect_err("the store can no longer write");
+            assert!(
+                matches!(
+                    &refusal,
+                    grax::Error::Storage(StorageError::WriteRefused { .. })
+                ),
+                "{name}: {refusal:?}"
+            );
+            assert_eq!(refusal.code(), code, "{name}");
+            // A second schema change is turned away before it is planned, not as a failed DDL.
+            let refusal = db
+                .session()
+                .run_statement_controlled(
+                    &format!("CREATE INDEX ON :{name}(email)"),
+                    params! {},
+                    &grax::CancellationToken::new(),
+                    None,
+                )
+                .expect_err("the store can no longer write");
+            assert!(
+                matches!(
+                    &refusal,
+                    grax::Error::Storage(StorageError::WriteRefused { .. })
+                ),
+                "{name}: {refusal:?}"
+            );
+            assert_eq!(refusal.code(), code, "{name}");
+            drop(owned);
 
-        // After a reopen the failed DDL left no index and no job row.
-        drop(owned);
-        let reopened_owned =
-            OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
-        let reopened = reopened_owned.handle();
-        reopened.begin_shutdown();
-        reopened.join().unwrap();
-        assert!(reopened.indexes().unwrap().value().is_empty());
-        assert!(reopened.index_job(0).unwrap().value().is_none());
-        reopened_owned.close().unwrap();
+            // After a reopen the failed DDL left no index and no job row.
+            let reopened_owned = reopen(&authority);
+            let reopened = reopened_owned.handle();
+            assert!(reopened.indexes().unwrap().value().is_empty(), "{name}");
+            assert!(reopened.index_job(0).unwrap().value().is_none(), "{name}");
+            reopened
+                .session()
+                .run(&next, params! {})
+                .expect("a reopened store takes writes");
+            assert_eq!(
+                reopened.storage().commit_seq().unwrap(),
+                sequence + 1,
+                "{name}"
+            );
+            reopened_owned.close().unwrap();
+        }
     }
 
     /// AC4 (Story S4): every existing uncontrolled `Session::run` scenario — read, auto-commit write,

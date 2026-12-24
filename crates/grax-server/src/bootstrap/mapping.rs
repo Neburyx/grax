@@ -1,4 +1,4 @@
-use crate::{HttpConfig, ServerConfig};
+use crate::{GrpcConfig, HttpConfig, ServerConfig};
 
 use super::{BootstrapConfig, BootstrapLoggingError};
 
@@ -18,6 +18,15 @@ impl BootstrapConfig {
             bind_addr: self.listen,
             allow_insecure_remote: false,
             ..HttpConfig::default()
+        }
+    }
+
+    /// Project the resolved gRPC address onto the same loopback-only listener policy.
+    pub(crate) fn grpc_config(&self) -> GrpcConfig {
+        GrpcConfig {
+            bind_addr: self.grpc_listen,
+            allow_insecure_remote: false,
+            ..GrpcConfig::default()
         }
     }
 

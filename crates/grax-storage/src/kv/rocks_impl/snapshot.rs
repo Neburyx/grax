@@ -2,6 +2,8 @@
 //! native snapshot. Stored-byte diagnostics read the live engine's size properties and are not
 //! snapshot-scoped, and family validation checks the database handle, not the snapshot.
 
+use std::sync::Arc;
+
 use rocksdb::properties::{CUR_SIZE_ALL_MEM_TABLES, TOTAL_SST_FILES_SIZE};
 
 use crate::{
@@ -20,7 +22,7 @@ use super::{
     bound_family, codec_error,
     lease::{LeasedIter, RocksSnapshotHandle},
     read::RocksValueGuard,
-    status::{engine_status, Site},
+    status::Site,
     traversal::Scan,
     RocksDatabaseOwner,
 };
@@ -46,6 +48,7 @@ fn snapshot_traversal_supported(family: CfId) -> bool {
             | CfId::StatReltypeCount
             | CfId::IndexCatalog
             | CfId::IndexJobs
+            | CfId::StatIndexValueCount
     )
 }
 
@@ -85,6 +88,7 @@ fn stored_bytes_supported(family: CfId) -> bool {
             | CfId::StatLabelCount
             | CfId::StatReltypeCount
             | CfId::PropIndex
+            | CfId::StatIndexValueCount
     )
 }
 
@@ -103,7 +107,7 @@ impl RocksSnapshot<()> {
     /// Takes one native snapshot of `owner`'s database.
     pub(super) fn begin(owner: &RocksDatabaseOwner) -> Self {
         Self::new(
-            RocksSnapshotHandle::register(&owner.inner, &owner.leases),
+            RocksSnapshotHandle::register(&owner.inner, &owner.leases, &owner.latch),
             (),
         )
     }
@@ -241,8 +245,8 @@ impl<R: Clone + Send + 'static> SnapshotTraversal for RocksSnapshot<R> {
                 family.descriptor().name
             )));
         }
-        let scan = Scan::new(family, bounds)?;
-        let iter = LeasedIter::open(self.handle(), family)?;
+        let mut scan = Scan::new(family, bounds, Arc::clone(self.handle().latch()))?;
+        let iter = LeasedIter::open(self.handle(), family, &mut scan)?;
         Ok(RocksTraversal {
             iter: Some(iter),
             scan,
@@ -277,7 +281,7 @@ impl<R> SnapshotDiagnostics for RocksSnapshot<R> {
         let family_handle = bound_family(db, family)?;
         let property = |name: &rocksdb::properties::PropName| {
             db.property_int_value_cf(&family_handle, name.as_c_str())
-                .map_err(|error| engine_status(&error, Site::Measure))?
+                .map_err(|error| self.handle().latch().engine_status(&error, Site::Measure))?
                 .ok_or_else(|| {
                     StorageError::Io(format!(
                         "the engine reported no {} for column family {}",
@@ -388,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_point_reads_cover_all_24_families_after_reopen() {
+    fn snapshot_point_reads_cover_all_25_families_after_reopen() {
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         write_all_samples(&owner);
@@ -397,7 +401,7 @@ mod tests {
         let owner = reopen(&dir);
         let snapshot = owner.begin_read().unwrap();
         let all = samples();
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), 25);
         for sample in &all {
             let hit = snapshot
                 .point_get(sample.family, sample.key.logical())
@@ -464,8 +468,8 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_traversal_supports_exactly_seventeen_families_with_their_stored_shape() {
-        assert_eq!(SNAPSHOT_TRAVERSAL.len(), 17);
+    fn snapshot_traversal_supports_exactly_eighteen_families_with_their_stored_shape() {
+        assert_eq!(SNAPSHOT_TRAVERSAL.len(), 18);
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         write_all_samples(&owner);
@@ -705,8 +709,8 @@ mod tests {
     }
 
     #[test]
-    fn family_stored_bytes_supports_exactly_eleven_families() {
-        assert_eq!(STORED_BYTES.len(), 11);
+    fn family_stored_bytes_supports_exactly_twelve_families() {
+        assert_eq!(STORED_BYTES.len(), 12);
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         write_all_samples(&owner);
@@ -758,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_family_accepts_all_24_families_and_names_a_family_the_store_lacks() {
+    fn validate_family_accepts_all_25_families_and_names_a_family_the_store_lacks() {
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
         let snapshot = owner.begin_read().unwrap();

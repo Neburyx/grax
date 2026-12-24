@@ -117,6 +117,7 @@ fn a_limit_that_runs_out_after_a_step_stops_before_the_next_step() {
         // A stopped run still reads its figures, once.
         assert_eq!(db.maintenance_figure_reads_for_test(), figure_reads + 1);
         assert_live_handle_recovered(db, &rows);
+        assert!(db.write_refusal().is_none());
         // The stop was one-shot and left the store whole: the next run does the rest.
         let next = db.maintain_with(generous()).unwrap();
         assert!(matches!(next.end, MaintenanceEnd::Completed(_)), "{next:?}");
@@ -156,11 +157,11 @@ fn a_limit_that_runs_out_in_the_last_step_of_a_pass_stops_the_next_pass_at_its_s
     let store = create("limits-between-passes", &plan);
     let db = store.owned.handle();
     let rows = db.store_rows_for_test().unwrap();
-    // The 24th compaction is the last step of the first pass, which changed the files, so a second
+    // The 25th compaction is the last step of the first pass, which changed the files, so a second
     // pass is due and its first check stops it.
     assert!(names(db).is_empty());
     let figure_reads = db.maintenance_figure_reads_for_test();
-    plan.arm_run_expiry_after_admission(MaintenanceStep::Compaction, 23);
+    plan.arm_run_expiry_after_admission(MaintenanceStep::Compaction, 24);
 
     let report = db.maintain_with(generous()).unwrap();
 
@@ -178,7 +179,7 @@ fn a_limit_that_runs_out_in_the_final_step_of_a_run_that_is_over_is_completed() 
     let plan = FaultPlan::new();
     let store = settled("limits-final-step", &plan);
     let db = store.owned.handle();
-    plan.arm_run_expiry_after_admission(MaintenanceStep::Compaction, 23);
+    plan.arm_run_expiry_after_admission(MaintenanceStep::Compaction, 24);
 
     let report = db.maintain_with(generous()).unwrap();
 
@@ -358,6 +359,7 @@ fn a_run_with_time_left_fails_when_the_files_cannot_be_listed_before_it_starts()
     // Before any step: nothing was written.
     assert!(names(db).is_empty());
     assert_live_handle_recovered(db, &rows);
+    assert!(db.write_refusal().is_none());
     assert_reopened_whole(store, &rows);
 }
 
@@ -398,7 +400,7 @@ fn a_stopped_run_keeps_an_unavailable_a_failed_and_a_known_figure() {
     let store = create("limits-stopped-figures", &plan);
     let db = store.owned.handle();
     let rows = db.store_rows_for_test().unwrap();
-    plan.arm_figure_answer(FigureProperty::LiveData, 23, FigureAnswer::Failed);
+    plan.arm_figure_answer(FigureProperty::LiveData, 24, FigureAnswer::Failed);
     plan.arm_figure_answer(FigureProperty::PendingCompaction, 0, FigureAnswer::Missing);
     plan.arm_headroom_answer(FigureAnswer::Bytes(4_242));
 

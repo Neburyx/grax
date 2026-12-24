@@ -71,7 +71,7 @@ fn assert_destroyable_leftover(what: &str, store: &Path, inventory: &Snapshot) {
         "{error:?}"
     );
     let rows = Database::closed_store_rows_for_test(store).unwrap();
-    assert_eq!(rows.len(), 24);
+    assert_eq!(rows.len(), 25);
     assert!(rows.iter().all(|(_, family)| family.is_empty()));
     destroy_database(store).unwrap();
     assert_absent(store);

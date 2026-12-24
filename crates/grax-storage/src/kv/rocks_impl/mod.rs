@@ -17,6 +17,9 @@ mod fault;
 mod figures;
 #[cfg(test)]
 mod fixtures;
+mod health;
+#[cfg(test)]
+mod latch_tests;
 mod lease;
 mod lifecycle;
 mod maintenance;
@@ -28,6 +31,8 @@ mod owner;
 #[cfg(test)]
 mod pending_view;
 mod read;
+#[cfg(any(test, feature = "fault-injection"))]
+mod rejection_fixtures;
 #[cfg(test)]
 mod scratch;
 #[cfg(test)]
@@ -42,7 +47,7 @@ use std::{path::Path, sync::Arc};
 
 use rocksdb::{BoundColumnFamily, OptimisticTransactionOptions, WriteOptions};
 
-use crate::StorageError;
+use crate::{kv::latch::WriteLatch, StorageError};
 
 #[cfg(any(test, feature = "fault-injection"))]
 use super::fault::OpenRecordStep;
@@ -60,8 +65,13 @@ pub(crate) use lifecycle::RocksDatabaseLifecycle;
 pub(crate) use read::RocksLocalRead;
 #[cfg(test)]
 pub(crate) use read::RocksValueGuard;
+#[cfg(any(test, feature = "fault-injection"))]
+pub use rejection_fixtures::{
+    closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, RefusedStore,
+    StoreEdit, StoreFingerprint,
+};
 pub(crate) use snapshot::{RocksSnapshot, RocksTraversal};
-use status::{engine_status, Site};
+use status::Site;
 pub(crate) use traversal::RocksBorrowingTraversal;
 pub(crate) use write::RocksWriteSession;
 
@@ -72,6 +82,8 @@ pub(crate) struct RocksDatabaseOwner {
     /// The cache and write-buffer manager the engine was opened with.
     resources: definitions::StoreResources,
     leases: Arc<LeaseRegistry>,
+    /// Shared with what reads the engine without holding the owner: leases and scans.
+    latch: Arc<WriteLatch>,
     /// Writes refused because a cursor or read was live on the session, over every session.
     #[cfg(any(test, feature = "fault-injection"))]
     refused_writes: Arc<std::sync::atomic::AtomicU64>,
@@ -80,6 +92,9 @@ pub(crate) struct RocksDatabaseOwner {
     figure_reads: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "fault-injection"))]
     faults: Option<crate::kv::fault::FaultPlan>,
+    /// The stall signal a test reports in place of the engine's.
+    #[cfg(any(test, feature = "fault-injection"))]
+    forced_stall: std::sync::Mutex<Option<crate::StallSignal>>,
 }
 
 /// Runs `run` on this thread and also returns how many deleted entries the engine's iterators
@@ -207,6 +222,14 @@ pub(crate) fn damage_nodes_tables_for_test(store: &Path) {
     }
 }
 
+#[cfg(any(test, feature = "fault-injection"))]
+impl RocksDatabaseOwner {
+    /// Read leases opened so far, released or not.
+    pub(crate) fn leases_opened_for_test(&self) -> u64 {
+        self.leases.opened() as u64
+    }
+}
+
 #[cfg(test)]
 impl RocksDatabaseOwner {
     /// Leased snapshot iterators requested so far (not transaction-local ones). Kept apart from the lease observation, whose equality
@@ -234,12 +257,15 @@ impl RocksDatabaseOwner {
             inner: Arc::new(inner),
             resources,
             leases: Arc::default(),
+            latch: Arc::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             refused_writes: Arc::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             figure_reads: std::sync::atomic::AtomicU64::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             faults: None,
+            #[cfg(any(test, feature = "fault-injection"))]
+            forced_stall: std::sync::Mutex::default(),
         }
     }
 
@@ -271,23 +297,24 @@ impl RocksDatabaseOwner {
         let txn = self.native_txn();
         let Some(value) = txn
             .get_cf(&meta, key)
-            .map_err(|error| engine_status(&error, Site::Read))?
+            .map_err(|error| self.latch.engine_status(&error, Site::Read))?
         else {
             return Ok(());
         };
         txn.put_cf(&meta, key, value)
-            .map_err(|error| engine_status(&error, Site::Write))?;
+            .map_err(|error| self.latch.engine_status(&error, Site::Write))?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.open_record_step(OpenRecordStep::BeforeWrite)?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.before_commit(&txn)?;
         txn.commit()
-            .map_err(|error| engine_status(&error, Site::Commit))?;
+            .map_err(|error| self.latch.engine_status(&error, Site::Commit))?;
+        self.latch.commit_succeeded();
         #[cfg(any(test, feature = "fault-injection"))]
         self.open_record_step(OpenRecordStep::BeforeFlush)?;
         self.inner
             .flush_cf(&meta)
-            .map_err(|error| engine_status(&error, Site::Flush))?;
+            .map_err(|error| self.latch.engine_status(&error, Site::Flush))?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.open_record_step(OpenRecordStep::AfterFlush)?;
         Ok(())
@@ -352,7 +379,7 @@ impl InitializationSession for RocksInitializationSession<'_> {
                 let handle = self.owner.family_handle(family)?;
                 self.txn
                     .put_cf(&handle, key.as_bytes(), value.as_bytes())
-                    .map_err(|error| engine_status(&error, Site::Write))
+                    .map_err(|error| self.owner.latch.engine_status(&error, Site::Write))
             }
             _ => Err(StorageError::Codec(format!(
                 "initialization logical put is unsupported for family {}",
@@ -366,7 +393,9 @@ impl InitializationSession for RocksInitializationSession<'_> {
         self.owner.before_commit(&self.txn)?;
         self.txn
             .commit()
-            .map_err(|error| engine_status(&error, Site::InitCommit))
+            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))?;
+        self.owner.latch.commit_succeeded();
+        Ok(())
     }
 }
 
@@ -422,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_store_has_the_24_families_default_empty_and_commit_seq_zero() {
+    fn fresh_store_has_the_25_families_default_empty_and_commit_seq_zero() {
         let dir = ScratchDir::new();
         let owner = RocksDatabaseOwner::create(&resolve(&dir.store()), 0).unwrap();
         let session = RocksInitializationSession::begin(&owner).unwrap();
@@ -449,7 +478,7 @@ mod tests {
         drop(owner);
 
         let listed = sorted_listing(&dir.store());
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert_eq!(first_missing_family(&listed), None);
         assert!(RocksDatabaseOwner::open(&resolve(&dir.store()), 0).is_ok());
     }
@@ -672,7 +701,7 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
-        assert_eq!(sorted_listing(&dir.store()).len(), 25);
+        assert_eq!(sorted_listing(&dir.store()).len(), 26);
         assert!(RocksDatabaseOwner::open(&resolve(&dir.store()), 0).is_ok());
     }
 

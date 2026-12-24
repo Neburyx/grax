@@ -219,7 +219,7 @@ fn closing_writes_that_do_not_fit_beside_the_last_entry_commit_in_their_own_comm
     assert_eq!(step(db, below.job).unwrap(), Completed);
     let log = db.take_segment_log_for_test().unwrap();
     assert_eq!(log.len(), 4, "{log:?}");
-    assert_eq!(log[2], (5, progress), "{log:?}");
+    assert_eq!(log[2], (6, progress), "{log:?}");
     assert_eq!(log[3].0, 4, "{log:?}");
     assert_eq!(db.commit_seq().unwrap() - commits, 4);
     let rows = db.store_rows_for_test().unwrap();
@@ -384,6 +384,17 @@ fn failed_generation(tag: &str, cap: WriteLimits, booleans: &[bool]) -> Fixture 
         let build = db.create_index(LABEL, PROP)?;
         finish(&db, build);
         job = db.reclaim_failed_generations()?.into_iter().next();
+        // Only progress rows keep the retained error: it is made long enough that one entry with
+        // them can outweigh two entries, each written with its value's count, and the closing rows.
+        let view = db.snapshot_read()?;
+        let mut row = view
+            .index_catalog(0, 0)?
+            .expect("the failed generation's row");
+        drop(view);
+        row.error = row.error.map(|error| error + &" ".repeat(24));
+        let write = db.begin_write()?;
+        write.set_index_catalog(IndexId(0), Generation(0), &row)?;
+        write.commit()?;
         drop(db);
         Database::open_with_limits(path, cap).map(|db| {
             db.arm_segment_log_for_test(64);

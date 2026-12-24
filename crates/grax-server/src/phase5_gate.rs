@@ -452,7 +452,9 @@ fn cfg(max_write_queue_depth: usize) -> ServerConfig {
 fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    Pin::new(fut).poll(&mut cx)
+    // Unconstrained: with the task's cooperative budget used up, a budgeted wait can report
+    // pending without completing, and the no-op waker never polls it again.
+    Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
 }
 
 /// A yielding busy-wait with a generous deadlock failsafe. A passing test satisfies `cond` within
@@ -3123,7 +3125,7 @@ fn poll_next_once(
 ) -> Poll<Option<Result<proto::RowBatch, tonic::Status>>> {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    let fut = std::pin::pin!(stream.next());
+    let fut = std::pin::pin!(tokio::task::coop::unconstrained(stream.next()));
     fut.poll(&mut cx)
 }
 

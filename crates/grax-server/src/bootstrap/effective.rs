@@ -4,15 +4,17 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::parser::{ExtendedSlot, EXTENDED_VALUE_KEYS};
 use super::{
-    BootstrapConfigKey, BootstrapLogDestination, BootstrapLogFormat, BootstrapSchemaVersion,
-    BootstrapValueSource, ValidatedBootstrapPlan,
+    BootstrapConfigKey, BootstrapExtendedKey, BootstrapLogDestination, BootstrapLogFormat,
+    BootstrapSchemaVersion, BootstrapShutdownLimits, BootstrapValueSource, ValidatedBootstrapPlan,
 };
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// The one canonical order of scalar values in bootstrap schema v1.
+/// The canonical order of the original scalar values of bootstrap schema v1. Values added later are
+/// [`BootstrapExtendedKey`]s and are not listed here.
 pub const SCHEMA_V1_VALUE_KEYS: [BootstrapConfigKey; 8] = [
     BootstrapConfigKey::ConfigVersion,
     BootstrapConfigKey::ServerListen,
@@ -79,12 +81,38 @@ impl EffectiveBootstrapEntry {
     }
 }
 
+/// One redacted effective extended value and its bounded winning source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExtendedBootstrapEntry {
+    key: BootstrapExtendedKey,
+    source: BootstrapValueSource,
+    sensitivity: BootstrapSensitivity,
+}
+
+impl ExtendedBootstrapEntry {
+    /// The bounded schema key; no raw value is retained here.
+    pub fn key(self) -> BootstrapExtendedKey {
+        self.key
+    }
+
+    /// The bounded winning layer.
+    pub fn source(self) -> BootstrapValueSource {
+        self.source
+    }
+
+    /// The schema-owned disclosure policy.
+    pub fn sensitivity(self) -> BootstrapSensitivity {
+        self.sensitivity
+    }
+}
+
 /// Stable, entirely redacted metadata for an effective bootstrap configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EffectiveBootstrapSummary {
     schema: BootstrapSchemaVersion,
     digest: BootstrapConfigDigest,
     entries: [EffectiveBootstrapEntry; 8],
+    extended_entries: Vec<ExtendedBootstrapEntry>,
 }
 
 impl EffectiveBootstrapSummary {
@@ -98,9 +126,14 @@ impl EffectiveBootstrapSummary {
         self.digest
     }
 
-    /// Every scalar key and its bounded source in canonical schema order.
+    /// Every original scalar key and its bounded source in canonical schema order.
     pub fn entries(&self) -> &[EffectiveBootstrapEntry; 8] {
         &self.entries
+    }
+
+    /// Every extended key and its bounded source, in canonical order.
+    pub fn extended_entries(&self) -> &[ExtendedBootstrapEntry] {
+        &self.extended_entries
     }
 }
 
@@ -122,9 +155,14 @@ impl EffectiveBootstrapConfig {
         self.summary.digest
     }
 
-    /// Every scalar key and bounded source in canonical schema order.
+    /// Every original scalar key and bounded source in canonical schema order.
     pub fn entries(&self) -> &[EffectiveBootstrapEntry; 8] {
         &self.summary.entries
+    }
+
+    /// Every extended key and its bounded source, in canonical order.
+    pub fn extended_entries(&self) -> &[ExtendedBootstrapEntry] {
+        &self.summary.extended_entries
     }
 }
 
@@ -142,11 +180,14 @@ pub(super) struct EffectiveIdentity {
     schema: BootstrapSchemaVersion,
     database_path: PathBuf,
     listen: SocketAddr,
+    grpc_listen: SocketAddr,
     logging_filter: String,
     logging_format: BootstrapLogFormat,
     logging_destination: BootstrapLogDestination,
     default_query_deadline: Duration,
     max_query_deadline: Duration,
+    shutdown: BootstrapShutdownLimits,
+    close_time_limit: Duration,
 }
 
 impl EffectiveIdentity {
@@ -171,6 +212,14 @@ impl EffectiveIdentity {
             | BootstrapConfigKey::Database
             | BootstrapConfigKey::Logging
             | BootstrapConfigKey::Query => false,
+        }
+    }
+
+    pub(super) fn differs_at_extended(&self, other: &Self, key: BootstrapExtendedKey) -> bool {
+        match key.slot() {
+            ExtendedSlot::GrpcListen => self.grpc_listen != other.grpc_listen,
+            ExtendedSlot::Shutdown(place) => self.shutdown.0[place] != other.shutdown.0[place],
+            ExtendedSlot::CloseTimeLimit => self.close_time_limit != other.close_time_limit,
         }
     }
 
@@ -213,6 +262,14 @@ impl EffectiveIdentity {
                 }
             }
         }
+        for (index, key) in EXTENDED_VALUE_KEYS.into_iter().enumerate() {
+            digest.field(&[(SCHEMA_V1_VALUE_KEYS.len() + index) as u8]);
+            match key.slot() {
+                ExtendedSlot::GrpcListen => digest.field(self.grpc_listen.to_string().as_bytes()),
+                ExtendedSlot::Shutdown(place) => digest.duration_field(self.shutdown.0[place]),
+                ExtendedSlot::CloseTimeLimit => digest.duration_field(self.close_time_limit),
+            }
+        }
         BootstrapConfigDigest(digest.finish())
     }
 }
@@ -225,11 +282,14 @@ impl ValidatedBootstrapPlan {
             schema: config.config_version(),
             database_path: self.database_path().as_path().to_path_buf(),
             listen: config.listen(),
+            grpc_listen: config.grpc_listen,
             logging_filter: config.logging().filter().to_owned(),
             logging_format: config.logging().format(),
             logging_destination: config.logging().destination(),
             default_query_deadline: config.default_query_deadline(),
             max_query_deadline: config.max_query_deadline(),
+            shutdown: config.shutdown,
+            close_time_limit: config.close_time_limit,
         };
         let entries = SCHEMA_V1_VALUE_KEYS.map(|key| EffectiveBootstrapEntry {
             key,
@@ -239,10 +299,19 @@ impl ValidatedBootstrapPlan {
             sensitivity: bootstrap_sensitivity(key)
                 .expect("every scalar schema key must own a sensitivity policy"),
         });
+        let extended_entries = EXTENDED_VALUE_KEYS
+            .into_iter()
+            .map(|key| ExtendedBootstrapEntry {
+                key,
+                source: self.extended_source_for(key),
+                sensitivity: BootstrapSensitivity::Redacted,
+            })
+            .collect();
         let summary = EffectiveBootstrapSummary {
             schema: identity.schema,
             digest: identity.digest(),
             entries,
+            extended_entries,
         };
         EffectiveBootstrapConfig { summary, identity }
     }
@@ -439,13 +508,18 @@ mod tests {
             schema: BootstrapSchemaVersion::V1,
             database_path: PathBuf::from("/stable/vector.db"),
             listen: ([127, 0, 0, 1], 7474).into(),
+            grpc_listen: ([127, 0, 0, 1], 7475).into(),
             logging_filter: "grax_server=info".to_owned(),
             logging_format: BootstrapLogFormat::Compact,
             logging_destination: BootstrapLogDestination::Stderr,
             default_query_deadline: Duration::from_millis(30_000),
             max_query_deadline: Duration::from_millis(300_000),
+            shutdown: BootstrapShutdownLimits(
+                [30_000, 30_000, 5_000, 5_000].map(Duration::from_millis),
+            ),
+            close_time_limit: Duration::from_millis(30_000),
         };
-        assert_eq!(format!("{}", identity.digest()), "dbd82a49a0077ef6");
+        assert_eq!(format!("{}", identity.digest()), "d3821a215430d333");
     }
 
     #[test]

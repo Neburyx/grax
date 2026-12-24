@@ -3,11 +3,22 @@
 //! Rust invokes the process panic hook before a surrounding `catch_unwind` can sanitize the
 //! terminal error. The server therefore marks only the synchronous read/writer execution bodies
 //! that it catches, suppresses the prior hook for panics in those bodies, and stashes the panic's
-//! code location for the existing bounded query-log event. Unrelated panics continue to the hook
-//! that was installed before the first successful service start.
+//! code location for the existing bounded query-log event. The storage index scheduler's thread is
+//! not the server's to guard, so the hook knows it by its name and reports its panics without their
+//! message. Unrelated panics continue to the hook that was installed before the first successful
+//! service start.
 
 use std::cell::{Cell, RefCell};
+use std::io::Write;
 use std::sync::Once;
+
+use grax_storage::EngineIdentity;
+
+use crate::host::printable_location;
+
+/// The name storage gives its index scheduler's thread. A panic there can carry internal text and
+/// nothing of the server's catches its unwind, so it is recognised by this name.
+const SCHEDULER_THREAD: &str = "grax-index-scheduler";
 
 thread_local! {
     static GUARD_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -43,9 +54,11 @@ pub(crate) fn guarded() -> bool {
 
 /// Install the server-owned sanitizing panic hook once per process.
 ///
-/// A host that needs its own hook must install it before the first successful
-/// `ExecutionService::start`; replacing the process hook while server execution is active is
-/// unsupported. Guarded panics never call the prior hook or perform I/O here.
+/// The host entry installs it before its first step. A process that needs its own hook must install
+/// it before that and before the first successful `ExecutionService::start`; replacing the process
+/// hook while server execution is active is unsupported. Guarded panics never call the prior hook or
+/// perform I/O here. A panic on the index scheduler's thread, of whichever database in the process,
+/// does not call it either: one line with the thread and the code location goes to standard error.
 pub(crate) fn install_sanitizing_panic_hook() {
     INSTALL_HOOK.call_once(|| {
         let prev = std::panic::take_hook();
@@ -60,6 +73,20 @@ pub(crate) fn install_sanitizing_panic_hook() {
                         *stashed = Some(location);
                     }
                 });
+                return;
+            }
+            if std::thread::current().name() == Some(SCHEDULER_THREAD) {
+                let location = info
+                    .location()
+                    .map(|location| format!("{}:{}", location.file(), location.line()))
+                    .unwrap_or_default();
+                // A failed write is let go: the hook must not panic.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "engine_identity={} event=thread_panicked thread={SCHEDULER_THREAD} location={}",
+                    EngineIdentity::of_this_build().persisted_name(),
+                    printable_location(&location)
+                );
                 return;
             }
             prev(info);

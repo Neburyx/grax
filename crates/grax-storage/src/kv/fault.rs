@@ -36,6 +36,19 @@ pub enum FaultStatusKind {
     TimedOut,
 }
 
+/// The neutral places of an engine call a test can report a status at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultSite {
+    Commit,
+    Write,
+    Read,
+    Measure,
+    Checkpoint,
+    LogSync,
+    Flush,
+    Compaction,
+}
+
 /// Where a close can be made to panic: just before its log sync, or just before its wait for
 /// background work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

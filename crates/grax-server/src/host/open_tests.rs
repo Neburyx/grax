@@ -22,8 +22,36 @@ use super::{configure, open, run_host, ExitClass, HostInput, HostRun, Probes};
 use crate::{CloseDetail, ReleaseStatus, RetainedDatabase};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
+const CASE: &str = "GRAX_TEST_HOST_CASE";
+/// The bound of a test's children in all, below the test runner's own.
+const TEST_BOUND: Duration = Duration::from_secs(150);
 const SECRET: &str = "SECRET_SETTLEMENT_PAYLOAD";
 const BOUND: Duration = Duration::from_secs(30);
+
+/// Which run of a test's loops this child is. Dropped at the end of the body, it checks that the
+/// loops made as many cases as the parent ran.
+struct Cases {
+    selected: usize,
+    seen: usize,
+    count: usize,
+}
+
+impl Cases {
+    /// Whether the run that comes next is this child's.
+    fn take(&mut self) -> bool {
+        let mine = self.seen == self.selected;
+        self.seen += 1;
+        mine
+    }
+}
+
+impl Drop for Cases {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_eq!(self.seen, self.count, "the cases the parent ran");
+        }
+    }
+}
 
 struct Fixture {
     root: PathBuf,
@@ -100,6 +128,28 @@ fn in_child(test: &str, body: fn()) -> Option<String> {
         body();
         return None;
     }
+    Some(child(test, 0, Instant::now() + TEST_BOUND))
+}
+
+/// Run `body` in `count` such children, each taking one of the cases, so that no process opens a
+/// database twice. The parent gets what they all wrote.
+fn in_children(test: &str, count: usize, body: fn(&mut Cases)) -> Option<String> {
+    if let Some(selected) = std::env::var_os(CASE) {
+        let selected = selected.to_str().unwrap().parse().unwrap();
+        assert!(selected < count, "no case {selected}");
+        body(&mut Cases {
+            selected,
+            seen: 0,
+            count,
+        });
+        return None;
+    }
+    let bound = Instant::now() + TEST_BOUND;
+    Some((0..count).map(|case| child(test, case, bound)).collect())
+}
+
+/// One child, killed at its own bound or at the whole test's.
+fn child(test: &str, case: usize, test_bound: Instant) -> String {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -107,12 +157,13 @@ fn in_child(test: &str, body: fn()) -> Option<String> {
             "--nocapture",
         ])
         .env(CHILD, "1")
+        .env(CASE, case.to_string())
         .env("RUST_BACKTRACE", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let bound = Instant::now() + Duration::from_secs(60);
+    let bound = test_bound.min(Instant::now() + Duration::from_secs(60));
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= bound {
             let _ = child.kill();
@@ -130,7 +181,7 @@ fn in_child(test: &str, body: fn()) -> Option<String> {
     assert!(output.status.success(), "{shown}");
     assert!(shown.contains("1 passed"), "the test did not run: {shown}");
     assert!(!shown.contains(SECRET), "{shown}");
-    Some(shown)
+    shown
 }
 
 /// Lets the held settlement through, also when an assertion fails.
@@ -242,13 +293,14 @@ fn a_panic_around_the_close_is_contained_and_reported() {
 
 #[test]
 fn the_close_is_given_the_configured_time_limit() {
-    in_child(
+    in_children(
         "the_close_is_given_the_configured_time_limit",
+        2,
         configured_time_limit,
     );
 }
 
-fn configured_time_limit() {
+fn configured_time_limit(cases: &mut Cases) {
     let fixture = Fixture::new("limit");
     std::fs::write(
         fixture.root.join("grax.toml"),
@@ -256,6 +308,13 @@ fn configured_time_limit() {
     )
     .unwrap();
     for (arguments, milliseconds) in [(&["--config", "grax.toml"][..], 1_234_567), (&[], 30_000)] {
+        if !cases.take() {
+            continue;
+        }
+        // The run with no file named opens a database, the other creates one.
+        if arguments.is_empty() {
+            drop(Storage::create(fixture.database()).unwrap());
+        }
         let error = Captured::default();
         let mut input = input(&fixture.root, arguments, &error);
         let given = Arc::new(Mutex::new(None));
@@ -518,8 +577,11 @@ fn assert_held(path: &Path) {
     assert!(Storage::open(path).is_err(), "a second open was let in");
 }
 
-fn held_facade_clone() {
+fn held_facade_clone(cases: &mut Cases) {
     for existing in [false, true] {
+        if !cases.take() {
+            continue;
+        }
         let fixture = prepared("held-facade", existing);
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
@@ -548,14 +610,18 @@ fn held_facade_clone() {
 
 #[test]
 fn a_held_facade_clone_refuses_the_close_and_the_handle_comes_back() {
-    in_child(
+    in_children(
         "a_held_facade_clone_refuses_the_close_and_the_handle_comes_back",
+        2,
         held_facade_clone,
     );
 }
 
-fn held_storage_clone() {
+fn held_storage_clone(cases: &mut Cases) {
     for existing in [false, true] {
+        if !cases.take() {
+            continue;
+        }
         let fixture = prepared("held-storage", existing);
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
@@ -592,8 +658,9 @@ fn held_storage_clone() {
 
 #[test]
 fn a_held_storage_clone_refuses_the_close_and_the_handle_comes_back() {
-    in_child(
+    in_children(
         "a_held_storage_clone_refuses_the_close_and_the_handle_comes_back",
+        2,
         held_storage_clone,
     );
 }
@@ -607,13 +674,16 @@ enum CloseFault {
     Panics,
 }
 
-fn close_faults() {
+fn close_faults(cases: &mut Cases) {
     for fault in [
         CloseFault::SyncFails,
         CloseFault::Expires,
         CloseFault::NoTime,
         CloseFault::Panics,
     ] {
+        if !cases.take() {
+            continue;
+        }
         let context = format!("{fault:?}");
         let fixture = prepared("close-fault", false);
         let error = Captured::default();
@@ -675,8 +745,9 @@ fn close_faults() {
 
 #[test]
 fn a_close_that_fails_gives_the_handle_back_and_one_that_panics_claims_nothing() {
-    in_child(
+    in_children(
         "a_close_that_fails_gives_the_handle_back_and_one_that_panics_claims_nothing",
+        4,
         close_faults,
     );
 }
@@ -747,18 +818,21 @@ fn worker_panic(existing: bool, sync_fails: bool) {
     }
 }
 
-fn worker_panics() {
+fn worker_panics(cases: &mut Cases) {
     for existing in [false, true] {
         for sync_fails in [false, true] {
-            worker_panic(existing, sync_fails);
+            if cases.take() {
+                worker_panic(existing, sync_fails);
+            }
         }
     }
 }
 
 #[test]
 fn a_panicked_scheduler_worker_fails_the_run_and_the_close_still_runs() {
-    let written = in_child(
+    let written = in_children(
         "a_panicked_scheduler_worker_fails_the_run_and_the_close_still_runs",
+        4,
         worker_panics,
     );
     // Each of the four workers is reported, with the thread and the place and no message.
@@ -768,8 +842,11 @@ fn a_panicked_scheduler_worker_fails_the_run_and_the_close_still_runs() {
     }
 }
 
-fn unconfirmed_notice_fails() {
+fn unconfirmed_notice_fails(cases: &mut Cases) {
     for panics in [false, true] {
+        if !cases.take() {
+            continue;
+        }
         let fixture = Fixture::new("notice");
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
@@ -800,8 +877,9 @@ fn unconfirmed_notice_fails() {
 
 #[test]
 fn a_settlement_notice_that_cannot_be_written_does_not_stop_the_retry() {
-    in_child(
+    in_children(
         "a_settlement_notice_that_cannot_be_written_does_not_stop_the_retry",
+        2,
         unconfirmed_notice_fails,
     );
 }

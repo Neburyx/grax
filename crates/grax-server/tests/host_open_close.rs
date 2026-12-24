@@ -1,6 +1,7 @@
 //! The host creates its database, opens it again, and leaves it free, through the public entry and
 //! the binary.
 
+use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,6 +14,8 @@ use grax_storage::{path_is_claimed_for_test, Database as Storage};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
+const CASE: &str = "GRAX_TEST_HOST_CASE";
+const DIRECTORY: &str = "GRAX_TEST_HOST_DIRECTORY";
 
 /// The bound of a child that itself waits for nothing bounded.
 const CHILD_BOUND: Duration = Duration::from_secs(60);
@@ -23,9 +26,15 @@ fn in_child(test: &str, bound: Duration, body: fn()) {
     if std::env::var_os(CHILD).is_some() {
         return body();
     }
+    child(test, bound, &[]);
+}
+
+/// One such child, with `environment` beside what marks it.
+fn child(test: &str, bound: Duration, environment: &[(&str, &OsStr)]) {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, "1")
+        .envs(environment.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -125,20 +134,36 @@ fn identity(path: &Path) -> impl PartialEq + std::fmt::Debug {
     Storage::open(path).unwrap().database_id()
 }
 
+/// One child per run, so that no process opens the database twice. The claim on a path is per
+/// process, so each child checks its own.
 #[test]
 fn an_absent_database_is_created_and_the_next_run_opens_the_same_one() {
-    in_child(
-        "an_absent_database_is_created_and_the_next_run_opens_the_same_one",
-        CHILD_BOUND,
-        created_then_opened,
-    );
-}
-
-fn created_then_opened() {
+    const TEST: &str = "an_absent_database_is_created_and_the_next_run_opens_the_same_one";
+    if let Some(case) = std::env::var_os(CASE) {
+        let root = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+        return match case.to_str().unwrap() {
+            "0" => created_by_the_first_run(&root),
+            "1" => opened_by_the_next_run(&root),
+            other => panic!("no case {other}"),
+        };
+    }
     let fixture = Fixture::new();
     let path = fixture.root.join("grax.db");
+    let run = |case: &str| {
+        let environment = [
+            (CASE, OsStr::new(case)),
+            (DIRECTORY, fixture.root.as_os_str()),
+        ];
+        child(TEST, CHILD_BOUND, &environment);
+    };
+    run("0");
+    let created = identity(&path);
+    run("1");
+    assert_eq!(identity(&path), created);
+}
 
-    let (mut first, text) = run(&fixture.root);
+fn created_by_the_first_run(root: &Path) {
+    let (mut first, text) = run(root);
     assert_eq!(first.exit_class(), ExitClass::Clean, "{text}");
     assert_eq!(
         first.close_status(),
@@ -147,12 +172,15 @@ fn created_then_opened() {
     assert_eq!(first.close_detail(), None);
     assert!(first.take_retained_database().is_none());
     assert_run(&text, "created");
-    let created = identity(&path);
+    // Opens it in this process while the run is still held.
+    identity(&root.join("grax.db"));
+}
 
-    let (second, text) = run(&fixture.root);
+fn opened_by_the_next_run(root: &Path) {
+    let (second, text) = run(root);
     assert_eq!(second.exit_class(), ExitClass::Clean, "{text}");
     assert_run(&text, "opened");
-    assert_eq!(identity(&path), created);
+    identity(&root.join("grax.db"));
 }
 
 #[test]

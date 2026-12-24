@@ -716,8 +716,9 @@ impl Diagnostics {
     /// polls have stored and calls no engine.
     fn observe_again(&mut self, service: &ExecutionService) {
         if self.health.is_some() {
-            let found = service.readiness().evaluation.assessment.health;
-            self.health = Some(crate::readiness::health_name(found));
+            if let Some(found) = service.last_observed_health() {
+                self.health = Some(crate::readiness::health_name(found));
+            }
         }
     }
 

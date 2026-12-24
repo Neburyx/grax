@@ -1574,6 +1574,11 @@ impl ExecutionService {
         self.poller.first_observation()
     }
 
+    /// The health the last poll of the store found, however old, for a line about a failure.
+    pub(crate) fn last_observed_health(&self) -> Option<grax::StorageHealthState> {
+        self.poller.last_health()
+    }
+
     /// Whether this service should be given work, as of now. It reads what the service's own polls
     /// of the store have seen and calls no engine, so it never blocks on one.
     pub fn readiness(&self) -> ReadinessSnapshot {

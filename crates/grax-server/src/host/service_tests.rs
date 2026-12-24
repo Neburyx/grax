@@ -5,17 +5,20 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use grax::Database;
-use grax_storage::{CloseLimits, Database as Storage};
+use grax::{Database, StorageHealthState};
+use grax_storage::{CloseLimits, Database as Storage, FaultSite, FaultStatusKind};
 
 use super::open_tests::{in_module_child, input, Captured, Fixture};
 use super::{run_host, ExitClass, HostInput, HostRun};
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
 use crate::lifecycle::{DurableOp, FaultPoint};
+use crate::readiness::plant_poll_hook;
 use crate::{ExecutionService, ListenerOutcome, ShutdownStatus, ShutdownStep, StepOutcome};
+
+type Held = Arc<Mutex<Option<Storage>>>;
 
 const SECRET: &str = "SECRET_SERVING_PAYLOAD";
 /// What no line and nothing a child prints may hold.
@@ -231,14 +234,104 @@ fn refused_release() {
     let Some(RetainedDatabase::Facade(retained)) = run.take_retained_database() else {
         panic!("the facade was not given back");
     };
+    drop(clone.lock().unwrap().take());
     // What the run kept still holds the path.
     assert!(Storage::open(fixture.database()).is_err());
-    drop(clone.lock().unwrap().take());
     retained
         .close_with(CloseLimits::default())
         .map(drop)
         .unwrap();
     assert_holds(&fixture, 0);
+}
+
+/// A run whose release is refused, for a clone of its database that outlives it. `arm` is given a
+/// clone of the storage to use while the service is up.
+fn refused_shutdown(fixture: &Fixture, arm: impl FnOnce(&mut HostInput, Held)) -> Vec<String> {
+    let held: Held = Arc::default();
+    let taken = held.clone();
+    let clone = Arc::new(Mutex::new(None::<Database>));
+    let kept = clone.clone();
+    let (run, lines) = run(fixture, |input| {
+        input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
+            *taken.lock().unwrap() = Some(storage.clone());
+        }));
+        input.probes.after_construction = Some(Box::new(move |database: &Database| {
+            *kept.lock().unwrap() = Some(database.clone());
+        }));
+        arm(input, held);
+    });
+    assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{lines:?}");
+    lines
+}
+
+/// The health that ends the one failure line of a failed shutdown.
+fn assert_failed_health(lines: &[String], health: &str) {
+    let failed = lines.iter().find(|line| line.starts_with("event=failed "));
+    let failed = failed.expect("a failure line");
+    assert!(
+        failed.starts_with("event=failed exit=shutdown_step_failed "),
+        "{failed}"
+    );
+    assert!(failed.ends_with(&format!(" health={health}")), "{failed}");
+}
+
+/// Wait in the host's future until the service says its store is in `state`.
+async fn until_health(service: &ExecutionService, state: StorageHealthState) {
+    let bound = Instant::now() + Duration::from_secs(20);
+    while service.readiness().evaluation.assessment.health != state {
+        assert!(Instant::now() < bound, "never {state:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+in_a_child!(
+    a_failed_shutdown_says_a_failure_seen_while_serving,
+    failure_while_serving
+);
+
+fn failure_while_serving() {
+    let fixture = Fixture::new("late-health");
+    let lines = refused_shutdown(&fixture, |input, held| {
+        serving(input, |service| async move {
+            let storage = held.lock().unwrap().clone().expect("a clone");
+            let _ =
+                storage.report_status_for_test(FaultStatusKind::Io, "injected", FaultSite::Flush);
+            until_health(&service, StorageHealthState::WriteUnavailable).await;
+        });
+    });
+    assert_failed_health(&lines, "write_unavailable");
+}
+
+in_a_child!(
+    a_failed_shutdown_says_the_last_health_however_old,
+    old_health
+);
+
+fn old_health() {
+    let fixture = Fixture::new("old-health");
+    let (release, hung) = mpsc::channel::<()>();
+    let mut polls = 0;
+    // The first poll passes; the next stays in until it is released.
+    plant_poll_hook(
+        move || {
+            polls += 1;
+            if polls > 1 {
+                let _ = hung.recv();
+            }
+        },
+        Duration::from_secs(10),
+    );
+    let lines = refused_shutdown(&fixture, |input, _| {
+        serving(input, |service| async move {
+            // Too old to count as current.
+            until_health(&service, StorageHealthState::Unknown).await;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(release);
+            });
+        });
+    });
+    assert_failed_health(&lines, "healthy");
 }
 
 in_a_child!(

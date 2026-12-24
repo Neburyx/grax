@@ -1,17 +1,17 @@
-/** The built page and a database server of its own behind it, and the watch on both. */
+/** The built test page and a database server of its own behind it, and the watch on both. */
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test as base, expect, type Page } from '@playwright/test';
 import { open, watch } from '../scripts/browser.ts';
 import { entryScript } from '../scripts/checks.ts';
+import { HARNESS, OUTPUT } from '../scripts/outputs.ts';
 import { REPOSITORY } from '../scripts/repository.ts';
 import { buildServer, startServer } from './server.ts';
 import { staticServer } from './static-server.ts';
 
-const OUTPUT = join(REPOSITORY, 'target/frontend');
 /** What the database server sends with its page. */
-const POLICY =
+export const POLICY =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; worker-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 type Site = Awaited<ReturnType<typeof staticServer>> & {
@@ -30,7 +30,7 @@ export const test = base.extend<object, { site: Site }>({
         parent: tmpdir(),
       });
       try {
-        const site = await staticServer(join(OUTPUT, 'dist'), database.origin);
+        const site = await staticServer(HARNESS, database.origin);
         try {
           await use(Object.assign(site, { database: database.origin }));
         } finally {
@@ -55,7 +55,7 @@ export async function loadPage(page: Page, site: Site, failing: RegExp[] = []) {
   const watched = await watch(page.context(), site.origin);
   const answer = await open(page, site.origin, watched.load.errors);
   expect(answer?.headers()['content-security-policy']).toBe(POLICY);
-  const entry = entryScript(readFileSync(join(OUTPUT, 'dist/index.html'), 'utf8'));
+  const entry = entryScript(readFileSync(join(HARNESS, 'index.html'), 'utf8'));
   const worker = [...site.files.keys()].find((path) => /^\/assets\/worker-/.test(path));
   /**
    * A path alone is a `GET`; another is `METHOD path`, with its status unless that is 200, and

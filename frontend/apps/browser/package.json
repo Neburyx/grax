@@ -1,0 +1,17 @@
+{
+  "name": "@grax/browser",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.4",
+    "@grax/language": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0"
+  }
+}

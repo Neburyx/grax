@@ -261,7 +261,9 @@ it('refuses a whole run that does not say it takes the benchmark, and says why',
 it('asks for every spec file to be listed, and for those that must be there', () => {
   const names = [
     'admission',
+    'app',
     'deadline',
+    'editor',
     'frame',
     'health',
     'limits',

@@ -14,6 +14,7 @@ import {
 } from '@grax/wire';
 import { expect, type Page } from '@playwright/test';
 import { REPOSITORY } from '../scripts/repository.ts';
+import { HARNESS } from '../scripts/outputs.ts';
 import { closing, type Own } from './closing.ts';
 import { forwarder, OCCUPANTS, occupy } from './occupy.ts';
 import { ended, rows, submit } from './page.ts';
@@ -22,7 +23,6 @@ import { buildServer, startServer } from './server.ts';
 import { staticServer } from './static-server.ts';
 import { storedOnce } from './stored.ts';
 
-const DIST = join(REPOSITORY, 'target/frontend/dist');
 const BROKEN = /^request failed: .*\/query net::ERR_INCOMPLETE_CHUNKED_ENCODING$/;
 
 let program: string;
@@ -72,7 +72,7 @@ async function queued(own: Own, page: Page, mode: 'read' | 'auto', replace?: [st
   own.later(() => database.stop());
   const between = forwarder(database.origin, { replace });
   own.later(async () => between.close());
-  const served = await staticServer(DIST, await own.listen(between.listener));
+  const served = await staticServer(HARNESS, await own.listen(between.listener));
   own.later(() => served.close());
   const front = { ...served, database: database.origin };
   // The browser writes nothing to the console for a 503 or a 504 that a worker is given.
@@ -202,7 +202,7 @@ test('a write whose answer breaks off is unknown, and was stored', async ({ page
   await cased(async (own) => {
     const between = forwarder(site.database, { breakAt: 20 });
     own.later(async () => between.close());
-    const served = await staticServer(DIST, await own.listen(between.listener));
+    const served = await staticServer(HARNESS, await own.listen(between.listener));
     own.later(() => served.close());
     const asked = await loadPage(page, { ...served, database: site.database }, [BROKEN]);
     const m = `m${randomUUID().replaceAll('-', '')}`;

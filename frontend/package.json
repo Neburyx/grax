@@ -11,7 +11,9 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
+    "@codemirror/view": "6.44.4",
     "@grax/client": "workspace:*",
+    "@grax/language": "workspace:*",
     "@grax/wire": "workspace:*",
     "@playwright/test": "1.66.1",
     "@types/node": "24.19.5",

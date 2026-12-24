@@ -1,7 +1,9 @@
 # Grax frontend
 
-A pnpm workspace with two packages:
+A pnpm workspace with one application and three packages:
 
+- `apps/browser` (`@grax/browser`): the application. Its editor is all it holds yet: it runs no statement.
+- `packages/language` (`@grax/language`): the editor's look.
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
@@ -44,10 +46,11 @@ pnpm install --frozen-lockfile --ignore-scripts
 ## Development server
 
 ```sh
-pnpm exec vite
+pnpm exec vite                                   # the application
+pnpm exec vite --config vite.harness.config.ts   # the test page
 ```
 
-It serves the test page on `http://127.0.0.1:5173` and forwards `GET /health`, `POST /query` and
+Each serves on `http://127.0.0.1:5173` and forwards `GET /health`, `POST /query` and
 `POST /query/cancel` to a
 database server on `127.0.0.1:8080`, for requests of its own page only. That check is development and
 test tooling: a local program can forge the headers it reads, and it does not protect the database
@@ -83,6 +86,12 @@ once, the browser stage takes `--full-size` or `--without-full-size`, and the te
 whose `state` is `asserted` when every assertion of the case held, else `failed` or `incomplete`; whether the
 test passed is the runner's verdict, not the file's. After a run with `--full-size` the stage reads the
 file and fails unless it is of that run, is of the full case, and is within both limits.
+
+The test page is a harness that the browser tests drive; it is not shipped.
+`build` builds both, the application to `target/frontend/dist` and the test page to
+`target/frontend/harness/dist`, checks what each emits, and writes one id beside both; `browser`
+refuses builds of two runs. `size` and `licences` read the application. The browser tests write
+screenshots of the application to `target/frontend/screenshots/`.
 
 The `size` and `browser` stages need the headless browser, installed once with
 `pnpm exec playwright install --only-shell chromium` (a download).

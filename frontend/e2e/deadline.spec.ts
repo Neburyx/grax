@@ -1,9 +1,8 @@
 /** A run's deadline: what is sent to the real server, and the drop when no answer comes. */
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { decodeResponse } from '@grax/wire';
 import { expect, type Page } from '@playwright/test';
-import { REPOSITORY } from '../scripts/repository.ts';
+import { HARNESS } from '../scripts/outputs.ts';
 import { closing } from './closing.ts';
 import { holding } from './holding.ts';
 import { ended, endTimed, rows, submit } from './page.ts';
@@ -43,10 +42,7 @@ test('a write with no answer in time is dropped by the client', async ({ page, s
   await closing(async (own) => {
     const relay = holding(site.database, { bytes: 20 });
     own.later(async () => relay.close());
-    const served = await staticServer(
-      join(REPOSITORY, 'target/frontend/dist'),
-      await own.listen(relay.listener),
-    );
+    const served = await staticServer(HARNESS, await own.listen(relay.listener));
     own.later(() => served.close());
     const front = { ...served, database: site.database };
     const asked = await loadPage(page, front, [ABORTED, ABORTED]);

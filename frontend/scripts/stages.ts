@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, readFileSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { filesUnder, staticServer } from '../e2e/static-server.ts';
 import { boundaryBreaches } from './boundaries.ts';
@@ -28,6 +29,7 @@ import {
 } from './checks.ts';
 import { contentProblems } from './content.ts';
 import { loadedSize, loadProblems, sizeProblems } from './load.ts';
+import { APP, beside, buildProblems, HARNESS, OUTPUT } from './outputs.ts';
 import { installedPackages, installProblems, lockEntries, registryPackages } from './packages.ts';
 import {
   licenceProblems,
@@ -37,6 +39,7 @@ import {
   settingsProblems,
 } from './policy.ts';
 import {
+  BUILD_ID,
   type BuildRecord,
   NOTICES,
   noticeProblems,
@@ -59,8 +62,6 @@ const read = (path: string) => readFileSync(join(WORKSPACE, path), 'utf8');
 function refuse(problems: string[]): void {
   if (problems.length > 0) throw new Error(problems.join('\n'));
 }
-
-const OUTPUT = join(REPOSITORY, 'target/frontend');
 
 // One answer per run serves both stages that need it.
 let registry: ReturnType<typeof registryPackages> | undefined;
@@ -207,29 +208,47 @@ async function testProject(project: (typeof TEST_PROJECTS)[number]): Promise<num
   return results.length;
 }
 
+/** The builds, each by its configuration: what is shipped, and the test page. */
+const SHIPPED = 'apps/browser';
+const BUILDS = [
+  [APP, 'vite.config.ts', SHIPPED],
+  [HARNESS, 'vite.harness.config.ts', undefined],
+] as const;
+
+/** Both builds, checked alike; the count is of the files of both. */
 async function build(): Promise<number> {
-  // `target` is a link to the build folder; nothing below it may redirect the delete.
-  const dist = join(OUTPUT, 'dist');
-  for (const path of [dirname(dist), dist]) {
+  // `target` is a link to the build folder; nothing below it may redirect a delete.
+  for (const path of [OUTPUT, APP, dirname(HARNESS), HARNESS]) {
     if (existsSync(path) && !lstatSync(path).isDirectory()) refuse([`not a folder: ${path}`]);
   }
-  rmSync(dist, { recursive: true, force: true });
-  rmSync(join(OUTPUT, RECORD), { force: true });
-  tool('vite', ['build']);
-  const entry = entryScript(readFileSync(join(dist, 'index.html'), 'utf8'));
-  if (!entry || !existsSync(join(dist, entry)))
-    refuse(['index.html names no emitted entry script']);
-  const emitted = filesUnder(dist);
-  refuse(recordProblems(WORKSPACE, buildRecord(), emitted));
-  const content = emitted.map((path) => contentProblems(path, readFileSync(join(dist, path))));
-  refuse((await Promise.all(content)).flat());
-  return emitted.length;
+  for (const [dist] of BUILDS) {
+    for (const path of [dist, beside(dist, RECORD), beside(dist, BUILD_ID)]) {
+      rmSync(path, { recursive: true, force: true });
+    }
+  }
+  let count = 0;
+  for (const [dist, config, app] of BUILDS) {
+    tool('vite', ['build', '--config', config]);
+    const entry = entryScript(readFileSync(join(dist, 'index.html'), 'utf8'));
+    if (!entry || !existsSync(join(dist, entry)))
+      refuse(['index.html names no emitted entry script']);
+    const emitted = filesUnder(dist);
+    refuse(recordProblems(WORKSPACE, buildRecord(dist), emitted, app));
+    const content = emitted.map((path) => contentProblems(path, readFileSync(join(dist, path))));
+    refuse((await Promise.all(content)).flat());
+    count += emitted.length;
+  }
+  const id = randomUUID();
+  for (const [dist] of BUILDS) writeFileSync(beside(dist, BUILD_ID), id);
+  return count;
 }
 
-const buildRecord = () => JSON.parse(readFileSync(join(OUTPUT, RECORD), 'utf8')) as BuildRecord;
+const buildRecord = (dist: string) =>
+  JSON.parse(readFileSync(beside(dist, RECORD), 'utf8')) as BuildRecord;
 
 /** Installed tools, every locked package and every shipped one; the count is of locked packages. */
 async function licences(): Promise<number> {
+  refuse(buildProblems());
   const listed = Object.values(
     JSON.parse(run('pnpm', ['licenses', 'list', '--recursive', '--json'])) as Record<
       string,
@@ -253,15 +272,16 @@ async function licences(): Promise<number> {
   const locked = await lockedPackages();
   refuse(licenceProblems(locked, true));
 
-  const { packages, refused } = shippedPackages(WORKSPACE, buildRecord().modules);
-  const text = readFileSync(join(OUTPUT, 'dist', NOTICES), 'utf8');
+  const { packages, refused } = shippedPackages(WORKSPACE, buildRecord(APP).modules, SHIPPED);
+  const text = readFileSync(join(APP, NOTICES), 'utf8');
   refuse([...refused, ...licenceProblems(packages, false), ...noticeProblems(text, packages)]);
   return locked.length;
 }
 
 /** The first load of the built page; the count is of the files measured. */
 async function size(): Promise<number> {
-  const server = await staticServer(join(OUTPUT, 'dist'));
+  refuse(buildProblems());
+  const server = await staticServer(APP);
   try {
     const load = await pageLoad(server.origin);
     refuse(loadProblems(server, load));
@@ -279,12 +299,10 @@ async function size(): Promise<number> {
 
 /** The browser tests, on the built page and a server built from this checkout. */
 async function browser(fullSize = false): Promise<number> {
+  refuse(buildProblems());
   refuse(uncommittedServer(uncommittedServerFiles()));
   const specs = workspaceFiles().filter((path) => path.startsWith('e2e/'));
   refuse((await Promise.all(specs.map((path) => testDisablers(path, read(path))))).flat());
-  const built = existsSync(join(OUTPUT, 'dist/index.html'));
-  refuse(built ? [] : ['there is no build to test: run `pnpm gate --only build` first']);
-
   const report = join(OUTPUT, 'test-results/browser.json');
   const playwright = (args: string[]) => {
     rmSync(report, { force: true });

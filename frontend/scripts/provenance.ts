@@ -4,18 +4,21 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Plugin, ResolvedConfig } from 'vite';
-import { installedPackages, lockEntries, type Package } from './packages.ts';
+import { installedPackages, lockEntries, type Package, runtimeClosure } from './packages.ts';
 
 export const NOTICES = 'THIRD-PARTY-NOTICES.txt';
 export const RECORD = 'provenance.json';
+/** One run of the build stage writes the same id beside both builds. */
+export const BUILD_ID = 'build-id';
 const HEADING = 'Third-party software in this build\n\n';
 const NONE = 'None.\n';
-/** The sources of the packages, the applications and the test page, not their tests. */
-const PRODUCT = /^(packages\/[^/]+\/src\/|apps\/[^/]+\/(src\/|index\.html$)|test-page\/(?!test\/))/;
+/** The test page is built from its own files, not its tests, and from any package's sources. */
+const HARNESS_SOURCES = /^(packages\/[^/]+\/src\/|test-page\/(?!test\/))/;
 const HELPERS = /^virtual:(vite|rolldown)\//;
 /** The style sheets Vite builds with no further package. */
 const STYLE = /\.(css|pcss|postcss)($|\?)/;
@@ -25,6 +28,8 @@ export interface BuildRecord {
   modules: string[];
   /** Emitted files with a known origin, relative to the output folder. */
   files: string[];
+  /** Every file the build wrote to it. */
+  emitted: string[];
 }
 
 export interface Shipped extends Package {
@@ -44,8 +49,11 @@ function shippedPackage(folder: string): Shipped {
   return { ...manifest, texts: files.map(({ text }) => text), terms };
 }
 
-/** The third-party packages behind the modules, and the modules that are allowed from nowhere. */
-export function shippedPackages(workspace: string, modules: string[]) {
+/**
+ * The third-party packages behind the modules, and the modules that are allowed from nowhere. An
+ * application, which is shipped, holds only its own sources and what its manifest declares.
+ */
+export function shippedPackages(workspace: string, modules: string[], app?: string) {
   const id = ({ name, version }: { name: string; version: string }) => `${name}@${version}`;
   const lock = readFileSync(join(workspace, 'pnpm-lock.yaml'), 'utf8');
   // pnpm's own entries lock the package manager, not anything the project ships.
@@ -55,21 +63,31 @@ export function shippedPackages(workspace: string, modules: string[]) {
       .map(id),
   );
   const known = installedPackages(workspace).filter((found) => locked.has(id(found)));
+  const closure = app === undefined ? undefined : runtimeClosure(workspace, app);
+  const own = (path: string) =>
+    closure === undefined
+      ? HARNESS_SOURCES.test(path)
+      : path === `${app}/index.html` ||
+        [app, ...closure.folders].some((folder) => path.startsWith(`${folder}/src/`));
   const folders = new Set<string>();
-  const refused: string[] = [];
+  // A name and a version say which package ships only where the lock resolves them once.
+  const refused = (closure?.twice ?? []).map((one) => `two peer resolutions in the lock: ${one}`);
   for (const module of modules) {
     const helper = HELPERS.exec(module)?.[1];
     const folder = /^(.*node_modules\/(@[^/]+\/)?[^/]+)\//.exec(module)?.[1];
     if (folder) {
       // pnpm links packages: the real folder says which one this is, not its name.
       const real = realpathSync(join(workspace, folder));
-      if (known.some((found) => found.folder === real)) folders.add(real);
-      else refused.push(`not a locked, installed package: ${module}`);
+      const found = known.find((one) => one.folder === real);
+      if (!found) refused.push(`not a locked, installed package: ${module}`);
+      else if (closure && !closure.packages.has(id(found))) {
+        refused.push(`not a dependency of the application: ${module}`);
+      } else folders.add(real);
     } else if (helper) {
       const [only, other] = known.filter(({ name }) => name === helper);
       if (only?.folder && !other) folders.add(only.folder);
       else refused.push(`${module}: not one installed ${helper}`);
-    } else if (!PRODUCT.test(module)) refused.push(`not product code or a package: ${module}`);
+    } else if (!own(module)) refused.push(`not a source of this build: ${module}`);
   }
   return { packages: [...folders].sort().map(shippedPackage), refused };
 }
@@ -95,16 +113,24 @@ export function noticeProblems(text: string, packages: Shipped[]): string[] {
   return problems;
 }
 
-export function recordProblems(workspace: string, record: BuildRecord, emitted: string[]) {
+export function recordProblems(
+  workspace: string,
+  record: Pick<BuildRecord, 'modules' | 'files'>,
+  emitted: string[],
+  app?: string,
+) {
   const unrecorded = emitted
     .filter((path) => path !== 'index.html' && path !== NOTICES && !record.files.includes(path))
     .map((path) => `emitted file that no build recorded: ${path}`);
   if (record.modules.length === 0) unrecorded.push('the build recorded no modules');
-  return [...shippedPackages(workspace, record.modules).refused, ...unrecorded];
+  return [...shippedPackages(workspace, record.modules, app).refused, ...unrecorded];
 }
 
 /** Records what goes into the main and worker builds, and writes the notices. */
-export function provenance(workspace: string): { main: Plugin; worker: () => Plugin[] } {
+export function provenance(
+  workspace: string,
+  app?: string,
+): { main: Plugin; worker: () => Plugin[] } {
   const modules = new Set<string>();
   const files = new Set<string>();
   let root = workspace;
@@ -123,6 +149,13 @@ export function provenance(workspace: string): { main: Plugin; worker: () => Plu
       if (!main) return;
       root = config.root;
       output = resolve(root, config.build.outDir);
+    },
+    buildStart() {
+      // Whatever this build leaves is not what the id was written for. A development server
+      // starts a build too, and replaces nothing.
+      if (main && resolved.command === 'build') {
+        rmSync(join(dirname(output), BUILD_ID), { force: true });
+      }
     },
     generateBundle: {
       order: 'post',
@@ -161,13 +194,17 @@ export function provenance(workspace: string): { main: Plugin; worker: () => Plu
           }
         }
         if (!main) return;
-        const { packages } = shippedPackages(workspace, [...modules]);
+        const { packages } = shippedPackages(workspace, [...modules], app);
         this.emitFile({ type: 'asset', fileName: NOTICES, source: notices(packages) });
       },
     },
-    writeBundle() {
+    writeBundle(_, bundle) {
       if (!main) return;
-      const record: BuildRecord = { modules: [...modules].sort(), files: [...files].sort() };
+      const record: BuildRecord = {
+        modules: [...modules].sort(),
+        files: [...files].sort(),
+        emitted: Object.keys(bundle).sort(),
+      };
       mkdirSync(dirname(output), { recursive: true });
       writeFileSync(join(dirname(output), RECORD), JSON.stringify(record, null, 2));
     },

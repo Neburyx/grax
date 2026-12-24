@@ -717,7 +717,7 @@ numbers are stable:
   `edges.len() + 1 == nodes.len()`.
 - `PlanProfile.time_coarse` is a canonical decimal total-nanoseconds string (identical grammar to the
   JSON plan document), because the core duration can exceed a `uint64` of nanoseconds.
-- `ErrorCode` occupies explicit stable nonzero values `1..=39` (declaration order mirrors
+- `ErrorCode` occupies explicit stable nonzero values `1..=40` (declaration order mirrors
   `grax_core::ErrorCode`); `ERROR_CODE_UNSPECIFIED = 0` is never emitted and is rejected on decode.
   Every other enum (`ExecutionMode`, `IndexJobState`, `ServiceState`) likewise reserves `0` for
   `_UNSPECIFIED` and rejects it.

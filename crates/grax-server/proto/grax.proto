@@ -382,7 +382,7 @@ message ErrorDetail {
 }
 
 // The stable, nonzero protobuf error code. `UNSPECIFIED` (0) is never emitted and is rejected on
-// decode. Values 1..=39 mirror `grax_core::ErrorCode` in declaration order.
+// decode. Values 1..=40 mirror `grax_core::ErrorCode` in declaration order.
 enum ErrorCode {
   ERROR_CODE_UNSPECIFIED = 0;
   ERROR_CODE_SYNTAX_ERROR = 1;

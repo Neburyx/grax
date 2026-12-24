@@ -77,10 +77,12 @@ class UnknownOutcome(RuntimeError):
 
 
 def _error_code(text):
-    """The `code` of an error body, or None where the body is not one."""
+    """The `code` of a failed answer, or None where it has none. A request turned away carries it at
+    the top; an admitted statement that failed carries it in the `body` of its terminal."""
     try:
-        return json.loads(text).get("code")
-    except (ValueError, AttributeError):
+        document = json.loads(text)
+        return document.get("code") or document["body"]["code"]
+    except (ValueError, AttributeError, KeyError, TypeError):
         return None
 
 
@@ -137,7 +139,7 @@ def send(host, port, statement, mode="auto", retries=6):
             _drop_conn()
             time.sleep(0.02 * (attempt + 1))
             continue
-        if lost and resp.status == 400 and json.loads(data).get("code") == "INVALID_ARGUMENT":
+        if lost and resp.status == 400 and _error_code(text) == "INVALID_ARGUMENT":
             raise UnknownOutcome(f"response lost and the resend was refused; not sent again\n  stmt: {statement[:200]}")
         raise RuntimeError(f"HTTP {resp.status}: {text}\n  stmt: {statement[:200]}")
     if lost:

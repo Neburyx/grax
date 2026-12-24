@@ -5076,7 +5076,7 @@ mod phase5_gate {
         );
     }
 
-    /// All 39 core `ErrorCode` variants have the settled independent gRPC mapping, with the
+    /// All 40 core `ErrorCode` variants have the settled independent gRPC mapping, with the
     /// semantic distinctions preserved.
     #[test]
     fn grpc_error_mapping_is_exhaustive_and_distinguishes_semantics() {

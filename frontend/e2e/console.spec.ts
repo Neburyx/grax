@@ -1,13 +1,15 @@
-/** The application with a database server behind it: a statement is run, and its end is said. */
+/** The application with a database server behind it: statements are run and stopped, and their ends said. */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { encodeQueryHandle, encodeRequest } from '@grax/wire';
+import { decodeHealth, encodeQueryHandle, encodeRequest } from '@grax/wire';
 import { expect, type Page } from '@playwright/test';
 import { APP, OUTPUT } from '../scripts/outputs.ts';
+import { closing } from './closing.ts';
 import { editor, paste, readable } from './editor-page.ts';
+import { OCCUPANTS, occupy } from './occupy.ts';
 import { withServer } from './served.ts';
 import { staticServer } from './static-server.ts';
 
@@ -16,11 +18,17 @@ import { staticServer } from './static-server.ts';
  * `release`, or to break one off after the server has given it whole.
  */
 async function relay(database: string) {
-  let how: 'pass' | 'hold' | 'break' = 'pass';
+  /** `hold-until-cancel` holds as `hold` does, until the page asks for a cancel. */
+  let how: 'pass' | 'hold' | 'hold-until-cancel' | 'break' = 'pass';
   const held: (() => void)[] = [];
   const server = createServer(async (incoming, answer) => {
     const parts: Buffer[] = [];
     for await (const part of incoming) parts.push(part as Buffer);
+    if (how === 'hold-until-cancel' && incoming.url === '/query/cancel') {
+      // At once, and here: the page gives the answer only so long after it has asked.
+      how = 'pass';
+      for (const pass of held.splice(0)) pass();
+    }
     const from = await fetch(`${database}${incoming.url}`, {
       method: incoming.method ?? 'GET',
       headers: { 'content-type': incoming.headers['content-type'] ?? 'application/json' },
@@ -34,8 +42,8 @@ async function relay(database: string) {
       return;
     }
     const pass = () => answer.writeHead(from.status, headers).end(body);
-    if (how === 'hold') held.push(pass);
-    else pass();
+    if (how === 'pass') pass();
+    else held.push(pass);
   });
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   return {
@@ -58,6 +66,8 @@ interface Console {
   between: Awaited<ReturnType<typeof relay>>;
   /** The bodies of the statements the page has sent. */
   sent: { statement: string; mode: string; requested_deadline: unknown }[];
+  /** And those of its requests to cancel one. */
+  cancels: unknown[];
 }
 
 /** Every case ends with no policy violation and no error of the page's own. */
@@ -66,15 +76,18 @@ const test = withServer.extend<{ app: Console }>({
     const between = await relay(database);
     const server = await staticServer(APP, between.origin);
     const sent: Console['sent'] = [];
+    const cancels: unknown[] = [];
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
     page.context().on('request', (request) => {
-      if (new URL(request.url()).pathname === '/query') sent.push(request.postDataJSON());
+      const { pathname } = new URL(request.url());
+      if (pathname === '/query') sent.push(request.postDataJSON());
+      if (pathname === '/query/cancel') cancels.push(request.postDataJSON());
     });
     try {
       await page.goto(server.origin);
       await expect(page.locator('html[data-ready]')).toHaveCount(1);
-      await use({ between, sent });
+      await use({ between, sent, cancels });
       expect([server.violations, errors]).toEqual([[], []]);
     } finally {
       between.close();
@@ -122,6 +135,33 @@ async function ended(page: Page, mark: string, ...said: string[]) {
 const NOT_SHOWN = 'Results are not shown yet in this build.';
 const UNKNOWN =
   'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.';
+const GAVE_UP =
+  'Stopped waiting for the answer. The page asked the server to cancel; the statement may still be running there.';
+const CANCELLED = 'The server ended the answer because the statement was cancelled.';
+const UNCHANGED = 'No nodes, relationships or properties were changed.';
+const FULL =
+  'Three runs still take up the places for requests, the most this page allows. Wait, or stop a running one.';
+
+const stop = (page: Page, result: number) =>
+  page.getByRole('button', { name: `Stop result ${result}` });
+/** The reads that wait for a place on the server. */
+async function waiting(database: string) {
+  const answer = await fetch(`${database}/health`, { signal: AbortSignal.timeout(2_000) });
+  return Number(decodeHealth(await answer.text()).readQueueDepth);
+}
+/** In both themes, wide and narrow, once what it says can be read. */
+async function picture(page: Page, name: string, texts: [string, string][]) {
+  const folder = join(OUTPUT, 'screenshots');
+  mkdirSync(folder, { recursive: true });
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await readable(page, texts);
+    for (const width of [1440, 800]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.screenshot({ path: join(folder, `console-${colorScheme}-${width}-${name}.png`) });
+    }
+  }
+}
 
 test('a statement is sent as it is, outside read mode, and a write is saved', async ({
   page,
@@ -202,54 +242,121 @@ test('PROFILE is sent only after a yes, and EXPLAIN says that nothing ran', asyn
   await expect(run(page)).toBeFocused();
 });
 
-test('while a statement runs, no press sends another, and a held key or a double click only one', async ({
+test('a held key and a double click send one statement each', async ({
   page,
   database,
-  app: { between, sent },
+  app: { sent },
 }) => {
   const name = label();
-  between.set('hold');
   await write(page, `CREATE (:${name})`);
-  await run(page).click();
-  await ended(page, 'Running');
-  await expect(run(page)).toHaveAttribute('aria-disabled', 'true');
-  await expect(run(page)).toBeFocused();
-  await expect(page.locator('#busy')).toContainText('A statement is running.');
-  await run(page).click({ force: true });
-  await page.keyboard.press('Enter');
-  await page.keyboard.press('Space');
-  await editor(page).press('ControlOrMeta+Enter');
-  await expect.poll(between.held).toBe(1);
-  expect(sent).toHaveLength(1);
-  between.set('pass');
-  between.release();
-  await ended(page, 'Saved', NOT_SHOWN);
-  await expect(run(page)).toHaveAttribute('aria-disabled', 'false');
-
-  // A second click and a held key after the run has ended, which a quick one has by then.
   await run(page).dblclick({ delay: 300 });
-  await expect(cards(page)).toHaveCount(2);
-  await ended(page, 'Saved', NOT_SHOWN);
+  await expect(cards(page)).toHaveCount(1);
   await editor(page).focus();
   await page.keyboard.down('ControlOrMeta');
   await page.keyboard.down('Enter');
-  await expect(cards(page)).toHaveCount(3);
+  await expect(cards(page)).toHaveCount(2);
   await ended(page, 'Saved', NOT_SHOWN);
   for (let again = 0; again < 3; again++) await page.keyboard.down('Enter');
   await page.keyboard.up('Enter');
   await page.keyboard.up('ControlOrMeta');
   // Counted at once: a press puts its card on the page before it returns.
-  await expect(cards(page)).toHaveCount(3);
+  await expect(cards(page)).toHaveCount(2);
   await run(page).focus();
   await page.keyboard.down('Enter');
-  await expect(cards(page)).toHaveCount(4);
+  await expect(cards(page)).toHaveCount(3);
   await ended(page, 'Saved', NOT_SHOWN);
   for (let again = 0; again < 3; again++) await page.keyboard.down('Enter');
   await page.keyboard.up('Enter');
   await ended(page, 'Saved', NOT_SHOWN);
-  await expect(cards(page)).toHaveCount(4);
-  expect(sent).toHaveLength(4);
-  expect(await stored(database, name)).toBe(4);
+  await expect(cards(page)).toHaveCount(3);
+  expect(sent).toHaveLength(3);
+  expect(await stored(database, name)).toBe(3);
+});
+
+test('three run at once and no press sends a fourth; a stop that gets no end is unknown', async ({
+  page,
+  database,
+  app: { between, sent, cancels },
+}) => {
+  const name = label();
+  between.set('hold');
+  await write(page, `CREATE (:${name})`);
+  for (let n = 1; n <= 3; n++) {
+    await run(page).click();
+    await expect(cards(page)).toHaveCount(n);
+  }
+  await expect(run(page)).toHaveAttribute('aria-disabled', 'true');
+  await expect(run(page)).toBeFocused();
+  await expect(page.locator('#busy')).toHaveText(FULL);
+  await run(page).click({ force: true });
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Space');
+  await editor(page).press('ControlOrMeta+Enter');
+  await expect.poll(between.held).toBe(3);
+  await write(page, 'PROFILE MATCH (n) RETURN n');
+  await editor(page).press('ControlOrMeta+Enter');
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(cards(page)).toHaveCount(3);
+  expect(sent).toHaveLength(3);
+
+  // The relay holds the cancel's answer too, so the client gives up 2 s after the press.
+  const newest = cards(page).first();
+  // In one step: the client gives up 2 s after the first press, however slow the machine.
+  await stop(page, 3).evaluate((button: HTMLButtonElement) => {
+    button.focus();
+    button.click();
+    button.click();
+  });
+  await ended(page, 'Outcome unknown', GAVE_UP, UNKNOWN);
+  // The button is gone, and its card has the focus that it had.
+  await expect(stop(page, 3)).toHaveCount(0);
+  await expect(newest).toBeFocused();
+  // Its place is free once its cancel has been broken off.
+  await expect(run(page)).toHaveAttribute('aria-disabled', 'false');
+  await expect(page.locator('#busy')).toHaveText('');
+  expect([sent.length, cancels.length]).toEqual([3, 1]);
+  expect(await stored(database, name)).toBe(3);
+  between.set('pass');
+  between.release();
+  for (const card of [cards(page).nth(1), cards(page).nth(2)]) {
+    await expect(card.getByRole('heading')).toHaveText('Saved');
+  }
+  await expect(page.getByRole('button')).toHaveText(['Run']);
+});
+
+test('a statement that ends for all that Stop was pressed says how it ended', async ({
+  page,
+  app: { between, cancels },
+}) => {
+  between.set('hold-until-cancel');
+  await write(page, `CREATE (:${label()})`);
+  await run(page).click();
+  await expect.poll(between.held).toBe(1);
+  await stop(page, 1).click();
+  await ended(page, 'Saved', NOT_SHOWN);
+  expect(cancels).toHaveLength(1);
+});
+
+/** With every place for a read taken, a read waits, and there the server can cancel it. */
+test('a statement that the server cancels is stopped, and said to have changed nothing', async ({
+  page,
+  database,
+  app: { sent, cancels },
+}) => {
+  await closing(async (own) => {
+    const held = occupy(own, database, AbortSignal.timeout(20_000));
+    expect(await held.statuses).toEqual(Array(OCCUPANTS).fill(200));
+    await write(page, 'MATCH (n) RETURN n');
+    await run(page).click();
+    await expect.poll(() => waiting(database)).toBe(1);
+    await stop(page, 1).click();
+    await ended(page, 'Stopped', CANCELLED, UNCHANGED);
+  });
+  expect([sent.length, cancels.length]).toEqual([1, 1]);
+  await picture(page, 'stopped', [
+    ['.card h2', '--text'],
+    ['.card p', '--text'],
+  ]);
 });
 
 test('an answer lost after the commit is an unknown outcome, sent once', async ({
@@ -272,57 +379,65 @@ test('the console is pictured, and what it says can be read', async ({
   page,
   app: { between },
 }) => {
-  const folder = join(OUTPUT, 'screenshots');
-  mkdirSync(folder, { recursive: true });
-  const picture = async (name: string, texts: [string, string][]) => {
-    for (const colorScheme of ['light', 'dark'] as const) {
-      await page.emulateMedia({ colorScheme });
-      await readable(page, texts);
-      for (const width of [1440, 800]) {
-        await page.setViewportSize({ width, height: 900 });
-        await page.screenshot({
-          path: join(folder, `console-${colorScheme}-${width}-${name}.png`),
-        });
-      }
-    }
-  };
   const said: [string, string][] = [
     ['.card h2', '--text'],
     ['.card p', '--text'],
     ['.card pre', '--text-2'],
     ['.top button.run', '--on-accent'],
   ];
-  await picture('empty', [
+  await picture(page, 'empty', [
     ['.empty p', '--text-2'],
     ['.top button.run', '--on-accent'],
   ]);
   between.set('hold');
   await write(page, "MATCH (p:Person {name: 'Ada'}) RETURN p");
   await run(page).click();
-  await picture('running', [
+  await picture(page, 'running', [
     ['.card h2', '--text'],
-    ['.top button.run', '--text-2'],
+    ['.card button', '--text'],
+    ['.top button.run', '--on-accent'],
+  ]);
+  await run(page).click();
+  await run(page).click();
+  await picture(page, 'three', [
     ['#busy', '--text-2'],
+    ['.top button.run', '--text-2'],
+  ]);
+  // The worker is not told, so that the card stays stopping for as long as the pictures take: the
+  // client's own wait would end it after 2 s.
+  await page.evaluate(() => {
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, ...given: unknown[]) {
+      if ((given[0] as { type?: unknown }).type !== 'stop') Reflect.apply(post, this, given);
+    };
+  });
+  await stop(page, 3).click();
+  const stopping = cards(page).first();
+  await expect(stopping.locator('p')).toHaveText(['Stopping. Waiting for the answer.']);
+  await expect(stop(page, 3)).toHaveAttribute('aria-disabled', 'true');
+  await picture(page, 'stopping', [
+    ['.card p', '--text'],
+    ['.card button[aria-disabled="true"]', '--text-2'],
   ]);
   between.set('pass');
   between.release();
-  await ended(page, 'Complete', NOT_SHOWN);
+  await expect(page.locator('.card button')).toHaveCount(0);
   await write(page, `CREATE (:${label()})`);
   await run(page).click();
   await ended(page, 'Saved', NOT_SHOWN);
-  await picture('saved', said);
+  await picture(page, 'saved', said);
   await write(page, 'MATCH (');
   await run(page).click();
   await expect(cards(page).first().getByRole('heading')).toHaveText('Failed');
-  await picture('failed', said);
+  await picture(page, 'failed', said);
   between.set('break');
   await write(page, `CREATE (:${label()})`);
   await run(page).click();
   await ended(page, 'Outcome unknown', 'The connection to the server broke.', UNKNOWN);
-  await picture('unknown', said);
+  await picture(page, 'unknown', said);
   await write(page, 'PROFILE MATCH (n) RETURN n');
   await run(page).click();
-  await picture('confirm', [
+  await picture(page, 'confirm', [
     ['dialog h2', '--text'],
     ['dialog p', '--text'],
     ['dialog button.run', '--on-accent'],

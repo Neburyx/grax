@@ -90,6 +90,10 @@ function ended(result: RunResult): string[] {
 export function words(result: RunResult): Words {
   const saved = result.kind === 'response' && ['write', 'ddl'].includes(result.response.body.kind);
   const said = ended(result);
+  // The server's own word that it stopped the statement: then it committed nothing.
+  if (result.state === 'stopped' && (result.kind === 'terminal' || result.kind === 'refused')) {
+    said.push('No nodes, relationships or properties were changed.');
+  }
   if (result.state === 'unknown') {
     said.push(
       'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.',

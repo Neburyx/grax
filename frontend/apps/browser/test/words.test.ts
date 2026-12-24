@@ -6,6 +6,9 @@ const NOT_SHOWN = 'Results are not shown yet in this build.';
 const UNKNOWN =
   'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.';
 
+const CANCELLED = 'The server ended the answer because the statement was cancelled.';
+const UNCHANGED = 'No nodes, relationships or properties were changed.';
+
 const response = (body: object, state = 'complete') =>
   ({ kind: 'response', response: { body }, state }) as unknown as RunResult;
 const stream = (body: object, state: string) =>
@@ -49,6 +52,31 @@ describe('the words for an end', () => {
       stream({ kind: 'reason', reason: 'administrative_termination' }, 'stopped'),
       'Stopped',
       ['The server ended the answer because an administrator terminated the statement.'],
+    ],
+    [
+      'a cancel the server ended the answer for',
+      result({
+        kind: 'terminal',
+        end: { body: { kind: 'reason', reason: 'cancelled' } },
+        state: 'stopped',
+      }),
+      'Stopped',
+      [CANCELLED, UNCHANGED],
+    ],
+    [
+      'a refusal as cancelled',
+      result({ kind: 'refused', error: { code: 'CANCELLED', message: 'x' }, state: 'stopped' }),
+      'Stopped',
+      [CANCELLED, UNCHANGED],
+    ],
+    [
+      'a write given up on after Stop',
+      result({ kind: 'failure', failure: 'stopped', state: 'unknown' }),
+      'Outcome unknown',
+      [
+        'Stopped waiting for the answer. The page asked the server to cancel; the statement may still be running there.',
+        UNKNOWN,
+      ],
     ],
     [
       'a deadline as a code',

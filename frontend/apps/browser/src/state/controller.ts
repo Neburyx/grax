@@ -1,22 +1,30 @@
-/** The runs of the page: it starts them, one at a time, and publishes what there is to show. */
+/** The runs of the page: it starts and stops them, and publishes what there is to show. */
 import { type createClient, RunRefused } from '@grax/client';
 import { WireError } from '@grax/wire';
 import { type Words, words } from '../format/words.ts';
 
 /** The most results the page keeps. */
 export const KEPT = 10;
+/** As many runs as the client has places for. */
+const PLACES = 3;
+/** Said while every place is taken. */
+export const FULL =
+  'Three runs still take up the places for requests, the most this page allows. Wait, or stop a running one.';
 
 export interface Entry {
   id: number;
   statement: string;
   /** How it ended; none while it runs. */
   end?: Words;
+  /** Stop has been asked for, and it has not ended yet. */
+  stopping?: boolean;
 }
 
 export interface Snapshot {
   /** The newest first. */
   entries: readonly Entry[];
-  running: boolean;
+  /** Whether a press would send nothing: every place is taken. */
+  full: boolean;
   /** Said of the last press that made no result. */
   refused: string;
   /** Said once a result has been let go. */
@@ -24,14 +32,22 @@ export interface Snapshot {
 }
 
 export function createController({ start }: Pick<ReturnType<typeof createClient>, 'start'>) {
-  let shown: Snapshot = { entries: [], running: false, refused: '', removed: '' };
+  let shown: Snapshot = { entries: [], full: false, refused: '', removed: '' };
   let ids = 0;
+  /**
+   * The runs that are not released, a removed or ended one too. A run gives up its place here only
+   * after the client has, so this is never under the client's own count.
+   */
+  let places = 0;
+  /** Of each run that has not ended and has not been told to stop. */
+  const stops = new Map<number, () => void>();
   const listeners = new Set<() => void>();
   const publish = (next: Partial<Snapshot>) => {
-    const entries = next.entries ?? shown.entries;
-    shown = { ...shown, ...next, entries, running: entries.some(({ end }) => !end) };
+    shown = { ...shown, ...next, full: places >= PLACES };
     for (const listener of listeners) listener();
   };
+  const change = (id: number, to: (entry: Entry) => Entry) =>
+    publish({ entries: shown.entries.map((entry) => (entry.id === id ? to(entry) : entry)) });
 
   return {
     subscribe(listener: () => void) {
@@ -41,40 +57,54 @@ export function createController({ start }: Pick<ReturnType<typeof createClient>
       };
     },
     get: () => shown,
-    /**
-     * Sends the statement, once, as it is. While one is running nothing is sent: it cannot be
-     * stopped yet, and a second press must not write twice.
-     */
+    /** Sends the statement, once, as it is. While every place is taken nothing is sent. */
     run(statement: string) {
-      if (shown.running) return;
-      let done: ReturnType<typeof start>['done'];
+      if (places >= PLACES) return;
+      let made: ReturnType<typeof start>;
       try {
         // The rows are counted and shown by a later build.
         const sink = { header() {}, rows() {} };
-        ({ done } = start({ statement, mode: 'auto' }, sink));
+        made = start({ statement, mode: 'auto' }, sink);
       } catch (error) {
-        if (error instanceof RunRefused) {
-          publish({
-            refused:
-              'Three runs still take up the places for requests, the most this page allows. Wait.',
-          });
-        } else if (error instanceof WireError) {
+        if (error instanceof RunRefused) publish({ refused: FULL });
+        else if (error instanceof WireError) {
           publish({ refused: 'Not sent: the statement is too large or cannot be sent.' });
         } else throw error;
         return;
       }
+      places++;
       const id = ++ids;
-      const entries = [{ id, statement }, ...shown.entries];
-      // Only the newest can be running: what goes is finished.
-      const removed =
-        entries.length > KEPT ? `The oldest result was removed. This page keeps ${KEPT}.` : '';
-      publish({ entries: entries.slice(0, KEPT), refused: '', removed: removed || shown.removed });
-      void done.then((result) => {
+      stops.set(id, made.stop);
+      const entries: Entry[] = [{ id, statement }, ...shown.entries];
+      // The oldest that has ended goes: with three places at most, there is always one.
+      const over = entries.length > KEPT;
+      if (over) {
+        entries.splice(
+          entries.findLastIndex(({ end }) => end),
+          1,
+        );
+      }
+      const removed = over
+        ? `The oldest result was removed. This page keeps ${KEPT}.`
+        : shown.removed;
+      publish({ entries, refused: '', removed });
+      void made.done.then((result) => {
+        stops.delete(id);
         const end = words(result);
-        publish({
-          entries: shown.entries.map((entry) => (entry.id === id ? { ...entry, end } : entry)),
-        });
+        change(id, () => ({ id, statement, end }));
       });
+      void made.released.then(() => {
+        places--;
+        publish({});
+      });
+    },
+    /** Asks once to stop the run, which ends as the server and the client then say. */
+    stop(id: number) {
+      const stop = stops.get(id);
+      if (!stop) return;
+      stops.delete(id);
+      stop();
+      change(id, (entry) => ({ ...entry, stopping: true }));
     },
   };
 }

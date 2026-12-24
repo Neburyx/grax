@@ -5,28 +5,44 @@ import { createController, KEPT } from '../src/state/controller.ts';
 
 type Start = ReturnType<typeof createClient>['start'];
 
-/** A client whose runs end when the test says. */
+/** A client whose runs end, and are released, when the test says. */
 function fake() {
   const sent: Parameters<Start>[0][] = [];
   const ends: ((result: RunResult) => void)[] = [];
+  const releases: (() => void)[] = [];
+  /** By the number of the run, what was asked of it. */
+  const asked: string[] = [];
   let thrown: Error | undefined;
   const controller = createController({
     start(input) {
       if (thrown) throw thrown;
       sent.push(input);
+      const run = sent.length;
       const done = new Promise<RunResult>((resolve) => ends.push(resolve));
-      return { done } as ReturnType<Start>;
+      const released = new Promise<object>((resolve) => releases.push(() => resolve({})));
+      const stop = () => asked.push(`stop ${run}`);
+      const close = () => asked.push(`close ${run}`);
+      return { done, released, stop, close } as unknown as ReturnType<Start>;
     },
   });
-  const end = async () => {
+  /** Ends a run, the newest if none is named, and keeps its place. */
+  const answer = async (run = sent.length) => {
     const result = { kind: 'failure', failure: 'network', status: null, state: 'unknown' };
-    ends.at(-1)?.(result as RunResult);
+    ends[run - 1]?.(result as RunResult);
     await Promise.resolve();
+  };
+  const release = async (run = sent.length) => {
+    releases[run - 1]?.();
+    await Promise.resolve();
+  };
+  const end = async (run = sent.length) => {
+    await answer(run);
+    await release(run);
   };
   const refuse = (error?: Error) => {
     thrown = error;
   };
-  return { controller, sent, end, refuse };
+  return { controller, sent, asked, answer, release, end, refuse };
 }
 
 describe('the controller', () => {
@@ -34,18 +50,62 @@ describe('the controller', () => {
     const { controller, sent } = fake();
     controller.run('  RETURN 1 \n');
     expect(sent).toEqual([{ statement: '  RETURN 1 \n', mode: 'auto' }]);
-    expect(controller.get()).toMatchObject({ running: true, entries: [{ id: 1 }] });
+    expect(controller.get()).toMatchObject({ full: false, entries: [{ id: 1 }] });
   });
 
-  it('sends nothing more while one is running, however often it is asked', async () => {
-    const { controller, sent, end } = fake();
-    for (const statement of ['CREATE (:A)', 'CREATE (:A)', 'CREATE (:B)'])
-      controller.run(statement);
-    expect(sent).toHaveLength(1);
-    await end();
-    expect(controller.get().running).toBe(false);
-    controller.run('CREATE (:B)');
-    expect(sent).toHaveLength(2);
+  it('runs three at once and sends no fourth until one is released', async () => {
+    const { controller, sent, answer, release } = fake();
+    for (const statement of ['a', 'a', 'b']) controller.run(statement);
+    expect([sent.length, controller.get().full]).toEqual([3, true]);
+    controller.run('c');
+    // Ended is not released: its cancel may be on its way.
+    await answer(2);
+    controller.run('c');
+    expect([sent.length, controller.get().full]).toEqual([3, true]);
+    await release(2);
+    expect(controller.get().full).toBe(false);
+    controller.run('c');
+    expect([sent.length, controller.get().full]).toEqual([4, true]);
+  });
+
+  it('asks a running statement to stop, once, and never closes it', async () => {
+    const { controller, asked, answer } = fake();
+    controller.run('a');
+    controller.run('b');
+    controller.stop(1);
+    controller.stop(1);
+    expect(asked).toEqual(['stop 1']);
+    expect(controller.get().entries.map(({ stopping }) => stopping)).toEqual([undefined, true]);
+    await answer(1);
+    await answer(2);
+    expect(controller.get().entries[1]).not.toHaveProperty('stopping');
+    // One that has ended has nothing to stop.
+    controller.stop(1);
+    controller.stop(2);
+    expect(asked).toEqual(['stop 1']);
+  });
+
+  it('lets the oldest finished result go, and a removed one keeps its place', async () => {
+    const { controller, sent, answer, end } = fake();
+    controller.run('running');
+    controller.run('unreleased');
+    await answer(2);
+    for (let n = 3; n <= KEPT + 1; n++) {
+      controller.run(`${n}`);
+      await end(n);
+    }
+    // The first runs still, so the second, which had ended, is what went.
+    const kept = controller.get().entries.map(({ statement }) => statement);
+    expect([kept.length, kept.at(-1), kept.includes('unreleased')]).toEqual([
+      KEPT,
+      'running',
+      false,
+    ]);
+    // Its place and that of the first are taken still: there is room for one.
+    controller.run('third');
+    expect(controller.get().full).toBe(true);
+    controller.run('fourth');
+    expect(sent).toHaveLength(KEPT + 2);
   });
 
   it('publishes a new snapshot at the start and at the end, and keeps the other entries', async () => {
@@ -60,7 +120,8 @@ describe('the controller', () => {
     expect(controller.get()).toBe(running);
     await end();
     const after = controller.get();
-    expect([published, empty.entries.length]).toEqual([4, 0]);
+    // A start, an end and a release of each.
+    expect([published, empty.entries.length]).toEqual([6, 0]);
     expect(after).not.toBe(running);
     expect(after.entries[1]).toBe(running.entries[1]);
     expect(after.entries[0]).not.toBe(running.entries[0]);
@@ -68,7 +129,7 @@ describe('the controller', () => {
     expect(after.entries[0]?.end?.mark).toBe('Outcome unknown');
     stop();
     controller.run('c');
-    expect(published).toBe(4);
+    expect(published).toBe(6);
   });
 
   it(`keeps ${KEPT} results, lets the oldest go and says so`, async () => {
@@ -103,7 +164,7 @@ describe('the controller', () => {
     const { controller, refuse } = fake();
     refuse(error);
     controller.run('a');
-    expect(controller.get()).toMatchObject({ entries: [], running: false });
+    expect(controller.get()).toMatchObject({ entries: [], full: false });
     expect(controller.get().refused).toMatch(words);
     refuse();
     controller.run('a');

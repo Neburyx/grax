@@ -20,7 +20,7 @@ export function App({ controller }: { controller: Controller }) {
   // Stable: the editor is made again, and its text lost, when this changes.
   const ask = useCallback(
     (statement: string) => {
-      if (controller.get().running) return;
+      if (controller.get().full) return;
       if (profiles(statement)) setAsked({ statement });
       else controller.run(statement);
     },
@@ -37,7 +37,7 @@ export function App({ controller }: { controller: Controller }) {
       </nav>
       <main>
         <section className="top" aria-label="Editor">
-          <Editor onReady={mark} onLong={setLong} onRun={ask} busy={shown.running} />
+          <Editor onReady={mark} onLong={setLong} onRun={ask} busy={shown.full} />
           <p className="notice" id="long" role="status">
             {long ? 'Highlighting is off above 100,000 characters.' : ''}
           </p>
@@ -55,7 +55,7 @@ export function App({ controller }: { controller: Controller }) {
             </div>
           )}
           {shown.entries.map((entry) => (
-            <Card key={entry.id} entry={entry} />
+            <Card key={entry.id} entry={entry} onStop={controller.stop} />
           ))}
           <p className="removed" role="status">
             {shown.removed}

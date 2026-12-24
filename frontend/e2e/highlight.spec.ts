@@ -51,6 +51,12 @@ test('Enter only breaks the line, and undo and redo work', async ({ page, app: _
   expect(await copied(page)).toBe(typed);
   await page.keyboard.press('ControlOrMeta+Shift+z');
   expect(await copied(page)).toBe(`${typed}MATCH (n)`);
+  // A key held down repeats, and each repeat breaks the line.
+  await page.keyboard.press('ControlOrMeta+End');
+  await page.keyboard.down('Enter');
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  expect(await copied(page)).toBe(`${typed}MATCH (n)\n\n`);
 });
 
 test('a string that began above the view is still a string', async ({ page, app: _ }) => {

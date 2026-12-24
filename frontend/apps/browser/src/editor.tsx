@@ -3,6 +3,7 @@ import { EditorState, Prec } from '@codemirror/state';
 import { drawSelection, EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view';
 import { controls, highlight, LIMIT, theme } from '@grax/language';
 import { useEffect, useRef } from 'react';
+import { FULL } from './state/controller.ts';
 
 const keys = keymap.of([
   // A line break and no other change: the library's own command would also indent, and take white
@@ -48,7 +49,7 @@ interface Props {
   onLong: (long: boolean) => void;
   /** Asked for with the button or `Mod-Enter`, with the text as it then is. */
   onRun: (statement: string) => void;
-  /** Whether a statement is running: then neither runs another. */
+  /** Whether every place for a run is taken: then neither runs another. */
   busy: boolean;
 }
 
@@ -111,7 +112,7 @@ export function Editor({ onReady, onLong, onRun, busy }: Props) {
           Run
         </button>
         <p id="busy" role="status">
-          {busy ? 'A statement is running. Run is available again when it has ended.' : ''}
+          {busy ? FULL : ''}
         </p>
       </div>
     </>

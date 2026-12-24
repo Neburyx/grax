@@ -397,7 +397,7 @@ fn cycles_scenario(path: &Path) {
     assert_eq!(held.node_count().unwrap(), NODES);
     drop(held);
 
-    // All 24 families hold rows, and every one has flushed to a table file.
+    // All 25 families hold rows, and every one has flushed to a table file.
     let rows = db.store_rows_for_test().unwrap();
     for (name, family) in &rows {
         assert!(!family.is_empty(), "{name} was never written");

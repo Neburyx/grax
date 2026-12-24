@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_store_has_the_24_families_default_empty_and_commit_seq_zero() {
+    fn fresh_store_has_the_25_families_default_empty_and_commit_seq_zero() {
         let dir = ScratchDir::new();
         let owner = RocksDatabaseOwner::create(&resolve(&dir.store()), 0).unwrap();
         let session = RocksInitializationSession::begin(&owner).unwrap();
@@ -478,7 +478,7 @@ mod tests {
         drop(owner);
 
         let listed = sorted_listing(&dir.store());
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert_eq!(first_missing_family(&listed), None);
         assert!(RocksDatabaseOwner::open(&resolve(&dir.store()), 0).is_ok());
     }
@@ -701,7 +701,7 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
-        assert_eq!(sorted_listing(&dir.store()).len(), 25);
+        assert_eq!(sorted_listing(&dir.store()).len(), 26);
         assert!(RocksDatabaseOwner::open(&resolve(&dir.store()), 0).is_ok());
     }
 

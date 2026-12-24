@@ -202,12 +202,14 @@ pub(super) fn take_write_end() -> Option<usize> {
     }
 }
 
-/// The most mutations one property-index entry costs: the entry itself plus the entry-count and
-/// distinct-count statistics, the latter only when its value is new (or becomes empty).
-pub(super) const PROP_INDEX_ENTRY_MAX_MUTATIONS: u64 = 3;
-/// Bytes one property-index entry costs beyond its key: the two 8-byte statistic updates.
+/// The most mutations one property-index entry costs: the entry itself, the count of its value, and
+/// the entry-count and distinct-count statistics, the last only when its value is new (or becomes
+/// empty).
+pub(super) const PROP_INDEX_ENTRY_MAX_MUTATIONS: u64 = 4;
+/// Bytes one property-index entry costs beyond **twice** its key (the entry, and the value's count,
+/// whose key and value are together as long): the two 8-byte statistic updates.
 pub(super) const PROP_INDEX_ENTRY_FIXED_BYTES: u64 = 16;
-/// The least a property-index removal costs beyond its key: the entry-count update.
+/// The least a property-index removal costs beyond twice its key: the entry-count update.
 pub(super) const PROP_INDEX_ENTRY_MIN_FIXED_BYTES: u64 = 8;
 /// The mutations a backfill segment writes besides its entries: the catalog and job rows.
 pub(super) const CREATE_SEGMENT_FIXED_MUTATIONS: u64 = 2;

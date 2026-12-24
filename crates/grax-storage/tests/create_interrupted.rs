@@ -580,7 +580,7 @@ fn assert_unfinished_store_cleared(label: &str, store: &Path) {
     assert_inventory(&rows);
     assert!(rows.iter().all(|(_, family)| family.is_empty()));
 
-    // Destroy succeeds only on exactly the 24 Grax families plus the engine's `default`.
+    // Destroy succeeds only on exactly the 25 Grax families plus the engine's `default`.
     destroy_database(store).unwrap();
     assert_absent(store);
     recreate_and_destroy(store);
@@ -871,7 +871,7 @@ fn a_fabricated_default_family_only_store_is_refused_by_open_create_and_destroy_
         |error| {
             matches!(error, StorageError::MigrationRequired { compatibility, .. }
                 if matches!(compatibility.detected.layout,
-                    LayoutFinding::Missing { count: 24, first: "meta" }))
+                    LayoutFinding::Missing { count: 25, first: "meta" }))
         },
         "refusing to destroy a directory whose column families are not exactly the Grax set",
     );

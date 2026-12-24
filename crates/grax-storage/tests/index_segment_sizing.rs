@@ -32,9 +32,9 @@ fn cleanup_many_times_one_transaction_reaches_removed_inside_the_limit() {
     let commits = fx.db().commit_seq().unwrap();
     let log = run_to_end(&fx, 512);
 
-    // Twelve entries fit beside the four rows a last segment writes: 3 * 12 + 2 per full segment.
-    let mut want = vec![(38, 0); 8];
-    want.push((16, 0));
+    // Nine entries fit beside the two rows of recorded progress: 4 * 9 + 2 per full segment.
+    let mut want = vec![(38, 0); 11];
+    want.push((8, 0));
     assert_eq!(
         log.iter().map(|s| s.0).collect::<Vec<_>>(),
         want.iter().map(|s| s.0).collect::<Vec<_>>()
@@ -59,8 +59,8 @@ fn backfill_many_times_one_transaction_reaches_online_inside_the_limit() {
     let commits = fx.db().commit_seq().unwrap();
     let log = run_to_end(&fx, 512);
 
-    let mut want = vec![38; 8];
-    want.push(14);
+    let mut want = vec![38; 11];
+    want.push(6);
     assert_eq!(log.iter().map(|s| s.0).collect::<Vec<_>>(), want);
     assert_eq!(fx.db().commit_seq().unwrap() - commits, log.len() as u64);
     assert_eq!(fx.status(), Some(JobStatus::Online));
@@ -71,13 +71,13 @@ fn backfill_many_times_one_transaction_reaches_online_inside_the_limit() {
 #[test]
 fn the_derived_size_is_the_largest_that_provably_fits() {
     // A segment that goes on writes two fixed rows (cleanup finishing needs four, but only when it
-    // takes every remaining entry); every entry may cost three mutations. One mutation below the exact
+    // takes every remaining entry); every entry may cost four mutations. One mutation below the exact
     // fit of n entries gives n - 1.
     for (kind, cap, first) in [
-        (Kind::Cleanup, 38, 3 * 12 + 2),
-        (Kind::Cleanup, 37, 3 * 11 + 2),
-        (Kind::Backfill, 38, 3 * 12 + 2),
-        (Kind::Backfill, 37, 3 * 11 + 2),
+        (Kind::Cleanup, 50, 4 * 12 + 2),
+        (Kind::Cleanup, 49, 4 * 11 + 2),
+        (Kind::Backfill, 50, 4 * 12 + 2),
+        (Kind::Backfill, 49, 4 * 11 + 2),
     ] {
         let fx = fixture(
             &format!("sz-exact-{cap}-{}", matches!(kind, Kind::Cleanup)),
@@ -106,7 +106,7 @@ fn a_requested_size_below_the_derived_one_is_kept() {
     let log = run_to_end(&fx, 5);
     assert_eq!(
         log.iter().map(|s| s.0).collect::<Vec<_>>(),
-        [17, 17, 17, 17, 17, 17]
+        [22, 22, 22, 22, 22, 22]
     );
 }
 
@@ -116,21 +116,24 @@ fn the_size_assumes_every_value_is_new_so_repeated_values_stay_inside_the_limit(
     let expected = reference("sz-dup-ref", Kind::Backfill, &values);
     let fx = fixture("sz-dup", limits(38, DEFAULT_BYTES), values, Kind::Backfill);
     let log = run_to_end(&fx, 512);
-    // Twelve entries per segment as for distinct values; only the first of all is a new value.
-    assert_eq!(log.iter().map(|s| s.0).collect::<Vec<_>>(), [27, 26, 14]);
+    // Nine entries per segment as for distinct values; only the first of all is a new value.
+    assert_eq!(
+        log.iter().map(|s| s.0).collect::<Vec<_>>(),
+        [30, 29, 29, 11]
+    );
     assert_same_work(&fx, &expected, "duplicates");
 }
 
 #[test]
 fn a_limit_that_fits_one_entry_cleans_up_with_the_closing_writes_in_their_own_commit() {
-    // Below seven mutations no entry count is provable, so one entry runs and is charged at its
+    // Below eight mutations no entry count is provable, so one entry runs and is charged at its
     // exact cost: three entries with two rows each, then the four closing writes alone.
     let values = ints(3);
     let expected = reference("sz-one-ref", Kind::Cleanup, &values);
     let fx = fixture("sz-one", limits(6, DEFAULT_BYTES), values, Kind::Cleanup);
     let commits = fx.db().commit_seq().unwrap();
     let log = run_to_end(&fx, 512);
-    assert_eq!(log.iter().map(|s| s.0).collect::<Vec<_>>(), [5, 5, 5, 4]);
+    assert_eq!(log.iter().map(|s| s.0).collect::<Vec<_>>(), [6, 6, 6, 4]);
     assert_eq!(fx.db().commit_seq().unwrap() - commits, 4);
     assert_eq!(fx.status(), Some(JobStatus::Removed));
     assert_same_work(&fx, &expected, "single-entry segments");
@@ -141,7 +144,7 @@ fn a_limit_that_fits_one_entry_cleans_up_with_the_closing_writes_in_their_own_co
 fn a_limit_below_one_entry_refuses_and_changes_nothing() {
     let fx = fixture(
         "sz-unfit",
-        limits(4, DEFAULT_BYTES),
+        limits(5, DEFAULT_BYTES),
         ints(3),
         Kind::Backfill,
     );
@@ -176,7 +179,7 @@ fn an_explicit_size_that_does_not_fit_is_still_refused_and_one_that_fits_runs() 
     drop(db.begin_write().unwrap());
 
     assert_eq!(
-        db.run_index_job_segment(fx.job, 12).unwrap(),
+        db.run_index_job_segment(fx.job, 9).unwrap(),
         SegmentOutcome::Progressed
     );
     assert_eq!(

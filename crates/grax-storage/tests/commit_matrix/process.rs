@@ -19,12 +19,12 @@ pub const SIGKILL: i32 = 9;
 pub const BASELINE: &str = "baseline.rows";
 
 /// The family names, then records of `(family index, key length, key, value length, value)`.
-/// Refuses rows whose family names are not exactly the 24, in order.
+/// Refuses rows whose family names are not exactly the 25, in order.
 pub fn encode_rows(rows: &Rows) -> Result<Vec<u8>, String> {
     let names: Vec<_> = rows.iter().map(|(name, _)| *name).collect();
     if names != FAMILIES {
         return Err(format!(
-            "the observed families are not the 24 expected: {names:?}"
+            "the observed families are not the 25 expected: {names:?}"
         ));
     }
     let mut out = vec![names.len() as u8];
@@ -44,7 +44,7 @@ pub fn encode_rows(rows: &Rows) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Reads the rows back, refusing a file whose own family names are not the 24, in order.
+/// Reads the rows back, refusing a file whose own family names are not the 25, in order.
 pub fn decode_rows(bytes: &[u8]) -> Result<Rows, String> {
     let (count, mut rest) = bytes.split_first().ok_or("an empty baseline")?;
     let mut rows: Rows = Vec::new();
@@ -58,7 +58,7 @@ pub fn decode_rows(bytes: &[u8]) -> Result<Rows, String> {
         rest = tail;
     }
     if rows.iter().map(|(name, _)| *name).ne(FAMILIES) {
-        return Err("the baseline families are not the 24 expected, in order".to_owned());
+        return Err("the baseline families are not the 25 expected, in order".to_owned());
     }
     while let [index, tail @ ..] = rest {
         let mut parts = Vec::new();
@@ -166,20 +166,20 @@ pub fn assert_aborted(status: ExitStatus) {
     );
 }
 
-/// Publishes the rows of every family of `db`; the encoder refuses anything but the 24 families.
+/// Publishes the rows of every family of `db`; the encoder refuses anything but the 25 families.
 pub fn publish_baseline(database: &Path, db: &Database) {
     let rows = db.store_rows_for_test().unwrap();
     publish(
         database,
         BASELINE,
-        &encode_rows(&rows).expect("all 24 families observed"),
+        &encode_rows(&rows).expect("all 25 families observed"),
     );
 }
 
-/// The child's published baseline, decoded and validated against the 24 families.
+/// The child's published baseline, decoded and validated against the 25 families.
 pub fn read_baseline(database: &Path) -> Rows {
     let bytes = read_published(database, BASELINE).expect("the child's baseline");
-    decode_rows(&bytes).expect("a baseline of the 24 families")
+    decode_rows(&bytes).expect("a baseline of the 25 families")
 }
 
 /// Polls, in slices, until the child has published `marker`, while keeping the child observable:

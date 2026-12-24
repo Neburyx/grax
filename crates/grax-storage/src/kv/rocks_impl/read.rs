@@ -150,8 +150,8 @@ mod tests {
     use crate::kv::write::WriteSession;
 
     #[test]
-    fn local_read_point_reads_cover_exactly_nineteen_families() {
-        assert_eq!(CfId::ALL.len() - LOCAL_POINT_UNSUPPORTED.len(), 19);
+    fn local_read_point_reads_cover_exactly_twenty_families() {
+        assert_eq!(CfId::ALL.len() - LOCAL_POINT_UNSUPPORTED.len(), 20);
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
 

@@ -179,7 +179,7 @@ fn an_abort_after_a_commit_keeps_the_whole_change_for_a_bulk_delete() {
 }
 
 /// The baseline file carries every row, a changed byte shows up as a difference, and a file
-/// whose families are not exactly the 24 is refused on both sides.
+/// whose families are not exactly the 25 is refused on both sides.
 #[test]
 fn the_baseline_file_round_trips_detects_a_change_and_refuses_a_bad_inventory() {
     let authority =

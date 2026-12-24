@@ -131,9 +131,11 @@ fn limits(mutations: u64, bytes: u64) -> WriteLimits {
 }
 
 /// The logical cost of the segment that turned `before` into `after`, from the persisted rows:
-/// three mutations per entry (the entry and its two statistics, every value being distinct), the
+/// four mutations per entry (the entry, its value's count and the two statistics, every value being
+/// distinct), the
 /// catalog and job rows written, or the catalog and statistic rows removed on the final cleanup
-/// segment. Bytes follow the helpers' own accounting: entry key length plus 16, 8 plus the
+/// segment. Bytes follow the helpers' own accounting: twice the entry key length (the value's count
+/// row is as long) plus 16, 8 plus the
 /// encoded catalog row, 4 plus the encoded job row, and 8 + 16 for the terminal removals.
 fn segment_cost(before: &StoreRows, after: &StoreRows, job: IndexJobId) -> (u64, u64) {
     let keys = |rows: &StoreRows| -> Vec<Vec<u8>> {
@@ -160,18 +162,19 @@ fn segment_cost(before: &StoreRows, after: &StoreRows, job: IndexJobId) -> (u64,
     };
     let key_bytes: u64 = touched.iter().map(|key| key.len() as u64).sum();
     (
-        3 * entries + catalog_mutations + 1,
-        key_bytes + 16 * entries + catalog_bytes + 4 + job_row,
+        4 * entries + catalog_mutations + 1,
+        2 * key_bytes + 16 * entries + catalog_bytes + 4 + job_row,
     )
 }
 
 /// The rows a completed or refused segment is compared on between independently built stores.
-const SEGMENT_FAMILIES: [&str; 5] = [
+const SEGMENT_FAMILIES: [&str; 6] = [
     "prop_index",
     "index_catalog",
     "index_jobs",
     "stat_index_entry_count",
     "stat_index_distinct_count",
+    "stat_index_value_count",
 ];
 
 /// Runs one segment under default limits to learn its exact cost, then proves a store capped at
@@ -255,7 +258,7 @@ fn backfill_progress_segments_are_charged_at_their_exact_cost() {
             || values.clone(),
             4,
             SegmentOutcome::Progressed,
-            14,
+            18,
         );
     }
 }
@@ -270,7 +273,7 @@ fn backfill_final_segments_are_charged_at_their_exact_cost() {
             || values.clone(),
             100,
             SegmentOutcome::Completed,
-            3 * n + 2,
+            4 * n + 2,
         );
     }
 }
@@ -285,7 +288,7 @@ fn a_failed_backfill_is_charged_at_its_exact_cost_and_a_refusal_rolls_back_inser
         values,
         100,
         SegmentOutcome::Completed,
-        2 * 3 + 2,
+        2 * 4 + 2,
     );
     let f = fixture(
         "bf-failed-state",
@@ -312,7 +315,7 @@ fn cleanup_progress_segments_are_charged_at_their_exact_cost() {
             || values.clone(),
             4,
             SegmentOutcome::Progressed,
-            14,
+            18,
         );
     }
 }
@@ -327,7 +330,7 @@ fn cleanup_final_segments_and_terminal_bookkeeping_are_charged_at_their_exact_co
             || values.clone(),
             100,
             SegmentOutcome::Completed,
-            3 * n + 4,
+            4 * n + 4,
         );
     }
     // Nothing to remove: the catalog removal, two statistic removals and the job row.
@@ -519,7 +522,7 @@ fn existing_outcome_rows_are_unchanged() {
 }
 
 /// Rows of the families both stores must hold identically once the dropped generation is gone.
-const SURVIVING_FAMILIES: [&str; 8] = [
+const SURVIVING_FAMILIES: [&str; 9] = [
     "nodes",
     "label_index",
     "prop_index",
@@ -528,6 +531,7 @@ const SURVIVING_FAMILIES: [&str; 8] = [
     "stat_index_distinct_count",
     "index_catalog",
     "index_by_definition",
+    "stat_index_value_count",
 ];
 
 #[test]
@@ -586,6 +590,7 @@ fn a_completed_cleanup_leaves_the_state_of_a_store_that_never_had_the_generation
         "index_catalog",
         "stat_index_entry_count",
         "stat_index_distinct_count",
+        "stat_index_value_count",
     ] {
         assert!(
             family(&a, name)

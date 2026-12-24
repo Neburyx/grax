@@ -43,7 +43,7 @@ pub fn field<'a>(event: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The families with the large blocks of rows, whose bottom level takes Zstd.
-pub const LARGE: [&str; 7] = [
+pub const LARGE: [&str; 8] = [
     "nodes",
     "edges",
     "out_adj",
@@ -51,6 +51,7 @@ pub const LARGE: [&str; 7] = [
     "out_pair",
     "label_index",
     "prop_index",
+    "stat_index_value_count",
 ];
 /// The families that are only ever scanned, so they keep no filter.
 pub const SCANNED: [&str; 4] = ["out_adj", "in_adj", "out_pair", "label_index"];
@@ -123,7 +124,8 @@ pub struct Seeded {
 }
 
 fn value(version: u64, at: u64) -> Value {
-    Value::Str(format!("version-{version}-{};", at % 89).repeat(16))
+    // Distinct by node, so that the per-value family gets as many rows as the index.
+    Value::Str(format!("version-{version}-{at};").repeat(16))
 }
 
 fn props(version: u64, at: u64) -> PropMap {

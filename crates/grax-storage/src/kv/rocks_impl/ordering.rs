@@ -1,4 +1,4 @@
-//! Ordering evidence for all 24 families under the RocksDB selection.
+//! Ordering evidence for all 25 families under the RocksDB selection.
 //!
 //! Each family's keys are written in an order that is not sorted, committed, and read back after a
 //! reopen: through the neutral snapshot traversal for the families it exposes and through a raw
@@ -256,6 +256,36 @@ fn prop_index_case() -> Case {
     }
 }
 
+/// The `prop_index` keys without their node, one row for each index, generation and value.
+fn value_count_case() -> Case {
+    let mut keys: Vec<VariableKey> = directed_variable_pairs()
+        .into_iter()
+        .flat_map(|(left, right)| [left, right])
+        .map(|key| VariableKey { node: 0, ..key })
+        .collect();
+    keys.sort_by(VariableKey::semantic_compare);
+    keys.dedup_by(|left, right| left.semantic_compare(right) == Ordering::Equal);
+    let rows = keys
+        .into_iter()
+        .map(|key| {
+            let bytes = [
+                be(key.index.into(), 4),
+                be(key.generation.into(), 4),
+                crate::order_key::encode(&key.value).unwrap(),
+            ]
+            .concat();
+            Row {
+                logical: Some(Owned::Bytes(bytes.clone())),
+                key: bytes,
+            }
+        })
+        .collect();
+    Case {
+        family: CfId::StatIndexValueCount,
+        rows,
+    }
+}
+
 fn case(family: CfId) -> Case {
     match expected_ordering_proof(family).expect("every family has an ordering disposition") {
         OrderingProof::ScalarText(ScalarTextKind::Utf8) => text_case(family),
@@ -269,6 +299,7 @@ fn case(family: CfId) -> Case {
                 .collect(),
         ),
         OrderingProof::VariablePropertyIndex => prop_index_case(),
+        OrderingProof::VariableValueCount => value_count_case(),
     }
 }
 
@@ -408,21 +439,22 @@ fn prove(families: &[CfId]) -> Vec<(CfId, ReadPath)> {
 }
 
 #[test]
-fn ordering_inventory_closes_all_24_families_with_the_17_and_7_split() {
+fn ordering_inventory_closes_all_25_families_with_the_18_and_7_split() {
     validate_ordering_proof_mapping(&complete_ordering_proof_mapping(), &CfId::ALL).unwrap();
 
     let fixed: Vec<CfId> = FIXED_COMPOSITE_FAMILIES
         .iter()
         .map(|(family, _, _)| *family)
         .collect();
-    let groups: [&[CfId]; 4] = [
+    let groups: [&[CfId]; 5] = [
         &INTEGER_KEY_FAMILIES,
         &TEXT_KEY_FAMILIES,
         &fixed,
         &[CfId::PropIndex],
+        &[CfId::StatIndexValueCount],
     ];
     let mut grouped: Vec<CfId> = groups.concat();
-    assert_eq!(grouped.len(), 24);
+    assert_eq!(grouped.len(), 25);
     grouped.sort_by_key(|family| CfId::ALL.iter().position(|each| each == family));
     assert_eq!(grouped, CfId::ALL);
 
@@ -441,7 +473,7 @@ fn ordering_inventory_closes_all_24_families_with_the_17_and_7_split() {
         .all(|family| INTEGER_KEY_FAMILIES.contains(family)));
 
     let paths = prove(&CfId::ALL);
-    assert_eq!(paths.len(), 24);
+    assert_eq!(paths.len(), 25);
     let neutral: Vec<CfId> = paths
         .iter()
         .filter(|(_, path)| *path == ReadPath::Neutral)
@@ -452,7 +484,7 @@ fn ordering_inventory_closes_all_24_families_with_the_17_and_7_split() {
         .filter(|(_, path)| *path == ReadPath::Raw)
         .map(|(family, _)| *family)
         .collect();
-    assert_eq!(neutral.len(), 17);
+    assert_eq!(neutral.len(), 18);
     assert!(neutral
         .iter()
         .all(|family| SNAPSHOT_TRAVERSAL.contains(family)));
@@ -489,6 +521,11 @@ fn ordering_fixed_composite_families_match_field_order_and_the_shared_layout() {
 #[test]
 fn ordering_prop_index_follows_value_order_and_the_shared_layout() {
     prove(&[CfId::PropIndex]);
+}
+
+#[test]
+fn ordering_value_count_keys_follow_value_order() {
+    prove(&[CfId::StatIndexValueCount]);
 }
 
 #[test]

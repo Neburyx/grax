@@ -537,7 +537,7 @@ fn a_store_with_no_engine_value_asks_for_a_rebuild() {
             created(path);
             mutate_closed_store(path, StoreEdit::StoredEngine(None)).unwrap();
         },
-        &rebuild("not_recorded", "4"),
+        &rebuild("not_recorded", "5"),
     );
     // What a create interrupted before its commit leaves.
     assert_rows_kept(
@@ -577,7 +577,7 @@ fn a_store_that_records_another_engine_is_a_wrong_identity() {
             },
             &format!(
                 "detail=wrong_identity error=MigrationRequired detected_kind=directory \
-                 detected_engine={engine} detected_schema=4 open_phase=AfterEngine"
+                 detected_engine={engine} detected_schema=5 open_phase=AfterEngine"
             ),
         );
     }

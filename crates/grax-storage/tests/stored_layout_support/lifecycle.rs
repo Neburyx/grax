@@ -146,6 +146,7 @@ fn each_index_lifecycle_step_stores_the_recorded_catalog_and_job_rows() {
     segment(&store, j(0), 1, Progressed);
     store.rows.add_all(&[entry(i0, g, ORDER_ONE, NODE)]);
     statistics(&mut store.rows, i0, g, 1, 1);
+    value_count(&mut store.rows, i0, g, ORDER_ONE, 1);
     store.rows.alter_all(&[
         catalog(i0, g, CATALOG_BACKFILLED_ONE),
         job(j(0), JOB_BACKFILLED_ONE),
@@ -156,6 +157,7 @@ fn each_index_lifecycle_step_stores_the_recorded_catalog_and_job_rows() {
     segment(&store, j(0), 10, Completed);
     store.rows.add_all(&[entry(i0, g, ORDER_TRUE, NODE + 2)]);
     statistics(&mut store.rows, i0, g, 2, 2);
+    value_count(&mut store.rows, i0, g, ORDER_TRUE, 1);
     store
         .rows
         .alter_all(&[catalog(i0, g, CATALOG_ONLINE), job(j(0), JOB_ONLINE)]);
@@ -173,6 +175,7 @@ fn each_index_lifecycle_step_stores_the_recorded_catalog_and_job_rows() {
     segment(&store, j(1), 1, Progressed);
     store.rows.remove_all(&[entry(i0, g, ORDER_TRUE, NODE + 2)]);
     statistics(&mut store.rows, i0, g, 1, 1);
+    value_count(&mut store.rows, i0, g, ORDER_TRUE, 0);
     store.rows.alter_all(&[
         catalog(i0, g, CATALOG_CLEANED_ONE),
         job(j(1), JOB_CLEANED_ONE),
@@ -186,6 +189,7 @@ fn each_index_lifecycle_step_stores_the_recorded_catalog_and_job_rows() {
         catalog(i0, g, CATALOG_CLEANED_ONE),
     ]);
     statistics(&mut store.rows, i0, g, 0, 0);
+    value_count(&mut store.rows, i0, g, ORDER_ONE, 0);
     store.rows.alter_all(&[job(j(1), JOB_REMOVED_TWO)]);
     store.rows.commit(&[]);
     store.check("cleanup finished");

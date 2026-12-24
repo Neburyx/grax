@@ -109,8 +109,8 @@ pub struct SpaceReport {
     pub stats_meta: u64,
     /// `prop_index` (P3 scope item 7's "index write-amplification" gate): every physical entry's
     /// full key length (`k_gen`'s 8-byte prefix + the encoded `OrderKey` + the trailing 8-byte
-    /// `NodeId`) across every generation currently on disk, `Online` or not — the value type is
-    /// `()`, so the key length is the entire logical cost. Isolated from the B+E fields above since
+    /// `NodeId`) across every generation currently on disk, `Online` or not (the value type is
+    /// `()`), and for each indexed value the key and value of its count. Isolated from the B+E fields above since
     /// it scales with indexed properties, not with the base graph.
     pub prop_index: u64,
 }
@@ -1615,11 +1615,15 @@ impl Database {
             meta_bytes += entry.key().len() as u64 + entry.value().len() as u64;
         }
         // `prop_index` keys are variable-length (`k_gen`'s 8-byte prefix + the encoded `OrderKey` +
-        // an 8-byte NodeId tiebreaker); the value is `()`, so the key length is the whole cost.
+        // an 8-byte NodeId tiebreaker); the value is `()`, so the key length is the whole cost. Each value also has a count row.
         let mut prop_index_bytes = 0u64;
         let mut cursor = lease.traverse(CfId::PropIndex, TraversalBounds::UNBOUNDED)?;
         while let Some(entry) = cursor.next_entry()? {
             prop_index_bytes += entry.key().len() as u64;
+        }
+        let mut cursor = lease.traverse(CfId::StatIndexValueCount, TraversalBounds::UNBOUNDED)?;
+        while let Some(entry) = cursor.next_entry()? {
+            prop_index_bytes += (entry.key().len() + entry.value().len()) as u64;
         }
         Ok(SpaceReport {
             node_records: sum_records(CfId::Nodes)?,
@@ -5448,7 +5452,7 @@ impl<'db> WriteTxn<'db> {
                 generation.get(),
                 order_key,
                 node.get(),
-                ValueCheck::Whole,
+                Removal::Write,
             )
         })?;
         self.charge(cost)?;
@@ -5937,8 +5941,8 @@ fn batch_apply_delete_edge(
 }
 
 /// Bounded existence check over `node`'s incident adjacency rows (Phase R Slice 5 sub-slice 5b
-/// Story 4), mirroring `batch_prop_index_any`'s exact existing pattern: a short-circuiting bounded
-/// traversal per family, each cursor dropped before any subsequent mutation.
+/// Story 4): a short-circuiting bounded traversal per family, each cursor dropped before any
+/// subsequent mutation.
 fn batch_node_has_edges(tables: &impl MutationBatch, node: u64) -> Result<bool, StorageError> {
     let lo = k_out(node, 0, 0);
     let hi = k_out(node, u32::MAX, u64::MAX);
@@ -6069,8 +6073,6 @@ fn batch_apply_prop_index_insert(
     order_key_bytes: &[u8],
     node: u64,
 ) -> Result<WriteCost, StorageError> {
-    let is_new_value = !batch_prop_index_any(tables, index_id, generation, order_key_bytes, None)?;
-
     let mut cost = WriteCost::default();
     let key = k_prop_index(index_id, generation, order_key_bytes, node);
     let entry_is_new = tables
@@ -6090,6 +6092,23 @@ fn batch_apply_prop_index_insert(
         k_gen(index_id, generation),
     )?;
     cost.add(1, 8);
+    let value_key = k_value_count(index_id, generation, order_key_bytes);
+    let row = batch_value_row(tables, &value_key)?;
+    let is_new_value = matches!(row, ValueRow::Absent);
+    let count = match row {
+        ValueRow::Absent => 1,
+        ValueRow::Count(count) => count
+            .checked_add(1)
+            .ok_or_else(|| damaged_value_count(index_id, generation))?,
+        ValueRow::Damaged => return Err(damaged_value_count(index_id, generation)),
+    };
+    tables.blind_put(
+        CfId::StatIndexValueCount,
+        LogicalValue::Bytes(&value_key),
+        LogicalValue::U64(count),
+    )?;
+    // The row's key and value together are as long as the entry's key.
+    cost.add(1, key.len() as u64);
     if is_new_value {
         batch_stat_inc_gen(
             tables,
@@ -6101,16 +6120,14 @@ fn batch_apply_prop_index_insert(
     Ok(cost)
 }
 
-/// How a removal finds out whether it took the last entry of its value.
+/// What a removal does with a count that is not there or cannot be read.
 #[derive(Debug, Clone, Copy)]
-enum ValueCheck {
-    /// Look for any entry of the value.
-    Whole,
-    /// The caller knows the value has another entry: the one it removes next.
-    Held,
-    /// Look only above the removed key. Right only while no live entry of the generation sorts
-    /// below that key.
-    After,
+enum Removal {
+    /// An ordinary write: refuse rather than guess.
+    Write,
+    /// Cleanup of a generation: take the count as already gone and go on. `value_goes_on` says
+    /// that the next entry has this entry's value, so a count of one is too low to be used.
+    Cleanup { value_goes_on: bool },
 }
 
 fn batch_apply_prop_index_remove(
@@ -6119,7 +6136,7 @@ fn batch_apply_prop_index_remove(
     generation: u32,
     order_key_bytes: &[u8],
     node: u64,
-    check: ValueCheck,
+    removal: Removal,
 ) -> Result<WriteCost, StorageError> {
     let mut cost = WriteCost::default();
     let key = k_prop_index(index_id, generation, order_key_bytes, node);
@@ -6136,16 +6153,35 @@ fn batch_apply_prop_index_remove(
         k_gen(index_id, generation),
     )?;
     cost.add(1, 8);
-    let now_empty = match check {
-        ValueCheck::Held => false,
-        ValueCheck::Whole => {
-            !batch_prop_index_any(tables, index_id, generation, order_key_bytes, None)?
-        }
-        ValueCheck::After => {
-            !batch_prop_index_any(tables, index_id, generation, order_key_bytes, Some(node))?
+    let value_key = k_value_count(index_id, generation, order_key_bytes);
+    // `None` is a count that could not be used: what is left of its row goes, and the total of
+    // different values stays as it is.
+    let left = match (batch_value_row(tables, &value_key)?, removal) {
+        // Lowering the total here as well would be a change the segment has not priced.
+        (
+            ValueRow::Count(1),
+            Removal::Cleanup {
+                value_goes_on: true,
+            },
+        ) => None,
+        (ValueRow::Count(count), _) => Some(count - 1),
+        (ValueRow::Absent | ValueRow::Damaged, Removal::Cleanup { .. }) => None,
+        (ValueRow::Absent | ValueRow::Damaged, Removal::Write) => {
+            return Err(damaged_value_count(index_id, generation));
         }
     };
-    if now_empty {
+    match left {
+        Some(left @ 1..) => tables.blind_put(
+            CfId::StatIndexValueCount,
+            LogicalValue::Bytes(&value_key),
+            LogicalValue::U64(left),
+        )?,
+        Some(0) | None => {
+            tables.blind_delete(CfId::StatIndexValueCount, LogicalValue::Bytes(&value_key))?
+        }
+    }
+    cost.add(1, key.len() as u64);
+    if left == Some(0) {
         batch_stat_dec_gen(
             tables,
             CfId::StatIndexDistinctCount,
@@ -6154,30 +6190,6 @@ fn batch_apply_prop_index_remove(
         cost.add(1, 8);
     }
     Ok(cost)
-}
-
-/// Whether the value has a live entry: any at all, or with `after`, one above that node's key.
-fn batch_prop_index_any(
-    tables: &impl MutationBatch,
-    index_id: u32,
-    generation: u32,
-    order_key_bytes: &[u8],
-    after: Option<u64>,
-) -> Result<bool, StorageError> {
-    let from = k_prop_index(index_id, generation, order_key_bytes, after.unwrap_or(0));
-    let hi = k_prop_index(index_id, generation, order_key_bytes, u64::MAX);
-    let start = match after {
-        Some(_) => TraversalBound::Excluded(LogicalValue::Bytes(&from)),
-        None => TraversalBound::Included(LogicalValue::Bytes(&from)),
-    };
-    let mut cursor = tables.traverse(
-        CfId::PropIndex,
-        TraversalBounds {
-            start,
-            end: TraversalBound::Included(LogicalValue::Bytes(&hi)),
-        },
-    )?;
-    Ok(cursor.next_entry()?.is_some())
 }
 
 fn batch_stat_dec_gen(
@@ -6201,6 +6213,40 @@ fn batch_stat_dec_gen(
     } else {
         tables.blind_put(family, LogicalValue::Bytes(&key), LogicalValue::U64(next))
     }
+}
+
+/// The key of a value's entry count: a `prop_index` key without the node.
+fn k_value_count(index_id: u32, generation: u32, order_key_bytes: &[u8]) -> Vec<u8> {
+    [&k_gen(index_id, generation)[..], order_key_bytes].concat()
+}
+
+/// The stored entry count of a value.
+enum ValueRow {
+    Absent,
+    /// Never zero.
+    Count(u64),
+    /// Not eight bytes, or zero.
+    Damaged,
+}
+
+/// Read as bytes, not decoded by the adapter: damage found here concerns one value and must not
+/// mark the store unusable.
+fn batch_value_row(tables: &impl MutationBatch, key: &[u8]) -> Result<ValueRow, StorageError> {
+    let Some(guard) = tables.point_get(CfId::StatIndexValueCount, LogicalValue::Bytes(key))? else {
+        return Ok(ValueRow::Absent);
+    };
+    Ok(
+        match <[u8; 8]>::try_from(guard.as_bytes()).map(u64::from_be_bytes) {
+            Ok(count) if count > 0 => ValueRow::Count(count),
+            _ => ValueRow::Damaged,
+        },
+    )
+}
+
+fn damaged_value_count(index_id: u32, generation: u32) -> StorageError {
+    StorageError::Corrupt(format!(
+        "{DAMAGED_VALUE_COUNT}index {index_id}, generation {generation}"
+    ))
 }
 
 fn batch_apply_set_index_catalog(
@@ -6320,7 +6366,7 @@ fn batch_maintain_prop_index_entry(
                 generation,
                 &enc,
                 node,
-                ValueCheck::Whole,
+                Removal::Write,
             )?);
         }
     }
@@ -6565,6 +6611,8 @@ fn batch_apply_set_label(
 const CATALOG_ROW_MISSING: &str = "index_catalog missing a row for ";
 const LABEL_INDEX_KEY_LEN: &str = "label_index key not 12 bytes";
 const PROP_INDEX_KEY_SHORT: &str = "property-index key shorter than its fixed parts";
+/// A value count of one generation that cannot be used.
+const DAMAGED_VALUE_COUNT: &str = "stat_index_value_count is missing or damaged in ";
 /// Names the per-generation entry counter, whose overflow is one job's.
 const INDEX_COUNT_STAT: &str = "stat_index_count";
 
@@ -6580,6 +6628,7 @@ pub(crate) fn is_job_error(error: &StorageError) -> bool {
         | StorageError::IndexJobNotFound { .. } => true,
         StorageError::Corrupt(text) => {
             text.starts_with(CATALOG_ROW_MISSING)
+                || text.starts_with(DAMAGED_VALUE_COUNT)
                 || text == LABEL_INDEX_KEY_LEN
                 || text == PROP_INDEX_KEY_SHORT
         }
@@ -7608,7 +7657,7 @@ fn scan_generation_prefix_neutral(
     let room = budget.staging_room();
     let more = walk(&mut |key| {
         // The least a removal can cost; the caller prices the keys exactly and cuts back.
-        let cost = key.len() as u64 + PROP_INDEX_ENTRY_MIN_FIXED_BYTES;
+        let cost = 2 * key.len() as u64 + PROP_INDEX_ENTRY_MIN_FIXED_BYTES;
         let held = size_of::<Vec<u8>>() + key.len();
         let fits = count == 0
             || (spent.saturating_add(cost) <= byte_room && staged.saturating_add(held) <= room);
@@ -7620,17 +7669,21 @@ fn scan_generation_prefix_neutral(
         }
     })?;
     budget.stage("keys", staged)?;
-    let mut out = Vec::with_capacity(count as usize);
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(count as usize);
+    let mut value_goes_on = false;
     walk(&mut |key| {
         let more = (out.len() as u64) < count;
         if more {
             out.push(key.to_vec());
+        } else {
+            value_goes_on = out.last().is_some_and(|last| same_value(last, key));
         }
         more
     })?;
     Ok(DropList {
         keys: out,
         more,
+        value_goes_on,
         staged,
     })
 }
@@ -7640,6 +7693,8 @@ fn scan_generation_prefix_neutral(
 struct DropList {
     keys: Vec<Vec<u8>>,
     more: bool,
+    /// The first key after the list has the value of the last one in it.
+    value_goes_on: bool,
     staged: usize,
 }
 
@@ -7659,7 +7714,7 @@ fn list_drop_segment(
     let (recording, finishing) = drop_segment_routes(row, job)?;
     let mut least = recording;
     least.bytes = least.bytes.min(finishing.bytes);
-    let (scan_entries, scan_room) = budget.plan_for(batch_size, least, 2);
+    let (scan_entries, scan_room) = budget.plan_for(batch_size, least, 3);
     let mut list = scan_generation_prefix_neutral(
         tables,
         job.index_id.get(),
@@ -7678,6 +7733,7 @@ fn list_drop_segment(
     if !all_then_finish {
         let keep = affordable_prefix(&list.keys, batch_size, recording, budget)?;
         if keep < list.keys.len() {
+            list.value_goes_on = same_value(&list.keys[keep - 1], &list.keys[keep]);
             list.keys.truncate(keep);
             list.more = true;
         }
@@ -7937,8 +7993,9 @@ fn run_create_segment(
         };
         match order_key::encode(value) {
             Ok(enc) => {
-                // The entry key is `8 + enc + 8` bytes, known before anything is written.
-                let cost = enc.len() as u64 + 16 + PROP_INDEX_ENTRY_FIXED_BYTES;
+                // The entry key is `8 + enc + 8` bytes and its value's count as many, both known
+                // before anything is written.
+                let cost = 2 * (enc.len() as u64 + 16) + PROP_INDEX_ENTRY_FIXED_BYTES;
                 // The first entry is always taken, so a segment always makes progress and is
                 // charged exactly. A later one that would not fit waits for the next segment, with
                 // the watermark left at the last node handled.
@@ -8117,11 +8174,18 @@ fn drop_segment_routes(
     Ok((recording, drop_terminal_cost(job, 0)?))
 }
 
+/// Whether two checked entry keys of one generation hold the same value: they differ at most in the
+/// node id at the end.
+fn same_value(a: &[u8], b: &[u8]) -> bool {
+    a[..a.len() - 8] == b[..b.len() - 8]
+}
+
 /// Prices removing each prefix of `keys` (in key order, the first `limit`), one pass, and hands
 /// `visit` the length, the cost, and the cost with what closes the last value: a removal writes the
-/// entry and entry-count update, and a value's last entry also the distinct-count update, so equal
-/// values share one (priced as the end of its value when the next key is unseen). `visit` returns
-/// `false` to stop. Returns the closed cost of the last prefix visited.
+/// entry, the value's count and the entry-count update, and a value's last entry also the
+/// distinct-count update, so equal values share one (priced as the end of its value when the next
+/// key is unseen). `visit` returns `false` to stop. Returns the closed cost of the last prefix
+/// visited.
 fn for_each_prefix_cost(
     keys: &[Vec<u8>],
     limit: usize,
@@ -8136,7 +8200,7 @@ fn for_each_prefix_cost(
         if previous.is_some_and(|prior| prior != order_key_bytes) {
             running.add(1, 8);
         }
-        running.add(2, key.len() as u64 + 8);
+        running.add(3, 2 * key.len() as u64 + 8);
         previous = Some(order_key_bytes);
         closed = running;
         let ends = match keys.get(n) {
@@ -8280,28 +8344,25 @@ fn run_drop_segment(
         }
     }
     budget.lists_staged();
-    let DropList { mut keys, more, .. } = list;
+    let DropList {
+        mut keys,
+        more,
+        value_goes_on,
+        ..
+    } = list;
     let mut removed = row.watermark.unwrap_or(0);
-    // `keys` is every live entry after the position, or from the prefix, up to the last one listed;
-    // nothing live sorts at or below a position and the keys are removed in order, so nothing live
-    // sorts below the key just removed.
     for (at, key) in keys.iter().enumerate() {
         let (order_key_bytes, node) = checked_prop_index_parts(key)?;
-        let held = match keys.get(at + 1) {
-            Some(next) => checked_prop_index_parts(next)?.0 == order_key_bytes,
-            None => false,
-        };
+        let value_goes_on = keys
+            .get(at + 1)
+            .map_or(value_goes_on, |next| same_value(key, next));
         budget.charge(batch_apply_prop_index_remove(
             tables,
             index_id,
             generation,
             order_key_bytes,
             node,
-            if held {
-                ValueCheck::Held
-            } else {
-                ValueCheck::After
-            },
+            Removal::Cleanup { value_goes_on },
         )?)?;
         removed += 1;
     }

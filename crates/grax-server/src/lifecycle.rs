@@ -1369,6 +1369,14 @@ impl ShutdownCoordinator {
         }
     }
 
+    /// Stand `action` in for what `step` would run. Only before shutdown has begun.
+    #[cfg(test)]
+    pub(crate) fn replace_action_for_test(&self, step: ShutdownStep, action: ShutdownAction) {
+        let mut run = lock_run(&self.inner);
+        let actions = run.actions.as_mut().expect("shutdown has not begun");
+        *actions.slot(step) = Some(action);
+    }
+
     #[cfg(test)]
     pub(crate) fn arm_fault_for_test(&self, point: FaultPoint) {
         lock_run(&self.inner).faults.push(point);

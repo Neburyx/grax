@@ -6,6 +6,8 @@ mod logging;
 mod open;
 #[cfg(test)]
 mod open_tests;
+#[cfg(test)]
+mod panic_tests;
 mod serve;
 #[cfg(test)]
 mod serve_tests;

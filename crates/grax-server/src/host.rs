@@ -12,6 +12,10 @@ mod report;
 #[cfg(test)]
 mod report_tests;
 mod running;
+#[cfg(test)]
+mod selector_tests;
+#[cfg(feature = "host-selectors")]
+mod selectors;
 mod serve;
 #[cfg(test)]
 mod serve_tests;
@@ -72,43 +76,43 @@ pub struct HostInput {
 }
 
 /// A test's one-time look at what the host holds.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 type Probe<T> = Box<dyn FnOnce(&T) + Send>;
 
 /// A test's one-time hand on the limits of the close.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 type CloseProbe = Box<dyn FnOnce(&mut grax_storage::CloseLimits) + Send>;
 
 /// A test's part of the host's future, made once there is a service.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 type Serving = Box<
     dyn FnOnce(Arc<ExecutionService>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
         + Send,
 >;
 
-/// Where a test can act on the database's acquisition and release. Empty outside tests.
+/// Where a test can act on the database's acquisition and release. Empty in a normal build.
 #[derive(Default)]
 struct Probes {
     /// Is attached to the store by the create or the open.
     #[cfg(test)]
     fault_plan: Option<grax_storage::FaultPlan>,
     /// Runs with the storage handle held, before the facade is built over it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     before_construction: Option<Probe<grax_storage::Database>>,
     /// Runs with the facade built and held.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     after_construction: Option<Probe<grax::Database>>,
     /// Runs inside each attempt to settle the scheduler.
     #[cfg(test)]
     settlement: Option<Box<dyn FnMut() + Send>>,
     /// Runs inside the boundary around the close, on the limits the close is then given.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     close: Option<CloseProbe>,
     /// Runs in the host's own future, on its runtime, with the service before it is shut down.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     serving: Option<Serving>,
     /// Runs with the service started and the log still in the host's hands.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     before_handover: Option<Box<dyn FnOnce() + Send>>,
     /// Runs in the host's own future once a failed start of the listeners is said.
     #[cfg(test)]
@@ -397,6 +401,9 @@ pub fn run_host(input: HostInput) -> HostRun {
         required: None,
         engine: EngineIdentity::of_this_build().persisted_name(),
     };
+    // Its own failure is said once the run has begun.
+    #[cfg(feature = "host-selectors")]
+    let selected = selectors::arm(&environment, &output, &diagnostics, &mut probes);
 
     // Outside every unwind boundary, so whatever the start acquired is still here afterwards.
     let mut holder = open::Holder::default();
@@ -413,6 +420,8 @@ pub fn run_host(input: HostInput) -> HostRun {
         if let Some(probe) = startup_probe {
             probe();
         }
+        #[cfg(feature = "host-selectors")]
+        selected?;
         let plan = configure(arguments, environment, invocation_directory.as_deref())?;
         if stopped_in_start(&stop, &mut diagnostics) {
             return Ok(None);

@@ -2,7 +2,8 @@
 //! (`grax-testkit`, `grax-index`, `grax-topology`, `grax-traverse`, `grax-query`, `grax`, `grax-cli`,
 //! `grax-server` and the benchmark harness), and `grax-storage`'s own dev edges.
 //!
-//! A test-only feature (`fault-injection`, `control-test`, `occupier-hold`) is requested only by a
+//! A test-only feature (`fault-injection`, `control-test`, `host-selectors`,
+//! `occupier-hold`) is requested only by a
 //! pinned dependency edge, and no feature table turns one on. Both are read from the declarations in
 //! `cargo metadata`, so an unreviewed edge, a feature request on an edge, or a `default` that enables
 //! a test feature is visible there. The support crates' own builds are also read from the resolved
@@ -47,7 +48,7 @@ pub const CONSUMERS: [Consumer; 9] = [
     consumer("grax-cli"),
     Consumer {
         name: "grax-server",
-        features: &["occupier-hold"],
+        features: &["host-selectors", "occupier-hold"],
     },
     consumer("graxbench"),
 ];
@@ -140,7 +141,7 @@ pub const EDGES: [Edge; 45] = [
         "grax-server",
         "grax-server",
         DependencyKind::Dev,
-        &["occupier-hold"],
+        &["host-selectors", "occupier-hold"],
     ),
     with_features(
         "grax-server",
@@ -383,6 +384,36 @@ pub const RESOLUTION_QUERIES: [RootedQuery; 5] = [
         args: &["-p", "grax-testkit", "-e", "normal,dev,features", "--target", "all", "-i", STORAGE] },
 ];
 
+/// The server's own features in its normal build.
+pub const SERVER_QUERY: [RootedQuery; 1] = [RootedQuery {
+    label: "grax-server-normal",
+    root: "grax-server",
+    read: Read::RootFeatures,
+    args: &[
+        "-p",
+        "grax-server",
+        "-e",
+        "normal,features",
+        "--target",
+        "all",
+        "-i",
+        "grax-server",
+    ],
+}];
+
+/// The normal build of `grax-server` has none of its test seams, `host-selectors` with the rest.
+pub fn check_server_resolution(facts: &Facts) -> Vec<Violation> {
+    names_with_label(facts, SERVER_QUERY[0].label)
+        .filter(|feature| *feature != "default")
+        .map(|feature| {
+            Violation(format!(
+                "grax-server feature {feature} is enabled but not allowed (grax-server-normal \
+                 resolution)"
+            ))
+        })
+        .collect()
+}
+
 /// In each pinned build `grax-storage` resolves no feature: neither its `default` nor a test feature.
 /// A query that does not reach `grax-storage` fails as incomplete evidence before this rule.
 pub fn check_support_resolution(facts: &Facts) -> Vec<Violation> {
@@ -409,6 +440,10 @@ pub fn support_forwarding_violations() -> Vec<Violation> {
     }
     match live_facts(&RESOLUTION_QUERIES, keep_all) {
         Ok(facts) => violations.extend(check_support_resolution(&facts)),
+        Err(errors) => violations.extend(errors),
+    }
+    match live_facts(&SERVER_QUERY, keep_all) {
+        Ok(facts) => violations.extend(check_server_resolution(&facts)),
         Err(errors) => violations.extend(errors),
     }
     violations
@@ -810,6 +845,29 @@ mod tests {
                 "{STORAGE} feature fault-injection is enabled but not allowed (grax-index-dev \
                  resolution)"
             ))]
+        );
+    }
+
+    #[test]
+    fn a_selector_feature_in_the_normal_server_build_is_rejected() {
+        let query = &SERVER_QUERY[0];
+        assert_eq!(
+            query.command_args().join(" "),
+            "tree --locked --prefix depth --color never -p grax-server -e normal,features \
+             --target all -i grax-server"
+        );
+        let normal = "0grax-server v0.1.0 (/w)\n1grax-server feature \"default\" (command-line)\n";
+        let facts = read_tree(query, normal).expect("rooted");
+        assert_eq!(check_server_resolution(&facts), []);
+        let planted = format!("{normal}1grax-server feature \"host-selectors\"\n");
+        let facts = read_tree(query, &planted).expect("rooted");
+        assert_eq!(
+            check_server_resolution(&facts),
+            [Violation(
+                "grax-server feature host-selectors is enabled but not allowed \
+                 (grax-server-normal resolution)"
+                    .to_owned()
+            )]
         );
     }
 

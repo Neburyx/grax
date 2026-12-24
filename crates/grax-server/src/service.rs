@@ -948,7 +948,7 @@ impl ExecutionService {
             })
             .transpose()
             .map_err(|e| grax::Error::Storage(grax_storage::StorageError::Io(e.to_string())))?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         if hosted.is_some() {
             crate::hosted::start_panic_point();
         }

@@ -96,7 +96,7 @@ pub(super) fn serve(
         let open = holder.open_report.take();
         let database = startup::Database { state, open };
         holder.let_go();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         if let Some(probe) = probes.before_handover.take() {
             probe();
         }
@@ -119,7 +119,7 @@ pub(super) fn serve(
         if probes.stop_when_served && listening.is_ok() {
             stop_request.request();
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         if let Some(work) = probes.serving.take() {
             work(Arc::clone(started)).await;
         }

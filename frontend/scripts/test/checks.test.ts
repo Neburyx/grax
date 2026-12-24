@@ -268,6 +268,7 @@ it('asks for every spec file to be listed, and for those that must be there', ()
     'frame',
     'health',
     'highlight',
+    'hostile',
     'limits',
     'load',
     'run',

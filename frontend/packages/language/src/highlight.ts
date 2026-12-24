@@ -73,14 +73,18 @@ const typedOver = EditorView.domEventHandlers({
 export const highlight = [field, typedOver];
 
 /**
- * What is drawn as its escape: the C0 and C1 controls but tab, `U+00AD`, `U+061C`, `U+200B`,
- * `U+200E`, `U+200F`, `U+2028` to `U+202E`, `U+2066` to `U+2069`, `U+FEFF` and `U+FFF9` to
- * `U+FFFC`. Other characters that cannot be seen are left as they are. The library's own list lacks
- * `U+202A` to `U+202C` and `U+2068`.
+ * What is drawn as its escape: the C0 and C1 controls but tab, what reorders or breaks a line, and
+ * what would draw as nothing or as a blank and is seldom meant: `U+00AD`, `U+061C`, the Hangul
+ * fillers `U+115F`, `U+1160`, `U+3164` and `U+FFA0`, `U+17B4`, `U+17B5`, `U+180E`, `U+200B`,
+ * `U+200E`, `U+200F`, `U+2028` to `U+202E`, `U+2060` to `U+206F`, `U+FEFF` and `U+FFF0` to `U+FFFC`.
+ *
+ * Other characters that cannot be seen are left as they are: the joiners `U+200C` and `U+200D`, the
+ * variation selectors and `U+034F`, which text and emoji are written with, and those above
+ * `U+FFFF`, tags among them. The library's own list lacks `U+202A` to `U+202C` and `U+2068`.
  */
 export const CONTROLS =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: they are what is looked for.
-  /[\0-\x08\x0a-\x1f\x7f-\x9f\xad\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff\ufff9-\ufffc]/g;
+  /[\0-\x08\x0a-\x1f\x7f-\x9f\xad\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff0-\ufffc]/g;
 
 /** Draws each as its escape. The text keeps the character. */
 export const controls = highlightSpecialChars({

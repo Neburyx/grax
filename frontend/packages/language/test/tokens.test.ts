@@ -55,11 +55,13 @@ describe('the control characters', () => {
   it('marks the controls and the other characters of the list', () => {
     const all = [...range(0, 8), ...range(0x0a, 0x1f), ...range(0x7f, 0x9f), 0x061c, 0x200b];
     all.push(0x200e, 0x200f, 0x2028, 0x2029, 0x202d, 0x202e, 0x2066, 0x2067, 0x2069, 0xfeff);
-    all.push(0xad, ...range(0xfff9, 0xfffc));
+    all.push(0xad, ...range(0xfff0, 0xfffc), ...range(0x2060, 0x206f));
+    all.push(0x115f, 0x1160, 0x17b4, 0x17b5, 0x180e, 0x3164, 0xffa0);
     expect(all.filter((code) => !marked(code))).toEqual([]);
   });
 
-  it('leaves letters, tab, the no-break space and the two joiners', () => {
-    expect([0x09, 0x20, 0x41, 0xa0, 0xe9, 0x05d0, 0x200c, 0x200d].filter(marked)).toEqual([]);
+  it('leaves letters, tab, the no-break space and what text and emoji are written with', () => {
+    const left = [0x09, 0x20, 0x41, 0xa0, 0xe9, 0x05d0, 0x200c, 0x200d, 0x034f, 0x180b, 0xfe0f];
+    expect(left.filter(marked)).toEqual([]);
   });
 });

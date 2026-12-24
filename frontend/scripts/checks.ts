@@ -140,6 +140,7 @@ export const REQUIRED_CASES: Record<string, number> = {
   'e2e/frame.spec.ts': 1,
   'e2e/health.spec.ts': 1,
   'e2e/highlight.spec.ts': 7,
+  'e2e/hostile.spec.ts': 6,
   'e2e/limits.spec.ts': 2,
   'e2e/load.spec.ts': 1,
   'e2e/run.spec.ts': 2,

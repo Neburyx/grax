@@ -13,7 +13,9 @@ use grax_storage::{
 
 mod engine;
 mod limits;
+mod mode;
 mod observe;
+mod readings;
 mod settings;
 mod space;
 mod start;
@@ -21,6 +23,7 @@ mod start;
 #[doc(hidden)]
 pub use engine::SHAPE_LIST;
 pub use limits::Limits;
+pub use mode::{Authorised, Mode};
 use observe::Probe;
 pub use settings::{Settings, Thresholds};
 
@@ -125,22 +128,29 @@ pub struct Summary {
     pub elapsed_us: u64,
 }
 
-/// Loads the fixture at `path`, which must not exist, then builds an index over it. `prepare` runs
+/// Loads the fixture at `path`, which must not exist, then builds an index over it. `mode` says
+/// whether the run measures. `prepare` runs
 /// between the load and the timed operation. A file beside `path` with the extension `stop`,
 /// holding a time in Unix milliseconds no earlier than the operation's start, stops the run.
 pub fn backfill(
     path: &Path,
     fixture: Fixture,
     settings: &Settings,
-    limits: Limits,
+    mode: Mode,
     out: &mut dyn Write,
     prepare: impl FnOnce(Database) -> Result<Database, RunError>,
 ) -> Result<(Database, Summary), RunError> {
-    conclude(out, Operation::Backfill, fixture, |out| {
-        start::setup(out, Operation::Backfill.name(), fixture, settings)?;
+    let mut out = mode.writer(out);
+    conclude(&mut *out, Operation::Backfill, fixture, |out| {
+        let admitted = mode.admit(Operation::Backfill.name(), fixture)?;
+        let limits = admitted.limits;
+        start::setup(out, Operation::Backfill.name(), fixture, settings, admitted)?;
         let db = create(path, settings, out)?;
+        readings::line(out, &db, "open")?;
         load(&db, fixture)?;
+        readings::line(out, &db, "loaded")?;
         let db = start::settle(prepare(db)?, path, settings, out, None)?;
+        readings::line(out, &db, "settled")?;
 
         let (job, driven) = timed(&db, path, Operation::Backfill, limits, out, || {
             Ok(db.create_index(LABEL, PROP)?)
@@ -160,6 +170,7 @@ pub fn backfill(
         )?;
         start::close(db, path, "logs-after")?;
         let db = engine::open(path, settings)?;
+        readings::line(out, &db, "end")?;
         Ok((db, driven.summary()))
     })
 }
@@ -171,7 +182,7 @@ pub fn cleanup(
     path: &Path,
     fixture: Fixture,
     settings: &Settings,
-    limits: Limits,
+    mode: Mode,
     out: &mut dyn Write,
     prepare: impl FnOnce(Database) -> Result<Database, RunError>,
 ) -> Result<(Database, Summary), RunError> {
@@ -179,7 +190,7 @@ pub fn cleanup(
         path,
         fixture,
         settings,
-        limits,
+        mode,
         out,
         prepare,
         engine::maintain,
@@ -191,16 +202,21 @@ fn cleanup_maintaining(
     path: &Path,
     fixture: Fixture,
     settings: &Settings,
-    limits: Limits,
+    mode: Mode,
     out: &mut dyn Write,
     prepare: impl FnOnce(Database) -> Result<Database, RunError>,
     maintain: impl FnMut(&mut Database) -> Result<(String, serde_json::Value, bool), RunError>,
 ) -> Result<(Database, Summary), RunError> {
-    conclude(out, Operation::Cleanup, fixture, |out| {
-        start::setup(out, Operation::Cleanup.name(), fixture, settings)?;
+    let mut out = mode.writer(out);
+    conclude(&mut *out, Operation::Cleanup, fixture, |out| {
+        let admitted = mode.admit(Operation::Cleanup.name(), fixture)?;
+        let limits = admitted.limits;
+        start::setup(out, Operation::Cleanup.name(), fixture, settings, admitted)?;
         let db = create(path, settings, out)?;
+        readings::line(out, &db, "open")?;
         build_on_empty(&db)?;
         load(&db, fixture)?;
+        readings::line(out, &db, "loaded")?;
         let db = prepare(db)?;
 
         let index = definition(&db)?.ok_or_else(|| check("the loaded index has no definition"))?;
@@ -213,6 +229,7 @@ fn cleanup_maintaining(
         }
 
         let db = start::settle(db, path, settings, out, Some("before_drop"))?;
+        readings::line(out, &db, "settled")?;
 
         let (job, driven) = timed(&db, path, Operation::Cleanup, limits, out, || {
             Ok(db.drop_index(LABEL, PROP)?)
@@ -231,6 +248,7 @@ fn cleanup_maintaining(
         )?;
         expect_nodes_as_loaded(&db, fixture)?;
         let db = start::reclaim(db, path, settings, out, maintain)?;
+        readings::line(out, &db, "end")?;
         Ok((db, driven.summary()))
     })
 }
@@ -253,7 +271,8 @@ fn timed(
     out: &mut dyn Write,
     begin: impl FnOnce() -> Result<IndexJobId, RunError>,
 ) -> Result<(IndexJobId, Driven), RunError> {
-    let mut probe = Probe::of(store, limits);
+    let memory = Box::new(|| readings::memory(db));
+    let mut probe = Probe::of(store, limits, memory);
     probe.start(out)?;
     let started = Instant::now();
     let result = begin().and_then(|job| {
@@ -556,6 +575,7 @@ mod tests {
     };
     use serde_json::json;
     use std::cell::Cell;
+    use std::collections::BTreeSet;
 
     type Driver = fn(
         &Path,
@@ -570,10 +590,18 @@ mod tests {
         resident_bytes: u64::MAX,
         folder_bytes: u64::MAX,
     };
-    const BACKFILL: Driver =
-        |path, fixture, out, p| backfill(path, fixture, &SETTINGS, ROOMY, out, p);
-    const CLEANUP: Driver =
-        |path, fixture, out, p| cleanup(path, fixture, &SETTINGS, ROOMY, out, p);
+    fn measured(operation: &str, fixture: Fixture, limits: Limits) -> Mode {
+        Mode::Measure(Authorised::for_test(operation, fixture), limits)
+    }
+
+    const BACKFILL: Driver = |path, fixture, out, p| {
+        let mode = measured("backfill", fixture, ROOMY);
+        backfill(path, fixture, &SETTINGS, mode, out, p)
+    };
+    const CLEANUP: Driver = |path, fixture, out, p| {
+        let mode = measured("cleanup", fixture, ROOMY);
+        cleanup(path, fixture, &SETTINGS, mode, out, p)
+    };
     const AS_LOADED: fn(Database) -> Result<Database, RunError> = Ok;
 
     #[derive(Default)]
@@ -617,7 +645,14 @@ mod tests {
                 .map(|mut record| {
                     let fields = record.as_object_mut().unwrap();
                     assert_eq!(fields.remove("storage_engine"), Some(json!(engine::NAME)));
-                    for field in ["at_ms", "started_ms", "operation_us", "resident", "folder"] {
+                    for field in [
+                        "at_ms",
+                        "started_ms",
+                        "operation_us",
+                        "resident",
+                        "folder",
+                        "memory",
+                    ] {
                         fields.remove(field);
                     }
                     let elapsed = fields.remove("elapsed_us");
@@ -721,6 +756,9 @@ mod tests {
             .iter()
             .all(|line| line["storage_engine"] == engine::NAME));
         assert_order(&all, operation);
+        assert_eq!(all[0]["mode"], "measure");
+        assert_eq!(all[0]["repetition"], 2);
+        assert_memory(&all, operation);
         let stamped =
             |line: &&serde_json::Value| line["at_ms"].is_u64() && !line["resident"].is_null();
         let timed: Vec<_> = all.iter().filter(stamped).collect();
@@ -754,23 +792,32 @@ mod tests {
             "cleanup" => &[
                 "setup",
                 "in_force",
+                "memory open",
+                "memory loaded",
                 "maintain",
                 "space before_drop",
+                "memory settled",
                 "operation_start",
                 "step",
                 "operation_end",
                 "space after_cleanup",
                 "maintain",
+                "memory maintained",
                 "space after_maintenance",
+                "memory end",
                 "summary",
             ],
             _ => &[
                 "setup",
                 "in_force",
+                "memory open",
+                "memory loaded",
                 "maintain",
+                "memory settled",
                 "operation_start",
                 "step",
                 "operation_end",
+                "memory end",
                 "summary",
             ],
         };
@@ -791,7 +838,8 @@ mod tests {
     #[test]
     fn maintenance_that_never_settles_after_a_cleanup_is_reported_and_fails_nothing() {
         const NEVER: Driver = |path, fixture, out, p| {
-            cleanup_maintaining(path, fixture, &SETTINGS, ROOMY, out, p, |_| {
+            let mode = measured("cleanup", fixture, ROOMY);
+            cleanup_maintaining(path, fixture, &SETTINGS, mode, out, p, |_| {
                 Ok(("unsettled".into(), json!(0), false))
             })
         };
@@ -803,11 +851,148 @@ mod tests {
             all.iter().filter(|line| line["end"] == "unsettled").count(),
             4
         );
-        let sized = &all[all.len() - 2];
+        let sized = all.iter().rfind(|line| line["event"] == "space").unwrap();
         assert_eq!(
             (&sized["at"], &sized["fixed_point"]),
             (&json!("after_maintenance"), &json!(false))
         );
+    }
+
+    /// Every memory line and every reading of the timed interval holds every field.
+    fn assert_memory(all: &[serde_json::Value], operation: &str) {
+        let lines = all.iter().filter(|line| line["event"] == "memory");
+        let kept = if operation == "cleanup" { 5 } else { 4 };
+        assert_eq!(lines.clone().count(), kept);
+        let timed = all.iter().filter(|line| {
+            let event = line["event"].as_str();
+            matches!(event, Some("operation_start" | "operation_end"))
+        });
+        for line in lines.chain(timed) {
+            engine::assert_readings(&line["memory"]["engine"]);
+            for name in ["resident_anonymous", "resident_file"] {
+                let reading = &line["memory"][name];
+                assert!(reading.is_u64() || reading == "unread", "{line}");
+                assert_eq!(reading.is_u64(), cfg!(target_os = "linux"), "{line}");
+            }
+            assert_eq!(line["memory"]["governed_ceiling"], 805_306_368, "{line}");
+            assert!(
+                line["memory"]["governed_in_use"].as_u64() > Some(0),
+                "{line}"
+            );
+        }
+    }
+
+    /// The names of the numbers under `value`, leaving out the settings.
+    fn numbered(value: &serde_json::Value, name: &str, found: &mut BTreeSet<String>) {
+        match value {
+            serde_json::Value::Number(_) => {
+                found.insert(name.to_owned());
+            }
+            serde_json::Value::Object(fields) => {
+                for (name, field) in fields.iter().filter(|(name, _)| *name != "settings") {
+                    numbered(field, name, found);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|item| numbered(item, name, found));
+            }
+            _ => {}
+        }
+    }
+
+    /// Each line's event and field names, without the readings the pace of a run decides.
+    fn fields(all: &[serde_json::Value]) -> Vec<(String, Vec<String>)> {
+        all.iter()
+            .map(|line| {
+                let names = line.as_object().unwrap().keys();
+                let names = names.filter(|name| match name.as_str() {
+                    "memory" => line["event"] == "memory",
+                    "folder" => line["event"] != "step",
+                    _ => true,
+                });
+                (line["event"].to_string(), names.cloned().collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_check_writes_the_same_lines_without_a_figure() {
+        const CHECKS: [(Driver, Driver); 2] = [
+            (BACKFILL, |path, fixture, out, p| {
+                backfill(path, fixture, &SETTINGS, Mode::Check, out, p)
+            }),
+            (CLEANUP, |path, fixture, out, p| {
+                cleanup(path, fixture, &SETTINGS, Mode::Check, out, p)
+            }),
+        ];
+        for (measuring, checking) in CHECKS {
+            let (result, measured) = run(measuring, 600, Values::Unique, AS_LOADED);
+            result.unwrap();
+            let (result, checked) = run(checking, 600, Values::Unique, AS_LOADED);
+            assert_eq!(result.unwrap().0.segments, 2);
+            let all = checked.all();
+            assert_eq!(all[0]["mode"], "check");
+            assert!(all[0]["repetition"].is_null());
+            assert_eq!(all.last().unwrap()["status"], "completed");
+            assert_eq!(fields(&all), fields(&measured.all()));
+            let mut found = BTreeSet::new();
+            for line in all.iter().filter(|line| line["event"] != "in_force") {
+                numbered(line, "", &mut found);
+                assert!(line["files"].is_null(), "{line}");
+            }
+            let counts = [
+                "step",
+                "size",
+                "covered",
+                "segments",
+                "nodes",
+                "segment_size",
+                "run",
+                "cpus",
+            ];
+            assert!(found.contains("covered"), "{found:?}");
+            assert!(
+                found.iter().all(|name| counts.contains(&name.as_str())),
+                "{found:?}"
+            );
+            assert_eq!(all[1]["observed"], observed_settings());
+        }
+    }
+
+    #[test]
+    fn a_run_without_leave_for_it_makes_no_store() {
+        let mut reserved = TemporaryDatabaseTarget::reserve("index-run-refused").unwrap();
+        let path = reserved.path().to_owned();
+        let fixture = Fixture {
+            nodes: 600,
+            values: Values::Unique,
+        };
+        let other = Fixture {
+            nodes: 601,
+            ..fixture
+        };
+        let shared = Fixture {
+            values: Values::Shared1,
+            ..fixture
+        };
+        let large = Fixture {
+            nodes: 10_001,
+            ..fixture
+        };
+        for (fixture, mode, reason) in [
+            (fixture, measured("cleanup", fixture, ROOMY), "another run"),
+            (fixture, measured("backfill", other, ROOMY), "another run"),
+            (fixture, measured("backfill", shared, ROOMY), "another run"),
+            (large, Mode::Check, "at most 10000"),
+        ] {
+            let mut lines = Lines::default();
+            let ran = backfill(&path, fixture, &SETTINGS, mode, &mut lines, Ok);
+            let error = ran.map(drop).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(!path.exists());
+            assert_eq!(lines.all().last().unwrap()["status"], "failed");
+        }
+        reserved.cleanup().unwrap();
     }
 
     fn assert_every_kind(driver: Driver, operation: &str) {
@@ -951,7 +1136,8 @@ mod tests {
                 values: Values::Unique,
             };
             let mut lines = Lines::default();
-            assert!(backfill(&path, fixture, &SETTINGS, limits, &mut lines, Ok).is_err());
+            let mode = measured("backfill", fixture, limits);
+            assert!(backfill(&path, fixture, &SETTINGS, mode, &mut lines, Ok).is_err());
             let all = lines.all();
             assert_eq!(all.last().unwrap()["status"], status);
             // The start, the one step taken and the end.

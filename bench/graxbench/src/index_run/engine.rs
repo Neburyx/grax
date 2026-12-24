@@ -5,9 +5,9 @@ use std::io;
 use std::path::Path;
 
 use grax_storage::{
-    Availability, CommitEffects, Database, EffectsSink, MaintenanceEnd, MaintenanceFigure,
-    MaintenanceLimits, MaintenanceOutcome, MeasurementAvailability, MemoryConfig,
-    PressureThresholds, RecoveryConfig, StorageError, WriteLimits,
+    Availability, CommitEffects, Database, EffectsSink, EngineObservation, MaintenanceEnd,
+    MaintenanceFigure, MaintenanceLimits, MaintenanceOutcome, MeasurementAvailability,
+    MemoryConfig, PressureThresholds, RecoveryConfig, StorageError, WriteLimits,
 };
 use serde_json::{json, Value};
 
@@ -155,6 +155,60 @@ fn pending(figure: MaintenanceFigure) -> Value {
         Ok(MeasurementAvailability::Available(bytes)) => json!(bytes),
         _ => json!("unread"),
     }
+}
+
+/// What the engine reports of its memory, and the pressure it classifies from those same figures.
+pub(super) fn readings(db: &Database) -> Value {
+    // The sample wants a resident size; this record takes its own, by kind.
+    let resident = Ok(Availability::NotExposed("read beside the sample"));
+    let sample = db.conformance_sample("", resident);
+    let EngineObservation::Live {
+        accounting,
+        pressure,
+    } = sample.engine()
+    else {
+        return json!("unread");
+    };
+    let engine = &accounting.engine;
+    let figure = |figure: &Result<Availability<u64>, StorageError>| match figure {
+        Ok(Availability::Available(bytes)) => json!(bytes),
+        _ => json!("unread"),
+    };
+    let signals: Vec<Value> = pressure
+        .signals
+        .iter()
+        .map(|signal| {
+            json!({"kind": format!("{:?}", signal.kind), "seen": signal.observed,
+                "bound": signal.bound, "threshold_percent": signal.threshold_percent})
+        })
+        .collect();
+    let unverified: Vec<&str> = pressure.unverified.iter().map(|u| u.figure).collect();
+    json!({
+        "cache_usage": engine.shared_cache.usage,
+        "pinned_usage": engine.shared_cache.pinned_usage,
+        "write_buffer_usage": engine.write_buffers.usage,
+        "memtable_retained": figure(&engine.memtable_retained),
+        "table_readers": figure(&engine.table_readers),
+        "pressure": {
+            "state": format!("{:?}", pressure.state),
+            "signals": signals,
+            "unverified": unverified,
+        },
+    })
+}
+
+#[cfg(test)]
+pub(super) fn assert_readings(engine: &Value) {
+    for name in [
+        "cache_usage",
+        "pinned_usage",
+        "write_buffer_usage",
+        "memtable_retained",
+        "table_readers",
+    ] {
+        assert!(engine[name].is_u64(), "{name}: {engine}");
+    }
+    assert_eq!(engine["pressure"]["state"], "Normal", "{engine}");
 }
 
 /// Copies the engine's `LOG*` files, unread.

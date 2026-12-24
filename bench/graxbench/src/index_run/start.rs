@@ -5,6 +5,8 @@ use std::path::Path;
 use grax_storage::Database;
 use serde_json::{json, Value};
 
+use super::mode::Admitted;
+use super::readings;
 use super::settings::Settings;
 use super::{check, engine, space, write_line, Fixture, RunError, SEGMENT_SIZE};
 
@@ -13,12 +15,16 @@ pub(super) fn setup(
     op: &str,
     fixture: Fixture,
     settings: &Settings,
+    admitted: Admitted,
 ) -> Result<(), RunError> {
     write_line(
         out,
         json!({
             "event": "setup",
             "operation": op,
+            "mode": admitted.mode,
+            "repetition": admitted.repetition,
+            "authorisation": admitted.authorisation,
             "nodes": fixture.nodes,
             "values": fixture.values.name(),
             "segment_size": SEGMENT_SIZE,
@@ -65,6 +71,7 @@ pub(super) fn reclaim(
     space::record(out, "after_cleanup", at, None)?;
     let mut db = engine::open(at, settings)?;
     let fixed = until_fixed_point(out, || maintain(&mut db))?;
+    readings::line(out, &db, "maintained")?;
     drop(db);
     space::record(out, "after_maintenance", at, Some(fixed))?;
     engine::open(at, settings)

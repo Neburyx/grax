@@ -983,10 +983,6 @@ impl ExecutionService {
             })
             .transpose()
             .map_err(|e| grax::Error::Storage(grax_storage::StorageError::Io(e.to_string())))?;
-        #[cfg(test)]
-        if hosted.is_some() {
-            crate::hosted::start_panic_point();
-        }
         let read_guard = read_executor.guard_cell();
         let read_db_cell = read_executor.db_cell();
         // Consume bare db into a DatabaseCell; extract scheduler_db for slot 5 first (Q27).
@@ -1019,6 +1015,10 @@ impl ExecutionService {
         poller
             .watch(read_executor.db_cell(), read_executor.guard_cell())
             .map_err(|e| grax::Error::Storage(grax_storage::StorageError::Io(e.to_string())))?;
+        #[cfg(any(test, feature = "host-selectors"))]
+        if hosted.is_some() {
+            crate::hosted::start_panic_point();
+        }
         Self::finish_start(
             hosted_logs,
             service_db_cell,
@@ -1589,6 +1589,11 @@ impl ExecutionService {
     /// can come.
     pub(crate) fn first_observation(&self) -> impl std::future::Future<Output = ()> {
         self.poller.first_observation()
+    }
+
+    /// The health the last poll of the store found, however old, for a line about a failure.
+    pub(crate) fn last_observed_health(&self) -> Option<grax::StorageHealthState> {
+        self.poller.last_health()
     }
 
     /// Whether this service should be given work, as of now. It reads what the service's own polls

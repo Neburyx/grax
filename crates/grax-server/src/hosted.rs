@@ -730,18 +730,18 @@ fn contained_step(step: impl FnOnce()) -> bool {
     clean
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 thread_local! {
     static PANIC_IN_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Make the next hosted start on this thread panic once its helpers exist.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 pub(crate) fn arm_start_panic() {
     PANIC_IN_START.set(true);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 pub(crate) fn start_panic_point() {
     if PANIC_IN_START.replace(false) {
         panic!("injected hosted start panic");

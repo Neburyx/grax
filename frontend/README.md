@@ -3,7 +3,8 @@
 A pnpm workspace with one application and three packages:
 
 - `apps/browser` (`@grax/browser`): the application. Its editor is all it holds yet: it runs no statement.
-- `packages/language` (`@grax/language`): the editor's look.
+  The editor colours a statement, marks control characters, leaves the text as typed and has undo.
+- `packages/language` (`@grax/language`): the editor's look and its colouring.
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
@@ -72,9 +73,9 @@ count and time. It starts and ends only with every change outside `frontend/` co
 aside.
 
 `browser` builds the database server from this checkout (minutes and gigabytes the first time, in
-`target/frontend/cargo/`), starts it on a database made for the run and deletes that afterwards. The database is in a
-`grax-browser-test-db-*` folder under the system's temporary folder, which a run that is killed or
-ends abruptly can leave there. It
+`target/frontend/cargo/`), runs a copy of it on databases made for the run, and deletes both afterwards. The copy is
+in a `grax-browser-test-server-*` folder under the system's temporary folder, and each database in a
+`grax-browser-test-db-*` folder there; a run that is killed or ends abruptly can leave them. It
 needs `cargo` and `lsof`, and refuses uncommitted changes to the Rust files: if you change those and
 `frontend/` together, commit the Rust part before running it.
 

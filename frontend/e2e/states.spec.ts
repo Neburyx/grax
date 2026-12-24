@@ -19,7 +19,7 @@ import { closing, type Own } from './closing.ts';
 import { forwarder, OCCUPANTS, occupy } from './occupy.ts';
 import { ended, rows, submit } from './page.ts';
 import { loadPage, test } from './served.ts';
-import { buildServer, startServer } from './server.ts';
+import { serverProgram, startServer } from './server.ts';
 import { staticServer } from './static-server.ts';
 import { storedOnce } from './stored.ts';
 
@@ -29,7 +29,7 @@ let program: string;
 test.beforeAll(() => {
   // The first build of the server takes minutes.
   test.setTimeout(1_800_000);
-  program = buildServer(REPOSITORY, join(REPOSITORY, 'target/frontend/cargo'));
+  program = serverProgram(REPOSITORY, join(REPOSITORY, 'target/frontend/cargo'));
 });
 
 /** Closes what the case has left open: one that runs out of time may never come to do it itself. */

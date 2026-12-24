@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
+import { buildServer, firstStart, SERVER_COPY, withCopy } from '../e2e/server.ts';
 import { filesUnder, staticServer } from '../e2e/static-server.ts';
 import { boundaryBreaches } from './boundaries.ts';
 import { pageLoad } from './browser.ts';
@@ -320,8 +322,19 @@ async function browser(fullSize = false): Promise<number> {
   // Before anything is run.
   refuse(streamProblems(names(all), names(listed), fullSize));
   if (!fullSize) console.log(`left out: ${all.length - listed.length} tagged ${FULL_SIZE}`);
-  const started = Date.now();
-  const results = browserResults(playwright(['test', '--reporter=list,json', ...leftOut]).suites);
+  // As the tests build it. They start a copy of it, and it is started once before any of them.
+  const built = buildServer(REPOSITORY, join(OUTPUT, 'cargo'));
+  let started = 0;
+  const results = await withCopy(built, tmpdir(), async (program) => {
+    process.env[SERVER_COPY] = program;
+    try {
+      await firstStart({ command: [program], parent: tmpdir() }, console.log);
+      started = Date.now();
+      return browserResults(playwright(['test', '--reporter=list,json', ...leftOut]).suites);
+    } finally {
+      delete process.env[SERVER_COPY];
+    }
+  });
   const present = specs.filter((path) => path.endsWith('.spec.ts')).map((path) => path.slice(4));
   const titles = files.map(({ title }) => title);
   refuse(specProblems(present, titles));

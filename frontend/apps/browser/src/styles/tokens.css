@@ -10,6 +10,11 @@
   --text-2: #525b6a;
   --accent: #5264a7;
   --focus: #5264a7;
+  --tok-keyword: #46568b;
+  --tok-string: #2b6447;
+  --tok-number: #8a4b08;
+  --tok-parameter: #8a2f72;
+  --tok-mark: #a3262a;
   color-scheme: light;
 }
 
@@ -23,6 +28,11 @@
     --text-2: #abb4c3;
     --accent: #5b6db3;
     --focus: #a3b1ee;
+    --tok-keyword: #b3bef0;
+    --tok-string: #8fd3a8;
+    --tok-number: #f0b679;
+    --tok-parameter: #eba3d3;
+    --tok-mark: #ff9b9b;
     color-scheme: dark;
   }
 }

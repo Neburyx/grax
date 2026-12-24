@@ -26,7 +26,12 @@ export const theme = EditorView.theme({
   '.cm-lineNumbers .cm-gutterElement': { minWidth: '42px', padding: '0 10px 0 14px' },
   '.cm-cursor': { borderLeftColor: 'var(--text)' },
   '.cm-placeholder': { color: 'var(--text-2)' },
+  '.tok-keyword': { color: 'var(--tok-keyword)' },
+  '.tok-string': { color: 'var(--tok-string)' },
+  '.tok-number': { color: 'var(--tok-number)' },
+  '.tok-parameter': { color: 'var(--tok-parameter)' },
+  '.cm-specialChar': { color: 'var(--tok-mark)' },
   // The second selector is as specific as the library's own for the focused editor.
   '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground':
-    { background: 'color-mix(in srgb, var(--accent) 32%, transparent)' },
+    { background: 'color-mix(in srgb, var(--accent) 25%, transparent)' },
 });

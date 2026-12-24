@@ -52,6 +52,17 @@ main {
   background: var(--surface);
 }
 
+/* There before it says anything, so that what it comes to say is announced. */
+.notice {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.notice:not(:empty) {
+  padding: 4px 14px;
+  border-top: 1px solid var(--line);
+}
+
 .feed {
   flex: 1;
   overflow: auto;

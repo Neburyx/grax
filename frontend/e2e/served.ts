@@ -7,7 +7,7 @@ import { open, watch } from '../scripts/browser.ts';
 import { entryScript } from '../scripts/checks.ts';
 import { HARNESS, OUTPUT } from '../scripts/outputs.ts';
 import { REPOSITORY } from '../scripts/repository.ts';
-import { buildServer, startServer } from './server.ts';
+import { serverProgram, startServer } from './server.ts';
 import { staticServer } from './static-server.ts';
 
 /** What the database server sends with its page. */
@@ -25,7 +25,7 @@ export const test = base.extend<object, { site: Site }>({
     async ({}, use) => {
       const database = await startServer({
         // Built here, from this checkout; nothing can name another program.
-        command: [buildServer(REPOSITORY, join(OUTPUT, 'cargo'))],
+        command: [serverProgram(REPOSITORY, join(OUTPUT, 'cargo'))],
         // Not on the drive of the build, which other builds may keep busy.
         parent: tmpdir(),
       });

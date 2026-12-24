@@ -11,12 +11,18 @@ use grax_storage::{
     Database, IndexJobId, IndexReadProduct, JobStatus, SegmentOutcome, StorageError,
 };
 
+mod engine;
 mod limits;
 mod observe;
+mod settings;
+mod space;
 mod start;
 
+#[doc(hidden)]
+pub use engine::SHAPE_LIST;
 pub use limits::Limits;
 use observe::Probe;
+pub use settings::{Settings, Thresholds};
 
 const SEGMENT_SIZE: u64 = 512;
 const LOAD_BATCH: u64 = 10_000;
@@ -125,15 +131,16 @@ pub struct Summary {
 pub fn backfill(
     path: &Path,
     fixture: Fixture,
+    settings: &Settings,
     limits: Limits,
     out: &mut dyn Write,
     prepare: impl FnOnce(Database) -> Result<Database, RunError>,
 ) -> Result<(Database, Summary), RunError> {
     conclude(out, Operation::Backfill, fixture, |out| {
-        start::setup(out, Operation::Backfill.name(), fixture)?;
-        let db = Database::create(path)?;
+        start::setup(out, Operation::Backfill.name(), fixture, settings)?;
+        let db = create(path, settings, out)?;
         load(&db, fixture)?;
-        let db = start::settle(prepare(db)?, path, out)?;
+        let db = start::settle(prepare(db)?, path, settings, out, None)?;
 
         let (job, driven) = timed(&db, path, Operation::Backfill, limits, out, || {
             Ok(db.create_index(LABEL, PROP)?)
@@ -151,7 +158,8 @@ pub fn backfill(
                 covered: fixture.nodes,
             },
         )?;
-        let db = start::reopen(db, path, "logs-after")?;
+        start::close(db, path, "logs-after")?;
+        let db = engine::open(path, settings)?;
         Ok((db, driven.summary()))
     })
 }
@@ -162,13 +170,35 @@ pub fn backfill(
 pub fn cleanup(
     path: &Path,
     fixture: Fixture,
+    settings: &Settings,
     limits: Limits,
     out: &mut dyn Write,
     prepare: impl FnOnce(Database) -> Result<Database, RunError>,
 ) -> Result<(Database, Summary), RunError> {
+    cleanup_maintaining(
+        path,
+        fixture,
+        settings,
+        limits,
+        out,
+        prepare,
+        engine::maintain,
+    )
+}
+
+/// [`cleanup`] with the maintenance that follows the timed operation given by the caller.
+fn cleanup_maintaining(
+    path: &Path,
+    fixture: Fixture,
+    settings: &Settings,
+    limits: Limits,
+    out: &mut dyn Write,
+    prepare: impl FnOnce(Database) -> Result<Database, RunError>,
+    maintain: impl FnMut(&mut Database) -> Result<(String, serde_json::Value, bool), RunError>,
+) -> Result<(Database, Summary), RunError> {
     conclude(out, Operation::Cleanup, fixture, |out| {
-        start::setup(out, Operation::Cleanup.name(), fixture)?;
-        let db = Database::create(path)?;
+        start::setup(out, Operation::Cleanup.name(), fixture, settings)?;
+        let db = create(path, settings, out)?;
         build_on_empty(&db)?;
         load(&db, fixture)?;
         let db = prepare(db)?;
@@ -182,7 +212,7 @@ pub fn cleanup(
             )));
         }
 
-        let db = start::settle(db, path, out)?;
+        let db = start::settle(db, path, settings, out, Some("before_drop"))?;
 
         let (job, driven) = timed(&db, path, Operation::Cleanup, limits, out, || {
             Ok(db.drop_index(LABEL, PROP)?)
@@ -200,9 +230,19 @@ pub fn cleanup(
             },
         )?;
         expect_nodes_as_loaded(&db, fixture)?;
-        let db = start::reopen(db, path, "logs-after")?;
+        let db = start::reclaim(db, path, settings, out, maintain)?;
         Ok((db, driven.summary()))
     })
+}
+
+/// Creates the store and records what it reports of its settings.
+fn create(path: &Path, settings: &Settings, out: &mut dyn Write) -> Result<Database, RunError> {
+    let (db, observed) = engine::create(path, settings)?;
+    write_line(
+        out,
+        serde_json::json!({"event": "in_force", "observed": observed}),
+    )?;
+    Ok(db)
 }
 
 fn timed(
@@ -491,7 +531,8 @@ fn conclude(
 }
 
 // Flushed line by line so that a run cut off part way keeps what it had recorded.
-fn write_line(out: &mut dyn Write, line: serde_json::Value) -> Result<(), RunError> {
+fn write_line(out: &mut dyn Write, mut line: serde_json::Value) -> Result<(), RunError> {
+    line["storage_engine"] = engine::NAME.into();
     writeln!(out, "{line}")?;
     out.flush()?;
     Ok(())
@@ -507,6 +548,8 @@ fn check(reason: impl Into<String>) -> RunError {
 
 #[cfg(test)]
 mod tests {
+    use super::engine::tests::{observed_settings, supplied_settings};
+    use super::settings::tests::SETTINGS;
     use super::*;
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
@@ -527,14 +570,18 @@ mod tests {
         resident_bytes: u64::MAX,
         folder_bytes: u64::MAX,
     };
-    const BACKFILL: Driver = |path, fixture, out, p| backfill(path, fixture, ROOMY, out, p);
-    const CLEANUP: Driver = |path, fixture, out, p| cleanup(path, fixture, ROOMY, out, p);
+    const BACKFILL: Driver =
+        |path, fixture, out, p| backfill(path, fixture, &SETTINGS, ROOMY, out, p);
+    const CLEANUP: Driver =
+        |path, fixture, out, p| cleanup(path, fixture, &SETTINGS, ROOMY, out, p);
     const AS_LOADED: fn(Database) -> Result<Database, RunError> = Ok;
 
     #[derive(Default)]
     struct Lines {
         bytes: Vec<u8>,
         flushes: usize,
+        /// Where the timed operation's logs are copied.
+        saved: std::path::PathBuf,
     }
 
     impl Write for Lines {
@@ -545,6 +592,11 @@ mod tests {
 
         fn flush(&mut self) -> io::Result<()> {
             self.flushes += 1;
+            // The logs are saved before the store is opened again, so by this line.
+            let last = std::str::from_utf8(&self.bytes).unwrap().lines().last();
+            if last.is_some_and(|line| line.contains("after_cleanup")) {
+                engine::assert_logs_saved(&self.saved);
+            }
             Ok(())
         }
     }
@@ -564,6 +616,7 @@ mod tests {
                 .filter(|record| record["event"] == "step" || record["status"] == "completed")
                 .map(|mut record| {
                     let fields = record.as_object_mut().unwrap();
+                    assert_eq!(fields.remove("storage_engine"), Some(json!(engine::NAME)));
                     for field in ["at_ms", "started_ms", "operation_us", "resident", "folder"] {
                         fields.remove(field);
                     }
@@ -592,14 +645,11 @@ mod tests {
         let mut lines = Lines::default();
         let mut summary = None;
         let opened = OwnedTemporaryDatabase::create(&authority, |path| {
+            lines.saved = path.with_extension("logs-after");
             let done = driver(path, Fixture { nodes, values }, &mut lines, prepare);
             let [before, after] = ["logs-before", "logs-after"].map(|s| path.with_extension(s));
             if done.is_ok() {
-                assert!(std::fs::metadata(before.join("LOG")).unwrap().len() > 0);
-                let mut names = std::fs::read_dir(&after)
-                    .unwrap()
-                    .map(|e| e.unwrap().file_name());
-                assert!(names.any(|name| name.to_string_lossy().starts_with("LOG.old.")));
+                engine::assert_logs(&before, &after);
             }
             let _ = std::fs::remove_dir_all(before);
             let _ = std::fs::remove_dir_all(after);
@@ -664,6 +714,13 @@ mod tests {
         let all = lines.all();
         assert_eq!(lines.flushes, all.len());
         assert_eq!(all[0]["event"], "setup");
+        assert_eq!(all[0]["settings"], supplied_settings());
+        assert_eq!(all[1]["event"], "in_force");
+        assert_eq!(all[1]["observed"], observed_settings());
+        assert!(all
+            .iter()
+            .all(|line| line["storage_engine"] == engine::NAME));
+        assert_order(&all, operation);
         let stamped =
             |line: &&serde_json::Value| line["at_ms"].is_u64() && !line["resident"].is_null();
         let timed: Vec<_> = all.iter().filter(stamped).collect();
@@ -677,6 +734,80 @@ mod tests {
             assert!(timed[line]["folder"].as_u64() > Some(0));
         }
         assert_eq!(summary.segments, sizes.len() as u64);
+    }
+
+    /// A cleanup is sized before its drop, after it and after the maintenance that follows.
+    fn assert_order(all: &[serde_json::Value], operation: &str) {
+        let mut order: Vec<String> = all
+            .iter()
+            .map(|line| {
+                let event = line["event"].as_str().unwrap();
+                match line["at"].as_str() {
+                    Some(at) => format!("{event} {at}"),
+                    None => event.to_owned(),
+                }
+            })
+            .collect();
+        // Runs of one kind of line are one entry; their number varies.
+        order.dedup();
+        let expected: &[&str] = match operation {
+            "cleanup" => &[
+                "setup",
+                "in_force",
+                "maintain",
+                "space before_drop",
+                "operation_start",
+                "step",
+                "operation_end",
+                "space after_cleanup",
+                "maintain",
+                "space after_maintenance",
+                "summary",
+            ],
+            _ => &[
+                "setup",
+                "in_force",
+                "maintain",
+                "operation_start",
+                "step",
+                "operation_end",
+                "summary",
+            ],
+        };
+        assert_eq!(order, expected);
+        let sized: Vec<_> = all.iter().filter(|line| line["event"] == "space").collect();
+        assert_eq!(sized.len(), if operation == "cleanup" { 3 } else { 0 });
+        for line in &sized {
+            let files = line["files"].as_object().unwrap();
+            assert!(
+                files.values().any(|bytes| bytes.as_u64() > Some(0)),
+                "{line}"
+            );
+            let last = line["at"] == "after_maintenance";
+            assert_eq!(line.get("fixed_point"), last.then_some(&json!(true)));
+        }
+    }
+
+    #[test]
+    fn maintenance_that_never_settles_after_a_cleanup_is_reported_and_fails_nothing() {
+        const NEVER: Driver = |path, fixture, out, p| {
+            cleanup_maintaining(path, fixture, &SETTINGS, ROOMY, out, p, |_| {
+                Ok(("unsettled".into(), json!(0), false))
+            })
+        };
+        let (result, lines) = run(NEVER, 600, Values::Unique, AS_LOADED);
+        assert_eq!(result.unwrap().0.segments, 2);
+        let all = lines.all();
+        assert_eq!(all.last().unwrap()["status"], "completed");
+        assert_eq!(
+            all.iter().filter(|line| line["end"] == "unsettled").count(),
+            4
+        );
+        let sized = &all[all.len() - 2];
+        assert_eq!(
+            (&sized["at"], &sized["fixed_point"]),
+            (&json!("after_maintenance"), &json!(false))
+        );
     }
 
     fn assert_every_kind(driver: Driver, operation: &str) {
@@ -820,7 +951,7 @@ mod tests {
                 values: Values::Unique,
             };
             let mut lines = Lines::default();
-            assert!(backfill(&path, fixture, limits, &mut lines, Ok).is_err());
+            assert!(backfill(&path, fixture, &SETTINGS, limits, &mut lines, Ok).is_err());
             let all = lines.all();
             assert_eq!(all.last().unwrap()["status"], status);
             // The start, the one step taken and the end.

@@ -3,7 +3,6 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grax_storage::{resident_size, Availability};
 use serde_json::{json, Value};
 
 use super::limits::{Limits, STEP_TIME};
@@ -27,9 +26,9 @@ pub(super) struct Probe<'a> {
 impl<'a> Probe<'a> {
     pub(super) fn of(store: &'a Path, limits: Limits) -> Self {
         Probe {
-            resident: Box::new(|| match resident_size() {
-                Ok(Availability::Available(bytes)) => Some(bytes),
-                _ => None,
+            resident: Box::new(|| {
+                let status = fs::read_to_string("/proc/self/status").ok()?;
+                resident_bytes(&status)
             }),
             folder: Box::new(|| folder_bytes(store).ok()),
             now_ms: Box::new(|| {
@@ -135,7 +134,21 @@ fn stop_marker(path: &Path) -> Result<Option<u64>, RunError> {
     }
 }
 
+/// The `VmRSS` line of a process status, in bytes.
+fn resident_bytes(status: &str) -> Option<u64> {
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let kibibytes: u64 = line.trim().strip_suffix(" kB")?.trim().parse().ok()?;
+    kibibytes.checked_mul(1024)
+}
+
+/// The summed lengths of the files of a store, which may be a folder or one file.
 fn folder_bytes(folder: &Path) -> io::Result<u64> {
+    let top = fs::metadata(folder)?;
+    if !top.is_dir() {
+        return Ok(top.len());
+    }
     let mut total = 0;
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
@@ -152,8 +165,8 @@ fn folder_bytes(folder: &Path) -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::drive;
     use super::super::tests::SlowFlush;
+    use super::super::{drive, engine};
     use super::*;
     use grax_storage::{SegmentOutcome, StorageError};
     use grax_testkit::TemporaryDatabaseTarget;
@@ -177,6 +190,15 @@ mod tests {
             folder_read_ms: None,
             started_ms: 0,
             end: None,
+        }
+    }
+
+    #[test]
+    fn memory_is_read_from_the_status_line_or_not_at_all() {
+        let status = "Name:\tx\nVmRSS:\t    12 kB\nThreads:\t1\n";
+        assert_eq!(resident_bytes(status), Some(12 * 1024));
+        for bad in ["", "VmRSS: 12\n", "VmRSS: x kB\n", "VmSize: 12 kB\n"] {
+            assert_eq!(resident_bytes(bad), None, "{bad}");
         }
     }
 
@@ -283,7 +305,8 @@ mod tests {
         probe.start(&mut out).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&out.1).unwrap(),
-            json!({"event": "operation_start", "at_ms": 600, "resident": 7, "folder": 1})
+            json!({"event": "operation_start", "storage_engine": engine::NAME, "at_ms": 600,
+                "resident": 7, "folder": 1})
         );
         let completed = json!({"outcome": "completed"});
         assert_eq!(
@@ -307,6 +330,10 @@ mod tests {
         fs::create_dir(nested.join("inner")).unwrap();
         fs::write(nested.join("inner/b"), [0; 5]).unwrap();
         assert_eq!(folder_bytes(&nested).unwrap(), 5);
+        fs::write(nested.join("c"), [0; 2]).unwrap();
+        assert_eq!(folder_bytes(&nested).unwrap(), 7);
+        assert_eq!(folder_bytes(&nested.join("inner/b")).unwrap(), 5);
+        assert!(folder_bytes(&nested.join("absent")).is_err());
         fs::remove_dir_all(nested).unwrap();
         reserved.cleanup().unwrap();
     }

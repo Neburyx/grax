@@ -2,15 +2,18 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use grax_storage::{
-    Database, MaintenanceEnd, MaintenanceFigure, MaintenanceLimits, MaintenanceOutcome,
-    MeasurementAvailability, StorageError,
-};
-use serde_json::json;
+use grax_storage::Database;
+use serde_json::{json, Value};
 
-use super::{check, write_line, Fixture, RunError, SEGMENT_SIZE};
+use super::settings::Settings;
+use super::{check, engine, space, write_line, Fixture, RunError, SEGMENT_SIZE};
 
-pub(super) fn setup(out: &mut dyn Write, op: &str, fixture: Fixture) -> Result<(), RunError> {
+pub(super) fn setup(
+    out: &mut dyn Write,
+    op: &str,
+    fixture: Fixture,
+    settings: &Settings,
+) -> Result<(), RunError> {
     write_line(
         out,
         json!({
@@ -19,7 +22,7 @@ pub(super) fn setup(out: &mut dyn Write, op: &str, fixture: Fixture) -> Result<(
             "nodes": fixture.nodes,
             "values": fixture.values.name(),
             "segment_size": SEGMENT_SIZE,
-            "configuration": "default",
+            "settings": engine::supplied(settings),
             "revision": option_env!("GRAXBENCH_REVISION"),
             "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
             "os": std::env::consts::OS,
@@ -30,57 +33,71 @@ pub(super) fn setup(out: &mut dyn Write, op: &str, fixture: Fixture) -> Result<(
     )
 }
 
-pub(super) fn settle(db: Database, at: &Path, out: &mut dyn Write) -> Result<Database, RunError> {
-    until_fixed_point(out, || {
-        let report = db
-            .maintain_with(MaintenanceLimits::default())
-            .map_err(StorageError::from)?;
-        Ok((report.end, report.pending_compaction))
-    })?;
-    reopen(db, at, "logs-before")
+/// Maintains the store to a fixed point, then closes and reopens it. With `sized`, the closed
+/// store's space is recorded under that name.
+pub(super) fn settle(
+    mut db: Database,
+    at: &Path,
+    settings: &Settings,
+    out: &mut dyn Write,
+    sized: Option<&str>,
+) -> Result<Database, RunError> {
+    if !until_fixed_point(out, || engine::maintain(&mut db))? {
+        return Err(check("no fixed point in four maintenance runs"));
+    }
+    close(db, at, "logs-before")?;
+    if let Some(name) = sized {
+        space::record(out, name, at, None)?;
+    }
+    engine::open(at, settings)
+}
+
+/// After a cleanup: records the space it left, then the space left once the store is maintained,
+/// saying whether maintenance reached a fixed point. That is reported, and fails nothing.
+pub(super) fn reclaim(
+    db: Database,
+    at: &Path,
+    settings: &Settings,
+    out: &mut dyn Write,
+    mut maintain: impl FnMut(&mut Database) -> Result<(String, Value, bool), RunError>,
+) -> Result<Database, RunError> {
+    close(db, at, "logs-after")?;
+    space::record(out, "after_cleanup", at, None)?;
+    let mut db = engine::open(at, settings)?;
+    let fixed = until_fixed_point(out, || maintain(&mut db))?;
+    drop(db);
+    space::record(out, "after_maintenance", at, Some(fixed))?;
+    engine::open(at, settings)
 }
 
 fn until_fixed_point(
     out: &mut dyn Write,
-    mut run: impl FnMut() -> Result<(MaintenanceEnd, MaintenanceFigure), RunError>,
-) -> Result<(), RunError> {
+    mut run: impl FnMut() -> Result<(String, Value, bool), RunError>,
+) -> Result<bool, RunError> {
     for number in 1..=4 {
-        let (end, pending) = run()?;
-        let pending = match pending {
-            Ok(MeasurementAvailability::Available(bytes)) => json!(bytes),
-            _ => json!("unread"),
-        };
+        let (end, pending, fixed) = run()?;
         write_line(
             out,
             json!({
                 "event": "maintain",
                 "run": number,
-                "end": format!("{end:?}"),
+                "end": end,
                 "pending_compaction": pending,
             }),
         )?;
-        if matches!(
-            end,
-            MaintenanceEnd::Completed(MaintenanceOutcome::AlreadyAtFixedPoint)
-        ) {
-            return Ok(());
+        if fixed {
+            return Ok(true);
         }
     }
-    Err(check("no fixed point in four maintenance runs"))
+    Ok(false)
 }
 
-/// Reopens the store, first copying its `LOG*` files, unread, to a new `<store>.<suffix>`.
-pub(super) fn reopen(db: Database, store: &Path, suffix: &str) -> Result<Database, RunError> {
+/// Closes the store, then copies its engine logs to a new `<store>.<suffix>`.
+pub(super) fn close(db: Database, store: &Path, suffix: &str) -> Result<(), RunError> {
     drop(db);
     let to = store.with_extension(suffix);
     fs::create_dir(&to)?;
-    for entry in fs::read_dir(store)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with("LOG") {
-            fs::copy(entry.path(), to.join(entry.file_name()))?;
-        }
-    }
-    Ok(Database::open(store)?)
+    Ok(engine::copy_logs(store, &to)?)
 }
 
 #[cfg(test)]
@@ -89,24 +106,17 @@ mod tests {
 
     #[test]
     fn a_fixed_point_is_sought_at_most_four_times() {
-        for reached in [4, 5] {
+        for (reached, stops) in [(2, 2), (4, 4), (5, 4)] {
             let (mut out, mut runs) = (Vec::new(), 0);
             let result = until_fixed_point(&mut out, || {
                 runs += 1;
-                let outcome = match runs == reached {
-                    true => MaintenanceOutcome::AlreadyAtFixedPoint,
-                    false => MaintenanceOutcome::WorkPerformed,
-                };
-                let pending = match runs {
-                    1 => MeasurementAvailability::Unavailable,
-                    _ => MeasurementAvailability::Available(7),
-                };
-                Ok((MaintenanceEnd::Completed(outcome), Ok(pending)))
+                Ok((format!("end {runs}"), json!(7), runs == reached))
             });
-            assert_eq!((result.is_ok(), runs), (reached == 4, 4));
+            assert_eq!((result.unwrap(), runs), (reached <= 4, stops));
             let text = String::from_utf8(out).unwrap();
-            assert_eq!(text.matches(r#""pending_compaction":"unread""#).count(), 1);
-            assert_eq!(text.matches(r#""pending_compaction":7"#).count(), 3);
+            assert_eq!(text.matches(r#""pending_compaction":7"#).count(), stops);
+            let last = format!(r#""end":"end {stops}""#);
+            assert_eq!(text.matches(&last).count(), 1);
         }
     }
 }

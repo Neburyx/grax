@@ -1,12 +1,13 @@
 //! Runs one index operation at one size over one kind of data, and writes its record to standard
 //! output. It refuses unless asked for on purpose, deletes nothing and starts no process.
 //!
-//! `grax-index-cleanup <backfill|cleanup> <nodes> <unique|shared-100|shared-1> <database>`
+//! `grax-index-cleanup <backfill|cleanup> <nodes> <unique|shared-100|shared-1> <database>
+//! <settings>`
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use graxbench::index_run::{backfill, cleanup, Fixture, Limits, Values};
+use graxbench::index_run::{backfill, cleanup, Fixture, Limits, Settings, Values};
 
 const OPT_IN: &str = "GRAXBENCH_INDEX_CLEANUP";
 
@@ -23,6 +24,7 @@ struct Run {
     cleanup: bool,
     fixture: Fixture,
     database: PathBuf,
+    settings: PathBuf,
 }
 
 fn parse(args: &[&str], opt_in: Option<&str>, debug_build: bool) -> Result<Run, String> {
@@ -32,8 +34,8 @@ fn parse(args: &[&str], opt_in: Option<&str>, debug_build: bool) -> Result<Run, 
     if debug_build {
         return Err("this is a build with debug assertions; build it for release".into());
     }
-    let &[operation, nodes, values, database] = args else {
-        return Err("expected: operation, nodes, values, database".into());
+    let &[operation, nodes, values, database, settings] = args else {
+        return Err("expected: operation, nodes, values, database, settings".into());
     };
     let cleanup = match operation {
         "backfill" => false,
@@ -57,6 +59,7 @@ fn parse(args: &[&str], opt_in: Option<&str>, debug_build: bool) -> Result<Run, 
         cleanup,
         fixture: Fixture { nodes, values },
         database: database.into(),
+        settings: settings.into(),
     })
 }
 
@@ -71,11 +74,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let settings = match Settings::read(&run.settings) {
+        Ok(settings) => settings,
+        Err(refusal) => {
+            eprintln!("refused: {refusal}");
+            return ExitCode::FAILURE;
+        }
+    };
     let out = &mut std::io::stdout().lock();
     let done = if run.cleanup {
-        cleanup(&run.database, run.fixture, LIMITS, out, Ok)
+        cleanup(&run.database, run.fixture, &settings, LIMITS, out, Ok)
     } else {
-        backfill(&run.database, run.fixture, LIMITS, out, Ok)
+        backfill(&run.database, run.fixture, &settings, LIMITS, out, Ok)
     };
     match done {
         Ok(_) => ExitCode::SUCCESS,
@@ -89,11 +99,18 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use graxbench::index_run::SHAPE_LIST;
     use std::fs;
 
     #[test]
     fn a_run_is_refused_unless_every_condition_holds() {
-        let good = ["cleanup", "600", "shared-100", "no-such-database"];
+        let good = [
+            "cleanup",
+            "600",
+            "shared-100",
+            "no-such-database",
+            "settings",
+        ];
         let run = parse(&good, Some("1"), false).unwrap();
         assert!(run.cleanup && run.fixture.nodes == 600);
         let with = |at: usize, value| {
@@ -114,7 +131,7 @@ mod tests {
             let refusal = parse(&args, opt_in, debug_build).unwrap_err();
             assert!(refusal.contains(reason), "{refusal}");
         }
-        assert!(parse(&good[..3], Some("1"), false).is_err());
+        assert!(parse(&good[..4], Some("1"), false).is_err());
     }
 
     /// Adds the files under `folder` that hold either word, leaving out build output and git's own.
@@ -144,10 +161,11 @@ mod tests {
         let mut found = Vec::new();
         naming(&root, [env!("CARGO_BIN_NAME"), OPT_IN], &mut found);
         found.sort();
-        let allowed = [
-            "bench/graxbench/src/bin/grax-index-cleanup.rs",
-            "xtask/src/feature_policy/graxbench_shape.rs",
-        ];
-        assert_eq!(found, allowed.map(|file| root.join(file)));
+        let own = "bench/graxbench/src/bin/grax-index-cleanup.rs";
+        let allowed: Vec<_> = [Some(own), SHAPE_LIST].into_iter().flatten().collect();
+        assert_eq!(
+            found,
+            allowed.iter().map(|f| root.join(f)).collect::<Vec<_>>()
+        );
     }
 }

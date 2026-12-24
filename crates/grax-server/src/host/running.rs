@@ -9,9 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    logging, open, report, report_failure, serve, startup_readiness, startup_report,
-    stopped_in_start, Diagnostics, ExitClass, Failure, HostRun, HostStop, KeptService, Probes,
-    StoppedService,
+    after_signals, logging, open, report, report_failure, serve, startup_readiness, startup_report,
+    stopped_in_start, supervision, Diagnostics, ExitClass, Failure, HostRun, HostStop, KeptService,
+    Probes, StoppedService,
 };
 use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::host_log::LogOutcome;
@@ -129,7 +129,14 @@ pub(super) fn serve(
             work(Arc::clone(started)).await;
         }
         match listening {
-            Ok(()) => stop_request.requested().await,
+            Ok(()) => {
+                let (http, grpc) = (&mut listeners.http.listener, &mut listeners.grpc.listener);
+                let ended =
+                    supervision::stop_or_listener_end(stop_request, http.as_mut(), grpc.as_mut());
+                if let Some(failure) = ended.await {
+                    failed = Some(report_failure(diagnostics, failure));
+                }
+            }
             // The cause is said first: the shutdown may have to wait.
             Err(failure) => failed = Some(report_failure(diagnostics, failure)),
         }
@@ -373,7 +380,12 @@ fn log_unfinished(logs: Option<LogOutcomes>) -> bool {
 
 impl Stopped {
     /// Say what became of the database, decide the class and leave in `run` what is still held.
-    pub(super) fn conclude(self, diagnostics: &mut Diagnostics, run: &mut HostRun) {
+    pub(super) fn conclude(
+        self,
+        signals_panicked: bool,
+        diagnostics: &mut Diagnostics,
+        run: &mut HostRun,
+    ) {
         let Self {
             service,
             failed,
@@ -452,6 +464,7 @@ impl Stopped {
             ),
             (None, None) => ExitClass::Clean,
         };
+        run.exit_class = after_signals(run.exit_class, signals_panicked, diagnostics);
         let result = report::result(&report, late.as_ref(), &bound);
         let exit = report::exit_line(run.exit_class, result, status);
         let _ = diagnostics.write(format_args!("{exit}"));

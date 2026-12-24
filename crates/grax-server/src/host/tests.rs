@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{contained, printable_location, run_host, ExitClass, HostInput};
+use super::{
+    after_signals, contained, logging, printable_location, run_host, Diagnostics, ExitClass,
+    HostInput,
+};
 use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
@@ -195,4 +198,45 @@ fn a_startup_panic_is_contained_and_leaves_other_panics_alone() {
     assert!(output.status.success(), "{shown}");
     assert!(shown.contains("1 passed"), "the test did not run: {shown}");
     assert!(!shown.contains(SECRET), "{shown}");
+}
+
+#[test]
+fn a_signal_thread_panic_replaces_only_a_clean_class_and_a_failed_step() {
+    use ExitClass::{
+        Clean, ConfigurationInvalid, ListenerBindFailure, ServiceRefused, ShutdownStepFailed,
+        StorageRefused, TaskPanicked,
+    };
+
+    for (class, expected) in [
+        (Clean, TaskPanicked),
+        (ConfigurationInvalid, ConfigurationInvalid),
+        (StorageRefused, StorageRefused),
+        (ServiceRefused, ServiceRefused),
+        (ListenerBindFailure, ListenerBindFailure),
+        (TaskPanicked, TaskPanicked),
+        (ShutdownStepFailed, TaskPanicked),
+    ] {
+        for panicked in [false, true] {
+            let error = Captured::default();
+            let mut diagnostics = Diagnostics {
+                stream: logging::SharedStream::new(Box::new(error.clone())),
+                abandoned: false,
+                required: None,
+                engine: "rocksdb",
+            };
+
+            let decided = after_signals(class, panicked, &mut diagnostics);
+
+            assert_eq!(decided, if panicked { expected } else { class });
+            let said = String::from_utf8(error.0.lock().unwrap().clone()).unwrap();
+            let line = "engine_identity=rocksdb event=failed exit=task_panicked detail=signals \
+                        thread=grax-signals\n";
+            let changed = decided != class;
+            assert_eq!(
+                said,
+                if changed { line } else { "" },
+                "{class:?} {panicked}"
+            );
+        }
+    }
 }

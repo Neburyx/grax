@@ -208,7 +208,7 @@ const FAILED_RESULT: &str =
     "event=exit exit=shutdown_step_failed result=failed_steps release=released";
 
 fn failed_log(outcome: &str) -> String {
-    format!("event=failed exit=shutdown_step_failed detail=log_close log={outcome}")
+    format!("event=failed exit=shutdown_step_failed detail=log_close log={outcome} health=healthy")
 }
 
 /// A run over streams of which only the error stream's log flush is special.
@@ -239,7 +239,7 @@ fn a_subscriber_already_installed_refuses_the_service() {
                 lines,
                 [
                     "event=starting",
-                    "event=failed exit=service_refused detail=logging error=AlreadyInitialized",
+                    "event=failed exit=service_refused detail=logging error=AlreadyInitialized health=unknown",
                     RELEASED,
                 ]
             );
@@ -307,7 +307,7 @@ fn a_log_writer_that_errors_fails_a_successful_run_and_keeps_a_failed_class() {
                 assert_eq!(
                     lines[3..],
                     [
-                        "event=failed exit=service_refused detail=logging error=Other",
+                        "event=failed exit=service_refused detail=logging error=Other health=unknown",
                         RELEASED,
                     ]
                 );

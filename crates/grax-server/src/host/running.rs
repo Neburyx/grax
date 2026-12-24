@@ -95,7 +95,6 @@ pub(super) fn serve(
         let started = start(plan, holder)?;
         let started = service.insert(started);
         let open = holder.open_report.take();
-        let database = startup_report::Database { state, open };
         holder.let_go();
         #[cfg(any(test, feature = "host-selectors"))]
         if let Some(probe) = probes.before_handover.take() {
@@ -106,8 +105,13 @@ pub(super) fn serve(
         let consulted = startup_readiness::consult(started, stop_request, diagnostics).await;
         let listening = match consulted {
             Err(refusal) => Err(refusal),
-            Ok(()) if stopped_in_start(stop_request, diagnostics) => Ok(()),
-            Ok(()) => {
+            Ok(_) if stopped_in_start(stop_request, diagnostics) => Ok(()),
+            Ok(health) => {
+                let database = startup_report::Database {
+                    state,
+                    health,
+                    open,
+                };
                 let listeners = &mut listeners;
                 listen(
                     plan,
@@ -131,12 +135,17 @@ pub(super) fn serve(
         match listening {
             Ok(()) => stop_request.requested().await,
             // The cause is said first: the shutdown may have to wait.
-            Err(failure) => failed = Some(report_failure(diagnostics, failure)),
+            Err(failure) => {
+                diagnostics.observe_again(started);
+                failed = Some(report_failure(diagnostics, failure));
+            }
         }
         #[cfg(test)]
         if let Some(probe) = probes.stopping.take() {
             probe();
         }
+        // Once a shutdown has begun the polls end, so this is what its failures are said with.
+        diagnostics.observe_again(started);
         let notice = diagnostics.beside();
         let stopping = stop_until_reported(started, log, &mut listeners, diagnostics);
         Ok(Some(noting_repeats(stop_request, notice, stopping).await))
@@ -151,6 +160,7 @@ pub(super) fn serve(
         Err(mut failure) => {
             // An earlier failure is the run's cause, and is already said.
             if failed.is_none() {
+                diagnostics.observe_again(&service);
                 failure.detail = "serving";
                 failed = Some(report_failure(diagnostics, failure));
             }

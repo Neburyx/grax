@@ -259,7 +259,7 @@ mod tests {
             error.text(),
             "engine_identity=rocksdb event=starting\n\
              engine_identity=rocksdb event=failed exit=service_refused detail=signals \
-             error=PermissionDenied\n"
+             error=PermissionDenied health=unknown\n"
         );
         assert!(!root.join("grax.db").exists());
         std::fs::remove_dir_all(&root).unwrap();

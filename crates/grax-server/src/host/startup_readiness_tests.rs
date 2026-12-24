@@ -55,6 +55,22 @@ fn readiness_line(lines: &[String]) -> &str {
     &lines[at]
 }
 
+/// The health the startup report gives.
+fn reported_health(lines: &[String]) -> &str {
+    let report = lines
+        .iter()
+        .find(|line| line.starts_with("event=startup_report "))
+        .expect("a startup report");
+    let mut words = report.split_whitespace();
+    let health = words.find_map(|word| word.strip_prefix("health="));
+    health.expect("a health in the report")
+}
+
+fn failed_line(lines: &[String]) -> &str {
+    let line = lines.iter().find(|line| line.starts_with("event=failed "));
+    line.expect("a failure line")
+}
+
 fn listeners(lines: &[String]) -> usize {
     let bound = lines.iter().filter(|line| line.starts_with(LISTENING));
     bound.count()
@@ -74,6 +90,7 @@ fn sound() {
         readiness_line(&lines),
         "event=readiness readiness=ready health=healthy reasons=none"
     );
+    assert_eq!(reported_health(&lines), "healthy", "{lines:?}");
     assert_eq!(listeners(&lines), 2, "{lines:?}");
 }
 
@@ -96,17 +113,53 @@ fn refused(label: &str, arm: fn(&mut HostInput)) {
         "{line}"
     );
     assert!(line.contains("storage_failed"), "{line}");
-    let failed = "event=failed exit=storage_refused detail=readiness readiness=not_ready \
-                  health=failed";
-    assert!(
-        lines.iter().any(|line| line.starts_with(failed)),
-        "{lines:?}"
-    );
+    let line = failed_line(&lines);
+    let failed = "event=failed exit=storage_refused detail=readiness readiness=not_ready reasons=";
+    assert!(line.starts_with(failed), "{line}");
+    assert!(line.ends_with(" health=failed"), "{line}");
+    assert_eq!(line.matches("health=").count(), 1, "{line}");
     assert_eq!(listeners(&lines), 0, "{lines:?}");
     assert_eq!(run.http_outcome(), None);
     assert!(released(&run), "{:?} {lines:?}", run.close_status());
     drop(run);
     Storage::open(fixture.database()).expect("the database is free");
+}
+
+/// A run whose HTTP address is already taken, over a store made by `arm` into the case wanted.
+fn bind_refused(label: &str, arm: fn(&mut HostInput), health: &str) {
+    let fixture = Fixture::new(label);
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let set = format!("server.listen={}", held.local_addr().unwrap());
+    let (run, lines) = run(&fixture, |input| {
+        let last = input.arguments.len() - 1;
+        input.arguments[last] = set.into();
+        arm(input);
+    });
+    assert_eq!(
+        run.exit_class(),
+        ExitClass::ListenerBindFailure,
+        "{lines:?}"
+    );
+    let line = failed_line(&lines);
+    assert!(line.ends_with(&format!(" health={health}")), "{line}");
+}
+
+in_a_child!(a_bind_failure_says_a_sound_store_is_healthy, bind_sound);
+
+fn bind_sound() {
+    bind_refused("bind-sound", |_| {}, "healthy");
+}
+
+in_a_child!(
+    a_bind_failure_says_what_was_observed_of_the_store,
+    bind_unwritable
+);
+
+fn bind_unwritable() {
+    let unwritable = |input: &mut HostInput| {
+        inject(input, FaultStatusKind::Io, FaultSite::Flush);
+    };
+    bind_refused("bind-unwritable", unwritable, "write_unavailable");
 }
 
 in_a_child!(a_failed_store_is_refused_with_nothing_bound, failed);
@@ -139,6 +192,7 @@ fn unwritable() {
         "{line}"
     );
     assert!(line.contains("write_unavailable"), "{line}");
+    assert_eq!(reported_health(&lines), "write_unavailable", "{lines:?}");
     assert_eq!(listeners(&lines), 2, "{lines:?}");
     assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
     assert!(run.shutdown_report().is_some());
@@ -159,6 +213,7 @@ fn unreadable() {
         "{line}"
     );
     assert!(line.contains("read_check_failing"), "{line}");
+    assert_eq!(reported_health(&lines), "unknown", "{lines:?}");
     assert_eq!(listeners(&lines), 2, "{lines:?}");
     assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
     assert!(run.shutdown_report().is_some());
@@ -361,7 +416,9 @@ fn json() {
     let run = run_host(input(&fixture.root, &set, &error));
     assert_eq!(run.exit_class(), ExitClass::Clean);
     let text = error.text();
-    let mut said = text.lines().filter(|line| line.contains("readiness"));
+    let mut said = text
+        .lines()
+        .filter(|line| line.contains(r#""event":"readiness""#));
     let line: serde_json::Value = serde_json::from_str(said.next().expect("a line")).unwrap();
     assert!(said.next().is_none(), "{text}");
     for (key, value) in [
@@ -372,6 +429,10 @@ fn json() {
     ] {
         assert_eq!(line[key], value, "{line}");
     }
+    let mut reports = text.lines().filter(|line| line.contains("startup_report"));
+    let report: serde_json::Value =
+        serde_json::from_str(reports.next().expect("a report")).unwrap();
+    assert_eq!(report["health"], "healthy", "{report}");
 }
 
 in_a_child!(

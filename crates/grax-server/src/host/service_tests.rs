@@ -224,13 +224,15 @@ fn refused_release() {
         &lines,
         &[
             "event=database_close status=refused close=FacadeHeld",
-            "event=failed exit=shutdown_step_failed detail=database_close close=FacadeHeld",
+            "event=failed exit=shutdown_step_failed detail=database_close close=FacadeHeld health=healthy",
             "event=exit exit=shutdown_step_failed result=failed_steps release=refused",
         ],
     );
     let Some(RetainedDatabase::Facade(retained)) = run.take_retained_database() else {
         panic!("the facade was not given back");
     };
+    // What the run kept still holds the path.
+    assert!(Storage::open(fixture.database()).is_err());
     drop(clone.lock().unwrap().take());
     retained
         .close_with(CloseLimits::default())
@@ -330,7 +332,7 @@ fn unfinished_work() {
         &[
             "event=writes recorded=0 unpublished=0",
             "event=database_close status=released",
-            "event=failed exit=shutdown_step_failed detail=unfinished_work late_close=ran",
+            "event=failed exit=shutdown_step_failed detail=unfinished_work late_close=ran health=healthy",
             "event=exit exit=shutdown_step_failed result=failed_steps release=released",
         ],
     );
@@ -420,7 +422,7 @@ fn twice_panicked() {
         &lines,
         &[
             "event=database_close status=not_completed close=not_run",
-            "event=failed exit=shutdown_step_failed detail=database_close close=not_run",
+            "event=failed exit=shutdown_step_failed detail=database_close close=not_run health=healthy",
             "event=exit exit=shutdown_step_failed result=failed_steps release=not_completed",
         ],
     );

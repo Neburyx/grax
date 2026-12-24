@@ -12,13 +12,13 @@ use super::{Diagnostics, ExitClass, Failure, HostStop};
 use crate::readiness::{health_name, reason_names, Limits};
 use crate::ExecutionService;
 
-/// Wait for the first observation, or for a stop, and say what it found. A store found failed is
-/// refused.
+/// Wait for the first observation, or for a stop, and say what it found. Returns the store's health
+/// by its name; a store found failed is refused.
 pub(super) async fn consult(
     service: &Arc<ExecutionService>,
     stop: &HostStop,
     diagnostics: &mut Diagnostics,
-) -> Result<(), Failure> {
+) -> Result<&'static str, Failure> {
     // A poll older than this no longer counts as current, so it is not waited for either.
     let mut seen = pin!(timeout(
         Limits::default().freshness,
@@ -35,19 +35,20 @@ pub(super) async fn consult(
 
     let found = service.readiness().evaluation.assessment;
     let reasons = reason_names(&found.reasons);
-    let fields = format!(
-        "readiness={} health={} reasons={}",
-        found.readiness.as_str(),
-        health_name(found.health),
-        if reasons.is_empty() { "none" } else { &reasons },
-    );
-    diagnostics.startup_required_line(&format!("event=readiness {fields}"))?;
+    let health = health_name(found.health);
+    let reasons = if reasons.is_empty() { "none" } else { &reasons };
+    let readiness = found.readiness.as_str();
+    diagnostics.health = Some(health);
+    diagnostics.startup_required_line(&format!(
+        "event=readiness readiness={readiness} health={health} reasons={reasons}"
+    ))?;
     if found.health == StorageHealthState::Failed {
         return Err(Failure {
             class: ExitClass::StorageRefused,
             detail: "readiness",
-            fields,
+            // The health ends the line, as in every failure line.
+            fields: format!("readiness={readiness} reasons={reasons}"),
         });
     }
-    Ok(())
+    Ok(health)
 }

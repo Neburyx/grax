@@ -285,7 +285,7 @@ fn unconfirmed_settlement() {
         [
             "event=database_close status=released settlement=recovered",
             "event=failed exit=shutdown_step_failed detail=scheduler_settlement_panicked \
-             settlement=recovered",
+             settlement=recovered health=unknown",
         ]
     );
     assert!(!path_is_claimed_for_test(&fixture.database()).unwrap());
@@ -316,7 +316,7 @@ fn panic_around_the_close() {
         lines[lines.len() - 2..],
         [
             "event=database_close status=not_completed close=Panicked",
-            "event=failed exit=shutdown_step_failed detail=database_close close=Panicked",
+            "event=failed exit=shutdown_step_failed detail=database_close close=Panicked health=unknown",
         ]
     );
 }
@@ -453,7 +453,7 @@ fn refused_log_reservation() {
         error.lines(),
         [
             "event=starting",
-            "event=failed exit=service_refused detail=logging error=ResourceLimit",
+            "event=failed exit=service_refused detail=logging error=ResourceLimit health=unknown",
             "event=database_close status=released",
         ]
     );
@@ -688,7 +688,7 @@ fn assert_ends(error: &Captured, closed: &str, failed: &str) {
         lines[lines.len() - 2..],
         [
             format!("event=database_close {closed}"),
-            format!("event=failed exit=shutdown_step_failed {failed}"),
+            format!("event=failed exit=shutdown_step_failed {failed} health=unknown"),
         ],
         "{lines:?}"
     );

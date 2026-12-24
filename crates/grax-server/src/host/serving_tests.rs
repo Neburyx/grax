@@ -135,7 +135,7 @@ fn taken() {
     );
     assert_eq!(run.http_outcome(), None);
     assert!(lines.contains(
-        &"event=failed exit=listener_bind_failure detail=listener protocol=http error=AddrInUse"
+        &"event=failed exit=listener_bind_failure detail=listener protocol=http error=AddrInUse health=healthy"
             .to_owned()
     ));
     assert_eq!(
@@ -167,7 +167,7 @@ fn partial() {
     assert_eq!(run.http_outcome(), Some(ListenerOutcome::Stopped));
     assert_eq!(run.grpc_outcome(), None);
     let failed = "event=failed exit=listener_bind_failure detail=listener protocol=grpc \
-                  error=AddrInUse";
+                  error=AddrInUse health=healthy";
     assert!(lines.contains(&failed.to_owned()), "{lines:?}");
     let start = "event=listening protocol=http address=";
     let http = lines.iter().find_map(|line| line.strip_prefix(start));
@@ -236,7 +236,7 @@ fn grpc_outlasts() {
     assert_eq!(
         lines[lines.len() - 2..],
         [
-            "event=failed exit=shutdown_step_failed detail=listener protocol=grpc outcome=TimedOut",
+            "event=failed exit=shutdown_step_failed detail=listener protocol=grpc outcome=TimedOut health=healthy",
             "event=exit exit=shutdown_step_failed result=failed_steps release=released",
         ]
     );
@@ -279,7 +279,7 @@ fn outlasts() {
     assert_eq!(
         lines[lines.len() - 2..],
         [
-            "event=failed exit=shutdown_step_failed detail=listener protocol=http outcome=TimedOut",
+            "event=failed exit=shutdown_step_failed detail=listener protocol=http outcome=TimedOut health=healthy",
             "event=exit exit=shutdown_step_failed result=failed_steps release=released",
         ]
     );

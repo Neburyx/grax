@@ -41,11 +41,19 @@ exit that follows can still wait for a disk operation that is stuck; no commit i
 process may be killed. A process blocked in an uninterruptible disk call ends only when that call returns, even with
 `kill -9`.
 
+`storage.backup_root`, the directory that backups go under, is also set in the configuration file only,
+with no default. It must be an existing directory that is not a symlink, outside the database
+directory; a relative path is resolved like `database.path`. Otherwise the server refuses to start,
+naming the key and not the path. The server takes no backups yet. A program that starts its own
+service reads the setting from `ValidatedBootstrapPlan::backup_root` and gives it to a hosted service
+with `ExecutionService::adopt_backup_root`.
+
 ```toml
 config_version = 1
 
 [storage]
 close_time_limit_ms = 30000
+backup_root = "backups"
 ```
 
 It exits with `0` when the configuration is valid and the database was opened or created and

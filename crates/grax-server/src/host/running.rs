@@ -286,13 +286,18 @@ fn start(
     options.deadlines.transport_join = limits.transport_join();
     options.deadlines.log_join = limits.log_join();
     options.close_limits.time_limit = plan.close_time_limit();
-    ExecutionService::start_hosted(database, plan.server_config(), options).map_err(|error| {
-        Failure {
+    let service = ExecutionService::start_hosted(database, plan.server_config(), options).map_err(
+        |error| Failure {
             class: ExitClass::ServiceRefused,
             detail: "service",
             fields: format!("error={}", open::variant(&error)),
-        }
-    })
+        },
+    )?;
+    if let Some(root) = plan.backup_root() {
+        // A service just started hosted, with no root yet, takes it.
+        let _ = service.adopt_backup_root(root.to_path_buf());
+    }
+    Ok(service)
 }
 
 /// Give the service the log, unless it has it already.

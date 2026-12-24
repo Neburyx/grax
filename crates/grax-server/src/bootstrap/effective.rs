@@ -188,6 +188,7 @@ pub(super) struct EffectiveIdentity {
     max_query_deadline: Duration,
     shutdown: BootstrapShutdownLimits,
     close_time_limit: Duration,
+    backup_root: Option<PathBuf>,
 }
 
 impl EffectiveIdentity {
@@ -220,6 +221,7 @@ impl EffectiveIdentity {
             ExtendedSlot::GrpcListen => self.grpc_listen != other.grpc_listen,
             ExtendedSlot::Shutdown(place) => self.shutdown.0[place] != other.shutdown.0[place],
             ExtendedSlot::CloseTimeLimit => self.close_time_limit != other.close_time_limit,
+            ExtendedSlot::BackupRoot => self.backup_root != other.backup_root,
         }
     }
 
@@ -263,11 +265,20 @@ impl EffectiveIdentity {
             }
         }
         for (index, key) in EXTENDED_VALUE_KEYS.into_iter().enumerate() {
+            // Hashed only when set, so a configuration without it keeps the digest it had.
+            if matches!(key.slot(), ExtendedSlot::BackupRoot) && self.backup_root.is_none() {
+                continue;
+            }
             digest.field(&[(SCHEMA_V1_VALUE_KEYS.len() + index) as u8]);
             match key.slot() {
                 ExtendedSlot::GrpcListen => digest.field(self.grpc_listen.to_string().as_bytes()),
                 ExtendedSlot::Shutdown(place) => digest.duration_field(self.shutdown.0[place]),
                 ExtendedSlot::CloseTimeLimit => digest.duration_field(self.close_time_limit),
+                ExtendedSlot::BackupRoot => {
+                    if let Some(root) = &self.backup_root {
+                        digest.os_field(root.as_os_str());
+                    }
+                }
             }
         }
         BootstrapConfigDigest(digest.finish())
@@ -290,6 +301,7 @@ impl ValidatedBootstrapPlan {
             max_query_deadline: config.max_query_deadline(),
             shutdown: config.shutdown,
             close_time_limit: config.close_time_limit,
+            backup_root: config.backup_root.clone(),
         };
         let entries = SCHEMA_V1_VALUE_KEYS.map(|key| EffectiveBootstrapEntry {
             key,
@@ -518,6 +530,7 @@ mod tests {
                 [30_000, 30_000, 5_000, 5_000].map(Duration::from_millis),
             ),
             close_time_limit: Duration::from_millis(30_000),
+            backup_root: None,
         };
         assert_eq!(format!("{}", identity.digest()), "d3821a215430d333");
     }

@@ -131,10 +131,10 @@ impl Database {
     /// lane are cancelled, and a segment or chunk it has already been admitted for finishes. The
     /// wait for that tick shares the deadline below and is refused with
     /// [`MaintenanceCause::SchedulerOutlivedBound`] when it runs out (a zero timeout refuses a
-    /// running tick at once). The scheduler resumes on every route out, unless the database is
-    /// sealed. Then the call waits for the write lane, behind any queued writer, until
-    /// `limits.drain_timeout` after the call began (a zero timeout takes the lane only if it is
-    /// free at once). Reads stay admitted during that wait. Once the lane is held, new reads are
+    /// running tick at once). This call's pause ends on every route out; the scheduler resumes
+    /// when no other pause is held, unless the database is sealed. Then the call waits for the
+    /// write lane, behind any queued writer, until `limits.drain_timeout` after the call began (a
+    /// zero timeout takes the lane only if it is free at once). Reads stay admitted during that wait. Once the lane is held, new reads are
     /// refused until the run is over, and the call waits, against the same deadline and not a fresh
     /// one, for the reads already open to end; a zero timeout refuses an open read at once. A read
     /// that ends after the deadline does not count as drained, even if it ended before the lane was

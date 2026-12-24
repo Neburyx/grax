@@ -18,6 +18,9 @@ use grax_storage::{
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[path = "maintenance_scheduler_pause/backup.rs"]
+mod backup;
 #[path = "maintenance_scheduler_pause/seal.rs"]
 mod seal;
 

@@ -186,7 +186,7 @@ loss or a crash at an arbitrary point.
 | `close` | the last handle, no write transaction, no scheduler | `CloseLimits` (refusing, checked before each step, the wait for background work included) | a refusal that names what holds the database, a spent limit (at or before a named step) or a step's storage failure, each returning the handle; a panic inside the engine steps destroys the handle instead. On success, the elapsed time with the destruction in it, and the disk headroom |
 | `copy`, `destroy` | a closed store | none | `copy`: typed refusals; after a failed cleanup or rollback, a retained staging or `.grax-destroy-<id>` directory that the error names. `destroy`: typed refusals; a file the engine does not own stays, with the directory, and the error says so |
 | `measure` | a closed store, or an open one | the filesystem walks only: 256 levels, 1,000,000 entries. `Database::lifecycle_measurements` also reads the logical space with unbounded traversals | typed refusals |
-| `backup`, `backup_with`, `backup_with_cancel` | an open store, no other backup of it running, a free read slot | `BackupLimits` and a space check; `Busy` otherwise, and `Cancelled` on a database sealed for shutdown. `backup_with_cancel` also takes a token, read until publication begins | `BackupReport`, or `Cancelled` from `backup_with_cancel`; a failed cleanup can keep the staging directory, named in the error |
+| `backup`, `backup_with`, `backup_with_cancel` | an open store, no other backup of it running, a free read slot | `BackupLimits` and a space check; the index scheduler is paused while it runs; `Busy` otherwise, and `Cancelled` on a database sealed for shutdown. `backup_with_cancel` also takes a token, read until publication begins | `BackupReport`, or `Cancelled` from `backup_with_cancel`; a failed cleanup can keep the staging directory, named in the error |
 | `maintain`, `maintain_with`, `maintain_with_cancel` | an open store; the call pauses the index scheduler, reads stay admitted while it waits for the write lane, then existing reads are drained against the same deadline and new reads are refused until the run ends | `MaintenanceLimits` (the defaults for `maintain`, caller-supplied otherwise), checked between steps, at most eight passes; the observations after a stop are unbounded. On a database sealed for shutdown the call returns `Cancelled`. `maintain_with_cancel` also takes a token, read until the run begins | `maintain` returns `MaintenanceOutcome` (`WorkPerformed` or `AlreadyAtFixedPoint`) or a `StorageError`; `maintain_with` returns a `MaintenanceReport` (a stopped run names its pass, family and stage), or `MaintenanceError::Busy` or `Storage`; `maintain_with_cancel` returns the same, with `Storage(Cancelled)` for a cancelled call |
 
 A close that goes ahead syncs the log, waits for background work to finish, and destroys the handle. It starts no memtable flush (a flush already running may finish during the wait), so the first
@@ -423,11 +423,16 @@ no report. Each figure is read before the lane is handed back. `maintain` return
 A compaction first pauses the index scheduler: no tick starts, the running tick's waits for the write
 lane are cancelled, and a segment or chunk already admitted finishes. The wait for it shares the drain
 deadline; when it runs out the run is refused (`SchedulerOutlivedBound`), at once for a tick in progress
-under a zero timeout. The scheduler resumes on every way out, unless the database is sealed, though
-after a step failure that makes the store refuse writes its ticks are refused theirs until reopen.
+under a zero timeout. This call's pause ends on every route out; the scheduler resumes when no other
+pause is held, unless the database is sealed, though after a step failure that makes the store refuse writes its ticks are refused theirs until reopen.
 Resuming wakes it only if the pause cancelled a tick or turned the worker away: an idle scheduler is not
 set running, and a back-off the pause did not touch runs on. The pause belongs to the database, so a
 scheduler started meanwhile waits too.
+A backup pauses it the same way, from its admission until it returns, after publication or cleanup, so
+index builds and cleanup wait out the whole call, a copy included. It waits for the running tick within
+its lane bound and is refused with `DeadlineExceeded` when that runs out, before the destination is
+looked at; its token ends the wait. Pauses are counted: overlapping calls resume the scheduler when the
+last one ends.
 `Database::maintain_with_cancel` takes a `CancellationToken` that can end the call before the run
 begins: it is read at entry, in the wait for the scheduler, in the lane wait, once the lane is held, in
 the drain and after it, and each wait ends at once, whatever its bound. A cancelled call returns
@@ -500,16 +505,16 @@ Cache builds and reset and effect-consumer quiescence remain the design.
     left, so writers wait for the whole of it, including a full copy. Readers, snapshots and
     cursors are not disturbed. The engine's checkpoint call cannot be interrupted; the time limit
     is checked between steps.
-  - *Bounds.* The wait for the lane is at most 30 s and the whole call at most 1 h by default
-    (`BackupLimits`). One backup of a database runs at a time; a second is refused as `Busy`. The
-    total limit is checked between steps, so the call can run past it: the engine's checkpoint
-    cannot be interrupted, and publication and cleanup, once begun, are completed or rolled back
-    and not abandoned. A limit that runs out after publication does not undo it.
-    `Database::backup_with_cancel` takes a `CancellationToken` that ends the lane wait and is read
-    wherever the total limit is checked, returning `Cancelled` with the same cleanup. It does not
-    interrupt the checkpoint. The token is last read just before publication begins (validation of
-    the staging directory and the rename); cancelling after that has no effect, and the published
-    backup stays.
+  - *Bounds.* The waits for the index scheduler's tick and then for the lane end together, at most
+    30 s after the call began, and the whole call takes at most 1 h by default (`BackupLimits`). One
+    backup of a database runs at a time; a second is refused as `Busy`. The total limit is checked
+    between steps, so the call can run past it: the engine's checkpoint cannot be interrupted, and
+    publication and cleanup, once begun, are completed or rolled back and not abandoned. A limit
+    that runs out after publication does not undo it. `Database::backup_with_cancel` takes a
+    `CancellationToken` that ends both waits and is read wherever the total limit is checked,
+    returning `Cancelled` with the same cleanup. It does not interrupt the checkpoint. The token is
+    last read just before publication begins (validation of the staging directory and the rename);
+    cancelling after that has no effect, and the published backup stays.
   - *Space.* Before anything is created the free space is compared with an estimate, plus a
     margin of the larger of 1/32 of that estimate and 1 MiB, applied to each comparison
     independently. On either device the estimate is the engine's memtable bytes summed over every

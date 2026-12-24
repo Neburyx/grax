@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use super::maintenance::SchedulerPause;
 use super::Database;
 use crate::backup::{BackupCost, BackupLimits, BackupReport};
 use crate::gate::WriterClass;
@@ -11,6 +12,7 @@ use crate::kv::lifecycle::{
     backup_store, backup_supported, BackupProbe, BackupStep, Bounds, DatabaseLifecycle,
     SelectedDatabaseLifecycle,
 };
+use crate::scheduler::gate::PauseWait;
 use crate::tables::SCHEMA_VERSION;
 use crate::StorageError;
 use grax_core::{CancellationToken, Deadline};
@@ -37,7 +39,8 @@ impl Drop for BackupClaim<'_> {
 
 impl Database {
     /// [`backup_with`](Self::backup_with) under the default [`BackupLimits`]: a wait of thirty
-    /// seconds for the write lane and a total of one hour.
+    /// seconds, for the index scheduler's running tick and then for the write lane, and a total of
+    /// one hour.
     pub fn backup(&self, destination: impl AsRef<Path>) -> Result<BackupReport, StorageError> {
         self.backup_with(destination, BackupLimits::default())
     }
@@ -60,11 +63,16 @@ impl Database {
     /// before anything is created, when `max_open_read_txns` snapshots are already open.
     ///
     /// Only one backup of a database runs at a time: a second is refused with `Busy`. The call
-    /// waits for the write lane as a foreground writer, for at most `limits.lane_wait`, and the
-    /// lane's own bound on queued writers still applies. `limits.time_limit` is checked between
-    /// the steps of the call; once spent, the call stops at the next step with
-    /// [`StorageError::DeadlineExceeded`] and cleans up. A bound that has already passed refuses
-    /// the call even when the lane is free. A limit too large to add to the clock is an I/O error.
+    /// then pauses the index scheduler until it returns, after publication or cleanup: no tick
+    /// starts, the running tick's waits for the write lane are cancelled, and a segment or chunk
+    /// already admitted finishes. The scheduler resumes when no backup or compaction holds it,
+    /// unless the database is sealed. The call waits for that tick to end and then for the write
+    /// lane as a foreground writer, both within `limits.lane_wait`, and the lane's own bound on
+    /// queued writers still applies. The destination is examined only after the tick has ended.
+    /// `limits.time_limit` is checked between the steps of the call; once spent, the call stops
+    /// at the next step with [`StorageError::DeadlineExceeded`] and cleans up. A bound that has
+    /// already passed refuses the call even when the lane is free. A limit too large to add to the
+    /// clock is an I/O error.
     ///
     /// Before anything is created the call compares the free space of the destination's device
     /// (and of the source's, when the two differ) with an estimate of what the checkpoint
@@ -113,9 +121,10 @@ impl Database {
     }
 
     /// [`backup_with`](Self::backup_with) that `stop` can end before the destination is
-    /// published. The token ends the wait for the write lane and is read wherever the time limit is
-    /// checked; a cancelled call is [`StorageError::Cancelled`] and cleans up as a spent limit
-    /// does. The engine's checkpoint is not interrupted.
+    /// published. The token ends the waits for the index scheduler's running tick and then for the
+    /// write lane, and is read wherever the time limit is checked; a cancelled call is
+    /// [`StorageError::Cancelled`] and cleans up as a spent limit does. The engine's checkpoint is
+    /// not interrupted.
     ///
     /// The last check comes just before publication begins, which validates the staging
     /// directory and renames it to the destination. Cancelling after that has no effect on the
@@ -182,6 +191,15 @@ impl Database {
             return Err(StorageError::Cancelled);
         }
         let _claim = claim?;
+        // Held until the call returns, after publication or cleanup; declared after the claim,
+        // so it ends first. The wait for the running tick shares the lane's deadline.
+        let pause = SchedulerPause::take(&self.core);
+        pause
+            .wait(Some(bounds.lane_deadline()), stop)
+            .map_err(|wait| match wait {
+                PauseWait::Cancelled => StorageError::Cancelled,
+                PauseWait::Expired => StorageError::DeadlineExceeded,
+            })?;
         let outcome = backup_store(
             &self.core.owner,
             &self.core.path,

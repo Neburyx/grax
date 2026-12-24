@@ -13,7 +13,7 @@ fn assert_reads_refused(db: &Database) {
 }
 
 /// Waits until the worker is turned away once more than `parks` times, and starts nothing.
-fn await_turned_away(scheduler: &IndexScheduler, parks: u64) {
+pub(super) fn await_turned_away(scheduler: &IndexScheduler, parks: u64) {
     wait_until("the worker was not turned away", || {
         scheduler.parks() > parks
     });

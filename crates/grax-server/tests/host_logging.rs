@@ -363,6 +363,44 @@ fn a_log_to_standard_output_uses_the_output_stream() {
     });
 }
 
+/// The fields of a `readiness changed` line in the JSON format.
+fn readiness_fields(line: &str) -> [String; 4] {
+    ["readiness", "health", "reasons", "held"].map(|name| {
+        let marker = format!("\"{name}\":\"");
+        let from = line.find(&marker).expect(line) + marker.len();
+        line[from..].split('"').next().unwrap().to_owned()
+    })
+}
+
+#[test]
+fn a_run_logs_each_change_of_readiness_and_its_draining_last() {
+    in_children(
+        "a_run_logs_each_change_of_readiness_and_its_draining_last",
+        1,
+        |_| {
+            let fixture = Fixture::new();
+            let (output, _) = stream(None, counted().0);
+            let (error, written) = stream(None, counted().0);
+            let arguments = ["--set", "logging.format=json"];
+            let run = run(&fixture, &arguments, output, error);
+            assert_eq!(run.exit_class(), ExitClass::Clean);
+            let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+            let changes: Vec<_> = text
+                .lines()
+                .filter(|line| line.contains("readiness changed"))
+                .map(readiness_fields)
+                .collect();
+            assert_eq!(changes.len(), 2, "{text}");
+            assert_eq!(changes[0], ["ready", "healthy", "", ""], "{text}");
+            assert_eq!(
+                changes[1],
+                ["not_ready", "healthy", "draining", ""],
+                "{text}"
+            );
+        },
+    );
+}
+
 /// The id in a required line of either format.
 fn run_id(line: &str) -> String {
     let at = line.find("run_id").unwrap() + "run_id".len();

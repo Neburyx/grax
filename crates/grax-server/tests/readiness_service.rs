@@ -1,11 +1,13 @@
 //! A started service's own answer about its readiness, over a real store.
 
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use grax::{Database, SchedulerConfig, StorageHealthState};
+use grax_core::{PropKeyId, PropMap, Value};
 use grax_server::readiness::{Readiness, Reason};
 use grax_server::{ExecutionService, HostedOptions, ReleaseStatus, ServerConfig};
-use grax_storage::Database as StorageDatabase;
+use grax_storage::{Database as StorageDatabase, StorageError};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 fn wait_for(service: &ExecutionService, wanted: Readiness) -> Vec<Reason> {
@@ -43,6 +45,57 @@ fn a_store_whose_every_read_fails_is_neither_healthy_nor_ready() {
 
     storage.force_read_failures_for_test(false);
     wait_for(&service, Readiness::Ready);
+}
+
+const CHILD_STORE: &str = "GRAX_TEST_READINESS_CHILD_STORE";
+
+/// The child's half of the test below: it commits until the log cannot grow, then asks the service.
+#[test]
+fn log_limit_child_entrypoint() {
+    let Some(path) = std::env::var_os(CHILD_STORE) else {
+        return;
+    };
+    let storage = StorageDatabase::create(path).unwrap();
+    let database = Database::from_storage(storage.clone(), SchedulerConfig::default()).unwrap();
+    let service = ExecutionService::start(database, ServerConfig::default()).unwrap();
+    wait_for(&service, Readiness::Ready);
+
+    let value = PropMap::from([(PropKeyId(1), Value::Str("x".repeat(32 * 1024)))]);
+    let failed = (0..1_000).find_map(|_| storage.create_node(Vec::new(), value.clone()).err());
+    assert!(matches!(failed, Some(StorageError::Io(_))), "{failed:?}");
+    assert!(
+        storage.write_refusal().is_none(),
+        "only the write check can tell the service"
+    );
+
+    let reasons = wait_for(&service, Readiness::NotReady);
+    assert!(reasons.contains(&Reason::WriteCheckFailing), "{reasons:?}");
+    println!("child: write check failing");
+}
+
+/// A file size limit, set by the shell of a child process, makes an append to the log fail. The
+/// service's polls see the failed commit and ask the store whether it takes writes.
+#[cfg(unix)]
+#[test]
+fn a_store_that_stops_taking_writes_fails_the_write_check() {
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("readiness-writes").unwrap(),
+    );
+    let output = Command::new("sh")
+        // `XFSZ` is ignored, so that the write fails instead of the signal ending the process.
+        .args(["-c", "trap '' XFSZ; ulimit -f 1024; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "log_limit_child_entrypoint", "--nocapture"])
+        .env(CHILD_STORE, authority.path().unwrap())
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && shown.contains("child: write check failing"),
+        "{shown}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    authority.checked_cleanup().unwrap();
 }
 
 #[test]

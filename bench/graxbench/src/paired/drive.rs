@@ -1266,6 +1266,44 @@ pub(in crate::paired) mod tests {
     }
 
     #[test]
+    fn a_store_its_last_open_had_to_recover_is_not_clean() {
+        // redb has no log to replay.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let cell = cell(false);
+        let scratch = Scratch::new("reopened-clean");
+        let path = loaded(&scratch, &cell);
+        verify(&path, &cell.settings, &expected(&cell)).unwrap();
+        engine_log::reopened_clean(&path, 1).unwrap();
+        // The log read must be of the open in question, neither an earlier nor a later one.
+        for old_logs in [0, 2] {
+            let refused = engine_log::reopened_clean(&path, old_logs).unwrap_err();
+            assert!(refused.contains("not opened again"), "{refused}");
+        }
+
+        // Dropped where `load` closes. The limit of this check: until the store is opened again
+        // its log tells of no recovery, and only the count shows that there was no such open.
+        let path = scratch.0.join("dropped");
+        drop(fill(&path, &cell.settings, &cell.input).unwrap());
+        engine_log::reopened_clean(&path, 0).unwrap();
+        assert!(engine_log::reopened_clean(&path, 1).is_err());
+        // The next open has the log to replay.
+        verify(&path, &cell.settings, &expected(&cell)).unwrap();
+        let refused = engine_log::reopened_clean(&path, 1).unwrap_err();
+        assert!(refused.contains("not closed"), "{refused}");
+
+        // A log that is cut, or not there, tells nothing.
+        let log = path.join("LOG");
+        let whole = fs::read_to_string(&log).unwrap();
+        fs::write(&log, &whole[..whole.len() / 2]).unwrap();
+        let refused = engine_log::reopened_clean(&path, 1).unwrap_err();
+        assert!(refused.contains("not whole"), "{refused}");
+        fs::remove_file(&log).unwrap();
+        assert!(engine_log::reopened_clean(&path, 1).is_err());
+    }
+
+    #[test]
     fn what_the_open_flushes_of_the_base_is_held_apart() {
         // redb has no log to replay.
         if arm::ARM == "redb" {

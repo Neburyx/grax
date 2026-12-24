@@ -161,6 +161,26 @@ pub fn written(store: &Path, before: &Files, mark: u64) -> Result<(Written, Writ
     Ok((whole, later))
 }
 
+/// Refuses a store whose last open made a table from its write-ahead log: what the log held was
+/// not flushed when the store was closed before it. It reads that open's log and opens nothing.
+/// `old_logs` is how many logs of earlier opens the store must keep by now, so that a log read
+/// before the open in question is refused.
+pub fn reopened_clean(store: &Path, old_logs: usize) -> Result<(), String> {
+    let now = files(store).map_err(|error| format!("the engine's log: {error}"))?;
+    if !now.current || now.old != old_logs {
+        let found = now.old;
+        return Err(format!(
+            "the store was not opened again: it keeps {found} old logs, not {old_logs}"
+        ));
+    }
+    let log = fs::read(store.join("LOG")).map_err(|error| format!("the engine's log: {error}"))?;
+    let tables = tables(&String::from_utf8_lossy(&log))?;
+    if tables.iter().any(|table| table.origin == Origin::Recovery) {
+        return Err("the store was not closed: its last open flushed its write-ahead log".into());
+    }
+    Ok(())
+}
+
 /// The folder a file is named in.
 pub(super) fn folder(file: &Path) -> &Path {
     let parent = file

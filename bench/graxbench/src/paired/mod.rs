@@ -23,6 +23,7 @@ mod second;
 pub mod settings;
 
 pub use drive::{drive, exchange, expect, load, verify, Context, Expected};
+pub use engine_log::reopened_clean;
 #[cfg(test)]
 use gate::Cell;
 pub use gate::{authorise, covered, filter_state, Mode, Run};

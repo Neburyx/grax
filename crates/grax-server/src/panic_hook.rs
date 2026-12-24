@@ -3,25 +3,26 @@
 //! Rust invokes the process panic hook before a surrounding `catch_unwind` can sanitize the
 //! terminal error. The server therefore marks only the synchronous read/writer execution bodies
 //! that it catches, suppresses the prior hook for panics in those bodies, and stashes the panic's
-//! code location for the existing bounded query-log event. The storage index scheduler's thread is
-//! not the server's to guard, so the hook knows it by its name and reports its panics without their
-//! message. Unrelated panics continue to the hook that was installed before the first successful
-//! service start.
+//! code location for the existing bounded query-log event. Outside those bodies, a panic on a
+//! thread of Grax's own, known by its `grax-` name or by a [`GraxThreadScope`], is reported without
+//! its message. Unrelated panics continue to the hook that was installed before the first
+//! installation of this one.
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
+use std::marker::PhantomData;
 use std::sync::Once;
 
 use grax_storage::EngineIdentity;
 
 use crate::host::printable_location;
 
-/// The name storage gives its index scheduler's thread. A panic there can carry internal text and
-/// nothing of the server's catches its unwind, so it is recognised by this name.
-const SCHEDULER_THREAD: &str = "grax-index-scheduler";
+/// Thread names that start with this are Grax's own. Reserved.
+const THREAD_PREFIX: &str = "grax-";
 
 thread_local! {
     static GUARD_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static SCOPE_DEPTH: Cell<usize> = const { Cell::new(0) };
     static STASHED_LOCATION: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -45,6 +46,29 @@ impl Drop for ExecutionUnitPanicGuard {
     }
 }
 
+/// Marks the current thread as Grax's for as long as it lives, whatever it is named. Marks nest,
+/// and one stays on the thread that made it.
+pub(crate) struct GraxThreadScope(PhantomData<*const ()>);
+
+impl GraxThreadScope {
+    pub(crate) fn new() -> Self {
+        let _ = SCOPE_DEPTH.try_with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self(PhantomData)
+    }
+}
+
+impl Drop for GraxThreadScope {
+    fn drop(&mut self) {
+        let _ = SCOPE_DEPTH.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn marked() -> bool {
+    SCOPE_DEPTH
+        .try_with(|depth| depth.get() > 0)
+        .unwrap_or(false)
+}
+
 /// Whether the current thread is inside at least one guarded execution unit.
 pub(crate) fn guarded() -> bool {
     GUARD_DEPTH
@@ -57,17 +81,19 @@ pub(crate) fn guarded() -> bool {
 /// The host entry installs it before its first step. A process that needs its own hook must install
 /// it before that and before the first successful `ExecutionService::start`; replacing the process
 /// hook while server execution is active is unsupported. Guarded panics never call the prior hook or
-/// perform I/O here. A panic on the index scheduler's thread, of whichever database in the process,
-/// does not call it either: one line with the thread and the code location goes to standard error.
+/// perform I/O here. Another panic on a thread whose name starts with `grax-` (reserved), or on a
+/// thread marked by a [`GraxThreadScope`], does not call it either: one line with the thread and
+/// the code location goes to standard error. A runtime the caller builds is the caller's.
 pub(crate) fn install_sanitizing_panic_hook() {
     INSTALL_HOOK.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if guarded() {
-                let location = info
-                    .location()
+            let location = || {
+                info.location()
                     .map(|location| format!("{}:{}", location.file(), location.line()))
-                    .unwrap_or_else(|| "<unknown>".to_owned());
+            };
+            if guarded() {
+                let location = location().unwrap_or_else(|| "<unknown>".to_owned());
                 let _ = STASHED_LOCATION.try_with(|stashed| {
                     if let Ok(mut stashed) = stashed.try_borrow_mut() {
                         *stashed = Some(location);
@@ -75,17 +101,19 @@ pub(crate) fn install_sanitizing_panic_hook() {
                 });
                 return;
             }
-            if std::thread::current().name() == Some(SCHEDULER_THREAD) {
-                let location = info
-                    .location()
-                    .map(|location| format!("{}:{}", location.file(), location.line()))
-                    .unwrap_or_default();
+            let current = std::thread::current();
+            // An embedder's thread name is never printed.
+            let own = current
+                .name()
+                .filter(|name| name.starts_with(THREAD_PREFIX));
+            if own.is_some() || marked() {
                 // A failed write is let go: the hook must not panic.
                 let _ = writeln!(
                     std::io::stderr(),
-                    "engine_identity={} event=thread_panicked thread={SCHEDULER_THREAD} location={}",
+                    "engine_identity={} event=thread_panicked thread={} location={}",
                     EngineIdentity::of_this_build().persisted_name(),
-                    printable_location(&location)
+                    own.unwrap_or("host"),
+                    printable_location(&location().unwrap_or_default())
                 );
                 return;
             }
@@ -105,4 +133,166 @@ pub(crate) fn take_stashed_location() -> Option<String> {
         })
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    use std::panic::{self, catch_unwind};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "GRAX_TEST_PANIC_CHILD";
+    /// A panic message that must reach no output.
+    pub(crate) const MARKER: &str = "SECRET_THREAD_PAYLOAD";
+    const BOUND: Duration = Duration::from_secs(10);
+
+    /// Run `body` in a bounded child of this test binary, the panic hook being the process's.
+    /// `test` is the calling test's full name. The parent gets the lines the hook wrote.
+    pub(crate) fn in_child(test: &str, body: fn()) -> Option<Vec<String>> {
+        if std::env::var_os(CHILD).is_some() {
+            body();
+            return None;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("RUST_BACKTRACE", "0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bound = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= bound {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{out}{err}");
+        assert!(out.contains("1 passed"), "the test did not run: {out}");
+        assert!(!out.contains(MARKER) && !err.contains(MARKER), "{out}{err}");
+        Some(err.lines().map(str::to_owned).collect())
+    }
+
+    /// The hook wrote exactly one line, for `thread`, at a place in `file`.
+    pub(crate) fn assert_one_line(lines: &[String], thread: &str, file: &str) {
+        let start = format!(
+            "engine_identity=rocksdb event=thread_panicked thread={thread} location={file}:"
+        );
+        assert!(
+            lines.len() == 1 && lines[0].starts_with(&start),
+            "{lines:?}"
+        );
+    }
+
+    static EARLIER: AtomicUsize = AtomicUsize::new(0);
+
+    /// Put a counting hook in place, and the server's over it.
+    pub(crate) fn install_over_counter() {
+        panic::set_hook(Box::new(|_| {
+            EARLIER.fetch_add(1, Ordering::SeqCst);
+        }));
+        install_sanitizing_panic_hook();
+    }
+
+    /// How often the earlier hook was reached.
+    pub(crate) fn earlier_calls() -> usize {
+        EARLIER.load(Ordering::SeqCst)
+    }
+
+    /// Run `work` on a thread of that name, and wait until the thread has let go of everything.
+    pub(crate) fn on_thread(name: Option<&str>, work: fn()) {
+        let (held, ended) = mpsc::channel::<()>();
+        let builder = std::thread::Builder::new();
+        let builder = match name {
+            Some(name) => builder.name(name.to_owned()),
+            None => builder,
+        };
+        builder
+            .spawn(move || {
+                let _held = held;
+                work();
+            })
+            .unwrap();
+        assert_eq!(
+            ended.recv_timeout(BOUND),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    fn fail() {
+        panic!("{MARKER}");
+    }
+
+    fn grax_and_other_threads() {
+        install_over_counter();
+        on_thread(Some("grax-example"), fail);
+        assert_eq!(earlier_calls(), 0);
+        on_thread(None, fail);
+        on_thread(Some("worker"), fail);
+        assert_eq!(earlier_calls(), 2);
+    }
+
+    #[test]
+    fn a_panic_on_a_grax_thread_writes_one_line_and_calls_no_earlier_hook() {
+        if let Some(lines) = in_child(
+            "panic_hook::tests::a_panic_on_a_grax_thread_writes_one_line_and_calls_no_earlier_hook",
+            grax_and_other_threads,
+        ) {
+            assert_one_line(&lines, "grax-example", "panic_hook.rs");
+        }
+    }
+
+    fn marked_twice() {
+        install_over_counter();
+        on_thread(Some("worker"), || {
+            let outer = GraxThreadScope::new();
+            drop(GraxThreadScope::new());
+            // The inner mark is gone and the outer one holds.
+            assert!(catch_unwind(fail).is_err());
+            assert_eq!(earlier_calls(), 0);
+            drop(outer);
+            assert!(catch_unwind(fail).is_err());
+        });
+        assert_eq!(earlier_calls(), 1);
+    }
+
+    #[test]
+    fn a_marked_thread_is_covered_only_while_marked() {
+        if let Some(lines) = in_child(
+            "panic_hook::tests::a_marked_thread_is_covered_only_while_marked",
+            marked_twice,
+        ) {
+            assert_one_line(&lines, "host", "panic_hook.rs");
+        }
+    }
+
+    fn guarded_on_a_grax_thread() {
+        install_over_counter();
+        on_thread(Some("grax-example"), || {
+            let _guard = ExecutionUnitPanicGuard::new();
+            assert!(catch_unwind(fail).is_err());
+            assert!(take_stashed_location().is_some());
+        });
+        assert_eq!(earlier_calls(), 0);
+    }
+
+    #[test]
+    fn a_guarded_panic_stays_silent_on_a_grax_thread() {
+        if let Some(lines) = in_child(
+            "panic_hook::tests::a_guarded_panic_stays_silent_on_a_grax_thread",
+            guarded_on_a_grax_thread,
+        ) {
+            assert_eq!(lines, Vec::<String>::new());
+        }
+    }
 }

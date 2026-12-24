@@ -31,6 +31,7 @@
 //! the final clone shuts it down and joins it without an async runtime.
 
 mod health;
+mod maintenance;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;

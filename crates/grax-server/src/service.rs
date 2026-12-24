@@ -18,9 +18,9 @@
 //! deferred: the slow-client policy (Slice 15) and transport (Slices 14/19).
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use grax::log::{BoundedLogController, BoundedLogJoinError, BoundedLogStartError, LogConfig};
 use grax::Database;
@@ -36,7 +36,9 @@ use grax_storage::{IndexState, JobKind, StorageError};
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
 use crate::host_log::{HostLog, HostedLogs};
-use crate::hosted::{DurableWork, HostedOptions, Release};
+use crate::hosted::{
+    DurableWork, HostedOptions, LateCloseStatus, LateCloser, ReaderDrain, Release,
+};
 use crate::lifecycle::{
     AdmissionError, Lifecycle, LifecycleState, ShutdownActionError, ShutdownActions,
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
@@ -539,6 +541,8 @@ pub struct ExecutionService {
     _log_controller: Arc<Mutex<BoundedLogController>>,
     /// For a hosted service, what closes that controller and the host's log at shutdown.
     hosted_logs: Option<Arc<HostedLogs>>,
+    /// The directory a hosted service's backups go under, once its host has given one.
+    backup_root: OnceLock<PathBuf>,
     /// The service's one explicit shutdown owner (Phase 5 Slice 20.2-S3a): the S2 coordinator that
     /// drives the real, now-complete nine-step D7 shutdown (Phase 5 Slice 20.2-S3s) — every action slot
     /// has landed, live or deliberately permanent-no-op. [`ExecutionService::shutdown`] (Phase 5 Slice
@@ -696,7 +700,13 @@ impl ExecutionService {
         hosted: Option<HostedOptions>,
         hosted_logs: Option<Arc<HostedLogs>>,
     ) -> ShutdownCoordinator {
-        let reader_drain = hosted.map(|options| options.deadlines.reader_drain);
+        let drain = hosted.map(|options| {
+            Arc::new(ReaderDrain::new(
+                lifecycle.clone(),
+                options.deadlines.reader_drain,
+            ))
+        });
+        let reader_drain = drain.clone();
         // A hosted service keeps track of what must finish before anything is closed; its steps
         // run whatever an earlier step left unfinished.
         let durable = write_record.clone().map(|record| {
@@ -719,6 +729,15 @@ impl ExecutionService {
                 options.close_limits,
             ))
         });
+        let late_close = durable
+            .clone()
+            .zip(drain)
+            .zip(hosted_logs.clone())
+            .zip(release.clone())
+            .zip(write_record.clone())
+            .map(|((((durable, drain), logs), release), record)| {
+                Arc::new(LateCloser::new(durable, drain, logs, release, record))
+            });
         let close = release.clone();
         let close_logs = hosted_logs.clone();
         let scheduler_db = durable.is_none().then_some(scheduler_db);
@@ -726,8 +745,6 @@ impl ExecutionService {
         let close_admission_record = write_record.clone();
         let finish_commits_lifecycle = lifecycle.clone();
         let drain_readers_lifecycle = lifecycle.clone();
-        #[cfg(test)]
-        let deadline_lifecycle = lifecycle.clone();
         let shutdown_actions = ShutdownActions::new(
             Box::new(move || match listener_control.signal_stop() {
                 Ok(SignalStopOutcome::Signalled | SignalStopOutcome::AlreadyStopped) => Ok(()),
@@ -778,20 +795,11 @@ impl ExecutionService {
                 if let Some(durable) = &readers {
                     let _ = durable.join_scheduler();
                 }
-                let Some(limit) = reader_drain else {
+                let Some(drain) = &reader_drain else {
                     drain_readers_lifecycle.wait_for_class_drained(WorkClass::Reader);
                     return Ok(());
                 };
-                #[cfg(test)]
-                deadline_lifecycle
-                    .emit_event(crate::lifecycle::TestEvent::ReaderDrainBounded(limit));
-                let deadline = Instant::now() + limit;
-                if drain_readers_lifecycle.wait_for_class_drained_until(WorkClass::Reader, deadline)
-                {
-                    Ok(())
-                } else {
-                    Err(ShutdownActionError::timed_out())
-                }
+                drain.run()
             }), // DrainReaders
             // JoinWriter (Phase 5 Slice 20.2-S3p): explicitly close the dedicated writer-lane clone's
             // submission sender and join its real `grax-writer` OS thread. `writer_lane` is a cheap
@@ -865,6 +873,9 @@ impl ExecutionService {
         }
         if let Some(logs) = hosted_logs {
             coordinator.track_logs(logs);
+        }
+        if let Some(late_close) = late_close {
+            coordinator.track_late_close(late_close);
         }
         coordinator
     }
@@ -1035,13 +1046,14 @@ impl ExecutionService {
             writer,
             _log_controller: log_controller,
             hosted_logs,
+            backup_root: OnceLock::new(),
             shutdown_coordinator,
             lifecycle,
             listener_control,
             hosted,
         });
-        // The process-global hook chains the host hook that existed before the first successful
-        // server start. `Once` inside the installer makes subsequent successful starts no-ops.
+        // The process-global hook chains the one installed before it, and redacts a panic on a
+        // thread named `grax-` something. `Once` makes later installations no-ops.
         install_sanitizing_panic_hook();
         Ok(service)
     }
@@ -1060,11 +1072,11 @@ impl ExecutionService {
     /// Consumes `db` by value (ruling #5 — the service owns it). A caller that needs to keep
     /// observing the database after starting passes a `db.clone()`.
     ///
-    /// The first successful start installs the process panic hook, if nothing has yet. Once it is
-    /// installed, a panic on an index scheduler's thread, of any database in the process, does not
-    /// reach a panic hook the embedding program installed earlier: only its thread and source
-    /// location are written to standard error. Such a panic before the installation still reaches
-    /// that hook.
+    /// The first successful start installs the process panic hook, if nothing has yet. Once the hook
+    /// is installed, a panic on a thread whose name starts with `grax-` (reserved for Grax) writes
+    /// only the thread and the code location to standard error and does not reach a panic hook the
+    /// embedding program installed earlier. Other threads are unaffected, and a runtime you build is
+    /// yours. Such a panic before the installation still reaches that hook.
     ///
     /// # Errors
     /// - `Error::Core(CoreError::AlreadyServing)` (code `AlreadyServing`) if a service is already
@@ -1542,7 +1554,8 @@ impl ExecutionService {
     ///
     /// `None` before the release step, after a release, after a close that panicked and for an
     /// embedded service. `None` also when the durable work was unfinished: nothing was taken from
-    /// the service then, and only dropping the service lets go of the database.
+    /// the service then. [`ExecutionService::close_after_settlement`] closes it once the work is
+    /// finished, and may keep a handle to be taken here.
     pub fn take_retained_database(&self) -> Option<crate::RetainedDatabase> {
         self.shutdown_coordinator.take_retained()
     }
@@ -1551,6 +1564,9 @@ impl ExecutionService {
     /// service's own, each within [`ShutdownDeadlines::log_join`](crate::ShutdownDeadlines), and
     /// [`ShutdownReport::log_outcomes`](crate::ShutdownReport::log_outcomes) reports both.
     ///
+    /// Where the durable work is unfinished at shutdown, the log stays open until
+    /// [`ExecutionService::close_after_settlement`] closes it.
+    ///
     /// Gives the log back, untouched, if the service already has one, if its shutdown has begun,
     /// or if it was started with [`ExecutionService::start`], whose shutdown closes no host log.
     pub fn adopt_host_log(&self, log: HostLog) -> Result<(), HostLog> {
@@ -1558,6 +1574,24 @@ impl ExecutionService {
             Some(logs) => logs.adopt(log, || self.shutdown_coordinator.has_begun()),
             None => Err(log),
         }
+    }
+
+    /// Give a hosted service the directory its backups go under. The service takes the path as
+    /// given: the caller has checked it, as the server's own configuration does. The service takes no
+    /// backups yet; it only keeps the path.
+    ///
+    /// Gives the path back if the service already has one, or if it was started with
+    /// [`ExecutionService::start`].
+    pub fn adopt_backup_root(&self, root: PathBuf) -> Result<(), PathBuf> {
+        if self.hosted_logs.is_none() {
+            return Err(root);
+        }
+        self.backup_root.set(root)
+    }
+
+    /// The directory given to [`ExecutionService::adopt_backup_root`], if any.
+    pub fn backup_root(&self) -> Option<&Path> {
+        self.backup_root.get().map(PathBuf::as_path)
     }
 
     /// Finish what a hosted shutdown could not: seal admission, drain commits, and join the
@@ -1569,6 +1603,18 @@ impl ExecutionService {
     /// [`ExecutionService::start`]. It changes no report, closes no log and releases nothing.
     pub fn finish_durable_work(&self) -> bool {
         self.shutdown_coordinator.finish_durable_work()
+    }
+
+    /// Close what a hosted shutdown left open because its durable work was unfinished. It first
+    /// finishes that work, as [`ExecutionService::finish_durable_work`] does; until all of it is
+    /// done nothing is closed. It then waits for readers, if the shutdown never began to, closes
+    /// the logs and last the database. This happens once: every later caller gets the same record,
+    /// and the shutdown report does not change.
+    ///
+    /// It blocks, without a bound while accepted writes, the scheduler or the writer are
+    /// unfinished, so call it off the async runtime. It writes nothing itself.
+    pub fn close_after_settlement(&self) -> LateCloseStatus {
+        self.shutdown_coordinator.close_after_settlement()
     }
 
     /// Run or join this service's one shutdown operation (Phase 5 Slice 20.2-S3b). This synchronous

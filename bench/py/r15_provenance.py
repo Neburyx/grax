@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Collect the bounded, fail-closed common provenance identity for an R15 run."""
+"""Collect the bounded, fail-closed common provenance identity for an R15 run.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 from __future__ import annotations
 

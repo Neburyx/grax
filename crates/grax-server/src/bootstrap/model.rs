@@ -200,9 +200,10 @@ impl BootstrapShutdownLayer {
 }
 
 /// Optional `storage` values selected from a schema-v1 file.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct BootstrapStorageLayer {
     close_time_limit_ms: Option<u64>,
+    backup_root: Option<PathBuf>,
 }
 
 impl BootstrapStorageLayer {
@@ -215,6 +216,26 @@ impl BootstrapStorageLayer {
     /// The selected database close time limit in milliseconds, if supplied.
     pub fn close_time_limit_ms(&self) -> Option<u64> {
         self.close_time_limit_ms
+    }
+
+    /// The same section with a selected directory that backups are written under.
+    pub fn with_backup_root(mut self, value: Option<PathBuf>) -> Self {
+        self.backup_root = value;
+        self
+    }
+
+    /// The selected backup root as written, if supplied.
+    pub fn backup_root(&self) -> Option<&Path> {
+        self.backup_root.as_deref()
+    }
+}
+
+impl fmt::Debug for BootstrapStorageLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrapStorageLayer")
+            .field("close_time_limit_ms", &self.close_time_limit_ms)
+            .field("backup_root", &RedactedPresence(self.backup_root.is_some()))
+            .finish()
     }
 }
 
@@ -346,6 +367,8 @@ pub(crate) struct BootstrapConfig {
     pub(super) listen: SocketAddr,
     pub(super) grpc_listen: SocketAddr,
     pub(super) close_time_limit: Duration,
+    /// As configured until validation, which replaces it with its resolved form.
+    pub(super) backup_root: Option<PathBuf>,
     pub(super) logging: BootstrapLogging,
     pub(super) default_query_deadline: Duration,
     pub(super) max_query_deadline: Duration,
@@ -372,6 +395,7 @@ impl BootstrapConfig {
             max_query_deadline,
             shutdown: super::defaults::DEFAULT_SHUTDOWN_LIMITS,
             close_time_limit: super::defaults::DEFAULT_CLOSE_TIME_LIMIT,
+            backup_root: None,
         }
     }
 

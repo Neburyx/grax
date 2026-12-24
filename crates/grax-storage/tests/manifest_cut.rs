@@ -539,8 +539,8 @@ impl Protection {
 /// How the baseline and the tail of a recovered store came to be.
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
-    /// Both sessions closed.
-    Closed,
+    /// Both sessions ended by dropping the handle, with no close.
+    Dropped,
     /// The tail's process killed.
     KilledTail,
     /// The baseline built over one earlier reopen.
@@ -696,7 +696,7 @@ fn assert_recovered_store_cuts(shape: Shape) {
 
 #[test]
 fn a_cut_manifest_of_a_recovered_store_is_refused_or_complete() {
-    assert_recovered_store_cuts(Shape::Closed);
+    assert_recovered_store_cuts(Shape::Dropped);
 }
 
 #[test]
@@ -729,7 +729,7 @@ fn assert_the_log_holds_the_tail(store: &Path) {
 
 #[test]
 fn a_store_whose_only_log_is_missing_is_refused() {
-    for shape in [Shape::Closed, Shape::KilledTail] {
+    for shape in [Shape::Dropped, Shape::KilledTail] {
         // The control: without log tracking the store opens, and the tail is gone without an error.
         let control = tailed(shape, Protection::Untracked);
         let store = control.scratch.join("store");
@@ -793,7 +793,7 @@ fn the_backup_of_an_open_store_opens_complete_and_its_cuts_lose_nothing() {
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn a_copy_of_a_closed_store_answers_every_cut_as_its_source_does() {
-    let built = recovered(Shape::Closed, Protection::Full);
+    let built = recovered(Shape::Dropped, Protection::Full);
     let (store, copy) = (built.scratch.join("store"), built.scratch.join("copy"));
     grax_storage::copy_database(&store, &copy).unwrap();
     assert_eq!(contents(&copy), contents(&store));
@@ -814,7 +814,7 @@ fn a_copy_of_a_cut_store_carries_the_cut_with_it() {
         (Protection::Full, "open"),
         (Protection::Untracked, "open-untracked"),
     ] {
-        let built = recovered(Shape::Closed, protection);
+        let built = recovered(Shape::Dropped, protection);
         let store = built.scratch.join("store");
         let (before, _) = recovery_cuts(&store, &built.added);
         let (damaged, copy) = (built.scratch.join("damaged"), built.scratch.join("copy"));

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Atomically construct the canonical R15 isolation ledger from successful shell steps."""
+"""Atomically construct the canonical R15 isolation ledger from successful shell steps.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 import argparse
 import json

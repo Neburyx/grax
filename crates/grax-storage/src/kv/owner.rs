@@ -12,6 +12,8 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use grax_core::CancellationToken;
+
 use super::codec::LogicalValue;
 use super::family::CfId;
 use super::lifecycle::{DatabaseTarget, MaintenanceOutcome, MeasurementAvailability};
@@ -233,18 +235,23 @@ pub(crate) trait DatabaseOwner: Sized {
     fn latest_commit_failed_io(&self) -> bool;
     /// Refuses a write once a failure has said the store can no longer write.
     fn admit_write(&self) -> Result<(), StorageError>;
-    /// Runs maintenance, checking `limit` before each step and before each further pass: a run
-    /// whose limit has run out stops there, reports where, and never claims a fixed point.
-    /// Without a limit the run ends as a whole or fails. A completed run reports
-    /// `AlreadyAtFixedPoint` on the terms of [`DatabaseOwner::maintain`]; a stopped run never does.
-    fn maintain_until(&self, limit: Option<Instant>) -> Result<RunEnd, StorageError>;
+    /// Runs maintenance, checking `limit` and `cancel` before each step and before each further
+    /// pass: a run whose limit has run out, or whose token is cancelled, stops there, reports
+    /// where, and never claims a fixed point. With neither the run ends as a whole or fails. A
+    /// completed run reports `AlreadyAtFixedPoint` on the terms of [`DatabaseOwner::maintain`]; a
+    /// stopped run never does.
+    fn maintain_until(
+        &self,
+        limit: Option<Instant>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<RunEnd, StorageError>;
     /// Runs maintenance with no limit and returns how it ended. `AlreadyAtFixedPoint` means the run's
     /// first pass left the table files as it found them; a run whose first pass changed them
     /// reports `WorkPerformed` even if a later pass found nothing more (at most eight passes). It
     /// is weaker than a proof that nothing was left to do, and a read of a measurement or of the commit sequence,
     /// or a snapshot opened and dropped, can leave one more round of work for the next run.
     fn maintain(&self) -> Result<MaintenanceOutcome, StorageError> {
-        match self.maintain_until(None)? {
+        match self.maintain_until(None, None)? {
             RunEnd::Completed(outcome) => Ok(outcome),
             RunEnd::Stopped(_) => Err(StorageError::Io(
                 "a maintenance run with no limit stopped".to_owned(),
@@ -293,6 +300,9 @@ pub(crate) trait DatabaseOwner: Sized {
     fn record_open(&self) -> Result<(), StorageError>;
     /// Syncs the write-ahead log to disk, so that every commit acknowledged so far is durable.
     fn sync_log(&self) -> Result<(), StorageError>;
+    /// Asks for one flush of every family that holds unflushed rows, as one atomic flush, without
+    /// waiting for it: [`wait_background`](Self::wait_background) does.
+    fn request_flush(&self) -> Result<(), StorageError>;
     /// Waits for the engine's outstanding flush and compaction jobs for at most `timeout_micros`,
     /// which is never zero. It starts no flush of its own.
     fn wait_background(&self, timeout_micros: u64) -> Result<(), WaitFailure>;

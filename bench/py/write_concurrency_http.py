@@ -1,5 +1,7 @@
 """Concurrent-writer measurement over Grax's HTTP transport (`grax-serve`'s `POST /query`).
 
+The output names no storage engine and is not for comparisons or published figures.
+
 Every incremental-write number published so far in this investigation
 (`imdb-incremental[-unwind].rs`) came from ONE thread
 issuing writes one at a time, in-process, with zero network latency between commits. Grax's write

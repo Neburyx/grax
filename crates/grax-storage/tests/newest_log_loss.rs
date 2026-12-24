@@ -1,13 +1,15 @@
-//! A known gap in today's behaviour, recorded so that a change to it is noticed. It is not a
-//! promise.
+//! What losing a write-ahead log costs, by how the store's life ended.
 //!
-//! A maintenance run that stops on its limit can leave two live write-ahead logs, and a clean close
-//! keeps both. If the newer one is then removed or emptied, the store opens with no error and
-//! without the commits that log held. Losing the older one is refused.
+//! A maintenance run that stops on its limit can leave two live logs. A clean close writes what is
+//! held in memory to the table files, so no commit is then only in a log: an emptied log loses
+//! nothing and a removed one is refused.
 //!
-//! If a clean close comes to write everything to the table files, nothing may be only in a log
-//! after it, and the outcomes below for a cleanly closed store change. After a crash commits can
-//! still be only in the logs, and the gap stays there.
+//! A process that ends without a close keeps both logs. If the newer one is then removed or
+//! emptied, the store opens with no error and without the commits that log held. That is a known
+//! gap, recorded so that a change to it is noticed; it is not a promise.
+
+#[cfg(unix)]
+mod commit_matrix;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,8 +17,8 @@ use std::{fs, io};
 
 use grax_core::{LabelId, NodeId, PropKeyId, PropMap, Value};
 use grax_storage::{
-    Database, FaultPlan, MaintenanceEnd, MaintenanceLimits, MaintenanceStage, MaintenanceStep,
-    StoppedAt, StorageError,
+    CloseCause, CloseStep, Database, FaultPlan, MaintenanceEnd, MaintenanceLimits,
+    MaintenanceStage, MaintenanceStep, StoppedAt, StorageError,
 };
 use grax_testkit::TemporaryDatabaseTarget;
 
@@ -141,50 +143,138 @@ fn assert_opens_with(path: &Path, nodes: &[NodeId], commits: usize) {
     db.close().unwrap();
 }
 
+/// The one log of a store, which a flush leaves behind.
+fn only_log(path: &Path) -> (String, Vec<u8>) {
+    let mut found = logs(path);
+    assert_eq!(found.len(), 1, "{:?}", names(&found));
+    found.remove(0)
+}
+
 #[test]
-fn known_gap_losing_the_newer_log_after_a_clean_close_drops_its_commits_without_an_error() {
-    let mut source = TemporaryDatabaseTarget::reserve("two-logs").unwrap();
+fn after_a_clean_close_an_emptied_log_loses_nothing_and_a_removed_one_is_refused() {
+    let mut source = TemporaryDatabaseTarget::reserve("two-logs-closed").unwrap();
     let plan = FaultPlan::new();
     let db = Database::create_with_fault_plan_for_test(source.path(), plan.clone()).unwrap();
     let nodes = write_two_logs(&db, source.path(), &plan);
     let open = logs(source.path());
     db.close().unwrap();
-    let closed = logs(source.path());
-    assert_eq!(closed, open, "a clean close leaves both logs as they were");
-    let [(older, older_bytes), (newer, newer_bytes)] = &closed[..] else {
-        panic!("two logs: {:?}", names(&closed));
-    };
+    let (log, _) = only_log(source.path());
+    assert!(
+        open.iter().all(|(name, _)| *name != log),
+        "the logs that held the commits are gone"
+    );
 
-    let (mut whole, path) = copy_of(source.path(), "two-logs-whole");
+    let (mut whole, path) = copy_of(source.path(), "closed-whole");
     assert_opens_with(&path, &nodes, ALL);
     whole.cleanup().unwrap();
 
-    let (mut removed, path) = copy_of(source.path(), "two-logs-newer-removed");
-    fs::remove_file(path.join(newer)).unwrap();
-    assert_eq!(logs(&path), [(older.clone(), older_bytes.clone())]);
-    assert_opens_with(&path, &nodes, OLDER);
-    removed.cleanup().unwrap();
-
-    let (mut emptied, path) = copy_of(source.path(), "two-logs-newer-emptied");
-    fs::File::create(path.join(newer)).unwrap();
-    assert_eq!(
-        logs(&path),
-        [
-            (older.clone(), older_bytes.clone()),
-            (newer.clone(), Vec::new())
-        ]
-    );
-    assert_opens_with(&path, &nodes, OLDER);
+    let (mut emptied, path) = copy_of(source.path(), "closed-log-emptied");
+    fs::File::create(path.join(&log)).unwrap();
+    assert_opens_with(&path, &nodes, ALL);
     emptied.cleanup().unwrap();
 
-    let (mut refused, path) = copy_of(source.path(), "two-logs-older-removed");
-    fs::remove_file(path.join(older)).unwrap();
-    assert_eq!(logs(&path), [(newer.clone(), newer_bytes.clone())]);
-    match Database::open(&path).err() {
+    let (mut removed, path) = copy_of(source.path(), "closed-log-removed");
+    fs::remove_file(path.join(&log)).unwrap();
+    assert!(logs(&path).is_empty());
+    assert_refused_as_corrupt(&path);
+    removed.cleanup().unwrap();
+
+    source.cleanup().unwrap();
+}
+
+fn assert_refused_as_corrupt(path: &Path) {
+    match Database::open(path).err() {
         Some(StorageError::Corrupt(_)) => {}
         other => panic!("expected a refused open, got {other:?}"),
     }
-    refused.cleanup().unwrap();
+}
 
+/// A close that stops at its flush step keeps both logs, and with them every commit.
+#[test]
+fn a_close_whose_time_runs_out_before_the_flush_keeps_every_commit() {
+    let mut source = TemporaryDatabaseTarget::reserve("two-logs-expired").unwrap();
+    let plan = FaultPlan::new();
+    let db = Database::create_with_fault_plan_for_test(source.path(), plan.clone()).unwrap();
+    let nodes = write_two_logs(&db, source.path(), &plan);
+    let open = logs(source.path());
+    plan.arm_close_expiry_before(CloseStep::FlushMemtables);
+    let error = db.close().expect_err("the limit is spent");
+    assert!(matches!(
+        error.cause(),
+        CloseCause::LimitSpent(CloseStep::FlushMemtables)
+    ));
+    drop(error.into_database());
+    assert_eq!(logs(source.path()), open);
+    assert_opens_with(source.path(), &nodes, ALL);
     source.cleanup().unwrap();
+}
+
+#[cfg(unix)]
+mod without_a_close {
+    use super::*;
+    use crate::commit_matrix::process::{assert_aborted, spawn_child, terminate_within, BOUND};
+    use grax_testkit::TemporaryCleanupAuthority;
+
+    const ENTRY: &str = "without_a_close::two_logs_child_entrypoint";
+
+    #[test]
+    fn two_logs_child_entrypoint() {
+        let Ok(_) = std::env::var("GRAX_CRASH_SCENARIO") else {
+            return;
+        };
+        let path = PathBuf::from(std::env::var("GRAX_CRASH_DB").expect("GRAX_CRASH_DB"));
+        let plan = FaultPlan::new();
+        let db = Database::create_with_fault_plan_for_test(&path, plan.clone()).unwrap();
+        write_two_logs(&db, &path, &plan);
+        std::process::abort();
+    }
+
+    #[test]
+    fn known_gap_losing_the_newer_log_after_an_abort_drops_its_commits_without_an_error() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("two-logs").unwrap());
+        let source = authority.path().unwrap();
+        let running = spawn_child(&authority, ENTRY, "abort");
+        let terminated = terminate_within(running, BOUND);
+        assert_aborted(terminated.status());
+        let _authority = terminated.into_authority();
+        // Ids are given out in order, so a second store names the nodes the child made.
+        let mut twin = TemporaryDatabaseTarget::reserve("two-logs-twin").unwrap();
+        let db = Database::create(twin.path()).unwrap();
+        let nodes: Vec<NodeId> = (0..ALL).map(|i| commit(&db, i)).collect();
+        drop(db);
+        twin.cleanup().unwrap();
+        let closed = logs(&source);
+        let [(older, older_bytes), (newer, newer_bytes)] = &closed[..] else {
+            panic!("two logs: {:?}", names(&closed));
+        };
+
+        let (mut whole, path) = copy_of(&source, "two-logs-whole");
+        assert_opens_with(&path, &nodes, ALL);
+        whole.cleanup().unwrap();
+
+        let (mut removed, path) = copy_of(&source, "two-logs-newer-removed");
+        fs::remove_file(path.join(newer)).unwrap();
+        assert_eq!(logs(&path), [(older.clone(), older_bytes.clone())]);
+        assert_opens_with(&path, &nodes, OLDER);
+        removed.cleanup().unwrap();
+
+        let (mut emptied, path) = copy_of(&source, "two-logs-newer-emptied");
+        fs::File::create(path.join(newer)).unwrap();
+        assert_eq!(
+            logs(&path),
+            [
+                (older.clone(), older_bytes.clone()),
+                (newer.clone(), Vec::new())
+            ]
+        );
+        assert_opens_with(&path, &nodes, OLDER);
+        emptied.cleanup().unwrap();
+
+        let (mut refused, path) = copy_of(&source, "two-logs-older-removed");
+        fs::remove_file(path.join(older)).unwrap();
+        assert_eq!(logs(&path), [(newer.clone(), newer_bytes.clone())]);
+        assert_refused_as_corrupt(&path);
+        refused.cleanup().unwrap();
+    }
 }

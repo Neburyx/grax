@@ -1,7 +1,10 @@
 //! The host entry and the `grax-server` binary: inputs, diagnostics and exit numbers.
 
+#[path = "support/stop.rs"]
+mod stop;
+
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,29 +16,37 @@ use grax_server::{
     ExitClass, HostInput,
 };
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use stop::StopAtListening;
+
+const CASE: &str = "GRAX_TEST_EXIT_CASE";
+const DIRECTORY: &str = "GRAX_TEST_EXIT_DIRECTORY";
 
 /// The keys in the order they are reported, each with a valid value. `config_version` has none: only
 /// a file sets it.
-const KEYS: [(&str, Option<&str>); 14] = [
+const KEYS: [(&str, Option<&str>); 15] = [
     ("config_version", None),
-    ("server.listen", Some("127.0.0.1:8001")),
+    // Needs IPv6 loopback. Not the value the other runs take, so its digest differs.
+    ("server.listen", Some("[::1]:0")),
     ("database.path", Some("other.db")),
     ("logging.filter", Some("debug")),
     ("logging.format", Some("json")),
     ("logging.destination", Some("stdout")),
     ("query.default_deadline_ms", Some("33")),
     ("query.max_deadline_ms", Some("400000")),
-    ("server.grpc_listen", Some("127.0.0.1:8002")),
+    // As `server.listen`: needs IPv6 loopback.
+    ("server.grpc_listen", Some("[::1]:0")),
     ("shutdown.reader_drain_ms", Some("101")),
     ("shutdown.transport_join_ms", Some("102")),
     ("shutdown.runtime_teardown_ms", Some("103")),
     ("shutdown.log_join_ms", Some("104")),
     ("storage.close_time_limit_ms", None),
+    ("storage.backup_root", None),
 ];
 
 struct Fixture {
     root: PathBuf,
-    cleanup: TemporaryCleanupAuthority,
+    /// Absent in a child, which borrows the directory of its parent.
+    cleanup: Option<TemporaryCleanupAuthority>,
 }
 
 impl Fixture {
@@ -51,15 +62,96 @@ impl Fixture {
         let root = cleanup.path().unwrap().parent().unwrap().join("fixture");
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
-        Self { root, cleanup }
+        Self {
+            root,
+            cleanup: Some(cleanup),
+        }
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        let Some(cleanup) = &mut self.cleanup else {
+            return;
+        };
         let _ = std::fs::remove_dir_all(&self.root);
-        let _ = self.cleanup.checked_cleanup();
+        let _ = cleanup.checked_cleanup();
     }
+}
+
+/// Which run of a test's loops this child is. Dropped at the end of the body, it checks that the
+/// loops made as many cases as the parent ran.
+struct Cases {
+    selected: usize,
+    seen: usize,
+    count: usize,
+}
+
+impl Cases {
+    /// Whether the run that comes next is this child's.
+    fn take(&mut self) -> bool {
+        let mine = self.seen == self.selected;
+        self.seen += 1;
+        mine
+    }
+}
+
+impl Drop for Cases {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_eq!(self.seen, self.count, "the cases the parent ran");
+        }
+    }
+}
+
+/// In a child, the fixture of its parent and the case it takes. The parent runs the `count`
+/// children one after another over one fixture, so that no process opens a database twice.
+fn in_children(test: &str, count: usize) -> Option<(Fixture, Cases)> {
+    if let Some(selected) = std::env::var_os(CASE) {
+        let selected = selected.to_str().unwrap().parse().unwrap();
+        assert!(selected < count, "no case {selected}");
+        let fixture = Fixture {
+            root: std::env::var_os(DIRECTORY).unwrap().into(),
+            cleanup: None,
+        };
+        let cases = Cases {
+            selected,
+            seen: 0,
+            count,
+        };
+        return Some((fixture, cases));
+    }
+    let fixture = Fixture::new();
+    let test_bound = Instant::now() + Duration::from_secs(150);
+    for case in 0..count {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CASE, case.to_string())
+            .env(DIRECTORY, &fixture.root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bound = test_bound.min(Instant::now() + Duration::from_secs(60));
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= bound {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child of case {case} did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "case {case}: {shown}");
+        assert!(shown.contains("1 passed"), "the test did not run: {shown}");
+        assert!(!shown.contains("secret_marker"), "case {case}: {shown}");
+    }
+    None
 }
 
 #[derive(Clone, Default)]
@@ -93,8 +185,19 @@ impl Outcome {
         self.error
             .lines()
             .map(|line| {
-                line.strip_prefix("engine_identity=rocksdb ")
-                    .unwrap_or_else(|| panic!("unprefixed line: {line}"))
+                // The required line carries the run's id, in either format.
+                if line.starts_with(r#"{"engine_identity":"rocksdb","run_id":""#) {
+                    if line.contains(r#""event":"listening""#) {
+                        return "event=listening in json";
+                    }
+                    assert!(line.ends_with(r#"","event":"identity"}"#), "{line}");
+                    return "event=identity";
+                }
+                let line = line
+                    .strip_prefix("engine_identity=rocksdb ")
+                    .unwrap_or_else(|| panic!("unprefixed line: {line}"));
+                line.strip_prefix("run_id=")
+                    .map_or(line, |line| &line[33..])
             })
             .collect()
     }
@@ -126,27 +229,52 @@ fn pairs(environment: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         .collect()
 }
 
+/// [`host_as_given`] on any free port, where the environment names no address.
 fn host(
+    arguments: Vec<OsString>,
+    mut environment: Vec<(OsString, OsString)>,
+    invocation_directory: Option<PathBuf>,
+) -> Outcome {
+    for name in ["GRAX_SERVER_LISTEN", "GRAX_SERVER_GRPC_LISTEN"] {
+        if !environment.iter().any(|(given, _)| given == name) {
+            environment.push((name.into(), "127.0.0.1:0".into()));
+        }
+    }
+    host_as_given(arguments, environment, invocation_directory)
+}
+
+fn host_as_given(
     arguments: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
     invocation_directory: Option<PathBuf>,
 ) -> Outcome {
     let output = Captured::default();
     let error = Captured::default();
+    let stop = grax_server::HostStop::new();
     let input = HostInput::new(
         arguments,
         environment,
         invocation_directory,
         Box::new(output.clone()),
-        Box::new(error.clone()),
-    );
+        Box::new(StopAtListening {
+            stream: error.clone(),
+            stop: stop.clone(),
+        }),
+    )
+    .with_stop(stop);
     // A run that does not return fails the test instead of hanging it.
     let (done, result) = std::sync::mpsc::channel();
     std::thread::spawn(move || done.send(run_host(input)));
     let run = result
         .recv_timeout(Duration::from_secs(60))
         .expect("the run did not end");
-    assert_eq!(output.text(), "", "nothing belongs on the output stream");
+    // Only a log on standard output puts anything there: the identity, said on both streams.
+    let shown = output.text();
+    let identity = |line: &str| {
+        let required = line.contains("event=identity") || line.contains("listening");
+        required && error.text().contains(line)
+    };
+    assert!(shown.lines().all(identity), "{shown}");
     Outcome {
         class: run.exit_class(),
         error: error.text(),
@@ -161,10 +289,28 @@ fn run(fixture: &Fixture, arguments: &[&str], environment: &[(&str, &str)]) -> O
     )
 }
 
+fn run_as_given(fixture: &Fixture, arguments: &[&str], environment: &[(&str, &str)]) -> Outcome {
+    host_as_given(
+        arguments.iter().map(OsString::from).collect(),
+        pairs(environment),
+        Some(fixture.root.clone()),
+    )
+}
+
+/// What [`host`] sets in the environment.
+const ANY_PORTS: [(&str, &str); 2] = [
+    ("server.listen", "127.0.0.1:0"),
+    ("server.grpc_listen", "127.0.0.1:0"),
+];
+
 /// The digest the resolver gives for these command-line pairs.
 fn digest_of(fixture: &Fixture, pairs: &[(&str, &str)]) -> String {
+    let any_ports = ANY_PORTS
+        .iter()
+        .filter(|(key, _)| !pairs.iter().any(|(given, _)| given == key));
     let pairs: Vec<_> = pairs
         .iter()
+        .chain(any_ports)
         .map(|(key, value)| BootstrapOverride::new(key, value))
         .collect();
     let context = BootstrapResolutionContext::InvocationDirectory(&fixture.root);
@@ -179,11 +325,25 @@ fn summary(digest: &str) -> String {
     format!("event=configuration schema=1 digest={digest}")
 }
 
+/// The lines of a served run without what serving it and shutting it down say.
+fn startup_and_close(outcome: &Outcome) -> Vec<&str> {
+    let mut lines = outcome.lines();
+    let serving = [
+        "event=listening ",
+        "event=shutdown_step ",
+        "event=listener ",
+    ];
+    let all = lines.len();
+    lines.retain(|line| !serving.iter().any(|said| line.starts_with(said)));
+    assert_eq!(all - lines.len(), 13, "{}", outcome.error);
+    lines
+}
+
 const CLOSED: &str = "event=database_close status=released";
 
 /// The last two lines of a clean run: the digest, then the release.
 fn assert_ends_clean(outcome: &Outcome, digest: &str, context: &str) {
-    let lines = outcome.lines();
+    let lines = startup_and_close(outcome);
     assert_eq!(
         lines[lines.len() - 2..],
         [summary(digest).as_str(), CLOSED],
@@ -217,15 +377,19 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
     let outcome = run(&fixture, &[], &[]);
     let digest = digest_of(&fixture, &[]);
 
-    let mut expected = vec!["event=starting".to_owned(), "database=created".to_owned()];
-    expected.extend(
-        KEYS.iter()
-            .map(|(key, _)| format!("event=setting key={key} source=default")),
-    );
+    let start = ["event=starting", "event=identity", "database=created"];
+    let mut expected: Vec<_> = start.map(str::to_owned).into();
+    expected.extend(KEYS.iter().map(|(key, _)| {
+        let source = match *key {
+            "server.listen" | "server.grpc_listen" => "environment",
+            _ => "default",
+        };
+        format!("event=setting key={key} source={source}")
+    }));
     expected.push(summary(&digest));
     expected.push(CLOSED.to_owned());
     assert_eq!(outcome.class, ExitClass::Clean);
-    assert_eq!(outcome.lines(), expected);
+    assert_eq!(startup_and_close(&outcome), expected);
     // The unselected file and the database, and nothing else.
     assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 2);
     assert!(fixture.root.join("grax.db").is_dir());
@@ -237,9 +401,15 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
 
 #[test]
 fn each_environment_name_sets_its_own_key() {
-    let fixture = Fixture::new();
+    let Some((fixture, mut cases)) = in_children("each_environment_name_sets_its_own_key", 12)
+    else {
+        return;
+    };
     for (key, value) in KEYS {
         let Some(value) = value else { continue };
+        if !cases.take() {
+            continue;
+        }
         // Every variable is the key in capitals with the dot as an underscore.
         let variable = format!("GRAX_{}", key.to_ascii_uppercase().replace('.', "_"));
         let outcome = run(&fixture, &[], &[(&variable, value)]);
@@ -248,7 +418,7 @@ fn each_environment_name_sets_its_own_key() {
         assert_ne!(digest, digest_of(&fixture, &[]), "{key}: a default value");
         assert_ends_clean(&outcome, &digest, key);
         for (other, _) in KEYS {
-            let source = if other == key {
+            let source = if other == key || ANY_PORTS.iter().any(|(port, _)| *port == other) {
                 "environment"
             } else {
                 "default"
@@ -263,10 +433,10 @@ fn file_environment_and_command_line_each_win_their_key() {
     let fixture = Fixture::new();
     std::fs::write(
         fixture.root.join("grax.toml"),
-        "config_version = 1\n[server]\nlisten = \"127.0.0.1:8001\"\n[logging]\nformat = \"json\"\n[shutdown]\nlog_join_ms = 10\n[storage]\nclose_time_limit_ms = 1000\n",
+        "config_version = 1\n[server]\nlisten = \"127.0.0.1:0\"\n[logging]\nformat = \"json\"\n[shutdown]\nlog_join_ms = 10\n[storage]\nclose_time_limit_ms = 1000\n",
     )
     .unwrap();
-    let outcome = run(
+    let outcome = run_as_given(
         &fixture,
         &[
             "--set",
@@ -417,13 +587,13 @@ fn input_that_is_not_text_is_refused_only_where_the_host_reads_it() {
 #[test]
 fn a_bad_file_or_resolved_value_is_refused_by_name() {
     let fixture = Fixture::new();
-    run(&fixture, &["--config", "secret_marker"], &[])
+    run_as_given(&fixture, &["--config", "secret_marker"], &[])
         .assert_refused("detail=configuration_file error=NotFound");
     let kind = std::fs::read_to_string(&fixture.root).unwrap_err().kind();
-    run(&fixture, &["--config", "."], &[])
+    run_as_given(&fixture, &["--config", "."], &[])
         .assert_refused(&format!("detail=configuration_file error={kind:?}"));
     std::fs::write(fixture.root.join("binary"), b"secret_marker\xff").unwrap();
-    run(&fixture, &["--config", "binary"], &[])
+    run_as_given(&fixture, &["--config", "binary"], &[])
         .assert_refused("detail=configuration_file error=InvalidData");
 
     for (body, failure) in [
@@ -457,10 +627,50 @@ fn a_bad_file_or_resolved_value_is_refused_by_name() {
             format!("config_version = 1\n{body}\n"),
         )
         .unwrap();
-        run(&fixture, &["--config", "grax.toml"], &[]).assert_refused(failure);
+        run_as_given(&fixture, &["--config", "grax.toml"], &[]).assert_refused(failure);
     }
     run(&fixture, &["--set", "logging.filter=secret_marker["], &[])
         .assert_refused("detail=logging error=InvalidFilter");
+}
+
+#[test]
+fn a_bad_backup_root_refuses_the_start_before_the_database() {
+    let Some((fixture, mut cases)) =
+        in_children("a_bad_backup_root_refuses_the_start_before_the_database", 2)
+    else {
+        return;
+    };
+    let configure = |root: &str| {
+        std::fs::write(
+            fixture.root.join("grax.toml"),
+            format!(
+                "config_version = 1\n[database]\npath = \"db\"\n[storage]\nbackup_root = \"{root}\"\n"
+            ),
+        )
+        .unwrap();
+        run(&fixture, &["--config", "grax.toml"], &[])
+    };
+
+    if cases.take() {
+        configure("secret_marker").assert_refused(
+            "detail=configuration_file error=SemanticValidation key=storage.backup_root",
+        );
+        assert!(
+            !fixture.root.join("db").exists(),
+            "the database was created"
+        );
+    }
+    if cases.take() {
+        std::fs::create_dir(fixture.root.join("secret_marker")).unwrap();
+        let accepted = configure("secret_marker");
+        assert_eq!(accepted.class, ExitClass::Clean, "{}", accepted.error);
+        assert_eq!(accepted.source_of("storage.backup_root"), "file");
+        assert!(
+            !accepted.error.contains("secret_marker"),
+            "{}",
+            accepted.error
+        );
+    }
 }
 
 #[test]
@@ -468,7 +678,7 @@ fn accepted_values_never_appear() {
     let fixture = Fixture::new();
     std::fs::write(
         fixture.root.join("selected_marker.toml"),
-        "config_version = 1\n[database]\npath = \"file_marker.db\"\n[server]\ngrpc_listen = \"127.0.0.1:61001\"\n[storage]\nclose_time_limit_ms = 1618033\n",
+        "config_version = 1\n[database]\npath = \"file_marker.db\"\n[server]\ngrpc_listen = \"127.0.0.1:0\"\n[storage]\nclose_time_limit_ms = 1618033\n",
     )
     .unwrap();
     let outcome = run(
@@ -481,7 +691,7 @@ fn accepted_values_never_appear() {
         ],
         &[
             ("GRAX_LOGGING_FILTER", "secret_marker=debug"),
-            ("GRAX_SERVER_LISTEN", "127.0.0.1:61000"),
+            ("GRAX_SERVER_LISTEN", "127.0.0.1:0"),
         ],
     );
     assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
@@ -495,8 +705,6 @@ fn accepted_values_never_appear() {
     let shown = outcome.error.replace(digest, "");
     for supplied in [
         "marker",
-        "61000",
-        "61001",
         "2718281",
         "2718.281",
         "1618033",
@@ -509,30 +717,44 @@ fn accepted_values_never_appear() {
 
 #[test]
 fn relative_paths_are_taken_from_the_captured_directory_and_the_selected_file() {
-    let fixture = Fixture::new();
-    let config = fixture.root.join("conf");
-    std::fs::create_dir_all(config.join("data")).unwrap();
-    std::fs::write(
-        config.join("grax.toml"),
-        "config_version = 1\n[database]\npath = \"data/db\"\n",
-    )
-    .unwrap();
-    let arguments = ["--config", "conf/grax.toml"];
-    let outcome = run(&fixture, &arguments, &[]);
-    assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
+    let Some((fixture, mut cases)) = in_children(
+        "relative_paths_are_taken_from_the_captured_directory_and_the_selected_file",
+        2,
+    ) else {
+        return;
+    };
+    if cases.take() {
+        let config = fixture.root.join("conf");
+        std::fs::create_dir_all(config.join("data")).unwrap();
+        std::fs::write(
+            config.join("grax.toml"),
+            "config_version = 1\n[database]\npath = \"data/db\"\n",
+        )
+        .unwrap();
+        let arguments = ["--config", "conf/grax.toml"];
+        let outcome = run(&fixture, &arguments, &[]);
+        assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
 
-    // The same database path is not taken from the invocation directory.
-    std::fs::rename(config.join("data"), fixture.root.join("data")).unwrap();
-    run(&fixture, &arguments, &[]).assert_refused("detail=database_path error=InvalidParent");
+        // The same database path is not taken from the invocation directory.
+        std::fs::rename(config.join("data"), fixture.root.join("data")).unwrap();
+        run(&fixture, &arguments, &[]).assert_refused("detail=database_path error=InvalidParent");
+    }
 
     // With no file selected it is.
-    let outcome = run(&fixture, &["--set", "database.path=data/db"], &[]);
-    assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
+    if cases.take() {
+        let outcome = run(&fixture, &["--set", "database.path=data/db"], &[]);
+        assert_eq!(outcome.class, ExitClass::Clean, "{}", outcome.error);
+    }
 }
 
 #[test]
 fn a_missing_invocation_directory_refuses_only_what_needs_one() {
-    let fixture = Fixture::new();
+    let Some((fixture, mut cases)) = in_children(
+        "a_missing_invocation_directory_refuses_only_what_needs_one",
+        2,
+    ) else {
+        return;
+    };
     let file = fixture.root.join("grax.toml");
     std::fs::write(&file, "config_version = 1\n").unwrap();
     let set = |path: PathBuf| {
@@ -541,25 +763,29 @@ fn a_missing_invocation_directory_refuses_only_what_needs_one() {
         vec![OsString::from("--set"), pair]
     };
 
-    host(Vec::new(), Vec::new(), None)
-        .assert_refused("detail=database_path error=InvalidResolutionBase");
-    host(
-        vec!["--config".into(), "grax.toml".into()],
-        Vec::new(),
-        None,
-    )
-    .assert_refused("detail=invocation_directory error=NotFound");
-    host(
-        vec!["--config".into(), "grax.toml".into()],
-        Vec::new(),
-        Some("relative".into()),
-    )
-    .assert_refused("detail=invocation_directory error=NotFound");
+    if cases.take() {
+        host(Vec::new(), Vec::new(), None)
+            .assert_refused("detail=database_path error=InvalidResolutionBase");
+        host(
+            vec!["--config".into(), "grax.toml".into()],
+            Vec::new(),
+            None,
+        )
+        .assert_refused("detail=invocation_directory error=NotFound");
+        host(
+            vec!["--config".into(), "grax.toml".into()],
+            Vec::new(),
+            Some("relative".into()),
+        )
+        .assert_refused("detail=invocation_directory error=NotFound");
 
-    let absolute = host(set(fixture.root.join("db")), Vec::new(), None);
-    assert_eq!(absolute.class, ExitClass::Clean, "{}", absolute.error);
-    let selected = host(vec!["--config".into(), file.into()], Vec::new(), None);
-    assert_eq!(selected.class, ExitClass::Clean, "{}", selected.error);
+        let absolute = host(set(fixture.root.join("db")), Vec::new(), None);
+        assert_eq!(absolute.class, ExitClass::Clean, "{}", absolute.error);
+    }
+    if cases.take() {
+        let selected = host(vec!["--config".into(), file.into()], Vec::new(), None);
+        assert_eq!(selected.class, ExitClass::Clean, "{}", selected.error);
+    }
 }
 
 /// Run the built binary in the fixture, without the host's variables of this process, and end it if
@@ -575,43 +801,13 @@ fn binary(
             command.env_remove(name);
         }
     }
-    let mut child = command
+    command
         .args(arguments)
         .envs(environment.iter().copied())
-        .current_dir(&fixture.root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let bound = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= bound {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the binary did not exit");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    // The few lines written fit a pipe, so the child never waits for a reader.
-    let (mut output, mut error) = (String::new(), String::new());
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut output)
-        .unwrap();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut error)
-        .unwrap();
-    assert_eq!(output, "");
-    (status.code().expect("an exit number"), error)
+        .current_dir(&fixture.root);
+    let (code, output, error) = stop::run_binary(&mut command);
+    assert_eq!(output, b"");
+    (code.expect("an exit number"), error)
 }
 
 #[test]

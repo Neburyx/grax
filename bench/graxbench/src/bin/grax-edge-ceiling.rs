@@ -33,6 +33,8 @@
 //! [--cache-mib N] [--only ARM] [--out FILE]`. `--only` runs the one arm with that name (an
 //! unmatched name runs none). The JSON report goes to stdout and, with `--out`, to that file as
 //! well; `speedup_over_slowest_arm` divides each arm's edge rate by the slowest arm's.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax::{NodeId, PropMap};

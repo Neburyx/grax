@@ -1,6 +1,8 @@
 """Cross-engine answer parity for the IMDB dataset: run the SAME statements against Grax (HTTP)
 and Neo4j (Bolt) and require identical answers.
 
+The output names no storage engine and is not for comparisons or published figures.
+
 The synthetic harness (`bench/py/parity.py`) does this for `run-all.sh`; the IMDB path had no
 equivalent, so cross-engine read numbers could not be trusted to be answering the same questions.
 This closes that gap. Probe keys are read from the source TSVs, so both engines are asked about the

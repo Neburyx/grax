@@ -5,6 +5,8 @@
 //! This sums the engine's own per-family stored bytes over the twelve record, adjacency, index, and
 //! counter families Grax measures (the dictionary, catalog and job families are excluded) alongside
 //! the logical per-component breakdown, so a layout change's space effect can be measured directly.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax_storage::{copy_database, destroy_database, MeasurementAvailability};

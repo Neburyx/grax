@@ -992,6 +992,7 @@ elif mode == "projection":
       paths = (tmp / (suffix + ".json"), tmp / (suffix + ".md"), tmp / (suffix + ".seal"))
       summarize.publish(source, *paths)
       summarize.validate_seal(*paths)
+      assert paths[1].read_text().splitlines()[2] == "The output names no storage engine and is not for comparisons or published figures."
       outputs.append(tuple(path.read_bytes() for path in paths))
     assert outputs[0] == outputs[1]
     json_path, markdown_path, seal_path = (

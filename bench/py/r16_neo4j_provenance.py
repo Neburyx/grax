@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Collect bounded Neo4j image, resource, and running-settings provenance for R16."""
+"""Collect bounded Neo4j image, resource, and running-settings provenance for R16.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 import argparse
 import json

@@ -5,6 +5,8 @@ costs on the SAME real, structurally identical data (including the dimension-nod
 comparable. Schema matches the Grax side exactly -- see that file's own doc comment for the full
 picture; this script mirrors its phases 1:1 (titles, persons, dims, indexes, credit edges, dim
 edges).
+
+The output names no storage engine and is not for comparisons or published figures.
 """
 import csv
 import json

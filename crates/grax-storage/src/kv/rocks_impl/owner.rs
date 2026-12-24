@@ -43,7 +43,7 @@ use super::{
 
 /// The families whose stored bytes make up the backend's stored-byte total, the same set the
 /// snapshot's stored-byte diagnostic answers for.
-const STORED_BYTES_FAMILIES: [CfId; 12] = [
+pub(super) const STORED_BYTES_FAMILIES: [CfId; 12] = [
     CfId::Nodes,
     CfId::Edges,
     CfId::OutAdj,
@@ -171,6 +171,14 @@ impl DatabaseOwner for RocksDatabaseOwner {
 
     fn storage_health(&self) -> crate::StorageHealth {
         self.health_from(&|family, property| self.engine_property(family, property))
+    }
+
+    fn store_signals(&self) -> crate::StoreSignals {
+        self.store_signals_from(&|family, property| self.signal_property(family, property))
+    }
+
+    fn store_file_signals(&self, store: &Path) -> crate::StoreFileSignals {
+        self.collect_file_signals(store)
     }
 
     fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures {

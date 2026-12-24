@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use grax_core::{EdgeId, LabelId, NodeId, PropKeyId, RelTypeId};
 use grax_storage::StorageError;
+use stored_layout_support::closure::METADATA_SCRIPT;
 use stored_layout_support::constants::meta_constants;
 use stored_layout_support::expected::*;
 use stored_layout_support::index_rows::index_rows;
@@ -221,6 +222,8 @@ fn each_metadata_writer_stores_the_recorded_bytes() {
     store.rows.remove_all(&[node_row(destination)]);
     store.rows.counters(&NODE_DELETED);
     store.check("node deleted");
+
+    store.wrote(&METADATA_SCRIPT);
 }
 
 /// No production operation writes the two baseline rows, so they are planted under their literal

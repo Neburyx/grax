@@ -1,9 +1,12 @@
 //! A temporary store that is compared, closed and as a whole, with the expected rows.
 
 pub mod adjacency;
+pub mod closure;
 pub mod constants;
+pub mod entries;
 pub mod expected;
 pub mod index_rows;
+pub mod lifecycle;
 pub mod records;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +15,7 @@ use std::path::Path;
 use grax_storage::{Database, LayoutFinding, StorageError};
 use grax_testkit::TemporaryDatabaseTarget;
 
-use expected::{Rows, DEFAULT_FAMILY, FAMILIES, FRESH_META, SEEDS};
+use expected::{Row, Rows, DEFAULT_FAMILY, FAMILIES, FRESH_META, SEEDS};
 
 /// The shape of the store's row read: each family with its rows in engine order.
 type Read = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
@@ -146,6 +149,12 @@ pub struct Store {
     target: TemporaryDatabaseTarget,
     /// The rows the store must hold at the next check.
     pub rows: Rows,
+    /// The rows of the last passing check, with every row planted since.
+    baseline: Rows,
+    /// Every family a passing check found changed from `baseline`.
+    written: BTreeSet<String>,
+    /// The `index_catalog` and `index_jobs` values that passing checks compared.
+    index_values: BTreeSet<(&'static str, Vec<u8>)>,
 }
 
 impl Store {
@@ -161,7 +170,10 @@ impl Store {
         Self {
             db: Some(db),
             target,
+            baseline: Rows(rows.0.clone()),
             rows,
+            written: BTreeSet::new(),
+            index_values: BTreeSet::new(),
         }
     }
 
@@ -188,7 +200,50 @@ impl Store {
     pub fn check(&mut self, step: &str) {
         let drift = self.drift();
         assert!(drift.is_empty(), "{step}:\n{}", drift.join("\n"));
+        self.record();
         self.db = Some(Database::open(self.target.path()).unwrap());
+    }
+
+    /// Notes what the check that just passed compared.
+    fn record(&mut self) {
+        let none = BTreeMap::new();
+        let names = self.rows.0.keys().chain(self.baseline.0.keys());
+        for name in names.collect::<BTreeSet<_>>() {
+            let now = self.rows.0.get(name).unwrap_or(&none);
+            if now != self.baseline.0.get(name).unwrap_or(&none) {
+                self.written.insert(name.clone());
+            }
+        }
+        for family in ["index_catalog", "index_jobs"] {
+            let values = self
+                .rows
+                .0
+                .get(family)
+                .into_iter()
+                .flat_map(BTreeMap::values);
+            self.index_values
+                .extend(values.map(|value| (family, value.clone())));
+        }
+        self.baseline = Rows(self.rows.0.clone());
+    }
+
+    /// The values of `family`, `index_catalog` or `index_jobs`, that passing checks compared.
+    pub fn compared(&self, family: &'static str) -> impl Iterator<Item = &[u8]> {
+        let of_family = self.index_values.iter().filter(move |(f, _)| *f == family);
+        of_family.map(|(_, value)| value.as_slice())
+    }
+
+    /// Requires that between checks exactly `families` changed, planted rows aside.
+    pub fn wrote(&self, families: &[&str]) {
+        let named: BTreeSet<String> = families.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(self.written, named, "the families this script writes");
+    }
+
+    /// Plants one row in the closed store and expects it from then on.
+    pub fn plant(&mut self, row: Row) {
+        let (family, key, value) = &row;
+        self.plant_rows(family, &[(key, value)]);
+        self.rows.add_all(std::slice::from_ref(&row));
     }
 
     /// Plants `meta` counters, all before the store is opened again, so that it never sees a part
@@ -212,6 +267,10 @@ impl Store {
     fn plant_rows(&mut self, family: &str, rows: &[(&[u8], &[u8])]) {
         drop(self.db.take());
         put_closed(self.target.path(), family, rows);
+        let baseline = self.baseline.0.entry(family.to_owned()).or_default();
+        for (key, value) in rows {
+            baseline.insert(key.to_vec(), value.to_vec());
+        }
         self.db = Some(Database::open(self.target.path()).unwrap());
     }
 

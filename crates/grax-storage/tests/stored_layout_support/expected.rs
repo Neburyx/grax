@@ -51,17 +51,25 @@ pub const FAMILIES: [(&str, &str, &str); 24] = [
     ),
     ("index_by_definition", COMPOSITE_KEY, "index_rows"),
     ("index_catalog", COMPOSITE_KEY, "index_rows"),
-    ("prop_index", PROP_INDEX_KEY, "fixtures::samples"),
+    (
+        "prop_index",
+        PROP_INDEX_KEY,
+        "fixtures::samples; index_rows",
+    ),
     (
         "index_next_generation",
         INTEGER_KEY,
         "write::integer_key_families_are_stored_big_endian_on_disk; index_rows",
     ),
-    ("stat_index_entry_count", COMPOSITE_KEY, "fixtures::samples"),
+    (
+        "stat_index_entry_count",
+        COMPOSITE_KEY,
+        "fixtures::samples; index_rows",
+    ),
     (
         "stat_index_distinct_count",
         COMPOSITE_KEY,
-        "fixtures::samples",
+        "fixtures::samples; index_rows",
     ),
     ("index_jobs", INTEGER_KEY, "index_rows"),
 ];
@@ -77,11 +85,7 @@ pub const META_NAMES: [(&str, &str, &str); 16] = [
     ("M_SCHEMA_VERSION", "schema_version", "FRESH_META"),
     ("M_UUID", "uuid", "Store::create"),
     ("M_STORAGE_ENGINE", "storage_engine", "FRESH_META"),
-    (
-        "M_COMMIT_SEQ",
-        "commit_seq",
-        "SEEDS; NAMES_INTERNED and later",
-    ),
+    ("M_COMMIT_SEQ", "commit_seq", "SEEDS; NAMES_INTERNED"),
     ("M_NEXT_NODE", "next_node_id", "SEEDS; FIRST_NODE_CREATED"),
     ("M_NEXT_EDGE", "next_edge_id", "SEEDS; EDGE_CREATED"),
     ("M_NEXT_LABEL", "next_label_id", "SEEDS; NAMES_INTERNED"),
@@ -218,6 +222,14 @@ pub const EDGE_SECOND_PROPERTY: &str = "818e98a8c0e0808101828e98a8c0e080810181b8
 pub const EDGE_BETWEEN_LATER_NODES: &str = "838e98a8c0e0808101848e98a8c0e080810181b8ecd00100";
 /// From [`NODE`] to itself.
 pub const EDGE_LOOP: &str = "818e98a8c0e0808101818e98a8c0e080810181b8ecd00100";
+
+// Records of the index scripts, each with one indexed property.
+pub const NODE_INDEXED_INT: &str = "018198ac500181d8acd1020202";
+pub const NODE_INDEXED_BOOL: &str = "018198ac500181d8acd1020101";
+pub const NODE_INDEXED_STR: &str = "018198ac500181d8acd10204026100";
+pub const NODE_UNLABELLED_BOOL: &str = "000181d8acd1020101";
+pub const NODE_BYTES_SECOND_LABEL: &str = "018298ac500181d8acd102050101";
+pub const NODE_BYTES_THIRD_LABEL: &str = "018398ac500181d8acd102050102";
 
 // The degree baseline: the anchor is five created edges behind, so the bound is baseline + 10.
 // The two counts straddle a 32-bit boundary, so a reader that narrows them cannot agree.
@@ -368,6 +380,12 @@ impl Rows {
     pub fn remove_all(&mut self, rows: &[Row]) {
         for (family, key, _) in rows {
             self.remove(family, key);
+        }
+    }
+
+    pub fn alter_all(&mut self, rows: &[Row]) {
+        for (family, key, value) in rows {
+            self.alter(family, key, value);
         }
     }
 

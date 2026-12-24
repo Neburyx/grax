@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use grax_core::{EdgeId, LabelId, NodeId, PropKeyId, RelTypeId, Value};
 use grax_storage::{EdgeRecord, NodeRecord};
 
+use super::closure::RECORD_SCRIPT;
 use super::expected::*;
 use super::Store;
 
@@ -248,4 +249,6 @@ fn each_record_and_dictionary_write_stores_the_recorded_bytes() {
         ("stat_edges_created", 1),
     ]);
     store.check("bulk ingested");
+
+    store.wrote(&RECORD_SCRIPT);
 }

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use grax_core::{EdgeId, LabelId, NodeId, RelTypeId};
 
+use super::closure::ADJACENCY_SCRIPT;
 use super::expected::*;
 use super::Store;
 
@@ -154,4 +155,6 @@ fn adjacency_and_counter_rows_follow_every_edge_and_label_change() {
         .rows
         .commit(&[("stat_edge_count", -3), ("stat_node_count", -1)]);
     store.check("node detach-deleted");
+
+    store.wrote(&ADJACENCY_SCRIPT);
 }

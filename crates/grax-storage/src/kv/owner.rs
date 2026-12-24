@@ -100,6 +100,21 @@ pub(crate) enum RunEnd {
     Stopped(RunStop),
 }
 
+/// The table settings one create or open uses. Only a test build can ask for any but the designed
+/// ones. It holds for that open alone: nothing records it in the store.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TableSettingsForTest {
+    /// What a product build uses.
+    #[default]
+    Designed,
+    /// The designed settings with no codec at any level.
+    Uncompressed,
+    /// The engine's own codec, block size and filter settings, as earlier builds wrote tables.
+    Previous,
+}
+
 /// What an owner is given to create or open a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StoreOptions {
@@ -124,6 +139,9 @@ pub(crate) struct StoreOptions {
     /// Leaves out the record an open writes, with log tracking on.
     #[cfg(any(test, feature = "fault-injection"))]
     pub(crate) no_open_record: bool,
+    /// The table settings the families are opened with.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) table_settings: TableSettingsForTest,
 }
 
 impl StoreOptions {
@@ -146,6 +164,8 @@ impl StoreOptions {
             no_automatic_compaction: false,
             #[cfg(any(test, feature = "fault-injection"))]
             no_open_record: false,
+            #[cfg(any(test, feature = "fault-injection"))]
+            table_settings: TableSettingsForTest::Designed,
         })
     }
 }

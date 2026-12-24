@@ -1136,6 +1136,31 @@ const TABLE_PROFILES: [&str; 5] = [
     "None=>TableProfile{bottommost:DBCompressionType::Lz4,block_size:SCAN_BLOCK_BYTES,bloom_filter:false,skip_bottom_filters:false,},}}",
 ];
 
+/// The functions a test build replaces, each with the whole body a product build compiles.
+const SWITCHES: [(&str, &str); 3] = [
+    ("fn limit_compaction(", "{}"),
+    ("fn table_profile_for(", "{table_profile(family)}"),
+    (
+        "fn set_codecs(",
+        "{set_designed_codecs(options,bottommost);}",
+    ),
+];
+
+/// Whether `header` is defined exactly twice, first for a product build and then for a test build,
+/// each directly under its whole `cfg` attribute. `body` reads the first definition only, so the
+/// second and any further one are counted here. `raw` keeps the attributes' string literals.
+fn cfg_pair(raw: &str, production: &str, header: &str) -> bool {
+    let at = |condition: &str| {
+        let definition = format!("\n#[cfg({condition})]\n{header}");
+        let mut found = raw.match_indices(&definition).map(|(at, _)| at);
+        found.next().filter(|_| found.next().is_none())
+    };
+    let product = at("not(any(test, feature = \"fault-injection\"))");
+    let test = at("any(test, feature = \"fault-injection\")");
+    production.matches(header).count() == 2
+        && matches!((product, test), (Some(product), Some(test)) if product < test)
+}
+
 /// What the commit path must keep, as violations: one synced optimistic-transaction constructor
 /// whose options reach the engine, the write-ahead log enabled, point deletes, writes only through
 /// a transaction (the batch wrappers excepted), the strict recovery mode reaching both recovering
@@ -1334,7 +1359,7 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     packed_body("definitions.rs", "fn new(").contains("new_write_buffer_manager_with_cache(options.write_buffer_limit,false,cache.clone(),)"),
     "the write-buffer manager is not built without stalling, charged to the shared cache" }
     check! { findings,
-    packed_body("definitions.rs", "fn family_options(") == "{letprofile=table_profile(family);letmuttable=BlockBasedOptions::default();table.set_block_cache(&self.cache);table.set_cache_index_and_filter_blocks(true);table.set_cache_index_and_filter_blocks_with_high_priority(true);table.set_pin_l0_filter_and_index_blocks_in_cache(true);table.set_block_size(profile.block_size);ifprofile.bloom_filter{table.set_bloom_filter(10.0,false);}letmutoptions=Options::default();options.set_block_based_table_factory(&table);options.set_compression_type(DBCompressionType::Lz4);options.set_bottommost_compression_type(profile.bottommost);options.set_optimize_filters_for_hits(profile.skip_bottom_filters);options.set_level_compaction_dynamic_level_bytes(true);options.set_write_buffer_size(self.family_buffer);options.set_max_write_buffer_number(2);options.set_max_write_buffer_size_to_maintain(i64::try_from(self.family_buffer).unwrap_or(i64::MAX),);limit_compaction(&mutoptions,self);options}"
+    packed_body("definitions.rs", "fn family_options(") == "{letprofile=table_profile_for(family,self);letmuttable=BlockBasedOptions::default();table.set_block_cache(&self.cache);table.set_cache_index_and_filter_blocks(true);table.set_cache_index_and_filter_blocks_with_high_priority(true);table.set_pin_l0_filter_and_index_blocks_in_cache(true);table.set_block_size(profile.block_size);ifprofile.bloom_filter{table.set_bloom_filter(10.0,false);}letmutoptions=Options::default();options.set_block_based_table_factory(&table);set_codecs(&mutoptions,profile.bottommost,self);options.set_optimize_filters_for_hits(profile.skip_bottom_filters);options.set_level_compaction_dynamic_level_bytes(true);options.set_write_buffer_size(self.family_buffer);options.set_max_write_buffer_number(2);options.set_max_write_buffer_size_to_maintain(i64::try_from(self.family_buffer).unwrap_or(i64::MAX),);limit_compaction(&mutoptions,self);options}"
         // The first definition is the one a build without the test feature compiles.
         && packed_body("definitions.rs", "fn limit_compaction(") == "{}",
     "a family's options are not the shared cache, pinned level-0 blocks, the codecs, block size and filter of its profile and the sized, explicitly retained write buffers" }
@@ -1343,6 +1368,19 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         && compact(text("definitions.rs")).contains("constPOINT_BLOCK_BYTES:usize=16*1024;")
         && compact(text("definitions.rs")).contains("constSCAN_BLOCK_BYTES:usize=4*1024;"),
     "the families do not take the designed table profiles" }
+    check! { findings,
+    packed_body("definitions.rs", "fn set_designed_codecs(") == "{options.set_compression_type(DBCompressionType::Lz4);options.set_bottommost_compression_type(bottommost);}",
+    "the designed codecs are not set" }
+    let raw = &files
+        .iter()
+        .find(|(n, _)| *n == "definitions.rs")
+        .expect("a source")
+        .1;
+    for (header, product) in SWITCHES {
+        check! { findings,
+        cfg_pair(raw, text("definitions.rs"), header) && packed_body("definitions.rs", header) == product,
+        "`{header}` is not one product definition that changes nothing followed by one test definition" }
+    }
     let write = text("write.rs");
     let session = write
         .find("impl WriteSession for RocksWriteSession")
@@ -1454,8 +1492,18 @@ fn commit_path_guard_rejects_each_mutation() {
         ("definitions.rs", "resources.family_options(family))", "resources.family_options(None))", "an opener does not build"),
         ("definitions.rs", "resources.family_options(family))", "resources.family_options(CfId::ALL.into_iter().find(|id| column_family_name(*id) == family_name(family))))", "an opener does not build"),
         ("definitions.rs", "std::iter::once(None).chain(CfId::ALL.map(Some))", "std::iter::once(None).chain(CfId::ALL.map(|_| None))", "an opener does not build"),
-        ("definitions.rs", "options.set_compression_type(DBCompressionType::Lz4);", "", "a family's options are not"),
-        ("definitions.rs", "options.set_bottommost_compression_type(profile.bottommost);", "", "a family's options are not"),
+        ("definitions.rs", "    table_profile(family)\n}\n\n#[cfg", "    table_profile(None)\n}\n\n#[cfg", "is not one product definition"),
+        ("definitions.rs", "    set_designed_codecs(options, bottommost);\n}", "    set_designed_codecs(options, DBCompressionType::None);\n}", "is not one product definition"),
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(", "#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(", "is not one product definition"),
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn table_profile_for(", "fn table_profile_for(", "is not one product definition"),
+        ("definitions.rs", "#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(", "#[cfg(feature = \"fault-injection\")]\nfn set_codecs(", "is not one product definition"),
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(", "fn set_codecs() {}\n\n#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(", "is not one product definition"),
+        ("definitions.rs", "fn table_profile_for(family: Option<CfId>, _resources", "fn table_profile_for() {}\n\n#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn table_profile_for(family: Option<CfId>, _resources", "is not one product definition"),
+        // The two definitions swapped.
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, _resources: &StoreResources) {\n    set_designed_codecs(options, bottommost);\n}\n\n#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, resources: &StoreResources) {\n    match resources.table_settings {\n        TableSettingsForTest::Designed => set_designed_codecs(options, bottommost),\n        TableSettingsForTest::Uncompressed => {\n            options.set_compression_type(DBCompressionType::None);\n            options.set_bottommost_compression_type(DBCompressionType::None);\n        }\n        // The engine's own choice.\n        TableSettingsForTest::Previous => {}\n    }\n}\n\n", "#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, resources: &StoreResources) {\n    match resources.table_settings {\n        TableSettingsForTest::Designed => set_designed_codecs(options, bottommost),\n        TableSettingsForTest::Uncompressed => {\n            options.set_compression_type(DBCompressionType::None);\n            options.set_bottommost_compression_type(DBCompressionType::None);\n        }\n        // The engine's own choice.\n        TableSettingsForTest::Previous => {}\n    }\n}\n\n#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, _resources: &StoreResources) {\n    set_designed_codecs(options, bottommost);\n}\n\n", "is not one product definition"),
+        ("definitions.rs", "set_codecs(&mut options, profile.bottommost, self);", "", "a family's options are not"),
+        ("definitions.rs", "    options.set_compression_type(DBCompressionType::Lz4);\n    options.set_bottommost_compression_type(bottommost);", "    options.set_bottommost_compression_type(bottommost);", "the designed codecs are not set"),
+        ("definitions.rs", "    options.set_compression_type(DBCompressionType::Lz4);\n    options.set_bottommost_compression_type(bottommost);", "    options.set_compression_type(DBCompressionType::Lz4);", "the designed codecs are not set"),
         ("definitions.rs", "table.set_bloom_filter(10.0, false);", "", "a family's options are not"),
         ("definitions.rs", "table.set_bloom_filter(10.0, false);", "table.set_bloom_filter(9.0, false);", "a family's options are not"),
         ("definitions.rs", "table.set_block_size(profile.block_size);", "table.set_block_size(SCAN_BLOCK_BYTES);", "a family's options are not"),

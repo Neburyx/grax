@@ -13,6 +13,9 @@ use rocksdb::{
 use crate::kv::{family::CfId, identity::LayoutFinding, owner::StoreOptions};
 use crate::StorageError;
 
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::owner::TableSettingsForTest;
+
 use super::{
     status::{engine_status, Site},
     target_exists,
@@ -144,6 +147,9 @@ pub(super) struct StoreResources {
     /// Set by a test that opens a tracked store without the record an open leaves.
     #[cfg(any(test, feature = "fault-injection"))]
     pub(super) no_open_record: bool,
+    /// The table settings a test asks for.
+    #[cfg(any(test, feature = "fault-injection"))]
+    table_settings: TableSettingsForTest,
 }
 
 impl StoreResources {
@@ -174,6 +180,8 @@ impl StoreResources {
             no_automatic_compaction: options.no_automatic_compaction,
             #[cfg(any(test, feature = "fault-injection"))]
             no_open_record: options.no_open_record,
+            #[cfg(any(test, feature = "fault-injection"))]
+            table_settings: options.table_settings,
         }
     }
 
@@ -182,7 +190,7 @@ impl StoreResources {
     /// and the codecs, block size and filter of its [`table_profile`]. The codecs are set rather
     /// than left to the engine's defaults, which depend on its build and version.
     pub(super) fn family_options(&self, family: Option<CfId>) -> Options {
-        let profile = table_profile(family);
+        let profile = table_profile_for(family, self);
         let mut table = BlockBasedOptions::default();
         table.set_block_cache(&self.cache);
         table.set_cache_index_and_filter_blocks(true);
@@ -194,8 +202,7 @@ impl StoreResources {
         }
         let mut options = Options::default();
         options.set_block_based_table_factory(&table);
-        options.set_compression_type(DBCompressionType::Lz4);
-        options.set_bottommost_compression_type(profile.bottommost);
+        set_codecs(&mut options, profile.bottommost, self);
         options.set_optimize_filters_for_hits(profile.skip_bottom_filters);
         options.set_level_compaction_dynamic_level_bytes(true);
         options.set_write_buffer_size(self.family_buffer);
@@ -207,6 +214,50 @@ impl StoreResources {
         );
         limit_compaction(&mut options, self);
         options
+    }
+}
+
+/// LZ4 above the bottom level, `bottommost` at it.
+fn set_designed_codecs(options: &mut Options, bottommost: DBCompressionType) {
+    options.set_compression_type(DBCompressionType::Lz4);
+    options.set_bottommost_compression_type(bottommost);
+}
+
+// The first of each pair is what a product build compiles.
+#[cfg(not(any(test, feature = "fault-injection")))]
+fn table_profile_for(family: Option<CfId>, _resources: &StoreResources) -> TableProfile {
+    table_profile(family)
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn table_profile_for(family: Option<CfId>, resources: &StoreResources) -> TableProfile {
+    let designed = table_profile(family);
+    match resources.table_settings {
+        TableSettingsForTest::Designed | TableSettingsForTest::Uncompressed => designed,
+        TableSettingsForTest::Previous => TableProfile {
+            block_size: SCAN_BLOCK_BYTES,
+            bloom_filter: false,
+            skip_bottom_filters: false,
+            ..designed
+        },
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+fn set_codecs(options: &mut Options, bottommost: DBCompressionType, _resources: &StoreResources) {
+    set_designed_codecs(options, bottommost);
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn set_codecs(options: &mut Options, bottommost: DBCompressionType, resources: &StoreResources) {
+    match resources.table_settings {
+        TableSettingsForTest::Designed => set_designed_codecs(options, bottommost),
+        TableSettingsForTest::Uncompressed => {
+            options.set_compression_type(DBCompressionType::None);
+            options.set_bottommost_compression_type(DBCompressionType::None);
+        }
+        // The engine's own choice.
+        TableSettingsForTest::Previous => {}
     }
 }
 

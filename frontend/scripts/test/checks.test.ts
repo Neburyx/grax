@@ -262,6 +262,7 @@ it('asks for every spec file to be listed, and for those that must be there', ()
   const names = [
     'admission',
     'app',
+    'console',
     'deadline',
     'editor',
     'frame',

@@ -63,6 +63,110 @@ main {
   border-top: 1px solid var(--line);
 }
 
+/* The buttons under the editor, and in the dialog. */
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px;
+}
+
+.actions p {
+  margin: 0;
+  color: var(--text-2);
+}
+
+button {
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+button.run {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+button[aria-disabled="true"] {
+  border-style: dashed;
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: default;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+dialog {
+  max-width: 420px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+dialog h2 {
+  margin: 0 0 6px;
+  font-size: 15px;
+}
+
+dialog .actions {
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.card {
+  max-width: 760px;
+  margin: 0 auto 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.card pre {
+  max-height: 60px;
+  margin: 0 0 6px;
+  overflow: auto;
+  color: var(--text-2);
+  font: 12px / 1.45 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.card h2 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.card p {
+  margin: 2px 0 0;
+}
+
+.escaped {
+  color: var(--tok-mark);
+}
+
+.removed {
+  max-width: 760px;
+  margin: 0 auto;
+  color: var(--text-2);
+}
+
 .feed {
   flex: 1;
   overflow: auto;

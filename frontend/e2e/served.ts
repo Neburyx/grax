@@ -19,30 +19,45 @@ type Site = Awaited<ReturnType<typeof staticServer>> & {
   database: string;
 };
 
+/** A database server of the worker's own, for as long as `use` runs. */
+async function withDatabase(use: (origin: string) => Promise<void>) {
+  const database = await startServer({
+    // Built here, from this checkout; nothing can name another program.
+    command: [serverProgram(REPOSITORY, join(OUTPUT, 'cargo'))],
+    // Not on the drive of the build, which other builds may keep busy.
+    parent: tmpdir(),
+  });
+  try {
+    await use(database.origin);
+  } finally {
+    await database.stop();
+  }
+}
+
+// The first build of the server takes minutes.
+const ONCE = { scope: 'worker', timeout: 1_800_000 } as const;
+
 export const test = base.extend<object, { site: Site }>({
   site: [
     // biome-ignore lint/correctness/noEmptyPattern: Playwright reads the pattern for the needs.
     async ({}, use) => {
-      const database = await startServer({
-        // Built here, from this checkout; nothing can name another program.
-        command: [serverProgram(REPOSITORY, join(OUTPUT, 'cargo'))],
-        // Not on the drive of the build, which other builds may keep busy.
-        parent: tmpdir(),
-      });
-      try {
-        const site = await staticServer(HARNESS, database.origin);
+      await withDatabase(async (database) => {
+        const site = await staticServer(HARNESS, database);
         try {
-          await use(Object.assign(site, { database: database.origin }));
+          await use(Object.assign(site, { database }));
         } finally {
           await site.close();
         }
-      } finally {
-        await database.stop();
-      }
+      });
     },
-    // The first build of the server takes minutes.
-    { scope: 'worker', timeout: 1_800_000 },
+    ONCE,
   ],
+});
+
+/** For tests that put a page of their own in front of the database server. */
+export const withServer = base.extend<object, { database: string }>({
+  // biome-ignore lint/correctness/noEmptyPattern: Playwright reads the pattern for the needs.
+  database: [async ({}, use) => withDatabase(use), ONCE],
 });
 
 /**

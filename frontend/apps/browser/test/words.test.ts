@@ -1,0 +1,106 @@
+import type { RunResult } from '@grax/client';
+import { describe, expect, it } from 'vitest';
+import { words } from '../src/format/words.ts';
+
+const NOT_SHOWN = 'Results are not shown yet in this build.';
+const UNKNOWN =
+  'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.';
+
+const response = (body: object, state = 'complete') =>
+  ({ kind: 'response', response: { body }, state }) as unknown as RunResult;
+const stream = (body: object, state: string) =>
+  ({ kind: 'stream', end: { body }, state }) as unknown as RunResult;
+const result = (rest: object) => rest as unknown as RunResult;
+const plan = (profile: object | null) => ({ kind: 'plan', plan: { segments: [{ profile }] } });
+
+describe('the words for an end', () => {
+  it.each([
+    ['rows', response({ kind: 'rows' }), 'Complete', [NOT_SHOWN]],
+    ['a write', response({ kind: 'write' }), 'Saved', [NOT_SHOWN]],
+    ['an index', response({ kind: 'ddl' }), 'Saved', [NOT_SHOWN]],
+    ['a plan', response(plan(null)), 'Complete', ['Plan only, nothing ran.']],
+    [
+      'a profile',
+      response(plan({})),
+      'Complete',
+      ['The statement ran; any changes it made were committed.'],
+    ],
+    [
+      'no details',
+      response({ kind: 'committed' }, 'committed'),
+      'Saved, no details',
+      ['The statement committed. The server could not return its result details.'],
+    ],
+    [
+      'a cut by rows',
+      result({ kind: 'cut', limit: 'rows', state: 'cut' }),
+      'Cut',
+      ['Cut at 10,000 rows. There may be more rows.', NOT_SHOWN],
+    ],
+    [
+      'a cut by bytes',
+      result({ kind: 'cut', limit: 'bytes', state: 'cut' }),
+      'Cut',
+      ['Cut at 50 MiB. There may be more rows.', NOT_SHOWN],
+    ],
+    ['a clean stream', stream({ kind: 'clean' }, 'complete'), 'Complete', [NOT_SHOWN]],
+    [
+      'a termination',
+      stream({ kind: 'reason', reason: 'administrative_termination' }, 'stopped'),
+      'Stopped',
+      ['The server ended the answer because an administrator terminated the statement.'],
+    ],
+    [
+      'a deadline as a code',
+      stream({ kind: 'error', code: 'DEADLINE_EXCEEDED', message: 'x' }, 'deadline'),
+      'Time limit reached',
+      ['The server ended the answer at the time limit.'],
+    ],
+    [
+      'a refusal',
+      result({ kind: 'refused', error: { code: 'SYNTAX_ERROR', message: 'No.' }, state: 'failed' }),
+      'Failed',
+      ['No. (SYNTAX_ERROR)'],
+    ],
+    [
+      'a second copy refused',
+      result({
+        kind: 'refused',
+        error: { code: 'INVALID_ARGUMENT', message: 'Bad.' },
+        state: 'unknown',
+        text: 'the statement was refused or may already have run',
+      }),
+      'Outcome unknown',
+      ['Bad. (INVALID_ARGUMENT)', UNKNOWN, 'The statement was refused or may already have run.'],
+    ],
+    [
+      'another version',
+      result({ kind: 'version-mismatch', source: 'answer', state: 'unknown' }),
+      'Outcome unknown',
+      ['This server and this page speak different wire versions. Reload the page.', UNKNOWN],
+    ],
+    [
+      'nothing sent',
+      result({ kind: 'failure', failure: 'worker', neverSent: true, state: 'failed' }),
+      'Failed',
+      ['Nothing was sent. Reload the page.'],
+    ],
+  ])('says it of %s', (_, end, mark, said) => {
+    expect(words(end)).toEqual({ mark, said });
+  });
+
+  it.each([
+    ['network', 'The connection to the server broke.'],
+    ['malformed', "The server's answer could not be read."],
+    ['too-large', 'The server sent more than the page accepts.'],
+    ['aborted', 'The request was abandoned.'],
+    ['overdue', 'No complete answer came in time.'],
+    ['worker', "The page's background task stopped. Reload the page."],
+    ['sink', 'The page could not take the rows.'],
+    ['closed', 'The page closed the request.'],
+  ])('says of a failure %s what it was, and of a write that it is not known', (failure, said) => {
+    const of = (state: string) => words(result({ kind: 'failure', failure, state }));
+    expect(of('unknown')).toEqual({ mark: 'Outcome unknown', said: [said, UNKNOWN] });
+    expect(of('failed')).toEqual({ mark: 'Failed', said: [said] });
+  });
+});

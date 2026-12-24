@@ -10,6 +10,11 @@ export class Boundary extends Component<{ children: ReactNode }, { failed: boole
 
   override render() {
     if (!this.state.failed) return this.props.children;
-    return <p role="alert">The editor could not start. Reload the page.</p>;
+    return (
+      <p role="alert">
+        The page stopped working. If a statement was running, check the data before you run it
+        again. Reload the page.
+      </p>
+    );
   }
 }

@@ -1,6 +1,10 @@
-import { useState } from 'react';
+import { useCallback, useState, useSyncExternalStore } from 'react';
 import { Editor } from './editor.tsx';
 import { PRODUCT } from './name.ts';
+import type { Controller } from './state/controller.ts';
+import { profiles } from './state/profile.ts';
+import { Card } from './views/card.tsx';
+import { ConfirmProfile } from './views/confirm.tsx';
 
 /** The page says it is ready while it has an editor. */
 function mark(ready: boolean) {
@@ -8,8 +12,24 @@ function mark(ready: boolean) {
   else delete document.documentElement.dataset.ready;
 }
 
-export function App() {
+export function App({ controller }: { controller: Controller }) {
   const [long, setLong] = useState(false);
+  /** A statement that waits for the answer to the question of `PROFILE`. */
+  const [asked, setAsked] = useState<{ statement: string }>();
+  const shown = useSyncExternalStore(controller.subscribe, controller.get);
+  // Stable: the editor is made again, and its text lost, when this changes.
+  const ask = useCallback(
+    (statement: string) => {
+      if (controller.get().running) return;
+      if (profiles(statement)) setAsked({ statement });
+      else controller.run(statement);
+    },
+    [controller],
+  );
+  const answer = (statement: string | undefined) => {
+    setAsked(undefined);
+    if (statement !== undefined) controller.run(statement);
+  };
   return (
     <div className="shell">
       <nav className="rail" aria-label="Main">
@@ -17,18 +37,32 @@ export function App() {
       </nav>
       <main>
         <section className="top" aria-label="Editor">
-          <Editor onReady={mark} onLong={setLong} />
-          <p className="notice" role="status">
+          <Editor onReady={mark} onLong={setLong} onRun={ask} busy={shown.running} />
+          <p className="notice" id="long" role="status">
             {long ? 'Highlighting is off above 100,000 characters.' : ''}
+          </p>
+          <p className="notice" role="status">
+            {shown.refused}
           </p>
         </section>
         <section className="feed" aria-label="Results">
-          <div className="empty">
-            <h1>No results yet</h1>
-            <p>This build cannot run statements yet.</p>
-          </div>
+          {shown.entries.length === 0 && (
+            <div className="empty">
+              <h1>No results yet</h1>
+              <p>
+                Write a statement above and press Run. This build does not show result rows yet.
+              </p>
+            </div>
+          )}
+          {shown.entries.map((entry) => (
+            <Card key={entry.id} entry={entry} />
+          ))}
+          <p className="removed" role="status">
+            {shown.removed}
+          </p>
         </section>
       </main>
+      <ConfirmProfile asked={asked} answer={answer} />
     </div>
   );
 }

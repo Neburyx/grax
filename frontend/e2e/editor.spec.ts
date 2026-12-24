@@ -186,7 +186,9 @@ test('an editor that cannot start says so, and the page is not ready', async ({ 
       };
     });
     await page.goto(server.origin);
-    await expect(page.locator('#root')).toHaveText('The editor could not start. Reload the page.');
+    await expect(page.locator('#root')).toHaveText(
+      'The page stopped working. If a statement was running, check the data before you run it again. Reload the page.',
+    );
     await readable(page, [['[role="alert"]', '--text']]);
     await expect(page.locator('html[data-ready]')).toHaveCount(0);
     expect(server.violations).toEqual([]);
@@ -249,6 +251,6 @@ test('the screen is pictured in both themes, wide and narrow', async ({ page, ap
   await page.keyboard.press('ControlOrMeta+a');
   await picture('selected');
   await paste(page, `${STATEMENT}\n`.repeat(900));
-  await expect(page.getByRole('status')).not.toHaveText('');
+  await expect(page.locator('#long')).not.toHaveText('');
   await picture('long');
 });

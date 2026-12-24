@@ -9,6 +9,7 @@
   --text: #252932;
   --text-2: #525b6a;
   --accent: #5264a7;
+  --on-accent: #ffffff;
   --focus: #5264a7;
   --tok-keyword: #46568b;
   --tok-string: #2b6447;
@@ -27,6 +28,7 @@
     --text: #e7eaf0;
     --text-2: #abb4c3;
     --accent: #5b6db3;
+    --on-accent: #ffffff;
     --focus: #a3b1ee;
     --tok-keyword: #b3bef0;
     --tok-string: #8fd3a8;

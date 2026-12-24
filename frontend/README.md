@@ -2,7 +2,8 @@
 
 A pnpm workspace with one application and three packages:
 
-- `apps/browser` (`@grax/browser`): the application. Its editor is all it holds yet: it runs no statement.
+- `apps/browser` (`@grax/browser`): the application. It runs the editor's statement, one at a time, and says how it
+  ended; it shows no result rows yet. A `PROFILE` is asked about before it is sent. It keeps 10 results.
   The editor colours a statement, marks control characters, leaves the text as typed and has undo.
 - `packages/language` (`@grax/language`): the editor's look and its colouring.
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
@@ -49,6 +50,13 @@ pnpm install --frozen-lockfile --ignore-scripts
 ```sh
 pnpm exec vite                                   # the application
 pnpm exec vite --config vite.harness.config.ts   # the test page
+```
+
+Both need a database server. From the repository root, with a folder for a scratch database (the first
+argument is the database folder, whatever it is):
+
+```sh
+cargo run -p grax-server --example serve -- <folder> 127.0.0.1:8080
 ```
 
 Each serves on `http://127.0.0.1:5173` and forwards `GET /health`, `POST /query` and

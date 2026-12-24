@@ -1,19 +1,23 @@
+import { createClient } from '@grax/client';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './app.tsx';
 import { Boundary } from './boundary.tsx';
 import { PRODUCT } from './name.ts';
+import { createController } from './state/controller.ts';
 import './styles/tokens.css';
 import './styles/app.css';
 
 document.title = PRODUCT;
 const root = document.getElementById('root');
+// Outside what is drawn: one client, and one worker, for the life of the page.
+const controller = createController(createClient());
 // Strict mode mounts everything twice under the development server: what is not cleaned up shows.
 if (root) {
   createRoot(root).render(
     <StrictMode>
       <Boundary>
-        <App />
+        <App controller={controller} />
       </Boundary>
     </StrictMode>,
   );

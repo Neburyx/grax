@@ -36,17 +36,13 @@ test('controls and line ends are shown, and the text keeps them', async ({ page,
   expect(await copied(page)).toBe(`${controls}\nc\nd`);
 });
 
-test('Enter only breaks the line, Mod-Enter does nothing, and undo and redo work', async ({
-  page,
-  app: _,
-}) => {
+test('Enter only breaks the line, and undo and redo work', async ({ page, app: _ }) => {
   await editor(page).click();
   // Indented, and with spaces before the cursor inside a string: an indenting Enter would change both.
   await page.keyboard.type("  RETURN 'a   ");
   await page.keyboard.press('Enter');
   await page.keyboard.type("b'");
   await page.keyboard.press('Shift+Enter');
-  await page.keyboard.press('ControlOrMeta+Enter');
   const typed = "  RETURN 'a   \nb'\n";
   expect(await copied(page)).toBe(typed);
   await page.keyboard.press('ControlOrMeta+End');
@@ -77,13 +73,13 @@ test('above 100,000 characters nothing is coloured, and the page says so', async
   page,
   app: _,
 }) => {
-  const notice = page.getByRole('status');
+  const notice = page.locator('#long');
   const coloured = page.locator('.tok-keyword').first();
   const at = `${'RETURN 1\n'.repeat(11_111)}x`;
   expect(at).toHaveLength(100_000);
   const off = async () => {
     await expect(notice).toHaveText('Highlighting is off above 100,000 characters.');
-    await readable(page, [['[role="status"]', '--text-2']]);
+    await readable(page, [['#long', '--text-2']]);
     await expect(coloured).toHaveCount(0);
   };
   const on = async () => {

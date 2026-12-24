@@ -13,8 +13,8 @@ JSON/protobuf parity guarantee.
 
 ## The `grax-server` binary
 
-The binary reads its configuration, validates it, reports it on standard error and exits. It does
-**not** open a database or serve yet.
+The binary reads its configuration, validates it, opens or creates the database, reports on
+standard error, closes the database and exits. It does **not** serve yet.
 
 ```sh
 grax-server [--config <file>] [--set <key>=<value>]...
@@ -40,20 +40,29 @@ config_version = 1
 close_time_limit_ms = 30000
 ```
 
-It exits with `0` when the configuration is valid and `2` when it is refused. A database path that
+It exits with `0` when the configuration is valid and the database was opened or created and
+released, and with `2` when the configuration is refused. The gRPC address and the `shutdown.*`
+settings are so far only validated and reported. A database path that
 holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
 source data, as there is no migration tool.
 
-A valid configuration opens the database at `database.path`, or creates it where there is none,
-says which with `database=opened` or `database=created`, and closes it again. A database that cannot
-be opened or created exits with `3`. It exits with `7` when the close does not release the database,
-and also when settling the scheduler panicked before it succeeded or the scheduler had itself
-panicked, even though the database was then released. If the scheduler cannot be started, or a line
-of the report cannot be written, it exits with `4`, and after a panic during the start with `6`; a
-failure while a refusal is being reported keeps the refusal's number. Diagnostics name keys, error
-kinds and, for a panic, the code location, never values, paths of yours or panic messages. The same entry point is available as
-`grax_server::run_host`; its first call installs the process panic hook the server uses, which
-keeps the message of a panic it contains off standard error. Once the hook is installed, by this
+A valid configuration opens the database at `database.path`, or creates it where there is none, says
+which with `database=opened` or `database=created`, and closes it again. A database that cannot be
+opened or created exits with `3`, or with `4` when the refusal is a resource limit or the memory
+settings. The line of a refusal names what was detected where that is known: the engine, the layout
+finding, and in `detected_schema` the schema number the store holds. A database that another process
+or handle holds also exits with `3`, with `detail=lock_conflict`; its holder is not disturbed.
+While another process is still creating a database, the refusal can name another detail; the start
+can be tried again. It
+exits with `7` when the close does not release the database, and also when settling the scheduler
+panicked before it succeeded or the scheduler had itself panicked, even though the database was then
+released. If the scheduler cannot be started, or a line of the report cannot be written, it also
+exits with `4`, and after a panic during the start with `6`; a failure while a refusal is being
+reported keeps the refusal's number. Diagnostics name keys, error kinds, what was detected of a
+refused database and, for a panic, the code location, never your configuration values or paths,
+stored data or panic messages. The same entry point is available as `grax_server::run_host`; its
+first call installs the process panic hook the server uses, which keeps the message of a panic it
+contains off standard error. Once the hook is installed, by this
 entry or by starting a service, a panic on a thread whose name starts with `grax-` (reserved for
 Grax), or on the calling thread during `run_host`, writes only the thread and the code location to
 standard error and does not reach a panic hook your program installed earlier. Other threads are

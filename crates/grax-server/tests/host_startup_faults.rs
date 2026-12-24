@@ -71,6 +71,11 @@ fn in_child(test: &str, body: fn()) {
 enum Fault {
     WriteError,
     FlushError,
+    /// An error of this kind, which is not tried again.
+    WriteFails(io::ErrorKind),
+    FlushFails(io::ErrorKind),
+    /// A few bytes are taken, and the write of the rest fails.
+    WriteErrorAfterPart,
     /// This many interruptions before each write of the line that is let through.
     WriteInterrupted(u32),
     /// This many interrupted flushes of the line before one succeeds.
@@ -92,7 +97,10 @@ impl Drop for Bomb {
 impl Fault {
     fn raise(self) -> io::Result<()> {
         match self {
-            Self::WriteError | Self::FlushError => Err(io::Error::other(SECRET)),
+            Self::WriteError | Self::FlushError | Self::WriteErrorAfterPart => {
+                Err(io::Error::other(SECRET))
+            }
+            Self::WriteFails(kind) | Self::FlushFails(kind) => Err(io::Error::new(kind, SECRET)),
             Self::WriteInterrupted(_) | Self::FlushInterrupted(_) => {
                 Err(io::ErrorKind::Interrupted.into())
             }
@@ -104,25 +112,27 @@ impl Fault {
     fn in_flush(self) -> bool {
         matches!(
             self,
-            Self::FlushError | Self::FlushInterrupted(_) | Self::FlushPanic
+            Self::FlushError | Self::FlushFails(_) | Self::FlushInterrupted(_) | Self::FlushPanic
         )
     }
 
     /// The write and flush calls the host makes on a line with this fault before giving it up.
     fn calls(self) -> (usize, usize) {
         match self {
-            Self::WriteError | Self::WritePanic | Self::BombPanic => (1, 0),
-            Self::FlushError | Self::FlushPanic => (1, 1),
+            Self::WriteError | Self::WriteFails(_) | Self::WritePanic | Self::BombPanic => (1, 0),
+            Self::FlushError | Self::FlushFails(_) | Self::FlushPanic => (1, 1),
+            Self::WriteErrorAfterPart => (2, 0),
             Self::WriteInterrupted(_) => (17, 0),
             Self::FlushInterrupted(_) => (1, 17),
         }
     }
 
     /// The error kind the failure report names.
-    fn kind(self) -> &'static str {
+    fn kind(self) -> String {
         match self {
-            Self::WriteError | Self::FlushError => "Other",
-            _ => "Interrupted",
+            Self::WriteError | Self::FlushError | Self::WriteErrorAfterPart => "Other".into(),
+            Self::WriteFails(kind) | Self::FlushFails(kind) => format!("{kind:?}"),
+            _ => "Interrupted".into(),
         }
     }
 }
@@ -178,7 +188,13 @@ impl Write for Stream {
         }
         let line = self.seen.lines.lock().unwrap().len() - 1;
         let fault = self.fault(line).filter(|fault| !fault.in_flush());
+        let started = !self.seen.lines.lock().unwrap()[line].is_empty();
         let taken = match fault {
+            Some(Fault::WriteErrorAfterPart) if !started => {
+                let part = std::str::from_utf8(&bytes[..3]).unwrap();
+                self.seen.lines.lock().unwrap()[line].push_str(part);
+                return Ok(part.len());
+            }
             Some(Fault::WriteInterrupted(times)) => {
                 self.interrupt(times)?;
                 bytes.len().min(self.at_once)
@@ -292,9 +308,14 @@ fn pieces(line: &str) -> usize {
 }
 
 /// One more interruption than a line rides out is an error, as is any other.
-const ERRORS: [Fault; 6] = [
+const ERRORS: [Fault; 11] = [
     Fault::WriteError,
     Fault::FlushError,
+    Fault::WriteFails(io::ErrorKind::WouldBlock),
+    Fault::FlushFails(io::ErrorKind::WouldBlock),
+    Fault::WriteFails(io::ErrorKind::TimedOut),
+    Fault::FlushFails(io::ErrorKind::TimedOut),
+    Fault::WriteErrorAfterPart,
     Fault::WriteInterrupted(17),
     Fault::FlushInterrupted(17),
     Fault::WriteInterrupted(ALWAYS),

@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use grax::Database;
 use grax_storage::{
-    CloseLimits, Database as Storage, EngineIdentity, OpenReport, RecoveryBudget, SchedulerConfig,
-    StorageError,
+    CloseLimits, CompatibilityMismatch, Database as Storage, DetectedIdentity, EngineIdentity,
+    LayoutFinding, OpenReport, RecordedEngine, RecoveryBudget, SchedulerConfig, StorageError,
 };
 
-use super::{contained, Diagnostics, ExitClass, Failure, Probes};
+use super::{contained, target_kind_name, Diagnostics, ExitClass, Failure, Probes, REBUILD};
 use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::hosted::{close_database, CloseDetail, Closed, ReleaseStatus, RetainedDatabase};
 
@@ -42,12 +42,9 @@ pub(super) fn acquire(
     let limits = CloseLimits {
         time_limit: plan.close_time_limit(),
     };
-    let present = EngineIdentity::probe_target(path)
-        .map_err(|error| refused_storage(&error))?
-        .target_kind
-        .is_some();
-    let (storage, state) = if present {
-        (open_existing(path, holder, probes)?, "opened")
+    let target = EngineIdentity::probe_target(path).map_err(|error| refused_storage(&error))?;
+    let (storage, state) = if target.target_kind.is_some() {
+        (open_existing(path, &target, holder, probes)?, "opened")
     } else {
         (create_new(path, probes)?, "created")
     };
@@ -70,9 +67,15 @@ pub(super) fn acquire(
     Ok(state)
 }
 
-/// Open the database that is there, keeping the report of the open in `holder`.
+/// Open the database that is there, keeping the report of the open in `holder`. `target` is what
+/// its shape said before the open.
 #[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
-fn open_existing(path: &Path, holder: &mut Holder, probes: &Probes) -> Result<Storage, Failure> {
+fn open_existing(
+    path: &Path,
+    target: &DetectedIdentity,
+    holder: &mut Holder,
+    probes: &Probes,
+) -> Result<Storage, Failure> {
     #[cfg(test)]
     if let Some(plan) = &probes.fault_plan {
         return Storage::open_with_fault_plan_for_test(path, plan.clone())
@@ -80,7 +83,12 @@ fn open_existing(path: &Path, holder: &mut Holder, probes: &Probes) -> Result<St
     }
     let (storage, report) =
         Storage::open_reported(path, RecoveryBudget::default()).map_err(|failure| {
-            refused_storage(&failure.error).with_field("open_phase", Some(&variant(&failure.phase)))
+            let mut refusal = refused_storage(&failure.error);
+            // A refusal that compared identities names them; any other gets the shape's.
+            if compared(&failure.error).is_none() {
+                refusal = with_identity(refusal, target);
+            }
+            refusal.with_field("open_phase", Some(&variant(&failure.phase)))
         })?;
     holder.open_report = Some(report);
     Ok(storage)
@@ -113,17 +121,124 @@ fn refused(class: ExitClass, detail: &'static str, error: &impl fmt::Debug) -> F
     }
 }
 
-/// An open or a create that storage refused.
+/// An open or a create that storage refused. `detail` says no more than the typed error does: a
+/// corrupt record refuses this open and says nothing of the rest of the store.
 fn refused_storage(error: &StorageError) -> Failure {
-    refused(ExitClass::StorageRefused, "io", error)
+    let (class, detail) = match error {
+        StorageError::MigrationRequired { compatibility, .. } => {
+            (ExitClass::StorageRefused, mismatch(compatibility))
+        }
+        StorageError::DatabaseBusy { .. } => (ExitClass::StorageRefused, "lock_conflict"),
+        StorageError::Corrupt(_) => (ExitClass::StorageRefused, "corruption"),
+        StorageError::Resource(_) | StorageError::MemoryConfigInvalid { .. } => {
+            (ExitClass::ServiceRefused, "service")
+        }
+        // Every variant is named, so a new one has to be placed here.
+        StorageError::PartialCompletion { .. }
+        | StorageError::Io(_)
+        | StorageError::Codec(_)
+        | StorageError::UnsupportedFile
+        | StorageError::TargetExists { .. }
+        | StorageError::MissingEndpoint(_)
+        | StorageError::MissingNode(_)
+        | StorageError::MissingEdge(_)
+        | StorageError::NodeHasEdges(_)
+        | StorageError::CounterOverflow(_)
+        | StorageError::Busy { .. }
+        | StorageError::BulkIngestActive
+        | StorageError::Cancelled
+        | StorageError::DeadlineExceeded
+        | StorageError::SchedulerAlreadyRunning
+        | StorageError::WriteTooLarge { .. }
+        | StorageError::InvalidArgument { .. }
+        | StorageError::IndexEncodingError { .. }
+        | StorageError::IndexAlreadyExists { .. }
+        | StorageError::IndexNotFound { .. }
+        | StorageError::IndexJobNotFound { .. }
+        | StorageError::NoSpace
+        | StorageError::BackgroundFailure(_)
+        | StorageError::WriteStopped
+        | StorageError::CommitSequenceExhausted
+        // Whatever the earlier failure was, the line claims nothing of it.
+        | StorageError::WriteRefused { .. } => (ExitClass::StorageRefused, "io"),
+    };
+    let mut failure = refused(class, detail, error);
+    if let Some(compatibility) = compared(error) {
+        failure = with_identity(failure, &compatibility.detected);
+    }
+    if detail == REBUILD_DETAIL {
+        failure = failure.with_field("guidance", Some(REBUILD));
+    }
+    failure
+}
+
+/// What a refusal compared, for the errors that carry it.
+fn compared(error: &StorageError) -> Option<&CompatibilityMismatch> {
+    match error {
+        StorageError::MigrationRequired { compatibility, .. }
+        | StorageError::TargetExists { compatibility } => Some(compatibility),
+        _ => None,
+    }
+}
+
+const REBUILD_DETAIL: &str = "migration_required_rebuild";
+
+/// Which mismatch a refused store is. The layout comes first: a store rejected for its layout had
+/// no metadata read, so it says nothing of an engine or a schema.
+fn mismatch(compatibility: &CompatibilityMismatch) -> &'static str {
+    let CompatibilityMismatch { intended, detected } = compatibility;
+    match detected.layout {
+        LayoutFinding::NotInspected => {}
+        LayoutFinding::Missing { .. }
+        | LayoutFinding::Extra { .. }
+        | LayoutFinding::Mistyped { .. }
+        | LayoutFinding::ReservedNotEmpty { .. } => return "invalid_layout",
+        // `Unreadable`, and any finding added later, confirms nothing about the layout.
+        _ => return "io",
+    }
+    match detected.engine {
+        RecordedEngine::Recorded(engine) if engine != intended.engine => "wrong_identity",
+        RecordedEngine::Unrecognised => "wrong_identity",
+        _ => REBUILD_DETAIL,
+    }
+}
+
+/// The detected identity, in bounded names and numbers. The engine is the one the refusal's
+/// comparison recorded or, where nothing was compared, the one the target's shape names.
+fn with_identity(failure: Failure, detected: &DetectedIdentity) -> Failure {
+    let engine = match detected.engine {
+        RecordedEngine::Recorded(engine) | RecordedEngine::FromShape(engine) => {
+            engine.persisted_name()
+        }
+        RecordedEngine::NotRecorded => "not_recorded",
+        RecordedEngine::Unrecognised => "unrecognised",
+        _ => "unobserved",
+    };
+    let schema = detected
+        .schema
+        .map_or_else(|| "unobserved".to_owned(), |schema| schema.to_string());
+    let layout = match detected.layout {
+        LayoutFinding::NotInspected => None,
+        LayoutFinding::Missing { .. } => Some("missing"),
+        LayoutFinding::Extra { .. } => Some("extra"),
+        LayoutFinding::Mistyped { .. } => Some("mistyped"),
+        LayoutFinding::Unreadable => Some("unreadable"),
+        LayoutFinding::ReservedNotEmpty { .. } => Some("reserved_not_empty"),
+        _ => Some("unknown"),
+    };
+    failure
+        .with_field("detected_kind", detected.target_kind.map(target_kind_name))
+        .with_field("detected_engine", Some(engine))
+        .with_field("detected_schema", Some(&schema))
+        .with_field("layout", layout)
 }
 
 /// A facade that could not be built over the storage handle.
 fn refused_construction(error: &grax::Error) -> Failure {
     match error {
-        grax::Error::Storage(
-            error @ (StorageError::SchedulerAlreadyRunning | StorageError::Resource(_)),
-        ) => refused(ExitClass::ServiceRefused, "service", error),
+        grax::Error::Storage(error @ StorageError::SchedulerAlreadyRunning) => {
+            refused(ExitClass::ServiceRefused, "service", error)
+        }
         grax::Error::Storage(error) => refused_storage(error),
         other => refused(ExitClass::ServiceRefused, "service", other),
     }
@@ -269,6 +384,7 @@ pub(super) fn release(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grax_storage::{DatabaseTargetKind, IntendedIdentity};
 
     fn after(closed: Closed) -> Release {
         Release {
@@ -289,6 +405,120 @@ mod tests {
         );
         let in_time = after(Closed::released(limit, limit));
         assert_eq!(in_time.line(), "event=database_close status=released");
+    }
+
+    /// The rows no store on disk reaches: what a create or a construction can be refused with, and
+    /// the identities an open does not produce.
+    #[test]
+    fn a_storage_refusal_is_classed_by_its_typed_values() {
+        let exists = "error=TargetExists detected_kind=file detected_engine=unobserved \
+                      detected_schema=unobserved";
+        let schema = format!(
+            "error=MigrationRequired detected_engine=not_recorded detected_schema=9 \
+             guidance={REBUILD}"
+        );
+        let reason = || "secret_marker".to_owned();
+        for (error, class, detail, fields) in [
+            (
+                StorageError::target_exists_for_test(),
+                ExitClass::StorageRefused,
+                "io",
+                exists,
+            ),
+            (
+                StorageError::migration_required_for_test(9, 4),
+                ExitClass::StorageRefused,
+                "migration_required_rebuild",
+                schema.as_str(),
+            ),
+            (
+                StorageError::Corrupt(reason()),
+                ExitClass::StorageRefused,
+                "corruption",
+                "error=Corrupt",
+            ),
+            (
+                StorageError::MemoryConfigInvalid { reason: reason() },
+                ExitClass::ServiceRefused,
+                "service",
+                "error=MemoryConfigInvalid",
+            ),
+            (
+                StorageError::Resource(grax_core::ResourceLimit {
+                    owner: grax_core::MemoryOwner::StoreCache,
+                    requested: 1,
+                    in_use: 0,
+                    cap: 0,
+                }),
+                ExitClass::ServiceRefused,
+                "service",
+                "error=Resource",
+            ),
+            (
+                StorageError::DatabaseBusy {
+                    path: "secret_marker".into(),
+                },
+                ExitClass::StorageRefused,
+                "lock_conflict",
+                "error=DatabaseBusy",
+            ),
+            (
+                // An earlier corruption does not make this refusal one.
+                StorageError::WriteRefused {
+                    cause: Box::new(StorageError::Corrupt(reason())),
+                },
+                ExitClass::StorageRefused,
+                "io",
+                "error=WriteRefused",
+            ),
+        ] {
+            let failure = refused_storage(&error);
+            assert_eq!(
+                (failure.class, failure.detail, failure.fields.as_str()),
+                (class, detail, fields)
+            );
+        }
+    }
+
+    /// The two layout findings no store made here produces.
+    #[test]
+    fn a_layout_is_called_invalid_only_on_a_confirmed_finding() {
+        for (layout, detail, name) in [
+            (
+                LayoutFinding::Mistyped { family: "nodes" },
+                "invalid_layout",
+                "mistyped",
+            ),
+            (LayoutFinding::Unreadable, "io", "unreadable"),
+        ] {
+            let failure = refused_storage(&StorageError::MigrationRequired {
+                found: 0,
+                expected: 4,
+                compatibility: Box::new(CompatibilityMismatch {
+                    intended: IntendedIdentity {
+                        engine: EngineIdentity::of_this_build(),
+                        schema: 4,
+                    },
+                    detected: DetectedIdentity {
+                        target_kind: Some(DatabaseTargetKind::Directory),
+                        engine: RecordedEngine::NotRead,
+                        schema: None,
+                        layout,
+                    },
+                }),
+            });
+            assert_eq!(
+                (failure.class, failure.detail, failure.fields),
+                (
+                    ExitClass::StorageRefused,
+                    detail,
+                    format!(
+                        "error=MigrationRequired detected_kind=directory \
+                         detected_engine=unobserved detected_schema=unobserved layout={name}"
+                    ),
+                )
+            );
+        }
     }
 
     #[test]

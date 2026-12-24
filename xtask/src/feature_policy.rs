@@ -717,6 +717,39 @@ pub fn check_no_multi_thread_runtime(facts: &Facts) -> Vec<Violation> {
     }
 }
 
+/// The tokio features of what ships: no non-shipping package and no dev edge.
+#[rustfmt::skip]
+pub const SHIPPED_TOKIO_QUERY: RootedQuery = RootedQuery {
+    label: "shipped-tokio-feature", root: "tokio", read: Read::RootFeatures,
+    args: &["--workspace", "--exclude", "grax-testkit", "--exclude", "xtask", "--exclude", "graxbench",
+        "--all-features", "-e", "normal,build,features", "--target", "all", "-i", "tokio"],
+};
+
+/// `test-util`, tokio's paused test clock, is for dev dependencies only.
+pub fn check_no_shipped_test_util(facts: &Facts) -> Vec<Violation> {
+    let features: BTreeSet<&str> = names_with_label(facts, SHIPPED_TOKIO_QUERY.label).collect();
+    if features.is_empty() {
+        return vec![Violation(
+            "incomplete graph evidence: no shipped tokio feature".to_owned(),
+        )];
+    }
+    if features.contains("test-util") {
+        vec![Violation(
+            "a shipped package enables tokio feature test-util".to_owned(),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The shipped `test-util` rule over live evidence.
+pub fn shipped_tokio_violations() -> Vec<Violation> {
+    match live_facts(std::slice::from_ref(&SHIPPED_TOKIO_QUERY), keep_all) {
+        Ok(facts) => check_no_shipped_test_util(&facts),
+        Err(errors) => errors,
+    }
+}
+
 pub const TONIC_FEATURES_QUERY: RootedQuery = RootedQuery {
     label: "tonic-feature",
     root: "tonic",
@@ -1232,6 +1265,7 @@ fn evaluate() -> Vec<Violation> {
         }
     }
     violations.extend(storage_feature_violations());
+    violations.extend(shipped_tokio_violations());
     violations.extend(rocksdb_policy_violations());
     violations.extend(support_forwarding::support_forwarding_violations());
     violations.extend(engine_ownership::engine_ownership_violations());
@@ -1791,6 +1825,44 @@ mod tests {
                 "tokio feature rt-multi-thread is enabled".to_owned()
             )]
         );
+    }
+
+    #[test]
+    fn shipped_test_util_is_rejected() {
+        let shipped = |feature: &str| facts(&format!("shipped-tokio-feature {feature}\n"));
+        assert_eq!(check_no_shipped_test_util(&shipped("rt")), Vec::new());
+        assert_eq!(
+            check_no_shipped_test_util(&shipped("test-util")),
+            vec![Violation(
+                "a shipped package enables tokio feature test-util".to_owned()
+            )]
+        );
+        assert_eq!(check_no_shipped_test_util(&Facts::new()).len(), 1);
+
+        let raw = "0tokio v1.54.1\n1tokio feature \"test-util\"\n2grax-server v0.1.0 (/w)\n";
+        let nodes = parse_feature_tree(raw).expect("parses");
+        let facts = query_facts(&nodes, &SHIPPED_TOKIO_QUERY, |_| true).expect("rooted");
+        assert_eq!(
+            check_no_shipped_test_util(&facts),
+            vec![Violation(
+                "a shipped package enables tokio feature test-util".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn the_shipped_tokio_query_excludes_every_non_shipping_package() {
+        let args = SHIPPED_TOKIO_QUERY.args;
+        let excluded: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--exclude")
+            .map(|pair| pair[1])
+            .collect();
+        assert_eq!(excluded, NON_SHIPPING_PACKAGES);
+        assert!(args.contains(&"normal,build,features"));
+        assert!(args.contains(&"--all-features"));
+        assert!(args.windows(2).any(|pair| pair == ["--target", "all"]));
+        assert_eq!(shipped_tokio_violations(), Vec::new());
     }
 
     #[test]

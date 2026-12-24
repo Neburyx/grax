@@ -6,12 +6,12 @@
 //! querylog-consuming test funnels through this one process-global capturing subscriber (installed
 //! once). Compiled only under `cfg(test)`.
 //!
-//! Phase 5 Slice 16a expands the capture to keep events at ANY of the three observability targets —
-//! [`TARGET_QUERYLOG`] (`grax_query::querylog`), [`TARGET_ACCESS`] (`grax_server::access`), and
-//! [`TARGET_WRITE_OUTCOME`] (`grax_server::write_outcome`) — and records each event's originating
-//! `target` under the synthetic [`TARGET_KEY`] field so a test can filter by it (e.g. to join an
-//! access line with the query-log line for the same `request_id`). Events at any other target are
-//! ignored, exactly as before. S3a-f additionally captures every `grax_server::bootstrap` target so
+//! Phase 5 Slice 16a expands the capture to keep events at ANY of the observability targets —
+//! [`TARGET_QUERYLOG`] (`grax_query::querylog`), [`TARGET_ACCESS`] (`grax_server::access`) and
+//! [`TARGET_WRITE_OUTCOME`] (`grax_server::write_outcome`) — and the listeners' own,
+//! [`TARGET_LISTENER`] (`grax_server::listener`). It records each event's originating `target` under
+//! the synthetic [`TARGET_KEY`] field so a test can filter by it (e.g. to join an access line with
+//! the query-log line for the same `request_id`). Events at any other target are ignored. S3a-f additionally captures every `grax_server::bootstrap` target so
 //! its configuration-redaction proof cannot miss a module-local bootstrap event.
 //!
 //! Phase 5 Slice 22a-s7 adds per-test capture SESSIONS on top of the one shared subscriber, so a test
@@ -45,12 +45,20 @@ pub(crate) const TARGET_ACCESS: &str = "grax_server::access";
 /// 16a so the capture is ready for it).
 pub(crate) const TARGET_WRITE_OUTCOME: &str = "grax_server::write_outcome";
 
+/// The listeners' own target.
+pub(crate) const TARGET_LISTENER: &str = "grax_server::listener";
+
 /// The synthetic captured-event key under which the originating `target` is recorded (Phase 5 Slice
 /// 16a). No real observability event carries a field of this name, so it never collides.
 pub(crate) const TARGET_KEY: &str = "__target";
 
-/// The three observability targets this subscriber keeps.
-const CAPTURED_TARGETS: [&str; 3] = [TARGET_QUERYLOG, TARGET_ACCESS, TARGET_WRITE_OUTCOME];
+/// The targets this subscriber keeps.
+const CAPTURED_TARGETS: [&str; 4] = [
+    TARGET_QUERYLOG,
+    TARGET_ACCESS,
+    TARGET_WRITE_OUTCOME,
+    TARGET_LISTENER,
+];
 const BOOTSTRAP_TARGET_PREFIX: &str = "grax_server::bootstrap";
 
 /// One captured event's fields (`field name -> rendered value`), including the synthetic

@@ -4648,16 +4648,8 @@ mod phase5_statement {
         // injected engine text or the bound parameter value anywhere the caller or the log can see.
         // ================================================================================================
         {
-            let authority = TemporaryCleanupAuthority::new(
-                TemporaryDatabaseTarget::reserve("injected-status-write-commit-fail").unwrap(),
-            );
-            let (owned, plan) = open_backend(&authority);
-            let borrowed = owned.borrow();
-            let db = borrowed.handle();
             let secret = "SECRETInjectedStatusParam";
             let engine_text = "ENGINETEXTInjectedStatus-7d41";
-            let mut base_seq = db.commit_seq().unwrap();
-
             let cases = [
                 (
                     grax_storage::FaultStatusKind::Corruption,
@@ -4675,6 +4667,13 @@ mod phase5_statement {
                 ),
             ];
             for (kind, message, code, public, label) in cases {
+                let authority = TemporaryCleanupAuthority::new(
+                    TemporaryDatabaseTarget::reserve("injected-status-write-commit-fail").unwrap(),
+                );
+                let (owned, plan) = open_backend(&authority);
+                let borrowed = owned.borrow();
+                let db = borrowed.handle();
+                let base_seq = db.commit_seq().unwrap();
                 let src = format!("CREATE (n:{label} {{tag: $statusSecret}})");
                 let mut params: HashMap<String, Value> = HashMap::new();
                 params.insert("statusSecret".to_string(), Value::Str(secret.to_string()));
@@ -4705,12 +4704,32 @@ mod phase5_statement {
                 assert_one_error_log(&captured, "storage", &[secret, engine_text]);
 
                 assert_no_wake_or_leaked_writer(db, base_wakes);
-                base_seq =
-                    assert_write_lane_after_failed_commit(db, base_seq, 0, &[label], &["tag"]);
                 assert_governor_restored(&governor, base_gov, label);
+
+                // Both statuses say the store can no longer write, so only a reopened one does.
+                let refusal = db.begin_write().map(drop);
+                assert!(
+                    matches!(&refusal, Err(StorageError::WriteRefused { cause })
+                        if cause.code() == code),
+                    "{label}: {refusal:?}"
+                );
+                assert_eq!(db.commit_seq().unwrap(), base_seq, "{label}");
+                drop(borrowed);
+                drop(owned);
+                let reopened =
+                    OwnedTemporaryDatabase::create(&authority, |path| Database::open(path))
+                        .unwrap();
+                let borrowed = reopened.borrow();
+                assert_write_lane_after_failed_commit(
+                    borrowed.handle(),
+                    base_seq,
+                    0,
+                    &[label],
+                    &["tag"],
+                );
+                drop(borrowed);
+                reopened.close().unwrap();
             }
-            drop(borrowed);
-            owned.close().unwrap();
         }
 
         // ================================================================================================

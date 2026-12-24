@@ -14,19 +14,17 @@
 //! `grpc.rs` (which would make one transport module own the other's orchestration). Neither the service
 //! nor either listener module depends back on this one — dependency direction stays one-way.
 //!
-//! `grax-server` has no host/binary yet (P6 CLI is a stub), so the listener-owning bridge
-//! ([`shutdown_and_join`]), its outcome/error types, and the listener spawn/join wrappers all stay
-//! `pub(crate)`: a future host story must choose and review its own public facade for those
-//! deliberately, rather than this module speculatively exporting them. Slice 20.2-S4d is the one
-//! narrow, deliberate exception: [`shutdown`] is production-public because the minimal
-//! shutdown facade needs exactly one listener-free trigger reachable
-//! from outside the crate — it takes no listener join and awaits no listener task.
+//! Public here are the listener-free trigger [`shutdown`], and [`shutdown_hosted`] with its
+//! [`HostedShutdown`] and [`HostedShutdownError`], for a host that serves through [`Listener`]. The
+//! older bridge ([`shutdown_and_join`]), its outcome and error types and the raw join wrappers stay
+//! `pub(crate)`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::grpc::{GrpcListenerError, GrpcListenerJoin};
-use crate::lifecycle::{ShutdownReport, ShutdownResult};
-use crate::listener::{HttpListenerJoin, ListenerError};
+use crate::lifecycle::{ShutdownReport, ShutdownResult, ShutdownStatus};
+use crate::listener::{HttpListenerJoin, Listener, ListenerError, ListenerOutcome};
 use crate::service::ExecutionService;
 
 /// The HTTP listener task's completion: the outer [`tokio::task::JoinError`] preserves Tokio
@@ -95,6 +93,14 @@ pub(crate) struct ShutdownTaskJoinError {
 /// failure is still a successfully completed blocking task, so it surfaces as
 /// `Ok(ShutdownReport { status: Failed, .. })`; only the blocking task itself failing to complete
 /// (panicked/cancelled) is `Err(tokio::task::JoinError)`.
+///
+/// The coordinator needs a free thread of the blocking pool, which reads also use. No deadline,
+/// that of the reader drain included, runs while it waits for one, so size the pool above
+/// `max_read_concurrency`.
+///
+/// # Panics
+///
+/// Outside a Tokio runtime, or if the blocking pool has no thread and cannot start one.
 pub async fn shutdown(
     service: Arc<ExecutionService>,
 ) -> Result<ShutdownReport, tokio::task::JoinError> {
@@ -103,6 +109,115 @@ pub async fn shutdown(
     Ok(report_service
         .shutdown_coordinator()
         .project_shutdown_report())
+}
+
+/// What a hosted shutdown and its listeners came to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct HostedShutdown {
+    pub report: ShutdownReport,
+    /// `None` if no HTTP listener was given.
+    pub http: Option<ListenerOutcome>,
+    /// `None` if no gRPC listener was given.
+    pub grpc: Option<ListenerOutcome>,
+}
+
+impl HostedShutdown {
+    /// Whether the shutdown did everything and every listener given to it stopped.
+    pub fn clean(&self) -> bool {
+        self.report.status() == ShutdownStatus::Stopped
+            && [self.http, self.grpc]
+                .into_iter()
+                .flatten()
+                .all(|outcome| outcome == ListenerOutcome::Stopped)
+    }
+}
+
+/// The task running the shutdown did not finish, so there is no report. The listeners come back.
+///
+/// [`shutdown`] on the same service runs the shutdown if it never started; otherwise it returns its
+/// report, in which steps may be [`NotRun`](crate::StepOutcome::NotRun).
+///
+/// `Debug` leaves out the task's failure. [`source`](std::error::Error::source) gives it, and it
+/// can carry the text of a panic.
+#[non_exhaustive]
+pub struct HostedShutdownError {
+    pub http: Option<Listener>,
+    pub grpc: Option<Listener>,
+    source: tokio::task::JoinError,
+}
+
+impl std::fmt::Debug for HostedShutdownError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostedShutdownError")
+            .field("http", &self.http)
+            .field("grpc", &self.grpc)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Display for HostedShutdownError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the shutdown task did not finish")
+    }
+}
+
+impl std::error::Error for HostedShutdownError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Shut `service` down as [`shutdown`] does, then wait for its listeners to stop. Both get the
+/// same deadline, [`ShutdownDeadlines::transport_join`](crate::ShutdownDeadlines) after the
+/// shutdown returns; a service started with [`ExecutionService::start`] gets its default. A
+/// listener still serving then is left to finish on its own.
+///
+/// The service is only borrowed: whatever it still holds, it holds when the report arrives.
+/// The first poll only queues the shutdown on the blocking pool. From then on, dropping the call
+/// does not stop it, as long as the runtime lives until a thread has taken it: a runtime shut down
+/// before that cancels it, and [`shutdown`] must then be called again on another runtime. Dropping
+/// the call also gives up the listeners passed to it: a second call returns the report but cannot
+/// join them.
+///
+/// As [`shutdown`] does, this needs a free thread of the blocking pool, which reads also use. The
+/// reader drain deadline has not started while it waits for one, so size the pool above
+/// `max_read_concurrency`.
+///
+/// # Panics
+///
+/// - With a listener, on a runtime without its timer enabled. It panics before anything is shut
+///   down.
+/// - Outside a Tokio runtime, or if the blocking pool has no thread and cannot start one.
+pub async fn shutdown_hosted(
+    service: &Arc<ExecutionService>,
+    http: Option<Listener>,
+    grpc: Option<Listener>,
+) -> Result<HostedShutdown, Box<HostedShutdownError>> {
+    if http.is_some() || grpc.is_some() {
+        // The joins need the timer, and making a sleep panics without one: find out now, not once
+        // the database has closed. It is not awaited, so the first poll starts the shutdown.
+        drop(tokio::time::sleep(Duration::ZERO));
+    }
+    let report = match shutdown(Arc::clone(service)).await {
+        Ok(report) => report,
+        Err(source) => return Err(Box::new(HostedShutdownError { http, grpc, source })),
+    };
+    let limit = service
+        .hosted_options()
+        .unwrap_or_default()
+        .deadlines
+        .transport_join;
+    let deadline = (tokio::time::Instant::now() + limit).into_std();
+    let http = match http {
+        Some(listener) => Some(listener.join_until(deadline).await),
+        None => None,
+    };
+    let grpc = match grpc {
+        Some(listener) => Some(listener.join_until(deadline).await),
+        None => None,
+    };
+    Ok(HostedShutdown { report, http, grpc })
 }
 
 /// Run `service`'s complete synchronous D7 shutdown coordinator on Tokio's blocking pool, then —
@@ -640,5 +755,272 @@ mod phase5_tests {
             .expect("the bounded gRPC post-join refusal probe joins");
 
         drop(service);
+    }
+}
+
+#[cfg(test)]
+mod hosted_tests {
+    use super::*;
+
+    use std::future::Future as _;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    use grax::Database;
+    use grax_storage::path_is_claimed_for_test;
+    use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+
+    use crate::hosted::bounded;
+    use crate::lifecycle::{DurableOp, FaultPoint, ShutdownStep, TestGate};
+    use crate::{HostedOptions, ReleaseStatus, ServerConfig};
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// Removes the database on drop, so it is declared before whatever still uses it.
+    struct Scratch(TemporaryCleanupAuthority);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let removed = self.0.checked_cleanup();
+            if !std::thread::panicking() {
+                removed.expect("clean up temporary database");
+            }
+        }
+    }
+
+    struct OpenGate(Arc<TestGate>);
+
+    impl Drop for OpenGate {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    fn hosted(tag: &str, options: HostedOptions) -> (Scratch, Arc<ExecutionService>) {
+        let cleanup = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve(&format!("bridge-{tag}")).expect("reserve"),
+        );
+        let db = Database::create(cleanup.path().expect("reserved path")).expect("create");
+        let service = ExecutionService::start_hosted(db, ServerConfig::default(), options)
+            .expect("hosted start");
+        (Scratch(cleanup), service)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    fn ended() -> Listener {
+        Listener::of_task(async { Ok(()) })
+    }
+
+    fn serving_forever() -> Listener {
+        Listener::of_task(std::future::pending())
+    }
+
+    /// Hold the coordinator while the clock is moved on by two limits, run `during`, then let it
+    /// finish. Returns the outcome and how long the whole call took on that clock.
+    async fn with_the_coordinator_held(
+        service: &Arc<ExecutionService>,
+        http: Listener,
+        grpc: Listener,
+        during: impl FnOnce(),
+    ) -> (HostedShutdown, Duration) {
+        let gate = TestGate::new();
+        let _open = OpenGate(Arc::clone(&gate));
+        service
+            .shutdown_coordinator()
+            .lifecycle()
+            .arm_durable_fault(DurableOp::Writer, Some(Arc::clone(&gate)), false);
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let shutting = {
+            let service = Arc::clone(service);
+            tokio::spawn(async move { shutdown_hosted(&service, Some(http), Some(grpc)).await })
+        };
+        // A thread of its own: the clock holds still while the blocking pool has work, and only
+        // the coordinator should be what holds it.
+        let arrived = Arc::clone(&gate);
+        let (arrival, coordinator_arrived) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            arrived.wait_until_arrived();
+            let _ = arrival.send(());
+        });
+        coordinator_arrived.await.expect("the coordinator arrives");
+        tokio::time::advance(2 * LIMIT).await;
+        during();
+        gate.open();
+        let outcome = shutting.await.expect("task").expect("report");
+        (outcome, started.elapsed())
+    }
+
+    #[test]
+    fn both_joins_share_one_deadline_from_when_the_coordinator_returns() {
+        bounded(|| {
+            let (_scratch, service) = hosted("one-deadline", HostedOptions::default());
+            runtime().block_on(async {
+                let (outcome, took) = with_the_coordinator_held(
+                    &service,
+                    serving_forever(),
+                    serving_forever(),
+                    || {},
+                )
+                .await;
+                assert_eq!(outcome.http, Some(ListenerOutcome::TimedOut));
+                assert_eq!(outcome.grpc, Some(ListenerOutcome::TimedOut));
+                // Two limits passed in the coordinator and one is waited for both listeners.
+                assert!(took >= 3 * LIMIT && took < 4 * LIMIT, "{took:?}");
+                assert_eq!(
+                    outcome.report.release_status(),
+                    Some(ReleaseStatus::Released { overran: false })
+                );
+                assert_eq!(outcome.report.status(), ShutdownStatus::Stopped);
+                assert!(!outcome.clean());
+            });
+        });
+    }
+
+    #[test]
+    fn a_listener_that_ends_during_the_coordinator_is_reported_as_it_ended() {
+        bounded(|| {
+            let (_scratch, service) = hosted("ends-during", HostedOptions::default());
+            runtime().block_on(async {
+                let (end, ending) = tokio::sync::oneshot::channel::<()>();
+                let http = Listener::of_task(async move {
+                    let _ = ending.await;
+                    Ok(())
+                });
+                let (outcome, _) =
+                    with_the_coordinator_held(&service, http, serving_forever(), || {
+                        end.send(()).expect("still serving");
+                    })
+                    .await;
+                assert_eq!(outcome.http, Some(ListenerOutcome::Stopped));
+                assert_eq!(outcome.grpc, Some(ListenerOutcome::TimedOut));
+                assert!(!outcome.clean());
+            });
+        });
+    }
+
+    #[test]
+    fn clean_needs_every_given_listener_to_have_stopped() {
+        bounded(|| {
+            let (_scratch, service) = hosted("clean", HostedOptions::default());
+            runtime().block_on(async {
+                let failed = || {
+                    Listener::of_task(async {
+                        Err(ListenerError::Io(std::io::Error::other("accept failed")))
+                    })
+                };
+                let none = shutdown_hosted(&service, None, None).await.expect("report");
+                assert_eq!((none.http, none.grpc), (None, None));
+                assert!(none.clean());
+                let one = shutdown_hosted(&service, None, Some(ended()))
+                    .await
+                    .expect("report");
+                assert_eq!((one.http, one.grpc), (None, Some(ListenerOutcome::Stopped)));
+                assert!(one.clean());
+                for (http, grpc) in [(Some(failed()), Some(ended())), (None, Some(failed()))] {
+                    let outcome = shutdown_hosted(&service, http, grpc).await.expect("report");
+                    assert_eq!(outcome.report.status(), ShutdownStatus::Stopped);
+                    assert!(!outcome.clean(), "{outcome:?}");
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn a_failed_shutdown_task_hands_the_listeners_back() {
+        bounded(|| {
+            let (_scratch, service) = hosted("task-failed", HostedOptions::default());
+            // The second fault lands while the coordinator is recovering from the first.
+            let coordinator = service.shutdown_coordinator();
+            coordinator.arm_fault_for_test(FaultPoint::BeforeBarrier(ShutdownStep::CancelWork));
+            coordinator
+                .arm_fault_for_test(FaultPoint::BarrierRecorded(ShutdownStep::FinishCommits));
+            runtime().block_on(async {
+                let failed = shutdown_hosted(&service, Some(ended()), Some(ended()))
+                    .await
+                    .expect_err("the task fails");
+                assert!(std::error::Error::source(&failed).is_some());
+                let shown = format!("{failed:?}");
+                assert!(!shown.contains("injected"), "{shown}");
+                let report = shutdown(Arc::clone(&service)).await.expect("published");
+                assert_eq!(report.status(), ShutdownStatus::Failed);
+                let deadline = std::time::Instant::now() + LIMIT;
+                for listener in [failed.http, failed.grpc] {
+                    let listener = listener.expect("handed back");
+                    assert_eq!(
+                        listener.join_until(deadline).await,
+                        ListenerOutcome::Stopped
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn an_incomplete_close_still_claims_the_path_when_the_report_arrives() {
+        bounded(|| {
+            let mut options = HostedOptions::default();
+            options.close_limits.time_limit = Duration::ZERO;
+            let (scratch, service) = hosted("incomplete", options);
+            let path = scratch.0.path().expect("reserved path");
+            let outcome = runtime()
+                .block_on(shutdown_hosted(&service, None, None))
+                .expect("report");
+            assert_eq!(
+                outcome.report.release_status(),
+                Some(ReleaseStatus::NotCompleted)
+            );
+            assert!(!outcome.clean());
+            assert_eq!(Arc::strong_count(&service), 1);
+            assert!(path_is_claimed_for_test(&path).expect("resolve"));
+            drop(service);
+            assert!(!path_is_claimed_for_test(&path).expect("resolve"));
+        });
+    }
+
+    #[test]
+    fn a_call_dropped_after_one_poll_still_shuts_the_service_down() {
+        bounded(|| {
+            let (_scratch, service) = hosted("dropped", HostedOptions::default());
+            runtime().block_on(async {
+                let mut call = Box::pin(shutdown_hosted(&service, Some(serving_forever()), None));
+                std::future::poll_fn(|context| {
+                    assert!(call.as_mut().poll(context).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                drop(call);
+
+                let give_up = std::time::Instant::now() + LIMIT;
+                while !service.shutdown_coordinator().has_begun() {
+                    assert!(std::time::Instant::now() < give_up, "never begun");
+                    std::thread::yield_now();
+                }
+                let report = shutdown(Arc::clone(&service)).await.expect("report");
+                assert_eq!(report.status(), ShutdownStatus::Stopped);
+            });
+        });
+    }
+
+    #[test]
+    fn a_runtime_without_a_timer_is_refused_before_anything_stops() {
+        bounded(|| {
+            let (_scratch, service) = hosted("no-timer", HostedOptions::default());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let refused = catch_unwind(AssertUnwindSafe(|| {
+                runtime.block_on(async {
+                    shutdown_hosted(&service, Some(ended()), None).await.is_ok()
+                })
+            }));
+            assert!(refused.is_err(), "no timer");
+            assert!(!service.shutdown_coordinator().has_begun());
+        });
     }
 }

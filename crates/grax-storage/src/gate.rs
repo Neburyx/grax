@@ -242,6 +242,12 @@ impl WriteGate {
         lock_inner(&self.shared).queue.len()
     }
 
+    /// Whether a permit is held now. Introspection, like [`WriteGate::waiter_count`].
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn permit_held(&self) -> bool {
+        lock_inner(&self.shared).active
+    }
+
     /// Passive, read-only snapshot of grant counters and per-class most-recent grant sequence (Slice
     /// 20.1). Diagnostic only; it cannot forge a ticket, acquire, or expose the gate/permit.
     pub(crate) fn turns(&self) -> WriteGateTurns {

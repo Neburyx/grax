@@ -105,6 +105,7 @@ pub fn map_write_error(e: StorageError) -> TraverseError {
         | StorageError::NoSpace
         | StorageError::BackgroundFailure(_)
         | StorageError::WriteStopped
-        | StorageError::CommitSequenceExhausted) => TraverseError::Storage(e),
+        | StorageError::CommitSequenceExhausted
+        | StorageError::WriteRefused { .. }) => TraverseError::Storage(e),
     }
 }

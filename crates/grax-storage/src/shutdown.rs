@@ -120,7 +120,10 @@ pub struct CloseReport {
     pub disk_headroom: MaintenanceFigure,
 }
 
-/// A close that did not happen. It carries the handle back, still usable.
+/// A close that did not happen. It carries the handle back. A storage failure at a close step can
+/// leave that handle refusing every write until a new open; ask
+/// [`Database::write_refusal`](crate::Database::write_refusal). Dropping it frees the path once
+/// nothing else holds the database.
 pub struct CloseError {
     pub(crate) cause: CloseCause,
     pub(crate) elapsed: Duration,
@@ -144,7 +147,9 @@ impl CloseError {
         self.limit
     }
 
-    /// The handle, usable as before the call.
+    /// The handle. It is as it was before the call unless a storage failure at a close step left it
+    /// refusing writes; see [`Database::write_refusal`](crate::Database::write_refusal). Dropping it
+    /// frees the path once nothing else holds the database.
     pub fn into_database(self) -> Database {
         self.database
     }

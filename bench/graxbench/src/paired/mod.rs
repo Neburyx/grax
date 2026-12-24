@@ -8,7 +8,9 @@ use grax_storage::Database;
 
 use crate::arm;
 
+mod disk;
 mod drive;
+mod engine_log;
 mod gate;
 mod identity;
 mod latency;

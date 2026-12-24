@@ -169,13 +169,41 @@ pub fn read(
 #[cfg(test)]
 pub(in crate::paired) mod tests {
     use super::{
-        super::{settings::Requested, tests::Scratch},
+        super::{disk, settings::Requested, tests::Scratch},
         *,
     };
     use grax_core::{NodeId, PropMap};
 
+    /// Counters that grow by the same at each reading, so that a run's two differ by one step.
+    fn grown(file: &str) -> io::Result<String> {
+        thread_local!(static READINGS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) });
+        let at = usize::from(file == "/proc/diskstats");
+        let mut readings = READINGS.get();
+        readings[at] += 1;
+        READINGS.set(readings);
+        let n = readings[at];
+        Ok(if at == 0 {
+            let step = n << 30;
+            format!(
+                "rchar: 1\nwchar: {}\nread_bytes: {step}\nwrite_bytes: {}\ncancelled_write_bytes: {}\n",
+                4 * step,
+                2 * step,
+                3 * step
+            )
+        } else {
+            // The device of the directory the tests' stores are made in.
+            let (major, minor) = disk::device(&std::env::temp_dir())?;
+            format!(
+                "0 0 other 1 1 1 1 1 1 1\n {major} {minor} d 1 0 {} 0 1 0 {} 0\n",
+                2048 * n,
+                4096 * n
+            )
+        })
+    }
+
     pub(in crate::paired) fn host_answers(path: &str) -> io::Result<String> {
         Ok(match path {
+            "/proc/self/io" | "/proc/diskstats" => return grown(path),
             "/proc/self/status" => {
                 "VmHWM:\t 9 kB\nVmRSS:\t 3 kB\nRssAnon:\t 1 kB\nRssFile:\t 2 kB\n"
             }

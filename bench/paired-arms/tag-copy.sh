@@ -12,7 +12,7 @@ arms=$(cd "$(dirname "$0")" && pwd)
 bench=$(dirname "$arms")
 tree=${1:?usage: tag-copy.sh TREE|--main-hash}
 shared=(graxbench/src/bin/paired-driver.rs
-    graxbench/src/paired/{mod,drive,gate,identity,latency,lookup,memory,mix,observe,record,settings}.rs
+    graxbench/src/paired/{mod,disk,drive,engine_log,gate,identity,latency,lookup,memory,mix,observe,record,settings}.rs
     graxbench/src/paired/second/{mod,expected,interval}.rs)
 
 if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi

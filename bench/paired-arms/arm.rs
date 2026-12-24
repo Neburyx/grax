@@ -15,6 +15,8 @@ use crate::paired::{
 };
 
 pub const ARM: &str = "rocksdb";
+/// The engine writes, beside its files, a `LOG` of each table it makes.
+pub const HAS_ENGINE_LOG: bool = true;
 
 /// What `Database::create` does with a commit's effects: nothing.
 struct Discard;
@@ -169,8 +171,17 @@ fn stated(options: &str, header: &str, key: &str) -> Vec<Option<u64>> {
     sections
 }
 
-/// The log trigger of the database, and the write buffer of every family.
+/// The log trigger of the database, the write buffer of every family, and that the engine writes
+/// through calls the process's counters see, not through mapped memory.
 fn confirm_options(options: &str, trigger: u64, family_buffer: u64) -> Result<(), String> {
+    let mapped: Vec<_> = options
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("allow_mmap_writes="))
+        .collect();
+    if mapped != ["allow_mmap_writes=false"] {
+        return Err("the engine's options do not say that writes are not memory-mapped".into());
+    }
     for (header, key, expected) in [
         ("[DBOptions]", "max_total_wal_size", trigger),
         ("[CFOptions ", "write_buffer_size", family_buffer),
@@ -275,8 +286,9 @@ mod tests {
 
     #[test]
     fn an_options_file_that_differs_or_does_not_say_is_refused() {
-        let right = "[DBOptions]\n  max_total_wal_size=9\n[CFOptions \"a\"]\n  \
-                     write_buffer_size=4\n[CFOptions \"b\"]\n  write_buffer_size=4\n";
+        let right = "[DBOptions]\n  allow_mmap_writes=false\n  max_total_wal_size=9\n\
+                     [CFOptions \"a\"]\n  write_buffer_size=4\n[CFOptions \"b\"]\n  \
+                     write_buffer_size=4\n";
         assert_eq!(confirm_options(right, 9, 4), Ok(()));
         for wrong in [
             right.replace("wal_size=9", "wal_size=8"),
@@ -290,6 +302,8 @@ mod tests {
             // One family does not say, and the other does.
             right.replacen("write_buffer_size=4", "", 1),
             right.replace("[DBOptions]", "[Other]"),
+            right.replace("mmap_writes=false", "mmap_writes=true"),
+            right.replace("allow_mmap_writes=false", ""),
         ] {
             assert!(confirm_options(&wrong, 9, 4).is_err(), "{wrong}");
         }

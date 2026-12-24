@@ -1,0 +1,281 @@
+//! What the engine's own log says it wrote to table files, read after the store is closed.
+
+use std::{collections::BTreeMap, fs, io, path::Path};
+
+use serde_json::Value;
+
+/// The job that wrote a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Flush,
+    /// A flush of what the write-ahead log held when the store was opened.
+    Recovery,
+    Compaction,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Table {
+    pub origin: Origin,
+    pub family: String,
+    pub bytes: u64,
+}
+
+/// A job as the log tells of it. An atomic flush is one job that starts and finishes once for
+/// each family.
+struct Job {
+    origin: Origin,
+    started: u64,
+    finished: u64,
+    tables: u64,
+}
+
+/// The tables one whole log names. Refuses a log that does not begin and end as a closed
+/// engine's does, one with a job that did not finish as often as it started, a compaction that
+/// does not name as many tables as it says it made, and a table of no job. A flush says no number
+/// of tables, so a lost line of one is not noticed.
+pub fn tables(log: &str) -> Result<Vec<Table>, String> {
+    let begins = log
+        .lines()
+        .next()
+        .is_some_and(|l| l.contains("RocksDB version:"));
+    let ends = log
+        .lines()
+        .next_back()
+        .is_some_and(|l| l.ends_with("Shutdown complete"));
+    if !(begins && ends && log.ends_with('\n')) {
+        return Err("the engine's log is not whole, from its first line to its shutdown".into());
+    }
+    let mut jobs: BTreeMap<u64, Job> = BTreeMap::new();
+    let mut tables = Vec::new();
+    for line in log.lines() {
+        let Some((_, event)) = line.split_once("EVENT_LOG_v1 ") else {
+            continue;
+        };
+        let unread = || format!("an unreadable event in the engine's log: {event}");
+        let event: Value = serde_json::from_str(event).map_err(|_| unread())?;
+        let job = || event["job"].as_u64().ok_or_else(unread);
+        let origin = match event["event"].as_str() {
+            Some("flush_started") => Origin::Flush,
+            Some("recovery_started") => Origin::Recovery,
+            Some("compaction_started") => Origin::Compaction,
+            Some(name @ ("flush_finished" | "recovery_finished" | "compaction_finished")) => {
+                let job = jobs
+                    .get_mut(&job()?)
+                    .ok_or("a job finished that never started")?;
+                job.finished += 1;
+                if name == "compaction_finished"
+                    && event["num_output_files"].as_u64() != Some(job.tables)
+                {
+                    return Err("a compaction does not name as many tables as it made".into());
+                }
+                continue;
+            }
+            Some("table_file_creation") => {
+                let job = jobs.get_mut(&job()?).ok_or("a table of no known job")?;
+                job.tables += 1;
+                let origin = job.origin;
+                let family = event["cf_name"].as_str().ok_or_else(unread)?.into();
+                let bytes = event["file_size"].as_u64().ok_or_else(unread)?;
+                tables.push(Table {
+                    origin,
+                    family,
+                    bytes,
+                });
+                continue;
+            }
+            _ => continue,
+        };
+        let job = jobs.entry(job()?).or_insert(Job {
+            origin,
+            started: 0,
+            finished: 0,
+            tables: 0,
+        });
+        job.started += 1;
+    }
+    if jobs.values().any(|job| job.started != job.finished) {
+        return Err("the engine's log has a job that did not finish as often as it started".into());
+    }
+    Ok(tables)
+}
+
+/// The log files a store holds. The engine begins a new one at each open and renames the last.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Files {
+    current: bool,
+    old: usize,
+}
+
+pub fn files(store: &Path) -> io::Result<Files> {
+    let mut files = Files {
+        current: false,
+        old: 0,
+    };
+    for entry in fs::read_dir(store)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        files.current |= name == "LOG";
+        files.old += usize::from(name.starts_with("LOG.old."));
+    }
+    Ok(files)
+}
+
+/// The bytes of the tables the one open of the store since `before` wrote: flushed, flushed at
+/// the open from the write-ahead log, and compacted.
+pub fn written(store: &Path, before: &Files) -> Result<[u64; 3], String> {
+    let now = files(store).map_err(|error| error.to_string())?;
+    if !now.current || now.old != before.old + usize::from(before.current) {
+        return Err("the engine's log was rotated in the run, or there is none".into());
+    }
+    let log = fs::read(store.join("LOG")).map_err(|error| error.to_string())?;
+    let mut sums = [0u64; 3];
+    for table in tables(&String::from_utf8_lossy(&log))? {
+        let sum = &mut sums[match table.origin {
+            Origin::Flush => 0,
+            Origin::Recovery => 1,
+            Origin::Compaction => 2,
+        }];
+        *sum = sum.checked_add(table.bytes).ok_or("more than 64 bits")?;
+    }
+    Ok(sums)
+}
+
+#[cfg(test)]
+pub(in crate::paired) mod tests {
+    use super::{
+        super::{settings::Requested, tests::Scratch},
+        *,
+    };
+    use crate::arm;
+    use grax_core::PropMap;
+
+    /// The lines of a real log, cut to the fields that are read.
+    pub(in crate::paired) const LOG: &str = concat!(
+        "2026/12/24-13:20:35.638716 1 RocksDB version: 11.8.1\n",
+        r#"t 1 EVENT_LOG_v1 {"job": 1, "event": "recovery_started"}"#,
+        "\n",
+        r#"t 1 EVENT_LOG_v1 {"cf_name": "meta", "job": 1, "event": "table_file_creation", "file_size": 1500}"#,
+        "\n",
+        r#"t 1 EVENT_LOG_v1 {"job": 1, "event": "recovery_finished"}"#,
+        "\n",
+        r#"t 1 EVENT_LOG_v1 {"job": 5, "event": "flush_started"}"#,
+        "\n",
+        r#"t 1 EVENT_LOG_v1 {"cf_name": "nodes", "job": 5, "event": "table_file_creation", "file_size": 14877}"#,
+        "\n",
+        r#"t 1 (Original Log Time t) EVENT_LOG_v1 {"job": 5, "event": "flush_finished"}"#,
+        "\n",
+        r#"t 1 EVENT_LOG_v1 {"job": 6, "event": "compaction_started"}"#,
+        "\n",
+        r#"t 1 EVENT_LOG_v1 {"cf_name": "meta", "job": 6, "event": "table_file_creation", "file_size": 1493}"#,
+        "\n",
+        r#"t 1 EVENT_LOG_v1 {"job": 6, "event": "compaction_finished", "num_output_files": 1}"#,
+        "\n",
+        r#"t 1 EVENT_LOG_v1 {"job": 7, "event": "trivial_move"}"#,
+        "\n",
+        "t 1 [db/db_impl/db_impl.cc:1026] Shutdown complete\n",
+    );
+
+    #[test]
+    fn each_table_is_of_the_job_that_made_it() {
+        let read = tables(LOG).unwrap();
+        let read: Vec<_> = read
+            .iter()
+            .map(|t| (t.origin, t.family.as_str(), t.bytes))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (Origin::Recovery, "meta", 1500),
+                (Origin::Flush, "nodes", 14877),
+                (Origin::Compaction, "meta", 1493)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_job_finishes_as_often_as_it_starts_and_names_the_tables_it_made() {
+        let start = r#"t 1 EVENT_LOG_v1 {"job": 5, "event": "flush_started"}"#;
+        let finish =
+            r#"t 1 (Original Log Time t) EVENT_LOG_v1 {"job": 5, "event": "flush_finished"}"#;
+        // Two families in one job.
+        let both = LOG
+            .replace(start, &format!("{start}\n{start}"))
+            .replace(finish, &format!("{finish}\n{finish}"));
+        assert!(tables(&both).is_ok());
+        for one in [start, finish] {
+            let extra = LOG.replace(one, &format!("{one}\n{one}"));
+            assert!(tables(&extra).is_err(), "{one}");
+        }
+        for wrong in ["0", "2"] {
+            let said = format!("\"num_output_files\": {wrong}");
+            let other = LOG.replace("\"num_output_files\": 1", &said);
+            assert!(tables(&other).is_err(), "{wrong}");
+        }
+    }
+
+    /// The engine's own log of a flush of many families at once, which the small trigger brings.
+    #[test]
+    fn a_real_atomic_flush_is_read() {
+        // redb has no log to read.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let scratch = Scratch::new("atomic-flush");
+        let path = scratch.0.join("store");
+        let mut settings = Requested::defaults(32 << 20);
+        settings.log_flush_trigger_bytes = 1 << 20;
+        let database = arm::create(&path, &settings).unwrap();
+        for _ in 0..40 {
+            let write = database.begin_write().unwrap();
+            for _ in 0..1000 {
+                write.create_node(Vec::new(), PropMap::new()).unwrap();
+            }
+            write.commit().unwrap();
+        }
+        drop(database);
+        let log = fs::read(path.join("LOG")).unwrap();
+        let read = tables(&String::from_utf8_lossy(&log)).unwrap();
+        let flushed = read.iter().filter(|table| table.origin == Origin::Flush);
+        let families: std::collections::BTreeSet<_> = flushed.map(|table| &table.family).collect();
+        assert!(families.len() > 1, "{families:?}");
+    }
+
+    #[test]
+    fn a_log_that_is_cut_is_refused() {
+        let lines: Vec<_> = LOG.split_inclusive('\n').collect();
+        let without = |at: usize| {
+            let mut lines = lines.clone();
+            lines.remove(at);
+            lines.concat()
+        };
+        // The first line, a finish, a start and the last line.
+        for at in [0, 6, 7, lines.len() - 1] {
+            assert!(tables(&without(at)).is_err(), "{at}");
+        }
+        assert!(tables(LOG.trim_end()).is_err());
+        // A table whose job the log never names.
+        let mut orphan = lines.clone();
+        orphan.drain(6..7);
+        orphan.remove(4);
+        assert!(tables(&orphan.concat())
+            .unwrap_err()
+            .contains("no known job"));
+        // A flush's table: no count of tables would tell that it was skipped.
+        let broken = LOG.replace("\"file_size\": 14877}", "\"file_si");
+        assert!(tables(&broken).is_err());
+    }
+
+    #[test]
+    fn a_log_that_was_rotated_is_refused() {
+        let scratch = Scratch::new("engine-log");
+        let store = &scratch.0;
+        fs::write(store.join("LOG"), "of the open before").unwrap();
+        let before = files(store).unwrap();
+        fs::rename(store.join("LOG"), store.join("LOG.old.1")).unwrap();
+        assert!(written(store, &before).is_err(), "no log");
+        fs::write(store.join("LOG"), LOG).unwrap();
+        assert_eq!(written(store, &before), Ok([14877, 1500, 1493]));
+        fs::write(store.join("LOG.old.2"), "").unwrap();
+        assert!(written(store, &before).unwrap_err().contains("rotated"));
+    }
+}

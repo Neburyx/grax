@@ -12,6 +12,7 @@ use crate::paired::{
 };
 
 pub const ARM: &str = "redb";
+pub const HAS_ENGINE_LOG: bool = false;
 
 /// What `Database::create` does with a commit's effects: nothing.
 struct Discard;

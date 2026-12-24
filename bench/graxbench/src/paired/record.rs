@@ -7,6 +7,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
+    disk,
     drive::WritePath,
     identity::{is_sha256, Host},
     latency::COMMIT_FIGURES,
@@ -230,6 +231,10 @@ pub struct Record {
     pub end_memory_at: Option<String>,
     /// Read with the memory figures, when measuring.
     pub pressure: Option<Pressure>,
+    /// Between which points the bytes were counted, when measuring.
+    pub byte_window: Option<String>,
+    /// What the byte figures count and which of them compares two runs, when measuring.
+    pub byte_notes: Option<String>,
     pub phases: Vec<PhaseRecord>,
 }
 
@@ -357,7 +362,14 @@ impl Record {
             )?;
             require_figures(&self.figures, &RUN_FIGURES)?;
             require_figures(&self.figures, &memory::names().collect::<Vec<_>>())?;
+            require_figures(&self.figures, &disk::names().collect::<Vec<_>>())?;
             rules(&[
+                (
+                    self.build.engine != "rocksdb" || disk::adds_up(&self.figures),
+                    "the engine's bytes and the rest are not the bytes passed to write calls",
+                ),
+                (self.byte_window.is_some(), "no byte window"),
+                (self.byte_notes.is_some(), "no byte notes"),
                 (
                     read_whole(&self.pressure),
                     "the memory pressure was not read whole",
@@ -468,6 +480,7 @@ pub(in crate::paired) mod tests {
     use serde_json::json;
 
     use super::{super::drive::tests::recorded, *};
+    use crate::arm;
 
     pub(in crate::paired) fn measured() -> Record {
         recorded(false, true)
@@ -502,7 +515,7 @@ pub(in crate::paired) mod tests {
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 32] = [
+        let breaks: [Break; 34] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -534,6 +547,8 @@ pub(in crate::paired) mod tests {
             |r| r.phases[0].pressure = None,
             |r| r.commit_interval = None,
             |r| r.end_memory_at = None,
+            |r| r.byte_window = None,
+            |r| r.byte_notes = None,
             |r| r.pressure = Some(Pressure::Inapplicable(String::new())),
             |r| {
                 r.pressure = Some(Pressure::Read {
@@ -581,6 +596,7 @@ pub(in crate::paired) mod tests {
             reason: reason.into(),
         };
         let run = RUN_FIGURES.into_iter().chain(memory::names());
+        let run = run.chain(disk::names());
         let places = run.map(|name| (None, name));
         let applied = COMMIT_FIGURES.into_iter().chain(ENGINE_FIGURES);
         let applied = applied.map(|name| (Some(0), name));
@@ -601,7 +617,18 @@ pub(in crate::paired) mod tests {
             assert!(with(None).is_err(), "{name}");
             assert!(with(Some(failed.clone())).is_err(), "{name}");
             assert!(with(Some(inapplicable(""))).is_err(), "{name}");
-            assert!(with(Some(inapplicable("the engine has none"))).is_ok());
+            // A part of the split cannot go missing from it, whatever the reason given.
+            let split = arm::ARM == "rocksdb"
+                && (disk::ENGINE.contains(&name) || name == "process_wchar_bytes");
+            assert_eq!(
+                with(Some(inapplicable("the engine has none"))).is_ok(),
+                !split,
+                "{name}"
+            );
+            if split {
+                let one_more = with(Some(Figure::Measured { value: u64::MAX }));
+                assert!(one_more.is_err(), "{name}");
+            }
             // Only an accounting row may cover a part, and it says which.
             let partial = |reason: &str| Figure::Partial {
                 value: 1,

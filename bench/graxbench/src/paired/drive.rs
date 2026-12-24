@@ -9,6 +9,7 @@ use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    disk,
     gate::{Mode, Run},
     identity::Host,
     latency::Histogram,
@@ -404,6 +405,13 @@ const COMMIT_INTERVAL: &str =
     "from before begin_write to the return of commit, the edges prepared \
      before it; not comparable with an earlier figure that timed commit() alone";
 const END_MEMORY_AT: &str = "after the last phase, before the reopen";
+const BYTE_WINDOW: &str = "from before the store is opened to after it is closed, before the \
+     reopen; writeback is not waited for, so the device's counters can lack the run's last writes";
+const BYTE_NOTES: &str = "process_wchar_bytes is what the process passed to write calls: two runs \
+     are compared on it, and log and everything else is it less the three table figures, by \
+     subtraction. process_written_bytes counts pages dirtied, depends on whether writes wait for \
+     the drive, and is for write amplification only. Between the two samples the process writes \
+     the store's own files and nothing else";
 
 /// Said of a warmed lookup after `maintain`.
 const WARMED_AFTER_COMPACTION: &str =
@@ -429,8 +437,8 @@ pub fn drive(
         debug: cfg!(debug_assertions),
     };
     // Before the store is opened: a run that lacks one of these can make no record.
-    let (run_mode, kernel, at_start) = match mode {
-        Mode::Check => (RunMode::Check, None, Figures::new()),
+    let (run_mode, kernel, at_start, started) = match mode {
+        Mode::Check => (RunMode::Check, None, Figures::new(), None),
         Mode::Measure(_) => {
             measured_identity(
                 &build,
@@ -445,7 +453,8 @@ pub fn drive(
             let kernel = kernel.ok_or("no kernel release")?;
             // What the host is asked for at the end is tried now.
             let at_start = memory::start(sources.read)?;
-            (RunMode::Measure, Some(kernel), at_start)
+            let started = disk::sample(path, sources.read)?;
+            (RunMode::Measure, Some(kernel), at_start, Some(started))
         }
     };
     let stream = cell.input.stream()?;
@@ -592,6 +601,12 @@ pub fn drive(
         pressure = Some(read);
     }
     drop(database);
+    // The end of the run's bytes: closed, and not yet reopened.
+    if let Some(started) = started {
+        let ended = disk::sample(path, sources.read)?;
+        let edges = from - cell.input.loaded;
+        figures.extend(disk::figures(path, &started, &ended, edges)?);
+    }
 
     let database = arm::open(path, &cell.settings)?;
     let found = observed(&database, stream.nodes())?;
@@ -637,6 +652,8 @@ pub fn drive(
         commit_interval: (run_mode == RunMode::Measure).then(|| COMMIT_INTERVAL.into()),
         end_memory_at: (run_mode == RunMode::Measure).then(|| END_MEMORY_AT.into()),
         pressure,
+        byte_window: (run_mode == RunMode::Measure).then(|| BYTE_WINDOW.into()),
+        byte_notes: (run_mode == RunMode::Measure).then(|| BYTE_NOTES.into()),
         phases,
     };
     record.check()?;
@@ -646,12 +663,13 @@ pub fn drive(
 #[cfg(test)]
 pub(in crate::paired) mod tests {
     use std::{
-        io,
+        fs, io,
         sync::atomic::{AtomicU32, Ordering},
         time::Duration,
     };
 
     use super::{
+        super::engine_log::{self, Origin},
         super::{
             gate::{Cell, Supplied},
             latency::COMMIT_FIGURES,
@@ -1012,6 +1030,113 @@ pub(in crate::paired) mod tests {
         }
         assert!(applied.pressure.is_some() && record.phases[1].pressure.is_none());
         assert_eq!(record.environment.kernel.as_deref(), Some("6.0"));
+        // The counters are read before the store is opened and after it is closed, once each.
+        for (name, value) in [
+            ("process_read_bytes", 1 << 30),
+            ("process_written_bytes", 2 << 30),
+            ("process_cancelled_write_bytes", 3 << 30),
+            ("device_read_bytes", 2048 * 512),
+            ("device_written_bytes", 4096 * 512),
+            ("process_wchar_bytes", 4 << 30),
+            ("applied_edges", 23 - 11),
+        ] {
+            assert_eq!(record.figures[name], measured(value), "{name}");
+        }
+        assert_eq!(record.byte_window.as_deref(), Some(BYTE_WINDOW));
+        assert_eq!(record.byte_notes.as_deref(), Some(BYTE_NOTES));
+    }
+
+    #[test]
+    fn the_engine_s_bytes_are_its_log_s_and_the_rest_is_by_subtraction() {
+        let record = recorded(false, true);
+        let value = |name: &str| match record.figures[name] {
+            Figure::Measured { value } => Some(value),
+            _ => None,
+        };
+        if arm::ARM == "redb" {
+            assert!(disk::ENGINE.iter().all(|name| value(name).is_none()));
+            return;
+        }
+        assert!(value("engine_flushed_bytes") > Some(0));
+        assert!(disk::adds_up(&record.figures));
+    }
+
+    #[test]
+    fn what_the_open_flushes_of_the_base_is_held_apart() {
+        // redb has no log to replay.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let scratch = Scratch::new("recovered");
+        // Loaded and closed with nothing flushed, and too little applied to flush.
+        let mut cell = cell(false);
+        cell.phases = vec![apply(WritePath::Ordinary, 4, 23)];
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        let mut clock = || Duration::ZERO;
+        let record = measure(&path, &cell, &expected, &mut clock).unwrap();
+        let measured = |value| Figure::Measured { value };
+        // The reopen renamed the run's log; it is the newest of the old ones.
+        let old = fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let run = old
+            .filter(|file| file.to_string_lossy().contains("LOG.old."))
+            .max()
+            .unwrap();
+        let tables = engine_log::tables(&fs::read_to_string(run).unwrap()).unwrap();
+        let of = |origin| {
+            let tables = tables.iter().filter(move |table| table.origin == origin);
+            tables.map(|table| table.bytes).sum::<u64>()
+        };
+        let recovered = of(Origin::Recovery);
+        assert!(recovered > 0);
+        let held = &record.figures;
+        assert_eq!(held["engine_recovery_flushed_bytes"], measured(recovered));
+        assert_eq!(held["engine_flushed_bytes"], measured(of(Origin::Flush)));
+        // What the run flushed itself is the open's own small flush, and none of the base.
+        let mut own = tables.iter().filter(|table| table.origin == Origin::Flush);
+        assert!(own.all(|table| table.family == "meta"));
+        assert!(disk::adds_up(&record.figures));
+    }
+
+    #[test]
+    fn a_log_that_holds_more_than_the_process_wrote_refuses_the_record() {
+        // redb has no log to hold anything.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let scratch = Scratch::new("unwritten");
+        let cell = with_lookups(false);
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        let still = |file: &str| match file {
+            "/proc/self/io" => {
+                Ok("wchar: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n".into())
+            }
+            other => proc(other),
+        };
+        let sources = Sources {
+            clock: &mut || Duration::ZERO,
+            read: &still,
+        };
+        let commit = ours();
+        let context = Context {
+            commit: Some(&commit),
+            host: Some(Host {
+                machine: "m".into(),
+                boot: "b".into(),
+                session: "s".into(),
+            }),
+            filter: None,
+        };
+        let mode = measuring(&cell);
+        let refused = drive(&path, &asked(&cell), &expected, &mode, context, sources);
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("more than the 0 the process passed"),
+            "{refused}"
+        );
     }
 
     fn measuring(cell: &Cell) -> Mode {
@@ -1053,14 +1178,17 @@ pub(in crate::paired) mod tests {
             }
         };
         let (no_residency, no_peak) = (without("memory.stat"), without("memory.peak"));
+        let (no_io, no_devices) = (without("self/io"), without("diskstats"));
         // A program built from another commit, a host that gives no kernel release at all or a
         // blank one, and one that lacks a figure read after the open or at the end.
-        let cases: [(&String, Read<'_>, &str); 5] = [
+        let cases: [(&String, Read<'_>, &str); 7] = [
             (&other, &proc, "arm's commit"),
             (&ours, &none, "kernel release"),
             (&ours, &no_kernel, "kernel release"),
             (&ours, &no_residency, "cgroup_file_bytes"),
             (&ours, &no_peak, "cgroup_peak_bytes"),
+            (&ours, &no_io, "/proc/self/io"),
+            (&ours, &no_devices, "/proc/diskstats"),
         ];
         for (commit, read, reason) in cases {
             let sources = Sources {

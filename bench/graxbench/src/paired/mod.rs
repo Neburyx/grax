@@ -8,15 +8,19 @@ use grax_storage::Database;
 
 use crate::arm;
 
+mod drive;
 mod gate;
-mod mix;
+mod identity;
 mod observe;
+mod second;
 pub mod settings;
 
+pub use drive::{drive, expect, load, verify, Expected};
 #[cfg(test)]
 use gate::Cell;
 pub use gate::{authorise, Mode, Run};
-pub use observe::{open_observed, Sources};
+pub use identity::{identify, pair};
+pub use observe::Sources;
 use settings::Requested;
 
 type Outcome<T> = Result<T, Box<dyn Error>>;

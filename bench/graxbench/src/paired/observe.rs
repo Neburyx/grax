@@ -8,7 +8,7 @@ use grax_storage::Database;
 
 use super::{
     gate::{Authorised, Mode},
-    mix::mix,
+    second::mix::mix,
     settings::{Requested, Setting},
     Outcome,
 };
@@ -89,6 +89,18 @@ pub fn open_observed(
 }
 
 impl Opened {
+    /// The sequence number of the last commit, which reads no row. No handle is lent out: a store
+    /// still fresh is written only by taking this value.
+    pub(super) fn commit_seq(&self) -> Outcome<u64> {
+        Ok(self.database.commit_seq()?)
+    }
+
+    /// Ends the fresh-open state: whoever writes holds the database, and no warm-up is offered on
+    /// it.
+    pub(super) fn hand_over(self) -> Database {
+        self.database
+    }
+
     /// Reads the out-adjacency of a fixed sample of nodes and returns how many edges it saw.
     pub fn warm_up(&mut self) -> Outcome<u64> {
         let nodes = self.database.node_count()?;
@@ -242,8 +254,11 @@ mod tests {
                 warm: false,
                 disk_waits: true,
                 settings: Requested::defaults(32 << 20),
+                input: crate::paired::drive::tests::input(),
+                phases: Vec::new(),
             },
             repetition: 0,
+            session: "s".into(),
             binary_sha256: "0".repeat(64),
         };
         let go = serde_json::json!({
@@ -251,7 +266,7 @@ mod tests {
             "cells": [{"name": "c", "warm": false, "disk_waits": true, "settings": {
                 "store_cache_bytes": 33554432, "total_ceiling_bytes": 1073741824,
                 "write_buffer_percent": 25, "log_flush_trigger_bytes": 536870912
-            }}],
+            }, "input": crate::paired::drive::tests::input(), "phases": []}],
             "binary_sha256": {"arm": "0".repeat(64)},
             "expected_minutes": 1, "disk_bytes": 1, "stop_conditions": ["any"]
         });

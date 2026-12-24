@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, io};
 
 use serde::Deserialize;
 
-use super::settings::Requested;
+use super::{
+    drive::{Input, Phase},
+    settings::Requested,
+};
 
 /// What one go-ahead cell fixes. A run is covered only by a listed cell equal to its own in every
 /// field, so whatever is added here is covered too.
@@ -17,6 +20,8 @@ pub struct Cell {
     /// False for a run under the sync filter, which answers sync calls without running them.
     pub disk_waits: bool,
     pub settings: Requested,
+    pub input: Input,
+    pub phases: Vec<Phase>,
 }
 
 /// What is asked to run.
@@ -27,6 +32,8 @@ pub struct Run {
     pub cell: Cell,
     /// Counted from 0.
     pub repetition: u32,
+    /// The runner's name for the set of runs this one belongs to.
+    pub session: String,
     /// The program's hash, supplied by whoever starts it: the program does not compute its own.
     pub binary_sha256: String,
 }
@@ -174,8 +181,11 @@ mod tests {
                 warm: true,
                 disk_waits: true,
                 settings: Requested::defaults(1 << 25),
+                input: crate::paired::drive::tests::input(),
+                phases: Vec::new(),
             },
             repetition: 1,
+            session: "s".into(),
             binary_sha256: "a".repeat(64),
         }
     }
@@ -184,7 +194,7 @@ mod tests {
         json!({"name": name, "warm": warm, "disk_waits": true, "settings": {
             "store_cache_bytes": 33554432, "total_ceiling_bytes": 1073741824,
             "write_buffer_percent": 25, "log_flush_trigger_bytes": 536870912
-        }})
+        }, "input": crate::paired::drive::tests::input(), "phases": []})
     }
 
     fn go_ahead() -> Value {
@@ -228,6 +238,15 @@ mod tests {
             |run: &mut Run| run.cell.settings.total_ceiling_bytes += 1,
             |run: &mut Run| run.cell.settings.write_buffer_percent += 1,
             |run: &mut Run| run.cell.settings.log_flush_trigger_bytes += 1,
+            |run: &mut Run| run.cell.input.edges += 1,
+            |run: &mut Run| run.cell.input.loaded += 1,
+            |run: &mut Run| {
+                run.cell.phases.push(Phase::Apply {
+                    write_path: crate::paired::drive::WritePath::Ingest,
+                    edges_per_commit: 1,
+                    end: 1,
+                })
+            },
             |run: &mut Run| run.repetition = 2,
             |run: &mut Run| run.binary_sha256 = "b".repeat(64),
         ] {

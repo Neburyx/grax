@@ -11,7 +11,9 @@ set -euo pipefail
 arms=$(cd "$(dirname "$0")" && pwd)
 bench=$(dirname "$arms")
 tree=${1:?usage: tag-copy.sh TREE|--main-hash}
-shared=(graxbench/src/bin/paired-driver.rs graxbench/src/paired/{mod,gate,mix,observe,settings}.rs)
+shared=(graxbench/src/bin/paired-driver.rs
+    graxbench/src/paired/{mod,drive,gate,identity,mix,observe,settings}.rs
+    graxbench/src/paired/second/{mod,expected,interval}.rs)
 
 if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi
 driver_source() {
@@ -30,7 +32,7 @@ elif [[ -e $tree/.git ]] && git -C "$tree" symbolic-ref -q HEAD >/dev/null; then
 fi
 [[ -f $tree/bench/graxbench/Cargo.toml ]] || { echo "tag-copy.sh: $tree is not a Grax tree" >&2; exit 1; }
 
-mkdir -p "$tree/bench/graxbench/src/bin" "$tree/bench/graxbench/src/paired" "$tree/bench/paired-arms"
+mkdir -p "$tree/bench/graxbench/src/bin" "$tree/bench/graxbench/src/paired/second" "$tree/bench/paired-arms"
 for file in "${shared[@]}"; do
     cp "$bench/$file" "$tree/bench/$file"
 done

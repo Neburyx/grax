@@ -1,9 +1,14 @@
 //! The logical state of a graph as counts and digests, built from rows given in one fixed order.
 //! The expected side is fed from the input stream; an observer feeds it from what a store returns.
 
-use super::{mix, Edge, Invalid, Property, Stream, RELATION_TYPES};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+use super::Stream;
+use super::{mix, Edge, Invalid, Property, RELATION_TYPES};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct State {
     pub nodes: u64,
     pub edges: u64,
@@ -212,6 +217,7 @@ impl Accumulator {
 }
 
 /// The state after the nodes and the first `edges` edges of `stream`.
+#[cfg(test)]
 pub fn expected_state(stream: &Stream, edges: u64) -> Result<State, Invalid> {
     if edges > stream.edges() {
         return Err(Invalid("a prefix longer than the stream"));

@@ -3,10 +3,18 @@
 //! Writes the rows to standard output and, at each point of the run, how many threads a seccomp
 //! filter binds to standard error.
 //!
-//! `paired-driver check <store> <run.json>` and
-//! `paired-driver measure <store> <run.json> <go-ahead.json> [<filter-proofs.json>]`
+//! The commands of the generated workload, in the order a run uses them:
 //!
-//! Open an existing store with the run's settings, confirm them and warm it up if the run says so.
+//! - `paired-driver load <new-store> <run.json>` makes the base store.
+//! - `paired-driver expect <run.json>` prints what the store must hold, and opens none.
+//! - `paired-driver verify <store> <run.json> <expected.json>` checks a base store row by row.
+//! - `paired-driver check <store> <run.json> <expected.json>` or
+//!   `paired-driver measure <store> <run.json> <expected.json> <go-ahead.json> [<filter-proofs.json>]`
+//!   opens the base with the run's settings, warms it up if the run says so, runs its phases and
+//!   checks what a reopen finds.
+//! - `paired-driver pair <report> <report>` refuses halves of a pair from another machine, boot or
+//!   session.
+//!
 //! Only `measure`, which needs a go-ahead that covers the run, takes and prints figures. Under a
 //! seccomp filter it also needs the program's hash among the filter proofs.
 #![forbid(unsafe_code)]
@@ -20,16 +28,45 @@ mod arm;
 #[path = "../paired/mod.rs"]
 mod paired;
 
+fn read_json<T: serde::de::DeserializeOwned>(path: &OsString) -> Result<T, Box<dyn Error>> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+fn print(text: &str) -> Result<(), Box<dyn Error>> {
+    std::io::stdout().write_all(text.as_bytes())?;
+    eprintln!("arm {}", arm::ARM);
+    Ok(())
+}
+
 fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
-    let [command, store, rest @ ..] = arguments else {
+    let [command, first, rest @ ..] = arguments else {
         return Err("usage".into());
     };
-    let store = Path::new(store);
+    let store = Path::new(first);
     match (command.to_str(), rest) {
-        (Some("check"), [run]) => observe(store, run, None),
-        (Some("measure"), [run, go_ahead]) => observe(store, run, Some((go_ahead, None))),
-        (Some("measure"), [run, go_ahead, proofs]) => {
-            observe(store, run, Some((go_ahead, Some(proofs))))
+        (Some("expect"), []) => {
+            let run: paired::Run = read_json(first)?;
+            let expected = paired::expect(&run.cell.input, &run.cell.phases)?;
+            print(&(serde_json::to_string(&expected)? + "\n"))
+        }
+        (Some("pair"), [second]) => Ok(paired::pair(
+            &fs::read_to_string(first)?,
+            &fs::read_to_string(second)?,
+        )?),
+        (Some("load"), [run]) => {
+            let run: paired::Run = read_json(run)?;
+            paired::load(store, &run.cell.settings, &run.cell.input)
+        }
+        (Some("verify"), [run, expected]) => {
+            let run: paired::Run = read_json(run)?;
+            paired::verify(store, &run.cell.settings, &read_json(expected)?)
+        }
+        (Some("check"), [run, expected]) => drive(store, run, expected, None),
+        (Some("measure"), [run, expected, go_ahead]) => {
+            drive(store, run, expected, Some((go_ahead, None)))
+        }
+        (Some("measure"), [run, expected, go_ahead, proofs]) => {
+            drive(store, run, expected, Some((go_ahead, Some(proofs))))
         }
         (Some("exercise"), numbers) => exercise(store, numbers),
         _ => Err("usage".into()),
@@ -39,24 +76,28 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
 /// The files that `measure` needs.
 type Permission<'a> = (&'a OsString, Option<&'a OsString>);
 
-fn observe(
+fn drive(
     store: &Path,
     run: &OsString,
+    expected: &OsString,
     permission: Option<Permission<'_>>,
 ) -> Result<(), Box<dyn Error>> {
-    let run: paired::Run = serde_json::from_str(&fs::read_to_string(run)?)?;
-    // Decided before the store is touched.
-    let mode = match permission {
-        None => paired::Mode::Check,
+    let run: paired::Run = read_json(run)?;
+    let expected: paired::Expected = read_json(expected)?;
+    // Both are decided before the store is touched.
+    let (mode, host) = match permission {
+        None => (paired::Mode::Check, None),
         Some((go_ahead, proofs)) => {
             let proofs = proofs.map(fs::read_to_string).transpose()?;
-            paired::Mode::Measure(paired::authorise(
+            let authorised = paired::authorise(
                 &fs::read_to_string(go_ahead)?,
                 &run,
                 arm::ARM,
                 fs::read_to_string("/proc/self/status"),
                 proofs.as_deref(),
-            )?)
+            )?;
+            let host = paired::identify(&|path| fs::read_to_string(path), &run.session)?;
+            (paired::Mode::Measure(authorised), Some(host))
         }
     };
     let start = Instant::now();
@@ -64,13 +105,14 @@ fn observe(
         clock: &mut || start.elapsed(),
         read: &|path| fs::read_to_string(path),
     };
-    let mut opened = paired::open_observed(store, &run.cell.settings, &mode, sources)?;
-    if run.cell.warm {
-        opened.warm_up()?;
-    }
-    std::io::stdout().write_all(opened.report().as_bytes())?;
-    eprintln!("arm {}", arm::ARM);
-    Ok(())
+    print(&paired::drive(
+        store,
+        &run.cell,
+        &expected,
+        &mode,
+        host.as_ref(),
+        sources,
+    )?)
 }
 
 fn exercise(store: &Path, numbers: &[OsString]) -> Result<(), Box<dyn Error>> {
@@ -125,19 +167,27 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let file = |name: &str| folder.join(name).to_str().unwrap().to_owned();
         let (run_file, go_ahead, store) = (file("run"), file("go"), file("store"));
+        let expected = file("expected");
         fs::write(
             &run_file,
-            r#"{"scope":"s","repetition":0,"binary_sha256":"",
+            r#"{"scope":"s","repetition":0,"session":"n","binary_sha256":"",
                 "cell":{"name":"c","warm":false,"disk_waits":true,
                 "settings":{"store_cache_bytes":1,"total_ceiling_bytes":1,
-                            "write_buffer_percent":1,"log_flush_trigger_bytes":1}}}"#,
+                            "write_buffer_percent":1,"log_flush_trigger_bytes":1},
+                "input":{"profile":"tuning","payload":"one_property","edges":1,
+                         "nodes_per_commit":1,"edges_per_commit":1,"loaded":0},
+                "phases":[]}}"#,
         )
         .unwrap();
         fs::write(&go_ahead, "{}").unwrap();
+        let run: paired::Run =
+            serde_json::from_str(&fs::read_to_string(&run_file).unwrap()).unwrap();
+        let made = paired::expect(&run.cell.input, &run.cell.phases).unwrap();
+        fs::write(&expected, serde_json::to_string(&made).unwrap()).unwrap();
 
-        let without = outcome(&["measure", &store, &run_file]);
-        let uncovered = outcome(&["measure", &store, &run_file, &go_ahead]);
-        let checked = outcome(&["check", &store, &run_file]);
+        let without = outcome(&["measure", &store, &run_file, &expected]);
+        let uncovered = outcome(&["measure", &store, &run_file, &expected, &go_ahead]);
+        let checked = outcome(&["check", &store, &run_file, &expected]);
         let created = fs::exists(&store).unwrap();
         fs::remove_dir_all(&folder).unwrap();
 

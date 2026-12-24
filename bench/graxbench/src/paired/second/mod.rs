@@ -2,13 +2,17 @@
 //! computed from the input alone. It names no storage type, so both builds of the paired comparison
 //! can use the same source.
 
+use serde::{Deserialize, Serialize};
+
 mod expected;
 mod interval;
 #[path = "../mix.rs"]
-mod mix;
+pub(super) mod mix;
 
-pub use expected::{expected_state, Component, State, StateBuilder};
-pub use interval::{Base, Grouping, Interval, Loaded, Refused};
+#[cfg(test)]
+pub use expected::expected_state;
+pub use expected::{State, StateBuilder};
+pub use interval::{Base, Grouping, Interval, Loaded};
 use mix::mix;
 
 /// Where edges point.
@@ -49,7 +53,8 @@ pub const RELATION_TYPES: u64 = 8;
 pub const MAX_EDGES: u64 = 100_000_000;
 
 /// The two edge property shapes of the frozen workload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Payload {
     OneProperty,
     ThreeProperty,

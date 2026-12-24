@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     expected::{Accumulator, Component, State},
     Invalid, Stream,
@@ -15,10 +17,27 @@ pub struct Grouping {
 }
 
 /// A state and the number of commits that led to it, not counting a driver's own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Base {
     pub state: State,
     pub commits: u64,
+}
+
+impl Base {
+    /// Refuses a store that holds something else than this.
+    pub fn check(&self, observed: Base) -> Result<(), Refused> {
+        if let Some(component) = self.state.difference(&observed.state) {
+            return Err(Refused::State(component));
+        }
+        if observed.commits != self.commits {
+            return Err(Refused::Commits {
+                expected: self.commits,
+                observed: observed.commits,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Why a restored base cannot be continued from.
@@ -128,19 +147,6 @@ impl Interval {
             (self.base.commits + index + 1, from..to)
         })
     }
-
-    pub fn check_base(&self, observed: Base) -> Result<(), Refused> {
-        if let Some(component) = self.base.state.difference(&observed.state) {
-            return Err(Refused::State(component));
-        }
-        if observed.commits != self.base.commits {
-            return Err(Refused::Commits {
-                expected: self.base.commits,
-                observed: observed.commits,
-            });
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -206,17 +212,17 @@ mod tests {
     #[test]
     fn a_base_that_does_not_match_is_refused() {
         let interval = interval(6, 12);
-        assert_eq!(interval.check_base(interval.base), Ok(()));
+        assert_eq!(interval.base.check(interval.base), Ok(()));
 
         let shorter = self::interval(5, 12).base;
         assert_eq!(
-            interval.check_base(shorter),
+            interval.base.check(shorter),
             Err(Refused::State(Component::Edges))
         );
         let other = Stream::new(TUNING, 20, Payload::OneProperty).unwrap();
         let other = Interval::new(&other, loaded(6), 3, 12).unwrap().base;
         assert_eq!(
-            interval.check_base(other),
+            interval.base.check(other),
             Err(Refused::State(Component::Rows))
         );
         let regrouped = Base {
@@ -224,7 +230,7 @@ mod tests {
             ..interval.base
         };
         assert_eq!(
-            interval.check_base(regrouped),
+            interval.base.check(regrouped),
             Err(Refused::Commits {
                 expected: 4,
                 observed: 5
@@ -245,7 +251,7 @@ mod tests {
         // And fours from there, on no grid of either earlier grouping.
         let second = Interval::new(&stream, first.after(), 4, 17).unwrap();
         assert_eq!(second.base, first.end);
-        assert_eq!(second.check_base(first.end), Ok(()));
+        assert_eq!(second.base.check(first.end), Ok(()));
         assert_eq!(
             second.commits().collect::<Vec<_>>(),
             [(9, 10..14), (10, 14..17)]

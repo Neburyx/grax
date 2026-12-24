@@ -34,6 +34,7 @@ mod startup_readiness;
 mod startup_readiness_tests;
 mod startup_report;
 mod stop;
+mod supervision;
 #[cfg(test)]
 mod tests;
 
@@ -314,22 +315,25 @@ impl HostRun {
 /// that on the error stream, start the service over it, serve it over HTTP on `server.listen` and
 /// over gRPC on `server.grpc_listen` until a stop is asked for, and shut it down.
 ///
-/// A stop is asked for through [`HostInput::with_stop`] or by a signal; with neither, the run does
-/// not end. A stop is not a failure when it comes while the run is still starting: the start goes
-/// no further and what was acquired is released. It is looked for before the database is opened,
-/// after it is, after the log is installed, after the service has started and after each address is
-/// bound; a call under way is not interrupted. Where it is seen before both addresses are bound,
-/// `event=stopping phase=startup` says so. Where the service listens is said in a required line for
-/// each, `event=listening`, with the real port. Once both are bound, one more required line,
+/// A stop is asked for through [`HostInput::with_stop`] or by a signal; with neither, once it
+/// serves, the run ends only if a listener ends by itself: one that does so before a stop was asked
+/// for is said (`event=failed`, `detail=listener`), the service is shut down, and the run is task
+/// panicked where the listener panicked and a failed shutdown step otherwise. A stop is not a
+/// failure when it comes while the run is still starting: the start goes no further and what was
+/// acquired is released. It is looked for before the database is opened, after it is, after the log
+/// is installed, after the service has started and after each address is bound; a call under way is
+/// not interrupted. Where it is seen before both addresses are bound, `event=stopping
+/// phase=startup` says so. Where the service listens is said in a required line for each,
+/// `event=listening`, with the real port. Once both are bound, one more required line,
 /// `event=startup_report`, says whether the database was created or opened, the configuration's
 /// digest, both addresses and, for a database that was opened, what the open measured. A second
 /// request changes nothing, and the shutdown of a service says so once. After the shutdown, and the
 /// late close where one ran, the error stream gets each step, each listener's and each log's end,
 /// each write the shutdown waited for with the id of its request, what became of the database and,
 /// last, `event=exit` with the class, the shutdown's result and the release. An address that cannot
-/// be bound ends the run as a listener bind failure, and nothing stays bound. The shutdown waits for
-/// the requests of the listeners at most `shutdown.transport_join_ms`, and one still being served
-/// then ends the run as a failed shutdown step.
+/// be bound ends the run as a listener bind failure, and nothing stays bound. The shutdown waits
+/// for the requests of the listeners at most `shutdown.transport_join_ms`, and one still being
+/// served then ends the run as a failed shutdown step.
 ///
 /// Once the database is open the process log is installed over the configured stream. The host then
 /// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream
@@ -381,8 +385,10 @@ impl HostRun {
 ///
 /// With [`HostInput::with_signals`], SIGINT and SIGTERM are registered right after the first line,
 /// and the thread that reads them is joined before this returns. A registration that fails ends the
-/// run as service refused. If the thread that reads the signals panics, later signals are swallowed
-/// without a word, and the process must then be killed.
+/// run as service refused. If the thread that reads the signals panics, it asks for a stop, as no
+/// signal could any longer, and a run that would be clean or a failed shutdown step is task panicked.
+/// The panic's own line is written to standard error before that stop, so a standard error that is
+/// blocked delays it, as a blocked stream holds the exit elsewhere.
 ///
 /// Before it binds, the run waits at most 5 s for the service's first check of the store and writes
 /// one `event=readiness` line. A store found failed is refused, with nothing bound. A stop asked for
@@ -472,6 +478,18 @@ pub fn run_host(input: HostInput) -> HostRun {
         Err(failure) => running::Served::NoService(Err(failure)),
     };
 
+    // Each route joins the thread just before it decides the run's class: only then is it known
+    // whether the thread panicked.
+    #[cfg(unix)]
+    let signals_panicked = move || {
+        contained(move || {
+            signal_thread.is_some_and(|thread| thread.join() == signals::SignalEnd::Panicked)
+        })
+        .unwrap_or(true)
+    };
+    #[cfg(not(unix))]
+    let signals_panicked = || false;
+
     let mut run = HostRun {
         exit_class: ExitClass::Clean,
         close_status: None,
@@ -502,7 +520,7 @@ pub fn run_host(input: HostInput) -> HostRun {
                     (class, release)
                 }
             };
-            run.exit_class = exit_class;
+            run.exit_class = after_signals(exit_class, signals_panicked(), &mut diagnostics);
             if let Some(release) = release {
                 run.close_status = Some(release.closed.status);
                 run.close_detail = release.closed.detail;
@@ -510,10 +528,10 @@ pub fn run_host(input: HostInput) -> HostRun {
                 run.unrecognised = release.closed.unrecognised.map(Box::new);
             }
         }
-        running::Served::Stopped(stopped) => (*stopped).conclude(&mut diagnostics, &mut run),
+        running::Served::Stopped(stopped) => {
+            (*stopped).conclude(signals_panicked(), &mut diagnostics, &mut run);
+        }
     }
-    #[cfg(unix)]
-    let _ = contained(move || drop(signal_thread));
     // Each stream is the caller's code, released on its own so that neither can unwind past the
     // other. The result of the run is already decided.
     let _ = contained(move || drop(diagnostics));
@@ -567,6 +585,21 @@ fn log_failure(closed: LogOutcome) -> Option<Failure> {
         detail: "log_close",
         fields: format!("log={outcome}"),
     })
+}
+
+/// The class of a run whose signal thread panicked: task panicked where it would be clean or a
+/// failed shutdown step, which is also the class of a listener that returned while serving. Every
+/// other class is kept.
+fn after_signals(class: ExitClass, panicked: bool, diagnostics: &mut Diagnostics) -> ExitClass {
+    if !panicked || !matches!(class, ExitClass::Clean | ExitClass::ShutdownStepFailed) {
+        return class;
+    }
+    let failure = Failure {
+        class: ExitClass::TaskPanicked,
+        detail: "signals",
+        fields: "thread=grax-signals".to_owned(),
+    };
+    report_failure(diagnostics, failure)
 }
 
 /// Register the signals. Nothing has been acquired when this fails.

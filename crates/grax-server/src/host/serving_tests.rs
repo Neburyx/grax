@@ -293,17 +293,90 @@ in_a_child!(
 
 fn listener_panic() {
     PANIC_IN_LISTENER.store(true, Ordering::SeqCst);
-    let fixture = Fixture::new("listener-panic");
-    let (_, stop, run, error) = serving(&fixture, &["--set", "logging.filter=warn"]);
-    // With its listener gone it still waits to be asked.
-    thread::sleep(Duration::from_millis(200));
-    assert!(!run.is_finished());
-    stop.request();
-    let run = run.join().unwrap();
-    assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
-    assert_eq!(run.http_outcome(), Some(ListenerOutcome::Panicked));
-    let lines = error.lines().join("\n");
-    assert!(!lines.contains(MARKER), "{lines}");
+    let run = ends_by_itself("listener-panic", |_| {}, "http", ListenerOutcome::Panicked);
+    assert_eq!(run.grpc_outcome(), Some(ListenerOutcome::Stopped));
+}
+
+in_a_child!(
+    a_grpc_listener_that_panics_while_serving_ends_the_run,
+    grpc_listener_panic_while_serving,
+    "grpc.rs"
+);
+
+fn grpc_listener_panic_while_serving() {
+    PANIC_IN_GRPC_LISTENER.store(true, Ordering::SeqCst);
+    let run = ends_by_itself(
+        "grpc-serving-panic",
+        |_| {},
+        "grpc",
+        ListenerOutcome::Panicked,
+    );
+    assert_eq!(run.http_outcome(), Some(ListenerOutcome::Stopped));
+}
+
+in_a_child!(listeners_that_return_before_a_stop_end_the_run, returned);
+
+fn returned() {
+    let told_to_stop = |input: &mut HostInput| {
+        input.probes.serving = Some(Box::new(|service| {
+            Box::pin(async move {
+                service.listener_control().signal_stop().unwrap();
+            })
+        }));
+    };
+    // Both end at once; HTTP is looked at first.
+    let run = ends_by_itself("returned", told_to_stop, "http", ListenerOutcome::Stopped);
+    assert_eq!(run.grpc_outcome(), Some(ListenerOutcome::Stopped));
+}
+
+/// A run that nothing asks to stop, in which the listener of `protocol` ends.
+fn ends_by_itself(
+    name: &str,
+    prepare: impl FnOnce(&mut HostInput),
+    protocol: &str,
+    outcome: ListenerOutcome,
+) -> HostRun {
+    let fixture = Fixture::new(name);
+    let error = Captured::default();
+    let mut input = input(&fixture.root, &["--set", "logging.filter=warn"], &error);
+    input.probes.stop_when_served = false;
+    prepare(&mut input);
+    let stop = HostStop::new();
+    // Bounded by the parent of this child.
+    let run = run_host(input.with_stop(stop.clone()));
+
+    let lines = error.lines();
+    assert!(!stop.is_requested());
+    let panicked = outcome == ListenerOutcome::Panicked;
+    let (class, label) = if panicked {
+        (ExitClass::TaskPanicked, "task_panicked")
+    } else {
+        (ExitClass::ShutdownStepFailed, "shutdown_step_failed")
+    };
+    assert_eq!(run.exit_class(), class, "{lines:?}");
+    let ended = match protocol {
+        "http" => run.http_outcome(),
+        _ => run.grpc_outcome(),
+    };
+    assert_eq!(ended, Some(outcome), "{lines:?}");
+    let failed = format!(
+        "event=failed exit={label} detail=listener protocol={protocol} outcome={outcome:?}"
+    );
+    let said = |start: &str| lines.iter().filter(|line| line.starts_with(start)).count();
+    assert_eq!(said("event=failed "), 1, "{lines:?}");
+    assert!(lines.contains(&failed), "{lines:?}");
+    assert_eq!(said("event=shutdown_step "), 9, "{lines:?}");
+    let result = if panicked { "failed_steps" } else { "clean" };
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            "event=database_close status=released".to_owned(),
+            format!("event=exit exit={label} result={result} release=released"),
+        ]
+    );
+    assert!(!lines.join("\n").contains(MARKER), "{lines:?}");
+    drop(grax_storage::Database::open(fixture.database()).unwrap());
+    run
 }
 
 in_a_child!(

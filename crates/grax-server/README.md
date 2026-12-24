@@ -96,15 +96,16 @@ there were (`event=writes`; the list is not claimed to be complete); what became
 and last `event=exit`, with the exit class, `result` for the shutdown itself and `release` for the
 database. These lines can be lost when a log did not close in time or how it closed is not known. A
 standard error that is blocked otherwise holds the exit. If the thread that reads the signals
-panics, later signals are swallowed without a word, and the process must then be killed. A database
-that cannot be opened or created exits with `3`, or with `4` when the refusal is a resource limit
-or the memory settings. The line of a refusal names what was detected where that is known: the
-engine, the layout finding, and in `detected_schema` the schema number the store holds. A database
-that another process or handle holds also exits with `3`, with `detail=lock_conflict`; its holder
-is not disturbed. While another process is still creating a database, the refusal can name another
-detail; the start can be tried again. It exits with `7` when the shutdown has a failed step, when
-it does not release the database, and when accepted writes, the scheduler or the writer were
-unfinished at its end: it then waits for them without limit, writing `event=waiting
+panics, the server shuts down as for a stop and exits with `6`, writing `event=failed ...
+detail=signals`. That stop waits for the panic's own line, so a blocked standard error delays it
+too. A database that cannot be opened or created exits with `3`, or with `4` when the refusal is a
+resource limit or the memory settings. The line of a refusal names what was detected where that is
+known: the engine, the layout finding, and in `detected_schema` the schema number the store holds.
+A database that another process or handle holds also exits with `3`, with `detail=lock_conflict`;
+its holder is not disturbed. While another process is still creating a database, the refusal can
+name another detail; the start can be tried again. It exits with `7` when the shutdown has a failed
+step, when it does not release the database, and when accepted writes, the scheduler or the writer
+were unfinished at its end: it then waits for them without limit, writing `event=waiting
 detail=unfinished_work`, and closes nothing before they are done. If the service cannot be started,
 or a line of the report cannot be written, it exits with `4`, and after a panic with `6`; a failure
 while a refusal is being reported keeps the refusal's number. A service that was started is shut
@@ -130,10 +131,12 @@ printable ASCII, and cut at 128 characters, which `request_id_cut=true` says. Th
 write line to the log entries of the same request. It is a counter that starts again in each
 process, so it identifies a request only within one run; write lines carry no run id, so runs are
 told apart by their place in the output. A listener that stops serving by itself is not restarted:
-the server keeps waiting for a stop, and then exits with `7`. The same entry point is available as
-`grax_server::run_host`, which runs until the `HostStop` given with `with_stop` is raised. It
-builds a runtime of its own, so do not call it from inside one, and ends that runtime once the
-service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work still running on its
+the server says `event=failed ... detail=listener`, shuts down and exits with `6` if the listener
+panicked and `7` otherwise. The same entry point is available as `grax_server::run_host`, which
+serves until the `HostStop` given with `with_stop` is raised, or until a listener that ends by
+itself or a panic of the signal thread shuts it down as above. It builds a runtime of its own, so do
+not call it from inside one, and ends that runtime once the service is shut down, waiting at most
+`shutdown.runtime_teardown_ms` for work still running on its
 threads. Its first call installs the process panic hook the server uses, which keeps the message of
 a panic it contains off standard error. Once the hook is installed, by this entry or by starting a
 service, a panic on a thread whose name starts with `grax-` (reserved for Grax), or on the calling

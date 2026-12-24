@@ -9,10 +9,19 @@ use signal_hook::iterator::{Handle, Signals};
 
 use super::HostStop;
 
-/// Closes the signal iterator and joins its thread when dropped.
+/// How the signal thread ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SignalEnd {
+    /// Its iterator was closed.
+    Closed,
+    /// It panicked. It asked for a stop first, as no signal could any longer.
+    Panicked,
+}
+
+/// Closes the signal iterator and joins its thread when joined or dropped.
 pub(super) struct SignalThread {
     handle: Handle,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<SignalEnd>>,
 }
 
 /// Register the two signals and start the thread that raises `stop` for them.
@@ -22,15 +31,18 @@ pub(super) fn start(stop: HostStop) -> io::Result<SignalThread> {
     let thread = thread::Builder::new()
         .name("grax-signals".to_owned())
         .spawn(move || {
-            serve(|| {
+            let end = serve(&stop, || {
                 for _ in signals.forever() {
+                    #[cfg(test)]
+                    tests::panic_before_the_request();
                     stop.request();
                     #[cfg(test)]
-                    tests::panic_if_armed();
+                    tests::panic_after_the_request();
                 }
             });
             #[cfg(test)]
             tests::linger();
+            end
         })?;
     Ok(SignalThread {
         handle,
@@ -38,21 +50,39 @@ pub(super) fn start(stop: HostStop) -> io::Result<SignalThread> {
     })
 }
 
-/// Run the thread's work and contain its unwind. No guard: the panic hook reports it.
-fn serve(work: impl FnOnce()) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(work)) {
-        // A payload may panic when dropped; the thread is ending.
-        std::mem::forget(payload);
+/// Run the thread's work and contain its unwind, raising `stop` after one: the server must not
+/// become one that no signal stops. No guard: the panic hook reports it.
+fn serve(stop: &HostStop, work: impl FnOnce()) -> SignalEnd {
+    let Err(payload) = catch_unwind(AssertUnwindSafe(work)) else {
+        return SignalEnd::Closed;
+    };
+    // A payload may panic when dropped; the thread is ending.
+    std::mem::forget(payload);
+    // A second request reads as a second signal, so one that was asked for is left as it is.
+    if !stop.is_requested() {
+        stop.request();
+    }
+    SignalEnd::Panicked
+}
+
+impl SignalThread {
+    /// Close the iterator, wait for the thread and say how it ended.
+    pub(super) fn join(mut self) -> SignalEnd {
+        self.end()
+    }
+
+    fn end(&mut self) -> SignalEnd {
+        self.handle.close();
+        // The thread contains its own unwind; one that got out is a panic all the same.
+        self.thread.take().map_or(SignalEnd::Closed, |thread| {
+            thread.join().unwrap_or(SignalEnd::Panicked)
+        })
     }
 }
 
 impl Drop for SignalThread {
     fn drop(&mut self) {
-        self.handle.close();
-        if let Some(thread) = self.thread.take() {
-            // The thread contains its own unwind.
-            let _ = thread.join();
-        }
+        let _ = self.end();
     }
 }
 
@@ -76,13 +106,30 @@ mod tests {
     /// joining it is caught.
     static LINGER_MS: AtomicU64 = AtomicU64::new(0);
 
-    /// Makes the thread panic at its next signal.
-    static ARMED: AtomicBool = AtomicBool::new(false);
+    /// Make the thread panic at its next signal, before or after it asks for the stop.
+    static ARMED_BEFORE: AtomicBool = AtomicBool::new(false);
+    static ARMED_AFTER: AtomicBool = AtomicBool::new(false);
 
-    pub(super) fn panic_if_armed() {
-        if ARMED.load(Ordering::SeqCst) {
+    pub(super) fn panic_before_the_request() {
+        panic_if(&ARMED_BEFORE);
+    }
+
+    pub(super) fn panic_after_the_request() {
+        panic_if(&ARMED_AFTER);
+    }
+
+    fn panic_if(armed: &AtomicBool) {
+        if armed.load(Ordering::SeqCst) {
             panic!("{}", crate::panic_hook::tests::MARKER);
         }
+    }
+
+    fn send_term() {
+        let status = Command::new("kill")
+            .args(["-s", "TERM", &std::process::id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(status.success(), "kill failed");
     }
 
     pub(super) fn linger() {
@@ -212,13 +259,10 @@ mod tests {
         use crate::panic_hook::tests::{earlier_calls, install_over_counter};
 
         install_over_counter();
-        ARMED.store(true, Ordering::SeqCst);
-        let signals = super::start(HostStop::new()).expect("registered");
-        let status = Command::new("kill")
-            .args(["-s", "TERM", &std::process::id().to_string()])
-            .status()
-            .expect("kill runs");
-        assert!(status.success(), "kill failed");
+        ARMED_BEFORE.store(true, Ordering::SeqCst);
+        let stop = HostStop::new();
+        let signals = super::start(stop.clone()).expect("registered");
+        send_term();
         let thread = signals.thread.as_ref().expect("started");
         let bound = Instant::now() + Duration::from_secs(10);
         while !thread.is_finished() {
@@ -226,6 +270,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(earlier_calls(), 0);
+        assert!(stop.is_requested(), "no signal could stop the server now");
+        assert_eq!(signals.join(), super::SignalEnd::Panicked);
     }
 
     #[test]
@@ -239,6 +285,132 @@ mod tests {
             assert_one_line(&lines, "grax-signals", "signals.rs");
         }
     }
+
+    /// A run that serves, to which nothing but one signal is sent. Its stream saw the last line.
+    fn serving_until_a_signal(armed: &AtomicBool) {
+        let cleanup = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("host-signals-panic").unwrap(),
+        );
+        let root = cleanup.path().unwrap().parent().unwrap().join("fixture");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let error = Captured::default();
+        let listen = [
+            "--set",
+            "server.listen=127.0.0.1:0",
+            "--set",
+            "server.grpc_listen=127.0.0.1:0",
+        ];
+        armed.store(true, Ordering::SeqCst);
+        let stop = HostStop::new();
+        let input = input(Some(root.clone()), &listen, &error)
+            .with_stop(stop.clone())
+            .with_signals();
+        let running = std::thread::spawn(move || run_host(input));
+        let bound = Instant::now() + Duration::from_secs(20);
+        while !error.text().contains("event=startup_report") {
+            assert!(!running.is_finished() && Instant::now() < bound);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!stop.is_requested());
+        send_term();
+        while !running.is_finished() {
+            assert!(Instant::now() < bound, "no stop followed the panic");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let run = running.join().unwrap();
+
+        let shown = error.text();
+        assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{shown}");
+        assert_eq!(shown.matches("event=shutdown_step ").count(), 9, "{shown}");
+        assert!(!shown.contains("detail=still_stopping"), "{shown}");
+        assert!(
+            shown.ends_with(
+                "engine_identity=rocksdb event=failed exit=task_panicked detail=signals \
+                 thread=grax-signals\n\
+                 engine_identity=rocksdb event=exit exit=task_panicked result=clean \
+                 release=released\n"
+            ),
+            "{shown}"
+        );
+        drop(run);
+        drop(grax_storage::Database::open(root.join("grax.db")).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+        cleanup.checked_cleanup().unwrap();
+    }
+
+    fn panic_before_request() {
+        serving_until_a_signal(&ARMED_BEFORE);
+    }
+
+    fn panic_after_request() {
+        serving_until_a_signal(&ARMED_AFTER);
+    }
+
+    /// The signal arrives while the database is being acquired, so no service is ever started.
+    fn panic_during_the_start() {
+        let cleanup = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("host-signals-start").unwrap(),
+        );
+        let root = cleanup.path().unwrap().parent().unwrap().join("fixture");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let error = Captured::default();
+        ARMED_BEFORE.store(true, Ordering::SeqCst);
+        let stop = HostStop::new();
+        let mut input = input(Some(root.clone()), &[], &error)
+            .with_stop(stop.clone())
+            .with_signals();
+        input.probes.after_construction = Some(Box::new(move |_| {
+            send_term();
+            let bound = Instant::now() + Duration::from_secs(20);
+            while !stop.is_requested() {
+                assert!(Instant::now() < bound, "no stop followed the panic");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
+
+        let run = run_host(input);
+
+        let shown = error.text();
+        assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{shown}");
+        assert!(!shown.contains("event=shutdown_step "), "{shown}");
+        assert!(
+            shown.ends_with("event=failed exit=task_panicked detail=signals thread=grax-signals\n"),
+            "{shown}"
+        );
+        drop(run);
+        drop(grax_storage::Database::open(root.join("grax.db")).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+        cleanup.checked_cleanup().unwrap();
+    }
+
+    macro_rules! one_line_in_a_child {
+        ($name:ident, $body:ident) => {
+            #[test]
+            fn $name() {
+                use crate::panic_hook::tests::{assert_one_line, in_child};
+
+                let test = concat!("host::signals::tests::", stringify!($name));
+                if let Some(lines) = in_child(test, $body) {
+                    assert_one_line(&lines, "grax-signals", "signals.rs");
+                }
+            }
+        };
+    }
+
+    one_line_in_a_child!(
+        a_panic_before_the_stop_is_asked_still_stops_the_server,
+        panic_before_request
+    );
+    one_line_in_a_child!(
+        a_panic_after_the_stop_is_asked_fails_the_run,
+        panic_after_request
+    );
+    one_line_in_a_child!(
+        a_panic_during_the_start_fails_a_run_without_a_service,
+        panic_during_the_start
+    );
 
     fn refused_registration() {
         let cleanup = TemporaryCleanupAuthority::new(

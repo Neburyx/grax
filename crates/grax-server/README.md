@@ -322,6 +322,7 @@ a second publishes the answer, which itself calls no engine:
   until it has been seen clear for this long. That time runs only while polls take less than about
   half the freshness bound: slower ones can show a condition but not that it has gone.
 - **`memory_pressure` means the engine's memory is under pressure, or that it could not be read.**
+  A reading that failed starts no hold.
 
 A passing poll does not prove that every row can be read or that the next write will succeed. The
 poll sends an empty write only when there is a reason for doubt. The check does not change how the
@@ -365,7 +366,8 @@ every registered writer-class entry has drained. For a service from `ExecutionSe
 does `ReleaseBackend` release the two remaining long-lived backend shares — never forcibly
 invalidating retained work, because by that point none remains to invalidate. The one exception is a readiness
 poll that has not returned within 30 s: the shutdown then fails at `ReleaseBackend`, and the
-database stays in use until the poll returns. A hosted service differs in both steps (below).
+database stays in use until the poll returns. A readiness thread that panicked also fails that step,
+with the database released. A hosted service differs in both steps (below).
 
 `ShutdownReport` exposes what a caller needs: `status()` (`Stopped` or `Failed` — `ShutdownStatus`
 has no other variant), `failed_step()` (the first failed step, or `None` for a clean run),
@@ -404,7 +406,8 @@ What a run that could not finish leaves:
   still hold it at the release step, the database is not closed and
   `take_retained_database()` hands the kept handle to the caller, once.
 - **A readiness poll still in the engine at the release step:** the database is not closed, as for
-  a read that still holds it.
+  a read that still holds it. The reader drain limit also bounds the wait for that poll, counted
+  from when admission closed.
 - **The database held elsewhere:** `release_status()` is `Refused`. Drop every other clone of the
   `Database` before shutting down.
 - **Durable work unfinished** (`durable_work_settled()` is `Some(false)`): no log is closed and the

@@ -610,10 +610,11 @@ impl ExecutionService {
     /// first failure, continuing all later slots and publishing `Failed`. This match is
     /// exhaustive; it does not catch panics, since `run_action` already owns panic isolation.
     ///
-    /// Slot 2 (`CloseAdmission`) stays a permanent no-op: `run_shutdown` publishes `Draining` under
+    /// Slot 2 (`CloseAdmission`) closes nothing itself: `run_shutdown` publishes `Draining` under
     /// the lifecycle admission lock before invoking this action, and `register_work` uses that same
     /// state/lock as the sole D5 fence, so a second admission authority here would be redundant
-    /// (Phase 5 Slice 20.2-S3c). Slot 3 (`CancelWork`) likewise stays a permanent no-op:
+    /// (Phase 5 Slice 20.2-S3c). It stops the readiness polls and logs the draining answer, and a
+    /// hosted service turns its write record on. Slot 3 (`CancelWork`) stays a permanent no-op:
     /// `run_shutdown` calls `cancel_registered_work` before invoking this action; that core method
     /// snapshots every registered work entry's `CancellationToken` under the lifecycle state lock and
     /// cancels each outside the lock with per-token panic isolation. Slot 4 (`FinishCommits`, Phase 5
@@ -679,14 +680,15 @@ impl ExecutionService {
     /// `Arc<ActiveServiceGuard>` and clears the underlying claim, all while this service, its read
     /// executor, and their introspection remain fully allocated and readable. This is infallible
     /// (dropping an `Option::take()`'d value has no error case) and idempotent (a repeat release finds
-    /// an already-empty cell and does nothing), so for a service started with
-    /// [`ExecutionService::start`] this closure always returns `Ok(())`. A hosted service instead
-    /// closes the database (`Release`), which can fail the step and keep what it did not close; it
-    /// can reach this slot with readers still registered.
+    /// an already-empty cell and does nothing). For a service started with
+    /// [`ExecutionService::start`] the step still fails if a readiness poll has not returned within
+    /// its limit, or a readiness thread had panicked; the shares are released in both cases. A
+    /// hosted service instead closes the database (`Release`), which can fail the step and keep
+    /// what it did not close; it can reach this slot with readers still registered.
     ///
     /// This is the complete, final nine-slot production D7 table (Phase 5 Slice 20.2-S3s): every slot
-    /// action is implemented, so nothing here remains a staged placeholder — the two
-    /// permanent no-ops (slots 2 and 3) are deliberate final decisions, not unfinished work.
+    /// action is implemented, so nothing here remains a staged placeholder — the permanent no-op
+    /// (slot 3) is a deliberate final decision, not unfinished work.
     ///
     /// `lifecycle` is received rather than constructed here (Phase 5 Slice 20.2-S3s), so a caller can
     /// supply a hook-wired one (via `Lifecycle::new_with_test_event_sender`) and observe this EXACT

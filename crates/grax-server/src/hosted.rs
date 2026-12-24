@@ -34,7 +34,8 @@ const REASON_LOG_JOIN: &str = "the log join deadline must be between 1 ms and 1 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ShutdownDeadlines {
-    /// The wait for in-flight reads to let go of the database. Default 30 s.
+    /// The wait for in-flight reads to let go of the database. It also bounds the wait for a
+    /// readiness poll still in the engine, counted from when admission closed. Default 30 s.
     pub reader_drain: Duration,
     /// The wait for the listeners to stop. Default 30 s.
     pub transport_join: Duration,
@@ -255,7 +256,8 @@ pub enum CloseDetail {
         /// An index scheduler was registered.
         scheduler_registered: bool,
     },
-    /// Reads of the service had not let go of the database, so no close was tried.
+    /// Reads of the service, or a readiness poll, had not let go of the database, so no close was
+    /// tried.
     ReadersOutstanding,
     /// The close's time limit was spent at or before `step`.
     LimitSpent { step: CloseStep },

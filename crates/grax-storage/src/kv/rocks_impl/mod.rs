@@ -28,6 +28,8 @@ mod owner;
 #[cfg(test)]
 mod pending_view;
 mod read;
+#[cfg(any(test, feature = "fault-injection"))]
+mod rejection_fixtures;
 #[cfg(test)]
 mod scratch;
 #[cfg(test)]
@@ -60,6 +62,11 @@ pub(crate) use lifecycle::RocksDatabaseLifecycle;
 pub(crate) use read::RocksLocalRead;
 #[cfg(test)]
 pub(crate) use read::RocksValueGuard;
+#[cfg(any(test, feature = "fault-injection"))]
+pub use rejection_fixtures::{
+    closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, RefusedStore,
+    StoreEdit, StoreFingerprint,
+};
 pub(crate) use snapshot::{RocksSnapshot, RocksTraversal};
 use status::{engine_status, Site};
 pub(crate) use traversal::RocksBorrowingTraversal;

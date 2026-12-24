@@ -836,7 +836,8 @@ fn adapter_sources() -> Vec<(&'static str, String)> {
         "status.rs",
         "checkpoint.rs",
         "maintenance.rs",
-        "shutdown.rs"
+        "shutdown.rs",
+        "rejection_fixtures.rs"
     )
 }
 
@@ -1175,6 +1176,16 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         from += at.map_or(0, |at| at + step.len());
         check! { findings, at.is_some(), "the open record does not follow its order at `{step}`" }
     }
+    // The refused-store fixtures write to a closed fixture and create one, in a module compiled only
+    // for tests. The writes stay inside one function and the create is one open.
+    check! { findings,
+    files.iter().any(|(n, s)| *n == "mod.rs" && compact(s).contains("#[cfg(any(test,feature=\"fault-injection\"))]modrejection_fixtures;")),
+    "the refused-store fixtures are not gated" }
+    let edits = packed_body("rejection_fixtures.rs", "fn apply_edit(");
+    check! { findings,
+    edits.matches("db.put_cf(").count() == 1 && edits.matches("db.delete_cf(").count() == 2 && edits.matches("db.put(").count() == 1,
+    "the fixture edit does not hold exactly its writes" }
+    let (mut fixture_writes, mut fixture_opens) = (0, 0);
     let mut helper_commits = 0;
     for (file, source) in &prod {
         for (name, before) in native_calls(source) {
@@ -1197,10 +1208,19 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
                 && name == "open_cf_descriptors"
                 && before.ends_with("NativeDb::");
             (wrappers, opens) = (wrappers + usize::from(wrapper), opens + usize::from(open));
-            check! { findings, txn || wrapper || open || ctor, "{file}: native `{name}` outside the allowed forms" }
+            let fixture = *file == "rejection_fixtures.rs";
+            let fixture_write = fixture
+                && matches!(name, "put" | "put_cf" | "delete_cf")
+                && ends_with_token(&before, "db.");
+            let fixture_open =
+                fixture && name == "open_cf_descriptors" && before.ends_with("NativeDb::");
+            fixture_writes += usize::from(fixture_write);
+            fixture_opens += usize::from(fixture_open);
+            check! { findings, txn || wrapper || open || ctor || fixture_write || fixture_open, "{file}: native `{name}` outside the allowed forms" }
         }
     }
     check! { findings, wrappers == 4 && opens == 2, "the batch wrappers or the two openers changed" }
+    check! { findings, fixture_writes == 4 && fixture_opens == 1, "the fixtures write or open beyond their forms" }
     check! { findings,
     count("transaction_opt(") == 1
         && packed_body("mod.rs", "fn native_txn(") == "{letmutwrite_options=WriteOptions::default();write_options.set_sync(true);self.inner.transaction_opt(&write_options,&OptimisticTransactionOptions::default())}",
@@ -1385,6 +1405,10 @@ fn commit_path_guard_rejects_each_mutation() {
     // (file, text to replace, replacement, text the finding must contain)
     let mutations = [
         ("mod.rs", "set_sync(true)", "set_sync(false)", "synced"),
+        ("mod.rs", "#[cfg(any(test, feature = \"fault-injection\"))]\nmod rejection_fixtures;", "mod rejection_fixtures;", "fixtures are not gated"),
+        ("rejection_fixtures.rs", "fn read_fingerprint(path: &Path)", "fn stray(db: &NativeDb) {\n    db.put(b\"k\", b\"v\").unwrap();\n}\n\nfn read_fingerprint(path: &Path)", "beyond their forms"),
+        ("rejection_fixtures.rs", "db.put(key, value)", "db.merge(key, value)", "merge"),
+        ("rejection_fixtures.rs", "db.delete_cf(&meta, engine)", "db.delete_cf_opt(&meta, engine)", "delete_cf_opt"),
         ("mod.rs", "set_sync(true);", "set_sync(true);\n        write_options.set_sync(false);", "synced"),
         ("mod.rs", "transaction_opt(&write_options,", "transaction_opt(&WriteOptions::default(),", "synced"),
         ("mod.rs", "fn native_txn(&self)", "fn other(&self) -> NativeTxn<'_> {\n        self.inner.transaction()\n    }\n    fn native_txn(&self)", "native `transaction`"),

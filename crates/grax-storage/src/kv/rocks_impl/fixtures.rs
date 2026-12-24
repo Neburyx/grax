@@ -338,15 +338,7 @@ pub(super) fn collect_owned(cursor: &mut impl OwnedTraversal) -> Vec<(Vec<u8>, V
     rows
 }
 
-pub(super) fn raw_rows(db: &NativeDb, family: CfId) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let handle = db.cf_handle(column_family_name(family)).unwrap();
-    db.iterator_cf(&handle, rocksdb::IteratorMode::Start)
-        .map(|row| {
-            let (key, value) = row.unwrap();
-            (key.to_vec(), value.to_vec())
-        })
-        .collect()
-}
+pub(super) use super::rejection_fixtures::{raw_default_rows, raw_rows};
 
 pub(super) fn raw_get(db: &NativeDb, family: CfId, key: &[u8]) -> Option<Vec<u8>> {
     let handle = db.cf_handle(column_family_name(family)).unwrap();
@@ -361,16 +353,6 @@ pub(super) fn raw_put(db: &NativeDb, family: CfId, key: &[u8], value: &[u8]) {
 /// Writes one row into the `default` family, which Grax itself never writes.
 pub(super) fn raw_default_put(db: &NativeDb, key: &[u8], value: &[u8]) {
     db.put(key, value).unwrap();
-}
-
-/// Every row of the `default` family.
-pub(super) fn raw_default_rows(db: &NativeDb) -> Vec<(Vec<u8>, Vec<u8>)> {
-    db.iterator(rocksdb::IteratorMode::Start)
-        .map(|row| {
-            let (key, value) = row.unwrap();
-            (key.to_vec(), value.to_vec())
-        })
-        .collect()
 }
 
 pub(super) fn raw_delete(db: &NativeDb, family: CfId, key: &[u8]) {

@@ -272,7 +272,15 @@ dialog .actions {
 .card pre .statement {
   display: block;
   max-height: 60px;
+  /* Clear of the ring, which is drawn inwards. */
+  padding: 0 4px;
   overflow: auto;
+}
+
+/* Drawn inwards: outside, the box above and below would cover it. */
+.card pre .statement:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 
 .card h2 {

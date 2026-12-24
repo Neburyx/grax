@@ -95,7 +95,7 @@ export const Card = memo(function Card(props: Props) {
   return (
     <article ref={card} className="card" tabIndex={-1} aria-label={`Result ${id}, ${mark}`}>
       <pre>
-        <DbStatement text={statement} limit={DRAWN} />
+        <DbStatement text={statement} limit={DRAWN} name={`Statement of result ${id}`} />
       </pre>
       {readOnly && <span className="tag">Read-only</span>}
       <div role="status">

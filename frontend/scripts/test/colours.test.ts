@@ -94,3 +94,28 @@ it.each([
     );
   }
 });
+
+/** The pairs of text, buttons and the focus ring, and what each may be drawn on. */
+const CONTROLS: typeof PAIRS = [
+  ...['--surface', '--ground', '--hover'].flatMap((behind): typeof PAIRS => [
+    ['--text', behind, 4.5],
+    ['--text-2', behind, 4.5],
+  ]),
+  ['--on-accent', '--accent', 4.5],
+  // A ring is drawn outside its control, over the box that holds it.
+  ...['--surface', '--ground', '--accent-soft', '--warn-bg'].map(
+    (behind): [string, string, number] => ['--focus', behind, 3],
+  ),
+];
+
+it.each([
+  ['light', 0],
+  ['dark', 1],
+])('can read each control and see its focus ring in the %s theme', (_, block) => {
+  const colour = colours(block);
+  for (const [on, behind, needs] of CONTROLS) {
+    expect(contrast(colour(on), colour(behind)), `${on} on ${behind}`).toBeGreaterThanOrEqual(
+      needs,
+    );
+  }
+});

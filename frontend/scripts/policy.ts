@@ -10,7 +10,7 @@ const LICENCES = new Set([
   'CC0-1.0',
 ]);
 
-/** Build tools allowed under MPL-2.0. Nothing here may be shipped. */
+/** Build and test tools allowed under MPL-2.0. Nothing here may be shipped. */
 const MPL_TOOLS = new Set(
   [
     '',
@@ -25,7 +25,10 @@ const MPL_TOOLS = new Set(
     '-linux-x64-musl',
     '-win32-arm64-msvc',
     '-win32-x64-msvc',
-  ].map((platform) => `lightningcss${platform}`),
+  ]
+    .map((platform) => `lightningcss${platform}`)
+    // The accessibility check of the browser tests.
+    .concat('@axe-core/playwright', 'axe-core'),
 );
 
 /** The whole of `pnpm-workspace.yaml`: any new setting is reviewed here. */

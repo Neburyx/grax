@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useLayoutEffect, useRef } from 'react';
 import {
   bounded,
   type Part,
@@ -76,12 +76,34 @@ export function DrawnJson({ shown, more }: Shown) {
   );
 }
 
+/**
+ * A box that is a Tab stop while it has more than it shows. Browsers differ on whether such a box
+ * is one by itself.
+ */
+function useScrollStop() {
+  const box = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element) return;
+    const watch = new ResizeObserver(() => {
+      if (element.scrollHeight > element.clientHeight) element.tabIndex = 0;
+      // Never from under the focus.
+      else if (document.activeElement !== element) element.removeAttribute('tabindex');
+    });
+    watch.observe(element);
+    return () => watch.disconnect();
+  }, []);
+  return box;
+}
+
 /** A statement, left to right, with each of its strings isolated in the same way. */
-export function DbStatement({ text, limit }: Props) {
+export function DbStatement({ text, limit, name }: Props & { name: string }) {
+  const box = useScrollStop();
   const { shown, more } = bounded(text, limit);
   return (
     <>
-      <span className="statement" dir="ltr">
+      {/* biome-ignore lint/a11y/useSemanticElements: a `fieldset` is for the controls of a form. */}
+      <span ref={box} className="statement" dir="ltr" role="group" aria-label={name}>
         {statementParts(shown).map((part, at) =>
           part.string ? (
             // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one statement never move.

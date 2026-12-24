@@ -66,8 +66,14 @@ export function Details({ id, title, text, plain, onClose, closer }: Props) {
         </div>
       )}
       {/* A box of its own for each part, which so begins at its top. */}
-      {/* biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls is scrolled by keys too. */}
-      <pre key={part} tabIndex={0}>
+      {/* biome-ignore lint/a11y/useSemanticElements: a `fieldset` is for the controls of a form. */}
+      <pre
+        key={part}
+        role="group"
+        aria-label={of > 1 ? 'Text' : 'Whole text'}
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls is scrolled by keys too.
+        tabIndex={0}
+      >
         <DbParts whole={shown} />
       </pre>
     </section>

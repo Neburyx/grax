@@ -269,6 +269,7 @@ it('asks for every spec file to be listed, and for those that must be there', ()
     'health',
     'highlight',
     'hostile',
+    'keyboard',
     'limits',
     'load',
     'resend',

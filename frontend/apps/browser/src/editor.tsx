@@ -49,7 +49,8 @@ const extensions = [
   controls,
   drawSelection(),
   placeholder('Write a statement'),
-  EditorView.contentAttributes.of({ 'aria-label': 'Statement' }),
+  // The tab stop it is already, said for the accessibility checks that do not read `contenteditable`.
+  EditorView.contentAttributes.of({ 'aria-label': 'Statement', tabindex: '0' }),
   theme,
 ];
 

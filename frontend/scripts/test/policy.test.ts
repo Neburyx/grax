@@ -324,6 +324,13 @@ describe('licences', () => {
     expect(licenceProblems([licensed('GPL-3.0', 'lightningcss')], true)).toHaveLength(1);
     expect(licenceProblems([licensed('MPL-2.0', 'lightningcss-other')], true)).toHaveLength(1);
   });
+
+  it.each(['axe-core', '@axe-core/playwright'])('excepts %s as a tool, never shipped', (name) => {
+    expect(licenceProblems([licensed('MPL-2.0', name)], true)).toEqual([]);
+    expect(licenceProblems([licensed('MPL-2.0', name)], false)).toEqual([
+      `licence not allowed: ${name}@1.0.0 MPL-2.0`,
+    ]);
+  });
 });
 
 describe('the edges of applications', () => {

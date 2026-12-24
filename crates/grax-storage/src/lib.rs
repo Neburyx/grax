@@ -10,6 +10,7 @@ mod catalog;
 mod conformance;
 mod db;
 mod gate;
+mod health;
 mod kv;
 mod lock;
 mod maintenance;
@@ -38,6 +39,10 @@ pub use db::{
     RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
+pub use health::{StallSignal, StorageHealth, StorageHealthState};
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use kv::fault::FaultSite;
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::fault::{CloseFaultPoint, CreateStep, FaultPlan, FaultStatusKind, OpenRecordStep};

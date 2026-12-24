@@ -17,6 +17,7 @@ mod fault;
 mod figures;
 #[cfg(test)]
 mod fixtures;
+mod health;
 #[cfg(test)]
 mod latch_tests;
 mod lease;
@@ -84,6 +85,9 @@ pub(crate) struct RocksDatabaseOwner {
     figure_reads: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "fault-injection"))]
     faults: Option<crate::kv::fault::FaultPlan>,
+    /// The stall signal a test reports in place of the engine's.
+    #[cfg(any(test, feature = "fault-injection"))]
+    forced_stall: std::sync::Mutex<Option<crate::StallSignal>>,
 }
 
 /// Runs `run` on this thread and also returns how many deleted entries the engine's iterators
@@ -253,6 +257,8 @@ impl RocksDatabaseOwner {
             figure_reads: std::sync::atomic::AtomicU64::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             faults: None,
+            #[cfg(any(test, feature = "fault-injection"))]
+            forced_stall: std::sync::Mutex::default(),
         }
     }
 

@@ -2,7 +2,9 @@
 
 use super::Database;
 use crate::kv::owner::DatabaseOwner;
-use crate::StorageError;
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::{FaultSite, FaultStatusKind, StallSignal};
+use crate::{StorageError, StorageHealth};
 
 impl Database {
     /// The refusal a write would get now, or `None` if the store admits writes. Never calls the
@@ -14,6 +16,54 @@ impl Database {
     #[must_use]
     pub fn write_refusal(&self) -> Option<StorageError> {
         self.core.owner.admit_write().err()
+    }
+
+    /// The store's condition now: the engine's stall and background-failure figures, and the
+    /// failure the store has recorded. It writes nothing, takes no write lane and never fails.
+    ///
+    /// It reads engine properties, which can wait on the engine's mutex, so an async caller must
+    /// run it on a blocking thread.
+    #[must_use]
+    pub fn storage_health(&self) -> StorageHealth {
+        self.core.owner.storage_health()
+    }
+
+    /// **Test seam**: reports an engine status at `site` as a failing engine call would, and returns
+    /// what it becomes.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn report_status_for_test(
+        &self,
+        kind: FaultStatusKind,
+        message: &str,
+        site: FaultSite,
+    ) -> StorageError {
+        self.core.owner.report_status_for_test(kind, message, site)
+    }
+
+    /// **Test seam**: makes [`Database::storage_health`] report `signal` in place of the engine's
+    /// stall figures; `None` reads the engine again.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn force_stall_signal_for_test(&self, signal: Option<StallSignal>) {
+        self.core.owner.force_stall_signal_for_test(signal);
+    }
+
+    /// **Test seam**: changes the level-0 file counts at which one family of the open store
+    /// compacts, delays writes and stops them.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn set_level0_triggers_for_test(
+        &self,
+        family: &str,
+        compaction: u32,
+        slowdown: u32,
+        stop: u32,
+    ) -> Result<(), StorageError> {
+        self.core
+            .owner
+            .set_level0_triggers_for_test(family, compaction, slowdown, stop)
     }
 
     /// Whether a writer, a maintenance run or a backup holds the write lane now. Never calls the

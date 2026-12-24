@@ -30,6 +30,8 @@
 //! lands in slice 5.2b). The facade is cloneable and every clone shares exactly one index scheduler;
 //! the final clone shuts it down and joins it without an async runtime.
 
+mod health;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;

@@ -200,6 +200,9 @@ pub(crate) trait DatabaseOwner: Sized {
     ) -> Result<Self, StorageError>;
     fn begin_read(&self) -> Result<SelectedSnapshot<()>, StorageError>;
     fn begin_write(&self) -> Result<SelectedWriteSession<'_>, StorageError>;
+    /// The engine's stall and failure signals, then the recorded failure. Takes no write lane and
+    /// writes nothing.
+    fn storage_health(&self) -> crate::StorageHealth;
     /// Refuses a write once a failure has said the store can no longer write.
     fn admit_write(&self) -> Result<(), StorageError>;
     /// Runs maintenance, checking `limit` before each step and before each further pass: a run

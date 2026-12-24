@@ -150,6 +150,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.engine_memory_from(&|family, property| self.engine_property(family, property))
     }
 
+    fn storage_health(&self) -> crate::StorageHealth {
+        self.health_from(&|family, property| self.engine_property(family, property))
+    }
+
     fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
         self.collect_maintenance_figures(store)
     }

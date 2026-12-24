@@ -30,9 +30,14 @@ impl WriteLatch {
         let _ = slot.set(error.clone());
     }
 
+    /// The recorded failure that refuses writes, the more severe of the two.
+    pub(crate) fn failure(&self) -> Option<&StorageError> {
+        self.unusable.get().or_else(|| self.degraded.get())
+    }
+
     /// Refuses a write if a recorded failure says it cannot succeed.
     pub(crate) fn admit_write(&self) -> Result<(), StorageError> {
-        match self.unusable.get().or_else(|| self.degraded.get()) {
+        match self.failure() {
             None => Ok(()),
             Some(cause) => Err(StorageError::WriteRefused {
                 cause: Box::new(cause.clone()),

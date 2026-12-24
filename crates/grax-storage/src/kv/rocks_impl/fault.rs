@@ -21,8 +21,8 @@ use crate::{
     kv::{
         family::CfId,
         fault::{
-            CloseFaultPoint, CommitFailure, CreateAction, CreateStep, FaultPlan, FaultStatusKind,
-            MaintenancePoint, MaintenanceStep, OpenRecordAction, OpenRecordStep,
+            CloseFaultPoint, CommitFailure, CreateAction, CreateStep, FaultPlan, FaultSite,
+            FaultStatusKind, MaintenancePoint, MaintenanceStep, OpenRecordAction, OpenRecordStep,
         },
         lifecycle::DatabaseTarget,
         owner::{RunStage, WaitFailure},
@@ -110,6 +110,64 @@ impl RocksDatabaseOwner {
     /// Hands an already opened owner `plan`, before the open writes its record.
     pub(crate) fn attach_fault_plan_for_test(&mut self, plan: FaultPlan) {
         self.faults = Some(plan);
+    }
+
+    /// Reports a status of `kind` at `site` as the engine would, through the store's latch.
+    pub(crate) fn report_status_for_test(
+        &self,
+        kind: FaultStatusKind,
+        message: &str,
+        site: FaultSite,
+    ) -> StorageError {
+        let site = match site {
+            FaultSite::Commit => Site::Commit,
+            FaultSite::Write => Site::Write,
+            FaultSite::Read => Site::Read,
+            FaultSite::Measure => Site::Measure,
+            FaultSite::Checkpoint => Site::Checkpoint,
+            FaultSite::LogSync => Site::LogSync,
+            FaultSite::Flush => Site::Flush,
+            FaultSite::Compaction => Site::Compact,
+        };
+        self.latch.classify(&engine_kind(kind), message, site)
+    }
+
+    /// Makes [`DatabaseOwner::storage_health`](crate::kv::owner::DatabaseOwner::storage_health)
+    /// report `signal` in place of the engine's stall figures; `None` reads the engine again.
+    pub(crate) fn force_stall_signal_for_test(&self, signal: Option<crate::StallSignal>) {
+        *self
+            .forced_stall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = signal;
+    }
+
+    /// Changes the level-0 file counts at which one family compacts, delays writes and stops them.
+    pub(crate) fn set_level0_triggers_for_test(
+        &self,
+        family: &str,
+        compaction: u32,
+        slowdown: u32,
+        stop: u32,
+    ) -> Result<(), StorageError> {
+        let handle = self
+            .inner
+            .cf_handle(family)
+            .ok_or_else(|| StorageError::Io(format!("column family {family} is not open")))?;
+        let (compaction, slowdown, stop) = (
+            compaction.to_string(),
+            slowdown.to_string(),
+            stop.to_string(),
+        );
+        self.inner
+            .set_options_cf(
+                &handle,
+                &[
+                    ("level0_file_num_compaction_trigger", compaction.as_str()),
+                    ("level0_slowdown_writes_trigger", slowdown.as_str()),
+                    ("level0_stop_writes_trigger", stop.as_str()),
+                ],
+            )
+            .map_err(|error| self.latch.engine_status(&error, Site::Measure))
     }
 
     /// Flushes every family that holds unflushed rows, as one atomic flush.

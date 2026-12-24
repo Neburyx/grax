@@ -832,6 +832,7 @@ fn adapter_sources() -> Vec<(&'static str, String)> {
         "copy_files.rs",
         "fault.rs",
         "figures.rs",
+        "health.rs",
         "observe.rs",
         "status.rs",
         "checkpoint.rs",

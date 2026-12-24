@@ -63,6 +63,7 @@ pub use grax_storage::{CloseError, CloseLimits, CloseReport};
 pub use grax_storage::{
     SchedulerConfig, SchedulerState, WriteGateTurns, WriteGateWaiters, WriteLimits,
 };
+pub use grax_storage::{StallSignal, StorageHealth, StorageHealthState};
 /// One streamed result row — owned, snapshot-free [`ResultCell`]s. The element type
 /// [`ResultSet::next_batch`] yields (`= Vec<ResultCell>`); re-exported so the streaming batch API is
 /// nameable at the facade (Phase 5 Slice 08c).

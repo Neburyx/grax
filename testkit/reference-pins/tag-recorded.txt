@@ -1,2 +1,4 @@
 # Files recorded later from the redb-final tag: one `file <digest> <path>` line each.
 file fnv1a64:c811561a2d1358ed state/held_views.json
+file fnv1a64:5e4c6171deea4e21 state/index_job_stages.json
+file fnv1a64:ff90699d1a37fad2 state/write_view.json

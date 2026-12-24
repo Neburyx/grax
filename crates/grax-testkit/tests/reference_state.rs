@@ -101,6 +101,16 @@ fn held_views_matches_reference() {
 }
 
 #[test]
+fn write_view_matches_reference() {
+    check("write_view", state::write_view());
+}
+
+#[test]
+fn index_job_stages_matches_reference() {
+    check("index_job_stages", state::index_job_stages());
+}
+
+#[test]
 fn an_altered_value_fails_the_comparison() {
     let row = reference::row("state", "chain");
     let produced = state::chain();

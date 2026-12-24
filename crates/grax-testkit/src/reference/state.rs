@@ -19,9 +19,13 @@ use super::{quote, render_props};
 use crate::{datasets, TemporaryDatabaseTarget};
 
 mod held_views;
+mod index_job_stages;
 mod mutated;
+mod write_view;
 
 pub use held_views::held_views;
+pub use index_job_stages::index_job_stages;
+pub use write_view::write_view;
 
 pub use mutated::{
     all_value_types, dictionary_names, index_build_failed_and_reclaimed, index_dropped_and_rebuilt,

@@ -17,6 +17,7 @@ use grax_core::{PropMap, Value};
 use grax_storage::{EngineIdentity, StorageError};
 use serde_json::Value as Json;
 
+pub mod provenance;
 pub mod state;
 
 /// Pinned directory of the committed reference outputs (repo-root `testkit/reference/`).
@@ -320,8 +321,12 @@ fn quote(text: &str) -> String {
 
 /// FNV-1a 64 over every line and its newline.
 pub fn digest(lines: &[String]) -> String {
+    fnv1a64(lines.iter().flat_map(|l| l.bytes().chain(*b"\n")))
+}
+
+fn fnv1a64(bytes: impl Iterator<Item = u8>) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in lines.iter().flat_map(|l| l.bytes().chain(*b"\n")) {
+    for byte in bytes {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("fnv1a64:{hash:016x}")

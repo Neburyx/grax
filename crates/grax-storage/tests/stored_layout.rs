@@ -13,6 +13,7 @@ use grax_core::{EdgeId, LabelId, NodeId, PropKeyId, RelTypeId};
 use grax_storage::StorageError;
 use stored_layout_support::constants::meta_constants;
 use stored_layout_support::expected::*;
+use stored_layout_support::index_rows::index_rows;
 use stored_layout_support::{differences, observed, Store};
 
 #[test]
@@ -168,10 +169,7 @@ fn a_fresh_store_holds_exactly_the_expected_rows() {
 /// bytes all differ.
 #[test]
 fn each_metadata_writer_stores_the_recorded_bytes() {
-    let mut store = Store::create();
-    store.plant_meta(&SEEDS);
-    store.rows.counters(&SEEDS);
-    store.check("seeded");
+    let mut store = Store::seeded();
 
     let txn = store.db().begin_write().unwrap();
     assert_eq!(txn.intern_label("A").unwrap(), LabelId(LABEL));

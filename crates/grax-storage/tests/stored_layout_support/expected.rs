@@ -1,5 +1,5 @@
 //! Every expected byte of the stored layout that no other test already pins, written without the
-//! encoders under test.
+//! encoders under test. The index families' bytes are in `index_rows.rs`.
 //!
 //! Record bytes and `meta` values are those the last redb build (commit `60fb0bf`) stored for the
 //! same literal inputs. Rows that changed on purpose since then (the schema value, the engine name,
@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 
 // Where each layout is pinned. `ordering`, `write` and `fixtures` are modules of this crate's
-// `kv::rocks_impl`; a bare upper-case or helper name is a vector in this file.
+// `kv::rocks_impl`; a bare upper-case or helper name is a vector in this file, while `index_rows`,
+// `records` and `adjacency` are modules beside it.
 const TEXT_KEY: &str = "ordering::ordering_text_key_families_follow_utf8_scalar_order";
 const INTEGER_KEY: &str =
     "ordering::ordering_nine_integer_key_families_are_big_endian_in_numeric_order";
@@ -20,8 +21,8 @@ const PROP_INDEX_KEY: &str = "ordering::ordering_prop_index_frozen_bytes_are_the
 /// The column families besides `default`: name, key pin, value pin.
 pub const FAMILIES: [(&str, &str, &str); 24] = [
     ("meta", TEXT_KEY, "META_NAMES"),
-    ("nodes", INTEGER_KEY, "NODE_EMPTY"),
-    ("edges", INTEGER_KEY, "EDGE_PLAIN"),
+    ("nodes", INTEGER_KEY, "NODE_EMPTY; records"),
+    ("edges", INTEGER_KEY, "EDGE_PLAIN; records"),
     ("label_fwd", TEXT_KEY, "fixtures::samples; NAMES"),
     ("label_rev", INTEGER_KEY, "fixtures::samples; NAMES"),
     ("reltype_fwd", TEXT_KEY, "fixtures::samples; NAMES"),
@@ -31,25 +32,25 @@ pub const FAMILIES: [(&str, &str, &str); 24] = [
     ("out_adj", COMPOSITE_KEY, "fixtures::samples; edge_rows"),
     ("in_adj", COMPOSITE_KEY, "fixtures::samples; edge_rows"),
     ("out_pair", COMPOSITE_KEY, "fixtures::samples; edge_rows"),
-    ("label_index", COMPOSITE_KEY, "fixtures::samples"),
+    ("label_index", COMPOSITE_KEY, "fixtures::samples; label_row"),
     ("degree", COMPOSITE_KEY, "fixtures::samples; edge_rows"),
     (
         "stat_label_count",
         INTEGER_KEY,
-        "write::integer_key_families_are_stored_big_endian_on_disk",
+        "write::integer_key_families_are_stored_big_endian_on_disk; records",
     ),
     (
         "stat_reltype_count",
         INTEGER_KEY,
         "write::integer_key_families_are_stored_big_endian_on_disk; edge_rows",
     ),
-    ("self_loop_degree", COMPOSITE_KEY, "fixtures::samples"),
-    ("index_by_definition", COMPOSITE_KEY, "index_rows"),
     (
-        "index_catalog",
+        "self_loop_degree",
         COMPOSITE_KEY,
-        "CATALOG_REGISTERED; index_rows",
+        "fixtures::samples; adjacency",
     ),
+    ("index_by_definition", COMPOSITE_KEY, "index_rows"),
+    ("index_catalog", COMPOSITE_KEY, "index_rows"),
     ("prop_index", PROP_INDEX_KEY, "fixtures::samples"),
     (
         "index_next_generation",
@@ -62,7 +63,7 @@ pub const FAMILIES: [(&str, &str, &str); 24] = [
         COMPOSITE_KEY,
         "fixtures::samples",
     ),
-    ("index_jobs", INTEGER_KEY, "JOB_REGISTERED; index_rows"),
+    ("index_jobs", INTEGER_KEY, "index_rows"),
 ];
 
 /// The engine's own family and the pin that it stays empty.
@@ -202,10 +203,21 @@ pub const NODE_DELETED: [(&str, u64); 2] = [
 pub const NODE_EMPTY: &str = "0000";
 /// An edge of type [`RELTYPE`] from [`NODE`] to the next node, without properties.
 pub const EDGE_PLAIN: &str = "818e98a8c0e0808101828e98a8c0e080810181b8ecd00100";
-/// The catalog row of a just-registered index driven by job [`JOB`].
-pub const CATALOG_REGISTERED: &str = "000000018198add204";
-/// That job's row: create index [`INDEX`], generation 0, on [`LABEL`] and [`PROPKEY`].
-pub const JOB_REGISTERED: &str = "0081f8ecd103008198ac5081d8acd102000000";
+// Records of the record script. `NODE_EVERY_KIND` carries `[LABEL, LABEL + 1]` and one property of
+// each value kind.
+pub const NODE_EVERY_KIND: &str = "028198ac508298ac50080101010202ffffffffffffffffff01030300000000000000800403010000000000f87f050404c3a9007806050200ff07060202020008070201610400016b00";
+pub const NODE_SECOND_LABEL: &str = "018298ac5000";
+pub const NODE_BOTH_LABELS: &str = "028198ac508298ac5000";
+pub const NODE_FIRST_LABEL: &str = "018198ac5000";
+pub const NODE_INT_PROPERTY: &str = "018198ac5001010201";
+pub const EDGE_ONE_PROPERTY: &str = "818e98a8c0e0808101828e98a8c0e080810181b8ecd00101010202";
+pub const EDGE_TWO_PROPERTIES: &str =
+    "818e98a8c0e0808101828e98a8c0e080810181b8ecd0010201020202040178";
+pub const EDGE_SECOND_PROPERTY: &str = "818e98a8c0e0808101828e98a8c0e080810181b8ecd0010102040178";
+/// Between the two bulk-ingested nodes, the third and fourth of the store.
+pub const EDGE_BETWEEN_LATER_NODES: &str = "838e98a8c0e0808101848e98a8c0e080810181b8ecd00100";
+/// From [`NODE`] to itself.
+pub const EDGE_LOOP: &str = "818e98a8c0e0808101818e98a8c0e080810181b8ecd00100";
 
 // The degree baseline: the anchor is five created edges behind, so the bound is baseline + 10.
 // The two counts straddle a 32-bit boundary, so a reader that narrows them cannot agree.
@@ -245,15 +257,10 @@ pub fn degree_key(node: u64, direction: u8, ty: u32) -> Vec<u8> {
     joined(&[&node.to_be_bytes(), &[direction], &ty.to_be_bytes()])
 }
 
-/// Two `u32` fields: a label and property definition, or an index and generation.
-pub fn pair_of_ids(first: u32, second: u32) -> Vec<u8> {
-    joined(&[&first.to_be_bytes(), &second.to_be_bytes()])
-}
-
 /// An expected row: family, key, value.
 pub type Row = (&'static str, Vec<u8>, Vec<u8>);
 
-fn row(family: &'static str, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Row {
+pub fn row(family: &'static str, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Row {
     (family, key.into(), value.into())
 }
 
@@ -275,53 +282,52 @@ pub fn name_rows() -> Vec<Row> {
         .collect()
 }
 
-/// What edge [`EDGE`], of type [`RELTYPE`] from [`NODE`] to the next node, adds.
-pub fn edge_rows() -> [Row; 7] {
-    let (source, destination) = (NODE, NODE + 1);
-    let one = 1u64.to_be_bytes();
+/// The rows of edge `edge` of type [`RELTYPE`], without its counters.
+pub fn adjacency_rows(edge: u64, source: u64, destination: u64, record: &str) -> [Row; 4] {
     [
-        row("edges", EDGE.to_be_bytes(), hex(EDGE_PLAIN)),
+        row("edges", edge.to_be_bytes(), hex(record)),
         row(
             "out_adj",
-            adjacency_key(source, RELTYPE, EDGE),
+            adjacency_key(source, RELTYPE, edge),
             destination.to_be_bytes(),
         ),
         row(
             "in_adj",
-            adjacency_key(destination, RELTYPE, EDGE),
+            adjacency_key(destination, RELTYPE, edge),
             source.to_be_bytes(),
         ),
-        row("out_pair", pair_key(source, destination, RELTYPE, EDGE), []),
-        row("degree", degree_key(source, 0, RELTYPE), one),
-        row("degree", degree_key(destination, 1, RELTYPE), one),
+        row("out_pair", pair_key(source, destination, RELTYPE, edge), []),
+    ]
+}
+
+/// What edge [`EDGE`] from [`NODE`] to the next node adds to a store without edges.
+pub fn edge_rows() -> Vec<Row> {
+    let one = 1u64.to_be_bytes();
+    let mut rows = adjacency_rows(EDGE, NODE, NODE + 1, EDGE_PLAIN).to_vec();
+    rows.extend([
+        row("degree", degree_key(NODE, 0, RELTYPE), one),
+        row("degree", degree_key(NODE + 1, 1, RELTYPE), one),
         row("stat_reltype_count", RELTYPE.to_be_bytes(), one),
-    ]
+    ]);
+    rows
 }
 
-/// What registering index [`INDEX`] on [`LABEL`] and [`PROPKEY`] adds.
-pub fn index_rows() -> [Row; 4] {
-    [
-        row(
-            "index_by_definition",
-            pair_of_ids(LABEL, PROPKEY),
-            pair_of_ids(INDEX, 0),
-        ),
-        row(
-            "index_next_generation",
-            INDEX.to_be_bytes(),
-            1u32.to_be_bytes(),
-        ),
-        row(
-            "index_catalog",
-            pair_of_ids(INDEX, 0),
-            hex(CATALOG_REGISTERED),
-        ),
-        row("index_jobs", JOB.to_be_bytes(), hex(JOB_REGISTERED)),
-    ]
+/// The `label_index` row of `node`.
+pub fn label_row(label: u32, node: u64) -> Row {
+    row(
+        "label_index",
+        [&label.to_be_bytes()[..], &node.to_be_bytes()].concat(),
+        [],
+    )
 }
 
-/// Expected rows of every family. Each change states what was there before, so a script cannot
-/// pass by expecting nothing.
+/// `self_loop_degree` key: node, type.
+pub fn self_loop_key(node: u64, ty: u32) -> Vec<u8> {
+    joined(&[&node.to_be_bytes(), &ty.to_be_bytes()])
+}
+
+/// Expected rows of every family. Adding, altering and removing a row each require its earlier
+/// state; a count is set to a stated value.
 pub struct Rows(pub BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>>);
 
 impl Rows {
@@ -362,6 +368,26 @@ impl Rows {
     pub fn remove_all(&mut self, rows: &[Row]) {
         for (family, key, _) in rows {
             self.remove(family, key);
+        }
+    }
+
+    /// Sets a `u64` count, which has no row at zero; removing one requires the row.
+    pub fn count(&mut self, family: &str, key: &[u8], value: u64) {
+        if value == 0 {
+            self.remove(family, key);
+        } else {
+            self.family(family)
+                .insert(key.to_vec(), value.to_be_bytes().to_vec());
+        }
+    }
+
+    /// One commit: moves the named `meta` counters by the given steps and `commit_seq` by one.
+    pub fn commit(&mut self, steps: &[(&str, i64)]) {
+        for &(name, step) in steps.iter().chain(&[("commit_seq", 1)]) {
+            let row = &self.0["meta"][name.as_bytes()];
+            let before = u64::from_be_bytes(row.as_slice().try_into().expect("a counter"));
+            let after = before.checked_add_signed(step).expect("in range");
+            self.counters(&[(name, after)]);
         }
     }
 

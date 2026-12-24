@@ -1,7 +1,10 @@
 //! A temporary store that is compared, closed and as a whole, with the expected rows.
 
+pub mod adjacency;
 pub mod constants;
 pub mod expected;
+pub mod index_rows;
+pub mod records;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -9,7 +12,7 @@ use std::path::Path;
 use grax_storage::{Database, LayoutFinding, StorageError};
 use grax_testkit::TemporaryDatabaseTarget;
 
-use expected::{Rows, DEFAULT_FAMILY, FAMILIES, FRESH_META};
+use expected::{Rows, DEFAULT_FAMILY, FAMILIES, FRESH_META, SEEDS};
 
 /// The shape of the store's row read: each family with its rows in engine order.
 type Read = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
@@ -160,6 +163,15 @@ impl Store {
             target,
             rows,
         }
+    }
+
+    /// A new database whose counters are planted with [`SEEDS`] and checked.
+    pub fn seeded() -> Self {
+        let mut store = Self::create();
+        store.plant_meta(&SEEDS);
+        store.rows.counters(&SEEDS);
+        store.check("seeded");
+        store
     }
 
     pub fn db(&self) -> &Database {

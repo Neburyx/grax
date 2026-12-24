@@ -34,6 +34,9 @@ pub use conformance::{
     EngineObservation, Finding, FindingKind, GovernorFigures, LifecycleOperation, Mismatch,
     ResidentSize, Row, RowOutcome, RowResult, SampleClasses, Verdict,
 };
+pub use db::index_summary::{
+    CleanupBacklog, GenerationCounts, IndexSummary, IndexSummaryUnavailable, JobCounts,
+};
 pub use db::{
     Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,
     RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,

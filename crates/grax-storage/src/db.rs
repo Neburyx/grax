@@ -66,6 +66,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
 mod health;
+pub(crate) mod index_summary;
 mod resume;
 use resume::{Resume, ResumePositions};
 #[cfg(test)]

@@ -20,6 +20,9 @@ mod observe;
 pub mod record;
 mod second;
 pub mod settings;
+#[cfg(all(test, feature = "edge-id-skip"))]
+#[path = "../../../paired-arms/survivor_arm.rs"]
+mod survivor_arm;
 
 pub use drive::{drive, exchange, expect, load, verify, Context, Expected};
 #[cfg(test)]

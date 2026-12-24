@@ -1,5 +1,6 @@
 //! The runtime legs: ordinary nextest over the workspace, the `graxbench` library, binaries and test
 //! targets, the query package's library and test targets, and `grax-traverse` with `control-test`.
+//! Beside the legs, the few tests of the `edge-id-skip` feature, selected by name.
 
 use super::targets::Selection;
 
@@ -85,6 +86,32 @@ pub fn nextest_args(leg: RuntimeLeg, selection: &Selection) -> Vec<String> {
     let mut args = base();
     args.extend(leg_selection(leg, selection, true));
     args
+}
+
+/// The runs of the test-only call that skips edge ids: first the witness that a default build
+/// lacks it, then its own tests with the feature on. Not a [`RuntimeLeg`]: each run selects a few
+/// tests by name, and `--no-tests=fail` keeps each from selecting none.
+pub fn edge_id_skip_runs() -> [Vec<String>; 3] {
+    let run = |package: &str, target: &[&str], filter: &str| {
+        let mut args = base();
+        extend(&mut args, &["-p", package]);
+        extend(&mut args, target);
+        extend(&mut args, &["-E", filter]);
+        args
+    };
+    [
+        run("grax-storage", &["--lib"], "test(edge_id_skip_absent)"),
+        run(
+            "grax-storage",
+            &["--lib", "--features", "edge-id-skip"],
+            "test(edge_id_skip_tests)",
+        ),
+        run(
+            "graxbench",
+            &["--bin", "paired-driver", "--features", "edge-id-skip"],
+            "test(survivor_arm)",
+        ),
+    ]
 }
 
 /// `nextest list` over exactly the tests the leg runs, or, for `ControlTest`, over the same
@@ -174,6 +201,24 @@ mod tests {
         assert_eq!(
             list_args(RuntimeLeg::ControlTest, &selection(), false).join(" "),
             "nextest list --locked --message-format oneline -p grax-traverse"
+        );
+    }
+
+    #[test]
+    fn the_edge_id_skip_runs_cover_the_default_build_then_the_feature() {
+        assert_eq!(
+            edge_id_skip_runs().map(|args| args.join(" ")),
+            [
+                format!("{HEAD} -p grax-storage --lib -E test(edge_id_skip_absent)"),
+                format!(
+                    "{HEAD} -p grax-storage --lib --features edge-id-skip -E \
+                     test(edge_id_skip_tests)"
+                ),
+                format!(
+                    "{HEAD} -p graxbench --bin paired-driver --features edge-id-skip -E \
+                     test(survivor_arm)"
+                ),
+            ]
         );
     }
 

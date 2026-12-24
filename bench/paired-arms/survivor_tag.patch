@@ -1,0 +1,67 @@
+--- a/crates/grax-storage/Cargo.toml
++++ b/crates/grax-storage/Cargo.toml
+@@ -19,6 +19,7 @@
+ default = ["backend-redb"]
+ backend-redb = ["dep:redb"]
+ backend-rocksdb = ["dep:rocksdb"]
++edge-id-skip = []
+ 
+ [dependencies]
+ grax-core.workspace = true
+--- a/crates/grax-storage/src/db.rs
++++ b/crates/grax-storage/src/db.rs
+@@ -8021,3 +8021,44 @@
+         }
+     }
+ }
++
++/// Leaves gaps in the edge ids, so that a test can rebuild the survivors of deletions under the
++/// ids they had. In no default or product build.
++#[cfg(feature = "edge-id-skip")]
++mod edge_id_skip {
++    use super::*;
++
++    /// Moves the next edge id forward to `next`, so that no later edge gets a lower one.
++    fn batch_skip(tables: &mut impl MutationBatch, next: u64) -> Result<WriteCost, StorageError> {
++        if next < batch_read_u64(tables, CfId::Meta, LogicalValue::Utf8(M_NEXT_EDGE))? {
++            // This tree has no variant for a refused argument.
++            return Err(StorageError::CounterOverflow(
++                "the next edge id only moves forward",
++            ));
++        }
++        tables.blind_put(
++            CfId::Meta,
++            LogicalValue::Utf8(M_NEXT_EDGE),
++            LogicalValue::Bytes(&next.to_be_bytes()),
++        )?;
++        let mut cost = WriteCost::default();
++        cost.add(1, 8);
++        Ok(cost)
++    }
++
++    impl WriteTxn<'_> {
++        pub fn skip_edge_ids_to(&self, next: u64) -> Result<(), StorageError> {
++            self.check_not_poisoned()?;
++            let cost = batch_skip(&mut self.batch_core()?, next)?;
++            self.charge(cost)
++        }
++    }
++
++    impl Batch<'_, '_> {
++        pub fn skip_edge_ids_to(&mut self, next: u64) -> Result<(), StorageError> {
++            self.txn.check_not_poisoned()?;
++            let cost = batch_skip(&mut self.tables, next)?;
++            self.txn.charge(cost)
++        }
++    }
++}
+--- a/bench/graxbench/Cargo.toml
++++ b/bench/graxbench/Cargo.toml
+@@ -11,6 +11,7 @@
+ default = ["backend-redb"]
+ backend-redb = ["dep:redb", "grax-storage/backend-redb"]
+ backend-rocksdb = ["grax-storage/backend-rocksdb"]
++edge-id-skip = ["grax-storage/edge-id-skip"]
+ 
+ [dependencies]
+ grax = { path = "../../crates/grax", default-features = false }

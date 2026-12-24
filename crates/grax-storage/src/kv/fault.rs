@@ -129,8 +129,9 @@ pub struct LiveTableFile {
     pub end_key: Option<Vec<u8>>,
 }
 
-/// A byte total of a maintenance report that is the sum, over every family, of one reading of the
-/// engine.
+/// A figure read from the engine that a test can answer in the engine's place: the byte totals of a
+/// maintenance report, summed over every family, and the store's work and backpressure figures. A
+/// figure that covers the whole engine is armed as family zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FigureProperty {
     /// The bytes of the table files.
@@ -139,12 +140,46 @@ pub enum FigureProperty {
     LiveData,
     /// The engine's estimate of bytes awaiting compaction.
     PendingCompaction,
+    /// The bytes of the current version's table files.
+    LiveTableBytes,
+    /// The engine's estimate of the keys held.
+    EstimatedEntries,
+    /// The bytes of the memtables.
+    MemtableBytes,
+    /// The bytes of the write-ahead-log files. The free space beside them is armed by
+    /// [`FaultPlan::arm_headroom_answer`].
+    WalBytes,
+    /// The bytes of the files under the store directory.
+    PhysicalBytes,
+    /// The number of live table files.
+    LiveTableFiles,
+    /// The compactions running.
+    RunningCompactions,
+    /// The flushes running.
+    RunningFlushes,
+    /// A family's flushes.
+    KeyspaceFlushes,
+    /// A family's write delays.
+    StallDelays,
+    /// A family's write stops.
+    StallStops,
+    /// Whether writes are stopped.
+    WriteStopped,
+    /// The rate writes are delayed to.
+    DelayedWriteRate,
+    /// A family's table files, at every level.
+    LevelFiles,
+    /// The snapshots held.
+    SnapshotCount,
+    /// When the oldest snapshot was taken.
+    OldestSnapshotTime,
 }
 
 /// What an armed reading answers instead of the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FigureAnswer {
-    /// This many bytes.
+    /// This value, in whatever the figure counts: bytes for a byte total; a count, a rate or a time
+    /// for the store's other figures; zero for no and anything else for yes where it is a flag.
     Bytes(u64),
     /// The engine has no value.
     Missing,
@@ -655,9 +690,9 @@ impl FaultPlan {
     }
 
     /// Arm a persistent answer for one family's reading of `property`, in place of the engine's.
-    /// `family` counts from zero in the order of the store's families. Every maintenance run on
-    /// any database sharing this plan reads the answer until a later call replaces it. A reading
-    /// with no answer is the engine's.
+    /// `family` counts from zero in the order of the store's families. Every reading of it by any
+    /// database sharing this plan gets the answer until a later call replaces it. A reading with
+    /// no answer is the engine's.
     pub fn arm_figure_answer(&self, property: FigureProperty, family: usize, answer: FigureAnswer) {
         self.state
             .figure_answers

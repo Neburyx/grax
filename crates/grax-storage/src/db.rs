@@ -79,6 +79,7 @@ mod segment_budget;
 #[cfg(test)]
 mod segment_key_tests;
 mod shutdown;
+mod signals;
 
 #[cfg(any(test, feature = "fault-injection"))]
 use segment_budget::note_staged_nodes;

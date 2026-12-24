@@ -399,6 +399,15 @@ for the listeners (30 s, one deadline for both) and the database close (`close_l
 overrun its limit and still succeed). Commits, the scheduler and the writer thread are waited for
 without limit. `adopt_host_log` hands the service the host's own log to close beside its own.
 
+A hosted shutdown also seals the database for good, on every clone, a retained one included: a new
+compaction or backup is refused as cancelled and no index-building tick starts until a new open.
+
+`service.compact().await` compacts the database while the service goes on serving it. It runs one
+at a time, on a thread of its own, and goes on if the caller stops waiting. While it holds the write
+lane new reads are refused and writes wait, and readiness still answers ready. A shutdown cancels it
+and waits for it, without limit, before anything is closed; a step of the run already in the engine
+finishes first. A service started with `ExecutionService::start` refuses it.
+
 `clean()` is true only if the report is `Stopped` and every listener given to the call stopped.
 What a run that could not finish leaves:
 

@@ -64,6 +64,9 @@ pub(crate) enum LifecycleState {
 pub(crate) enum WorkClass {
     Reader,
     Writer,
+    /// An operation and the request that asks for one. Shutdown joins the operation's thread and
+    /// then drains this class, which also covers a request with no thread yet.
+    Operator,
 }
 
 /// The five lifecycle-relevant execution shapes an admitted unit of work may take (Phase 5 Slice
@@ -77,6 +80,7 @@ pub(crate) enum WorkKind {
     AdminProjection,
     PlainWrite,
     DispatchWrite,
+    Compaction,
 }
 
 impl WorkKind {
@@ -87,6 +91,7 @@ impl WorkKind {
                 WorkClass::Reader
             }
             WorkKind::PlainWrite | WorkKind::DispatchWrite => WorkClass::Writer,
+            WorkKind::Compaction => WorkClass::Operator,
         }
     }
 }

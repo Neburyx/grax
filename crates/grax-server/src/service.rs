@@ -32,6 +32,7 @@ use grax_core::{
 use grax_core::{MemoryOwner, PropMap, PublicPlanArg, PublicPlanNode, ResultCell};
 use grax_query::{parse_statement, ParseError, StatementClass};
 use grax_storage::{IndexState, JobKind, StorageError};
+use tokio::sync::oneshot;
 
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
@@ -45,6 +46,7 @@ use crate::lifecycle::{
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
 };
 use crate::listener_control::{SignalStopOutcome, StopListeners};
+use crate::operator::{Compacted, CompactionError, Operator};
 use crate::panic_hook::install_sanitizing_panic_hook;
 use crate::query_registry::{
     QueryHandle, QueryOwner, QueryRegistration, QueryRegistry, QueryTerminalOutcome,
@@ -553,6 +555,8 @@ pub struct ExecutionService {
     /// Watches the store and keeps the answer to whether this service is ready. The shutdown steps
     /// share it, to stop and join it.
     poller: Arc<Poller>,
+    /// The slot for the operation a hosted service runs. Its shutdown joins it.
+    operator: Arc<Operator>,
     /// The directory a hosted service's backups go under, once its host has given one.
     backup_root: OnceLock<PathBuf>,
     /// The service's one explicit shutdown owner (Phase 5 Slice 20.2-S3a): the S2 coordinator that
@@ -714,6 +718,7 @@ impl ExecutionService {
         hosted: Option<HostedOptions>,
         hosted_logs: Option<Arc<HostedLogs>>,
         poller: Arc<Poller>,
+        operator: Arc<Operator>,
     ) -> ShutdownCoordinator {
         let drain = hosted.map(|options| {
             Arc::new(ReaderDrain::new(
@@ -731,6 +736,7 @@ impl ExecutionService {
                 service_guard.clone(),
                 writer_lane.clone(),
                 record,
+                operator,
             )
         });
         let (commits, scheduler, readers) = (durable.clone(), durable.clone(), durable.clone());
@@ -993,6 +999,7 @@ impl ExecutionService {
             |options| options.deadlines.reader_drain,
         );
         let poller = Poller::new(lifecycle.clone(), join_limit);
+        let operator = Arc::<Operator>::default();
         let shutdown_coordinator = Self::default_shutdown_coordinator(
             lifecycle,
             listener_control.clone(),
@@ -1007,6 +1014,7 @@ impl ExecutionService {
             hosted,
             hosted_logs.clone(),
             Arc::clone(&poller),
+            Arc::clone(&operator),
         );
         poller
             .watch(read_executor.db_cell(), read_executor.guard_cell())
@@ -1025,6 +1033,7 @@ impl ExecutionService {
             listener_control,
             hosted,
             poller,
+            operator,
         )
     }
 
@@ -1065,6 +1074,7 @@ impl ExecutionService {
         listener_control: StopListeners,
         hosted: Option<HostedOptions>,
         poller: Arc<Poller>,
+        operator: Arc<Operator>,
     ) -> grax::Result<Arc<ExecutionService>> {
         let query_registry =
             QueryRegistry::for_service(&config).map_err(grax::Error::InvalidServerConfig)?;
@@ -1087,6 +1097,7 @@ impl ExecutionService {
             _log_controller: log_controller,
             hosted_logs,
             poller,
+            operator,
             backup_root: OnceLock::new(),
             shutdown_coordinator,
             lifecycle,
@@ -1454,6 +1465,7 @@ impl ExecutionService {
             None,
             // Not started: the caller's coordinator has no step that ends one.
             Poller::new(Lifecycle::new(), std::time::Duration::ZERO),
+            Arc::default(),
         )
     }
 
@@ -1564,6 +1576,11 @@ impl ExecutionService {
     }
 
     #[cfg(test)]
+    pub(crate) fn operator(&self) -> &Operator {
+        &self.operator
+    }
+
+    #[cfg(test)]
     pub(crate) fn poller(&self) -> &Poller {
         &self.poller
     }
@@ -1638,6 +1655,55 @@ impl ExecutionService {
             Some(logs) => logs.adopt(log, || self.shutdown_coordinator.has_begun()),
             None => Err(log),
         }
+    }
+
+    /// Compact the database while the service goes on serving it, and give storage's report. Only
+    /// a hosted service does, one operation at a time, on a thread of its own.
+    ///
+    /// The run is [`grax::Database::maintain_with_cancel`] with the default limits: new reads are
+    /// refused and writes wait while it holds the write lane, and
+    /// [`ExecutionService::readiness`] still answers ready during that time. While the run waits
+    /// for the reads already open, up to 30 s, it already holds the write lane and refuses new ones.
+    ///
+    /// `Ok` does not mean the compaction completed: a run cancelled after it began, by a shutdown
+    /// too, gives a report whose end is [`grax::MaintenanceEnd::Stopped`].
+    ///
+    /// Dropping the returned future after it was first polled does not stop the run. Shutdown
+    /// cancels it and waits for it, without limit, before anything is closed. Dropping the service
+    /// without a shutdown does not cancel it: the database stays in use until it ends.
+    ///
+    /// # Errors
+    ///
+    /// See [`CompactionError`].
+    pub async fn compact(&self) -> Result<grax::MaintenanceReport, CompactionError> {
+        let result = self.start_compaction()?;
+        // The thread always sends before it ends.
+        result.await.unwrap_or(Err(CompactionError::Panicked))
+    }
+
+    /// Register the run and hand it to the operator inside one submission bracket, so that it is
+    /// refused, or started before admission is sealed and so cancelled and joined by shutdown.
+    fn start_compaction(&self) -> Result<oneshot::Receiver<Compacted>, CompactionError> {
+        if self.hosted_logs.is_none() {
+            return Err(CompactionError::NotHosted);
+        }
+        let (registration, handoff) = self
+            .lifecycle
+            .register_work_with_handoff(WorkKind::Compaction, CancellationToken::new())
+            .map_err(|refused| match refused {
+                AdmissionError::NotRunning(_) | AdmissionError::Sealed => {
+                    CompactionError::ShuttingDown
+                }
+                AdmissionError::WorkIdExhausted => CompactionError::NotStarted,
+            })?;
+        let submission = handoff
+            .begin_submission()
+            .map_err(|_| CompactionError::ShuttingDown)?;
+        let started = self
+            .operator
+            .start_compaction(&self.db, &self._guard, registration);
+        drop(submission);
+        started
     }
 
     /// Give a hosted service the directory its backups go under. The service takes the path as
@@ -5827,6 +5893,7 @@ mod phase5_tests {
         match class {
             WorkClass::Reader => WorkClass::Writer,
             WorkClass::Writer => WorkClass::Reader,
+            WorkClass::Operator => unreachable!("no entry case is an operation"),
         }
     }
 

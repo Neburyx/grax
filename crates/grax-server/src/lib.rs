@@ -17,6 +17,7 @@ mod http;
 mod lifecycle;
 mod listener;
 mod listener_control;
+mod operator;
 mod panic_hook;
 mod query_registry;
 mod read_executor;
@@ -78,6 +79,7 @@ pub use hosted::{
 // internal result/failure/barrier-outcome type, listener spawn/join wrapper, or the listener-owning
 // `shutdown_and_join` bridge is exported here — only this crate-root vocabulary and entry point.
 pub use lifecycle::{FailureCause, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome};
+pub use operator::CompactionError;
 pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdownError};
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
 // HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, and the Slice 18 admin

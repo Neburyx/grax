@@ -1,0 +1,374 @@
+//! Every expected byte of the stored layout that no other test already pins, written without the
+//! encoders under test.
+//!
+//! Record bytes and `meta` values are those the last redb build (commit `60fb0bf`) stored for the
+//! same literal inputs. Rows that changed on purpose since then (the schema value, the engine name,
+//! the created-edge counter and the degree-baseline anchor) are written by hand. Keys are
+//! big-endian fields concatenated here.
+
+use std::collections::BTreeMap;
+
+// Where each layout is pinned. `ordering`, `write` and `fixtures` are modules of this crate's
+// `kv::rocks_impl`; a bare upper-case or helper name is a vector in this file.
+const TEXT_KEY: &str = "ordering::ordering_text_key_families_follow_utf8_scalar_order";
+const INTEGER_KEY: &str =
+    "ordering::ordering_nine_integer_key_families_are_big_endian_in_numeric_order";
+const COMPOSITE_KEY: &str =
+    "ordering::ordering_fixed_composite_families_match_field_order_and_the_shared_layout";
+const PROP_INDEX_KEY: &str = "ordering::ordering_prop_index_frozen_bytes_are_the_persisted_keys";
+
+/// The column families besides `default`: name, key pin, value pin.
+pub const FAMILIES: [(&str, &str, &str); 24] = [
+    ("meta", TEXT_KEY, "META_NAMES"),
+    ("nodes", INTEGER_KEY, "NODE_EMPTY"),
+    ("edges", INTEGER_KEY, "EDGE_PLAIN"),
+    ("label_fwd", TEXT_KEY, "fixtures::samples; NAMES"),
+    ("label_rev", INTEGER_KEY, "fixtures::samples; NAMES"),
+    ("reltype_fwd", TEXT_KEY, "fixtures::samples; NAMES"),
+    ("reltype_rev", INTEGER_KEY, "fixtures::samples; NAMES"),
+    ("propkey_fwd", TEXT_KEY, "fixtures::samples; NAMES"),
+    ("propkey_rev", INTEGER_KEY, "fixtures::samples; NAMES"),
+    ("out_adj", COMPOSITE_KEY, "fixtures::samples; edge_rows"),
+    ("in_adj", COMPOSITE_KEY, "fixtures::samples; edge_rows"),
+    ("out_pair", COMPOSITE_KEY, "fixtures::samples; edge_rows"),
+    ("label_index", COMPOSITE_KEY, "fixtures::samples"),
+    ("degree", COMPOSITE_KEY, "fixtures::samples; edge_rows"),
+    (
+        "stat_label_count",
+        INTEGER_KEY,
+        "write::integer_key_families_are_stored_big_endian_on_disk",
+    ),
+    (
+        "stat_reltype_count",
+        INTEGER_KEY,
+        "write::integer_key_families_are_stored_big_endian_on_disk; edge_rows",
+    ),
+    ("self_loop_degree", COMPOSITE_KEY, "fixtures::samples"),
+    ("index_by_definition", COMPOSITE_KEY, "index_rows"),
+    (
+        "index_catalog",
+        COMPOSITE_KEY,
+        "CATALOG_REGISTERED; index_rows",
+    ),
+    ("prop_index", PROP_INDEX_KEY, "fixtures::samples"),
+    (
+        "index_next_generation",
+        INTEGER_KEY,
+        "write::integer_key_families_are_stored_big_endian_on_disk; index_rows",
+    ),
+    ("stat_index_entry_count", COMPOSITE_KEY, "fixtures::samples"),
+    (
+        "stat_index_distinct_count",
+        COMPOSITE_KEY,
+        "fixtures::samples",
+    ),
+    ("index_jobs", INTEGER_KEY, "JOB_REGISTERED; index_rows"),
+];
+
+/// The engine's own family and the pin that it stays empty.
+pub const DEFAULT_FAMILY: (&str, &str) = (
+    "default",
+    "write::default_family_is_empty_after_writes_deletes_and_commits_to_every_family",
+);
+
+/// Every `meta` key constant, its persisted name and where its bytes are pinned.
+pub const META_NAMES: [(&str, &str, &str); 16] = [
+    ("M_SCHEMA_VERSION", "schema_version", "FRESH_META"),
+    ("M_UUID", "uuid", "Store::create"),
+    ("M_STORAGE_ENGINE", "storage_engine", "FRESH_META"),
+    (
+        "M_COMMIT_SEQ",
+        "commit_seq",
+        "SEEDS; NAMES_INTERNED and later",
+    ),
+    ("M_NEXT_NODE", "next_node_id", "SEEDS; FIRST_NODE_CREATED"),
+    ("M_NEXT_EDGE", "next_edge_id", "SEEDS; EDGE_CREATED"),
+    ("M_NEXT_LABEL", "next_label_id", "SEEDS; NAMES_INTERNED"),
+    ("M_NEXT_RELTYPE", "next_reltype_id", "SEEDS; NAMES_INTERNED"),
+    ("M_NEXT_PROPKEY", "next_propkey_id", "SEEDS; NAMES_INTERNED"),
+    ("M_NEXT_INDEX", "next_index_id", "SEEDS; INDEX_REGISTERED"),
+    (
+        "M_NEXT_INDEX_JOB",
+        "next_index_job_id",
+        "SEEDS; INDEX_REGISTERED",
+    ),
+    ("M_NODE_COUNT", "stat_node_count", "SEEDS; NODE_DELETED"),
+    ("M_EDGE_COUNT", "stat_edge_count", "SEEDS; EDGE_DELETED"),
+    (
+        "M_EDGES_CREATED",
+        "stat_edges_created",
+        "SEEDS; EDGE_CREATED",
+    ),
+    (
+        "M_MAX_DEGREE_BASELINE",
+        "stat_max_degree_baseline",
+        "BASELINE",
+    ),
+    (
+        "M_MAX_DEGREE_BASELINE_CREATED",
+        "stat_max_degree_baseline_edges_created",
+        "ANCHOR",
+    ),
+];
+
+// First ids handed out after seeding; every byte of each differs from its neighbours.
+pub const NODE: u64 = 0x0102_0304_0506_0701;
+pub const EDGE: u64 = 0x1112_1314_1516_1701;
+pub const LABEL: u32 = 0x0A0B_0C01;
+pub const RELTYPE: u32 = 0x1A1B_1C01;
+pub const PROPKEY: u32 = 0x2A2B_2C01;
+pub const INDEX: u32 = 0x3A3B_3C01;
+pub const JOB: u32 = 0x4A4B_4C01;
+
+/// The `meta` rows of a new store, all 8-byte big-endian counters but the engine name. The `uuid`
+/// row is the creating handle's database id and is added by the store.
+pub const FRESH_META: [(&str, &[u8]); 13] = [
+    ("schema_version", &[0, 0, 0, 0, 0, 0, 0, 4]),
+    ("storage_engine", b"rocksdb"),
+    ("commit_seq", &[0; 8]),
+    ("next_node_id", &[0; 8]),
+    ("next_edge_id", &[0; 8]),
+    ("next_label_id", &[0; 8]),
+    ("next_reltype_id", &[0; 8]),
+    ("next_propkey_id", &[0; 8]),
+    ("next_index_id", &[0; 8]),
+    ("next_index_job_id", &[0; 8]),
+    ("stat_node_count", &[0; 8]),
+    ("stat_edge_count", &[0; 8]),
+    ("stat_edges_created", &[0; 8]),
+];
+
+/// The counters planted before the writer script.
+pub const SEEDS: [(&str, u64); 11] = [
+    ("commit_seq", 0x5152_5354_5556_5701),
+    ("next_node_id", NODE),
+    ("next_edge_id", EDGE),
+    ("next_label_id", 0x0A0B_0C01),
+    ("next_reltype_id", 0x1A1B_1C01),
+    ("next_propkey_id", 0x2A2B_2C01),
+    ("next_index_id", 0x3A3B_3C01),
+    ("next_index_job_id", 0x4A4B_4C01),
+    ("stat_node_count", 0x2122_2324_2526_2701),
+    ("stat_edge_count", 0x3132_3334_3536_3701),
+    ("stat_edges_created", 0x4142_4344_4546_4701),
+];
+
+/// The interned names: forward family, reverse family, name, id.
+pub const NAMES: [(&str, &str, &str, u32); 3] = [
+    ("label_fwd", "label_rev", "A", LABEL),
+    ("reltype_fwd", "reltype_rev", "R", RELTYPE),
+    ("propkey_fwd", "propkey_rev", "p", PROPKEY),
+];
+
+// The `meta` counters each commit of the writer script changes, in script order.
+pub const NAMES_INTERNED: [(&str, u64); 4] = [
+    ("next_label_id", 0x0A0B_0C02),
+    ("next_reltype_id", 0x1A1B_1C02),
+    ("next_propkey_id", 0x2A2B_2C02),
+    ("commit_seq", 0x5152_5354_5556_5702),
+];
+pub const FIRST_NODE_CREATED: [(&str, u64); 3] = [
+    ("next_node_id", 0x0102_0304_0506_0702),
+    ("stat_node_count", 0x2122_2324_2526_2702),
+    ("commit_seq", 0x5152_5354_5556_5703),
+];
+pub const SECOND_NODE_CREATED: [(&str, u64); 3] = [
+    ("next_node_id", 0x0102_0304_0506_0703),
+    ("stat_node_count", 0x2122_2324_2526_2703),
+    ("commit_seq", 0x5152_5354_5556_5704),
+];
+pub const EDGE_CREATED: [(&str, u64); 4] = [
+    ("next_edge_id", 0x1112_1314_1516_1702),
+    ("stat_edge_count", 0x3132_3334_3536_3702),
+    ("stat_edges_created", 0x4142_4344_4546_4702),
+    ("commit_seq", 0x5152_5354_5556_5705),
+];
+pub const INDEX_REGISTERED: [(&str, u64); 3] = [
+    ("next_index_id", 0x3A3B_3C02),
+    ("next_index_job_id", 0x4A4B_4C02),
+    ("commit_seq", 0x5152_5354_5556_5706),
+];
+// The live count goes down; the id allocator and the created count do not.
+pub const EDGE_DELETED: [(&str, u64); 2] = [
+    ("stat_edge_count", 0x3132_3334_3536_3701),
+    ("commit_seq", 0x5152_5354_5556_5707),
+];
+pub const NODE_DELETED: [(&str, u64); 2] = [
+    ("stat_node_count", 0x2122_2324_2526_2702),
+    ("commit_seq", 0x5152_5354_5556_5708),
+];
+
+/// A node with no label and no property.
+pub const NODE_EMPTY: &str = "0000";
+/// An edge of type [`RELTYPE`] from [`NODE`] to the next node, without properties.
+pub const EDGE_PLAIN: &str = "818e98a8c0e0808101828e98a8c0e080810181b8ecd00100";
+/// The catalog row of a just-registered index driven by job [`JOB`].
+pub const CATALOG_REGISTERED: &str = "000000018198add204";
+/// That job's row: create index [`INDEX`], generation 0, on [`LABEL`] and [`PROPKEY`].
+pub const JOB_REGISTERED: &str = "0081f8ecd103008198ac5081d8acd102000000";
+
+// The degree baseline: the anchor is five created edges behind, so the bound is baseline + 10.
+// The two counts straddle a 32-bit boundary, so a reader that narrows them cannot agree.
+pub const BASELINE: u64 = 0x1112_1314_1516_1718;
+pub const CREATED: u64 = 0x4142_4344_0000_0002;
+pub const ANCHOR: u64 = 0x4142_4343_FFFF_FFFD;
+pub const DEGREE_BOUND: u64 = 0x1112_1314_1516_1722;
+
+pub fn hex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+fn joined(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+/// `out_adj` and `in_adj` keys: node, type, edge.
+pub fn adjacency_key(node: u64, ty: u32, edge: u64) -> Vec<u8> {
+    joined(&[&node.to_be_bytes(), &ty.to_be_bytes(), &edge.to_be_bytes()])
+}
+
+/// `out_pair` key: source, destination, type, edge.
+pub fn pair_key(source: u64, destination: u64, ty: u32, edge: u64) -> Vec<u8> {
+    joined(&[
+        &source.to_be_bytes(),
+        &destination.to_be_bytes(),
+        &ty.to_be_bytes(),
+        &edge.to_be_bytes(),
+    ])
+}
+
+/// `degree` key: node, direction (0 out, 1 in), type.
+pub fn degree_key(node: u64, direction: u8, ty: u32) -> Vec<u8> {
+    joined(&[&node.to_be_bytes(), &[direction], &ty.to_be_bytes()])
+}
+
+/// Two `u32` fields: a label and property definition, or an index and generation.
+pub fn pair_of_ids(first: u32, second: u32) -> Vec<u8> {
+    joined(&[&first.to_be_bytes(), &second.to_be_bytes()])
+}
+
+/// An expected row: family, key, value.
+pub type Row = (&'static str, Vec<u8>, Vec<u8>);
+
+fn row(family: &'static str, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Row {
+    (family, key.into(), value.into())
+}
+
+/// A label-less, property-less node.
+pub fn node_row(node: u64) -> Row {
+    row("nodes", node.to_be_bytes(), hex(NODE_EMPTY))
+}
+
+/// Both dictionary rows of each interned name.
+pub fn name_rows() -> Vec<Row> {
+    NAMES
+        .iter()
+        .flat_map(|&(forward, reverse, name, id)| {
+            [
+                row(forward, name.as_bytes(), id.to_be_bytes()),
+                row(reverse, id.to_be_bytes(), name.as_bytes()),
+            ]
+        })
+        .collect()
+}
+
+/// What edge [`EDGE`], of type [`RELTYPE`] from [`NODE`] to the next node, adds.
+pub fn edge_rows() -> [Row; 7] {
+    let (source, destination) = (NODE, NODE + 1);
+    let one = 1u64.to_be_bytes();
+    [
+        row("edges", EDGE.to_be_bytes(), hex(EDGE_PLAIN)),
+        row(
+            "out_adj",
+            adjacency_key(source, RELTYPE, EDGE),
+            destination.to_be_bytes(),
+        ),
+        row(
+            "in_adj",
+            adjacency_key(destination, RELTYPE, EDGE),
+            source.to_be_bytes(),
+        ),
+        row("out_pair", pair_key(source, destination, RELTYPE, EDGE), []),
+        row("degree", degree_key(source, 0, RELTYPE), one),
+        row("degree", degree_key(destination, 1, RELTYPE), one),
+        row("stat_reltype_count", RELTYPE.to_be_bytes(), one),
+    ]
+}
+
+/// What registering index [`INDEX`] on [`LABEL`] and [`PROPKEY`] adds.
+pub fn index_rows() -> [Row; 4] {
+    [
+        row(
+            "index_by_definition",
+            pair_of_ids(LABEL, PROPKEY),
+            pair_of_ids(INDEX, 0),
+        ),
+        row(
+            "index_next_generation",
+            INDEX.to_be_bytes(),
+            1u32.to_be_bytes(),
+        ),
+        row(
+            "index_catalog",
+            pair_of_ids(INDEX, 0),
+            hex(CATALOG_REGISTERED),
+        ),
+        row("index_jobs", JOB.to_be_bytes(), hex(JOB_REGISTERED)),
+    ]
+}
+
+/// Expected rows of every family. Each change states what was there before, so a script cannot
+/// pass by expecting nothing.
+pub struct Rows(pub BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>>);
+
+impl Rows {
+    pub fn empty() -> Self {
+        Self(
+            FAMILIES
+                .iter()
+                .map(|(name, ..)| ((*name).to_owned(), BTreeMap::new()))
+                .collect(),
+        )
+    }
+
+    fn family(&mut self, name: &str) -> &mut BTreeMap<Vec<u8>, Vec<u8>> {
+        self.0.get_mut(name).expect("a listed family")
+    }
+
+    pub fn add(&mut self, family: &str, key: &[u8], value: &[u8]) {
+        let before = self.family(family).insert(key.to_vec(), value.to_vec());
+        assert!(before.is_none(), "{family}: the row is already expected");
+    }
+
+    pub fn alter(&mut self, family: &str, key: &[u8], value: &[u8]) {
+        let before = self.family(family).insert(key.to_vec(), value.to_vec());
+        assert!(before.is_some(), "{family}: no row to alter");
+    }
+
+    pub fn remove(&mut self, family: &str, key: &[u8]) {
+        let before = self.family(family).remove(key);
+        assert!(before.is_some(), "{family}: no row to remove");
+    }
+
+    pub fn add_all(&mut self, rows: &[Row]) {
+        for (family, key, value) in rows {
+            self.add(family, key, value);
+        }
+    }
+
+    pub fn remove_all(&mut self, rows: &[Row]) {
+        for (family, key, _) in rows {
+            self.remove(family, key);
+        }
+    }
+
+    /// Alters `meta` counters.
+    pub fn counters(&mut self, changes: &[(&str, u64)]) {
+        for (name, value) in changes {
+            self.alter("meta", name.as_bytes(), &value.to_be_bytes());
+        }
+    }
+}

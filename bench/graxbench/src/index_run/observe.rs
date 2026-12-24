@@ -3,7 +3,6 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grax_storage::{resident_size, Availability};
 use serde_json::{json, Value};
 
 use super::limits::{Limits, STEP_TIME};
@@ -16,6 +15,8 @@ type Marker<'a> = Box<dyn FnMut() -> Result<Option<u64>, RunError> + 'a>;
 pub(super) struct Probe<'a> {
     resident: Reader<'a>,
     folder: Reader<'a>,
+    /// Read when the folder is, so the timed interval gains at most one reading a second.
+    memory: Box<dyn FnMut() -> Value + 'a>,
     now_ms: Box<dyn FnMut() -> u64 + 'a>,
     marker: Marker<'a>,
     limits: Limits,
@@ -25,13 +26,18 @@ pub(super) struct Probe<'a> {
 }
 
 impl<'a> Probe<'a> {
-    pub(super) fn of(store: &'a Path, limits: Limits) -> Self {
+    pub(super) fn of(
+        store: &'a Path,
+        limits: Limits,
+        memory: Box<dyn FnMut() -> Value + 'a>,
+    ) -> Self {
         Probe {
-            resident: Box::new(|| match resident_size() {
-                Ok(Availability::Available(bytes)) => Some(bytes),
-                _ => None,
+            resident: Box::new(|| {
+                let status = fs::read_to_string("/proc/self/status").ok()?;
+                status_bytes(&status, "VmRSS:")
             }),
             folder: Box::new(|| folder_bytes(store).ok()),
+            memory,
             now_ms: Box::new(|| {
                 let since = SystemTime::now().duration_since(UNIX_EPOCH);
                 since.map_or(0, |since| since.as_millis() as u64)
@@ -86,6 +92,7 @@ impl<'a> Probe<'a> {
         if last || !matches!(stop, Ok(None)) {
             if record["folder"].is_null() {
                 record["folder"] = shown((self.folder)());
+                record["memory"] = (self.memory)();
             }
             self.end = Some(end_line(&record));
         }
@@ -111,19 +118,21 @@ impl<'a> Probe<'a> {
         if with_folder || self.folder_read_ms.is_none_or(|last| at_ms >= last + 1_000) {
             self.folder_read_ms = Some(at_ms);
             record["folder"] = shown((self.folder)());
+            record["memory"] = (self.memory)();
         }
         record
     }
 }
 
-fn shown(reading: Option<u64>) -> Value {
+pub(super) fn shown(reading: Option<u64>) -> Value {
     reading.map_or(json!("unread"), |bytes| json!(bytes))
 }
 
 fn end_line(observed: &Value) -> Value {
     json!({"event": "operation_end", "at_ms": observed["at_ms"],
         "started_ms": observed["started_ms"], "operation_us": observed["operation_us"],
-        "resident": observed["resident"], "folder": observed["folder"]})
+        "resident": observed["resident"], "folder": observed["folder"],
+        "memory": observed["memory"]})
 }
 
 fn stop_marker(path: &Path) -> Result<Option<u64>, RunError> {
@@ -135,7 +144,19 @@ fn stop_marker(path: &Path) -> Result<Option<u64>, RunError> {
     }
 }
 
+/// The line of a process status that starts with `name`, in bytes.
+pub(super) fn status_bytes(status: &str, name: &str) -> Option<u64> {
+    let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+    let kibibytes: u64 = line.trim().strip_suffix(" kB")?.trim().parse().ok()?;
+    kibibytes.checked_mul(1024)
+}
+
+/// The summed lengths of the files of a store, which may be a folder or one file.
 fn folder_bytes(folder: &Path) -> io::Result<u64> {
+    let top = fs::metadata(folder)?;
+    if !top.is_dir() {
+        return Ok(top.len());
+    }
     let mut total = 0;
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
@@ -152,8 +173,8 @@ fn folder_bytes(folder: &Path) -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::drive;
     use super::super::tests::SlowFlush;
+    use super::super::{drive, engine};
     use super::*;
     use grax_storage::{SegmentOutcome, StorageError};
     use grax_testkit::TemporaryDatabaseTarget;
@@ -171,12 +192,22 @@ mod tests {
         Probe {
             resident: Box::new(move || Some(resident)),
             folder: Box::new(|| Some(1)),
+            memory: Box::new(|| json!("m")),
             now_ms: Box::new(|| 50),
             marker: Box::new(|| Ok(Some(marker.get()))),
             limits: ROOMY,
             folder_read_ms: None,
             started_ms: 0,
             end: None,
+        }
+    }
+
+    #[test]
+    fn memory_is_read_from_the_status_line_or_not_at_all() {
+        let status = "Name:\tx\nVmRSS:\t    12 kB\nThreads:\t1\n";
+        assert_eq!(status_bytes(status, "VmRSS:"), Some(12 * 1024));
+        for bad in ["", "VmRSS: 12\n", "VmRSS: x kB\n", "VmSize: 12 kB\n"] {
+            assert_eq!(status_bytes(bad, "VmRSS:"), None, "{bad}");
         }
     }
 
@@ -256,7 +287,7 @@ mod tests {
         assert_eq!(
             probe.end(9_000),
             json!({"event": "operation_end", "at_ms": 50, "started_ms": 50, "operation_us": 1_201,
-                "resident": 1, "folder": 1})
+                "resident": 1, "folder": 1, "memory": "m"})
         );
     }
 
@@ -272,6 +303,7 @@ mod tests {
                 resident.next().unwrap()
             }),
             folder: Box::new(|| folder.next().unwrap()),
+            memory: Box::new(|| json!("m")),
             now_ms: Box::new(|| clock.get()),
             marker: Box::new(|| Ok(None)),
             limits: ROOMY,
@@ -283,23 +315,25 @@ mod tests {
         probe.start(&mut out).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&out.1).unwrap(),
-            json!({"event": "operation_start", "at_ms": 600, "resident": 7, "folder": 1})
+            json!({"event": "operation_start", "storage_engine": engine::NAME, "at_ms": 600,
+                "resident": 7, "folder": 1, "memory": "m"})
         );
         let completed = json!({"outcome": "completed"});
         assert_eq!(
             [json!({}), json!({}), completed].map(|record| probe.boundary(record).0),
             [
                 json!({"at_ms": 800, "started_ms": 800, "resident": "unread"}),
-                json!({"at_ms": 1_400, "started_ms": 800, "resident": 8, "folder": "unread"}),
+                json!({"at_ms": 1_400, "started_ms": 800, "resident": 8, "folder": "unread",
+                    "memory": "m"}),
                 json!({"outcome": "completed", "at_ms": 2_000, "started_ms": 800, "resident": 9,
-                    "folder": 2}),
+                    "folder": 2, "memory": "m"}),
             ]
         );
         assert_eq!(
             probe.end(0),
             json!({"event": "operation_end", "at_ms": 2_000, "started_ms": 800, "operation_us": null,
                 "resident": 9,
-                "folder": 2})
+                "folder": 2, "memory": "m"})
         );
         let mut reserved = TemporaryDatabaseTarget::reserve("index-run-size").unwrap();
         let nested = reserved.path().to_owned();
@@ -307,6 +341,10 @@ mod tests {
         fs::create_dir(nested.join("inner")).unwrap();
         fs::write(nested.join("inner/b"), [0; 5]).unwrap();
         assert_eq!(folder_bytes(&nested).unwrap(), 5);
+        fs::write(nested.join("c"), [0; 2]).unwrap();
+        assert_eq!(folder_bytes(&nested).unwrap(), 7);
+        assert_eq!(folder_bytes(&nested.join("inner/b")).unwrap(), 5);
+        assert!(folder_bytes(&nested.join("absent")).is_err());
         fs::remove_dir_all(nested).unwrap();
         reserved.cleanup().unwrap();
     }

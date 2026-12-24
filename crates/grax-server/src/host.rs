@@ -1,0 +1,574 @@
+//! The host entry point behind the `grax-server` binary: captured process inputs in, redacted
+//! diagnostic lines and an exit class out.
+
+mod args;
+mod open;
+#[cfg(test)]
+mod open_tests;
+#[cfg(test)]
+mod tests;
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+
+use grax_storage::{DatabaseTargetKind, EngineIdentity, RecordedEngine};
+
+use crate::bootstrap::{
+    classify_bootstrap, BootstrapOverride, BootstrapRefusal, BootstrapResolutionContext,
+    BootstrapValidationError, BootstrapValueSource, ValidatedBootstrapPlan,
+};
+use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
+use crate::panic_hook::{
+    install_sanitizing_panic_hook, take_stashed_location, ExecutionUnitPanicGuard,
+};
+
+/// Everything the host takes from its process, captured by the caller.
+pub struct HostInput {
+    arguments: Vec<OsString>,
+    environment: Vec<(OsString, OsString)>,
+    invocation_directory: Option<PathBuf>,
+    output: Box<dyn Write + Send>,
+    error: Box<dyn Write + Send>,
+    /// Runs inside the startup path, so a test can make it fail there.
+    #[cfg(test)]
+    startup_probe: Option<fn()>,
+    probes: Probes,
+}
+
+/// A test's one-time look at what the host holds.
+#[cfg(test)]
+type Probe<T> = Box<dyn FnOnce(&T) + Send>;
+
+/// A test's one-time hand on the limits of the close.
+#[cfg(test)]
+type CloseProbe = Box<dyn FnOnce(&mut grax_storage::CloseLimits) + Send>;
+
+/// Where a test can act on the database's acquisition and release. Empty outside tests.
+#[derive(Default)]
+struct Probes {
+    /// Is attached to the store by the create or the open.
+    #[cfg(test)]
+    fault_plan: Option<grax_storage::FaultPlan>,
+    /// Runs with the storage handle held, before the facade is built over it.
+    #[cfg(test)]
+    before_construction: Option<Probe<grax_storage::Database>>,
+    /// Runs with the facade built and held.
+    #[cfg(test)]
+    after_construction: Option<Probe<grax::Database>>,
+    /// Runs inside each attempt to settle the scheduler.
+    #[cfg(test)]
+    settlement: Option<Box<dyn FnMut() + Send>>,
+    /// Runs inside the boundary around the close, on the limits the close is then given.
+    #[cfg(test)]
+    close: Option<CloseProbe>,
+}
+
+impl HostInput {
+    /// Gather the captured inputs. `arguments` excludes the program name. Relative paths are
+    /// resolved against `invocation_directory`, never against the process's working directory.
+    pub fn new(
+        arguments: Vec<OsString>,
+        environment: Vec<(OsString, OsString)>,
+        invocation_directory: Option<PathBuf>,
+        output: Box<dyn Write + Send>,
+        error: Box<dyn Write + Send>,
+    ) -> Self {
+        Self {
+            arguments,
+            environment,
+            invocation_directory,
+            output,
+            error,
+            #[cfg(test)]
+            startup_probe: None,
+            probes: Probes::default(),
+        }
+    }
+}
+
+impl fmt::Debug for HostInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HostInput(<redacted>)")
+    }
+}
+
+/// Why a host run ended. Each class has a stable process exit number.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitClass {
+    /// Nothing failed.
+    Clean,
+    /// The arguments, environment, file or resolved configuration were refused.
+    ConfigurationInvalid,
+    /// The database could not be opened or created.
+    StorageRefused,
+    /// The service could not be started.
+    ServiceRefused,
+    /// A listener address could not be bound.
+    ListenerBindFailure,
+    /// A task of the host panicked.
+    TaskPanicked,
+    /// Shutdown ran to its end with a failed step.
+    ShutdownStepFailed,
+}
+
+impl ExitClass {
+    /// The process exit number.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Clean => 0,
+            Self::ConfigurationInvalid => 2,
+            Self::StorageRefused => 3,
+            Self::ServiceRefused => 4,
+            Self::ListenerBindFailure => 5,
+            Self::TaskPanicked => 6,
+            Self::ShutdownStepFailed => 7,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::ConfigurationInvalid => "configuration_invalid",
+            Self::StorageRefused => "storage_refused",
+            Self::ServiceRefused => "service_refused",
+            Self::ListenerBindFailure => "listener_bind_failure",
+            Self::TaskPanicked => "task_panicked",
+            Self::ShutdownStepFailed => "shutdown_step_failed",
+        }
+    }
+}
+
+/// The result of one host run.
+#[derive(Debug)]
+pub struct HostRun {
+    exit_class: ExitClass,
+    close_status: Option<ReleaseStatus>,
+    close_detail: Option<CloseDetail>,
+    retained: Option<RetainedDatabase>,
+    /// A refusal of the close of a kind not known here. It owns whatever was not given up.
+    #[allow(dead_code)] // never read: kept for the ownership it holds
+    unrecognised: Option<grax::DatabaseCloseError>,
+}
+
+impl HostRun {
+    /// Why the run ended.
+    pub fn exit_class(&self) -> ExitClass {
+        self.exit_class
+    }
+
+    /// What became of the database, or `None` if the run never acquired one.
+    pub fn close_status(&self) -> Option<ReleaseStatus> {
+        self.close_status
+    }
+
+    /// Why the database was not released, or `None` if it was or none was acquired.
+    pub fn close_detail(&self) -> Option<CloseDetail> {
+        self.close_detail
+    }
+
+    /// The handle a close that did not release the database gave back, once. Dropping this value or
+    /// the run that holds it releases that handle's share.
+    pub fn take_retained_database(&mut self) -> Option<RetainedDatabase> {
+        self.retained.take()
+    }
+}
+
+/// Read and validate the configuration, open the database or create it where there is none, report
+/// that on the error stream, and release it. No listener is bound.
+///
+/// Once the database is acquired it is released whatever fails or panics afterwards. The scheduler
+/// is settled before the close; an attempt to settle it that panics is repeated every second, and
+/// until one returns nothing is closed and this function does not return. A run that failed keeps
+/// its class; a successful one whose database was not released, or whose scheduler panicked, ends
+/// as a failed shutdown step.
+///
+/// A line of the start that cannot be written ends the run as service refused, and a panic during
+/// the start, the writing of those lines included, ends it as task panicked. Once a failure has
+/// decided the class, an error or panic while it is reported, or a stream that panics when it is
+/// released, changes nothing. An interrupted write or flush is tried again, at most 16 times in a row
+/// without a byte written; no other returned error is retried.
+///
+/// The first call installs the process panic hook that keeps a contained panic's payload off
+/// standard error. A hook installed later replaces it, and later runs then lose that protection and
+/// report the panic's location as unknown.
+///
+/// Once installed, a panic on an index scheduler's thread, of any database in the process, does not
+/// reach a hook the embedding program installed earlier: only its thread and source location are
+/// written to standard error. Such a panic before the installation still reaches that hook.
+pub fn run_host(input: HostInput) -> HostRun {
+    install_sanitizing_panic_hook();
+    let HostInput {
+        arguments,
+        environment,
+        invocation_directory,
+        output,
+        error,
+        #[cfg(test)]
+        startup_probe,
+        mut probes,
+    } = input;
+    let mut diagnostics = Diagnostics {
+        stream: error,
+        engine: EngineIdentity::of_this_build().persisted_name(),
+    };
+
+    // Outside every unwind boundary, so whatever the start acquired is still here afterwards.
+    let mut holder = open::Holder::default();
+    let started = contained(|| {
+        diagnostics.startup_line(format_args!("event=starting"))?;
+        #[cfg(test)]
+        if let Some(probe) = startup_probe {
+            probe();
+        }
+        let plan = configure(arguments, environment, invocation_directory.as_deref())?;
+        let state = open::acquire(&plan, &mut holder, &mut probes)?;
+        diagnostics.startup_line(format_args!("database={state}"))?;
+        report(&mut diagnostics, &plan)
+    })
+    .unwrap_or_else(|location| Err(Failure::panicked(location)));
+
+    let (exit_class, release) = match started {
+        Ok(()) => {
+            let release = open::release(&mut holder, &mut diagnostics, &mut probes);
+            match release.as_ref().and_then(open::Release::failure) {
+                Some(failure) => (report_failure(&mut diagnostics, failure), release),
+                None => (ExitClass::Clean, release),
+            }
+        }
+        Err(failure) => {
+            // The cause is said first: the release may have to wait.
+            let class = report_failure(&mut diagnostics, failure);
+            let release = open::release(&mut holder, &mut diagnostics, &mut probes);
+            (class, release)
+        }
+    };
+    // Each stream is the caller's code, released on its own so that neither can unwind past the
+    // other. The result of the run is already decided.
+    let _ = contained(move || drop(diagnostics));
+    let _ = contained(move || drop(output));
+    let mut run = HostRun {
+        exit_class,
+        close_status: None,
+        close_detail: None,
+        retained: None,
+        unrecognised: None,
+    };
+    if let Some(release) = release {
+        run.close_status = Some(release.closed.status);
+        run.close_detail = release.closed.detail;
+        run.retained = release.closed.retained;
+        run.unrecognised = release.closed.unrecognised;
+    }
+    run
+}
+
+/// Say why the run failed, and return its class. The class is decided already, so a report that
+/// cannot be written changes nothing.
+fn report_failure(diagnostics: &mut Diagnostics, failure: Failure) -> ExitClass {
+    let _ = diagnostics.write(format_args!(
+        "event=failed exit={} detail={} {}",
+        failure.class.label(),
+        failure.detail,
+        failure.fields
+    ));
+    failure.class
+}
+
+/// Run `work` and contain a panic in it, returning where it happened and nothing else of it.
+fn contained<T>(work: impl FnOnce() -> T) -> Result<T, Option<String>> {
+    let _guard = ExecutionUnitPanicGuard::new();
+    // The hook leaves the location in a per-thread place. It is emptied on the way in and on the way
+    // out, so that a panic that bypasses the hook is never given an earlier one's location.
+    let _ = take_stashed_location();
+    let result = catch_unwind(AssertUnwindSafe(work));
+    let location = take_stashed_location();
+    result.map_err(|payload| {
+        // A payload may panic again when dropped; that second one is left where it is.
+        if let Err(doomed) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+            std::mem::forget(doomed);
+        }
+        let _ = take_stashed_location();
+        location
+    })
+}
+
+/// A panic location fit to print: the file's own name and the line. The directories of the build
+/// are left out, anything but letters, digits, `.`, `_` and `-` becomes `_`, and the name is cut at
+/// 64 characters.
+pub(crate) fn printable_location(location: &str) -> String {
+    let Some((path, line)) = location.rsplit_once(':') else {
+        return "unknown".to_owned();
+    };
+    let name: String = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(64)
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => c,
+            _ => '_',
+        })
+        .collect();
+    let line: String = line.chars().filter(char::is_ascii_digit).take(10).collect();
+    format!("{name}:{line}")
+}
+
+/// Why a line did not reach the stream.
+enum WriteFault {
+    Error(ErrorKind),
+    Panic(Option<String>),
+}
+
+/// The most interruptions in a row, with nothing written between them, that one line rides out.
+const MAX_INTERRUPTIONS: u32 = 16;
+
+/// Write all of `rest` and flush. A short write is continued and an interrupted call is tried again,
+/// a bounded number of times: `write_all` would repeat it for as long as the stream kept reporting
+/// one. Any other error ends the line.
+fn send(stream: &mut dyn Write, mut rest: &[u8]) -> Result<(), ErrorKind> {
+    let mut interruptions = 0;
+    while !rest.is_empty() {
+        match stream.write(rest) {
+            Ok(0) => return Err(ErrorKind::WriteZero),
+            Ok(written) => {
+                rest = rest.get(written..).ok_or(ErrorKind::InvalidData)?;
+                interruptions = 0;
+            }
+            Err(error) => ride_out(error.kind(), &mut interruptions)?,
+        }
+    }
+    loop {
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(error) => ride_out(error.kind(), &mut interruptions)?,
+        }
+    }
+}
+
+/// Count one failed call, and return its error unless it is an interruption within the bound.
+fn ride_out(kind: ErrorKind, interruptions: &mut u32) -> Result<(), ErrorKind> {
+    if kind != ErrorKind::Interrupted || *interruptions == MAX_INTERRUPTIONS {
+        return Err(kind);
+    }
+    *interruptions += 1;
+    Ok(())
+}
+
+/// The diagnostic writer used before logging exists.
+struct Diagnostics {
+    stream: Box<dyn Write + Send>,
+    engine: &'static str,
+}
+
+impl Diagnostics {
+    /// Write and flush one line. Every line of the host goes through here.
+    fn write(&mut self, fields: fmt::Arguments<'_>) -> Result<(), WriteFault> {
+        let text = format!("engine_identity={} {fields}\n", self.engine);
+        let stream = &mut self.stream;
+        // The errors are the caller's values too, so they are dropped in here.
+        contained(|| send(stream.as_mut(), text.as_bytes()))
+            .map_err(WriteFault::Panic)?
+            .map_err(WriteFault::Error)
+    }
+
+    /// A line the start depends on: if it cannot be written, the start fails.
+    fn startup_line(&mut self, fields: fmt::Arguments<'_>) -> Result<(), Failure> {
+        self.write(fields).map_err(|fault| match fault {
+            WriteFault::Error(kind) => {
+                Failure::new("logging", kind).with_class(ExitClass::ServiceRefused)
+            }
+            WriteFault::Panic(location) => Failure::panicked(location),
+        })
+    }
+}
+
+/// Why the run ends, in bounded names only: no value, path, payload or error text.
+struct Failure {
+    class: ExitClass,
+    detail: &'static str,
+    fields: String,
+}
+
+impl Failure {
+    /// A refused configuration, unless the class is changed.
+    fn new(detail: &'static str, variant: impl fmt::Debug) -> Self {
+        Self {
+            class: ExitClass::ConfigurationInvalid,
+            detail,
+            fields: format!("error={variant:?}"),
+        }
+    }
+
+    fn panicked(location: Option<String>) -> Self {
+        Self {
+            class: ExitClass::TaskPanicked,
+            detail: "startup",
+            fields: format!(
+                "location={}",
+                printable_location(location.as_deref().unwrap_or_default())
+            ),
+        }
+    }
+
+    fn with_class(mut self, class: ExitClass) -> Self {
+        self.class = class;
+        self
+    }
+
+    fn with_key(self, key: Option<&'static str>) -> Self {
+        self.with_field("key", key)
+    }
+
+    fn with_field(mut self, name: &str, value: Option<&str>) -> Self {
+        if let Some(value) = value {
+            self.fields = format!("{} {name}={value}", self.fields);
+        }
+        self
+    }
+}
+
+fn configure(
+    arguments: Vec<OsString>,
+    environment: Vec<(OsString, OsString)>,
+    invocation_directory: Option<&Path>,
+) -> Result<ValidatedBootstrapPlan, Failure> {
+    let invocation =
+        args::parse_arguments(arguments).map_err(|error| Failure::new("arguments", error))?;
+    let environment = args::read_environment(environment)
+        .map_err(|error| Failure::new("environment", error.kind).with_key(error.key))?;
+
+    let selected = match invocation.config {
+        Some(path) => {
+            let path = invocation_directory.map_or_else(|| path.clone(), |base| base.join(&path));
+            if !path.is_absolute() {
+                return Err(Failure::new(
+                    "invocation_directory",
+                    std::io::ErrorKind::NotFound,
+                ));
+            }
+            let contents = fs::read_to_string(&path)
+                .map_err(|error| Failure::new("configuration_file", error.kind()))?;
+            Some((path, contents))
+        }
+        None => None,
+    };
+    let context = match &selected {
+        Some((path, contents)) => BootstrapResolutionContext::SelectedFile { contents, path },
+        // Without a captured directory an absolute database path still works; a relative one is
+        // refused by the path validator.
+        None => BootstrapResolutionContext::InvocationDirectory(
+            invocation_directory.unwrap_or_else(|| Path::new("")),
+        ),
+    };
+
+    let environment: Vec<_> = environment
+        .iter()
+        .map(|(key, value)| BootstrapOverride::new(key, value))
+        .collect();
+    let command_line: Vec<_> = invocation
+        .overrides
+        .iter()
+        .map(|(key, value)| BootstrapOverride::new(key, value))
+        .collect();
+    classify_bootstrap(context, &environment, &command_line).map_err(refused_bootstrap)
+}
+
+fn refused_bootstrap(refusal: BootstrapRefusal) -> Failure {
+    match refusal.database_target {
+        Some(target) => refused_target(refusal.error, &target),
+        None => refused(refusal.error),
+    }
+}
+
+/// Name what a refused existing target is, from its shape alone. A database of an engine this build
+/// cannot open is refused by storage's class, as opening it would be.
+fn refused_target(error: BootstrapValidationError, target: &Path) -> Failure {
+    let failure = refused(error);
+    // A probe that fails adds nothing, and its error text is not shown.
+    let Ok(detected) = EngineIdentity::probe_target(target) else {
+        return failure;
+    };
+    let kind = detected.target_kind.map(|kind| match kind {
+        DatabaseTargetKind::File => "file",
+        DatabaseTargetKind::Directory => "directory",
+        DatabaseTargetKind::Other => "other",
+    });
+    let engine = match detected.engine {
+        RecordedEngine::FromShape(engine) => Some(engine),
+        _ => None,
+    };
+    let mut failure = failure.with_field("detected_kind", kind).with_field(
+        "detected_engine",
+        engine.map(EngineIdentity::persisted_name),
+    );
+    if engine == Some(EngineIdentity::Redb) {
+        failure.class = ExitClass::StorageRefused;
+        failure.detail = "migration_required_rebuild";
+        failure = failure
+            .with_field("detected_schema", Some("unobserved"))
+            .with_field(
+                "guidance",
+                Some("\"rebuild from source data; there is no migration tool\""),
+            );
+    }
+    failure
+}
+
+fn refused(error: BootstrapValidationError) -> Failure {
+    match error {
+        BootstrapValidationError::SelectedFile(error) => {
+            let key = error
+                .extended_key()
+                .map_or(error.key().label(), |key| key.label());
+            Failure::new("configuration_file", error.kind()).with_key(Some(key))
+        }
+        BootstrapValidationError::Override(error) => {
+            let key = error
+                .extended_key()
+                .map(|key| key.label())
+                .or_else(|| error.key().map(|key| key.label()));
+            let mut failure = Failure::new("override", error.kind()).with_key(key);
+            failure.fields = format!("{} source={:?}", failure.fields, error.source_class());
+            failure
+        }
+        BootstrapValidationError::DatabasePath(error) => Failure::new("database_path", error),
+        BootstrapValidationError::Listener(error) => Failure::new("listener", error),
+        BootstrapValidationError::Logging(error) => Failure::new("logging", error),
+        error @ BootstrapValidationError::DeadlinePolicy => Failure::new("deadline_policy", error),
+    }
+}
+
+/// One line per effective key with the layer that won, then the digest.
+fn report(diagnostics: &mut Diagnostics, plan: &ValidatedBootstrapPlan) -> Result<(), Failure> {
+    let effective = plan.effective_config();
+    for entry in effective.entries() {
+        setting(diagnostics, entry.key().label(), entry.source())?;
+    }
+    for entry in effective.extended_entries() {
+        setting(diagnostics, entry.key().label(), entry.source())?;
+    }
+    diagnostics.startup_line(format_args!(
+        "event=configuration schema=1 digest={}",
+        effective.digest()
+    ))
+}
+
+fn setting(
+    diagnostics: &mut Diagnostics,
+    key: &str,
+    source: BootstrapValueSource,
+) -> Result<(), Failure> {
+    let source = match source {
+        BootstrapValueSource::CompiledDefault => "default",
+        BootstrapValueSource::SelectedFile => "file",
+        BootstrapValueSource::Environment => "environment",
+        BootstrapValueSource::Cli => "command_line",
+    };
+    diagnostics.startup_line(format_args!("event=setting key={key} source={source}"))
+}

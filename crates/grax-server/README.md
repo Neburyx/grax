@@ -11,6 +11,55 @@ See [the wire format specification](../../spec/wire-format.md) for the normative
 contract both transports speak, including the transport-neutral consumer seam and the logical
 JSON/protobuf parity guarantee.
 
+## The `grax-server` binary
+
+The binary reads its configuration, validates it, reports it on standard error and exits. It does
+**not** open a database or serve yet.
+
+```sh
+grax-server [--config <file>] [--set <key>=<value>]...
+```
+
+No configuration file is looked for unless `--config` names one; a relative file name is taken from
+the directory the command was started in. Keys are the schema-v1 names, such as `server.listen`.
+The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`,
+`GRAX_DATABASE_PATH`, `GRAX_LOGGING_FILTER`, `GRAX_LOGGING_FORMAT`, `GRAX_LOGGING_DESTINATION`,
+`GRAX_QUERY_DEFAULT_DEADLINE_MS`, `GRAX_QUERY_MAX_DEADLINE_MS`, `GRAX_SHUTDOWN_READER_DRAIN_MS`,
+`GRAX_SHUTDOWN_TRANSPORT_JOIN_MS`, `GRAX_SHUTDOWN_RUNTIME_TEARDOWN_MS` and
+`GRAX_SHUTDOWN_LOG_JOIN_MS`; any other name starting with `GRAX_SERVER_`, `GRAX_DATABASE_`,
+`GRAX_LOGGING_`, `GRAX_QUERY_`, `GRAX_SHUTDOWN_` or `GRAX_STORAGE_` is refused.
+The command line overrides the environment, which overrides the file.
+
+`storage.close_time_limit_ms`, how long a database close may take before it is refused, is set in
+the configuration file only: 30000 by default, from 1000 to 3600000.
+
+```toml
+config_version = 1
+
+[storage]
+close_time_limit_ms = 30000
+```
+
+It exits with `0` when the configuration is valid and `2` when it is refused. A database path that
+holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
+source data, as there is no migration tool.
+
+A valid configuration opens the database at `database.path`, or creates it where there is none,
+says which with `database=opened` or `database=created`, and closes it again. A database that cannot
+be opened or created exits with `3`. It exits with `7` when the close does not release the database,
+and also when settling the scheduler panicked before it succeeded or the scheduler had itself
+panicked, even though the database was then released. If the scheduler cannot be started, or a line
+of the report cannot be written, it exits with `4`, and after a panic during the start with `6`; a
+failure while a refusal is being reported keeps the refusal's number. Diagnostics name keys, error
+kinds and, for a panic, the code location, never values, paths of yours or panic messages. The same entry point is available as
+`grax_server::run_host`; its first call installs the process panic hook the server uses, which
+keeps the message of a panic it contains off standard error. It does the same for a panic on an
+index scheduler's thread, of any database in the process, writing only the thread and the code
+location, and passes every other panic on. So once the
+hook is installed, by this entry or by starting a service, a scheduler panic does not reach a panic
+hook your program installed earlier; one before the installation still does. A process that replaces
+that hook afterwards loses the protection in later runs.
+
 ## Constructing a service
 
 ```rust

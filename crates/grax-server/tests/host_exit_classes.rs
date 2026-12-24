@@ -178,8 +178,16 @@ impl Outcome {
         self.error
             .lines()
             .map(|line| {
-                line.strip_prefix("engine_identity=rocksdb ")
-                    .unwrap_or_else(|| panic!("unprefixed line: {line}"))
+                // The required line carries the run's id, in either format.
+                if line.starts_with(r#"{"engine_identity":"rocksdb","run_id":""#) {
+                    assert!(line.ends_with(r#"","event":"identity"}"#), "{line}");
+                    return "event=identity";
+                }
+                let line = line
+                    .strip_prefix("engine_identity=rocksdb ")
+                    .unwrap_or_else(|| panic!("unprefixed line: {line}"));
+                line.strip_prefix("run_id=")
+                    .map_or(line, |line| &line[33..])
             })
             .collect()
     }
@@ -231,7 +239,10 @@ fn host(
     let run = result
         .recv_timeout(Duration::from_secs(60))
         .expect("the run did not end");
-    assert_eq!(output.text(), "", "nothing belongs on the output stream");
+    // Only a log on standard output puts anything there: the identity, said on both streams.
+    let shown = output.text();
+    let identity = |line: &str| line.contains("event=identity") && error.text().contains(line);
+    assert!(shown.lines().all(identity), "{shown}");
     Outcome {
         class: run.exit_class(),
         error: error.text(),
@@ -302,7 +313,8 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
     let outcome = run(&fixture, &[], &[]);
     let digest = digest_of(&fixture, &[]);
 
-    let mut expected = vec!["event=starting".to_owned(), "database=created".to_owned()];
+    let start = ["event=starting", "event=identity", "database=created"];
+    let mut expected: Vec<_> = start.map(str::to_owned).into();
     expected.extend(
         KEYS.iter()
             .map(|(key, _)| format!("event=setting key={key} source=default")),

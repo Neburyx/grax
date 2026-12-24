@@ -102,8 +102,12 @@ impl Captured {
             .unwrap()
             .lines()
             .map(|line| {
-                line.strip_prefix("engine_identity=rocksdb ")
-                    .unwrap_or_else(|| panic!("unprefixed line: {line}"))
+                let line = line
+                    .strip_prefix("engine_identity=rocksdb ")
+                    .unwrap_or_else(|| panic!("unprefixed line: {line}"));
+                // Past the id of the run, on a required line.
+                line.strip_prefix("run_id=")
+                    .map_or(line, |line| &line[33..])
                     .to_owned()
             })
             .collect()

@@ -1,12 +1,14 @@
 //! The one process log of a run, over one of the host's streams. It is installed once the database
-//! is open and closed before the database is.
+//! is open and closed before the database is. The lines the host must get written while it is open
+//! are written here too, by the host itself.
 
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use grax::log::{
-    init_tracing_explicit_with_writer, LogConfig, TracingDestination, TracingInitError,
+    init_tracing_explicit_with_writer, LogConfig, TracingDestination, TracingFormat,
+    TracingInitError,
 };
 use grax_core::MemoryGovernor;
 
@@ -68,6 +70,54 @@ impl Write for LogStream {
 
     fn flush(&mut self) -> io::Result<()> {
         self.call(|stream| stream.flush())
+    }
+}
+
+/// The lines written to the log destination and to standard error while the log is open. No filter
+/// or queue of the log touches them.
+pub(super) struct RequiredLines {
+    run_id: String,
+    format: TracingFormat,
+    /// The log's stream where that is not the error stream.
+    pub(super) destination: Option<SharedStream>,
+}
+
+impl RequiredLines {
+    /// For one run, with an id of its own. Without one no required line can be written.
+    pub(super) fn new(
+        plan: &ValidatedBootstrapPlan,
+        output: &SharedStream,
+    ) -> Result<Self, Failure> {
+        let mut bytes = [0_u8; 16];
+        getrandom::getrandom(&mut bytes).map_err(|_| refused(format_args!("RunId")))?;
+        let destination = match plan.tracing_config().destination() {
+            TracingDestination::Stderr => None,
+            TracingDestination::Stdout => Some(output.clone()),
+        };
+        Ok(Self {
+            run_id: format!("{:032x}", u128::from_ne_bytes(bytes)),
+            format: plan.tracing_config().format(),
+            destination,
+        })
+    }
+
+    /// `fields`, `key=value` words, as one line of the configured format. Every value here is a
+    /// bounded name or number, with no space, quote or backslash.
+    pub(super) fn line(&self, engine: &str, fields: &str) -> String {
+        let run_id = &self.run_id;
+        match self.format {
+            TracingFormat::Compact => {
+                format!("engine_identity={engine} run_id={run_id} {fields}\n")
+            }
+            TracingFormat::Json => {
+                let mut line = format!(r#"{{"engine_identity":"{engine}","run_id":"{run_id}""#);
+                for (key, value) in fields.split_whitespace().filter_map(|f| f.split_once('=')) {
+                    line.push_str(&format!(r#","{key}":"{value}""#));
+                }
+                line.push_str("}\n");
+                line
+            }
+        }
     }
 }
 
@@ -149,6 +199,30 @@ mod tests {
 
         fn flush(&mut self) -> io::Result<()> {
             self.call()
+        }
+    }
+
+    #[test]
+    fn a_required_line_keeps_every_field_in_both_formats() {
+        let fields = "event=failed exit=task_panicked detail=startup location=host.rs:7";
+        for (format, expected) in [
+            (
+                TracingFormat::Compact,
+                "engine_identity=e run_id=9 event=failed exit=task_panicked detail=startup \
+                 location=host.rs:7\n",
+            ),
+            (
+                TracingFormat::Json,
+                "{\"engine_identity\":\"e\",\"run_id\":\"9\",\"event\":\"failed\",\
+                 \"exit\":\"task_panicked\",\"detail\":\"startup\",\"location\":\"host.rs:7\"}\n",
+            ),
+        ] {
+            let required = RequiredLines {
+                run_id: "9".to_owned(),
+                format,
+                destination: None,
+            };
+            assert_eq!(required.line("e", fields), expected);
         }
     }
 

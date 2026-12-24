@@ -219,7 +219,10 @@ impl HostRun {
 /// Read and validate the configuration, open the database or create it where there is none, report
 /// that on the error stream, and release it. No listener is bound.
 ///
-/// Once the database is open the process log is installed over the configured stream. A process
+/// Once the database is open the process log is installed over the configured stream. The host then
+/// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream
+/// and, when it is standard output, to the error stream too, in the configured format and whatever
+/// the filter; a failure of the start after it is written the same way. A process
 /// takes one log, so a later run that gets this far is refused as service refused, as is one whose
 /// log cannot be installed. The log is closed after the scheduler is settled and before the
 /// database, within `shutdown.log_join_ms`; a successful run whose log did not complete ends as a
@@ -275,6 +278,7 @@ pub fn run_host(input: HostInput) -> HostRun {
     let mut diagnostics = Diagnostics {
         stream: logging::SharedStream::new(error),
         abandoned: false,
+        required: None,
         engine: EngineIdentity::of_this_build().persisted_name(),
     };
 
@@ -300,6 +304,8 @@ pub fn run_host(input: HostInput) -> HostRun {
             .expect("an acquired database has its facade");
         let stream = &diagnostics.stream;
         log = Some(logging::install(&plan, &governor, &output, stream)?);
+        diagnostics.required = Some(logging::RequiredLines::new(&plan, &output)?);
+        diagnostics.startup_required_line("event=identity")?;
         diagnostics.startup_line(format_args!("database={state}"))?;
         report(&mut diagnostics, &plan)
     })
@@ -360,6 +366,8 @@ fn wind_down(
     probes: &mut Probes,
 ) -> (Option<LogOutcome>, Option<open::Release>) {
     let settlement = open::settle_held(holder, diagnostics, probes);
+    // What is said from here on goes to the error stream alone.
+    diagnostics.required = None;
     let closed = log.map(|log| contained(move || log.close()).unwrap_or(LogOutcome::Panicked));
     diagnostics.abandoned = closed == Some(LogOutcome::TimedOut);
     let release = open::close_held(holder, settlement, diagnostics, probes);
@@ -400,12 +408,17 @@ fn refused_signals(error: std::io::Error) -> Failure {
 /// Say why the run failed, and return its class. The class is decided already, so a report that
 /// cannot be written changes nothing.
 fn report_failure(diagnostics: &mut Diagnostics, failure: Failure) -> ExitClass {
-    let _ = diagnostics.write(format_args!(
+    let fields = format!(
         "event=failed exit={} detail={} {}",
         failure.class.label(),
         failure.detail,
         failure.fields
-    ));
+    );
+    let _ = if diagnostics.required.is_some() {
+        diagnostics.required_line(&fields)
+    } else {
+        diagnostics.write(format_args!("{fields}"))
+    };
     failure.class
 }
 
@@ -495,39 +508,77 @@ struct Diagnostics {
     stream: logging::SharedStream,
     /// The log was given up inside a stream, which may be this one.
     abandoned: bool,
+    /// While the log is open.
+    required: Option<logging::RequiredLines>,
     engine: &'static str,
 }
 
 impl Diagnostics {
-    /// Write and flush one line. Every line of the host goes through here.
+    /// Write and flush one line to the error stream.
     fn write(&mut self, fields: fmt::Arguments<'_>) -> Result<(), WriteFault> {
         let text = format!("engine_identity={} {fields}\n", self.engine);
-        let (stream, abandoned) = (&self.stream, self.abandoned);
-        // The errors are the caller's values too, so they are dropped in here.
-        contained(|| {
-            let mut stream = if abandoned {
-                // A line that would wait for the log's writer is dropped.
-                let Some(stream) = stream.try_lock() else {
-                    return Ok(());
-                };
-                stream
-            } else {
-                stream.lock()
-            };
-            send(stream.as_mut(), text.as_bytes())
-        })
-        .map_err(WriteFault::Panic)?
-        .map_err(WriteFault::Error)
+        write_line(&self.stream, self.abandoned, &text)
+    }
+
+    /// Write one required line to the log destination and, where that is another stream, to the
+    /// error stream. Both are tried whatever the first does; a panic of either outranks an error.
+    fn required_line(&mut self, fields: &str) -> Result<(), WriteFault> {
+        let Some(required) = &self.required else {
+            return self.write(format_args!("{fields}"));
+        };
+        let text = required.line(self.engine, fields);
+        let first = required
+            .destination
+            .as_ref()
+            .map_or(Ok(()), |stream| write_line(stream, false, &text));
+        match (first, write_line(&self.stream, self.abandoned, &text)) {
+            (Err(panic @ WriteFault::Panic(_)), _) | (_, Err(panic @ WriteFault::Panic(_))) => {
+                Err(panic)
+            }
+            (first, second) => first.and(second),
+        }
+    }
+
+    fn startup_required_line(&mut self, fields: &str) -> Result<(), Failure> {
+        self.required_line(fields).map_err(startup_fault)
     }
 
     /// A line the start depends on: if it cannot be written, the start fails.
     fn startup_line(&mut self, fields: fmt::Arguments<'_>) -> Result<(), Failure> {
-        self.write(fields).map_err(|fault| match fault {
-            WriteFault::Error(kind) => {
-                Failure::new("logging", kind).with_class(ExitClass::ServiceRefused)
-            }
-            WriteFault::Panic(location) => Failure::panicked(location),
-        })
+        self.write(fields).map_err(startup_fault)
+    }
+}
+
+/// One line to one stream, the errors and the panic of the caller's stream contained.
+fn write_line(
+    stream: &logging::SharedStream,
+    abandoned: bool,
+    text: &str,
+) -> Result<(), WriteFault> {
+    // The errors are the caller's values too, so they are dropped in here.
+    contained(|| {
+        let mut stream = if abandoned {
+            // A line that would wait for the log's writer is dropped.
+            let Some(stream) = stream.try_lock() else {
+                return Ok(());
+            };
+            stream
+        } else {
+            stream.lock()
+        };
+        send(stream.as_mut(), text.as_bytes())
+    })
+    .map_err(WriteFault::Panic)?
+    .map_err(WriteFault::Error)
+}
+
+/// What a line the start depends on, and could not be written, ends the start with.
+fn startup_fault(fault: WriteFault) -> Failure {
+    match fault {
+        WriteFault::Error(kind) => {
+            Failure::new("logging", kind).with_class(ExitClass::ServiceRefused)
+        }
+        WriteFault::Panic(location) => Failure::panicked(location),
     }
 }
 

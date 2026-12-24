@@ -18,11 +18,13 @@ const BOUND: Duration = Duration::from_secs(60);
 const LOG_WRITER: &str = "grax-log-writer";
 
 /// Run `body` once for each of `count` cases, each in a child of this test binary. `test` is the
-/// calling test's name.
-fn in_children(test: &str, count: usize, body: fn(usize)) {
+/// calling test's name. The parent gets what each child wrote.
+fn in_children(test: &str, count: usize, body: fn(usize)) -> Vec<String> {
     if let Some(case) = std::env::var_os(CASE) {
-        return body(case.to_str().unwrap().parse().unwrap());
+        body(case.to_str().unwrap().parse().unwrap());
+        return Vec::new();
     }
+    let mut wrote = Vec::new();
     for case in 0..count {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
@@ -52,7 +54,9 @@ fn in_children(test: &str, count: usize, body: fn(usize)) {
         assert!(!shown.contains(SECRET), "case {case}: {shown}");
         // Not even the place of a panic on the log's thread is said.
         assert!(!shown.contains(LOG_WRITER), "case {case}: {shown}");
+        wrote.push(shown);
     }
+    wrote
 }
 
 /// A directory of the child's own for its database.
@@ -86,11 +90,22 @@ impl Drop for Fixture {
 /// What the flush of the log writer's thread does.
 type LogFlush = Box<dyn FnMut() -> io::Result<()> + Send>;
 
+/// How a stream fails on the identity line, for the thread that writes it.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    Write,
+    Flush,
+    Panic,
+}
+
 /// A stream that keeps what it is given. A line with `refuse` in it is an error.
 struct Stream {
     written: Arc<Mutex<Vec<u8>>>,
     refuse: Option<&'static str>,
     log_flush: LogFlush,
+    identity: Option<Fault>,
+    /// The line last written was the identity.
+    at_identity: bool,
 }
 
 impl Write for Stream {
@@ -101,6 +116,14 @@ impl Write for Stream {
         {
             return Err(io::Error::other(SECRET));
         }
+        self.at_identity = String::from_utf8_lossy(bytes).contains("event=identity");
+        if self.at_identity {
+            match self.identity {
+                Some(Fault::Write) => return Err(io::Error::other(SECRET)),
+                Some(Fault::Panic) => panic!("{SECRET}"),
+                _ => {}
+            }
+        }
         self.written.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
@@ -108,6 +131,9 @@ impl Write for Stream {
     fn flush(&mut self) -> io::Result<()> {
         if std::thread::current().name() == Some(LOG_WRITER) {
             return (self.log_flush)();
+        }
+        if self.at_identity && self.identity == Some(Fault::Flush) {
+            return Err(io::Error::other(SECRET));
         }
         Ok(())
     }
@@ -119,6 +145,8 @@ fn stream(refuse: Option<&'static str>, log_flush: LogFlush) -> (Box<Stream>, Ar
         written: written.clone(),
         refuse,
         log_flush,
+        identity: None,
+        at_identity: false,
     };
     (Box::new(stream), written)
 }
@@ -153,8 +181,10 @@ fn lines(written: &Mutex<Vec<u8>>) -> Vec<String> {
     assert!(!text.contains(SECRET), "{text}");
     text.lines()
         .map(|line| {
-            line.strip_prefix("engine_identity=rocksdb ")
-                .unwrap()
+            let line = line.strip_prefix("engine_identity=rocksdb ").unwrap();
+            // Past the id of the run, on a required line.
+            line.strip_prefix("run_id=")
+                .map_or(line, |line| &line[33..])
                 .to_owned()
         })
         .collect()
@@ -244,11 +274,15 @@ fn a_log_writer_that_errors_fails_a_successful_run_and_keeps_a_failed_class() {
                     lines[lines.len() - 2..],
                     [RELEASED.to_owned(), failed_log("failed")]
                 );
+                // Said after the log was closed: not a required line.
+                let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+                let last = text.lines().last().unwrap();
+                assert!(!last.contains("run_id="), "{last}");
             } else {
                 // The failed start says its own cause, and nothing of the log.
                 assert_eq!(run.exit_class(), ExitClass::ServiceRefused);
                 assert_eq!(
-                    lines[2..],
+                    lines[3..],
                     [
                         "event=failed exit=service_refused detail=logging error=Other",
                         RELEASED,
@@ -309,6 +343,141 @@ fn a_log_to_standard_output_uses_the_output_stream() {
         assert_eq!(run.exit_class(), ExitClass::Clean);
         assert_eq!(on_output.load(Ordering::SeqCst), 1);
         assert_eq!(on_error.load(Ordering::SeqCst), 0);
-        assert!(written.lock().unwrap().is_empty());
+        assert_eq!(lines(&written), ["event=identity"]);
     });
+}
+
+/// The id in a required line of either format.
+fn run_id(line: &str) -> String {
+    let at = line.find("run_id").unwrap() + "run_id".len();
+    let id: String = line[at..]
+        .chars()
+        .skip_while(|c| !c.is_ascii_hexdigit())
+        .take_while(char::is_ascii_hexdigit)
+        .collect();
+    assert_eq!(id.len(), 32, "{line}");
+    id
+}
+
+#[test]
+fn the_identity_reaches_the_log_and_standard_error_whatever_the_filter() {
+    let wrote = in_children(
+        "the_identity_reaches_the_log_and_standard_error_whatever_the_filter",
+        4,
+        |case| {
+            let (destination, format) = (["stderr", "stdout"][case / 2], case % 2);
+            let fixture = Fixture::new();
+            let (output, on_output) = stream(None, counted().0);
+            let (error, on_error) = stream(None, counted().0);
+            let format = ["compact", "json"][format];
+            let arguments = [
+                "--set",
+                "logging.filter=off",
+                "--set",
+                &format!("logging.destination={destination}"),
+                "--set",
+                &format!("logging.format={format}"),
+            ];
+            let run = run(&fixture, &arguments, output, error);
+            assert_eq!(run.exit_class(), ExitClass::Clean);
+            let text = |written: &Mutex<Vec<u8>>| {
+                String::from_utf8(written.lock().unwrap().clone()).unwrap()
+            };
+            let (output, error) = (text(&on_output), text(&on_error));
+            let identity: Vec<_> = error
+                .lines()
+                .filter(|line| line.contains("identity") && line.contains("run_id"))
+                .collect();
+            assert_eq!(identity.len(), 1, "{error}");
+            let id = run_id(identity[0]);
+            let expected = if format == "json" {
+                format!(r#"{{"engine_identity":"rocksdb","run_id":"{id}","event":"identity"}}"#)
+            } else {
+                format!("engine_identity=rocksdb run_id={id} event=identity")
+            };
+            assert_eq!(identity[0], expected);
+            // It comes right after the line written before there was a log.
+            assert_eq!(error.lines().nth(1), Some(expected.as_str()), "{error}");
+            let on_standard_output = if destination == "stdout" {
+                format!("{expected}\n")
+            } else {
+                String::new()
+            };
+            assert_eq!(output, on_standard_output);
+            println!("case-id={id}");
+        },
+    );
+    if !wrote.is_empty() {
+        let mut ids: Vec<_> = wrote
+            .iter()
+            .map(|shown| shown.split_once("case-id=").unwrap().1[..32].to_owned())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "one id for each run");
+    }
+}
+
+#[test]
+fn a_required_line_that_cannot_be_written_refuses_the_start() {
+    in_children(
+        "a_required_line_that_cannot_be_written_refuses_the_start",
+        5,
+        |case| {
+            let fixture = Fixture::new();
+            // The log's stream fails, then the error stream, then both: a panic outranks an error.
+            let (output_fault, error_fault) = [
+                (Some(Fault::Write), None),
+                (Some(Fault::Flush), None),
+                (Some(Fault::Panic), None),
+                (None, Some(Fault::Write)),
+                (Some(Fault::Write), Some(Fault::Panic)),
+            ][case];
+            let (output, on_output) = faulty(output_fault);
+            let (error, on_error) = faulty(error_fault);
+            let arguments = ["--set", "logging.destination=stdout"];
+            let run = run(&fixture, &arguments, output, error);
+            let panics = [output_fault, error_fault].contains(&Some(Fault::Panic));
+            let (class, failure) = if panics {
+                (
+                    ExitClass::TaskPanicked,
+                    "exit=task_panicked detail=startup location=host_logging.rs:",
+                )
+            } else {
+                (
+                    ExitClass::ServiceRefused,
+                    "exit=service_refused detail=logging error=Other",
+                )
+            };
+            assert_eq!(run.exit_class(), class);
+            // A stream that did not fail on the identity has it and the classified failure all the
+            // same. Where both failed on it, the report still reaches both.
+            let working = if output_fault.is_none() {
+                on_output
+            } else {
+                on_error
+            };
+            let lines = lines(&working);
+            let identity = lines.iter().any(|line| line == "event=identity");
+            assert_eq!(
+                identity,
+                output_fault.is_none() || error_fault.is_none(),
+                "{lines:?}"
+            );
+            let report = format!("event=failed {failure}");
+            assert!(
+                lines.iter().any(|line| line.starts_with(&report)),
+                "{lines:?}"
+            );
+            assert!(!lines.iter().any(|line| line.starts_with("database=")));
+            fixture.assert_released();
+        },
+    );
+}
+
+/// A stream that fails on the identity line as `fault` says.
+fn faulty(fault: Option<Fault>) -> (Box<Stream>, Arc<Mutex<Vec<u8>>>) {
+    let (mut stream, written) = stream(None, counted().0);
+    stream.identity = fault;
+    (stream, written)
 }

@@ -22,9 +22,11 @@ const TEST_BOUND: Duration = Duration::from_secs(150);
 const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 /// An interruption count no line rides out.
 const ALWAYS: u32 = u32::MAX;
-/// The lines of a clean run of an empty command line: the start, the database, fourteen settings,
-/// the digest and the release.
-const CLEAN_LINES: usize = 18;
+/// The lines of a clean run of an empty command line: the start, the identity, the database,
+/// fourteen settings, the digest and the release.
+const CLEAN_LINES: usize = 19;
+/// What stands for the id of a run in the lines kept here: one run's differs from another's.
+const ID: &str = "00000000000000000000000000000000";
 /// The last line is written after the start: it is not one the start depends on.
 const STARTUP_LINES: usize = CLEAN_LINES - 1;
 /// What a run that acquired the database says after the report of its failure.
@@ -370,8 +372,13 @@ fn host_taking(
     }
     assert_eq!(seen.released.load(Ordering::SeqCst), 1, "error stream");
     assert_eq!(released.released.load(Ordering::SeqCst), 1, "output stream");
-    let lines = seen.lines.lock().unwrap().clone();
+    let mut lines = seen.lines.lock().unwrap().clone();
     assert!(!lines.concat().contains(SECRET), "{lines:?}");
+    for line in &mut lines {
+        if let Some(at) = line.find("run_id=").map(|at| at + "run_id=".len()) {
+            line.replace_range(at..at + ID.len(), ID);
+        }
+    }
     Outcome {
         class: run.exit_class(),
         lines,
@@ -441,10 +448,16 @@ fn a_startup_line_that_returns_an_error_refuses_the_service() {
                         (others + writes, others + flushes + released),
                         "{fault:?} {line}"
                     );
+                    // Once the log is installed the report is a required line, with the id.
+                    let run_id = if line > 0 {
+                        format!(" run_id={ID}")
+                    } else {
+                        String::new()
+                    };
                     assert_eq!(
                         outcome.lines[line + 1],
                         format!(
-                            "engine_identity=rocksdb event=failed exit=service_refused detail=logging error={}\n",
+                            "engine_identity=rocksdb{run_id} event=failed exit=service_refused detail=logging error={}\n",
                             fault.kind()
                         )
                     );
@@ -564,12 +577,17 @@ fn a_startup_line_that_panics_ends_the_run_as_a_panic() {
                         "{fault:?} {line}"
                     );
                     let report = &outcome.lines[line + 1];
+                    let run_id = if line > 0 {
+                        format!(" run_id={ID}")
+                    } else {
+                        String::new()
+                    };
                     assert!(
-                    report.starts_with(
-                        "engine_identity=rocksdb event=failed exit=task_panicked detail=startup location="
-                    ),
-                    "{report}"
-                );
+                        report.starts_with(&format!(
+                            "engine_identity=rocksdb{run_id} event=failed exit=task_panicked detail=startup location="
+                        )),
+                        "{report}"
+                    );
                     let location = report.rsplit_once("location=").unwrap().1;
                     assert!(location.starts_with("host_startup_faults.rs:"), "{report}");
                 }

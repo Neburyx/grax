@@ -117,8 +117,9 @@ fn run(directory: &Path) -> (HostRun, String) {
 /// The second line says what was done with the database, the last what became of it.
 fn assert_run(text: &str, state: &str) {
     let lines: Vec<_> = text.lines().collect();
+    assert!(lines[1].ends_with(" event=identity"), "{}", lines[1]);
     assert_eq!(
-        lines[1],
+        lines[2],
         format!("engine_identity=rocksdb database={state}")
     );
     assert_eq!(

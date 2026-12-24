@@ -60,11 +60,14 @@ released. If the scheduler cannot be started, or a line of the report cannot be 
 exits with `4`, and after a panic during the start with `6`; a failure while a refusal is being
 reported keeps the refusal's number. Once the database is open the server installs its log, on the
 stream `logging.destination` names, and closes it before the database, waiting at most
-`shutdown.log_join_ms`. A log that cannot be installed exits with `4`; a process takes one. The log
-reserves about 64 MiB from the database's memory budget, so a very small memory setting now exits
-with `4`. A run that would otherwise succeed exits with `7` if its log did not close cleanly and in
-time. Diagnostics name keys, error kinds, what was detected of a refused database and, for a panic,
-the code location, never your configuration values or paths,
+`shutdown.log_join_ms`. The first line of the log is `event=identity`, with the engine's identity
+and a `run_id` of this run; it and a failure of the start after it are written whatever
+`logging.filter` says, in `logging.format`, and also to standard error when the log goes to standard
+output. A log that cannot be installed exits with `4`; a process takes one. The log reserves about
+64 MiB from the database's memory budget, so a very small memory setting now exits with `4`. A run
+that would otherwise succeed exits with `7` if its log did not close cleanly and in time.
+Diagnostics name keys, error kinds, what was detected of a refused database and, for a panic, the
+code location, never your configuration values or paths,
 stored data or panic messages. The same entry point is available as `grax_server::run_host`; its
 first call installs the process panic hook the server uses, which keeps the message of a panic it
 contains off standard error. Once the hook is installed, by this

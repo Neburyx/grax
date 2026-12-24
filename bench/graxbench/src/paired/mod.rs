@@ -11,6 +11,8 @@ use crate::arm;
 mod disk;
 mod drive;
 mod engine_log;
+#[cfg(test)]
+mod fixture;
 mod gate;
 mod identity;
 mod latency;

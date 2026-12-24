@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use grax_core::Deadline;
+use grax_core::{CancellationToken, Deadline};
 
 use crate::{
     gate::{GateError, LaneSeen, WritePermit, WriterClass},
@@ -84,7 +84,29 @@ impl Database {
         &self,
         limits: MaintenanceLimits,
     ) -> Result<MaintenanceReport, MaintenanceError> {
-        self.maintain_admitted(limits, |owner, entered| {
+        self.maintain_reported(limits, None)
+    }
+
+    /// [`maintain_with`](Self::maintain_with) that `stop` can end before the run begins. The token
+    /// is read at entry, in the wait for the write lane, once the lane is held, in the wait for the
+    /// open reads and once they have drained; a cancelled call is
+    /// [`StorageError::Cancelled`] and holds nothing. Cancelling ends either wait at once, without
+    /// a time bound too. Once the run has begun the token is not read: it is not stopped between or
+    /// inside engine steps.
+    pub fn maintain_with_cancel(
+        &self,
+        limits: MaintenanceLimits,
+        stop: &CancellationToken,
+    ) -> Result<MaintenanceReport, MaintenanceError> {
+        self.maintain_reported(limits, Some(stop))
+    }
+
+    fn maintain_reported(
+        &self,
+        limits: MaintenanceLimits,
+        stop: Option<&CancellationToken>,
+    ) -> Result<MaintenanceReport, MaintenanceError> {
+        self.maintain_admitted_until(limits, stop, |owner, entered| {
             // One instant ends admission: the wait is counted up to it and the run limit from it. A
             // limit too large to add to the clock is no limit.
             let admitted_at = Instant::now();
@@ -106,12 +128,30 @@ impl Database {
         })
     }
 
+    /// Runs `hook` once, on the thread of the next run whose wait for the open reads ends drained,
+    /// before that run goes on. **Test seam.**
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn on_next_read_drain_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        self.core.txn_registry.set_drain_hook(Box::new(hook));
+    }
+
     pub(super) fn maintain_admitted<T>(
         &self,
         limits: MaintenanceLimits,
         operation: impl FnOnce(&SelectedDatabaseOwner, Instant) -> Result<T, StorageError>,
     ) -> Result<T, MaintenanceError> {
+        self.maintain_admitted_until(limits, None, operation)
+    }
+
+    fn maintain_admitted_until<T>(
+        &self,
+        limits: MaintenanceLimits,
+        stop: Option<&CancellationToken>,
+        operation: impl FnOnce(&SelectedDatabaseOwner, Instant) -> Result<T, StorageError>,
+    ) -> Result<T, MaintenanceError> {
         let started = Instant::now();
+        check(stop)?;
         let hold = self.core.txn_registry.begin_maintenance().map_err(|seen| {
             refused(
                 MaintenanceCause::AlreadyRunning,
@@ -128,7 +168,7 @@ impl Database {
         } else {
             self.core.gate.acquire_observed(
                 WriterClass::Foreground,
-                None,
+                stop,
                 deadline.map(Deadline::at_instant),
                 &mut lane,
             )
@@ -152,6 +192,7 @@ impl Database {
         admitted
             .owner
             .pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::LaneHeld);
+        check(stop)?;
         let seen = admitted.hold.close_reads();
         #[cfg(any(test, feature = "fault-injection"))]
         admitted
@@ -163,8 +204,13 @@ impl Database {
         let expired = if limits.drain_timeout.is_zero() {
             (seen.open_reads > 0).then_some(seen.oldest_read_age)
         } else {
-            match admitted.hold.wait_reads_drained(deadline) {
-                Drain::Drained => None,
+            match admitted.hold.wait_reads_drained(deadline, stop) {
+                Drain::Drained => {
+                    #[cfg(any(test, feature = "fault-injection"))]
+                    self.core.txn_registry.run_drain_hook();
+                    None
+                }
+                Drain::Cancelled => return Err(cancelled()),
                 Drain::Expired { oldest_read_age } => Some(oldest_read_age),
             }
         };
@@ -175,6 +221,7 @@ impl Database {
                 oldest_read_age,
             ));
         }
+        check(stop)?;
         operation(&self.core.owner, started).map_err(MaintenanceError::Storage)
     }
 }
@@ -196,6 +243,17 @@ impl From<RunEnd> for MaintenanceEnd {
             },
         }
     }
+}
+
+fn cancelled() -> MaintenanceError {
+    MaintenanceError::Storage(StorageError::Cancelled)
+}
+
+fn check(stop: Option<&CancellationToken>) -> Result<(), MaintenanceError> {
+    if stop.is_some_and(CancellationToken::is_cancelled) {
+        return Err(cancelled());
+    }
+    Ok(())
 }
 
 fn refused(

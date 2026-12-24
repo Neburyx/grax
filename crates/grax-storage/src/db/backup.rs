@@ -13,7 +13,7 @@ use crate::kv::lifecycle::{
 };
 use crate::tables::SCHEMA_VERSION;
 use crate::StorageError;
-use grax_core::Deadline;
+use grax_core::{CancellationToken, Deadline};
 
 /// This database's one backup in progress, released on every way out of the call.
 struct BackupClaim<'a>(&'a AtomicBool);
@@ -98,7 +98,34 @@ impl Database {
         destination: impl AsRef<Path>,
         limits: BackupLimits,
     ) -> Result<BackupReport, StorageError> {
-        self.backup_watched(destination.as_ref(), limits, &mut BackupProbe::default())
+        self.backup_watched(
+            destination.as_ref(),
+            limits,
+            &mut BackupProbe::default(),
+            None,
+        )
+    }
+
+    /// [`backup_with`](Self::backup_with) that `stop` can end before the destination is
+    /// published. The token ends the wait for the write lane and is read wherever the time limit is
+    /// checked; a cancelled call is [`StorageError::Cancelled`] and cleans up as a spent limit
+    /// does. The engine's checkpoint is not interrupted.
+    ///
+    /// The last check comes just before publication begins, which validates the staging
+    /// directory and renames it to the destination. Cancelling after that has no effect on the
+    /// outcome: a backup that is published stays and is reported as a success.
+    pub fn backup_with_cancel(
+        &self,
+        destination: impl AsRef<Path>,
+        limits: BackupLimits,
+        stop: &CancellationToken,
+    ) -> Result<BackupReport, StorageError> {
+        self.backup_watched(
+            destination.as_ref(),
+            limits,
+            &mut BackupProbe::default(),
+            Some(stop),
+        )
     }
 
     /// [`backup_with`](Self::backup_with) with a probe that steers the free-space and time
@@ -111,7 +138,20 @@ impl Database {
         limits: BackupLimits,
         probe: &mut BackupProbe,
     ) -> Result<BackupReport, StorageError> {
-        self.backup_watched(destination.as_ref(), limits, probe)
+        self.backup_watched(destination.as_ref(), limits, probe, None)
+    }
+
+    /// [`backup_with_cancel`](Self::backup_with_cancel) with a probe. **Test seam.**
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn backup_probed_with_cancel(
+        &self,
+        destination: impl AsRef<Path>,
+        limits: BackupLimits,
+        probe: &mut BackupProbe,
+        stop: &CancellationToken,
+    ) -> Result<BackupReport, StorageError> {
+        self.backup_watched(destination.as_ref(), limits, probe, Some(stop))
     }
 
     fn backup_watched(
@@ -119,6 +159,7 @@ impl Database {
         destination: &Path,
         limits: BackupLimits,
         probe: &mut BackupProbe,
+        stop: Option<&CancellationToken>,
     ) -> Result<BackupReport, StorageError> {
         if !backup_supported() {
             return Err(StorageError::Io(
@@ -126,7 +167,8 @@ impl Database {
             ));
         }
         let started = Instant::now();
-        let mut bounds = Bounds::new(started, limits.lane_wait, limits.time_limit, probe)?;
+        let mut bounds =
+            Bounds::new(started, limits.lane_wait, limits.time_limit, probe)?.stopped_by(stop);
         bounds.reach(BackupStep::Entry)?;
         let _claim = BackupClaim::acquire(&self.core.backup_claim)?;
         let outcome = backup_store(
@@ -137,7 +179,7 @@ impl Database {
             |by| {
                 Ok(self.core.gate.acquire(
                     WriterClass::Foreground,
-                    None,
+                    stop,
                     Some(Deadline::at_instant(by)),
                 )?)
             },

@@ -138,6 +138,12 @@ pub(crate) static PANIC_IN_LISTENER: std::sync::atomic::AtomicBool =
 pub(crate) static PANIC_IN_CONNECTION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
+pub(crate) static PANIC_IN_GRPC_LISTENER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static PANIC_IN_GRPC_CONNECTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
 pub(crate) const MARKER: &str = "SECRET_TRANSPORT_PAYLOAD";
 
 /// A move-only handle to one spawned real HTTP serve task (Phase 5 Slice 20.2-S3j), returned by

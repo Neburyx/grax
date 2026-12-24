@@ -33,7 +33,8 @@ const KEYS: [(&str, Option<&str>); 14] = [
     ("logging.destination", Some("stdout")),
     ("query.default_deadline_ms", Some("33")),
     ("query.max_deadline_ms", Some("400000")),
-    ("server.grpc_listen", Some("127.0.0.1:8002")),
+    // As `server.listen`: needs IPv6 loopback.
+    ("server.grpc_listen", Some("[::1]:0")),
     ("shutdown.reader_drain_ms", Some("101")),
     ("shutdown.transport_join_ms", Some("102")),
     ("shutdown.runtime_teardown_ms", Some("103")),
@@ -233,11 +234,10 @@ fn host(
     mut environment: Vec<(OsString, OsString)>,
     invocation_directory: Option<PathBuf>,
 ) -> Outcome {
-    if !environment
-        .iter()
-        .any(|(name, _)| name == "GRAX_SERVER_LISTEN")
-    {
-        environment.push(("GRAX_SERVER_LISTEN".into(), "127.0.0.1:0".into()));
+    for name in ["GRAX_SERVER_LISTEN", "GRAX_SERVER_GRPC_LISTEN"] {
+        if !environment.iter().any(|(given, _)| given == name) {
+            environment.push((name.into(), "127.0.0.1:0".into()));
+        }
     }
     host_as_given(arguments, environment, invocation_directory)
 }
@@ -296,13 +296,20 @@ fn run_as_given(fixture: &Fixture, arguments: &[&str], environment: &[(&str, &st
     )
 }
 
+/// What [`host`] sets in the environment.
+const ANY_PORTS: [(&str, &str); 2] = [
+    ("server.listen", "127.0.0.1:0"),
+    ("server.grpc_listen", "127.0.0.1:0"),
+];
+
 /// The digest the resolver gives for these command-line pairs.
 fn digest_of(fixture: &Fixture, pairs: &[(&str, &str)]) -> String {
-    let any_port = ("server.listen", "127.0.0.1:0");
-    let given = pairs.iter().any(|(key, _)| *key == any_port.0);
+    let any_ports = ANY_PORTS
+        .iter()
+        .filter(|(key, _)| !pairs.iter().any(|(given, _)| given == key));
     let pairs: Vec<_> = pairs
         .iter()
-        .chain((!given).then_some(&any_port))
+        .chain(any_ports)
         .map(|(key, value)| BootstrapOverride::new(key, value))
         .collect();
     let context = BootstrapResolutionContext::InvocationDirectory(&fixture.root);
@@ -327,7 +334,7 @@ fn startup_and_close(outcome: &Outcome) -> Vec<&str> {
     ];
     let all = lines.len();
     lines.retain(|line| !serving.iter().any(|said| line.starts_with(said)));
-    assert_eq!(all - lines.len(), 11, "{}", outcome.error);
+    assert_eq!(all - lines.len(), 13, "{}", outcome.error);
     lines
 }
 
@@ -373,7 +380,7 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
     let mut expected: Vec<_> = start.map(str::to_owned).into();
     expected.extend(KEYS.iter().map(|(key, _)| {
         let source = match *key {
-            "server.listen" => "environment",
+            "server.listen" | "server.grpc_listen" => "environment",
             _ => "default",
         };
         format!("event=setting key={key} source={source}")
@@ -410,7 +417,7 @@ fn each_environment_name_sets_its_own_key() {
         assert_ne!(digest, digest_of(&fixture, &[]), "{key}: a default value");
         assert_ends_clean(&outcome, &digest, key);
         for (other, _) in KEYS {
-            let source = if other == key || other == "server.listen" {
+            let source = if other == key || ANY_PORTS.iter().any(|(port, _)| *port == other) {
                 "environment"
             } else {
                 "default"
@@ -630,7 +637,7 @@ fn accepted_values_never_appear() {
     let fixture = Fixture::new();
     std::fs::write(
         fixture.root.join("selected_marker.toml"),
-        "config_version = 1\n[database]\npath = \"file_marker.db\"\n[server]\ngrpc_listen = \"127.0.0.1:61001\"\n[storage]\nclose_time_limit_ms = 1618033\n",
+        "config_version = 1\n[database]\npath = \"file_marker.db\"\n[server]\ngrpc_listen = \"127.0.0.1:0\"\n[storage]\nclose_time_limit_ms = 1618033\n",
     )
     .unwrap();
     let outcome = run(
@@ -657,7 +664,6 @@ fn accepted_values_never_appear() {
     let shown = outcome.error.replace(digest, "");
     for supplied in [
         "marker",
-        "61001",
         "2718281",
         "2718.281",
         "1618033",

@@ -32,18 +32,12 @@ fn input_with(
     error: impl Write + Send + 'static,
 ) -> HostInput {
     let listen = "server.listen=127.0.0.1:0";
-    let arguments = [
-        "--set",
-        "logging.filter=warn",
-        "--set",
-        set,
-        "--set",
-        listen,
-    ];
+    let grpc = "server.grpc_listen=127.0.0.1:0";
+    let arguments = ["logging.filter=warn", set, listen, grpc].map(|set| ["--set", set]);
     let stop = HostStop::new();
     stop.request();
     HostInput::new(
-        arguments.iter().map(Into::into).collect(),
+        arguments.concat().into_iter().map(Into::into).collect(),
         Vec::new(),
         Some(fixture.root.clone()),
         Box::new(output),
@@ -279,7 +273,7 @@ fn unfinished_work() {
     ends_with(
         &lines,
         &[
-            "event=listener protocol=http outcome=Stopped",
+            "event=listener protocol=grpc outcome=Stopped",
             "event=database_close status=released",
             "event=failed exit=shutdown_step_failed detail=unfinished_work late_close=ran",
         ],
@@ -313,11 +307,9 @@ fn failed_task() {
     assert_eq!(report.durable_work_settled(), Some(false));
     assert!(run.late_close().is_some());
     assert!(released(run.close_status()));
-    assert_eq!(
-        run.http_outcome(),
-        Some(ListenerOutcome::Stopped),
-        "it was not kept"
-    );
+    for ended in [run.http_outcome(), run.grpc_outcome()] {
+        assert_eq!(ended, Some(ListenerOutcome::Stopped), "it was not kept");
+    }
     assert_holds(&fixture, 1);
 }
 

@@ -27,14 +27,14 @@ const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 /// An interruption count no line rides out.
 const ALWAYS: u32 = u32::MAX;
 /// The lines of a clean run of an empty command line: the start, the identity, the database,
-/// fourteen settings, the digest, the address served, nine shutdown steps, the listener and the
+/// fourteen settings, the digest, two addresses, nine shutdown steps, two listeners and the
 /// release.
-const CLEAN_LINES: usize = 30;
+const CLEAN_LINES: usize = 32;
 /// What stands for the id of a run in the lines kept here: one run's differs from another's.
 const ID: &str = "00000000000000000000000000000000";
-/// The lines before anything is served. The address line, which ends the start too, is followed by
-/// the shutdown's lines when it fails and has its own test in the host.
-const STARTUP_LINES: usize = CLEAN_LINES - 12;
+/// The lines before anything is served. The address lines, which end the start too, are followed by
+/// the shutdown's lines when they fail and have their own test in the host.
+const STARTUP_LINES: usize = CLEAN_LINES - 14;
 /// What a run that acquired the database says after the report of its failure.
 const RELEASED: &str = "engine_identity=rocksdb event=database_close status=released\n";
 
@@ -363,7 +363,7 @@ fn host_taking(
         std::fs::remove_dir_all(database).unwrap();
     }
     let stop = grax_server::HostStop::new();
-    let listen = ["--set", stop::LISTEN];
+    let listen = stop::ANY_PORTS;
     let input = HostInput::new(
         arguments.iter().chain(&listen).map(Into::into).collect(),
         Vec::new(),

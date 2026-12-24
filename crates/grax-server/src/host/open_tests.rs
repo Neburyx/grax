@@ -116,7 +116,13 @@ impl Captured {
 
 /// A run that is asked to stop as soon as it serves, on any free port.
 pub(super) fn input(directory: &Path, arguments: &[&str], error: &Captured) -> HostInput {
-    let listen = ["--set", "server.listen=127.0.0.1:0"];
+    // HTTP's setting is last: a test replaces it.
+    let listen = [
+        "--set",
+        "server.grpc_listen=127.0.0.1:0",
+        "--set",
+        "server.listen=127.0.0.1:0",
+    ];
     let stop = HostStop::new();
     stop.request();
     HostInput::new(

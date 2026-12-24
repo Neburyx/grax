@@ -1,6 +1,7 @@
 //! Start the service over the database, serve it until a stop is asked for, shut it down, and never
 //! leave it before its report.
 
+use std::fmt;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::sync::Arc;
@@ -15,8 +16,9 @@ use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, LateClose, LateCloseStatus, ReleaseStatus};
 use crate::{
-    shutdown_hosted, ExecutionService, FailureCause, HostedOptions, Listener, ListenerError,
-    ListenerOutcome, LogOutcomes, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome,
+    shutdown_hosted, ExecutionService, FailureCause, GrpcListenerError, HostedOptions, Listener,
+    ListenerError, ListenerOutcome, LogOutcomes, ShutdownReport, ShutdownStatus, ShutdownStep,
+    StepOutcome,
 };
 
 /// The pause before a shutdown that gave no report is tried again.
@@ -39,16 +41,32 @@ pub(super) struct Stopped {
     failed: Option<ExitClass>,
     report: ShutdownReport,
     late: Option<LateClose>,
-    http: Http,
+    listeners: Listeners,
 }
 
-/// The HTTP listener of a run, kept outside the runtime.
+/// A listener of a run, kept outside the runtime.
 #[derive(Default)]
-struct Http {
+struct Listening {
     /// Held until a shutdown takes it.
     listener: Option<Listener>,
     bound: bool,
     ended: Option<ListenerOutcome>,
+}
+
+#[derive(Default)]
+struct Listeners {
+    http: Listening,
+    grpc: Listening,
+}
+
+impl Listeners {
+    /// Those that were bound, by protocol, with how they ended.
+    fn bound(&self) -> impl Iterator<Item = (&'static str, Option<ListenerOutcome>)> + use<'_> {
+        [("http", &self.http), ("grpc", &self.grpc)]
+            .into_iter()
+            .filter(|(_, served)| served.bound)
+            .map(|(protocol, served)| (protocol, served.ended))
+    }
 }
 
 /// Start the service on the host's runtime, serve it until `stop` is raised and shut it down there.
@@ -65,7 +83,7 @@ pub(super) fn serve(
     let teardown = plan.shutdown_limits().runtime_teardown();
     // Outside every unwind boundary: a service that was started is shut down whatever happens.
     let mut service = None;
-    let mut http = Http::default();
+    let mut listeners = Listeners::default();
     let mut failed = None;
     let first = serve::run(slots, teardown, async {
         #[cfg(test)]
@@ -80,7 +98,7 @@ pub(super) fn serve(
             probe();
         }
         hand_over(started, log);
-        let listening = listen(plan, started, &mut http, diagnostics).await;
+        let listening = listen(plan, started, &mut listeners, diagnostics).await;
         #[cfg(test)]
         if let Some(work) = probes.serving.take() {
             work(Arc::clone(started)).await;
@@ -91,7 +109,7 @@ pub(super) fn serve(
             Err(failure) => failed = Some(report_failure(diagnostics, failure)),
         }
         let notice = diagnostics.beside();
-        let stopping = stop_until_reported(started, log, &mut http, diagnostics);
+        let stopping = stop_until_reported(started, log, &mut listeners, diagnostics);
         Ok(Some(noting_repeats(stop_request, notice, stopping).await))
     })
     .and_then(|served| served);
@@ -115,7 +133,7 @@ pub(super) fn serve(
         say_waiting(&mut tries, diagnostics);
         thread::sleep(RETRY_PAUSE);
         let notice = diagnostics.beside();
-        let again = stop_until_reported(&service, log, &mut http, diagnostics);
+        let again = stop_until_reported(&service, log, &mut listeners, diagnostics);
         let again = noting_repeats(stop_request, notice, again);
         match serve::run(slots, teardown, again) {
             Ok(next) => stopped = Some(next),
@@ -137,31 +155,52 @@ pub(super) fn serve(
         failed,
         report,
         late,
-        http,
+        listeners,
     }))
 }
 
-/// Bind the HTTP listener and say where it listens. It is served whenever the host waits.
+/// Bind the listeners, HTTP first, and say where each listens. Each is served whenever the host
+/// waits. One that was bound before a failure is stopped by the shutdown.
 async fn listen(
     plan: &ValidatedBootstrapPlan,
     service: &Arc<ExecutionService>,
-    http: &mut Http,
+    listeners: &mut Listeners,
     diagnostics: &mut Diagnostics,
 ) -> Result<(), Failure> {
     let bound = Listener::bind_http(Arc::clone(service), plan.http_config()).await;
-    let listener = bound.map_err(|error| Failure {
+    let listener = bound.map_err(|error| match error {
+        ListenerError::Io(error) => refused("http", format_args!("{:?}", error.kind())),
+        ListenerError::InvalidConfiguration => refused("http", "InvalidConfiguration"),
+    })?;
+    say_listening("http", &mut listeners.http, listener, diagnostics)?;
+    let bound = Listener::bind_grpc(Arc::clone(service), plan.grpc_config()).await;
+    let listener = bound.map_err(|error| match error {
+        GrpcListenerError::Io(error) => refused("grpc", format_args!("{:?}", error.kind())),
+        GrpcListenerError::InvalidConfiguration => refused("grpc", "InvalidConfiguration"),
+        GrpcListenerError::Transport(_) => refused("grpc", "Transport"),
+    })?;
+    say_listening("grpc", &mut listeners.grpc, listener, diagnostics)
+}
+
+fn refused(protocol: &str, error: impl fmt::Display) -> Failure {
+    Failure {
         class: ExitClass::ListenerBindFailure,
         detail: "listener",
-        fields: match error {
-            ListenerError::Io(error) => format!("protocol=http error={:?}", error.kind()),
-            ListenerError::InvalidConfiguration => {
-                "protocol=http error=InvalidConfiguration".to_owned()
-            }
-        },
-    })?;
-    http.bound = true;
-    let address = http.listener.insert(listener).bound_addr();
-    diagnostics.startup_required_line(&format!("event=listening protocol=http address={address}"))
+        fields: format!("protocol={protocol} error={error}"),
+    }
+}
+
+fn say_listening(
+    protocol: &str,
+    served: &mut Listening,
+    listener: Listener,
+    diagnostics: &mut Diagnostics,
+) -> Result<(), Failure> {
+    served.bound = true;
+    let address = served.listener.insert(listener).bound_addr();
+    diagnostics.startup_required_line(&format!(
+        "event=listening protocol={protocol} address={address}"
+    ))
 }
 
 /// Run `work` to its end and say, once in a run, that a second request to stop changes nothing. The
@@ -197,16 +236,16 @@ fn say_waiting(tries: &mut u32, diagnostics: &mut Diagnostics) {
     *tries += 1;
 }
 
-/// [`stop`], again on this runtime until it gives a report: the listener's task lives on it.
+/// [`stop`], again on this runtime until it gives a report: the listeners' tasks live on it.
 async fn stop_until_reported(
     service: &Arc<ExecutionService>,
     log: &mut Option<logging::Logging>,
-    http: &mut Http,
+    listeners: &mut Listeners,
     diagnostics: &mut Diagnostics,
 ) -> (ShutdownReport, Option<LateClose>) {
     let mut tries = 0;
     loop {
-        if let Some(stopped) = stop(service, log, http, diagnostics).await {
+        if let Some(stopped) = stop(service, log, listeners, diagnostics).await {
             return stopped;
         }
         say_waiting(&mut tries, diagnostics);
@@ -249,21 +288,23 @@ fn hand_over(service: &ExecutionService, log: &mut Option<logging::Logging>) {
 async fn stop(
     service: &Arc<ExecutionService>,
     log: &mut Option<logging::Logging>,
-    http: &mut Http,
+    listeners: &mut Listeners,
     diagnostics: &mut Diagnostics,
 ) -> Option<(ShutdownReport, Option<LateClose>)> {
     hand_over(service, log);
     // The log is about to close: what is said from here on goes to the error stream alone.
     diagnostics.required = None;
     // The failure of the shutdown's task carries a panic's message, so it is not read.
-    // It takes the listener by value, so it is awaited to its end and never raced.
-    let report = match shutdown_hosted(service, http.listener.take(), None).await {
+    // It takes the listeners by value, so it is awaited to its end and never raced.
+    let (http, grpc) = (&mut listeners.http, &mut listeners.grpc);
+    let report = match shutdown_hosted(service, http.listener.take(), grpc.listener.take()).await {
         Ok(done) => {
             http.ended = done.http.or(http.ended);
+            grpc.ended = done.grpc.or(grpc.ended);
             done.report
         }
         Err(error) => {
-            http.listener = error.http;
+            (http.listener, grpc.listener) = (error.http, error.grpc);
             return None;
         }
     };
@@ -292,7 +333,7 @@ impl Stopped {
             failed,
             report,
             late,
-            http,
+            listeners,
         } = self;
         let status = late
             .as_ref()
@@ -324,11 +365,11 @@ impl Stopped {
                 "event=shutdown_step step={step:?} outcome={outcome}"
             ));
         }
-        let ended = http
-            .ended
-            .map_or_else(|| "unknown".to_owned(), |ended| format!("{ended:?}"));
-        if http.bound {
-            let _ = diagnostics.write(format_args!("event=listener protocol=http outcome={ended}"));
+        for (protocol, ended) in listeners.bound() {
+            let ended = outcome_name(ended);
+            let _ = diagnostics.write(format_args!(
+                "event=listener protocol={protocol} outcome={ended}"
+            ));
         }
         let _ = diagnostics.write(format_args!("{line}"));
 
@@ -338,6 +379,9 @@ impl Stopped {
                 .into_iter()
                 .find_map(super::log_failure)
         });
+        let unstopped = listeners
+            .bound()
+            .find(|&(_, ended)| ended != Some(ListenerOutcome::Stopped));
         let failure = if !released {
             let unsaid = if not_run { "not_run" } else { "unknown" };
             let fields = detail.map_or_else(
@@ -349,8 +393,9 @@ impl Stopped {
             Some((log.detail, log.fields))
         } else if late.is_some() {
             Some(("unfinished_work", "late_close=ran".to_owned()))
-        } else if http.bound && http.ended != Some(ListenerOutcome::Stopped) {
-            Some(("listener", format!("protocol=http outcome={ended}")))
+        } else if let Some((protocol, ended)) = unstopped {
+            let fields = format!("protocol={protocol} outcome={}", outcome_name(ended));
+            Some(("listener", fields))
         } else if report.status() != ShutdownStatus::Stopped {
             let step = report
                 .failed_step()
@@ -379,10 +424,15 @@ impl Stopped {
         run.stopped = Some(Box::new(StoppedService {
             report,
             late,
-            http: http.ended,
+            http: listeners.http.ended,
+            grpc: listeners.grpc.ended,
             kept,
         }));
     }
+}
+
+fn outcome_name(ended: Option<ListenerOutcome>) -> String {
+    ended.map_or_else(|| "unknown".to_owned(), |ended| format!("{ended:?}"))
 }
 
 /// Why the release step left the database open, if it said.

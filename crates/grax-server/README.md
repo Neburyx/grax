@@ -15,8 +15,8 @@ JSON/protobuf parity guarantee.
 ## The `grax-server` binary
 
 The binary reads its configuration, validates it, opens or creates the database, reports on
-standard error, starts the service and serves it over HTTP on `server.listen` until SIGINT or
-SIGTERM, then shuts it down and exits. It does **not** serve gRPC yet, and it is not ready for
+standard error, starts the service and serves it over HTTP on `server.listen` and over gRPC on
+`server.grpc_listen` until SIGINT or SIGTERM, then shuts it down and exits. It is not ready for
 production use.
 
 ```sh
@@ -49,19 +49,18 @@ close_time_limit_ms = 30000
 ```
 
 It exits with `0` when the configuration is valid and the database was opened or created and
-released, and with `2` when the configuration is refused. The gRPC address is so far only validated
-and reported. A database path that
-holds a redb file exits with `3`, naming it and leaving it untouched: rebuild the database from its
-source data, as there is no migration tool.
+released, and with `2` when the configuration is refused. A database path that holds a redb file
+exits with `3`, naming it and leaving it untouched: rebuild the database from its source data, as
+there is no migration tool.
 
 A valid configuration opens the database at `database.path`, or creates it where there is none,
-says which with `database=opened` or `database=created`, starts the service over it and listens. It
-then writes `event=listening`, with the address and the real port, to the log and to standard
-error. An address that cannot be bound exits with `5`. A signal stops it; a second one changes
-nothing and is said once. The shutdown waits for requests still being served at most
-`shutdown.transport_join_ms`, and one that outlasts it makes the exit `7`. Each step of the
-shutdown and how the listener ended are then written to standard error. If the thread that reads
-the signals panics, later signals are swallowed without a word, and the process must then be
+says which with `database=opened` or `database=created`, starts the service over it and listens,
+HTTP first. For each it writes `event=listening`, with the protocol, the address and the real port,
+to the log and to standard error. An address that cannot be bound exits with `5`. A signal stops
+it; a second one changes nothing and is said once. The shutdown waits for requests still being
+served at most `shutdown.transport_join_ms`, and one that outlasts it makes the exit `7`. Each step
+of the shutdown and how each listener ended are then written to standard error. If the thread that
+reads the signals panics, later signals are swallowed without a word, and the process must then be
 killed. A database that cannot be opened or created exits with `3`, or with `4` when the refusal is
 a resource limit or the memory settings. The line of a refusal names what was detected where that
 is known: the engine, the layout finding, and in `detected_schema` the schema number the store
@@ -85,9 +84,9 @@ to standard output. A log that cannot be installed exits with `4`; a process tak
 reserves about 64 MiB from the database's memory budget, so a very small memory setting now exits
 with `4`. A run that would otherwise succeed exits with `7` if its log did not close cleanly and in
 time. Diagnostics name keys, error kinds, what was detected of a refused database and, for a panic,
-the code location, never your configuration values or paths, apart from the address it listens on,
-stored data or panic messages. A listener that stops serving by itself is not restarted: the server
-keeps waiting for a stop, and then exits with `7`. The same entry point is available as
+the code location, never your configuration values or paths, apart from the addresses it listens
+on, stored data or panic messages. A listener that stops serving by itself is not restarted: the
+server keeps waiting for a stop, and then exits with `7`. The same entry point is available as
 `grax_server::run_host`, which runs until the `HostStop` given with `with_stop` is raised. It
 builds a runtime of its own, so do not call it from inside one, and ends that runtime before it
 closes, waiting at most `shutdown.runtime_teardown_ms` for work still running on its threads. Its

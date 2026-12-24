@@ -183,7 +183,12 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let error = Captured::default();
-        let listen = ["--set", "server.listen=127.0.0.1:0"];
+        let listen = [
+            "--set",
+            "server.listen=127.0.0.1:0",
+            "--set",
+            "server.grpc_listen=127.0.0.1:0",
+        ];
         run(input(Some(root.clone()), &listen, &error), ExitClass::Clean);
         std::fs::remove_dir_all(&root).unwrap();
         cleanup.checked_cleanup().unwrap();

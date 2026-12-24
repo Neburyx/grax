@@ -228,6 +228,7 @@ struct StoppedService {
     report: ShutdownReport,
     late: Option<LateClose>,
     http: Option<ListenerOutcome>,
+    grpc: Option<ListenerOutcome>,
     /// The service of a run whose database was not released and gave back no handle: whatever it
     /// still holds stays held for as long as this run does.
     #[allow(dead_code)] // never read: kept for the ownership it holds
@@ -252,6 +253,11 @@ impl HostRun {
     /// How the HTTP listener ended, or `None` if none was served or the run lost track of it.
     pub fn http_outcome(&self) -> Option<ListenerOutcome> {
         self.stopped.as_ref()?.http
+    }
+
+    /// How the gRPC listener ended, or `None` if none was served or the run lost track of it.
+    pub fn grpc_outcome(&self) -> Option<ListenerOutcome> {
+        self.stopped.as_ref()?.grpc
     }
 
     /// What closing the database after unfinished work came to, or `None` if there was none left.
@@ -283,15 +289,16 @@ impl HostRun {
 }
 
 /// Read and validate the configuration, open the database or create it where there is none, report
-/// that on the error stream, start the service over it, serve it over HTTP on `server.listen` until
-/// a stop is asked for, and shut it down. gRPC is not served yet.
+/// that on the error stream, start the service over it, serve it over HTTP on `server.listen` and
+/// over gRPC on `server.grpc_listen` until a stop is asked for, and shut it down.
 ///
 /// A stop is asked for through [`HostInput::with_stop`] or by a signal; with neither, the run does
-/// not end. Where the service listens is said in a required line, `event=listening`, with the real
-/// port. A second request changes nothing and is said once. After the shutdown each of its steps and
-/// the listener's end are said on the error stream. An address that cannot be bound ends the run as a listener bind failure. The shutdown waits
-/// for the requests of the listener at most `shutdown.transport_join_ms`, and one still being served
-/// then ends the run as a failed shutdown step.
+/// not end. Where the service listens is said in a required line for each, `event=listening`, with
+/// the real port. A second request changes nothing and is said once. After the shutdown each of its
+/// steps and each listener's end are said on the error stream. An address that cannot be bound ends
+/// the run as a listener bind failure, and nothing stays bound. The shutdown waits for the requests
+/// of the listeners at most `shutdown.transport_join_ms`, and one still being served then ends the
+/// run as a failed shutdown step.
 ///
 /// Once the database is open the process log is installed over the configured stream. The host then
 /// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream

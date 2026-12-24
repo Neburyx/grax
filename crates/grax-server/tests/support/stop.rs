@@ -8,14 +8,22 @@ use std::time::{Duration, Instant};
 
 use grax_server::HostStop;
 
-/// The setting that takes any free port, so that tests can serve side by side.
-#[allow(dead_code)] // not every file that includes this one passes it
-pub const LISTEN: &str = "server.listen=127.0.0.1:0";
+/// The arguments that take any free ports, so that tests can serve side by side.
+#[allow(dead_code)] // not every file that includes this one passes them
+pub const ANY_PORTS: [&str; 4] = [
+    "--set",
+    "server.listen=127.0.0.1:0",
+    "--set",
+    "server.grpc_listen=127.0.0.1:0",
+];
 
-/// In either format.
-const SAID: &str = "listening";
+/// Whether this is the address line of gRPC, bound after HTTP; in either format.
+fn said_last(line: &str) -> bool {
+    line.contains("listening") && line.contains("grpc")
+}
 
-/// An error stream that raises `stop` at that line.
+/// An error stream that raises `stop` at the line of the last listener.
+#[allow(dead_code)] // not every file that includes this one runs the host itself
 pub struct StopAtListening<W> {
     pub stream: W,
     pub stop: HostStop,
@@ -24,7 +32,7 @@ pub struct StopAtListening<W> {
 impl<W: Write> Write for StopAtListening<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         // Once: a stream may be offered the line again.
-        if !self.stop.is_requested() && String::from_utf8_lossy(bytes).contains(SAID) {
+        if !self.stop.is_requested() && said_last(&String::from_utf8_lossy(bytes)) {
             self.stop.request();
         }
         self.stream.write(bytes)
@@ -40,8 +48,18 @@ impl<W: Write> Write for StopAtListening<W> {
 #[cfg(unix)]
 #[allow(dead_code)] // not every file that includes this one starts the binary
 pub fn run_binary(command: &mut Command) -> (Option<i32>, Vec<u8>, String) {
+    run_binary_with(command, |_| {})
+}
+
+/// [`run_binary`], doing `serving` with what was written so far before the signal is sent.
+#[cfg(unix)]
+pub fn run_binary_with(
+    command: &mut Command,
+    serving: impl FnOnce(&str) + Send + 'static,
+) -> (Option<i32>, Vec<u8>, String) {
     let mut child = command
         .env("GRAX_SERVER_LISTEN", "127.0.0.1:0")
+        .env("GRAX_SERVER_GRPC_LISTEN", "127.0.0.1:0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -51,14 +69,16 @@ pub fn run_binary(command: &mut Command) -> (Option<i32>, Vec<u8>, String) {
     let stream = io::BufReader::new(child.stderr.take().unwrap());
     let reading = std::thread::spawn(move || {
         let mut text = String::new();
+        let mut serving = Some(serving);
         for line in stream.lines() {
             let line = line.unwrap();
-            if line.contains(SAID) {
+            text.push_str(&line);
+            text.push('\n');
+            if let Some(serving) = serving.take_if(|_| said_last(&line)) {
+                serving(&text);
                 let sent = Command::new("kill").args(["-s", "TERM", &id]).status();
                 assert!(sent.expect("kill runs").success());
             }
-            text.push_str(&line);
-            text.push('\n');
         }
         text
     });

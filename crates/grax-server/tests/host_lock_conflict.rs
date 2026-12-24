@@ -156,7 +156,7 @@ fn run(directory: &Path) -> (HostRun, String) {
     let error = Captured::default();
     let stop = grax_server::HostStop::new();
     let input = HostInput::new(
-        vec!["--set".into(), stop::LISTEN.into()],
+        stop::ANY_PORTS.map(Into::into).to_vec(),
         Vec::new(),
         Some(directory.to_path_buf()),
         Box::new(io::sink()),

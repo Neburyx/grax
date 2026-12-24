@@ -18,20 +18,48 @@ use grax_storage::{
 };
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-use super::{configure, open, run_host, ExitClass, HostInput, HostRun, Probes};
+use super::{configure, open, run_host, ExitClass, HostInput, HostRun, HostStop, Probes};
 use crate::{CloseDetail, ReleaseStatus, RetainedDatabase};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
+const CASE: &str = "GRAX_TEST_HOST_CASE";
+/// The bound of a test's children in all, below the test runner's own.
+const TEST_BOUND: Duration = Duration::from_secs(150);
 const SECRET: &str = "SECRET_SETTLEMENT_PAYLOAD";
 const BOUND: Duration = Duration::from_secs(30);
 
-struct Fixture {
-    root: PathBuf,
+/// Which run of a test's loops this child is. Dropped at the end of the body, it checks that the
+/// loops made as many cases as the parent ran.
+struct Cases {
+    selected: usize,
+    seen: usize,
+    count: usize,
+}
+
+impl Cases {
+    /// Whether the run that comes next is this child's.
+    fn take(&mut self) -> bool {
+        let mine = self.seen == self.selected;
+        self.seen += 1;
+        mine
+    }
+}
+
+impl Drop for Cases {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_eq!(self.seen, self.count, "the cases the parent ran");
+        }
+    }
+}
+
+pub(super) struct Fixture {
+    pub(super) root: PathBuf,
     cleanup: TemporaryCleanupAuthority,
 }
 
 impl Fixture {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         let cleanup = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve(&format!("host-release-{label}")).unwrap(),
         );
@@ -41,7 +69,7 @@ impl Fixture {
         Self { root, cleanup }
     }
 
-    fn database(&self) -> PathBuf {
+    pub(super) fn database(&self) -> PathBuf {
         self.root.join("grax.db")
     }
 }
@@ -54,7 +82,7 @@ impl Drop for Fixture {
 }
 
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Captured {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -69,50 +97,91 @@ impl Write for Captured {
 
 impl Captured {
     /// The lines written so far, without the prefix they all carry.
-    fn lines(&self) -> Vec<String> {
+    pub(super) fn lines(&self) -> Vec<String> {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()
             .map(|line| {
-                line.strip_prefix("engine_identity=rocksdb ")
-                    .unwrap_or_else(|| panic!("unprefixed line: {line}"))
+                let line = line
+                    .strip_prefix("engine_identity=rocksdb ")
+                    .unwrap_or_else(|| panic!("unprefixed line: {line}"));
+                // Past the id of the run, on a required line.
+                line.strip_prefix("run_id=")
+                    .map_or(line, |line| &line[33..])
                     .to_owned()
             })
             .collect()
     }
 }
 
-fn input(directory: &Path, arguments: &[&str], error: &Captured) -> HostInput {
+/// A run that is asked to stop as soon as it serves, on any free port.
+pub(super) fn input(directory: &Path, arguments: &[&str], error: &Captured) -> HostInput {
+    // HTTP's setting is last: a test replaces it.
+    let listen = [
+        "--set",
+        "server.grpc_listen=127.0.0.1:0",
+        "--set",
+        "server.listen=127.0.0.1:0",
+    ];
+    let stop = HostStop::new();
+    stop.request();
     HostInput::new(
-        arguments.iter().map(Into::into).collect(),
+        arguments.iter().chain(&listen).map(Into::into).collect(),
         Vec::new(),
         Some(directory.to_path_buf()),
         Box::new(io::sink()),
         Box::new(error.clone()),
     )
+    .with_stop(stop)
 }
 
 /// Run `body` in a bounded child of this test binary, as a contained panic goes through the process
 /// panic hook. `test` is the calling test's name in this module. The parent gets what the child
 /// wrote, the secret of no panic in it.
 fn in_child(test: &str, body: fn()) -> Option<String> {
+    in_module_child("open_tests", test, body)
+}
+
+/// [`in_child`] for a test of another module of the host.
+pub(super) fn in_module_child(module: &str, test: &str, body: fn()) -> Option<String> {
     if std::env::var_os(CHILD).is_some() {
         body();
         return None;
     }
+    let test = format!("{module}::{test}");
+    Some(child(&test, 0, Instant::now() + TEST_BOUND))
+}
+
+/// Run `body` in `count` such children, each taking one of the cases, so that no process opens a
+/// database twice. The parent gets what they all wrote.
+fn in_children(test: &str, count: usize, body: fn(&mut Cases)) -> Option<String> {
+    if let Some(selected) = std::env::var_os(CASE) {
+        let selected = selected.to_str().unwrap().parse().unwrap();
+        assert!(selected < count, "no case {selected}");
+        body(&mut Cases {
+            selected,
+            seen: 0,
+            count,
+        });
+        return None;
+    }
+    let bound = Instant::now() + TEST_BOUND;
+    let test = format!("open_tests::{test}");
+    Some((0..count).map(|case| child(&test, case, bound)).collect())
+}
+
+/// One child, killed at its own bound or at the whole test's.
+fn child(test: &str, case: usize, test_bound: Instant) -> String {
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("host::open_tests::{test}"),
-            "--nocapture",
-        ])
+        .args(["--exact", &format!("host::{test}"), "--nocapture"])
         .env(CHILD, "1")
+        .env(CASE, case.to_string())
         .env("RUST_BACKTRACE", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let bound = Instant::now() + Duration::from_secs(60);
+    let bound = test_bound.min(Instant::now() + Duration::from_secs(60));
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= bound {
             let _ = child.kill();
@@ -130,7 +199,7 @@ fn in_child(test: &str, body: fn()) -> Option<String> {
     assert!(output.status.success(), "{shown}");
     assert!(shown.contains("1 passed"), "the test did not run: {shown}");
     assert!(!shown.contains(SECRET), "{shown}");
-    Some(shown)
+    shown
 }
 
 /// Lets the held settlement through, also when an assertion fails.
@@ -148,6 +217,7 @@ fn unconfirmed_settlement() {
     let released = Arc::new(AtomicBool::new(false));
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let mut input = input(&fixture.root, &[], &error);
+    input.probes.no_service = true;
     let (held, seen) = (released.clone(), attempts.clone());
     input.probes.settlement = Some(Box::new(move || {
         seen.lock().unwrap().push(Instant::now());
@@ -216,6 +286,7 @@ fn panic_around_the_close() {
     let fixture = Fixture::new("around-close");
     let error = Captured::default();
     let mut input = input(&fixture.root, &[], &error);
+    input.probes.no_service = true;
     input.probes.close = Some(Box::new(|_| panic!("{SECRET}")));
     let mut run = run_host(input);
     assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
@@ -242,13 +313,14 @@ fn a_panic_around_the_close_is_contained_and_reported() {
 
 #[test]
 fn the_close_is_given_the_configured_time_limit() {
-    in_child(
+    in_children(
         "the_close_is_given_the_configured_time_limit",
+        2,
         configured_time_limit,
     );
 }
 
-fn configured_time_limit() {
+fn configured_time_limit(cases: &mut Cases) {
     let fixture = Fixture::new("limit");
     std::fs::write(
         fixture.root.join("grax.toml"),
@@ -256,8 +328,16 @@ fn configured_time_limit() {
     )
     .unwrap();
     for (arguments, milliseconds) in [(&["--config", "grax.toml"][..], 1_234_567), (&[], 30_000)] {
+        if !cases.take() {
+            continue;
+        }
+        // The run with no file named opens a database, the other creates one.
+        if arguments.is_empty() {
+            drop(Storage::create(fixture.database()).unwrap());
+        }
         let error = Captured::default();
         let mut input = input(&fixture.root, arguments, &error);
+        input.probes.no_service = true;
         let given = Arc::new(Mutex::new(None));
         let seen = given.clone();
         input.probes.close = Some(Box::new(move |limits: &mut CloseLimits| {
@@ -269,6 +349,105 @@ fn configured_time_limit() {
             Some(Duration::from_millis(milliseconds))
         );
     }
+}
+
+/// Records when the log writer flushes. With `fails` a line of the report is refused.
+struct Ordered {
+    captured: Captured,
+    events: Arc<Mutex<Vec<&'static str>>>,
+    fails: bool,
+}
+
+impl Write for Ordered {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.fails && String::from_utf8_lossy(bytes).contains("event=setting") {
+            return Err(io::Error::other(SECRET));
+        }
+        self.captured.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if thread::current().name() == Some("grax-log-writer") {
+            self.events.lock().unwrap().push("log");
+        }
+        Ok(())
+    }
+}
+
+fn log_close_order(cases: &mut Cases) {
+    for fails in [false, true] {
+        if !cases.take() {
+            continue;
+        }
+        let fixture = Fixture::new("log-order");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let error = Captured::default();
+        let mut input = input(&fixture.root, &[], &error);
+        input.probes.no_service = true;
+        input.error = Box::new(Ordered {
+            captured: error.clone(),
+            events: events.clone(),
+            fails,
+        });
+        let (settled, closed) = (events.clone(), events.clone());
+        input.probes.settlement = Some(Box::new(move || settled.lock().unwrap().push("settle")));
+        input.probes.close = Some(Box::new(move |_: &mut CloseLimits| {
+            closed.lock().unwrap().push("close");
+        }));
+        let class = if fails {
+            ExitClass::ServiceRefused
+        } else {
+            ExitClass::Clean
+        };
+        assert_eq!(run_host(input).exit_class(), class);
+        assert_eq!(*events.lock().unwrap(), ["settle", "log", "close"]);
+    }
+}
+
+#[test]
+fn the_log_is_closed_after_the_scheduler_is_settled_and_before_the_database() {
+    in_children(
+        "the_log_is_closed_after_the_scheduler_is_settled_and_before_the_database",
+        2,
+        log_close_order,
+    );
+}
+
+fn refused_log_reservation() {
+    let fixture = Fixture::new("log-reservation");
+    let error = Captured::default();
+    let mut input = input(&fixture.root, &[], &error);
+    let filled = Arc::new(Mutex::new(None));
+    let fill = filled.clone();
+    // Less is left than the log reserves.
+    input.probes.after_construction = Some(Box::new(move |database: &Database| {
+        let governor = database.governor();
+        let room = governor.cap() - governor.in_use() - 100;
+        *fill.lock().unwrap() = Some(governor.try_reserve(MemoryOwner::Query, room).unwrap());
+    }));
+    let run = run_host(input);
+    assert_eq!(run.exit_class(), ExitClass::ServiceRefused);
+    assert_eq!(
+        run.close_status(),
+        Some(ReleaseStatus::Released { overran: false })
+    );
+    assert_eq!(
+        error.lines(),
+        [
+            "event=starting",
+            "event=failed exit=service_refused detail=logging error=ResourceLimit",
+            "event=database_close status=released",
+        ]
+    );
+    drop(Storage::open(fixture.database()).unwrap());
+}
+
+#[test]
+fn a_log_reservation_that_is_refused_ends_the_start() {
+    in_child(
+        "a_log_reservation_that_is_refused_ends_the_start",
+        refused_log_reservation,
+    );
 }
 
 fn open_report() {
@@ -518,11 +697,15 @@ fn assert_held(path: &Path) {
     assert!(Storage::open(path).is_err(), "a second open was let in");
 }
 
-fn held_facade_clone() {
+fn held_facade_clone(cases: &mut Cases) {
     for existing in [false, true] {
+        if !cases.take() {
+            continue;
+        }
         let fixture = prepared("held-facade", existing);
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
+        input.probes.no_service = true;
         let clone = Arc::new(Mutex::new(None::<Database>));
         let taken = clone.clone();
         input.probes.after_construction = Some(Box::new(move |database: &Database| {
@@ -548,17 +731,22 @@ fn held_facade_clone() {
 
 #[test]
 fn a_held_facade_clone_refuses_the_close_and_the_handle_comes_back() {
-    in_child(
+    in_children(
         "a_held_facade_clone_refuses_the_close_and_the_handle_comes_back",
+        2,
         held_facade_clone,
     );
 }
 
-fn held_storage_clone() {
+fn held_storage_clone(cases: &mut Cases) {
     for existing in [false, true] {
+        if !cases.take() {
+            continue;
+        }
         let fixture = prepared("held-storage", existing);
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
+        input.probes.no_service = true;
         let clone = Arc::new(Mutex::new(None::<Storage>));
         let taken = clone.clone();
         input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
@@ -592,8 +780,9 @@ fn held_storage_clone() {
 
 #[test]
 fn a_held_storage_clone_refuses_the_close_and_the_handle_comes_back() {
-    in_child(
+    in_children(
         "a_held_storage_clone_refuses_the_close_and_the_handle_comes_back",
+        2,
         held_storage_clone,
     );
 }
@@ -607,17 +796,21 @@ enum CloseFault {
     Panics,
 }
 
-fn close_faults() {
+fn close_faults(cases: &mut Cases) {
     for fault in [
         CloseFault::SyncFails,
         CloseFault::Expires,
         CloseFault::NoTime,
         CloseFault::Panics,
     ] {
+        if !cases.take() {
+            continue;
+        }
         let context = format!("{fault:?}");
         let fixture = prepared("close-fault", false);
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
+        input.probes.no_service = true;
         let plan = FaultPlan::new();
         match fault {
             CloseFault::SyncFails => plan.arm_close_sync_failure(),
@@ -675,8 +868,9 @@ fn close_faults() {
 
 #[test]
 fn a_close_that_fails_gives_the_handle_back_and_one_that_panics_claims_nothing() {
-    in_child(
+    in_children(
         "a_close_that_fails_gives_the_handle_back_and_one_that_panics_claims_nothing",
+        4,
         close_faults,
     );
 }
@@ -690,6 +884,7 @@ fn worker_panic(existing: bool, sync_fails: bool) {
     let fixture = prepared("worker-panic", existing);
     let error = Captured::default();
     let mut input = input(&fixture.root, &[], &error);
+    input.probes.no_service = true;
     let plan = FaultPlan::new();
     input.probes.fault_plan = Some(plan.clone());
     let (notify, panicking) = mpsc::channel();
@@ -747,18 +942,21 @@ fn worker_panic(existing: bool, sync_fails: bool) {
     }
 }
 
-fn worker_panics() {
+fn worker_panics(cases: &mut Cases) {
     for existing in [false, true] {
         for sync_fails in [false, true] {
-            worker_panic(existing, sync_fails);
+            if cases.take() {
+                worker_panic(existing, sync_fails);
+            }
         }
     }
 }
 
 #[test]
 fn a_panicked_scheduler_worker_fails_the_run_and_the_close_still_runs() {
-    let written = in_child(
+    let written = in_children(
         "a_panicked_scheduler_worker_fails_the_run_and_the_close_still_runs",
+        4,
         worker_panics,
     );
     // Each of the four workers is reported, with the thread and the place and no message.
@@ -768,11 +966,15 @@ fn a_panicked_scheduler_worker_fails_the_run_and_the_close_still_runs() {
     }
 }
 
-fn unconfirmed_notice_fails() {
+fn unconfirmed_notice_fails(cases: &mut Cases) {
     for panics in [false, true] {
+        if !cases.take() {
+            continue;
+        }
         let fixture = Fixture::new("notice");
         let error = Captured::default();
         let mut input = input(&fixture.root, &[], &error);
+        input.probes.no_service = true;
         input.error = Box::new(LineFails {
             captured: error.clone(),
             line: "event=settlement",
@@ -800,8 +1002,9 @@ fn unconfirmed_notice_fails() {
 
 #[test]
 fn a_settlement_notice_that_cannot_be_written_does_not_stop_the_retry() {
-    in_child(
+    in_children(
         "a_settlement_notice_that_cannot_be_written_does_not_stop_the_retry",
+        2,
         unconfirmed_notice_fails,
     );
 }

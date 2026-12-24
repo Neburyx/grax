@@ -670,7 +670,8 @@ impl AwaitedWrite {
     }
 }
 
-/// The writes a hosted shutdown waited for, as they were when its report was published.
+/// The writes a hosted shutdown waited for, as they were when its report was published, or, from a
+/// [`LateClose`](crate::LateClose), when they were read again after the durable work had finished.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WritesAtShutdown {
     entries: Vec<AwaitedWrite>,

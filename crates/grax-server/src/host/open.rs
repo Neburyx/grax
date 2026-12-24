@@ -6,6 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use grax::Database;
+use grax_core::MemoryGovernor;
 use grax_storage::{
     CloseLimits, CompatibilityMismatch, Database as Storage, DetectedIdentity, EngineIdentity,
     LayoutFinding, OpenReport, RecordedEngine, RecoveryBudget, SchedulerConfig, StorageError,
@@ -27,6 +28,29 @@ pub(super) struct Holder {
     /// report, which does not exist yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) open_report: Option<OpenReport>,
+}
+
+impl Holder {
+    /// The facade, once it is built.
+    pub(super) fn facade(&self) -> Option<Database> {
+        match &self.database.as_ref()?.0 {
+            RetainedDatabase::Facade(database) => Some(database.clone()),
+            RetainedDatabase::Storage(_) => None,
+        }
+    }
+
+    /// Drop what is held, unclosed: something else now closes the database.
+    pub(super) fn let_go(&mut self) {
+        self.database = None;
+    }
+
+    /// The governor of the database, once the facade is built over it.
+    pub(super) fn governor(&self) -> Option<MemoryGovernor> {
+        match &self.database.as_ref()?.0 {
+            RetainedDatabase::Facade(database) => Some(database.governor().clone()),
+            RetainedDatabase::Storage(_) => None,
+        }
+    }
 }
 
 /// Open the database at the validated path, or create it where there is none, and build the facade
@@ -106,7 +130,7 @@ fn create_new(path: &Path, probes: &Probes) -> Result<Storage, Failure> {
 }
 
 /// The variant's name alone: whatever it carries, a path or engine text included, is left out.
-fn variant(value: &impl fmt::Debug) -> String {
+pub(super) fn variant(value: &impl fmt::Debug) -> String {
     format!("{value:?}")
         .chars()
         .take_while(char::is_ascii_alphanumeric)
@@ -276,18 +300,7 @@ impl Release {
 
     /// The one line that says what became of the database.
     fn line(&self) -> String {
-        let (status, overran) = match self.closed.status {
-            ReleaseStatus::Released { overran } => ("released", overran),
-            ReleaseStatus::Refused => ("refused", false),
-            ReleaseStatus::NotCompleted => ("not_completed", false),
-        };
-        let mut line = format!("event=database_close status={status}");
-        if let Some(detail) = self.closed.detail {
-            line = format!("{line} close={}", variant(&detail));
-        }
-        if overran {
-            line.push_str(" overran=true");
-        }
+        let mut line = close_line(self.closed.status, self.closed.detail);
         if self.settlement_retried {
             line.push_str(" settlement=recovered");
         }
@@ -298,9 +311,26 @@ impl Release {
     }
 }
 
+/// What became of the database, as far as its close says it.
+pub(super) fn close_line(status: ReleaseStatus, detail: Option<CloseDetail>) -> String {
+    let (status, overran) = match status {
+        ReleaseStatus::Released { overran } => ("released", overran),
+        ReleaseStatus::Refused => ("refused", false),
+        ReleaseStatus::NotCompleted => ("not_completed", false),
+    };
+    let mut line = format!("event=database_close status={status}");
+    if let Some(detail) = detail {
+        line = format!("{line} close={}", variant(&detail));
+    }
+    if overran {
+        line.push_str(" overran=true");
+    }
+    line
+}
+
 /// What settling the scheduler took and found.
 #[derive(Default)]
-struct Settlement {
+pub(super) struct Settlement {
     retried: bool,
     worker_panicked: bool,
 }
@@ -338,20 +368,29 @@ fn settle(database: &Database, diagnostics: &mut Diagnostics, probes: &mut Probe
     }
 }
 
-/// Close what `holder` holds, settling a facade's scheduler first, and say so. Nothing is done if it
-/// holds nothing. It does not return, and closes nothing, while a scheduler is unsettled.
+/// Settle the scheduler of what `holder` holds, if it has one of the host's. It does not return
+/// while that is unsettled.
+pub(super) fn settle_held(
+    holder: &Holder,
+    diagnostics: &mut Diagnostics,
+    probes: &mut Probes,
+) -> Settlement {
+    match &holder.database {
+        Some((RetainedDatabase::Facade(database), _)) => settle(database, diagnostics, probes),
+        // A lone handle has no scheduler of the host's.
+        _ => Settlement::default(),
+    }
+}
+
+/// Close what `holder` holds, after [`settle_held`] has returned `settlement` for it, and say so.
+/// Nothing is done if it holds nothing.
 #[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
-pub(super) fn release(
+pub(super) fn close_held(
     holder: &mut Holder,
+    settlement: Settlement,
     diagnostics: &mut Diagnostics,
     probes: &mut Probes,
 ) -> Option<Release> {
-    let settlement = match &holder.database.as_ref()?.0 {
-        RetainedDatabase::Facade(database) => settle(database, diagnostics, probes),
-        // A lone handle has no scheduler of the host's.
-        RetainedDatabase::Storage(_) => Settlement::default(),
-    };
-
     let (database, limits) = holder.database.take()?;
     #[cfg(test)]
     let probe = probes.close.take();

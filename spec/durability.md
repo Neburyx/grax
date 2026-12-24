@@ -137,6 +137,10 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   authoritative for exclusivity only: the registry and the scheduler are checked independently and
   each refuses on its own (a leaked write transaction refuses with `shared_core` false), and the
   other figures are observations that can disagree when holders come and go.
+  A compaction or backup that was cancelled or refused holds nothing once its call has returned. A
+  database sealed for shutdown (§6) closes, and flushes, as any other: new reads that a sealed run
+  keeps refused are not a holder, but a read a caller still has open refuses the close until it
+  ends, since the seal ends no read.
   A close is also refused when its time limit (`CloseLimits::time_limit`, thirty seconds by
   default, counted from the start of the call) has passed, which includes zero, and a limit too
   long to add to the clock, or above 2^62 microseconds (itself accepted), is an I/O error. That
@@ -176,7 +180,7 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   behind the same stuck flush. The longer
   shutdown grows with the data held in memory, which the write-buffer limit bounds only softly; the
   close limit (`storage.close_time_limit_ms` on the server) bounds the wait for it, and nothing
-  here promises a figure. Paused background work makes the wait fail,
+  here promises a figure. If the engine's flush and compaction work is paused, the wait fails,
   which is an error at that step with the handle returned. A step that has begun is not interrupted, so a close can overrun its limit by
   one step. The last step is the destruction of the handle: the engine closes, then the path lock is
   released. The report's elapsed time includes that destruction, which is not interrupted, and
@@ -475,7 +479,8 @@ resource refusal ends it first with that error. The seal ends no wait; the calle
 compaction that has already refused reads keeps them closed after it ends, however it ends: they are
 refused with `Busy` until a new open. It releases the write lane, so queued writers proceed. A backup
 admitted before the seal that waits for the lane behind it then fails with `Busy` and leaves nothing,
-unless its own limit or token ends it first. The seal stops no other operation in progress.
+unless its own limit or token ends it first. The seal stops no other operation in progress,
+and changes nothing about `close` (§4).
 Once a compaction holds the write lane it calls the effects sink's `quiesce`, before it closes reads,
 and calls `resume` after reads are admitted again and before it releases the lane, on every way out, a
 panic included, so no commit's effects are delivered in between; a run refused before it holds the lane

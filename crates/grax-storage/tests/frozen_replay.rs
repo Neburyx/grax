@@ -20,7 +20,8 @@ use mapping::{Commit, NODES_PER_COMMIT};
 use observe::Observer;
 use projection::{BASE_EDGES, EDGES, PAYLOADS, REMAPPED_GRAPH_SHA256, REMAPPED_NODES};
 use rocksdb_spike_workload::{
-    verify_codecs, EdgeInput, EdgeStream, GraphState, Manifest, PayloadKind, Regime, StoredValue,
+    verify_codecs, verify_manifest_digest, EdgeInput, EdgeStream, GraphState, Manifest,
+    PayloadKind, Regime, StoredValue,
 };
 
 type Rows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
@@ -68,6 +69,7 @@ fn assert_stored(
 fn the_codecs_the_input_and_the_expected_graph_are_pinned() {
     // The workload crate is built here with this workspace's serializer, not with its own.
     verify_codecs().unwrap();
+    verify_manifest_digest(&Manifest::frozen()).unwrap();
 
     let edges = projection::prefix_edges(REMAPPED_NODES).unwrap();
     assert_eq!(edges.len() as u64, EDGES);
@@ -165,17 +167,22 @@ fn both_write_paths_commit_the_expected_groups_and_leave_the_expected_store() {
                 .map(|(sequence, &edges)| Commit { edges, sequence })
                 .collect();
             assert_eq!(commits, expected, "{cell}");
-            let report = &replay.report.physical_commits;
-            assert_eq!(
-                commits.len() as u64,
-                report.observed_physical_commit_count,
-                "{cell}"
-            );
-            assert_eq!(
+            let grouping = observe::grouping(
+                &replay,
+                REMAPPED_NODES,
+                None,
+                &commits,
                 db.commit_seq().unwrap(),
-                report.final_commit_sequence,
-                "{cell}"
-            );
+            )
+            .unwrap();
+            // Nine mutations an edge, one a self-loop and one a commit, or the ingest's fewer.
+            if *regime == Regime::Server {
+                assert_eq!(
+                    grouping.derived.0.key_mutation_count,
+                    9 * EDGES + 6 + commits.len() as u64,
+                    "{cell}"
+                );
+            }
 
             let db = reopen(db, target.path());
             assert_stored(
@@ -183,7 +190,7 @@ fn both_write_paths_commit_the_expected_groups_and_leave_the_expected_store() {
                 REMAPPED_NODES,
                 payload,
                 &edges,
-                report.final_commit_sequence,
+                grouping.observed.identity.final_commit_sequence,
                 &replay.report.expected_graph_state,
             );
             db.close().unwrap();
@@ -209,7 +216,15 @@ fn a_base_written_edge_by_edge_continues_by_bulk_ingest_after_a_reopen() {
         None,
     )
     .unwrap();
-    mapping::write_transactions(&db, &base.transactions, payload).unwrap();
+    let commits = mapping::write_transactions(&db, &base.transactions, payload).unwrap();
+    observe::grouping(
+        &base,
+        REMAPPED_NODES,
+        None,
+        &commits,
+        db.commit_seq().unwrap(),
+    )
+    .unwrap();
     let base_sequence = base.report.physical_commits.final_commit_sequence;
     let base_state = &base.report.expected_graph_state;
     let db = reopen(db, target.path());
@@ -235,6 +250,14 @@ fn a_base_written_edge_by_edge_continues_by_bulk_ingest_after_a_reopen() {
     let commits = mapping::write_transactions(&db, &interval.transactions, payload).unwrap();
     let sizes: Vec<u64> = commits.iter().map(|commit| commit.edges).collect();
     assert_eq!(sizes, [100, 100, 100, 100, 100, 1]);
+    observe::grouping(
+        &interval,
+        REMAPPED_NODES,
+        Some(base_state),
+        &commits,
+        db.commit_seq().unwrap(),
+    )
+    .unwrap();
     let db = reopen(db, target.path());
     assert_stored(
         &db,
@@ -245,6 +268,109 @@ fn a_base_written_edge_by_edge_continues_by_bulk_ingest_after_a_reopen() {
         &interval.report.expected_graph_state,
     );
     db.close().unwrap();
+}
+
+/// A store on the small domain with `edges` written at one grouping setting.
+fn written(
+    edges: &[EdgeInput],
+    regime: Regime,
+    setting: u64,
+) -> (
+    TemporaryDatabaseTarget,
+    Database,
+    projection::Replay,
+    Vec<Commit>,
+) {
+    let payload = PayloadKind::ImdbThreeProperty;
+    let target = TemporaryDatabaseTarget::reserve("frozen-grouping").unwrap();
+    let db = Database::create(target.path()).unwrap();
+    let initial = mapping::bootstrap_nodes(&db, REMAPPED_NODES).unwrap();
+    let replay = projection::replay(
+        REMAPPED_NODES,
+        edges,
+        payload,
+        regime,
+        setting,
+        initial,
+        None,
+    )
+    .unwrap();
+    let commits = mapping::write_transactions(&db, &replay.transactions, payload).unwrap();
+    (target, db, replay, commits)
+}
+
+#[test]
+fn every_grouping_setting_commits_as_the_oracle_schedules() {
+    let edges = projection::prefix_edges(REMAPPED_NODES).unwrap();
+    let tens = [vec![10; 100], vec![1]].concat();
+    let cells = [
+        (Regime::Server, 1, vec![1; 1_001]),
+        (Regime::Server, 8, [vec![8; 125], vec![1]].concat()),
+        (Regime::Ingest, 1, vec![1; 1_001]),
+        (Regime::Ingest, 10, tens),
+        (Regime::Ingest, 100, [vec![100; 10], vec![1]].concat()),
+        (Regime::Ingest, 10_000, vec![1_001]),
+    ];
+    for (regime, setting, sizes) in cells {
+        let (_target, db, replay, commits) = written(&edges, regime, setting);
+        let observed: Vec<u64> = commits.iter().map(|commit| commit.edges).collect();
+        assert_eq!(observed, sizes, "{regime:?} {setting}");
+        let grouping = observe::grouping(
+            &replay,
+            REMAPPED_NODES,
+            None,
+            &commits,
+            db.commit_seq().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            grouping.observed.identity.final_commit_sequence,
+            1 + sizes.len() as u64,
+            "{regime:?} {setting}"
+        );
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn a_wrong_group_or_sequence_is_refused() {
+    let edges = projection::prefix_edges(REMAPPED_NODES).unwrap();
+    let (_target, db, mut replay, commits) = written(&edges, Regime::Server, 32);
+    let last = db.commit_seq().unwrap();
+    db.close().unwrap();
+    let refusal = |replay: &projection::Replay, commits: &[Commit], last: u64| {
+        observe::grouping(replay, REMAPPED_NODES, None, commits, last).unwrap_err()
+    };
+
+    // One edge committed late: the totals still agree.
+    let mut moved = commits.clone();
+    moved[1].edges -= 1;
+    moved[2].edges += 1;
+    assert_eq!(
+        refusal(&replay, &moved, last),
+        "commit 2: expected 32 edges, observed 31"
+    );
+    let mut skipped = commits.clone();
+    skipped[1].sequence += 1;
+    assert_eq!(
+        refusal(&replay, &skipped, last),
+        "commit 2: expected sequence 3, observed 4"
+    );
+    assert_eq!(
+        refusal(&replay, &commits[..31], last),
+        "expected 32 commits, observed 31"
+    );
+    assert_eq!(
+        refusal(&replay, &commits, last + 1),
+        "commit sequence drifted: expected 33, observed 34"
+    );
+    // The digest is compared too.
+    replay.report.physical_commits.grouping_sha256 = "0".repeat(64);
+    let found = refusal(&replay, &commits, last);
+    assert!(
+        found.starts_with("physical commit identity mismatch"),
+        "{found}"
+    );
 }
 
 fn hex(bytes: &[u8]) -> String {

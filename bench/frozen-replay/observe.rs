@@ -1,17 +1,21 @@
 #![forbid(unsafe_code)]
 //! Compares a store's rows, family by family, with what the frozen input should have left, and
-//! hands every row to the workload crate's observed-state builder.
+//! hands every row to the workload crate's observed-state builder. [`grouping`] does the same for
+//! the commits that wrote them.
 //!
 //! The caller supplies each family by name with its rows in key order, integers big-endian. The
 //! first row that differs stops the comparison and is reported with its family, key and both
 //! values. Nothing is kept per node: the expected node rows are made one at a time, and the other
 //! expected rows are bounded by the number of edges.
 
-use super::projection::{Bootstrap, RELTYPES};
+use super::mapping::Commit;
+use super::projection::{Bootstrap, Replay, RELTYPES};
 use rocksdb_spike_workload::{
-    encode_edge_record, encode_node_record, k_degree, k_node_ty, k_out, k_pair,
-    materialize_edge_record, minimal_node_record, verify_graph_state, EdgeInput, GraphState,
-    ObservedStateBuilder, PayloadKind, UNCHANGED_TABLE_NAMES,
+    encode_edge_record, encode_node_record, ingest_transaction, k_degree, k_node_ty, k_out, k_pair,
+    materialize_edge_record, minimal_node_record, replay_cell, server_transaction,
+    verify_graph_state, verify_physical_commit_identity, EdgeInput, GraphState,
+    ObservedStateBuilder, PayloadKind, PhysicalCommitIdentity, PhysicalGroupingBuilder, Regime,
+    RunDenominators, UNCHANGED_TABLE_NAMES,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -298,6 +302,107 @@ impl Observer {
             _ => Err(format!("family {family} has no expected rows")),
         }
     }
+}
+
+/// The commits of one cell, once they are the ones the workload crate expects.
+#[derive(Debug)]
+pub struct Grouping {
+    pub observed: ObservedCommits,
+    pub derived: Derived,
+}
+
+/// Read from the store: each commit's edge count and sequence, and the sequence it ended at.
+#[derive(Debug)]
+pub struct ObservedCommits {
+    pub commits: Vec<Commit>,
+    /// Count, final sequence, group bounds and grouping digest of those commits.
+    pub identity: PhysicalCommitIdentity,
+}
+
+/// Not read from the store: what the workload crate counts for transactions cut at the observed
+/// group sizes. It holds the mutation and byte counts and the distinct degree keys and relationship
+/// types of each commit.
+#[derive(Debug)]
+pub struct Derived(pub RunDenominators);
+
+/// Compare the commits a store showed with those of `replay`, which began from `initial`.
+/// `final_sequence` is the store's commit sequence afterwards. The first commit that differs is
+/// reported, counting from 1.
+pub fn grouping(
+    replay: &Replay,
+    node_count: u64,
+    initial: Option<&GraphState>,
+    commits: &[Commit],
+    final_sequence: u64,
+) -> Result<Grouping, String> {
+    let cell = &replay.report.cell;
+    let groups = replay
+        .transactions
+        .iter()
+        .map(|group| group.edges.len() as u64);
+    for (number, (commit, edges)) in (1..).zip(commits.iter().zip(groups)) {
+        if commit.edges != edges {
+            return Err(format!(
+                "commit {number}: expected {edges} edges, observed {}",
+                commit.edges
+            ));
+        }
+        let sequence = cell.initial_commit_sequence + number;
+        if commit.sequence != sequence {
+            return Err(format!(
+                "commit {number}: expected sequence {sequence}, observed {}",
+                commit.sequence
+            ));
+        }
+    }
+    if commits.len() != replay.transactions.len() {
+        return Err(format!(
+            "expected {} commits, observed {}",
+            replay.transactions.len(),
+            commits.len()
+        ));
+    }
+
+    let mut builder = PhysicalGroupingBuilder::for_cell(cell)?;
+    for commit in commits {
+        builder.observe_group(commit.edges)?;
+    }
+    let identity = builder.finish(final_sequence)?;
+    verify_physical_commit_identity(&replay.report.physical_commits, &identity)?;
+
+    let edges: Vec<EdgeInput> = replay
+        .transactions
+        .iter()
+        .flat_map(|group| group.edges.iter().copied())
+        .collect();
+    let mut rest = edges.as_slice();
+    let mut transactions = Vec::with_capacity(commits.len());
+    for commit in commits {
+        let size = usize::try_from(commit.edges).map_err(|error| error.to_string())?;
+        let (group, after) = rest
+            .split_at_checked(size)
+            .ok_or_else(|| "the commits hold more edges than the input".to_string())?;
+        transactions.push(match cell.regime {
+            Regime::Server => server_transaction(group)?,
+            Regime::Ingest => ingest_transaction(group)?,
+        });
+        rest = after;
+    }
+    let derived =
+        replay_cell(cell.clone(), node_count, RELTYPES, initial, &transactions)?.denominators;
+    if derived != replay.report.denominators {
+        return Err(format!(
+            "denominators: expected {:?}, derived {derived:?}",
+            replay.report.denominators
+        ));
+    }
+    Ok(Grouping {
+        observed: ObservedCommits {
+            commits: commits.to_vec(),
+            identity,
+        },
+        derived: Derived(derived),
+    })
 }
 
 fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], String> {

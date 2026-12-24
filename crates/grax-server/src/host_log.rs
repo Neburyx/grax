@@ -252,7 +252,8 @@ impl HostLog {
     }
 }
 
-/// What became of each log of a hosted service at the log step of its shutdown.
+/// What became of each log of a hosted service, at the log step of its shutdown or in the
+/// [`LateClose`](crate::LateClose) that closed them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct LogOutcomes {

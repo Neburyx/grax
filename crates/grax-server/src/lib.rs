@@ -63,7 +63,10 @@ pub use grax_storage::{CloseLimits, CloseStep};
 pub use host_log::{
     HostLog, HostLogMonitor, HostLogWriter, LogAttachError, LogCloser, LogOutcome, LogOutcomes,
 };
-pub use hosted::{CloseDetail, HostedOptions, ReleaseStatus, RetainedDatabase, ShutdownDeadlines};
+pub use hosted::{
+    CloseDetail, HostedOptions, LateClose, LateCloseStatus, ReleaseStatus, RetainedDatabase,
+    ShutdownDeadlines,
+};
 // The minimal public shutdown facade: the step names, their
 // outcomes and causes, the closed terminal status, an immutable post-hoc report, and one
 // listener-free async trigger. Deliberately narrower than the internal `lifecycle`/

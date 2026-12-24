@@ -8,8 +8,8 @@ use grax::{Database, Value};
 use grax_core::ErrorCode;
 use grax_server::{
     shutdown, CloseDetail, CloseLimits, ExecutionService, FailureCause, HostedOptions,
-    ReleaseStatus, RetainedDatabase, ServerConfig, ShutdownReport, ShutdownStatus, ShutdownStep,
-    StepOutcome,
+    LateCloseStatus, ReleaseStatus, RetainedDatabase, ServerConfig, ShutdownReport, ShutdownStatus,
+    ShutdownStep, StepOutcome,
 };
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -88,10 +88,26 @@ fn a_hosted_shutdown_closes_the_database() {
             report.release_status(),
             Some(ReleaseStatus::Released { overran: false })
         );
+        assert_eq!(service.close_after_settlement(), LateCloseStatus::NotDue);
         // With the service still alive.
         let db = Database::open(&path).expect("the database is closed");
         assert_eq!(count(&db), 1);
         drop((db, service));
+        cleanup.checked_cleanup().expect("clean up");
+    });
+}
+
+#[test]
+fn an_embedded_service_has_nothing_to_close_late() {
+    bounded(|| {
+        let cleanup = temporary("embedded");
+        let path = cleanup.path().expect("reserved path");
+        let db = Database::create(&path).expect("create database");
+        let service = ExecutionService::start(db, ServerConfig::default()).expect("embedded start");
+        assert_eq!(service.close_after_settlement(), LateCloseStatus::NotDue);
+        write_and_shut_down(&service);
+        assert_eq!(service.close_after_settlement(), LateCloseStatus::NotDue);
+        drop(service);
         cleanup.checked_cleanup().expect("clean up");
     });
 }

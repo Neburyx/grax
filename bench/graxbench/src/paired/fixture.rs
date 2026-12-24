@@ -163,7 +163,7 @@ const NEIGHBOURS: u64 = 0x4E45_4947_0000_0000;
 
 /// A seeded bijection of `0..n`: four Feistel rounds over the next power of four, walked until it
 /// lands below `n`.
-fn permute(seed: u64, n: u64, value: u64) -> u64 {
+pub(super) fn permute(seed: u64, n: u64, value: u64) -> u64 {
     let half = (u64::BITS - n.saturating_sub(1).leading_zeros())
         .div_ceil(2)
         .max(1);
@@ -340,13 +340,27 @@ impl Fixture {
         (first..first + count).map(|slot| self.id_of(slot))
     }
 
+    pub fn groups(&self) -> &[Group] {
+        &self.shape.groups
+    }
+
+    /// How many labelled nodes hold each value.
+    pub fn per_value(&self) -> u64 {
+        self.shape.per_value
+    }
+
+    /// How many values the indexed property takes, from 0.
+    pub fn values(&self) -> u64 {
+        let labelled = self.shape.nodes.div_ceil(self.shape.label_every);
+        (labelled / self.shape.per_value).max(1)
+    }
+
     pub fn node(&self, id: u64) -> Option<Node> {
         if id >= self.shape.nodes {
             return None;
         }
         let every = self.shape.label_every;
-        let labelled = self.shape.nodes.div_ceil(every);
-        let values = (labelled / self.shape.per_value).max(1);
+        let values = self.values();
         let value = id
             .is_multiple_of(every)
             .then(|| (id / every % values) as i64);

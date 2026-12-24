@@ -21,6 +21,8 @@ mod latency;
 mod lookup;
 pub mod memory;
 mod observe;
+#[cfg(test)]
+mod reads;
 pub mod record;
 mod second;
 pub mod settings;

@@ -15,10 +15,10 @@ use super::{
 };
 
 /// The ids a new store gives the names, in the order they are interned.
-const LABEL: LabelId = LabelId(0);
+pub(super) const LABEL: LabelId = LabelId(0);
 const EDGE_KEYS: [&str; 3] = ["category", "ordering", "characters"];
 /// The indexed property, interned after the edges' own.
-const VALUE: PropKeyId = PropKeyId(3);
+pub(super) const VALUE: PropKeyId = PropKeyId(3);
 /// How many nodes one step of the index build takes.
 const INDEX_SEGMENT: u64 = 10_000;
 
@@ -43,7 +43,7 @@ fn relation_type(relation: u64) -> Outcome<RelTypeId> {
     Ok(RelTypeId(relation.try_into()?))
 }
 
-fn node_row(value: Option<i64>) -> (Vec<LabelId>, PropMap) {
+pub(super) fn node_row(value: Option<i64>) -> (Vec<LabelId>, PropMap) {
     match value {
         Some(value) => (vec![LABEL], PropMap::from([(VALUE, Value::Int(value))])),
         None => (Vec::new(), PropMap::new()),
@@ -68,7 +68,7 @@ fn edge_properties(edge: &Edge) -> Outcome<PropMap> {
 }
 
 /// Whether two rows hold the same properties. A value has no equality of its own.
-fn same(found: &PropMap, expected: &PropMap) -> bool {
+pub(super) fn same(found: &PropMap, expected: &PropMap) -> bool {
     format!("{found:?}") == format!("{expected:?}")
 }
 

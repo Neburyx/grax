@@ -128,6 +128,7 @@ fn refused_storage(error: &StorageError) -> Failure {
         StorageError::MigrationRequired { compatibility, .. } => {
             (ExitClass::StorageRefused, mismatch(compatibility))
         }
+        StorageError::DatabaseBusy { .. } => (ExitClass::StorageRefused, "lock_conflict"),
         StorageError::Corrupt(_) => (ExitClass::StorageRefused, "corruption"),
         StorageError::Resource(_) | StorageError::MemoryConfigInvalid { .. } => {
             (ExitClass::ServiceRefused, "service")
@@ -143,7 +144,6 @@ fn refused_storage(error: &StorageError) -> Failure {
         | StorageError::MissingEdge(_)
         | StorageError::NodeHasEdges(_)
         | StorageError::CounterOverflow(_)
-        | StorageError::DatabaseBusy { .. }
         | StorageError::Busy { .. }
         | StorageError::BulkIngestActive
         | StorageError::Cancelled
@@ -457,7 +457,7 @@ mod tests {
                     path: "secret_marker".into(),
                 },
                 ExitClass::StorageRefused,
-                "io",
+                "lock_conflict",
                 "error=DatabaseBusy",
             ),
         ] {

@@ -87,6 +87,12 @@ pub(crate) fn health_name(health: StorageHealthState) -> &'static str {
     }
 }
 
+/// How the lines of the server list reasons.
+pub(crate) fn reason_names(reasons: &[Reason]) -> String {
+    let names: Vec<_> = reasons.iter().map(|reason| reason.as_str()).collect();
+    names.join(",")
+}
+
 /// One condition that holds. A lesser value is more severe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]

@@ -9,8 +9,7 @@ use grax::StorageHealthState;
 use tokio::time::timeout;
 
 use super::{Diagnostics, ExitClass, Failure, HostStop};
-use crate::readiness::Reason;
-use crate::readiness::{health_name, Limits};
+use crate::readiness::{health_name, reason_names, Limits};
 use crate::ExecutionService;
 
 /// Wait for the first observation and say what it found. Returns whether to bind the listeners:
@@ -35,8 +34,7 @@ pub(super) async fn consult(
     .await;
 
     let found = service.readiness().evaluation.assessment;
-    let reasons = found.reasons.iter().map(|reason| Reason::as_str(*reason));
-    let reasons = reasons.collect::<Vec<_>>().join(",");
+    let reasons = reason_names(&found.reasons);
     let fields = format!(
         "readiness={} health={} reasons={}",
         found.readiness.as_str(),

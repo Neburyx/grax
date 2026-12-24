@@ -19,8 +19,8 @@ use grax_storage::{StorageError, StoreReadCheck, StoreWriteCheck};
 use tokio::sync::watch;
 
 use super::{
-    assess_over_time, health_name, Evaluation, Holds, Limits, Observation, ReadCheckOutcome,
-    Readiness, Reason, StorageReading, WriteCheckOutcome,
+    assess_over_time, health_name, reason_names, Evaluation, Holds, Limits, Observation,
+    ReadCheckOutcome, Readiness, Reason, StorageReading, WriteCheckOutcome,
 };
 use crate::{
     lifecycle::Lifecycle,
@@ -572,15 +572,11 @@ impl LogKey {
     }
 
     fn log(&self) {
-        let list = |reasons: &[Reason]| {
-            let names: Vec<_> = reasons.iter().map(|reason| reason.as_str()).collect();
-            names.join(",")
-        };
         tracing::info!(
             readiness = self.readiness.as_str(),
             health = health_name(self.health),
-            reasons = %list(&self.reasons),
-            held = %list(&self.held),
+            reasons = %reason_names(&self.reasons),
+            held = %reason_names(&self.held),
             "readiness changed"
         );
     }

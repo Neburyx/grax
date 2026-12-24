@@ -1,8 +1,9 @@
 //! Manual maintenance on a live database: admission, then the engine's flush and compaction.
 
+use std::sync::{PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use grax_core::Deadline;
+use grax_core::{CancellationToken, Deadline};
 
 use crate::{
     gate::{GateError, LaneSeen, WritePermit, WriterClass},
@@ -14,15 +15,73 @@ use crate::{
         CancellationBoundary, MaintenanceBusy, MaintenanceCause, MaintenanceEnd, MaintenanceError,
         MaintenanceLimits, MaintenanceReport, MaintenanceStage, Observed, StoppedAt,
     },
-    registry::{Drain, MaintenanceHold},
-    Database, StorageError,
+    registry::{ClaimRefused, Drain, MaintenanceHold},
+    scheduler::gate::PauseWait,
+    Database, EffectsSink, StorageError,
 };
 
-/// What an admitted run holds. On every route out, reads are admitted again first, then the lane
-/// is released, and the claim ends last: a writer woken by the release never meets a lingering
-/// refusal, and a second run cannot claim while this one still holds the lane.
+use super::DatabaseInner;
+
+/// A pause of the database's index scheduler, ended on drop.
+pub(super) struct SchedulerPause<'a>(&'a DatabaseInner);
+
+impl<'a> SchedulerPause<'a> {
+    /// Asks for the pause, which cancels the running tick's waits; [`Self::wait`] for it to end.
+    pub(super) fn take(core: &'a DatabaseInner) -> Self {
+        core.scheduler_gate.hold();
+        Self(core)
+    }
+
+    pub(super) fn wait(
+        &self,
+        deadline: Option<Instant>,
+        stop: Option<&CancellationToken>,
+    ) -> Result<(), PauseWait> {
+        self.0.scheduler_gate.wait_idle(deadline, stop)
+    }
+}
+
+impl Drop for SchedulerPause<'_> {
+    fn drop(&mut self) {
+        if !self.0.scheduler_gate.release() {
+            return;
+        }
+        let hook = self
+            .0
+            .scheduler_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(scheduler) = hook.as_ref().and_then(Weak::upgrade) {
+            scheduler.resume();
+        }
+    }
+}
+
+/// The effects sink quiesced, resumed on drop.
+struct SinkQuiesced<'a>(&'a dyn EffectsSink);
+
+impl<'a> SinkQuiesced<'a> {
+    fn new(sink: &'a dyn EffectsSink) -> Self {
+        sink.quiesce();
+        Self(sink)
+    }
+}
+
+impl Drop for SinkQuiesced<'_> {
+    fn drop(&mut self) {
+        self.0.resume();
+    }
+}
+
+/// What an admitted run holds. On every route out, reads are admitted again first (unless the
+/// database is sealed and they were already refused), then the effects sink is resumed, the lane is
+/// released, the scheduler resumes, and the claim ends last: a writer woken by the release never
+/// meets a lingering refusal or a quiesced sink, and a second run cannot claim while this one still
+/// holds the lane.
 struct Admitted<'a> {
+    sink: Option<SinkQuiesced<'a>>,
     permit: Option<WritePermit>,
+    _pause: SchedulerPause<'a>,
     hold: MaintenanceHold<'a>,
     #[cfg(any(test, feature = "fault-injection"))]
     owner: &'a SelectedDatabaseOwner,
@@ -31,6 +90,7 @@ struct Admitted<'a> {
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
         self.hold.reopen_reads();
+        drop(self.sink.take());
         drop(self.permit.take());
         #[cfg(any(test, feature = "fault-injection"))]
         self.owner
@@ -43,7 +103,8 @@ impl Database {
     /// [`MaintenanceLimits`], and returns only how the run ended; it reads none of the figures a
     /// [`MaintenanceReport`] carries. Refusals are [`StorageError::Busy`] with the same text as
     /// [`MaintenanceError`] gives; a governor that cannot take the waiter charge refuses with its
-    /// typed resource error instead, as `maintain_with` does.
+    /// typed resource error instead, as `maintain_with` does. The effects sink is quiesced and
+    /// resumed as it does.
     ///
     /// [`MaintenanceOutcome::AlreadyAtFixedPoint`] says that the run's first pass found the table
     /// files as it left them. A run whose first pass changed them reports `WorkPerformed`, even if
@@ -60,18 +121,50 @@ impl Database {
         )
     }
 
+    /// Marks the database as shutting down. There is no way back before a new open, and clones
+    /// share the mark. The call waits for nothing and writes nothing, and by itself refuses no
+    /// read and no write.
+    ///
+    /// From then on no index-scheduler tick starts, whichever scheduler asks; a tick in progress
+    /// is not cancelled, and `begin_shutdown` still ends a scheduler. A new compaction or backup
+    /// is [`StorageError::Cancelled`], also while one is running.
+    ///
+    /// A compaction already past its claim ends with `Cancelled` when it reaches the point of
+    /// refusing reads, unless its own bound, a full queue or a resource refusal ends it first
+    /// with that error. The seal ends no wait; the caller's token does. A compaction that has
+    /// already refused reads keeps them closed after it ends, however it ends: they are
+    /// [`StorageError::Busy`] until a new open. It releases the write lane, so queued writers
+    /// proceed. A backup admitted before the seal that waits for the lane behind it then fails
+    /// with `Busy` and leaves nothing, unless its own limit or token ends it first. Nothing else
+    /// that was already admitted is stopped.
+    pub fn seal_for_shutdown(&self) {
+        // The gate first: a run that ends between the two still reopens its reads, and no tick
+        // starts against them. The other way round, reads could stay closed while one could.
+        self.core.scheduler_gate.seal();
+        self.core.txn_registry.seal();
+    }
+
     /// Flushes and compacts every family on the live database.
     ///
-    /// Handles and clones may exist. The call claims the maintenance slot, then waits for the
-    /// write lane, behind any queued writer, until `limits.drain_timeout` after the call began
-    /// (a zero timeout takes the lane only if it is free at once). Reads stay admitted during
-    /// that wait. Once the lane is held, new reads are refused until the run is over, and the
-    /// call waits, against the same deadline and not a fresh one, for the reads already open to
-    /// end; a zero timeout refuses an open read at once. A read that ends after the deadline does
-    /// not count as drained, even if it ended before the lane was held. On every route out,
-    /// including a panic, reads are admitted again first, then the lane is released, and the
-    /// maintenance claim ends last: a reader or writer woken by the release finds no refusal, and
-    /// a second run cannot claim before the lane is free. A refusal by the bounds above is
+    /// Handles and clones may exist. The call claims the maintenance slot, then pauses the index
+    /// scheduler: no tick starts until the call is over, the running tick's waits for the write
+    /// lane are cancelled, and a segment or chunk it has already been admitted for finishes. The
+    /// wait for that tick shares the deadline below and is refused with
+    /// [`MaintenanceCause::SchedulerOutlivedBound`] when it runs out (a zero timeout refuses a
+    /// running tick at once). This call's pause ends on every route out; the scheduler resumes when
+    /// no other pause is held, unless the database is sealed. Then the call waits for the write
+    /// lane, behind any queued writer, until `limits.drain_timeout` after the call began (a zero
+    /// timeout takes the lane only if it is free at once). Reads stay admitted during that wait.
+    /// Once the lane is held, the effects sink is quiesced (see [`EffectsSink::quiesce`]) and new
+    /// reads are refused until the run is over, and the call waits, against the same deadline and
+    /// not a fresh one, for the reads already open to end; a zero timeout refuses an open read at
+    /// once. A read that ends after the deadline does not count as drained, even if it ended before
+    /// the lane was held. On every route out, including a panic, reads are admitted again first
+    /// (unless the database is sealed), then the sink is resumed and the lane released, and the
+    /// maintenance claim ends last: a reader or writer woken by the release finds no refusal, and a
+    /// second run cannot claim before the lane is free. On a database sealed for shutdown (see
+    /// [`seal_for_shutdown`](Self::seal_for_shutdown)) the call is [`StorageError::Cancelled`], and
+    /// reads it has already refused stay refused. A refusal by the bounds above is
     /// [`MaintenanceError::Busy`] and names the ages it saw; a governor that cannot take the waiter
     /// charge is refused with its typed resource error instead. A bound too large to represent as a
     /// deadline means neither wait has a limit.
@@ -80,11 +173,39 @@ impl Database {
     /// handed back, and both of its times are counted from the instant the call began, which is also
     /// the start of the deadline. A figure that cannot be read is an error in the report, not in
     /// the call. A flush or compaction that fails is an error and no report.
+    ///
+    /// A step that fails with corruption, a full device or a background failure also makes the
+    /// store refuse writes until a new open (see [`write_refusal`](Self::write_refusal)); a store
+    /// that already refuses writes is not refused maintenance for that.
     pub fn maintain_with(
         &self,
         limits: MaintenanceLimits,
     ) -> Result<MaintenanceReport, MaintenanceError> {
-        self.maintain_admitted(limits, |owner, entered| {
+        self.maintain_reported(limits, None)
+    }
+
+    /// [`maintain_with`](Self::maintain_with) that `stop` can end. Before the run begins the token
+    /// is read at entry, in the wait for the scheduler, in the wait for the write lane, once the
+    /// lane is held, in the wait for the open reads and once they have drained; a cancelled call is
+    /// [`StorageError::Cancelled`] and holds nothing, unless the database was sealed after it
+    /// refused reads. Cancelling ends any of these waits at once, without a time bound too. Once
+    /// the run has begun the token is read before each engine step, never inside one: the step in
+    /// hand finishes, no later one starts and the call returns a report whose end is
+    /// [`MaintenanceEnd::Stopped`], as for a run limit.
+    pub fn maintain_with_cancel(
+        &self,
+        limits: MaintenanceLimits,
+        stop: &CancellationToken,
+    ) -> Result<MaintenanceReport, MaintenanceError> {
+        self.maintain_reported(limits, Some(stop))
+    }
+
+    fn maintain_reported(
+        &self,
+        limits: MaintenanceLimits,
+        stop: Option<&CancellationToken>,
+    ) -> Result<MaintenanceReport, MaintenanceError> {
+        self.maintain_admitted_until(limits, stop, |owner, entered| {
             // One instant ends admission: the wait is counted up to it and the run limit from it. A
             // limit too large to add to the clock is no limit.
             let admitted_at = Instant::now();
@@ -92,7 +213,7 @@ impl Database {
             let limit = limits
                 .run_limit
                 .and_then(|run_limit| admitted_at.checked_add(run_limit));
-            let end = owner.maintain_until(limit)?.into();
+            let end = owner.maintain_until(limit, stop)?.into();
             let figures = owner.maintenance_figures(&self.core.path);
             Ok(MaintenanceReport {
                 end,
@@ -106,20 +227,53 @@ impl Database {
         })
     }
 
+    /// Runs `hook` once, on the thread of the next run whose wait for the open reads ends drained,
+    /// before that run goes on. **Test seam.**
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn on_next_read_drain_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        self.core.txn_registry.set_drain_hook(Box::new(hook));
+    }
+
     pub(super) fn maintain_admitted<T>(
         &self,
         limits: MaintenanceLimits,
         operation: impl FnOnce(&SelectedDatabaseOwner, Instant) -> Result<T, StorageError>,
     ) -> Result<T, MaintenanceError> {
+        self.maintain_admitted_until(limits, None, operation)
+    }
+
+    fn maintain_admitted_until<T>(
+        &self,
+        limits: MaintenanceLimits,
+        stop: Option<&CancellationToken>,
+        operation: impl FnOnce(&SelectedDatabaseOwner, Instant) -> Result<T, StorageError>,
+    ) -> Result<T, MaintenanceError> {
         let started = Instant::now();
-        let hold = self.core.txn_registry.begin_maintenance().map_err(|seen| {
-            refused(
-                MaintenanceCause::AlreadyRunning,
-                Observed::NotExamined,
-                seen.oldest_read_age,
-            )
-        })?;
+        check(stop)?;
+        let hold = self
+            .core
+            .txn_registry
+            .begin_maintenance()
+            .map_err(|refusal| match refusal {
+                ClaimRefused::Sealed => cancelled(),
+                ClaimRefused::Claimed(seen) => refused(
+                    MaintenanceCause::AlreadyRunning,
+                    Observed::NotExamined,
+                    seen.oldest_read_age,
+                ),
+            })?;
         let deadline = started.checked_add(limits.drain_timeout);
+        // Before the lane, which a tick's segment may be queued for. Dropped before the claim.
+        let pause = SchedulerPause::take(&self.core);
+        pause.wait(deadline, stop).map_err(|wait| match wait {
+            PauseWait::Cancelled => cancelled(),
+            PauseWait::Expired => refused(
+                MaintenanceCause::SchedulerOutlivedBound,
+                Observed::NotExamined,
+                self.core.txn_registry.view().oldest_read_age,
+            ),
+        })?;
         let mut lane = LaneSeen::default();
         let acquired = if limits.drain_timeout.is_zero() {
             self.core
@@ -128,7 +282,7 @@ impl Database {
         } else {
             self.core.gate.acquire_observed(
                 WriterClass::Foreground,
-                None,
+                stop,
                 deadline.map(Deadline::at_instant),
                 &mut lane,
             )
@@ -142,8 +296,13 @@ impl Database {
             let reads = self.core.txn_registry.view().oldest_read_age;
             refused(cause, Observed::from(lane.holder_age), reads)
         })?;
+        // Before `Admitted` is built: if the call panics, the lane, the pause and the claim are
+        // still let go.
+        let sink = SinkQuiesced::new(self.core.effects_sink.as_ref());
         let admitted = Admitted {
+            sink: Some(sink),
             permit: Some(permit),
+            _pause: pause,
             hold,
             #[cfg(any(test, feature = "fault-injection"))]
             owner: &self.core.owner,
@@ -152,7 +311,10 @@ impl Database {
         admitted
             .owner
             .pause_maintenance_for_test(crate::kv::fault::MaintenancePoint::LaneHeld);
-        let seen = admitted.hold.close_reads();
+        check(stop)?;
+        let Some(seen) = admitted.hold.close_reads() else {
+            return Err(cancelled());
+        };
         #[cfg(any(test, feature = "fault-injection"))]
         admitted
             .owner
@@ -163,8 +325,13 @@ impl Database {
         let expired = if limits.drain_timeout.is_zero() {
             (seen.open_reads > 0).then_some(seen.oldest_read_age)
         } else {
-            match admitted.hold.wait_reads_drained(deadline) {
-                Drain::Drained => None,
+            match admitted.hold.wait_reads_drained(deadline, stop) {
+                Drain::Drained => {
+                    #[cfg(any(test, feature = "fault-injection"))]
+                    self.core.txn_registry.run_drain_hook();
+                    None
+                }
+                Drain::Cancelled => return Err(cancelled()),
                 Drain::Expired { oldest_read_age } => Some(oldest_read_age),
             }
         };
@@ -175,6 +342,7 @@ impl Database {
                 oldest_read_age,
             ));
         }
+        check(stop)?;
         operation(&self.core.owner, started).map_err(MaintenanceError::Storage)
     }
 }
@@ -196,6 +364,17 @@ impl From<RunEnd> for MaintenanceEnd {
             },
         }
     }
+}
+
+fn cancelled() -> MaintenanceError {
+    MaintenanceError::Storage(StorageError::Cancelled)
+}
+
+fn check(stop: Option<&CancellationToken>) -> Result<(), MaintenanceError> {
+    if stop.is_some_and(CancellationToken::is_cancelled) {
+        return Err(cancelled());
+    }
+    Ok(())
 }
 
 fn refused(

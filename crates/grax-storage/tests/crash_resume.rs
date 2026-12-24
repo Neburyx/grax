@@ -503,7 +503,7 @@ fn meta<'a>(rows: &'a Rows, key: &[u8]) -> &'a [u8] {
 
 /// Every row that holds no index data, apart from [`CHANGING_META`].
 fn base(rows: &Rows) -> Rows {
-    const INDEX: [&str; 7] = [
+    const INDEX: [&str; 8] = [
         "prop_index",
         "index_by_definition",
         "index_next_generation",
@@ -511,6 +511,7 @@ fn base(rows: &Rows) -> Rows {
         "index_jobs",
         "stat_index_entry_count",
         "stat_index_distinct_count",
+        "stat_index_value_count",
     ];
     for family in INDEX {
         assert!(rows.iter().any(|(name, _)| *name == family), "{family}");
@@ -611,6 +612,7 @@ fn a_scheduler_alone_finishes_a_cleanup_an_abort_interrupted() {
     };
     assert_eq!(state(db, of), empty);
     assert_eq!(statistic_rows(db, of), 0);
+    assert_eq!(value_rows(db, of), 0);
     assert_eq!(definition(db), None);
     assert_eq!(offered(db, of), None);
     let removed = record(of, JobKind::Drop, JobStatus::Removed, Some(11));

@@ -28,6 +28,7 @@ pub(crate) enum CfId {
     StatIndexEntryCount,
     StatIndexDistinctCount,
     IndexJobs,
+    StatIndexValueCount,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,7 +39,7 @@ pub(crate) struct FamilyDescriptor {
 }
 
 impl CfId {
-    pub(crate) const ALL: [Self; 24] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::Meta,
         Self::Nodes,
         Self::Edges,
@@ -63,6 +64,7 @@ impl CfId {
         Self::StatIndexEntryCount,
         Self::StatIndexDistinctCount,
         Self::IndexJobs,
+        Self::StatIndexValueCount,
     ];
 
     pub(crate) const fn descriptor(self) -> FamilyDescriptor {
@@ -97,6 +99,9 @@ impl CfId {
                 FamilyDescriptor::new("stat_index_distinct_count", Fixed8, U64)
             }
             Self::IndexJobs => FamilyDescriptor::new("index_jobs", U32, Bytes),
+            Self::StatIndexValueCount => {
+                FamilyDescriptor::new("stat_index_value_count", Bytes, U64)
+            }
         }
     }
 }
@@ -108,7 +113,7 @@ impl FamilyDescriptor {
 }
 
 const _: () = {
-    assert!(CfId::ALL.len() == 24);
+    assert!(CfId::ALL.len() == 25);
     let mut index = 0;
     while index < CfId::ALL.len() {
         let descriptor = CfId::ALL[index].descriptor();
@@ -126,16 +131,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inventory_has_exactly_24_unique_typed_identities_and_names() {
-        assert_eq!(CfId::ALL.len(), 24);
-        assert_eq!(CfId::ALL.into_iter().collect::<HashSet<_>>().len(), 24);
+    fn inventory_has_exactly_25_unique_typed_identities_and_names() {
+        assert_eq!(CfId::ALL.len(), 25);
+        assert_eq!(CfId::ALL.into_iter().collect::<HashSet<_>>().len(), 25);
         assert_eq!(
             CfId::ALL
                 .into_iter()
                 .map(|id| id.descriptor().name)
                 .collect::<HashSet<_>>()
                 .len(),
-            24
+            25
         );
     }
 
@@ -183,6 +188,12 @@ mod tests {
                 U64,
             ),
             (CfId::IndexJobs, "index_jobs", U32, Bytes),
+            (
+                CfId::StatIndexValueCount,
+                "stat_index_value_count",
+                Bytes,
+                U64,
+            ),
         ];
 
         assert_eq!(

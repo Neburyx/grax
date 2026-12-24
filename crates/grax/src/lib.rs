@@ -58,6 +58,10 @@ pub use grax_storage::IndexState;
 pub use grax_storage::JobKind;
 /// The limits, the report and the storage refusal of [`Database::close_with`].
 pub use grax_storage::{CloseError, CloseLimits, CloseReport};
+pub use grax_storage::{
+    MemoryPressure, PressureKind, PressureSignal, PressureState, SchedulerObservation, StallSignal,
+    StorageHealth, StorageHealthState, Unverified,
+};
 /// Scheduler configuration and lifecycle state, plus the bounded-write caps ([`WriteLimits`])
 /// applied to every explicit [`WriteTxn`], for the in-process database facade.
 pub use grax_storage::{
@@ -100,9 +104,18 @@ pub use grax_core::{
     MemoryOwner, NodeId, NodeSnapshot, PathSnapshot, PropKeyId, PropMap, RelTypeId, Reservation,
     ResourceLimit, ResultCell, Value,
 };
+
 /// Inspect the one engine-owned, bounded R14 capability matrix. This facade delegates to the query
 /// producer and therefore owns no capability identifiers, status facts, limits, or exclusions.
 pub use grax_query::{production_capability_matrix as capabilities, CapabilityMatrixError};
+/// The limits, the reports and the refusals of [`Database::maintain_with_cancel`] and
+/// [`Database::backup_with_cancel`], and the types their fields hold.
+pub use grax_storage::{
+    BackupCost, BackupLimits, BackupReport, CancellationBoundary, EngineIdentity,
+    FilesChangedUnknown, MaintenanceBusy, MaintenanceCause, MaintenanceEnd, MaintenanceError,
+    MaintenanceFigure, MaintenanceLimits, MaintenanceOutcome, MaintenanceReport, MaintenanceStage,
+    MeasurementAvailability, Observed, StoppedAt, StorageError,
+};
 
 /// The unified Grax error — each layer's `thiserror` enum folds in here. Note that a
 /// `grax_storage::StorageError` can surface either directly as [`Error::Storage`] (from planning,

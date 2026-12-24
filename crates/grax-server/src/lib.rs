@@ -10,6 +10,9 @@ mod bootstrap;
 mod capabilities;
 mod config;
 mod grpc;
+mod host;
+mod host_log;
+mod hosted;
 mod http;
 mod lifecycle;
 mod listener;
@@ -45,24 +48,33 @@ pub use bootstrap::{
     bootstrap_sensitivity, compare_restart_required, parse_bootstrap_file_layer,
     resolve_and_validate_bootstrap, resolve_bootstrap_layers, validate_bootstrap_listener,
     validate_database_path, BootstrapConfigDigest, BootstrapConfigError, BootstrapConfigErrorKind,
-    BootstrapConfigKey, BootstrapConfigSource, BootstrapDatabaseLayer, BootstrapFileLayer,
-    BootstrapListenerError, BootstrapLogDestination, BootstrapLogFormat, BootstrapLogging,
-    BootstrapLoggingError, BootstrapLoggingLayer, BootstrapOverride, BootstrapOverrideError,
-    BootstrapOverrideErrorKind, BootstrapOverrideSource, BootstrapQueryLayer,
-    BootstrapResolutionContext, BootstrapSchemaVersion, BootstrapSensitivity, BootstrapServerLayer,
+    BootstrapConfigKey, BootstrapConfigSource, BootstrapDatabaseLayer, BootstrapExtendedKey,
+    BootstrapFileLayer, BootstrapListenerError, BootstrapLogDestination, BootstrapLogFormat,
+    BootstrapLogging, BootstrapLoggingError, BootstrapLoggingLayer, BootstrapOverride,
+    BootstrapOverrideError, BootstrapOverrideErrorKind, BootstrapOverrideSource,
+    BootstrapQueryLayer, BootstrapResolutionContext, BootstrapSchemaVersion, BootstrapSensitivity,
+    BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits, BootstrapStorageLayer,
     BootstrapValidationError, BootstrapValueSource, DatabasePathContext, DatabasePathError,
     EffectiveBootstrapConfig, EffectiveBootstrapEntry, EffectiveBootstrapSummary,
-    ResolvedBootstrapCandidate, RestartRequiredDiff, ValidatedBootstrapPlan, ValidatedDatabasePath,
-    SCHEMA_V1_VALUE_KEYS,
+    ExtendedBootstrapEntry, ResolvedBootstrapCandidate, RestartRequiredDiff,
+    ValidatedBootstrapPlan, ValidatedDatabasePath, SCHEMA_V1_VALUE_KEYS,
 };
 pub use config::ServerConfig;
-// The minimal public shutdown facade (Phase 5 Slices 20.2-S4a1/S4a2/S4d): the D7 step names, the
-// closed terminal status, an immutable post-hoc report, and one listener-free async trigger.
-// Deliberately narrower than the internal `lifecycle`/`runtime_bridge` modules: no coordinator,
+// The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
+pub use grax_storage::{CloseLimits, CloseStep};
+pub use host::{run_host, ExitClass, HostInput, HostRun};
+pub use host_log::{
+    HostLog, HostLogMonitor, HostLogWriter, LogAttachError, LogCloser, LogOutcome, LogOutcomes,
+};
+pub use hosted::{CloseDetail, HostedOptions, ReleaseStatus, RetainedDatabase, ShutdownDeadlines};
+// The minimal public shutdown facade: the step names, their
+// outcomes and causes, the closed terminal status, an immutable post-hoc report, and one
+// listener-free async trigger. Deliberately narrower than the internal `lifecycle`/
+// `runtime_bridge` modules: no coordinator,
 // internal result/failure/barrier-outcome type, listener spawn/join wrapper, or the listener-owning
 // `shutdown_and_join` bridge is exported here — only this crate-root vocabulary and entry point.
-pub use lifecycle::{ShutdownReport, ShutdownStatus, ShutdownStep};
-pub use runtime_bridge::shutdown;
+pub use lifecycle::{FailureCause, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome};
+pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdownError};
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
 // HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, and the Slice 18 admin
 // routes (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`); handlers, uniform
@@ -89,7 +101,9 @@ pub use grpc::{
 // The real loopback-default HTTP listener (Phase 5 Slice 14f). Re-exported from the crate root — like
 // `router`/`ExecutionService` — so the external `tests/phase5_gate.rs` integration-test crate can bind
 // a real socket and drive `serve_http` directly.
-pub use listener::{bind_listener, serve_http, HttpConfig, ListenerError};
+pub use listener::{
+    bind_listener, serve_http, HttpConfig, Listener, ListenerError, ListenerOutcome,
+};
 // Only the consumer-facing handle + its typed error are public. `ServerReadExecutor` +
 // `ServerReadMessage` stay crate-private so reads enter ONLY through `ExecutionService::execute_read`
 // (never bypassing the service lifecycle or the Slice 10b admission gate).
@@ -102,5 +116,5 @@ pub use service::{ExecutionService, QueryMode, QueryOutcome, ServerQueryError, S
 // through `ExecutionService::execute_write`). A successful write carries the core-owned
 // `StatementOutcome::Write`, re-exported here so the write outcome is nameable at the server surface
 // without reaching for `grax_core` directly (Slice 11b).
-pub use grax_core::StatementOutcome;
-pub use writer::ServerWriteError;
+pub use grax_core::{ErrorCode, StatementOutcome};
+pub use writer::{AwaitedWrite, ServerWriteError, WriteStatus, WritesAtShutdown};

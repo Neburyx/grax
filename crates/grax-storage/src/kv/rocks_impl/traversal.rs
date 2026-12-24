@@ -2,28 +2,23 @@
 //! family sets each of them may traverse.
 
 #[cfg(any(test, feature = "fault-injection"))]
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::{cell::Cell, marker::PhantomData, ops::Bound, rc::Rc};
 
-use rocksdb::{AsColumnFamilyRef, DBAccess, DBRawIteratorWithThreadMode};
+use rocksdb::{AsColumnFamilyRef, DBAccess, DBRawIteratorWithThreadMode, ReadOptions};
 
 use crate::{
     kv::{
         codec::Codec,
         family::CfId,
+        latch::WriteLatch,
         traversal::{BorrowingCursor, TraversalBound, TraversalBounds, TraversalEntry},
     },
     StorageError,
 };
 
-use super::{
-    codec_error,
-    definitions::NativeTxn,
-    status::{engine_status, Site},
-};
+use super::{codec_error, definitions::NativeTxn, status::Site};
 
 /// The batch can traverse these, and only these; the four extended ones are absent from a
 /// core-only batch.
@@ -140,25 +135,50 @@ enum Position {
     Done,
 }
 
-/// Where one forward scan is and where it stops. It enforces both endpoints itself rather than
-/// through engine read options, and is driven one entry at a time over any raw iterator.
+/// Where one forward scan is and where it stops, driven one entry at a time over any raw
+/// iterator. It enforces the start itself. It enforces the end too, until [`Self::bound_engine`]
+/// hands the end to the engine; from then on only that iterator's bound does.
 pub(super) struct Scan {
     #[cfg(test)]
     family: CfId,
     position: Position,
     end: Bound<Vec<u8>>,
     unit_values: bool,
+    /// Where a failure of the iterator is recorded: the scan has no owner to reach it through.
+    latch: Arc<WriteLatch>,
 }
 
 impl Scan {
-    pub(super) fn new(family: CfId, bounds: TraversalBounds<'_>) -> Result<Self, StorageError> {
+    pub(super) fn new(
+        family: CfId,
+        bounds: TraversalBounds<'_>,
+        latch: Arc<WriteLatch>,
+    ) -> Result<Self, StorageError> {
         Ok(Self {
+            latch,
             #[cfg(test)]
             family,
             position: Position::Start(encode_bound(family, bounds.start)?),
             end: encode_bound(family, bounds.end)?,
             unit_values: family.descriptor().value == Codec::Unit,
         })
+    }
+
+    /// Moves the end into `options` as the engine's exclusive iterate bound, so that the engine
+    /// does not walk the removed entries past it in search of the next live key, and the end is
+    /// held once. The scan keeps no end after this: it must be driven over an iterator opened
+    /// with these options. Keys order bytewise, so no key lies between an included end and that
+    /// end followed by a zero byte.
+    pub(super) fn bound_engine(&mut self, options: &mut ReadOptions) {
+        match std::mem::replace(&mut self.end, Bound::Unbounded) {
+            Bound::Included(mut end) => {
+                end.reserve_exact(1);
+                end.push(0);
+                options.set_iterate_upper_bound(end);
+            }
+            Bound::Excluded(end) => options.set_iterate_upper_bound(end),
+            Bound::Unbounded => {}
+        }
     }
 
     pub(super) fn step<'i, D: DBAccess>(
@@ -201,7 +221,7 @@ impl Scan {
         if !iter.valid() {
             self.position = Position::Done;
             iter.status()
-                .map_err(|error| engine_status(&error, Site::Read))?;
+                .map_err(|error| self.latch.engine_status(&error, Site::Read))?;
             return Ok(false);
         }
         if !self.within_end(iter) {
@@ -222,7 +242,7 @@ impl Scan {
         TraversalEntry::new(key, if self.unit_values { &[] } else { value })
     }
 
-    /// Ends the scan for good and frees the owned end bound.
+    /// Ends the scan for good and frees an end it still owns.
     pub(super) fn finish(&mut self) {
         self.position = Position::Done;
         self.end = Bound::Unbounded;
@@ -252,16 +272,16 @@ impl<'a> RocksBorrowingTraversal<'a> {
         txn: &'a NativeTxn<'a>,
         live: &'a LiveReads,
         handle: &impl AsColumnFamilyRef,
-        family: CfId,
-        bounds: TraversalBounds<'_>,
-    ) -> Result<Self, StorageError> {
-        let scan = Scan::new(family, bounds)?;
-        Ok(Self {
-            iter: txn.raw_iterator_cf(handle),
+        mut scan: Scan,
+    ) -> Self {
+        let mut options = ReadOptions::default();
+        scan.bound_engine(&mut options);
+        Self {
+            iter: txn.raw_iterator_cf_opt(handle, options),
             scan,
             _live: live.enter(),
             _not_send: PhantomData,
-        })
+        }
     }
 
     pub(crate) fn next_decoded<T>(
@@ -277,6 +297,9 @@ impl BorrowingCursor for RocksBorrowingTraversal<'_> {
         self.scan.step(&mut self.iter)
     }
 }
+
+#[cfg(test)]
+mod bound_tests;
 
 #[cfg(test)]
 mod tests {

@@ -213,15 +213,6 @@ fn check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal(
         "the adapter batch",
     );
 
-    let presence = region(
-        database,
-        "fn batch_prop_index_any(",
-        "fn batch_stat_dec_gen(",
-    );
-    assert_holds(presence, &["tables.traverse("], "batch_prop_index_any");
-    assert_free_of(presence, &ENGINE_ACCESS, "batch_prop_index_any");
-    assert_free_of(presence, &[".range("], "batch_prop_index_any");
-
     let ingest = region(database, "pub fn ingest<F, T>", "pub fn catalog(");
     let order = [
         "let flush_result = batch.counters.flush(&mut batch.tables);",
@@ -480,19 +471,22 @@ fn check_backup_sources_name_no_engine_type_or_access(sources: &Sources) {
 }
 
 #[test]
-fn close_sources_sync_and_wait_and_nothing_else() {
-    check_close_sources_sync_and_wait_and_nothing_else(&Sources::committed());
+fn close_sources_sync_flush_and_wait_and_nothing_else() {
+    check_close_sources_sync_flush_and_wait_and_nothing_else(&Sources::committed());
 }
 
 /// The close runner names no engine type, and neither close source reads the commit sequence,
-/// flushes a memtable, compacts, cancels background work or passes a zero (unbounded) timeout. The
-/// adapter syncs the log and waits for background work without a flush of its own.
-fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
+/// compacts, cancels background work or passes a zero (unbounded) timeout. The adapter syncs the
+/// log, asks once for a flush of every family without waiting for it, and waits for background work
+/// without a flush of its own.
+fn check_close_sources_sync_flush_and_wait_and_nothing_else(sources: &Sources) {
     let runner = production(&sources.close_runner);
     let adapter = production(&sources.close_adapter);
     assert_free_of(&runner, &ENGINE_TYPES, "db/shutdown.rs");
     assert_free_of(&runner, &ENGINE_ACCESS, "db/shutdown.rs");
-    for (name, source) in [("db/shutdown.rs", &runner), ("shutdown.rs", &adapter)] {
+    // The one permitted flush call, pinned below.
+    let others = adapter.replacen("flush_cfs_opt(", "", 1);
+    for (name, source) in [("db/shutdown.rs", &runner), ("shutdown.rs", &others)] {
         assert_free_of(
             source,
             &[
@@ -527,15 +521,26 @@ fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
     .unwrap_or_default();
     assert_eq!(
         wait,
-        "{letmutoptions=WaitForCompactOptions::default();options.set_flush(false);options.set_abort_on_pause(true);options.set_timeout(timeout_micros);self.inner.wait_for_compact(&options).map_err(|error|wait_failure_of_kind(error.kind(),error.as_ref()))}",
+        "{letmutoptions=WaitForCompactOptions::default();options.set_flush(false);options.set_abort_on_pause(true);options.set_timeout(timeout_micros);self.inner.wait_for_compact(&options).map_err(|error|wait_failure_of_kind(&self.latch,error.kind(),error.as_ref()))}",
         "shutdown.rs: the wait is not configured as pinned"
     );
     let sync = body(&production(&sources.close_adapter), "fn native_sync_log(")
         .map(compact)
         .unwrap_or_default();
     assert_eq!(
-        sync, "{self.inner.flush_wal(true).map_err(|error|engine_status(&error,Site::LogSync))}",
+        sync, "{self.inner.flush_wal(true).map_err(|error|self.latch.engine_status(&error,Site::LogSync))}",
         "shutdown.rs: the log sync is not pinned"
+    );
+    let flush = body(
+        &production(&sources.close_adapter),
+        "fn native_request_flush(",
+    )
+    .map(compact)
+    .unwrap_or_default();
+    assert_eq!(
+        flush,
+        "{lethandles=CfId::ALL.into_iter().map(|family|self.family_handle(family)).collect::<Result<Vec<_>,_>>()?;lethandles:Vec<_>=handles.iter().collect();letmutoptions=FlushOptions::default();options.set_wait(false);self.inner.flush_cfs_opt(&handles,&options).map_err(|error|self.latch.engine_status(&error,Site::Flush))}",
+        "shutdown.rs: the flush request is not pinned"
     );
     // The forwarders add nothing but the fault hook, which is test-only code.
     let forward = production(&sources.close_forward);
@@ -556,6 +561,11 @@ fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
         "{self.native_sync_log()}",
         "owner.rs: the log sync is not forwarded unchanged"
     );
+    assert_eq!(
+        forwarded("fn request_flush(", "self.close_flush_hook()?;"),
+        "{self.native_request_flush()}",
+        "owner.rs: the flush request is not forwarded unchanged"
+    );
     let runner = compact(&runner);
     let derived = runner.matches("wait_background(").count() == 1
         && runner.contains("letremaining=deadline.saturating_duration_since(Instant::now());letSome(wait)=native_wait_micros(remaining)else")
@@ -564,6 +574,12 @@ fn check_close_sources_sync_and_wait_and_nothing_else(sources: &Sources) {
     assert!(
         derived,
         "{name}: the wait is not the time derived from the deadline"
+    );
+    let waited = "self.wait_for_jobs(deadline)";
+    let ordered = runner.split_once("self.core.owner.request_flush()");
+    assert!(
+        ordered.is_some_and(|(before, after)| before.contains(waited) && after.contains(waited)),
+        "{name}: the flush request is not between two waits"
     );
 }
 
@@ -610,7 +626,7 @@ fn check_an_ordinary_open_observes_nothing(sources: &Sources) {
 #[test]
 fn every_seam_scan_rejects_a_mutated_source() {
     type Case = (fn(&Sources), fn(&mut Sources), &'static str);
-    let cases: [Case; 23] = [
+    let cases: [Case; 25] = [
         (
             check_mutation_batch_contract_is_borrowing_static_and_uses_neutral_traversal,
             |s| s.batch_contract.push_str("\nfn f(_: rocksdb::Error) {}\n"),
@@ -751,7 +767,7 @@ struct RocksWriteSession;
             "owner.rs: the walk or the clock is not conditional",
         ),
         (
-            check_close_sources_sync_and_wait_and_nothing_else,
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
             |s| {
                 s.close_runner
                     .push_str("\nfn f(db: &Db) { db.cancel_all_background_work(true); }\n")
@@ -759,7 +775,7 @@ struct RocksWriteSession;
             "db/shutdown.rs: found `cancel_all_background_work`",
         ),
         (
-            check_close_sources_sync_and_wait_and_nothing_else,
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
             |s| {
                 s.close_adapter = s
                     .close_adapter
@@ -768,7 +784,7 @@ struct RocksWriteSession;
             "shutdown.rs: missing `set_flush(false)`",
         ),
         (
-            check_close_sources_sync_and_wait_and_nothing_else,
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
             |s| {
                 s.close_adapter = s.close_adapter.replacen(
                     "options.set_flush(false);",
@@ -779,7 +795,7 @@ struct RocksWriteSession;
             "shutdown.rs: the wait is not configured as pinned",
         ),
         (
-            check_close_sources_sync_and_wait_and_nothing_else,
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
             |s| {
                 s.close_adapter = s.close_adapter.replacen(
                     "options.set_abort_on_pause(true);",
@@ -790,13 +806,31 @@ struct RocksWriteSession;
             "shutdown.rs: the wait is not configured as pinned",
         ),
         (
-            check_close_sources_sync_and_wait_and_nothing_else,
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
             |s| {
                 s.close_runner =
                     s.close_runner
                         .replacen("wait_background(wait)", "wait_background(0)", 1)
             },
             "db/shutdown.rs: the wait is not the time derived from the deadline",
+        ),
+        (
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
+            |s| {
+                s.close_runner =
+                    s.close_runner
+                        .replacen("self.wait_for_jobs(deadline)", "Ok(())", 1)
+            },
+            "db/shutdown.rs: the flush request is not between two waits",
+        ),
+        (
+            check_close_sources_sync_flush_and_wait_and_nothing_else,
+            |s| {
+                s.close_adapter = s
+                    .close_adapter
+                    .replacen("set_wait(false)", "set_wait(true)", 1)
+            },
+            "shutdown.rs: the flush request is not pinned",
         ),
     ];
     for (scan, mutate, expected) in cases {
@@ -832,11 +866,13 @@ fn adapter_sources() -> Vec<(&'static str, String)> {
         "copy_files.rs",
         "fault.rs",
         "figures.rs",
+        "health.rs",
         "observe.rs",
         "status.rs",
         "checkpoint.rs",
         "maintenance.rs",
-        "shutdown.rs"
+        "shutdown.rs",
+        "rejection_fixtures.rs"
     )
 }
 
@@ -1126,6 +1162,40 @@ fn native_calls(text: &str) -> Vec<(&'static str, String)> {
     uses.collect()
 }
 
+/// The body of `table_profile`, whitespace removed, one entry for each set of families.
+const TABLE_PROFILES: [&str; 5] = [
+    "{matchfamily{Some(CfId::Nodes|CfId::Edges)=>TableProfile{bottommost:DBCompressionType::Zstd,block_size:POINT_BLOCK_BYTES,bloom_filter:true,skip_bottom_filters:true,},",
+    "Some(CfId::OutAdj|CfId::InAdj|CfId::OutPair|CfId::LabelIndex)=>TableProfile{bottommost:DBCompressionType::Zstd,block_size:SCAN_BLOCK_BYTES,bloom_filter:false,skip_bottom_filters:false,},",
+    "Some(CfId::PropIndex|CfId::StatIndexValueCount)=>TableProfile{bottommost:DBCompressionType::Zstd,block_size:SCAN_BLOCK_BYTES,bloom_filter:true,skip_bottom_filters:false,},",
+    "Some(CfId::Meta|CfId::LabelFwd|CfId::LabelRev|CfId::ReltypeFwd|CfId::ReltypeRev|CfId::PropkeyFwd|CfId::PropkeyRev|CfId::Degree|CfId::StatLabelCount|CfId::StatReltypeCount|CfId::SelfLoopDegree|CfId::IndexByDefinition|CfId::IndexCatalog|CfId::IndexNextGeneration|CfId::StatIndexEntryCount|CfId::StatIndexDistinctCount|CfId::IndexJobs,)=>TableProfile{bottommost:DBCompressionType::Lz4,block_size:SCAN_BLOCK_BYTES,bloom_filter:true,skip_bottom_filters:false,},",
+    "None=>TableProfile{bottommost:DBCompressionType::Lz4,block_size:SCAN_BLOCK_BYTES,bloom_filter:false,skip_bottom_filters:false,},}}",
+];
+
+/// The functions a test build replaces, each with the whole body a product build compiles.
+const SWITCHES: [(&str, &str); 3] = [
+    ("fn limit_compaction(", "{}"),
+    ("fn table_profile_for(", "{table_profile(family)}"),
+    (
+        "fn set_codecs(",
+        "{set_designed_codecs(options,bottommost);}",
+    ),
+];
+
+/// Whether `header` is defined exactly twice, first for a product build and then for a test build,
+/// each directly under its whole `cfg` attribute. `body` reads the first definition only, so the
+/// second and any further one are counted here. `raw` keeps the attributes' string literals.
+fn cfg_pair(raw: &str, production: &str, header: &str) -> bool {
+    let at = |condition: &str| {
+        let definition = format!("\n#[cfg({condition})]\n{header}");
+        let mut found = raw.match_indices(&definition).map(|(at, _)| at);
+        found.next().filter(|_| found.next().is_none())
+    };
+    let product = at("not(any(test, feature = \"fault-injection\"))");
+    let test = at("any(test, feature = \"fault-injection\")");
+    production.matches(header).count() == 2
+        && matches!((product, test), (Some(product), Some(test)) if product < test)
+}
+
 /// What the commit path must keep, as violations: one synced optimistic-transaction constructor
 /// whose options reach the engine, the write-ahead log enabled, point deletes, writes only through
 /// a transaction (the batch wrappers excepted), the strict recovery mode reaching both recovering
@@ -1175,6 +1245,16 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         from += at.map_or(0, |at| at + step.len());
         check! { findings, at.is_some(), "the open record does not follow its order at `{step}`" }
     }
+    // The refused-store fixtures write to a closed fixture and create one, in a module compiled only
+    // for tests. The writes stay inside one function and the create is one open.
+    check! { findings,
+    files.iter().any(|(n, s)| *n == "mod.rs" && compact(s).contains("#[cfg(any(test,feature=\"fault-injection\"))]modrejection_fixtures;")),
+    "the refused-store fixtures are not gated" }
+    let edits = packed_body("rejection_fixtures.rs", "fn apply_edit(");
+    check! { findings,
+    edits.matches("db.put_cf(").count() == 1 && edits.matches("db.delete_cf(").count() == 2 && edits.matches("db.put(").count() == 1,
+    "the fixture edit does not hold exactly its writes" }
+    let (mut fixture_writes, mut fixture_opens) = (0, 0);
     let mut helper_commits = 0;
     for (file, source) in &prod {
         for (name, before) in native_calls(source) {
@@ -1197,10 +1277,19 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
                 && name == "open_cf_descriptors"
                 && before.ends_with("NativeDb::");
             (wrappers, opens) = (wrappers + usize::from(wrapper), opens + usize::from(open));
-            check! { findings, txn || wrapper || open || ctor, "{file}: native `{name}` outside the allowed forms" }
+            let fixture = *file == "rejection_fixtures.rs";
+            let fixture_write = fixture
+                && matches!(name, "put" | "put_cf" | "delete_cf")
+                && ends_with_token(&before, "db.");
+            let fixture_open =
+                fixture && name == "open_cf_descriptors" && before.ends_with("NativeDb::");
+            fixture_writes += usize::from(fixture_write);
+            fixture_opens += usize::from(fixture_open);
+            check! { findings, txn || wrapper || open || ctor || fixture_write || fixture_open, "{file}: native `{name}` outside the allowed forms" }
         }
     }
     check! { findings, wrappers == 4 && opens == 2, "the batch wrappers or the two openers changed" }
+    check! { findings, fixture_writes == 4 && fixture_opens == 1, "the fixtures write or open beyond their forms" }
     check! { findings,
     count("transaction_opt(") == 1
         && packed_body("mod.rs", "fn native_txn(") == "{letmutwrite_options=WriteOptions::default();write_options.set_sync(true);self.inner.transaction_opt(&write_options,&OptimisticTransactionOptions::default())}",
@@ -1209,7 +1298,7 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     count("set_wal_recovery_mode(") == 1 && count("set_atomic_flush(") == 1 && count("set_max_total_wal_size(") == 1
         && count("get_options_from_string(") == 1 && count("set_track_and_verify_wals_in_manifest(") == 1
         // `production` blanks string literals, so the option string is matched in the source itself.
-        && files.iter().any(|(n, s)| *n == "definitions.rs" && s.contains("format!(\"track_and_verify_wals={track}\")"))
+        && files.iter().any(|(n, s)| *n == "definitions.rs" && s.contains("\"track_and_verify_wals={track};avoid_flush_during_shutdown=true\""))
         && packed_body("definitions.rs", "fn recovery_options(") == "{lettrack=tracks_logs(resources);letmutoptions=Options::default().get_options_from_string(format!())?;options.set_track_and_verify_wals_in_manifest(track);options.set_write_buffer_manager(&resources.write_buffers);record_statistics(&mutoptions,resources);options.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);options.set_atomic_flush(true);options.set_max_total_wal_size(wal_flush_trigger_bytes);Ok(options)}"
         // The first definition is the one a build without the test feature compiles.
         && packed_body("definitions.rs", "fn tracks_logs(") == "{true}",
@@ -1311,7 +1400,8 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     packed_body("definitions.rs", "fn create_reserved(").contains("create_native(path,wal_flush_trigger_bytes,resources)"),
     "`fn create_reserved(` does not hand its resources to the native create" }
     check! { findings,
-    packed_body("definitions.rs", "fn column_family_descriptors(").contains("ColumnFamilyDescriptor::new(name,resources.family_options())")
+    packed_body("definitions.rs", "fn column_family_descriptors(") == "{families().map(|family|{ColumnFamilyDescriptor::new(family_name(family),resources.family_options(family))}).collect()}"
+        && packed_body("definitions.rs", "fn families(") == "{std::iter::once(None).chain(CfId::ALL.map(Some))}"
         && packed_body("owner.rs", "fn create(").contains("StoreResources::new(&options)")
         && packed_body("owner.rs", "fn create(").contains("create_reserved(path,options.wal_flush_trigger_bytes,&resources)")
         && packed_body("owner.rs", "fn create(").contains("Self::from_native(inner,resources)")
@@ -1323,10 +1413,28 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
     packed_body("definitions.rs", "fn new(").contains("new_write_buffer_manager_with_cache(options.write_buffer_limit,false,cache.clone(),)"),
     "the write-buffer manager is not built without stalling, charged to the shared cache" }
     check! { findings,
-    packed_body("definitions.rs", "fn family_options(") == "{letmuttable=BlockBasedOptions::default();table.set_block_cache(&self.cache);table.set_cache_index_and_filter_blocks(true);table.set_cache_index_and_filter_blocks_with_high_priority(true);table.set_pin_l0_filter_and_index_blocks_in_cache(true);letmutoptions=Options::default();options.set_block_based_table_factory(&table);options.set_write_buffer_size(self.family_buffer);options.set_max_write_buffer_number(2);options.set_max_write_buffer_size_to_maintain(i64::try_from(self.family_buffer).unwrap_or(i64::MAX),);limit_compaction(&mutoptions,self);options}"
+    packed_body("definitions.rs", "fn family_options(") == "{letprofile=table_profile_for(family,self);letmuttable=BlockBasedOptions::default();table.set_block_cache(&self.cache);table.set_cache_index_and_filter_blocks(true);table.set_cache_index_and_filter_blocks_with_high_priority(true);table.set_pin_l0_filter_and_index_blocks_in_cache(true);table.set_block_size(profile.block_size);ifprofile.bloom_filter{table.set_bloom_filter(10.0,false);}letmutoptions=Options::default();options.set_block_based_table_factory(&table);set_codecs(&mutoptions,profile.bottommost,self);options.set_optimize_filters_for_hits(profile.skip_bottom_filters);options.set_level_compaction_dynamic_level_bytes(true);options.set_write_buffer_size(self.family_buffer);options.set_max_write_buffer_number(2);options.set_max_write_buffer_size_to_maintain(i64::try_from(self.family_buffer).unwrap_or(i64::MAX),);limit_compaction(&mutoptions,self);options}"
         // The first definition is the one a build without the test feature compiles.
         && packed_body("definitions.rs", "fn limit_compaction(") == "{}",
-    "a family's options are not the shared cache, pinned level-0 blocks and the sized, explicitly retained write buffers" }
+    "a family's options are not the shared cache, pinned level-0 blocks, the codecs, block size and filter of its profile and the sized, explicitly retained write buffers" }
+    check! { findings,
+    packed_body("definitions.rs", "fn table_profile(") == TABLE_PROFILES.concat()
+        && compact(text("definitions.rs")).contains("constPOINT_BLOCK_BYTES:usize=16*1024;")
+        && compact(text("definitions.rs")).contains("constSCAN_BLOCK_BYTES:usize=4*1024;"),
+    "the families do not take the designed table profiles" }
+    check! { findings,
+    packed_body("definitions.rs", "fn set_designed_codecs(") == "{options.set_compression_type(DBCompressionType::Lz4);options.set_bottommost_compression_type(bottommost);}",
+    "the designed codecs are not set" }
+    let raw = &files
+        .iter()
+        .find(|(n, _)| *n == "definitions.rs")
+        .expect("a source")
+        .1;
+    for (header, product) in SWITCHES {
+        check! { findings,
+        cfg_pair(raw, text("definitions.rs"), header) && packed_body("definitions.rs", header) == product,
+        "`{header}` is not one product definition that changes nothing followed by one test definition" }
+    }
     let write = text("write.rs");
     let session = write
         .find("impl WriteSession for RocksWriteSession")
@@ -1385,6 +1493,10 @@ fn commit_path_guard_rejects_each_mutation() {
     // (file, text to replace, replacement, text the finding must contain)
     let mutations = [
         ("mod.rs", "set_sync(true)", "set_sync(false)", "synced"),
+        ("mod.rs", "#[cfg(any(test, feature = \"fault-injection\"))]\nmod rejection_fixtures;", "mod rejection_fixtures;", "fixtures are not gated"),
+        ("rejection_fixtures.rs", "fn read_fingerprint(path: &Path)", "fn stray(db: &NativeDb) {\n    db.put(b\"k\", b\"v\").unwrap();\n}\n\nfn read_fingerprint(path: &Path)", "beyond their forms"),
+        ("rejection_fixtures.rs", "db.put(key, value)", "db.merge(key, value)", "merge"),
+        ("rejection_fixtures.rs", "db.delete_cf(&meta, engine)", "db.delete_cf_opt(&meta, engine)", "delete_cf_opt"),
         ("mod.rs", "set_sync(true);", "set_sync(true);\n        write_options.set_sync(false);", "synced"),
         ("mod.rs", "transaction_opt(&write_options,", "transaction_opt(&WriteOptions::default(),", "synced"),
         ("mod.rs", "fn native_txn(&self)", "fn other(&self) -> NativeTxn<'_> {\n        self.inner.transaction()\n    }\n    fn native_txn(&self)", "native `transaction`"),
@@ -1412,11 +1524,11 @@ fn commit_path_guard_rejects_each_mutation() {
         ("definitions.rs", "resources)\n        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))?;", "resources)\n        .map(|_| other)\n        .map_err(|error| engine_status(&error, Site::OpenReplay(path)))?;", "fn open_native("),
         ("definitions.rs", "fn limit_compaction(_options: &mut Options, _resources: &StoreResources) {}", "fn limit_compaction(options: &mut Options, _resources: &StoreResources) {\n    options.set_disable_auto_compactions(true);\n}", "a family's options are not"),
         ("definitions.rs", "options.set_track_and_verify_wals_in_manifest(track);", "", "recovery_options is not exactly"),
-        ("definitions.rs", "\"track_and_verify_wals={track}\"", "\"track_and_verify_wals=false\"", "recovery_options is not exactly"),
+        ("definitions.rs", "avoid_flush_during_shutdown=true", "avoid_flush_during_shutdown=false", "recovery_options is not exactly"),
         ("definitions.rs", "fn tracks_logs(_resources: &StoreResources) -> bool {\n    true", "fn tracks_logs(_resources: &StoreResources) -> bool {\n    false", "recovery_options is not exactly"),
         ("mod.rs", "txn.put_cf(&meta, key, value)", "txn.put_cf(&meta, tables::M_COMMIT_SEQ, value)", "the open record does not follow its order"),
         ("mod.rs", ".flush_cf(&meta)", ".cf_handle(\"meta\")", "the open record does not follow its order"),
-        ("mod.rs", "txn.commit()\n            .map_err(|error| engine_status(&error, Site::Commit))?;", "let _ = txn.rollback();", "the open record does not hold exactly one commit"),
+        ("mod.rs", "txn.commit()\n            .map_err(|error| self.latch.engine_status(&error, Site::Commit))?;", "let _ = txn.rollback();", "the open record does not hold exactly one commit"),
         ("definitions.rs", "options.set_atomic_flush(true);", "", "recovery_options is not exactly"),
         ("definitions.rs", "table.set_pin_l0_filter_and_index_blocks_in_cache(true);", "", "a family's options are not"),
         ("definitions.rs", "options.set_max_write_buffer_number(2);", "options.set_max_write_buffer_number(8);", "a family's options are not"),
@@ -1434,23 +1546,48 @@ fn commit_path_guard_rejects_each_mutation() {
         ("owner.rs", "self.engine_memory_from(&|family, property| self.engine_property(family, property))", "self.engine_memory_from(&|_, _| Ok(Some(0)))", "not read from its named property"),
         ("definitions.rs", "NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(resources))\n        .map_err", "NativeDb::open_cf_descriptors(&options, path, column_family_descriptors(&default_resources()))\n        .map_err", "other resources than the ones it was given"),
         ("definitions.rs", "Cache::new_lru_cache(options.cache_size)", "Cache::new_lru_cache(1 << 20)", "not sized from the options"),
-        ("definitions.rs", "ColumnFamilyDescriptor::new(name, resources.family_options())", "ColumnFamilyDescriptor::new(name, Options::default())", "an opener does not build"),
+        ("definitions.rs", "ColumnFamilyDescriptor::new(family_name(family), resources.family_options(family))", "ColumnFamilyDescriptor::new(family_name(family), Options::default())", "an opener does not build"),
+        ("definitions.rs", "resources.family_options(family))", "resources.family_options(None))", "an opener does not build"),
+        ("definitions.rs", "resources.family_options(family))", "resources.family_options(CfId::ALL.into_iter().find(|id| column_family_name(*id) == family_name(family))))", "an opener does not build"),
+        ("definitions.rs", "std::iter::once(None).chain(CfId::ALL.map(Some))", "std::iter::once(None).chain(CfId::ALL.map(|_| None))", "an opener does not build"),
+        ("definitions.rs", "    table_profile(family)\n}\n\n#[cfg", "    table_profile(None)\n}\n\n#[cfg", "is not one product definition"),
+        ("definitions.rs", "    set_designed_codecs(options, bottommost);\n}", "    set_designed_codecs(options, DBCompressionType::None);\n}", "is not one product definition"),
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(", "#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(", "is not one product definition"),
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn table_profile_for(", "fn table_profile_for(", "is not one product definition"),
+        ("definitions.rs", "#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(", "#[cfg(feature = \"fault-injection\")]\nfn set_codecs(", "is not one product definition"),
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(", "fn set_codecs() {}\n\n#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(", "is not one product definition"),
+        ("definitions.rs", "fn table_profile_for(family: Option<CfId>, _resources", "fn table_profile_for() {}\n\n#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn table_profile_for(family: Option<CfId>, _resources", "is not one product definition"),
+        // The two definitions swapped.
+        ("definitions.rs", "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, _resources: &StoreResources) {\n    set_designed_codecs(options, bottommost);\n}\n\n#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, resources: &StoreResources) {\n    match resources.table_settings {\n        TableSettingsForTest::Designed => set_designed_codecs(options, bottommost),\n        TableSettingsForTest::Uncompressed => {\n            options.set_compression_type(DBCompressionType::None);\n            options.set_bottommost_compression_type(DBCompressionType::None);\n        }\n        // The engine's own choice.\n        TableSettingsForTest::Previous => {}\n    }\n}\n\n", "#[cfg(any(test, feature = \"fault-injection\"))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, resources: &StoreResources) {\n    match resources.table_settings {\n        TableSettingsForTest::Designed => set_designed_codecs(options, bottommost),\n        TableSettingsForTest::Uncompressed => {\n            options.set_compression_type(DBCompressionType::None);\n            options.set_bottommost_compression_type(DBCompressionType::None);\n        }\n        // The engine's own choice.\n        TableSettingsForTest::Previous => {}\n    }\n}\n\n#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn set_codecs(options: &mut Options, bottommost: DBCompressionType, _resources: &StoreResources) {\n    set_designed_codecs(options, bottommost);\n}\n\n", "is not one product definition"),
+        ("definitions.rs", "set_codecs(&mut options, profile.bottommost, self);", "", "a family's options are not"),
+        ("definitions.rs", "    options.set_compression_type(DBCompressionType::Lz4);\n    options.set_bottommost_compression_type(bottommost);", "    options.set_bottommost_compression_type(bottommost);", "the designed codecs are not set"),
+        ("definitions.rs", "    options.set_compression_type(DBCompressionType::Lz4);\n    options.set_bottommost_compression_type(bottommost);", "    options.set_compression_type(DBCompressionType::Lz4);", "the designed codecs are not set"),
+        ("definitions.rs", "table.set_bloom_filter(10.0, false);", "", "a family's options are not"),
+        ("definitions.rs", "table.set_bloom_filter(10.0, false);", "table.set_bloom_filter(9.0, false);", "a family's options are not"),
+        ("definitions.rs", "table.set_block_size(profile.block_size);", "table.set_block_size(SCAN_BLOCK_BYTES);", "a family's options are not"),
+        ("definitions.rs", "options.set_optimize_filters_for_hits(profile.skip_bottom_filters);", "", "a family's options are not"),
+        ("definitions.rs", "options.set_level_compaction_dynamic_level_bytes(true);", "", "a family's options are not"),
+        ("definitions.rs", "Some(CfId::Nodes | CfId::Edges) => TableProfile {\n            bottommost: DBCompressionType::Zstd", "Some(CfId::Nodes | CfId::Edges) => TableProfile {\n            bottommost: DBCompressionType::Lz4", "designed table profiles"),
+        ("definitions.rs", "Some(CfId::PropIndex | CfId::StatIndexValueCount)", "Some(CfId::PropIndex | CfId::Degree)", "designed table profiles"),
+        ("definitions.rs", "bloom_filter: false,\n            skip_bottom_filters: false,\n        },\n        Some(CfId::PropIndex | CfId::StatIndexValueCount)", "bloom_filter: true,\n            skip_bottom_filters: false,\n        },\n        Some(CfId::PropIndex | CfId::StatIndexValueCount)", "designed table profiles"),
+        ("definitions.rs", "const POINT_BLOCK_BYTES: usize = 16 * 1024;", "const POINT_BLOCK_BYTES: usize = 4 * 1024;", "designed table profiles"),
+        ("definitions.rs", "const SCAN_BLOCK_BYTES: usize = 4 * 1024;", "const SCAN_BLOCK_BYTES: usize = 16 * 1024;", "designed table profiles"),
         ("owner.rs", "create_reserved(path, options.wal_flush_trigger_bytes, &resources)", "create_reserved(path, options.wal_flush_trigger_bytes, &definitions::default_resources())", "an opener does not build"),
         ("owner.rs", "Ok(Self::from_native(inner, resources))\n    }\n}\n\n#[cfg(test)]", "Ok(Self::from_native(inner, definitions::default_resources()))\n    }\n}\n\n#[cfg(test)]", "an opener does not build"),
         ("definitions.rs", "options.set_max_total_wal_size(wal_flush_trigger_bytes);", "options.set_max_total_wal_size(0);", "recovery_options is not exactly"),
         ("mod.rs", "set_sync(true);", "set_sync(true);\n        write_options = WriteOptions::new();", "synced"),
         ("definitions.rs", "options.set_error_if_exists(true);", "options.set_error_if_exists(true);\n    options = Options::default();", "fn create_native("),
-        ("write.rs", "current\n            .checked_add(1)", "current\n            .checked_sub(1)", "checked_add(1)"),
+        ("write.rs", "current.checked_add(1)", "current.checked_sub(1)", "checked_add(1)"),
         ("write.rs", "tables::M_COMMIT_SEQ, true)", "tables::M_COMMIT_SEQ, false)", "tracked read order"),
         (
             "write.rs",
-            "self.owner.before_commit(&self.txn)?;\n        // Every error of the engine's own commit leaves the outcome unknown: one status covers both\n        // the validation, which writes nothing, and the write after it.\n        self.txn.commit().map_err(|error| CommitError {\n            error: engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;",
-            "self.txn.commit().map_err(|error| CommitError {\n            error: engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;\n        self.owner.before_commit(&self.txn)?;",
+            "self.owner.before_commit(&self.txn)?;\n        // Every error of the engine's own commit leaves the outcome unknown: one status covers both\n        // the validation, which writes nothing, and the write after it.\n        self.txn.commit().map_err(|error| CommitError {\n            error: latch.engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;",
+            "self.txn.commit().map_err(|error| CommitError {\n            error: latch.engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;\n        self.owner.before_commit(&self.txn)?;",
             "tracked read order",
         ),
         (
             "write.rs",
-            "self.txn.commit().map_err(|error| CommitError {\n            error: engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;",
+            "self.txn.commit().map_err(|error| CommitError {\n            error: latch.engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;",
             "loop {\n            if self.txn.commit().is_ok() {\n                break;\n            }\n        }",
             "write session commit contains a looping construct",
         ),
@@ -1492,14 +1629,14 @@ fn commit_path_guard_rejects_each_mutation() {
         ),
         (
             "mod.rs",
-            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
-            "self.owner.before_commit(&self.txn)?;\n        let txn = &self.txn;\n        let _ = txn.commit();\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))",
+            "self.owner.before_commit(&self.txn)?;\n        let txn = &self.txn;\n        let _ = txn.commit();\n        self.txn\n            .commit()\n            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))",
             "the adapter holds a native commit beyond the two boundaries, the planting helper and the open record",
         ),
         (
             "mod.rs",
-            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
-            "self.owner.before_commit(&self.txn)?;\n        let txn = self.owner.native_txn();\n        txn.commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))",
+            "self.owner.before_commit(&self.txn)?;\n        let txn = self.owner.native_txn();\n        txn.commit()\n            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))",
             "the adapter holds a native commit beyond the two boundaries, the planting helper and the open record",
         ),
         (
@@ -1516,8 +1653,8 @@ fn commit_path_guard_rejects_each_mutation() {
         ),
         (
             "mod.rs",
-            "self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
-            "let run = || {\n            self.txn.commit()\n        };\n        run().map_err(|error| engine_status(&error, Site::InitCommit))",
+            "self.txn\n            .commit()\n            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))",
+            "let run = || {\n            self.txn.commit()\n        };\n        run().map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))",
             "initialization commit does not commit `self.txn` as a direct statement",
         ),
         (
@@ -1528,14 +1665,14 @@ fn commit_path_guard_rejects_each_mutation() {
         ),
         (
             "mod.rs",
-            "self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "self.txn\n            .commit()\n            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))",
             "loop {\n            if self.txn.commit().is_ok() {\n                break Ok(());\n            }\n        }",
             "initialization commit contains a looping construct",
         ),
         (
             "mod.rs",
-            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
-            "self.owner.before_commit(&self.txn)?;\n        let _ = self.txn.commit();\n        self.txn\n            .commit()\n            .map_err(|error| engine_status(&error, Site::InitCommit))",
+            "self.owner.before_commit(&self.txn)?;\n        self.txn\n            .commit()\n            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))",
+            "self.owner.before_commit(&self.txn)?;\n        let _ = self.txn.commit();\n        self.txn\n            .commit()\n            .map_err(|error| self.owner.latch.engine_status(&error, Site::InitCommit))",
             "initialization commit does not hold exactly one native commit",
         ),
     ];
@@ -1604,4 +1741,173 @@ fn after_bytes() { let b = br#"{ " }"#; self.owner.write_opt(); }
 #[should_panic(expected = "unsupported structure")]
 fn production_text_refuses_a_test_only_field_it_cannot_delimit() {
     production("struct A {\n    #[cfg(test)]\n    map: HashMap<u8,\n        u8>,\n}\n");
+}
+
+/// The only functions that may classify an engine status without recording it on a latch: they
+/// run where no open store is kept. Each entry is the file, the function and how many uses it has.
+const UNRECORDED_STATUSES: [(&str, &str, usize); 5] = [
+    ("definitions.rs", "fn create_reserved_around(", 1),
+    ("definitions.rs", "fn open_native(", 2),
+    ("lifecycle.rs", "fn validate_copy_source(", 1),
+    ("lifecycle.rs", "fn destroy_complete_store(", 2),
+    ("owner.rs", "fn open_with_walk(", 2),
+];
+
+/// The only functions that may turn an error into `StorageError::Io` by hand. None of these errors
+/// is one the latch records: the planting seam and the refused-store fixtures (`mutate_closed_store`,
+/// `with_closed_store` and `read_fingerprint`) work on a closed store, and the others are the file
+/// system's.
+const HAND_CONVERSIONS: [(&str, &str, usize); 7] = [
+    ("definitions.rs", "fn create_reserved_around(", 1),
+    ("fault.rs", "fn perform_create_step(", 1),
+    ("maintenance.rs", "fn disk_headroom(", 1),
+    ("mod.rs", "fn plant_row_for_test(", 2),
+    ("rejection_fixtures.rs", "fn mutate_closed_store(", 1),
+    ("rejection_fixtures.rs", "fn with_closed_store<", 1),
+    ("rejection_fixtures.rs", "fn read_fingerprint(", 2),
+];
+
+/// How often `text` builds `StorageError::Io` straight from an error, which would skip the latch:
+/// from its `to_string`, or in the closure of a `map_err`.
+fn hand_conversions(text: &str) -> usize {
+    let text = compact(text);
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices("Io(")
+        .filter(|(at, name)| {
+            let inside = text[at + name.len()..].trim_start_matches(part);
+            let closure = text[..*at]
+                .strip_suffix("|StorageError::")
+                .is_some_and(|head| head.trim_end_matches(part).ends_with("map_err(|"));
+            inside.starts_with(".to_string())") || closure
+        })
+        .count()
+}
+
+/// `source` without its `use` declarations.
+fn without_imports(source: &str) -> String {
+    let (mut out, mut importing) = (String::new(), false);
+    for line in source.lines() {
+        let head = line.trim_start();
+        importing |= head.starts_with("use ")
+            || (head.starts_with("pub") && head.split_whitespace().nth(1) == Some("use"));
+        if importing {
+            importing = !line.contains(';');
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// How often `text` names a classifier other than through a latch or in its own definition. A
+/// call, a path and a function passed as a value all count.
+fn unrecorded_statuses(text: &str) -> usize {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    ["engine_status", "classify"]
+        .iter()
+        .flat_map(|name| text.match_indices(name))
+        .filter(|(at, name)| {
+            let (before, after) = (&text[..*at], &text[at + name.len()..]);
+            if before.ends_with(part) || after.starts_with(part) {
+                return false;
+            }
+            let head =
+                compact(&before[before.floor_char_boundary(before.len().saturating_sub(64))..]);
+            !(head.ends_with("latch.") || head.ends_with("latch().") || head.ends_with("fn"))
+        })
+        .count()
+}
+
+fn unrecorded_status_findings(files: &[(&str, String)]) -> Vec<String> {
+    let mut findings = Vec::new();
+    for (file, source) in files.iter().filter(|(file, _)| *file != "status.rs") {
+        let text = without_imports(&production(source));
+        let mut allowed = 0;
+        for (_, header, uses) in UNRECORDED_STATUSES.iter().filter(|a| a.0 == *file) {
+            let found = body(&text, header).map_or(0, unrecorded_statuses);
+            check! { findings, found == *uses,
+            "{file}: `{header}` classifies {found} statuses without a latch, not {uses}" }
+            allowed += uses;
+        }
+        let found = unrecorded_statuses(&text);
+        check! { findings, found == allowed,
+        "{file}: {found} statuses are classified without a latch, {allowed} are allowed" }
+
+        let mut allowed = 0;
+        for (_, header, uses) in HAND_CONVERSIONS.iter().filter(|a| a.0 == *file) {
+            let found = body(&text, header).map_or(0, hand_conversions);
+            check! { findings, found == *uses,
+            "{file}: `{header}` converts {found} errors by hand, not {uses}" }
+            allowed += uses;
+        }
+        let found = hand_conversions(&text);
+        check! { findings, found == allowed,
+        "{file}: {found} errors are converted by hand, {allowed} are allowed" }
+    }
+    findings
+}
+
+#[test]
+fn an_engine_status_is_recorded_wherever_a_store_is_open() {
+    assert_eq!(
+        unrecorded_status_findings(&adapter_sources()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn the_latch_guard_rejects_each_mutation() {
+    let mutations = [
+        (
+            "shutdown.rs",
+            "self.latch.engine_status(&error, Site::LogSync)",
+            "engine_status(&error, Site::LogSync)",
+        ),
+        (
+            "shutdown.rs",
+            "self.latch.engine_status(&error, Site::LogSync)",
+            "status::engine_status(&error, Site::LogSync)",
+        ),
+        (
+            "shutdown.rs",
+            "latch.classify(&other, message, Site::CloseWait)",
+            "classify(&other, message, Site::CloseWait)",
+        ),
+        (
+            "write.rs",
+            "latch.engine_status(&error, Site::Commit)",
+            "Some(error).map(engine_status).unwrap()",
+        ),
+        (
+            "shutdown.rs",
+            "self.latch.engine_status(&error, Site::LogSync)",
+            "StorageError::Io(error.to_string())",
+        ),
+        (
+            "read.rs",
+            "latch.engine_status(&error, Site::Read))?\n        .map(RocksValueGuard)",
+            "StorageError::Io(format!(\"{error}\")))?\n        .map(RocksValueGuard)",
+        ),
+        (
+            "definitions.rs",
+            "engine_status(&error, Site::Create(path))",
+            "StorageError::Io(error.to_string())",
+        ),
+    ];
+    for (file, from, to) in mutations {
+        let mut files = adapter_sources();
+        let (_, source) = files.iter_mut().find(|(name, _)| *name == file).unwrap();
+        assert_eq!(
+            source.matches(from).count(),
+            1,
+            "{file}: `{from}` is not unique"
+        );
+        *source = source.replace(from, to);
+        let findings = unrecorded_status_findings(&files);
+        assert!(
+            findings.iter().any(|finding| finding.starts_with(file)),
+            "{file}: `{to}` was not caught: {findings:#?}"
+        );
+    }
 }

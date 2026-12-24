@@ -128,7 +128,7 @@ fn stress_index_backfill_throughput() {
          build graph      = {:.2}s\n\
          backfill→Online  = {:.2}s -> {:.0} nodes indexed/sec\n\
          entries          = {entries} (== N) | distinct values = {distinct} (== N, all unique)\n\
-         index footprint  = {:.1} MiB -> {:.1} bytes/entry (k_gen 8 + OrderKey + NodeId 8)",
+         index footprint  = {:.1} MiB -> {:.1} bytes/entry (k_gen 8 + OrderKey + NodeId 8, and value counts)",
         build.as_secs_f64(),
         backfill.as_secs_f64(),
         nodes as f64 / backfill.as_secs_f64(),

@@ -67,6 +67,7 @@ fn recorded(path: &Path, key: &str) -> String {
 fn assert_applied(path: &Path, trigger: u64) {
     assert_eq!(recorded(path, "wal_recovery_mode"), "kAbsoluteConsistency");
     assert_eq!(recorded(path, "atomic_flush"), "true");
+    assert_eq!(recorded(path, "avoid_flush_during_shutdown"), "true");
     assert_eq!(recorded(path, "max_total_wal_size"), trigger.to_string());
 }
 

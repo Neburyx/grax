@@ -1,5 +1,6 @@
-//! A cleanup's same-value check: where it starts, how often it runs, and what it leaves in the
-//! statistics. Every segment here commits, and expected values come from the rows each test wrote.
+//! A cleanup over values with several entries: what its scans open and step over, and what it leaves
+//! in the statistics. Every segment here commits, and expected values come from the rows each test
+//! wrote.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -335,7 +336,7 @@ fn the_skipped_deletion_counter_sees_the_entries_a_cleanup_walk_steps_over() {
 }
 
 #[test]
-fn each_segment_of_one_shared_value_checks_once_from_the_last_removed_key() {
+fn each_segment_of_one_shared_value_only_walks_the_list() {
     const ENTRIES: u64 = 650;
     const SIZE: u64 = 64;
     let c = cleaning("one-value", &runs(&[(7, ENTRIES)]));
@@ -345,13 +346,11 @@ fn each_segment_of_one_shared_value_checks_once_from_the_last_removed_key() {
         let segment = c.segment(SIZE, None);
         let end = ENTRIES.min(before + SIZE);
         assert_eq!(segment.removed(), c.keys(before as usize..end as usize));
-        // The list is counted and then collected from the prefix; the value has one run, so one
-        // check follows.
+        // The list is counted and then collected from the prefix, and no removal searches.
         let walk = (CfId::PropIndex, Start::Included(prefix.clone()));
-        let check = Start::Excluded(c.entries[end as usize - 1].1.clone());
         assert_eq!(
             segment.opened(),
-            vec![walk.clone(), walk, (CfId::PropIndex, check)],
+            vec![walk.clone(), walk],
             "after {before} removals"
         );
         assert!(
@@ -491,17 +490,61 @@ fn assert_first_segment(c: &Cleaning, limits: WriteLimits, keep: usize, ended: u
     let segment = c.segment(512, Some(limits));
     assert_eq!(segment.outcome, SegmentOutcome::Progressed);
     assert_eq!(segment.removed(), c.keys(0..keep), "{limits:?}");
-    // A removal writes the entry and the entry count; a value's last also the distinct count; the
-    // segment then writes the catalog and job rows.
-    let mutations = 2 * keep as u64 + ended + 2;
+    // A removal writes the entry, its value's count (as long) and the entry count; a value's last
+    // also the distinct count; the segment then writes the catalog and job rows.
+    let mutations = 3 * keep as u64 + ended + 2;
     let bytes = c.entries[..keep]
         .iter()
-        .map(|e| e.1.len() as u64 + 8)
+        .map(|e| 2 * e.1.len() as u64 + 8)
         .sum::<u64>()
         + 8 * ended
         + progress_rows(c, &segment.record, keep);
     assert_eq!(segment.accounted, (mutations, bytes), "{limits:?}");
     c.assert_left(keep);
+}
+
+/// Sets the count of `value` to one, whatever the number of its entries.
+fn count_one(c: &Cleaning, value: i64) {
+    let w = c
+        .db()
+        .begin_maintenance_write_maybe_controlled(None)
+        .unwrap();
+    let mut tables = w.session().mutation_batch().unwrap();
+    let key = k_value_count(c.index.get(), c.generation.get(), &int(value));
+    tables
+        .blind_put(
+            CfId::StatIndexValueCount,
+            LogicalValue::Bytes(&key),
+            LogicalValue::U64(1),
+        )
+        .unwrap();
+    drop(tables);
+    w.commit().unwrap();
+}
+
+#[test]
+fn a_count_lower_than_its_entries_leaves_cleanup_inside_its_price() {
+    let rows = runs(&[(1, 1), (2, 1), (3, 1), (4, 3), (5, 3)]);
+    let limits = WriteLimits {
+        max_write_mutations: 17,
+        ..WriteLimits::default()
+    };
+    // The first entry of the value with the low count ends the segment: by the write cap, with the
+    // next entry listed and cut off, and by the batch size, with the next entry only looked at.
+    for by_size in [false, true] {
+        let c = cleaning(&format!("low-count-{by_size}"), &rows);
+        count_one(&c, 4);
+        if by_size {
+            let segment = c.segment(4, None);
+            assert_eq!(segment.removed(), c.keys(0..4));
+            c.assert_left(4);
+        } else {
+            assert_first_segment(&c, limits, 4, 3);
+        }
+        let finished = (0..MAX_SEGMENTS)
+            .any(|_| c.segment(512, Some(limits)).outcome == SegmentOutcome::Completed);
+        assert!(finished, "{by_size}");
+    }
 }
 
 #[test]
@@ -510,25 +553,31 @@ fn a_segment_accounts_the_distinct_count_once_per_finished_value() {
         max_write_mutations,
         ..WriteLimits::default()
     };
-    // Twelve mutations hold two single values and two entries of the next one exactly.
-    for (cap, keep) in [(12, 4), (11, 3)] {
+    // The list is scanned for no more entries than the cap can pay at their least, and a last key
+    // whose successor was not listed is priced as ending its value. Seventeen mutations hold three
+    // single values and one entry of the next exactly, with one more entry listed to show that.
+    for (cap, keep) in [(17, 4), (16, 3)] {
         let c = cleaning(
             &format!("inside-{cap}"),
-            &runs(&[(1, 1), (2, 1), (3, 3), (4, 3)]),
+            &runs(&[(1, 1), (2, 1), (3, 1), (4, 3), (5, 3)]),
         );
-        assert_first_segment(&c, capped(cap), keep, 2);
+        assert_first_segment(&c, capped(cap), keep, 3);
     }
-    // Twelve mutations hold two pairs exactly; one fewer stops inside the second pair.
-    let pairs = runs(&[(1, 2), (2, 2), (3, 2)]);
-    for (cap, keep, ended) in [(12, 4, 2), (11, 3, 1)] {
-        let c = cleaning(&format!("at-end-{cap}"), &pairs);
+    // Seventeen mutations hold two single values and a pair exactly; one fewer stops inside it.
+    let ending = runs(&[(1, 1), (2, 1), (3, 2), (4, 2)]);
+    for (cap, keep, ended) in [(17, 4, 3), (16, 3, 2)] {
+        let c = cleaning(&format!("at-end-{cap}"), &ending);
         assert_first_segment(&c, capped(cap), keep, ended);
     }
-    // The same two pairs against the byte cap, which is checked against the reserve for the rows.
+    // Two pairs against the byte cap, which is checked against the reserve for the rows.
+    let pairs = runs(&[(1, 2), (2, 2), (3, 2)]);
     for (below, keep, ended) in [(0, 4, 2), (1, 3, 1)] {
         let c = cleaning(&format!("bytes-{below}"), &pairs);
         let reserve = reserves_of(c.db(), c.f.job, true)[0].1;
-        let four: u64 = c.entries[..4].iter().map(|e| e.1.len() as u64 + 8).sum();
+        let four: u64 = c.entries[..4]
+            .iter()
+            .map(|e| 2 * e.1.len() as u64 + 8)
+            .sum();
         let limits = WriteLimits {
             max_write_bytes: reserve + four + 2 * 8 - below,
             ..WriteLimits::default()

@@ -23,9 +23,16 @@
 //! the scheduler's shared state (the post-commit wake target), so there is no `Arc` cycle: the
 //! scheduler strongly owns the storage handle and its worker; the core does not own the scheduler.
 
+pub(crate) mod gate;
+mod observation;
+
+pub use observation::SchedulerObservation;
+
 use crate::db::{is_job_error, SegmentOutcome, Skipped, Start};
 use crate::{Database, Generation, IndexId, IndexJobId, StorageError};
+use gate::{Entry, SchedulerGate};
 use grax_core::{CancellationToken, ErrorCode, MemoryOwner, Reservation};
+use observation::FailureStreak;
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -175,18 +182,20 @@ impl WakeSignal {
 /// `Weak`) the database core's post-commit wake hook. Bounded and small regardless of database size.
 pub(crate) struct SchedulerShared {
     stop: AtomicBool,
-    /// Runtime-neutral shutdown token bridged to `stop` (Slice 03): `begin_shutdown` cancels it so a
-    /// maintenance acquisition still *queued* for the write lane is dropped promptly (typed
-    /// `Cancelled`) instead of blocking behind a foreground writer. A transaction already
-    /// acquired is unaffected: a commit once begun is not interrupted, and its result is never
-    /// reinterpreted as a cancellation or an expiry. A failure before the engine's commit changed
-    /// nothing; an error from that commit leaves the outcome unknown. Fresh per spawn (each
-    /// `SchedulerShared::new`), so a later reopen starts with an un-cancelled token.
-    shutdown: CancellationToken,
+    /// This scheduler's process-unique identity, which tells its tick apart at the gate.
+    id: u64,
+    /// The token of the tick in hand (the last one, between ticks), new for every tick. A pause of
+    /// the database's scheduler and `begin_shutdown` cancel it, so a maintenance acquisition still
+    /// *queued* for the write lane is dropped promptly (typed `Cancelled`) instead of blocking
+    /// behind a foreground writer. A transaction already acquired is unaffected: a commit once
+    /// begun is not interrupted, and its result is never reinterpreted as a cancellation or an
+    /// expiry. A failure before the engine's commit changed nothing; an error from that commit
+    /// leaves the outcome unknown.
+    current: Mutex<CancellationToken>,
     wake: WakeSignal,
     /// [`SchedulerState`] rank; advanced monotonically by `begin_shutdown`/`join`.
     state: AtomicU8,
-    consecutive_failures: AtomicU64,
+    consecutive_failures: FailureStreak,
     /// Incremented each time the worker enters its *idle* wait (nothing due) — lets a test observe
     /// "the worker is parked" deterministically without a sleep.
     idle_waits: AtomicU64,
@@ -198,6 +207,15 @@ pub(crate) struct SchedulerShared {
     completed_post_commit_wake: AtomicU64,
     /// Incremented just before each `run_index_job_segment` call — a progress/liveness counter.
     segments_started: AtomicU64,
+    /// Times the worker has found the scheduler paused and gone to wait.
+    parks: AtomicU64,
+    /// Ticks a pause cut short, which count neither as failed nor as succeeded.
+    interrupted_ticks: AtomicU64,
+    /// Times the end of a pause has woken the worker.
+    resume_wakes: AtomicU64,
+    /// Run once by the worker between being turned away and waiting.
+    #[cfg(any(test, feature = "fault-injection"))]
+    park_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// What the ticks have left undone; see [`IndexScheduler::failures`]. Held for one record or
     /// copy, never across a database call.
     failures: Mutex<FailureLog>,
@@ -210,17 +228,48 @@ impl SchedulerShared {
     fn new() -> Self {
         SchedulerShared {
             stop: AtomicBool::new(false),
-            shutdown: CancellationToken::new(),
+            id: NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed),
+            current: Mutex::default(),
             wake: WakeSignal::new(),
             state: AtomicU8::new(SchedulerState::Running.rank()),
-            consecutive_failures: AtomicU64::new(0),
+            consecutive_failures: FailureStreak::default(),
             idle_waits: AtomicU64::new(0),
             notified_post_commit_wake: AtomicU64::new(0),
             completed_post_commit_wake: AtomicU64::new(0),
             segments_started: AtomicU64::new(0),
+            parks: AtomicU64::new(0),
+            interrupted_ticks: AtomicU64::new(0),
+            resume_wakes: AtomicU64::new(0),
+            #[cfg(any(test, feature = "fault-injection"))]
+            park_hook: Mutex::default(),
             failures: Mutex::default(),
             panic_next_tick: AtomicBool::new(false),
         }
+    }
+
+    fn token(&self) -> CancellationToken {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether the tick in hand is to start nothing further: a stop, or a pause.
+    fn interrupted(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.token().is_cancelled()
+    }
+
+    fn request_stop(&self, gate: &SchedulerGate) {
+        // Set before the gate is looked at, so a tick entering now sees it or is cancelled.
+        self.stop.store(true, Ordering::Release);
+        gate.interrupt(self.id);
+        self.wake.notify();
+    }
+
+    /// Ends the worker's wait, when the database's last pause ends and owes it a wake.
+    pub(crate) fn resume(&self) {
+        self.resume_wakes.fetch_add(1, Ordering::AcqRel);
+        self.wake.notify();
     }
 
     fn failure_log(&self) -> MutexGuard<'_, FailureLog> {
@@ -265,6 +314,10 @@ impl SchedulerShared {
 /// Symbolic: the scheduler's own live state is small and bounded regardless of database size, but it
 /// is still governed, not exempt from the ceiling.
 const SCHEDULER_RESERVATION_BYTES: usize = 4096;
+
+/// How long a paused worker waits before it asks again. A resume wakes it, so this is long: a lost
+/// wake would show as a scheduler that stays stopped.
+const PARKED: Duration = Duration::from_secs(3600);
 
 /// Process-wide scheduler identity source (test observability: distinguish one worker from another,
 /// e.g. before vs. after a reopen). Never reused within a process run.
@@ -336,7 +389,6 @@ impl IndexScheduler {
             // Step 4: spawn the worker. An `ExitGuard` records the terminal state as the worker
             // returns or unwinds, so `state()` is accurate independently of `join()` (a crashed
             // worker reports `Panicked`, not `Running`, without anyone joining it first).
-            let id = NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed);
             let thread_db = db.clone();
             let thread_shared = shared.clone();
             let handle = std::thread::Builder::new()
@@ -352,7 +404,7 @@ impl IndexScheduler {
                 .map_err(|e| StorageError::Io(format!("spawning index scheduler thread: {e}")))?;
 
             Ok(IndexScheduler {
-                id,
+                id: shared.id,
                 db: db.clone(),
                 shared: shared.clone(),
                 handle: Mutex::new(Some(handle)),
@@ -399,6 +451,34 @@ impl IndexScheduler {
         self.shared.segments_started.load(Ordering::Acquire)
     }
 
+    /// Times the worker has found the scheduler paused and gone to wait.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn parks(&self) -> u64 {
+        self.shared.parks.load(Ordering::Acquire)
+    }
+
+    /// Times the end of a pause has woken the worker.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn resume_wakes(&self) -> u64 {
+        self.shared.resume_wakes.load(Ordering::Acquire)
+    }
+
+    /// Runs `hook` once, on the worker, the next time it is turned away and before it waits.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn on_next_park_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.shared.park_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Ticks a pause has cut short.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn interrupted_ticks(&self) -> u64 {
+        self.shared.interrupted_ticks.load(Ordering::Acquire)
+    }
+
     /// Nudge the scheduler to re-scan the catalog now. Thread-safe, non-blocking, coalescing, and
     /// harmless after shutdown.
     pub fn wake(&self) {
@@ -425,12 +505,10 @@ impl IndexScheduler {
     /// Request shutdown: thread-safe, non-blocking, idempotent. Sets the stop flag, advances state to
     /// `ShutdownRequested`, and wakes any idle/backoff wait immediately so no further step starts.
     pub fn begin_shutdown(&self) {
-        self.shared.stop.store(true, Ordering::Release);
-        // Cancel the shutdown token so a maintenance acquisition currently *queued* for the write lane
-        // is dropped promptly (Slice 03), rather than waiting out a foreground writer ahead of it.
-        self.shared.shutdown.cancel();
         self.shared.advance_state(SchedulerState::ShutdownRequested);
-        self.shared.wake.notify();
+        // Cancels this scheduler's tick, so a maintenance acquisition currently *queued* for the
+        // write lane is dropped promptly rather than waiting out a foreground writer ahead of it.
+        self.shared.request_stop(self.db.scheduler_gate());
     }
 
     /// Join the worker — a **true barrier**: every caller waits for the same terminal result.
@@ -480,6 +558,12 @@ impl IndexScheduler {
     /// once, however much else it did.
     pub fn consecutive_failures(&self) -> u64 {
         self.shared.consecutive_failures.load(Ordering::Acquire)
+    }
+
+    /// [`IndexScheduler::consecutive_failures`] together with whether the back-off has reached
+    /// its ceiling, so that a caller never pairs values of two ticks.
+    pub fn observation(&self) -> SchedulerObservation {
+        self.shared.consecutive_failures.observe()
     }
 
     /// `CREATE INDEX` through the storage handle (which itself wakes this scheduler post-commit).
@@ -737,26 +821,28 @@ fn is_resource_refusal(error: &StorageError) -> bool {
 /// One full sweep over currently-due work: reclaim bare `Failed` generations, then drive every
 /// `Building`/`Dropping` job to completion (or to `NoOp`) in catalog order, starting at `position`
 /// and wrapping round to it. `run_index_job_segment` reacquires `WriteGate` fresh for every single
-/// segment, so a foreground writer gets a fair FIFO turn between every step. Checks `stop` before
-/// every segment and every discovery step (not just once per tick), and every wait for the lane
-/// takes the shutdown token, so shutdown prevents any later acquisition. What is already under way
+/// segment, so a foreground writer gets a fair FIFO turn between every step. Checks for a stop or a
+/// pause before every segment and every discovery step (not just once per tick), and every wait for
+/// the lane takes the tick's token, so neither allows any later acquisition. What is already under way
 /// can still finish: an admitted transaction (an index segment, or one chunk of reclamation or of
 /// history pruning) commits, rolls back or fails, and a read outside the lane, such as the scan that
 /// lists what reclamation will retire or pruning will delete, runs to its end.
 /// A resource refusal of any step is noted and the sweep carries on with the rest, as it does past a
 /// segment that failed on its own job's data ([`is_job_error`]), a catalog row or job record that
 /// cannot be read and a generation whose own records cannot be, which are left as they are; any
-/// other error ends it.
+/// other error ends it. That includes a refusal of writes ([`StorageError::WriteRefused`]),
+/// whatever its cause, so a store that no longer takes writes records no job error.
 /// `position` is where the next sweep must begin: the start
 /// of the batch being consumed, then the key after the last one examined; a sweep that ends early
 /// leaves it at the first job it did not finish, and a complete one resets it.
 ///
 /// A `Failed` generation whose reclamation does not fit the write limits by itself makes each tick
-/// that gets as far as it, and that no other failure or shutdown ends, a refused one, for as long
-/// as it is `Failed` and its job record is present: the failure count grows, the base wait doubles
-/// up to its ceiling (the jitter added to each wait can make it a quarter longer), and neither the
-/// idle count nor the completed wake is published. The sweep still drives the other jobs unless a
-/// failure that ends the tick or a shutdown stops it, and a new wake still cuts the wait short.
+/// that gets as far as it, and that no other failure, pause or shutdown ends, a refused one, for as
+/// long as it is `Failed` and its job record is present: the failure count grows, the base wait
+/// doubles up to its ceiling (the jitter added to each wait can make it a quarter longer), and
+/// neither the idle count nor the completed wake is published. The sweep still drives the other
+/// jobs unless a failure that ends the tick, a pause or a shutdown stops it, and a new wake still
+/// cuts the wait short.
 ///
 /// What is left undone is recorded in `shared.failures`.
 fn run_tick(
@@ -785,13 +871,32 @@ fn run_tick(
         };
         shared.failure_log().record(subject, error.code());
     };
-    let mut result = sweep(db, shared, batch_size, position, &pass_over);
+    let mut report = TickReport {
+        progressed: false,
+        unfinished: false,
+        complete: false,
+        swept: false,
+    };
+    let swept = sweep(db, shared, batch_size, position, &pass_over, &mut report);
+    let mut result = match swept {
+        Ok(()) => Ok(report),
+        // A wait a pause cancelled: the tick ends where it is, and what it had already left undone
+        // stays. Under a stop it stays the error.
+        Err(StorageError::Cancelled)
+            if shared.token().is_cancelled() && !shared.stop.load(Ordering::Acquire) =>
+        {
+            report.complete = false;
+            report.swept = false;
+            Ok(report)
+        }
+        Err(e) => Err(e),
+    };
     if let Ok(report) = &mut result {
         report.unfinished |= skipped.get();
         report.complete &= !history_held.get();
     }
     let complete = matches!(&result, Ok(report) if report.complete);
-    // Only the shutdown token cancels a tick's waits, and that is no failure of the tick. A failure
+    // Only the tick's token cancels a tick's waits, and that is no failure of the tick. A failure
     // of work admitted before the request still is.
     let ended_by = match &result {
         Err(StorageError::Cancelled) | Ok(_) => None,
@@ -807,19 +912,14 @@ fn sweep(
     batch_size: u64,
     position: &mut Option<Start>,
     skip: &dyn Fn(Skipped<'_>, &StorageError),
-) -> Result<TickReport, StorageError> {
-    // Every maintenance acquisition passes the shutdown token (Slice 03), so one still queued for the
-    // write lane when shutdown is requested is cancelled promptly rather than blocking behind a
+    report: &mut TickReport,
+) -> Result<(), StorageError> {
+    // Every maintenance acquisition passes the tick's token, so one still queued for the write lane
+    // when a stop or a pause is asked for is cancelled promptly rather than blocking behind a
     // foreground writer. The token does not reach a transaction already acquired, which commits, rolls
     // back or fails as it would have; reclamation and pruning ask for the lane, with this token, once
     // per chunk.
-    let cancel = &shared.shutdown;
-    let mut report = TickReport {
-        progressed: false,
-        unfinished: false,
-        complete: false,
-        swept: false,
-    };
+    let cancel = &shared.token();
     // Set by a refusal that leaves a whole operation short, which no job's own entry stands for.
     let mut operation_refused = false;
     // Reclaimed ids are consumed on their own, ahead of the catalog walk, and released with their
@@ -829,7 +929,7 @@ fn sweep(
     let reclaimed = match db.reclaim_failed_generations_controlled(cancel, Some(skip)) {
         Ok(ids) => ids,
         Err(e) if is_resource_refusal(&e) => {
-            shared.left_undone(FailureSubject::Reclamation, &e, &mut report);
+            shared.left_undone(FailureSubject::Reclamation, &e, report);
             operation_refused = true;
             None
         }
@@ -842,11 +942,11 @@ fn sweep(
         reclaimed.as_ref().map_or(&[], |ids| &ids.items),
         false,
         &mut 0,
-        &mut report,
+        report,
     )?;
     drop(reclaimed);
     if drove == Drove::Stopped {
-        return Ok(report);
+        return Ok(());
     }
     // A batch is held while its jobs run, so it can itself be what starves a step beside it. A refused
     // attempt is always recorded; the batch is then retried smaller from the same place. Capacity only
@@ -862,14 +962,14 @@ fn sweep(
         loop {
             *position = cursor;
             db.between_batches();
-            if shared.stop.load(Ordering::Acquire) {
-                return Ok(report);
+            if shared.interrupted() {
+                return Ok(());
             }
             let mut resume = None;
             let batch = match db.due_job_batch(cursor, until, capacity, &mut resume, Some(skip)) {
                 Ok(batch) => batch,
                 Err(e) if is_resource_refusal(&e) => {
-                    shared.left_undone(FailureSubject::Discovery, &e, &mut report);
+                    shared.left_undone(FailureSubject::Discovery, &e, report);
                     operation_refused = true;
                     if capacity > 1 {
                         capacity /= 2;
@@ -887,20 +987,12 @@ fn sweep(
                 Err(e) => return Err(e),
             };
             let mut at = 0;
-            let drove = drive_jobs(
-                db,
-                shared,
-                batch_size,
-                &batch.jobs,
-                true,
-                &mut at,
-                &mut report,
-            );
+            let drove = drive_jobs(db, shared, batch_size, &batch.jobs, true, &mut at, report);
             let held = batch.jobs.len();
             let first_unattempted = batch.jobs.get(at).copied();
             // The list is freed, then its reservation is released, before the next batch is built.
             drop(batch);
-            // Early exit (stop, or an error such as a cancelled wait): resume at the job in hand.
+            // Early exit (stop or pause, or an error such as a cancelled wait): resume at the job in hand.
             // Finding it is best effort: the sweep has already ended, so a lookup that fails keeps
             // the batch's own start and leaves the first error to be returned.
             if !matches!(drove, Ok(Drove::Done | Drove::Squeezed)) {
@@ -911,7 +1003,7 @@ fn sweep(
                 }
             }
             match drove? {
-                Drove::Stopped => return Ok(report),
+                Drove::Stopped => return Ok(()),
                 // Retry from the same place with fewer jobs held beside the one that did not fit.
                 Drove::Squeezed => capacity = (held / 2).max(1),
                 Drove::Done => match resume {
@@ -925,16 +1017,16 @@ fn sweep(
     report.swept = abandoned.is_none();
     // Terminal `index_jobs` history pruning rides along on the same tick (its own cheap read-only
     // pre-check makes it free when the bound already holds). Not counted toward `progressed`.
-    if !shared.stop.load(Ordering::Acquire) {
+    if !shared.interrupted() {
         match db.prune_index_job_history_controlled(cancel, Some(skip)) {
             Ok(_) => report.complete = report.swept && !operation_refused,
             Err(e) if is_resource_refusal(&e) => {
-                shared.left_undone(FailureSubject::Pruning, &e, &mut report);
+                shared.left_undone(FailureSubject::Pruning, &e, report);
             }
             Err(e) => return Err(e),
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 /// How `drive_jobs` ended.
@@ -942,7 +1034,7 @@ fn sweep(
 enum Drove {
     /// Every job was run, or left refused or failed.
     Done,
-    /// `stop` was seen.
+    /// A stop or a pause was seen.
     Stopped,
     /// A job met a resource refusal while a batch of several was held; the caller retries with a
     /// smaller batch.
@@ -962,16 +1054,17 @@ fn drive_jobs(
     at: &mut usize,
     report: &mut TickReport,
 ) -> Result<Drove, StorageError> {
+    let cancel = shared.token();
     for (index, &job_id) in jobs.iter().enumerate() {
         // The job in hand, for a caller that must resume at it after an early exit.
         *at = index;
         loop {
-            if shared.stop.load(Ordering::Acquire) {
+            if shared.interrupted() {
                 return Ok(Drove::Stopped);
             }
             report.progressed = true;
             shared.segments_started.fetch_add(1, Ordering::AcqRel);
-            match db.run_index_job_segment_controlled(job_id, batch_size, &shared.shutdown) {
+            match db.run_index_job_segment_controlled(job_id, batch_size, &cancel) {
                 Ok(SegmentOutcome::Progressed) => continue,
                 Ok(SegmentOutcome::Completed | SegmentOutcome::NoOp) => break,
                 Err(e) if held_batch && jobs.len() > 1 && is_resource_refusal(&e) => {
@@ -997,6 +1090,26 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
+        let tick = match db.scheduler_gate().enter(shared.id, &shared.stop) {
+            Entry::Exit => return,
+            Entry::Paused => {
+                shared.parks.fetch_add(1, Ordering::AcqRel);
+                #[cfg(any(test, feature = "fault-injection"))]
+                {
+                    let hook = shared.park_hook.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                shared.wake.wait(PARKED);
+                continue;
+            }
+            Entry::Run(tick) => tick,
+        };
+        *shared
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = tick.token().clone();
         // Test-only injected panic (default off) — exercises panic visibility via join()/state().
         if shared.panic_next_tick.load(Ordering::Acquire) {
             panic!("grax test: injected index-scheduler worker panic");
@@ -1004,7 +1117,23 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
         // Capture the durable-work watermark before scanning. A notification racing after this load
         // remains pending and cannot be reported complete by this tick; a later tick observes it.
         let observed_post_commit_wake = shared.notified_post_commit_wake.load(Ordering::Acquire);
-        match run_tick(db, shared, config.batch_size, &mut position) {
+        let result = run_tick(db, shared, config.batch_size, &mut position);
+        let cut_short = tick.token().is_cancelled();
+        // Ended before any wait: a pause must not wait for a backoff.
+        drop(tick);
+        match result {
+            // A pause cut the tick short and nothing in it failed: no count, no change of backoff
+            // and no completion.
+            Ok(TickReport {
+                unfinished: false,
+                complete: false,
+                ..
+            }) if cut_short => {
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                shared.interrupted_ticks.fetch_add(1, Ordering::AcqRel);
+            }
             Ok(TickReport {
                 unfinished: true, ..
             }) => {
@@ -1014,7 +1143,9 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
-                shared.consecutive_failures.fetch_add(1, Ordering::AcqRel);
+                shared
+                    .consecutive_failures
+                    .failed(backoff >= config.max_backoff);
                 shared.wake.wait(jittered(backoff));
                 backoff = (backoff * 2).min(config.max_backoff);
             }
@@ -1025,7 +1156,7 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
-                shared.consecutive_failures.store(0, Ordering::Release);
+                shared.consecutive_failures.succeeded();
                 backoff = config.base_backoff;
                 if !progressed && swept {
                     // The complete sweep that began after `observed_post_commit_wake` found no work and
@@ -1049,7 +1180,9 @@ fn run_loop(db: &Database, shared: &SchedulerShared, config: SchedulerConfig) {
                 if shared.stop.load(Ordering::Acquire) {
                     return;
                 }
-                shared.consecutive_failures.fetch_add(1, Ordering::AcqRel);
+                shared
+                    .consecutive_failures
+                    .failed(backoff >= config.max_backoff);
                 shared.wake.wait(jittered(backoff));
                 backoff = (backoff * 2).min(config.max_backoff);
             }
@@ -1451,16 +1584,15 @@ mod phase5_tests {
     }
 
     /// Asks the worker of `shared` to stop, as [`IndexScheduler::begin_shutdown`] does.
-    fn request_stop(shared: &SchedulerShared) {
-        shared.stop.store(true, Ordering::Release);
-        shared.shutdown.cancel();
-        shared.wake.notify();
+    fn request_stop(shared: &SchedulerShared, db: &Database) {
+        shared.request_stop(db.scheduler_gate());
     }
 
     /// The worker loop on a thread of its own, asked to stop on drop if the test has not joined it.
     /// It has thirty seconds from the request to end, after any wait [`Worker::joined`] made for it.
     /// A worker that never ends is left running, and the store's files may then stay behind.
     struct Worker {
+        db: Arc<Database>,
         shared: Arc<SchedulerShared>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -1471,9 +1603,11 @@ mod phase5_tests {
             shared: Arc<SchedulerShared>,
             config: SchedulerConfig,
         ) -> Self {
+            let db_for_stop = db.clone();
             let (db, theirs) = (db.clone(), shared.clone());
             let thread = std::thread::spawn(move || run_loop(&db, &theirs, config));
             Self {
+                db: db_for_stop,
                 shared,
                 thread: Some(thread),
             }
@@ -1511,7 +1645,7 @@ mod phase5_tests {
             if self.thread.is_none() {
                 return;
             }
-            request_stop(&self.shared);
+            request_stop(&self.shared, &self.db);
             if let Err(why) = self.end() {
                 // A second panic while unwinding would abort the whole test process.
                 if std::thread::panicking() {
@@ -1529,8 +1663,9 @@ mod phase5_tests {
     fn a_shutdown_between_reclaimed_chunks_ends_the_worker_without_a_failure() {
         let shared = Arc::new(SchedulerShared::new());
         let theirs = shared.clone();
-        let (owned, generations) =
-            two_chunks("tick-reclaim-shutdown", move |_, _| request_stop(&theirs));
+        let (owned, generations) = two_chunks("tick-reclaim-shutdown", move |db, _| {
+            request_stop(&theirs, db)
+        });
         let db = owned.handle();
         let config = SchedulerConfig {
             batch_size: 4,
@@ -1803,6 +1938,8 @@ mod phase5_tests {
                 shared.consecutive_failures.load(Ordering::Acquire) == refused
                     && shared.wake.waiters.load(Ordering::Acquire) == 1
             }));
+            let observed = shared.consecutive_failures.observe();
+            assert_eq!(observed.backoff_at_ceiling, base == config.max_backoff);
             let asked = *shared.wake.asked.lock().unwrap();
             assert!(
                 base <= asked && asked <= base + base / 4,
@@ -1824,7 +1961,7 @@ mod phase5_tests {
             shared.wake.notify();
         }
 
-        request_stop(&shared);
+        request_stop(&shared, db);
         worker.joined();
     }
 
@@ -1858,6 +1995,8 @@ mod phase5_tests {
                 shared.consecutive_failures.load(Ordering::Acquire) == failed
                     && shared.wake.waiters.load(Ordering::Acquire) == 1
             }));
+            let observed = shared.consecutive_failures.observe();
+            assert_eq!(observed.backoff_at_ceiling, base == config.max_backoff);
             let asked = *shared.wake.asked.lock().unwrap();
             assert!(
                 base <= asked && asked <= base + base / 4,
@@ -1870,7 +2009,7 @@ mod phase5_tests {
             }
         }
 
-        request_stop(&shared);
+        request_stop(&shared, db);
         worker.joined();
 
         assert_eq!(db.commit_seq().unwrap(), seq);
@@ -1935,7 +2074,7 @@ mod phase5_tests {
             "(pending, idle, segments, failures)"
         );
 
-        request_stop(&shared);
+        request_stop(&shared, db);
         worker.joined();
     }
 
@@ -2068,6 +2207,8 @@ mod phase5_tests {
         db.refuse_next_maintenance_admission_for_test();
         let s = IndexScheduler::spawn_with_config(db.clone(), config).unwrap();
         assert!(wait_until(|| s.consecutive_failures() == 1));
+        // The base delay is the ceiling here, so the first failed tick is already at it.
+        assert!(s.observation().backoff_at_ceiling);
         // A second refused tick, now with a wake noted before it: it must not be completed.
         s.note_post_commit_wake_for_test(7);
         db.refuse_next_maintenance_admission_for_test();
@@ -2080,7 +2221,7 @@ mod phase5_tests {
 
         s.wake();
         assert!(wait_until(|| s.completed_post_commit_wake() == 7));
-        assert_eq!(s.consecutive_failures(), 0);
+        assert_eq!(s.observation(), SchedulerObservation::default());
         assert!(!present(jobs[0]) && present(jobs[1]));
         s.begin_shutdown();
         s.join().unwrap();
@@ -3127,7 +3268,7 @@ mod phase5_tests {
         // Declared after the worker, so that a failing assertion opens the gate before the join.
         let _open = OpenGate(db);
         assert!(wait_until(|| db.segment_gate_arrivals_for_test() >= 1));
-        request_stop(&shared);
+        request_stop(&shared, db);
         plan.arm_next_commit_failure_with_status(
             crate::FaultStatusKind::Corruption,
             "Corruption: planted",
@@ -3346,7 +3487,7 @@ mod phase5_tests {
         assert_eq!(shared.completed_post_commit_wake.load(Ordering::Acquire), 7);
         assert_eq!(report_of(&shared).entries, []);
         assert_eq!(job_status(db, job), Some(crate::JobStatus::Online));
-        request_stop(&shared);
+        request_stop(&shared, db);
         worker.joined();
     }
 }

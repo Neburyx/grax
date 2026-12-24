@@ -25,6 +25,7 @@ fn forbids_unsafe_in_all_crates() {
         "crates/grax-traverse/src/lib.rs",
         "crates/grax-query/src/lib.rs",
         "crates/grax-server/src/lib.rs",
+        "crates/grax-server/src/main.rs",
         "crates/grax/src/lib.rs",
         "crates/grax-testkit/src/lib.rs",
         "crates/grax-cli/src/main.rs",

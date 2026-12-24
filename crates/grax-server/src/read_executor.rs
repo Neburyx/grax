@@ -31,7 +31,7 @@
 //! oneshot terminal cannot block, so a blocking task NEVER waits after releasing its permit.
 //!
 //! **Claim lifetime spans in-flight reads.** Each spawned task holds an `Arc<`[`ActiveServiceGuard`]`>`
-//! for its whole life (cloned via [`ActiveServiceGuardCell::clone_guard`]), so a detached read still
+//! for its whole life (cloned by [`DatabaseCell::acquire`]), so a detached read still
 //! keeps the claim alive even if its own `ExecutionService`/executor is dropped first — otherwise the
 //! claim could free early, let a second service start with a FRESH semaphore, and allow combined server
 //! reads to exceed `max_read_concurrency`. During ORDERED shutdown (Phase 5 Slice 20.2 D7), this
@@ -557,22 +557,13 @@ impl ActiveServiceGuardCell {
         }
     }
 
-    /// Clone the wrapped share for a new holder (e.g. a freshly spawned read task). Locks only to copy
-    /// the `Option<Arc<_>>`, releases the lock, then unwraps outside it. Production callers can only
-    /// ever observe `Some` here: every caller first wins an admission registration under the SAME
-    /// lifecycle state lock `register_work`/`publish_draining` share, and D7 slot 9 (which empties this
-    /// cell) runs only after slot 2 has sealed admission and slot 6 has drained every registered Reader
-    /// — so no task can still be spawning once this cell is emptied.
-    fn clone_guard(&self) -> Arc<ActiveServiceGuard> {
-        let share = self
-            .inner
+    /// Clone the wrapped share for a new holder, or `None` once released.
+    /// Called only under a database cell's mutex; see [`DatabaseCell::acquire`].
+    fn share(&self) -> Option<Arc<ActiveServiceGuard>> {
+        self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        share.expect(
-            "ActiveServiceGuardCell::clone_guard called after release: no valid caller can reach \
-             this — admission is sealed and every Reader is drained before D7 slot 9 releases",
-        )
+            .clone()
     }
 
     /// Explicitly release this cell's share, if still present (Phase 5 Slice 20.2 S3r's D7 slot 9
@@ -606,7 +597,28 @@ impl ActiveServiceGuardCell {
 /// 20.3-Q25). Analogous to [`ActiveServiceGuardCell`]: D7 slot 9 can release the db clone while
 /// the executor and service remain fully allocated and readable.
 pub(crate) struct DatabaseCell {
-    inner: Arc<Mutex<Option<Database>>>,
+    inner: Arc<CellState>,
+}
+
+struct CellState {
+    db: Mutex<Option<Database>>,
+    /// Cloned into every [`ReaderDb`], so the count less this one is the number outstanding.
+    readers: Arc<()>,
+}
+
+/// A reader's clone of the database, counted for as long as it exists. Fields drop in declaration
+/// order, so the clone is gone before the count falls.
+pub(crate) struct ReaderDb<T = Database> {
+    db: T,
+    _share: Arc<()>,
+}
+
+impl std::ops::Deref for ReaderDb {
+    type Target = Database;
+
+    fn deref(&self) -> &Database {
+        &self.db
+    }
 }
 
 impl Clone for DatabaseCell {
@@ -622,16 +634,48 @@ impl Clone for DatabaseCell {
 impl DatabaseCell {
     pub(crate) fn new(db: Database) -> Self {
         DatabaseCell {
-            inner: Arc::new(Mutex::new(Some(db))),
+            inner: Arc::new(CellState {
+                db: Mutex::new(Some(db)),
+                readers: Arc::new(()),
+            }),
         }
+    }
+
+    /// The one way a reader gets the database: its clone, a share of the serving claim and a count
+    /// as a reader, all taken under this cell's mutex. `None` once either cell is released.
+    ///
+    /// Lock order: a database cell's mutex, then a guard cell's. Nothing takes them the other way.
+    /// Release empties one cell at a time, database cells first, so a database still present here
+    /// means the guard share is too.
+    pub(crate) fn acquire(
+        &self,
+        guard: &ActiveServiceGuardCell,
+    ) -> Option<(ReaderDb, Arc<ActiveServiceGuard>)> {
+        let cell = self.inner.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = cell.as_ref()?;
+        let serving_guard = guard.share()?;
+        let reader = ReaderDb {
+            db: db.clone(),
+            _share: Arc::clone(&self.inner.readers),
+        };
+        Some((reader, serving_guard))
+    }
+
+    /// The number of readers holding a database clone. Test-only probe.
+    #[cfg(test)]
+    pub(crate) fn reader_shares(&self) -> usize {
+        let _cell = self.inner.db.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::strong_count(&self.inner.readers) - 1
     }
 
     /// Clone the wrapped `Database` for a new task. Locks only to clone the `Option<Database>`
     /// (cheap `Arc` clone), releases the lock, then unwraps outside it. Panics if called after
-    /// `release`: admission is sealed and every Reader is drained before D7 slot 9 calls `release`.
+    /// `release`. Only the service's start and tests call it, before anything can release; a reader,
+    /// which can outlast a timed-out drain, uses `acquire`, which returns `None` instead.
     pub(crate) fn clone_db(&self) -> Database {
         let db = self
             .inner
+            .db
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
@@ -641,11 +685,20 @@ impl DatabaseCell {
         )
     }
 
+    /// Empty the cell and count the readers still holding a clone. The count is taken under the
+    /// mutex [`DatabaseCell::acquire`] uses, so it can only fall afterwards.
+    pub(crate) fn take(&self) -> (Option<Database>, usize) {
+        let mut cell = self.inner.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = cell.take();
+        (db, Arc::strong_count(&self.inner.readers) - 1)
+    }
+
     /// Explicitly release the wrapped `Database` clone. Idempotent. Takes under lock, drops outside.
     /// Called by D7 slot 9 (Q27); wired here now, used in production from Q27 onward.
     pub(crate) fn release(&self) {
         let db = self
             .inner
+            .db
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
@@ -656,6 +709,7 @@ impl DatabaseCell {
     #[cfg(test)]
     pub(crate) fn is_released(&self) -> bool {
         self.inner
+            .db
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_none()
@@ -885,7 +939,8 @@ impl Drop for OccupierHoldGuard {
 /// the service lifecycle or the admission gate.
 pub(crate) struct ServerReadExecutor {
     /// The owned facade database (a cheap `Arc`-backed clone of the service's), wrapped in an
-    /// explicitly releasable cell (Q25). Each blocking task calls `clone_db()` to get its own clone.
+    /// explicitly releasable cell (Q25). Each blocking task gets its own clone from
+    /// [`DatabaseCell::acquire`].
     db: DatabaseCell,
     /// Permits = `max_read_concurrency`. A `spawn_blocking` task holds one owned permit from just
     /// before it opens its snapshot until just before it publishes its terminal event.
@@ -967,6 +1022,17 @@ impl ServerReadExecutor {
             hold,
             slot: Arc::clone(&self.occupier_hold),
         }
+    }
+
+    /// Take what a blocking read task holds on the database, or refuse once it has been released.
+    fn acquire(&self) -> Result<(ReaderDb, Arc<ActiveServiceGuard>), ServerReadError> {
+        #[cfg(test)]
+        if let Some(hold) = &self.hook.pre_acquire_hold {
+            hold.enter();
+        }
+        self.db
+            .acquire(&self.guard)
+            .ok_or(ServerReadError::AdmissionClosed)
     }
 
     /// A clone of this executor's own `ActiveServiceGuardCell` handle (Phase 5 Slice 20.2 S3r), captured
@@ -1304,9 +1370,14 @@ impl ServerReadExecutor {
         //    spawn_blocking's JoinHandle is intentionally dropped (fire-and-forget; dropping it does not
         //    cancel a blocking task). A named binding (`_handle`, not `let _`) detaches without the
         //    let-underscore-future lint.
-        let task_db = self.db.clone_db();
+        let (task_db, serving_guard) = match self.acquire() {
+            Ok(acquired) => acquired,
+            Err(error) => {
+                disconnect_guard.disarm();
+                return Err(error);
+            }
+        };
         let task_cancel = cancel.clone();
-        let serving_guard = self.guard.clone_guard();
         let sender_slot_res = parts.sender_slot_share();
         // Own the borrowed correlation id (Slice 16a) so it survives onto the `spawn_blocking`
         // read thread with the rest of the bundle; borrowed `.as_deref()` only at the leaf.
@@ -1580,8 +1651,13 @@ impl ServerReadExecutor {
         //    partial lease.
         let (terminal_tx, terminal_rx) =
             oneshot::channel::<Result<ResolvedStatementOutcome, ServerReadError>>();
-        let db = self.db.clone_db();
-        let guard = self.guard.clone_guard();
+        let (db, guard) = match self.acquire() {
+            Ok(acquired) => acquired,
+            Err(error) => {
+                disconnect_guard.disarm();
+                return Err(error);
+            }
+        };
         // Own the borrowed correlation id (Slice 16a) so it moves into the task owner with the rest of
         // the bundle; borrowed `.as_deref()` at the dispatch/log leaves.
         let request_id = request_id.map(Arc::from);
@@ -1804,8 +1880,7 @@ impl ServerReadExecutor {
         //    travelling reservation) over a never-blocking oneshot.
         let (terminal_tx, terminal_rx) =
             oneshot::channel::<Result<AdminRead<T>, ServerReadError>>();
-        let db = self.db.clone_db();
-        let guard = self.guard.clone_guard();
+        let (db, guard) = self.acquire()?;
         #[cfg(test)]
         let hook = self.hook.clone();
 
@@ -1895,7 +1970,7 @@ struct StreamingReadUnwindOwner {
     /// The counted snapshot, absent until `begin_read` succeeds after permit acquisition.
     snapshot: Option<grax::ReadTxn>,
     /// The task's facade/backend clone and the source of its borrowed governor.
-    db: Option<Database>,
+    db: Option<ReaderDb>,
     /// The execution semaphore permit and active-read-count owner.
     exec_permit: Option<ActivePermit>,
     /// The never-blocking terminal publication capability.
@@ -2192,7 +2267,7 @@ struct DispatchReadUnwindOwner {
     /// The task's facade/backend clone; source of the storage/governor borrows the caught dispatch
     /// scope uses. Kept before the execution permit so a last-clone backend cleanup cannot run outside
     /// the semaphore bound (mirrors [`StreamingReadUnwindOwner`]).
-    db: Option<Database>,
+    db: Option<ReaderDb>,
     /// The execution semaphore permit + `active_reads` owner.
     exec_permit: Option<ActivePermit>,
     /// The never-blocking terminal publication capability.
@@ -2428,7 +2503,7 @@ struct AdminReadUnwindOwner<T, F> {
     /// storage read transaction and a backend pin, so it precedes the task's own `Database` clone.
     snapshot: Option<SnapshotRead>,
     /// The task's facade/backend clone; source of the storage borrow `snapshot_read()` uses.
-    db: Option<Database>,
+    db: Option<ReaderDb>,
     /// The execution semaphore permit + `active_reads` owner.
     exec_permit: Option<ActivePermit>,
     /// The never-blocking terminal publication capability.
@@ -3411,6 +3486,8 @@ pub(crate) struct TestHook {
     /// same real synchronous-block-on-the-caller's-own-thread caveat as those fields. `pub(crate)` so
     /// `service::tests` can install it.
     pub(crate) pre_admin_submission_hold: Option<Arc<CapLatch>>,
+    /// If set, each of the three read paths parks here immediately before it acquires the database.
+    pub(crate) pre_acquire_hold: Option<Arc<CapLatch>>,
     /// If set, incremented immediately before the real generic projection call `f(&view, &mut charge)`
     /// inside [`ServerReadExecutor::execute_admin_read_impl`]'s spawned closure (Phase 5 Slice 20.3-Q05)
     /// — the exact production invocation boundary. A test uses this as a positive oracle: one increment
@@ -3456,6 +3533,7 @@ impl Default for TestHook {
             pre_stream_submission_hold: None,
             pre_dispatch_submission_hold: None,
             pre_admin_submission_hold: None,
+            pre_acquire_hold: None,
             admin_projection_invocations: None,
         }
     }
@@ -3859,7 +3937,9 @@ pub(crate) mod phase5_tests {
     fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        Pin::new(fut).poll(&mut cx)
+        // Unconstrained: with the task's cooperative budget used up, a budgeted wait can report
+        // pending without completing, and the no-op waker never polls it again.
+        Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
     }
 
     /// A yielding bounded busy-wait (the condition is the proof of progress; the deadline only turns a
@@ -3982,6 +4062,163 @@ pub(crate) mod phase5_tests {
                 .await
                 .map(|_| ()),
         }
+    }
+
+    // ---- acquisition and the reader count -----------------------------------------------------
+
+    const BOUND: Duration = Duration::from_secs(10);
+
+    /// Run one registered read of `case`, held at the latch `arm` installs until `while_held` has run.
+    /// The observer and the read each have their own thread, and the whole scenario is bounded.
+    fn run_held_read(
+        case: PermitWaitCase,
+        db: &Database,
+        arm: impl FnOnce(&mut ServerReadExecutor, Arc<CapLatch>) + Send + 'static,
+        while_held: impl FnOnce(&ServerReadExecutor) + Send + 'static,
+        after: impl FnOnce(&ServerReadExecutor, Result<(), ServerReadError>) + Send + 'static,
+    ) {
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let latch = Arc::new(CapLatch::new(arrived_tx));
+        // Held here too, so an observer that never returns still releases the read.
+        let _open = OpenLatchOnDrop(Arc::clone(&latch));
+        let db = db.clone();
+        crate::hosted::bounded(move || {
+            let mut exec = executor(&db, 1, 8);
+            arm(&mut exec, Arc::clone(&latch));
+            let lifecycle = Lifecycle::new();
+            let (registration, handoff) = lifecycle
+                .register_work_with_handoff(case.kind(), CancellationToken::new())
+                .expect("registered");
+
+            let exec = Arc::new(exec);
+            let _open = OpenLatchOnDrop(Arc::clone(&latch));
+            let (done_tx, done) = std::sync::mpsc::channel();
+            let reader = Arc::clone(&exec);
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let result = runtime.block_on(execute_registered_permit_wait_case(
+                    case,
+                    &reader,
+                    registration,
+                    handoff,
+                ));
+                drop(runtime);
+                drop(reader);
+                let _ = done_tx.send(result);
+            });
+            arrived.recv_timeout(BOUND).expect("the read arrives");
+            while_held(&exec);
+            latch.open();
+            let result = done.recv_timeout(BOUND).expect("the read ends");
+            after(&exec, result);
+        });
+    }
+
+    #[test]
+    fn a_read_reaching_acquisition_after_release_is_refused() {
+        for case in PermitWaitCase::ALL {
+            let db = seeded_db(&format!("acquire-refused-{}", case.tag()));
+            run_held_read(
+                case,
+                &db,
+                |exec, latch| exec.hook.pre_acquire_hold = Some(latch),
+                |exec| {
+                    exec.db_cell().release();
+                    exec.guard_cell().release();
+                },
+                move |exec, result| {
+                    assert!(
+                        matches!(result, Err(ServerReadError::AdmissionClosed)),
+                        "{case:?}: {result:?}"
+                    );
+                    assert_eq!(exec.db_cell().reader_shares(), 0, "{case:?}");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn an_acquired_reader_is_counted_until_its_database_clone_is_gone() {
+        for case in PermitWaitCase::ALL {
+            let db = seeded_db(&format!("reader-count-{}", case.tag()));
+            run_held_read(
+                case,
+                &db,
+                move |exec, latch| match case {
+                    PermitWaitCase::Streaming => exec.hook.pre_stream_submission_hold = Some(latch),
+                    PermitWaitCase::Dispatch => {
+                        exec.hook.pre_dispatch_submission_hold = Some(latch)
+                    }
+                    PermitWaitCase::Admin => exec.hook.pre_admin_submission_hold = Some(latch),
+                },
+                move |exec| assert_eq!(exec.db_cell().reader_shares(), 1, "{case:?}"),
+                move |exec, result| {
+                    assert!(result.is_ok(), "{case:?}: {result:?}");
+                    assert!(
+                        wait_until(|| exec.db_cell().reader_shares() == 0),
+                        "{case:?}: the finished read still counts"
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn acquire_refuses_when_either_cell_is_empty() {
+        crate::hosted::bounded(|| {
+            let db = TemporaryDatabase::create("acquire-empty-cell", |path| Database::create(path));
+            let share = claim(&db);
+            let database = DatabaseCell::new(db.clone());
+            let guard = ActiveServiceGuardCell::new(share);
+
+            let first = database.acquire(&guard).expect("both cells are full");
+            let second = database.acquire(&guard).expect("both cells are full");
+            assert_eq!(database.reader_shares(), 2);
+            drop(first);
+            assert_eq!(database.reader_shares(), 1);
+            drop(second);
+            assert_eq!(database.reader_shares(), 0);
+
+            guard.release();
+            assert!(database.acquire(&guard).is_none(), "no guard share");
+            assert_eq!(database.reader_shares(), 0);
+
+            let guard = ActiveServiceGuardCell::new(claim(&db));
+            database.release();
+            assert!(database.acquire(&guard).is_none(), "no database");
+            assert_eq!(database.reader_shares(), 0);
+            guard.release();
+        });
+    }
+
+    #[test]
+    fn a_reader_is_counted_until_after_its_database_clone_is_dropped() {
+        /// Stands in for the database clone and notes the count at the moment it is dropped.
+        struct CountAtDrop {
+            readers: std::sync::Weak<()>,
+            seen: Arc<AtomicUsize>,
+        }
+        impl Drop for CountAtDrop {
+            fn drop(&mut self) {
+                self.seen.store(self.readers.strong_count(), SeqCst);
+            }
+        }
+
+        let readers = Arc::new(());
+        let seen = Arc::new(AtomicUsize::new(0));
+        drop(ReaderDb {
+            db: CountAtDrop {
+                readers: Arc::downgrade(&readers),
+                seen: Arc::clone(&seen),
+            },
+            _share: Arc::clone(&readers),
+        });
+
+        assert_eq!(seen.load(SeqCst), 2, "the share was released first");
+        assert_eq!(Arc::strong_count(&readers), 1);
     }
 
     // ---- concurrency cap: N > CAP, deterministic latch + RAII peak counter ----------------------

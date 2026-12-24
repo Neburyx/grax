@@ -21,12 +21,13 @@ pub const DEFAULT_MUTATIONS: u64 = 1_000_000;
 #[allow(dead_code)] // not every test binary using this module needs it
 pub const DEFAULT_BYTES: u64 = 268_435_456;
 /// The rows two stores that did the same work must agree on.
-pub const WORK_FAMILIES: [&str; 6] = [
+pub const WORK_FAMILIES: [&str; 7] = [
     "prop_index",
     "index_catalog",
     "index_jobs",
     "stat_index_entry_count",
     "stat_index_distinct_count",
+    "stat_index_value_count",
     "nodes",
 ];
 

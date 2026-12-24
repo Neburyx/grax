@@ -132,8 +132,8 @@ fn an_aborted_process_needs_recovery_and_its_reopen_is_within_both_budgets() {
     }
 }
 
-/// A closed store whose committed data is only in its log, with the rows and sequence it held.
-fn closed_with_unflushed_data(
+/// A released store, never closed, whose committed data is only in its log, with the rows and sequence it held.
+fn released_with_unflushed_data(
     tag: &str,
 ) -> (TemporaryCleanupAuthority, commit_matrix::Rows, u64, u64) {
     let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
@@ -145,15 +145,40 @@ fn closed_with_unflushed_data(
     let rows = db.store_rows_for_test().unwrap();
     let sequence = db.commit_seq().unwrap();
     let held = assert_needs_recovery(&path);
-    db.close().unwrap();
-    // The close flushed nothing: recovery is still needed.
+    drop(db);
+    // A dropped handle flushes nothing: recovery is still needed.
     assert_eq!(assert_needs_recovery(&path), held);
     (authority, rows, sequence, held)
 }
 
 #[test]
-fn an_explicit_close_leaves_data_for_recovery_and_the_reopen_is_within_both_budgets() {
-    let (authority, rows, sequence, bytes) = closed_with_unflushed_data("reopen-close");
+fn an_explicit_close_leaves_nothing_for_recovery() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("reopen-flushed").unwrap());
+    let path = authority.path().unwrap();
+    let set = &SETS[0];
+    let db = Database::create(&path).unwrap();
+    (set.setup)(&db);
+    apply(&db, &set.mutation).unwrap();
+    let rows = db.store_rows_for_test().unwrap();
+    assert_needs_recovery(&path);
+    db.close().unwrap();
+    assert!(
+        !files_with(&path, "sst").is_empty(),
+        "the rows are in table files"
+    );
+    // Nothing is only in a log: the store reads the same with every log emptied.
+    for (log, _) in files_with(&path, "log") {
+        std::fs::File::create(path.join(log)).unwrap();
+    }
+    let (owned, _) = open_reported(&authority, RecoveryBudget::default());
+    assert_eq!(owned.handle().store_rows_for_test().unwrap(), rows);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_dropped_store_needs_recovery_and_its_reopen_is_within_both_budgets() {
+    let (authority, rows, sequence, bytes) = released_with_unflushed_data("reopen-drop");
     let (owned, report) = open_reported(&authority, RecoveryBudget::default());
     assert_within_both(&report, bytes);
     let db = owned.handle();
@@ -165,7 +190,7 @@ fn an_explicit_close_leaves_data_for_recovery_and_the_reopen_is_within_both_budg
 
 #[test]
 fn a_budget_that_is_passed_is_reported_and_the_open_still_succeeds() {
-    let (authority, rows, _, bytes) = closed_with_unflushed_data("reopen-exceeded");
+    let (authority, rows, _, bytes) = released_with_unflushed_data("reopen-exceeded");
     let budget = RecoveryBudget {
         max_elapsed: Duration::ZERO,
         max_log_bytes: bytes - 1,
@@ -182,7 +207,7 @@ fn a_budget_that_is_passed_is_reported_and_the_open_still_succeeds() {
 fn a_failed_open_says_how_far_it_got() {
     let budget = RecoveryBudget::default();
     // Held elsewhere: refused before the engine was asked.
-    let (authority, _, _, _) = closed_with_unflushed_data("reopen-failed");
+    let (authority, _, _, _) = released_with_unflushed_data("reopen-failed");
     let path = authority.path().unwrap();
     let (held, _) = Database::open_reported(&path, budget).unwrap();
     let error = Database::open_reported(&path, budget).err().unwrap();
@@ -199,7 +224,7 @@ fn a_failed_open_says_how_far_it_got() {
 
     // A log that ends inside its last commit: the engine's own open refuses it. This store has
     // never been opened since the data was committed.
-    let (authority, _, _, _) = closed_with_unflushed_data("reopen-truncated");
+    let (authority, _, _, _) = released_with_unflushed_data("reopen-truncated");
     let path = authority.path().unwrap();
     let log = files_with(&path, "log").pop().expect("a log file");
     let log = path.join(log.0);
@@ -242,7 +267,7 @@ fn a_failed_open_says_how_far_it_got() {
 
 #[test]
 fn a_check_that_fails_after_recovery_carries_the_native_open_time() {
-    let (authority, _, _, _) = closed_with_unflushed_data("reopen-after-engine");
+    let (authority, _, _, _) = released_with_unflushed_data("reopen-after-engine");
     let path = authority.path().unwrap();
     Database::plant_malformed_schema_version_for_test(&path).unwrap();
     let error = Database::open_reported(&path, RecoveryBudget::default())

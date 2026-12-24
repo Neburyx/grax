@@ -24,9 +24,7 @@ const SETTLEMENT_PAUSE: Duration = Duration::from_secs(1);
 pub(super) struct Holder {
     /// The storage handle until the facade is built over it, then the facade.
     database: Option<(RetainedDatabase, CloseLimits)>,
-    /// What the open reported; `None` for a database this run created. It is for the startup
-    /// report, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// What the open reported, for the startup report; `None` for a database this run created.
     pub(super) open_report: Option<OpenReport>,
 }
 
@@ -75,16 +73,16 @@ pub(super) fn acquire(
     // The facade is given a share. One that fails or panics releases it and settles its own
     // scheduler, and this one is still here to close.
     holder.database = Some((RetainedDatabase::Storage(storage.clone()), limits));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     if let Some(probe) = probes.before_construction.take() {
         probe(&storage);
     }
     let database = Database::from_storage(storage, SchedulerConfig::default())
         .map_err(|error| refused_construction(&error))?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     let probed = database.clone();
     holder.database = Some((RetainedDatabase::Facade(database), limits));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     if let Some(probe) = probes.after_construction.take() {
         probe(&probed);
     }
@@ -392,13 +390,13 @@ pub(super) fn close_held(
     probes: &mut Probes,
 ) -> Option<Release> {
     let (database, limits) = holder.database.take()?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     let probe = probes.close.take();
     // The close catches its own panic; this boundary covers what is around it.
     let closed = contained(move || {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         let mut limits = limits;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         if let Some(probe) = probe {
             probe(&mut limits);
         }

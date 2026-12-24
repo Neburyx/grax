@@ -9,8 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    logging, open, report_failure, serve, startup, Diagnostics, ExitClass, Failure, HostRun,
-    HostStop, KeptService, Probes, StoppedService,
+    logging, open, report, report_failure, serve, startup_readiness, startup_report,
+    stopped_in_start, Diagnostics, ExitClass, Failure, HostRun, HostStop, KeptService, Probes,
+    StoppedService,
 };
 use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::host_log::LogOutcome;
@@ -73,6 +74,7 @@ impl Listeners {
 #[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
 pub(super) fn serve(
     plan: &ValidatedBootstrapPlan,
+    state: &'static str,
     stop_request: &HostStop,
     holder: &mut open::Holder,
     log: &mut Option<logging::Logging>,
@@ -92,29 +94,58 @@ pub(super) fn serve(
         }
         let started = start(plan, holder)?;
         let started = service.insert(started);
+        let open = holder.open_report.take();
         holder.let_go();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         if let Some(probe) = probes.before_handover.take() {
             probe();
         }
         hand_over(started, log);
-        let listening = match startup::consult(started, stop_request, diagnostics).await {
-            Ok(true) => listen(plan, started, &mut listeners, diagnostics).await,
-            found => found.map(|_| ()),
+        // The store is looked at before anything is bound.
+        let consulted = startup_readiness::consult(started, stop_request, diagnostics).await;
+        let listening = match consulted {
+            Err(refusal) => Err(refusal),
+            Ok(_) if stopped_in_start(stop_request, diagnostics) => Ok(()),
+            Ok(health) => {
+                let database = startup_report::Database {
+                    state,
+                    health,
+                    open,
+                };
+                let listeners = &mut listeners;
+                listen(
+                    plan,
+                    &database,
+                    started,
+                    stop_request,
+                    listeners,
+                    diagnostics,
+                )
+                .await
+            }
         };
         #[cfg(test)]
+        if probes.stop_when_served && listening.is_ok() {
+            stop_request.request();
+        }
+        #[cfg(any(test, feature = "host-selectors"))]
         if let Some(work) = probes.serving.take() {
             work(Arc::clone(started)).await;
         }
         match listening {
             Ok(()) => stop_request.requested().await,
             // The cause is said first: the shutdown may have to wait.
-            Err(failure) => failed = Some(report_failure(diagnostics, failure)),
+            Err(failure) => {
+                diagnostics.observe_again(started);
+                failed = Some(report_failure(diagnostics, failure));
+            }
         }
         #[cfg(test)]
         if let Some(probe) = probes.stopping.take() {
             probe();
         }
+        // Once a shutdown has begun the polls end, so this is what its failures are said with.
+        diagnostics.observe_again(started);
         let notice = diagnostics.beside();
         let stopping = stop_until_reported(started, log, &mut listeners, diagnostics);
         Ok(Some(noting_repeats(stop_request, notice, stopping).await))
@@ -129,6 +160,7 @@ pub(super) fn serve(
         Err(mut failure) => {
             // An earlier failure is the run's cause, and is already said.
             if failed.is_none() {
+                diagnostics.observe_again(&service);
                 failure.detail = "serving";
                 failed = Some(report_failure(diagnostics, failure));
             }
@@ -169,11 +201,14 @@ pub(super) fn serve(
     }))
 }
 
-/// Bind the listeners, HTTP first, and say where each listens. Each is served whenever the host
-/// waits. One that was bound before a failure is stopped by the shutdown.
+/// Bind the listeners, HTTP first, say where each listens and then write the startup report. Each
+/// is served whenever the host waits. One that was bound before a failure or a stop is stopped by
+/// the shutdown.
 async fn listen(
     plan: &ValidatedBootstrapPlan,
+    database: &startup_report::Database,
     service: &Arc<ExecutionService>,
+    stop: &HostStop,
     listeners: &mut Listeners,
     diagnostics: &mut Diagnostics,
 ) -> Result<(), Failure> {
@@ -182,14 +217,20 @@ async fn listen(
         ListenerError::Io(error) => refused("http", format_args!("{:?}", error.kind())),
         ListenerError::InvalidConfiguration => refused("http", "InvalidConfiguration"),
     })?;
+    let http = listener.bound_addr();
     say_listening("http", &mut listeners.http, listener, diagnostics)?;
+    if stopped_in_start(stop, diagnostics) {
+        return Ok(());
+    }
     let bound = Listener::bind_grpc(Arc::clone(service), plan.grpc_config()).await;
     let listener = bound.map_err(|error| match error {
         GrpcListenerError::Io(error) => refused("grpc", format_args!("{:?}", error.kind())),
         GrpcListenerError::InvalidConfiguration => refused("grpc", "InvalidConfiguration"),
         GrpcListenerError::Transport(_) => refused("grpc", "Transport"),
     })?;
-    say_listening("grpc", &mut listeners.grpc, listener, diagnostics)
+    let grpc = listener.bound_addr();
+    say_listening("grpc", &mut listeners.grpc, listener, diagnostics)?;
+    diagnostics.startup_required_line(&startup_report::line(database, plan, http, grpc))
 }
 
 fn refused(protocol: &str, error: impl fmt::Display) -> Failure {
@@ -359,10 +400,7 @@ impl Stopped {
             Some(late) => late.close_detail(),
             None => close_detail(&report),
         };
-        let logs = late
-            .as_ref()
-            .and_then(LateClose::log_outcomes)
-            .or_else(|| report.log_outcomes());
+        let logs = report::log_outcomes(&report, late.as_ref());
         diagnostics.abandoned = log_unfinished(logs);
         // The shutdown stopped before the step that closes the database.
         let not_run = late.is_none()
@@ -374,17 +412,9 @@ impl Stopped {
             line.push_str(" close=not_run");
         }
         // Notices: the class is decided by what happened, not by whether it can be said.
-        for &(step, outcome) in report.step_outcomes() {
-            let outcome = open::variant(&outcome);
-            let _ = diagnostics.write(format_args!(
-                "event=shutdown_step step={step:?} outcome={outcome}"
-            ));
-        }
-        for (protocol, ended) in listeners.bound() {
-            let ended = outcome_name(ended);
-            let _ = diagnostics.write(format_args!(
-                "event=listener protocol={protocol} outcome={ended}"
-            ));
+        let bound: Vec<_> = listeners.bound().collect();
+        for said in report::lines(&report, late.as_ref(), &bound) {
+            let _ = diagnostics.write(format_args!("{said}"));
         }
         let _ = diagnostics.write(format_args!("{line}"));
 
@@ -409,7 +439,8 @@ impl Stopped {
         } else if late.is_some() {
             Some(("unfinished_work", "late_close=ran".to_owned()))
         } else if let Some((protocol, ended)) = unstopped {
-            let fields = format!("protocol={protocol} outcome={}", outcome_name(ended));
+            let ended = report::outcome_name(ended);
+            let fields = format!("protocol={protocol} outcome={ended}");
             Some(("listener", fields))
         } else if report.status() != ShutdownStatus::Stopped {
             let step = report
@@ -431,6 +462,9 @@ impl Stopped {
             ),
             (None, None) => ExitClass::Clean,
         };
+        let result = report::result(&report, late.as_ref(), &bound);
+        let exit = report::exit_line(run.exit_class, result, status);
+        let _ = diagnostics.write(format_args!("{exit}"));
         run.close_status = Some(status);
         run.close_detail = detail;
         run.retained = service.take_retained_database();
@@ -444,10 +478,6 @@ impl Stopped {
             kept,
         }));
     }
-}
-
-fn outcome_name(ended: Option<ListenerOutcome>) -> String {
-    ended.map_or_else(|| "unknown".to_owned(), |ended| format!("{ended:?}"))
 }
 
 /// Why the release step left the database open, if it said.

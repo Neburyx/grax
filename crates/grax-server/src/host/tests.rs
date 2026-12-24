@@ -78,7 +78,10 @@ fn child_body() {
     }));
     let (class, text) = panicking_run();
     assert_eq!(class, ExitClass::TaskPanicked);
-    assert!(text.ends_with("location=unknown\n"), "{text}");
+    assert!(
+        text.ends_with("location=unknown health=unknown\n"),
+        "{text}"
+    );
     assert_eq!(LATER.load(Ordering::SeqCst), 1);
     let _ = panic::take_hook();
 }
@@ -104,7 +107,10 @@ fn stale_locations_are_not_reported() {
     leave();
     let (class, text) = run_with(|| panic::resume_unwind(Box::new(SECRET)));
     assert_eq!(class, ExitClass::TaskPanicked);
-    assert!(text.ends_with("location=unknown\n"), "{text}");
+    assert!(
+        text.ends_with("location=unknown health=unknown\n"),
+        "{text}"
+    );
 
     // Disposing of a payload that panics again leaves none behind either.
     assert!(contained(|| panic::panic_any(Bomb)).is_err());

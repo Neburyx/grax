@@ -123,10 +123,11 @@ pub const A5_PACKAGES: [&str; 6] = [
 
 /// Every feature the A5 packages declare, `default` aside, less [`A5_EXCLUDED_FEATURES`]; a test holds
 /// this to the manifests.
-pub const A5_FEATURES: [&str; 4] = [
+pub const A5_FEATURES: [&str; 5] = [
     "control-test",
     "edge-id-skip",
     "fault-injection",
+    "host-selectors",
     "occupier-hold",
 ];
 
@@ -271,7 +272,7 @@ mod tests {
             selection_identity(&A5),
             "profile=a5 packages=grax,grax-index,grax-query,grax-server,grax-storage,grax-traverse \
              filter=kind(test) compile=all-package-targets \
-             features=control-test,edge-id-skip,fault-injection,occupier-hold"
+             features=control-test,edge-id-skip,fault-injection,host-selectors,occupier-hold"
         );
         assert_eq!(
             selection_identity(&A6),

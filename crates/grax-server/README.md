@@ -57,62 +57,93 @@ backup_root = "backups"
 ```
 
 It exits with `0` when the configuration is valid and the database was opened or created and
-released, and with `2` when the configuration is refused. A database path that holds a redb file
-exits with `3`, naming it and leaving it untouched: rebuild the database from its source data, as
-there is no migration tool.
+released, or when a stop came before it was opened, and with `2` when the configuration is refused.
+A database path that holds a redb file exits with `3`, naming it and leaving it untouched: rebuild
+the database from its source data, as there is no migration tool.
 
 A valid configuration opens the database at `database.path`, or creates it where there is none,
-says which with `database=opened` or `database=created` and starts the service over it. Before it
+says which with `database=opened` or `database=created`, and starts the service over it. Before it
 listens it waits, at most 5 seconds, for the first check of the store, and writes one line to the
 log and to standard error: `event=readiness`, with `readiness` (`ready`, `degraded` or
-`not_ready`), `health` and `reasons` (`none`, or names separated by commas). A store whose health is
-`failed` is not served: no address is bound, the service is shut down and the exit is `3`. In every
-other case the server serves, also when it is not ready or the check has not ended. A signal during
-the wait ends it, and nothing is bound; the line is still written, and may then say
-`health=unknown` because the check had not ended. It listens HTTP first. For each listener it writes
-`event=listening`, with the protocol, the address and the real port, to the log and to standard
-error. An address that cannot be bound exits with `5`. A signal stops
-it; a second one changes nothing and is said once. The shutdown waits for requests still being
-served at most `shutdown.transport_join_ms`, and one that outlasts it makes the exit `7`. Each step
-of the shutdown and how each listener ended are then written to standard error. If the thread that
-reads the signals panics, later signals are swallowed without a word, and the process must then be
-killed. A database that cannot be opened or created exits with `3`, or with `4` when the refusal is
-a resource limit or the memory settings. The line of a refusal names what was detected where that
-is known: the engine, the layout finding, and in `detected_schema` the schema number the store
-holds. A database that another process or handle holds also exits with `3`, with
-`detail=lock_conflict`; its holder is not disturbed. While another process is still creating a
-database, the refusal can name another detail; the start can be tried again. It exits with `7` when
-the shutdown has a failed step, when it does not release the database, and when accepted writes,
-the scheduler or the writer were unfinished at its end: it then waits for them without limit,
-writing `event=waiting detail=unfinished_work`, and closes nothing before they are done. If the
-service cannot be started, or a line of the report cannot be written, it exits with `4`, and after
-a panic with `6`; a failure while a refusal is being reported keeps the refusal's number. A service
-that was started is shut down after any failure, and the server does not exit before it has that
-shutdown's report. If the shutdown's coordinator panics twice, the server can exit with `7` without
-closing the logs or the database, saying so on standard error; committed data is kept, and log
-lines still queued can be lost. Once the database is open the server installs its log, on the
-stream `logging.destination` names, and the service's shutdown closes it before the database,
-waiting at most `shutdown.log_join_ms`. The first line of the log is `event=identity`, with the
-engine's identity and a `run_id` of this run; it and a failure of the start after it are written
-whatever `logging.filter` says, in `logging.format`, and also to standard error when the log goes
-to standard output. A log that cannot be installed exits with `4`; a process takes one. The log
-reserves about 64 MiB from the database's memory budget, so a very small memory setting now exits
-with `4`. A run that would otherwise succeed exits with `7` if its log did not close cleanly and in
-time. Diagnostics name keys, error kinds, what was detected of a refused database and, for a panic,
-the code location, never your configuration values or paths, apart from the addresses it listens
-on, stored data or panic messages. A listener that stops serving by itself is not restarted: the
-server keeps waiting for a stop, and then exits with `7`. The same entry point is available as
-`grax_server::run_host`, which runs until the `HostStop` given with `with_stop` is raised. It
-builds a runtime of its own, so do not call it from inside one, and ends that runtime once the
-service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work still running on its
-threads. Its first call installs the process panic hook the server uses, which keeps the message of
-a panic it contains off standard error. Once the hook is installed, by this entry or by starting a
-service, a panic on a thread whose name starts with `grax-` (reserved for Grax), or on the calling
-thread during `run_host`, writes only the thread and the code location to standard error and does
-not reach a panic hook your program installed earlier. Other threads are unaffected, and a runtime
-you build is yours. A process that replaces the hook afterwards loses the protection. While a call
-into the storage engine is stuck, neither the exit number nor a limit on how long the exit takes is
-guaranteed yet.
+`not_ready`), `health` and `reasons` (`none`, or names separated by commas). A store whose health
+is `failed` is not served: no address is bound, the service is shut down and the exit is `3`. In
+every other case the server serves, also when it is not ready or the check has not ended. A signal
+during the wait ends it, and nothing is bound; the line is still written, and may then say
+`health=unknown` because the check had not ended. It listens HTTP first. For each listener it
+writes `event=listening`, with the protocol, the address and the real port, to the log and to
+standard error. An address that cannot be bound exits with `5`. Once both listen it writes
+`event=startup_report` to the same two places: `database`, `config_schema`, `config_digest`,
+`http`, `grpc`, `health` (the store's health at the first check, as in the readiness line) and
+`open_report`. After an open, `open_report=available` comes with `open_elapsed_ms`,
+`open_elapsed_check`, `log_bytes_before_open`, `log_bytes_check`, `replay_volume` and
+`disk_headroom_bytes`, each a number, a check against the recovery budget or `unavailable`; after a
+create it is `unavailable`. `log_bytes_before_open` is the size of the write-ahead log found in the
+database before the open, which only approximates what recovery read; `open_elapsed_ms` covers the
+engine open alone. The `exit=` and `detail=` of an `event=failed` line say what failed, at the
+start or later. Every such line ends with `health`: the store's health as last observed once the
+first check has been made (in a failed shutdown, as it was when the shutdown began), and `unknown`
+before it. A report line that a stream refuses is a failed start: `service_refused`,
+`detail=logging`. The settings themselves are the `event=setting` lines, which name each key and
+where its value came from, not the value. A signal stops it; a second one changes nothing, and the
+shutdown of the service says so once. A signal before both addresses are bound is not a failure:
+the start goes no further, `event=stopping phase=startup` says so, what was acquired is released
+and the exit is `0` if that went well. The open itself is not interrupted. The shutdown waits for
+requests still being served at most `shutdown.transport_join_ms`, and one that outlasts it makes
+the exit `7`. After the shutdown of a service that was started, standard error gets, in this order:
+each step of the shutdown; how each listener ended; `event=late_close` where the database was
+closed late; how each log closed (`outcome=unknown` where that is not known); an `event=write` line
+for each write the shutdown waited for, with its status, code, whether its caller was answered and
+its `request_id`; how many there were (`event=writes`; the list is not claimed to be complete);
+what became of the database; `event=failed` where the shutdown is what failed the run, a failure of
+the start having been said before it; and last `event=exit`, with the exit class, `result` for the
+shutdown itself and `release` for the database. A run that started no service gets no `event=exit`.
+These lines can be lost when a log did not close in time or how it closed is not known. A standard
+error that is blocked otherwise holds the exit. If the thread that reads the signals panics, later
+signals are swallowed without a word, and the process must then be killed. A database that cannot
+be opened or created exits with `3`, or with `4` when the refusal is a resource limit or the memory
+settings. The line of a refusal names what was detected where that is known: the engine, the layout
+finding, and in `detected_schema` the schema number the store holds. A database that another
+process or handle holds also exits with `3`, with `detail=lock_conflict`; its holder is not
+disturbed. While another process is still creating a database, the refusal can name another detail;
+the start can be tried again. It exits with `7` when the shutdown has a failed step, when it does
+not release the database, and when accepted writes, the scheduler or the writer were unfinished at
+its end: it then waits for them without limit, writing `event=waiting detail=unfinished_work`, and
+closes nothing before they are done. If the service cannot be started, or a line of the report
+cannot be written, it exits with `4`, and after a panic with `6`; a failure while a refusal is
+being reported keeps the refusal's number. A service that was started is shut down after any
+failure, and the server does not exit before it has that shutdown's report. If the shutdown's
+coordinator panics twice, the server can exit with `7` without closing the logs or the database,
+saying so on standard error; committed data is kept, and log lines still queued can be lost. Once
+the database is open the server installs its log, on the stream `logging.destination` names, and
+the service's shutdown closes it before the database, waiting at most `shutdown.log_join_ms`. The
+first line of the log is `event=identity`, with the engine's identity and a `run_id` of this run;
+it, the readiness line, the address lines, the startup report and a failure of the start after the
+first are written whatever `logging.filter` says, in `logging.format`, and also to standard error
+when the log goes to standard output. A log that cannot be installed exits with `4`; a process
+takes one. The log reserves about 64 MiB from the database's memory budget, so a very small memory
+setting now exits with `4`. A run that would otherwise succeed exits with `7` if its log did not
+close cleanly and in time. Diagnostics name keys, error kinds, what was detected of a refused
+database and, for a panic, the code location, never your configuration values or paths, stored data
+or panic messages. The two values from outside that they do show are the addresses the server
+listens on and the request id of a write awaited at shutdown. The server assigns it to each request
+it serves and returns it as `x-request-id`; a value the client sends is replaced. A library caller
+that passes its own id should put nothing secret in it. The id is the last field of its line,
+quoted as a JSON string of printable ASCII, and cut at 128 characters, which `request_id_cut=true`
+says. The id only joins a write line to the log entries of the same request. It is a counter that
+starts again in each process, so it identifies a request only within one run; write lines carry no
+run id, so runs are told apart by their place in the output. A listener that stops serving by
+itself is not restarted: the server keeps waiting for a stop, and then exits with `7`. The same
+entry point is available as `grax_server::run_host`, which runs until the `HostStop` given with
+`with_stop` is raised. It builds a runtime of its own, so do not call it from inside one, and ends
+that runtime once the service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work
+still running on its threads. Its first call installs the process panic hook the server uses, which
+keeps the message of a panic it contains off standard error. Once the hook is installed, by this
+entry or by starting a service, a panic on a thread whose name starts with `grax-` (reserved for
+Grax), or on the calling thread during `run_host`, writes only the thread and the code location to
+standard error and does not reach a panic hook your program installed earlier. Other threads are
+unaffected, and a runtime you build is yours. A process that replaces the hook afterwards loses the
+protection. While a call into the storage engine is stuck, neither the exit number nor a limit on
+how long the exit takes is guaranteed yet.
 
 ## Constructing a service
 

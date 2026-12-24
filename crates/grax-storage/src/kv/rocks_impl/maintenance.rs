@@ -63,11 +63,49 @@ fn armed_property(engine: &PropName) -> FigureProperty {
     }
 }
 
+/// Each family's reading of one property, taken when first needed and kept.
+pub(super) struct FamilyReadings<R> {
+    read: R,
+    held: [Option<Result<Option<u64>, StorageError>>; CfId::ALL.len()],
+}
+
+impl<R: FnMut(CfId) -> Result<Option<u64>, StorageError>> FamilyReadings<R> {
+    fn new(read: R) -> Self {
+        Self {
+            read,
+            held: std::array::from_fn(|_| None),
+        }
+    }
+
+    /// The readings of `families` added up. The first of them that failed gives the figure its
+    /// error, and one the engine gave no value for makes the whole figure unavailable.
+    pub(super) fn sum(&mut self, families: &[CfId]) -> MaintenanceFigure {
+        let mut sum = 0u64;
+        for &family in families {
+            let read = &mut self.read;
+            let value = match CfId::ALL.iter().position(|candidate| *candidate == family) {
+                Some(index) => self.held[index]
+                    .get_or_insert_with(|| read(family))
+                    .clone()?,
+                None => read(family)?,
+            };
+            let Some(value) = value else {
+                return Ok(MeasurementAvailability::Unavailable);
+            };
+            sum = sum
+                .checked_add(value)
+                .ok_or(StorageError::CounterOverflow("maintenance figure"))?;
+        }
+        Ok(MeasurementAvailability::Available(sum))
+    }
+}
+
 impl RocksDatabaseOwner {
     /// Every figure, each read on its own.
     pub(super) fn collect_maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
         let figures = MaintenanceFigures {
-            reclaimable_estimate: self.reclaimable_figure(),
+            reclaimable_estimate: self
+                .reclaimable_figure(self.sum_over_families(Summed::TableFiles)),
             pending_compaction: self.sum_over_families(Summed::PendingCompaction),
             disk_headroom: self.disk_headroom_figure(store),
         };
@@ -81,11 +119,8 @@ impl RocksDatabaseOwner {
 
     /// The table-file bytes less the estimate of live data, each summed over every family first,
     /// then clamped at zero.
-    pub(super) fn reclaimable_figure(&self) -> MaintenanceFigure {
-        match (
-            self.sum_over_families(Summed::TableFiles),
-            self.sum_over_families(Summed::LiveData),
-        ) {
+    pub(super) fn reclaimable_figure(&self, table_files: MaintenanceFigure) -> MaintenanceFigure {
+        match (table_files, self.sum_over_families(Summed::LiveData)) {
             (
                 Ok(MeasurementAvailability::Available(files)),
                 Ok(MeasurementAvailability::Available(live)),
@@ -102,20 +137,17 @@ impl RocksDatabaseOwner {
         self.sum_over(property, &CfId::ALL)
     }
 
-    /// One engine property summed over `families`. A family the engine gives no value for makes
-    /// the whole figure unavailable.
+    /// One engine property summed over `families`.
     pub(super) fn sum_over(&self, property: Summed, families: &[CfId]) -> MaintenanceFigure {
-        let mut sum = 0u64;
-        for &family in families {
-            let value = self.family_reading(property.engine(), family)?;
-            let Some(value) = value else {
-                return Ok(MeasurementAvailability::Unavailable);
-            };
-            sum = sum
-                .checked_add(value)
-                .ok_or(StorageError::CounterOverflow("maintenance figure"))?;
-        }
-        Ok(MeasurementAvailability::Available(sum))
+        self.family_readings(property).sum(families)
+    }
+
+    /// The readings of one engine property, for figures that add up the same families.
+    pub(super) fn family_readings(
+        &self,
+        property: Summed,
+    ) -> FamilyReadings<impl FnMut(CfId) -> Result<Option<u64>, StorageError> + '_> {
+        FamilyReadings::new(move |family| self.family_reading(property.engine(), family))
     }
 
     /// One family's reading of the engine property `engine`: the answer a test armed for that
@@ -198,6 +230,33 @@ mod tests {
             Ok(MeasurementAvailability::Available(sum)) => sum,
             other => panic!("expected an available sum, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sums_over_the_same_families_ask_each_family_once_and_keep_their_own_failures() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let outside = CfId::ALL[CfId::ALL.len() - 1];
+        let mut readings = FamilyReadings::new(|family| {
+            asked.borrow_mut().push(family);
+            Ok((family != outside).then_some(1))
+        });
+        let some = &CfId::ALL[..2];
+        assert!(matches!(
+            readings.sum(some),
+            Ok(MeasurementAvailability::Available(2))
+        ));
+        let all = readings.sum(&CfId::ALL);
+        assert!(matches!(all, Ok(MeasurementAvailability::Unavailable)));
+        // A family with no value outside a sum's own families leaves that sum whole.
+        assert!(matches!(
+            readings.sum(some),
+            Ok(MeasurementAvailability::Available(2))
+        ));
+        assert!(matches!(
+            readings.sum(&CfId::ALL),
+            Ok(MeasurementAvailability::Unavailable)
+        ));
+        assert_eq!(*asked.borrow(), CfId::ALL);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use grax_storage::{Database as Storage, FaultSite, FaultStatusKind};
+use grax_storage::{path_is_claimed_for_test, Database as Storage, FaultSite, FaultStatusKind};
 
 use super::open_tests::{in_module_child, input, Captured, Fixture};
 use super::readiness_panic_tests::AFTER_PANIC;
@@ -24,7 +24,7 @@ macro_rules! in_a_child {
     ($name:ident, $body:ident) => {
         #[test]
         fn $name() {
-            in_module_child("startup_tests", stringify!($name), $body);
+            in_module_child("startup_readiness_tests", stringify!($name), $body);
         }
     };
 }
@@ -55,6 +55,22 @@ fn readiness_line(lines: &[String]) -> &str {
     &lines[at]
 }
 
+/// The health the startup report gives.
+fn reported_health(lines: &[String]) -> &str {
+    let report = lines
+        .iter()
+        .find(|line| line.starts_with("event=startup_report "))
+        .expect("a startup report");
+    let mut words = report.split_whitespace();
+    let health = words.find_map(|word| word.strip_prefix("health="));
+    health.expect("a health in the report")
+}
+
+fn failed_line(lines: &[String]) -> &str {
+    let line = lines.iter().find(|line| line.starts_with("event=failed "));
+    line.expect("a failure line")
+}
+
 fn listeners(lines: &[String]) -> usize {
     let bound = lines.iter().filter(|line| line.starts_with(LISTENING));
     bound.count()
@@ -74,6 +90,7 @@ fn sound() {
         readiness_line(&lines),
         "event=readiness readiness=ready health=healthy reasons=none"
     );
+    assert_eq!(reported_health(&lines), "healthy", "{lines:?}");
     assert_eq!(listeners(&lines), 2, "{lines:?}");
 }
 
@@ -96,17 +113,53 @@ fn refused(label: &str, arm: fn(&mut HostInput)) {
         "{line}"
     );
     assert!(line.contains("storage_failed"), "{line}");
-    let failed = "event=failed exit=storage_refused detail=readiness readiness=not_ready \
-                  health=failed";
-    assert!(
-        lines.iter().any(|line| line.starts_with(failed)),
-        "{lines:?}"
-    );
+    let line = failed_line(&lines);
+    let failed = "event=failed exit=storage_refused detail=readiness readiness=not_ready reasons=";
+    assert!(line.starts_with(failed), "{line}");
+    assert!(line.ends_with(" health=failed"), "{line}");
+    assert_eq!(line.matches("health=").count(), 1, "{line}");
     assert_eq!(listeners(&lines), 0, "{lines:?}");
     assert_eq!(run.http_outcome(), None);
     assert!(released(&run), "{:?} {lines:?}", run.close_status());
     drop(run);
     Storage::open(fixture.database()).expect("the database is free");
+}
+
+/// A run whose HTTP address is already taken, over a store made by `arm` into the case wanted.
+fn bind_refused(label: &str, arm: fn(&mut HostInput), health: &str) {
+    let fixture = Fixture::new(label);
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let set = format!("server.listen={}", held.local_addr().unwrap());
+    let (run, lines) = run(&fixture, |input| {
+        let last = input.arguments.len() - 1;
+        input.arguments[last] = set.into();
+        arm(input);
+    });
+    assert_eq!(
+        run.exit_class(),
+        ExitClass::ListenerBindFailure,
+        "{lines:?}"
+    );
+    let line = failed_line(&lines);
+    assert!(line.ends_with(&format!(" health={health}")), "{line}");
+}
+
+in_a_child!(a_bind_failure_says_a_sound_store_is_healthy, bind_sound);
+
+fn bind_sound() {
+    bind_refused("bind-sound", |_| {}, "healthy");
+}
+
+in_a_child!(
+    a_bind_failure_says_what_was_observed_of_the_store,
+    bind_unwritable
+);
+
+fn bind_unwritable() {
+    let unwritable = |input: &mut HostInput| {
+        inject(input, FaultStatusKind::Io, FaultSite::Flush);
+    };
+    bind_refused("bind-unwritable", unwritable, "write_unavailable");
 }
 
 in_a_child!(a_failed_store_is_refused_with_nothing_bound, failed);
@@ -139,6 +192,7 @@ fn unwritable() {
         "{line}"
     );
     assert!(line.contains("write_unavailable"), "{line}");
+    assert_eq!(reported_health(&lines), "write_unavailable", "{lines:?}");
     assert_eq!(listeners(&lines), 2, "{lines:?}");
     assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
     assert!(run.shutdown_report().is_some());
@@ -159,6 +213,7 @@ fn unreadable() {
         "{line}"
     );
     assert!(line.contains("read_check_failing"), "{line}");
+    assert_eq!(reported_health(&lines), "unknown", "{lines:?}");
     assert_eq!(listeners(&lines), 2, "{lines:?}");
     assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
     assert!(run.shutdown_report().is_some());
@@ -361,7 +416,9 @@ fn json() {
     let run = run_host(input(&fixture.root, &set, &error));
     assert_eq!(run.exit_class(), ExitClass::Clean);
     let text = error.text();
-    let mut said = text.lines().filter(|line| line.contains("readiness"));
+    let mut said = text
+        .lines()
+        .filter(|line| line.contains(r#""event":"readiness""#));
     let line: serde_json::Value = serde_json::from_str(said.next().expect("a line")).unwrap();
     assert!(said.next().is_none(), "{text}");
     for (key, value) in [
@@ -372,4 +429,49 @@ fn json() {
     ] {
         assert_eq!(line[key], value, "{line}");
     }
+    let mut reports = text.lines().filter(|line| line.contains("startup_report"));
+    let report: serde_json::Value =
+        serde_json::from_str(reports.next().expect("a report")).unwrap();
+    assert_eq!(report["health"], "healthy", "{report}");
+}
+
+in_a_child!(
+    a_start_that_fails_with_the_readiness_threads_running_releases_the_database,
+    fails_with_threads
+);
+
+fn fails_with_threads() {
+    let fixture = Fixture::new("fails-with-threads");
+    // The hook goes to the probe thread of the service started on this thread, and is dropped with
+    // that thread.
+    let (polling, polled) = mpsc::channel();
+    plant_poll_hook(
+        move || {
+            let _ = polling.send(());
+        },
+        Duration::from_secs(10),
+    );
+    let (run, lines) = run(&fixture, |input| {
+        input.probes.before_construction = Some(Box::new(|_: &Storage| {
+            crate::hosted::arm_start_panic();
+        }));
+    });
+    assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{lines:?}");
+    let failed = "event=failed exit=task_panicked detail=startup location=hosted.rs:";
+    assert!(
+        lines.iter().any(|line| line.starts_with(failed)),
+        "{lines:?}"
+    );
+    assert!(released(&run), "{lines:?}");
+    // A hook no thread took would leave its sender held here, and one a live thread holds too.
+    let gone = loop {
+        match polled.recv_timeout(BOUND) {
+            Ok(()) => {}
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(gone, mpsc::RecvTimeoutError::Disconnected, "{lines:?}");
+    drop(run);
+    assert!(!path_is_claimed_for_test(&fixture.database()).unwrap());
+    Storage::open(fixture.database()).expect("the database is free");
 }

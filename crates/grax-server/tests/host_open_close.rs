@@ -132,8 +132,11 @@ fn assert_run(text: &str, state: &str) {
         format!("engine_identity=rocksdb database={state}")
     );
     assert_eq!(
-        *lines.last().unwrap(),
-        "engine_identity=rocksdb event=database_close status=released",
+        lines[lines.len() - 2..],
+        [
+            "engine_identity=rocksdb event=database_close status=released",
+            "engine_identity=rocksdb event=exit exit=clean result=clean release=released",
+        ],
         "{text}"
     );
 }
@@ -215,7 +218,7 @@ fn refused_directory() {
         "engine_identity=rocksdb event=starting\n\
 engine_identity=rocksdb event=failed exit=storage_refused detail=io error=Io \
 detected_kind=directory detected_engine=unobserved detected_schema=unobserved \
-open_phase=BeforeEngine\n"
+open_phase=BeforeEngine health=unknown\n"
     );
     assert_eq!(std::fs::read(path.join("secret_marker")).unwrap(), b"kept");
     assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);

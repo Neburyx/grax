@@ -154,9 +154,9 @@ mod tests {
     }
 
     /// Run with signals and a handle, and see that the run kept no share of the handle.
-    fn run(input: HostInput, expected: ExitClass) {
+    fn run(mut input: HostInput, expected: ExitClass) {
         let stop = HostStop::new();
-        stop.request();
+        input.probes.stop_when_served = true;
         let run = run_host(input.with_stop(stop.clone()).with_signals());
         assert_eq!(run.exit_class(), expected);
         assert_eq!(stop.shares(), 1, "the signal thread is alive");
@@ -259,7 +259,7 @@ mod tests {
             error.text(),
             "engine_identity=rocksdb event=starting\n\
              engine_identity=rocksdb event=failed exit=service_refused detail=signals \
-             error=PermissionDenied\n"
+             error=PermissionDenied health=unknown\n"
         );
         assert!(!root.join("grax.db").exists());
         std::fs::remove_dir_all(&root).unwrap();

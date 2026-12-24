@@ -23,7 +23,7 @@ fn main() {
         let engine = grax_storage::EngineIdentity::of_this_build().persisted_name();
         eprintln!(
             "engine_identity={engine} event=failed exit=configuration_invalid \
-             detail=unsupported_platform"
+             detail=unsupported_platform health=unknown"
         );
         std::process::exit(i32::from(
             grax_server::ExitClass::ConfigurationInvalid.code(),

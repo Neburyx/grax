@@ -22,7 +22,7 @@ const REDB_FILE: &[u8] = b"redb\x1a\x0a\xa9\x0d\x0apayload-that-must-survive";
 const REDB_REFUSED: &str = "engine_identity=rocksdb event=starting\n\
 engine_identity=rocksdb event=failed exit=storage_refused detail=migration_required_rebuild \
 error=InvalidExistingTarget detected_kind=file detected_engine=redb detected_schema=unobserved \
-guidance=\"rebuild from source data; there is no migration tool\"\n";
+guidance=\"rebuild from source data; there is no migration tool\" health=unknown\n";
 
 struct Fixture {
     root: PathBuf,
@@ -193,7 +193,7 @@ fn binary(directory: &Path) -> Output {
 fn invalid(fields: &str) -> String {
     format!(
         "engine_identity=rocksdb event=starting\n\
-engine_identity=rocksdb event=failed exit=configuration_invalid detail=database_path {fields}\n"
+engine_identity=rocksdb event=failed exit=configuration_invalid detail=database_path {fields} health=unknown\n"
     )
 }
 
@@ -294,7 +294,7 @@ fn a_file_that_is_not_a_redb_file_is_not_reported_as_one() {
         String::from_utf8(error.0.lock().unwrap().clone()).unwrap(),
         "engine_identity=rocksdb event=starting\n\
 engine_identity=rocksdb event=failed exit=configuration_invalid detail=database_path \
-error=InvalidExistingTarget detected_kind=file\n"
+error=InvalidExistingTarget detected_kind=file health=unknown\n"
     );
     assert_eq!(snapshot(&fixture.root), before);
 }
@@ -436,7 +436,7 @@ fn assert_refused(fixture: &Fixture, attempt: usize, line: &str) {
         text,
         format!(
             "engine_identity=rocksdb event=starting\n\
-engine_identity=rocksdb event=failed exit=storage_refused {line}\n"
+engine_identity=rocksdb event=failed exit=storage_refused {line} health=unknown\n"
         ),
         "{attempt}"
     );

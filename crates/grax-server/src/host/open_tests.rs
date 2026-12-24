@@ -18,7 +18,7 @@ use grax_storage::{
 };
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-use super::{configure, open, run_host, ExitClass, HostInput, HostRun, HostStop, Probes};
+use super::{configure, open, run_host, ExitClass, HostInput, HostRun, Probes};
 use crate::{CloseDetail, ReleaseStatus, RetainedDatabase};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
@@ -30,7 +30,7 @@ const BOUND: Duration = Duration::from_secs(30);
 
 /// Which run of a test's loops this child is. Dropped at the end of the body, it checks that the
 /// loops made as many cases as the parent ran.
-struct Cases {
+pub(super) struct Cases {
     selected: usize,
     seen: usize,
     count: usize,
@@ -38,7 +38,7 @@ struct Cases {
 
 impl Cases {
     /// Whether the run that comes next is this child's.
-    fn take(&mut self) -> bool {
+    pub(super) fn take(&mut self) -> bool {
         let mine = self.seen == self.selected;
         self.seen += 1;
         mine
@@ -95,23 +95,6 @@ impl Write for Captured {
     }
 }
 
-/// An error stream that asks the run to stop at the line of the last listener, compact or JSON.
-pub(super) struct StopAtListening<W>(pub(super) W, pub(super) HostStop);
-
-impl<W: Write> Write for StopAtListening<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let line = String::from_utf8_lossy(bytes);
-        if line.contains("listening") && line.contains("grpc") {
-            self.1.request();
-        }
-        self.0.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
 /// What the log's line for a change of readiness holds.
 pub(super) const READINESS_CHANGED: &str = "readiness changed";
 
@@ -149,15 +132,15 @@ pub(super) fn input(directory: &Path, arguments: &[&str], error: &Captured) -> H
         "--set",
         "server.listen=127.0.0.1:0",
     ];
-    let stop = HostStop::new();
-    HostInput::new(
+    let mut input = HostInput::new(
         arguments.iter().chain(&listen).map(Into::into).collect(),
         Vec::new(),
         Some(directory.to_path_buf()),
         Box::new(io::sink()),
-        Box::new(StopAtListening(error.clone(), stop.clone())),
-    )
-    .with_stop(stop)
+        Box::new(error.clone()),
+    );
+    input.probes.stop_when_served = true;
+    input
 }
 
 /// Run `body` in a bounded child of this test binary, as a contained panic goes through the process
@@ -180,6 +163,16 @@ pub(super) fn in_module_child(module: &str, test: &str, body: fn()) -> Option<St
 /// Run `body` in `count` such children, each taking one of the cases, so that no process opens a
 /// database twice. The parent gets what they all wrote.
 fn in_children(test: &str, count: usize, body: fn(&mut Cases)) -> Option<String> {
+    in_module_children("open_tests", test, count, body)
+}
+
+/// [`in_children`] for a test of another module of the host.
+pub(super) fn in_module_children(
+    module: &str,
+    test: &str,
+    count: usize,
+    body: fn(&mut Cases),
+) -> Option<String> {
     if let Some(selected) = std::env::var_os(CASE) {
         let selected = selected.to_str().unwrap().parse().unwrap();
         assert!(selected < count, "no case {selected}");
@@ -191,7 +184,7 @@ fn in_children(test: &str, count: usize, body: fn(&mut Cases)) -> Option<String>
         return None;
     }
     let bound = Instant::now() + TEST_BOUND;
-    let test = format!("open_tests::{test}");
+    let test = format!("{module}::{test}");
     Some((0..count).map(|case| child(&test, case, bound)).collect())
 }
 
@@ -292,7 +285,7 @@ fn unconfirmed_settlement() {
         [
             "event=database_close status=released settlement=recovered",
             "event=failed exit=shutdown_step_failed detail=scheduler_settlement_panicked \
-             settlement=recovered",
+             settlement=recovered health=unknown",
         ]
     );
     assert!(!path_is_claimed_for_test(&fixture.database()).unwrap());
@@ -323,7 +316,7 @@ fn panic_around_the_close() {
         lines[lines.len() - 2..],
         [
             "event=database_close status=not_completed close=Panicked",
-            "event=failed exit=shutdown_step_failed detail=database_close close=Panicked",
+            "event=failed exit=shutdown_step_failed detail=database_close close=Panicked health=unknown",
         ]
     );
 }
@@ -460,7 +453,7 @@ fn refused_log_reservation() {
         error.lines(),
         [
             "event=starting",
-            "event=failed exit=service_refused detail=logging error=ResourceLimit",
+            "event=failed exit=service_refused detail=logging error=ResourceLimit health=unknown",
             "event=database_close status=released",
         ]
     );
@@ -680,7 +673,7 @@ fn a_failure_that_cannot_be_reported_keeps_its_class_and_closes_the_database() {
 }
 
 /// A fixture for one of the two routes: the database is made beforehand for a reopen.
-fn prepared(label: &str, existing: bool) -> Fixture {
+pub(super) fn prepared(label: &str, existing: bool) -> Fixture {
     let fixture = Fixture::new(label);
     if existing {
         drop(Storage::create(fixture.database()).unwrap());
@@ -695,7 +688,7 @@ fn assert_ends(error: &Captured, closed: &str, failed: &str) {
         lines[lines.len() - 2..],
         [
             format!("event=database_close {closed}"),
-            format!("event=failed exit=shutdown_step_failed {failed}"),
+            format!("event=failed exit=shutdown_step_failed {failed} health=unknown"),
         ],
         "{lines:?}"
     );

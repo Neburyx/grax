@@ -5537,6 +5537,9 @@ mod phase5_gate {
                 ("scheduler_id", 7, Type::Uint64, None),
                 ("config_fingerprint", 8, Type::Uint64, None),
                 ("capabilities", 9, Type::Message, None),
+                ("storage_engine", 10, Type::String, None),
+                ("schema_version", 11, Type::Uint32, None),
+                ("build_version", 12, Type::String, None),
             ],
         );
         assert_field_type_name(

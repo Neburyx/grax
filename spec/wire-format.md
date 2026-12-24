@@ -258,6 +258,21 @@ the V2 loopback/anonymous owner, the response is the same sanitized `InvalidArgu
 existence or ownership detail, handle value, or control metadata appears in the response or access
 log.
 
+### Build identity
+
+`GET /health` (and `HealthResponse`, fields 10 to 12) also says what build is answering. The three
+members follow `capabilities` and all are required:
+
+| Member | JSON | Protobuf | Value |
+|---|---|---|---|
+| `storage_engine` | string | `string` | The storage engine of the server's build, 1 to 64 bytes. It is for display; a client does not branch on it. |
+| `schema_version` | integer | `uint32` | The storage schema version of the build, 1 to 4294967295. |
+| `build_version` | string | `string` | The server's version, 1 to 64 bytes. |
+
+A missing, `null`, wrong-type or out-of-bounds member refuses the whole document. Protobuf cannot tell an
+empty string or a zero from an absent field, so both forms refuse them. An open store is always of the
+build's engine and schema version, since both are checked at open.
+
 ### Capability advertisement
 
 The `GET /health` response (and its gRPC `HealthResponse` mirror) carries a `capabilities` field: a

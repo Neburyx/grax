@@ -491,6 +491,53 @@ fn is_sub_multiset(subset: &[String], set: &[String]) -> bool {
     })
 }
 
+/// The health response names the storage engine: a required member, and the value this build
+/// sends in it. Only these two spellings, and only in these files.
+const MEMBER: &str = ENGINE_NEEDLES[1];
+const VALUE: &str = ENGINE_NEEDLES[3];
+const ENGINE_ALLOWANCE: [(&str, &str); 24] = [
+    (
+        "fixtures/v3/control/unsupported_version_health_response.json",
+        MEMBER,
+    ),
+    (
+        "fixtures/v3/control/unsupported_version_health_response.json",
+        VALUE,
+    ),
+    (
+        "fixtures/v3/control/unsupported_version_health_response.pb",
+        VALUE,
+    ),
+    ("fixtures/v3/health/capability_default.json", MEMBER),
+    ("fixtures/v3/health/capability_default.json", VALUE),
+    ("fixtures/v3/health/capability_default.pb", VALUE),
+    ("fixtures/v3/health/capability_populated.json", MEMBER),
+    ("fixtures/v3/health/capability_populated.json", VALUE),
+    ("fixtures/v3/health/capability_populated.pb", VALUE),
+    ("src/codec.rs", MEMBER),
+    ("src/dto.rs", MEMBER),
+    ("src/fixtures/health_admin.rs", MEMBER),
+    ("src/fixtures/health_admin.rs", VALUE),
+    ("src/proto.rs", MEMBER),
+    ("tests/consumer_contract_framing_admin.rs", MEMBER),
+    ("tests/consumer_contract_proto.rs", MEMBER),
+    ("tests/consumer_surface.rs", MEMBER),
+    ("tests/fixture_producer.rs", MEMBER),
+    ("tests/fixture_producer.rs", VALUE),
+    ("tests/health_capabilities.rs", MEMBER),
+    ("tests/health_capabilities.rs", VALUE),
+    ("tests/proto_admin_control.rs", MEMBER),
+    ("tests/proto_checked.rs", MEMBER),
+    ("tests/proto_tags.rs", MEMBER),
+];
+
+/// The hits that no allowance covers.
+fn not_allowed(hits: Vec<(String, &'static str)>) -> Vec<(String, &'static str)> {
+    hits.into_iter()
+        .filter(|(file, needle)| !ENGINE_ALLOWANCE.contains(&(file.as_str(), *needle)))
+        .collect()
+}
+
 /// `(file, needle)` for every engine spelling found, ASCII-case-insensitively, under `root`.
 fn engine_spellings(root: &Path) -> Vec<(String, &'static str)> {
     let mut hits = Vec::new();
@@ -556,7 +603,7 @@ fn serde_mechanisms_are_the_expected_subset_of_the_pinned_rows() {
 
 #[test]
 fn no_engine_spelling_under_the_crate() {
-    let hits = engine_spellings(&crate_root());
+    let hits = not_allowed(engine_spellings(&crate_root()));
     assert!(hits.is_empty(), "engine spellings found: {hits:?}");
 }
 
@@ -647,6 +694,31 @@ fn serde_scan_self_test() {
         let prefixed = [format!("crates/grax-wire/{row}")];
         assert!(!is_sub_multiset(&prefixed, &pinned), "{row} is pinned");
     }
+}
+
+/// An allowance nothing uses would let the spelling come back unnoticed.
+#[test]
+fn every_engine_allowance_is_used() {
+    let hits = engine_spellings(&crate_root());
+    let stale: Vec<_> = ENGINE_ALLOWANCE
+        .iter()
+        .filter(|(file, needle)| !hits.iter().any(|(f, n)| f == file && n == needle))
+        .collect();
+    assert!(stale.is_empty(), "allowances nothing uses: {stale:?}");
+}
+
+/// The allowance is by file and spelling: it covers neither another spelling in a listed file nor
+/// a listed spelling in another file.
+#[test]
+fn engine_allowance_covers_nothing_else() {
+    let (listed, _) = ENGINE_ALLOWANCE[0];
+    let refused = vec![
+        (listed.to_owned(), ENGINE_NEEDLES[0]),
+        (listed.to_owned(), ENGINE_NEEDLES[2]),
+        ("src/unlisted.rs".to_owned(), MEMBER),
+        ("src/unlisted.rs".to_owned(), VALUE),
+    ];
+    assert_eq!(not_allowed(refused.clone()), refused);
 }
 
 #[test]

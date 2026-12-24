@@ -738,6 +738,7 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
             return Err(HttpAdapterError::Capability(*code));
         }
     };
+    let identity = grax::build_identity();
     let health = WireHealthResponse {
         format_version: WIRE_VERSION,
         state: crate::admin::health_service_state_to_wire(svc.state()),
@@ -748,6 +749,9 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         scheduler_id: svc.scheduler_id(),
         config_fingerprint: svc.config_fingerprint(),
         capabilities,
+        storage_engine: identity.storage_engine.persisted_name().to_owned(),
+        schema_version: identity.schema_version,
+        build_version: identity.build_version.to_owned(),
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;

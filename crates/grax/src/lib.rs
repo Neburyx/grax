@@ -96,6 +96,24 @@ pub use result_set::ResultSet;
 /// Crate version (also the CLI/wire version surface).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// What this build is. A database it has open is of this engine and at this schema version, since
+/// both are checked at open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BuildIdentity {
+    pub storage_engine: EngineIdentity,
+    pub schema_version: u32,
+    pub build_version: &'static str,
+}
+
+/// The identity of this build; reads no database.
+pub fn build_identity() -> BuildIdentity {
+    BuildIdentity {
+        storage_engine: EngineIdentity::of_this_build(),
+        schema_version: grax_storage::tables::SCHEMA_VERSION,
+        build_version: VERSION,
+    }
+}
+
 // Public re-exports of the core type system.
 pub use grax_core::{
     cmp, resource, ActiveServiceClaim, ActiveServiceGuard, CancellationToken, CapabilityEntry,

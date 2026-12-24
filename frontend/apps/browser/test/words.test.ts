@@ -12,12 +12,12 @@ const KEEPS =
   'Grax keeps at most 10,000 rows or 50 MiB of a result in this page. The page stopped receiving rows and requested cancellation. Add a LIMIT, or count and group in the statement.';
 const AT = 'The server ended the answer at the time limit.';
 const ASKED = `${AT} The page asked for 20 s.`;
+const ASKED_READ = `${AT} The page asked for 300 s.`;
 const MISSING = 'Rows may be missing.';
 const REFUSED = 'The statement was refused or may already have run.';
 const READ_REFUSES = 'This run was read-only: a statement that changes data is refused.';
 
-/** A read is sent no deadline. */
-const READ: Sent = { mode: 'read' };
+const READ: Sent = { mode: 'read', deadlineMs: 300_000 };
 const AUTO: Sent = { mode: 'auto', deadlineMs: 20_000 };
 
 const response = (body: object, state = 'complete', rowsDropped = 0) =>
@@ -361,7 +361,11 @@ describe('the words for every end', () => {
   it('for the code of the time limit', () => {
     const code = 'DEADLINE_EXCEEDED';
     const refusal = end({ kind: 'refused', error: { code, message: 'No.' } });
-    server(refusal, { kind: 'error', code, message: 'No.' }, (column) => [AT, ASKED][column] ?? '');
+    server(
+      refusal,
+      { kind: 'error', code, message: 'No.' },
+      (column) => [ASKED_READ, ASKED][column] ?? '',
+    );
   });
 
   it.each(Object.entries(REASONS))('for the reason %s', (reason, sentence) => {
@@ -370,7 +374,7 @@ describe('the words for every end', () => {
 
   it('for the reason of the time limit', () => {
     const body = { kind: 'reason', reason: 'deadline' };
-    server(undefined, body, (column) => [AT, ASKED][column] ?? '');
+    server(undefined, body, (column) => [ASKED_READ, ASKED][column] ?? '');
   });
 
   // The other two kinds of a terminal body are the codes and the reasons above.
@@ -453,9 +457,10 @@ describe('the words for every end', () => {
     ['one clamped', limit(1_500n, true), AUTO, at('1.5 s')],
     ['one raised', limit(300_000n), AUTO, at('300 s')],
     ['one with a part of a second', limit(1_050n, true), AUTO, at('1.05 s')],
-    ['one of a read, which asked for none', limit(5_000n), READ, at('5 s')],
+    ['one of a read, cut shorter than it asked', limit(5_000n, true), READ, at('5 s')],
     ['none reported', null, AUTO, ASKED],
-    ['none reported nor asked for', null, READ, AT],
+    ['none reported of a read', null, READ, ASKED_READ],
+    ['none reported nor asked for', null, { mode: 'read' }, AT],
   ])('says the time limit: %s', (_, effective, sent, sentence) => {
     const bodies = [
       { kind: 'reason', reason: 'deadline' },

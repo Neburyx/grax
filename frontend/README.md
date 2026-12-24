@@ -28,12 +28,13 @@ At most three runs of a tab are not released, over all its clients: `start` refu
 A run's `stop()` asks the server to cancel the statement and waits up to 2 s for its answer to say how
 it ended; after that the run is `stopped`, or *unknown* if it could write. The page's Stop button calls
 it. Neither server lets the page be framed.
-A run that is not in read mode sends the server a deadline: `deadlineMs`, a whole number of
-milliseconds from 20,000 to 300,000, or 20,000 if none is given; `start` refuses any other value. If
-no whole answer has come 5 s after that deadline, the run ends with the failure `overdue`: the page's
-side has given up and sends no cancel, so the statement may have run and the run is *unknown*. An end
-that came before stands, and a cancel that Stop had sent keeps its own second. A read is sent no
-deadline and has no such end; the server's own time limit still holds for it.
+Every run sends the server a deadline. A read is sent 300,000 ms, and `start` takes none for it. A
+run that may write sends `deadlineMs`, a whole number of milliseconds from 20,000 to 300,000, or
+20,000 if none is given; `start` refuses any other value. The server may cut either shorter. If no
+whole answer has come 5 s after the deadline sent, the run ends with the failure `overdue`: the page's
+side has given up and sends no cancel. A read so ended has `failed`; a run that may write is
+*unknown*, since the statement may have run. An end that came before stands, and a cancel that Stop
+had sent keeps its own second.
 The page's `Deadline (ms)` field sets `deadlineMs`; left empty, none is given.
 Its Run button runs one statement at a time; `Start alongside` starts another beside it and says only
 how that one ended. It writes values in its own spelling: only strings and names are in quotes, and

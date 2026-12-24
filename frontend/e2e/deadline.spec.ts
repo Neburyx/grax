@@ -34,7 +34,7 @@ test('a run sends the deadline of its mode, or the one written', async ({ page, 
   // The refused run made no request.
   await asked('POST /query', 'POST /query', 'POST /query');
   const sent = site.log.flatMap(({ path, sent }) => (path === '/query' ? [sent?.timeoutMs] : []));
-  expect(sent).toStrictEqual([20_000, 40_000, null]);
+  expect(sent).toStrictEqual([20_000, 40_000, 300_000]);
 });
 
 test('a write with no answer in time is dropped by the client', async ({ page, site }) => {

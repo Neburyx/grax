@@ -1469,7 +1469,8 @@ test('read-only is off in a new tab, and on it sends every run to be read only',
   await ended(page, 'Complete', 'The statement ran. It was sent read-only, so it changed nothing.');
   await expect(dialog(page)).toHaveCount(0);
   expect(sent.map(({ mode }) => mode)).toEqual(['read', 'read']);
-  expect(sent.map((body) => body.requested_deadline ?? null)).toEqual([null, null]);
+  const most = { timeout_ms: 300_000 };
+  expect(sent.map((body) => body.requested_deadline)).toEqual([most, most]);
   await picture(page, 'readonly', [
     ['.lock', '--accent-text'],
     ['.card .tag', '--accent-text'],

@@ -28,10 +28,10 @@ function fake(storage?: Parameters<typeof createController>[2]) {
       );
       const stop = () => asked.push(`stop ${run}`);
       const close = () => asked.push(`close ${run}`);
-      // As the client's: a read is sent no deadline, every other mode the client's default.
+      // As the client's: a read is sent the most, every other mode the client's default.
       const { mode } = input;
-      const timed = mode === 'read' ? {} : { deadlineMs: 20_000 };
-      return { mode, ...timed, done, released, stop, close } as unknown as ReturnType<Start>;
+      const deadlineMs = mode === 'read' ? 300_000 : 20_000;
+      return { mode, deadlineMs, done, released, stop, close } as unknown as ReturnType<Start>;
     },
   };
   const controller = createController(client, (draw) => frames.push(draw), storage);
@@ -519,7 +519,7 @@ describe('read-only', () => {
     expect(sent).toEqual([{ statement: 'a', mode: 'read' }]);
   });
 
-  it('words the end of a read by the mode it was sent in, with no deadline asked for', async () => {
+  it('words the end of a read by the mode it was sent in, with the deadline that the run says', async () => {
     const { controller, give } = fake();
     controller.setReadOnly(true);
     controller.run('a');
@@ -527,7 +527,7 @@ describe('read-only', () => {
     await give({ kind: 'terminal', end, state: 'deadline', status: 200 } as unknown as RunResult);
     // Outside read mode this end would go on to say that nothing was changed.
     expect(controller.get().entries[0]?.end?.said).toEqual([
-      'The server ended the answer at the time limit.',
+      'The server ended the answer at the time limit. The page asked for 300 s.',
     ]);
   });
 });

@@ -13,8 +13,8 @@ import {
   encodeCancelRequest,
 } from '@grax/wire';
 import { expect, type Page } from '@playwright/test';
-import { REPOSITORY } from '../scripts/repository.ts';
 import { HARNESS } from '../scripts/outputs.ts';
+import { REPOSITORY } from '../scripts/repository.ts';
 import { closing, type Own } from './closing.ts';
 import { forwarder, OCCUPANTS, occupy } from './occupy.ts';
 import { ended, rows, submit } from './page.ts';
@@ -157,7 +157,7 @@ test('a queued read that Stop cancels is stopped, in the words of the server', a
     expect(answered(rig, 503)).toStrictEqual({
       kind: 'terminal',
       handle: rig.handle(),
-      effectiveDeadline: { timeoutMs: 30_000n, clamped: false },
+      effectiveDeadline: { timeoutMs: 300_000n, clamped: false },
       body: { kind: 'reason', reason: 'cancelled', rowsReturned: 0n },
     });
     expect(await rows(page)).toEqual([]);
@@ -175,7 +175,7 @@ test('a queued read that Stop cancels is stopped, in the words of the server', a
 test('a queued statement past its deadline on the server says so', async ({ page }) => {
   test.setTimeout(120_000);
   await cased(async (own) => {
-    // Sooner than the page can ask: only a run that may write sends a deadline, of 20 s at least.
+    // Sooner than the page can ask: a run that may write sends 20 s at least.
     const rig = await queued(own, page, 'auto', ['"timeout_ms":20000', '"timeout_ms":8000']);
     expect(rig.between.replaced()).toBe(1);
     const end = group(15_000, 'the statement ends', rig.whole);
@@ -192,7 +192,7 @@ test('a queued statement past its deadline on the server says so', async ({ page
     });
     expect(await rows(page)).toEqual([]);
     await over(page, rig, end);
-    // The further run is a read, which sends no deadline.
+    // The further run is a read, whose deadline is another and is not replaced.
     expect(rig.between.replaced()).toBe(1);
     await rig.asked('POST /query 504', 'POST /query');
   });

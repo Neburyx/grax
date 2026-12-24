@@ -1815,8 +1815,9 @@ fn public_outcome(barrier: &ShutdownBarrier) -> StepOutcome {
     }
 }
 
-/// What an action's error means at each step: the production scheduler, writer and log actions have
-/// only the one way to fail.
+/// What an action's error means at each step. The production scheduler and writer actions have only
+/// the one way to fail. The log action also reports unfinished durable work, a defensive case that
+/// is classed as a log failure too.
 fn action_failure_cause(step: ShutdownStep) -> FailureCause {
     match step {
         ShutdownStep::StopScheduler => FailureCause::SchedulerWorkerPanicked,

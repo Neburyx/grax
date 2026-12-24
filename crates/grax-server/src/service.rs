@@ -562,8 +562,7 @@ pub struct ExecutionService {
     /// `signal_stop()` call from that action publishes to the same receivers this field's
     /// `subscribe()` hands out.
     listener_control: StopListeners,
-    /// Set for a hosted service; read by its shutdown steps.
-    #[allow(dead_code)]
+    /// Set for a hosted service; read through [`ExecutionService::hosted_options`].
     hosted: Option<HostedOptions>,
 }
 
@@ -630,8 +629,10 @@ impl ExecutionService {
     /// `ServerReadHandle`) to drop; a completed producer task alone does not release the registration
     /// while any such owner remains live. The existing S2 core publishes `Stopping` only after this
     /// action returns, so a live Reader registration keeps the service `Draining`. This closure adds
-    /// no domain-error branch, callback, I/O, or second cancellation authority, so it always returns
-    /// `Ok(())`.
+    /// no callback, I/O, or second cancellation authority, and for a service started with
+    /// [`ExecutionService::start`] it always returns `Ok(())`. A hosted service instead gives up at
+    /// its `reader_drain` deadline and records the step as timed out, with the readers still
+    /// registered.
     ///
     /// Slot 7 (`JoinWriter`, Phase 5 Slice 20.2-S3p) is the fourth live blocking action, after the
     /// slot-4 writer-work drain, slot-5 scheduler stop, and slot-6 reader drain: it owns `writer_lane`, a
@@ -662,7 +663,10 @@ impl ExecutionService {
     /// `Arc<ActiveServiceGuard>` and clears the underlying claim, all while this service, its read
     /// executor, and their introspection remain fully allocated and readable. This is infallible
     /// (dropping an `Option::take()`'d value has no error case) and idempotent (a repeat release finds
-    /// an already-empty cell and does nothing), so this closure always returns `Ok(())`.
+    /// an already-empty cell and does nothing), so for a service started with
+    /// [`ExecutionService::start`] this closure always returns `Ok(())`. A hosted service instead
+    /// closes the database (`Release`), which can fail the step and keep what it did not close; it
+    /// can reach this slot with readers still registered.
     ///
     /// This is the complete, final nine-slot production D7 table (Phase 5 Slice 20.2-S3s): every slot
     /// action is implemented, so nothing here remains a staged placeholder — the two

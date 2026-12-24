@@ -93,6 +93,14 @@ pub(crate) struct ShutdownTaskJoinError {
 /// failure is still a successfully completed blocking task, so it surfaces as
 /// `Ok(ShutdownReport { status: Failed, .. })`; only the blocking task itself failing to complete
 /// (panicked/cancelled) is `Err(tokio::task::JoinError)`.
+///
+/// The coordinator needs a free thread of the blocking pool, which reads also use. No deadline,
+/// that of the reader drain included, runs while it waits for one, so size the pool above
+/// `max_read_concurrency`.
+///
+/// # Panics
+///
+/// Outside a Tokio runtime, or if the blocking pool has no thread and cannot start one.
 pub async fn shutdown(
     service: Arc<ExecutionService>,
 ) -> Result<ShutdownReport, tokio::task::JoinError> {
@@ -127,7 +135,8 @@ impl HostedShutdown {
 
 /// The task running the shutdown did not finish, so there is no report. The listeners come back.
 ///
-/// [`shutdown`] on the same service finishes the shutdown if needed and returns its report.
+/// [`shutdown`] on the same service runs the shutdown if it never started; otherwise it returns its
+/// report, in which steps may be [`NotRun`](crate::StepOutcome::NotRun).
 ///
 /// `Debug` leaves out the task's failure. [`source`](std::error::Error::source) gives it, and it
 /// can carry the text of a panic.
@@ -165,13 +174,21 @@ impl std::error::Error for HostedShutdownError {
 /// listener still serving then is left to finish on its own.
 ///
 /// The service is only borrowed: whatever it still holds, it holds when the report arrives.
-/// Once the call has been polled, dropping it does not stop the shutdown. It does give up the
-/// listeners passed to it: calling again returns the report but cannot join them.
+/// The first poll only queues the shutdown on the blocking pool. From then on, dropping the call
+/// does not stop it, as long as the runtime lives until a thread has taken it: a runtime shut down
+/// before that cancels it, and [`shutdown`] must then be called again on another runtime. Dropping
+/// the call also gives up the listeners passed to it: a second call returns the report but cannot
+/// join them.
+///
+/// As [`shutdown`] does, this needs a free thread of the blocking pool, which reads also use. The
+/// reader drain deadline has not started while it waits for one, so size the pool above
+/// `max_read_concurrency`.
 ///
 /// # Panics
 ///
-/// With a listener, on a runtime without its timer enabled. It panics before anything is shut
-/// down.
+/// - With a listener, on a runtime without its timer enabled. It panics before anything is shut
+///   down.
+/// - Outside a Tokio runtime, or if the blocking pool has no thread and cannot start one.
 pub async fn shutdown_hosted(
     service: &Arc<ExecutionService>,
     http: Option<Listener>,

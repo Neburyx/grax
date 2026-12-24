@@ -670,7 +670,8 @@ impl DatabaseCell {
 
     /// Clone the wrapped `Database` for a new task. Locks only to clone the `Option<Database>`
     /// (cheap `Arc` clone), releases the lock, then unwraps outside it. Panics if called after
-    /// `release`: admission is sealed and every Reader is drained before D7 slot 9 calls `release`.
+    /// `release`. Only the service's start and tests call it, before anything can release; a reader,
+    /// which can outlast a timed-out drain, uses `acquire`, which returns `None` instead.
     pub(crate) fn clone_db(&self) -> Database {
         let db = self
             .inner

@@ -1,4 +1,5 @@
-//! Options for a service run by a host process, which wants a bounded, reported shutdown.
+//! What a service run by a host process adds for a bounded, reported shutdown: its options, the
+//! durable work to finish before anything is closed, and the release of the database at the end.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};

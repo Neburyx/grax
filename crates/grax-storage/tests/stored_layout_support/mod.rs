@@ -5,8 +5,10 @@ pub mod closure;
 pub mod constants;
 pub mod entries;
 pub mod expected;
+pub mod files;
 pub mod index_rows;
 pub mod lifecycle;
+mod negatives;
 pub mod records;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -190,10 +192,13 @@ impl Store {
         self.db.as_ref().expect("the store is open")
     }
 
-    /// Closes the store, if open, and reports how it differs from the expected rows.
+    /// Closes the store, if open, and reports how its files, read before any native open, and then
+    /// its rows differ from what is expected.
     pub fn drift(&mut self) -> Vec<String> {
         drop(self.db.take());
-        closed_drift(self.target.path(), &self.rows)
+        let mut lines = files::file_drift(self.target.path());
+        lines.extend(closed_drift(self.target.path(), &self.rows));
+        lines
     }
 
     /// Requires no drift in the closed store and opens it again.

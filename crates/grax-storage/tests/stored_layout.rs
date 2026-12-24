@@ -12,21 +12,15 @@ use std::collections::BTreeMap;
 use grax_core::{EdgeId, LabelId, NodeId, PropKeyId, RelTypeId};
 use grax_storage::StorageError;
 use stored_layout_support::closure::METADATA_SCRIPT;
-use stored_layout_support::constants::meta_constants;
+use stored_layout_support::constants::{constant_drift, meta_constants};
 use stored_layout_support::expected::*;
 use stored_layout_support::index_rows::index_rows;
 use stored_layout_support::{differences, observed, Store};
 
 #[test]
 fn metadata_constants_are_the_listed_names() {
-    let mut found = meta_constants(include_str!("../src/tables.rs"));
-    found.sort();
-    let mut listed: Vec<(String, String)> = META_NAMES
-        .iter()
-        .map(|(name, value, _)| ((*name).to_owned(), (*value).to_owned()))
-        .collect();
-    listed.sort();
-    assert_eq!(found, listed, "stored layout drift in the `meta` key names");
+    let drift = constant_drift(include_str!("../src/tables.rs"));
+    assert!(drift.is_empty(), "{}", drift.join("\n"));
 }
 
 #[test]

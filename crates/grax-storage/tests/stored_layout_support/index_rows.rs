@@ -1,7 +1,7 @@
 //! Every expected byte of the index families, so that a change to their layout is made here only.
 //!
-//! Catalog and job rows are those the last redb build stored for the same literal inputs. Order
-//! keys are copied from the frozen property-index keys. Keys are big-endian fields.
+//! Catalog and job rows are those the last redb build's encoder produced for the same literal
+//! inputs. Order keys are copied from the frozen property-index keys. Keys are big-endian fields.
 
 use super::expected::*;
 

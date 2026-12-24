@@ -1,10 +1,63 @@
 //! Every expected byte of the stored layout that no other test already pins, written without the
-//! encoders under test. The index families' bytes are in `index_rows.rs`.
+//! encoders under test.
 //!
-//! Record bytes and `meta` values are those the last redb build (commit `60fb0bf`) stored for the
-//! same literal inputs. Rows that changed on purpose since then (the schema value, the engine name,
-//! the created-edge counter and the degree-baseline anchor) are written by hand. Keys are
-//! big-endian fields concatenated here.
+//! # What stays unchanged
+//!
+//! `stored_layout`, together with the tests holding the vectors named below, fails when one of
+//! these differs:
+//!
+//! - the column families and their names, with `default` present and empty;
+//! - the shape of every key and the encoding of every value and record;
+//! - the `meta` row names and value widths;
+//! - per-key counts (`degree`, `self_loop_degree` and the `stat_` families) leave no row at zero,
+//!   while `meta` counters keep theirs;
+//! - the bytewise comparator, no merge operator, no prefix extractor and no blob files;
+//! - no file of Grax's own beside the engine's in the store directory.
+//!
+//! # Where the expected bytes are
+//!
+//! In this file, and for the index families in `index_rows.rs`. Vectors that other tests already
+//! pinned stay in `kv/ordering_cases.rs`, `kv/rocks_impl/ordering.rs`, `kv/rocks_impl/write.rs`
+//! and `kv/rocks_impl/fixtures.rs`. The order keys of property values are pinned in
+//! `kv/ordering_cases.rs`; `stored_layout` stores only a few of them. Only an intended layout
+//! change updates any of these.
+//!
+//! # Comparison with the last redb build (commit `60fb0bf`)
+//!
+//! Record bytes are those that build's encoder produced for the same literal inputs, and the
+//! `meta` values of a fresh store and of the metadata script are those it stored. Rows that
+//! changed on purpose since then are written by hand: the schema value, the engine name, the
+//! created-edge counter and the degree-baseline anchor, and the removed upper-bound row is absent.
+//!
+//! redb stored native integers little-endian, so for these, parity with it is claimed for the
+//! values only, and their big-endian bytes are pinned here: the keys of `nodes`, `edges`,
+//! `label_rev`, `reltype_rev`, `propkey_rev`, `stat_label_count`, `stat_reltype_count`,
+//! `index_next_generation` and `index_jobs`; the values of `label_fwd`, `reltype_fwd`,
+//! `propkey_fwd`, `out_adj`, `in_adj`, `degree`, `self_loop_degree`, `stat_label_count`,
+//! `stat_reltype_count`, `stat_index_entry_count`, `stat_index_distinct_count` and
+//! `index_next_generation`.
+//!
+//! The same operations need not leave the same rows: a job record that a failed index still needs
+//! is no longer pruned, and backfill and cleanup also end segments on a memory budget, so progress
+//! rows can fall at other points.
+//!
+//! # What is not covered
+//!
+//! - engine file formats, file numbers and contents, the write-ahead log, compression, filters and
+//!   block size;
+//! - redb's integer bytes;
+//! - behaviour, and which rows a sequence of operations leaves;
+//! - layouts not listed above;
+//! - a new row in an existing family written only on a path no script runs, unless it comes with a
+//!   new `M_` constant in `tables.rs`;
+//! - a `meta` key constant built by a macro, or declared outside `tables.rs`, which the constant
+//!   scan does not see;
+//! - a deleted script, or a deleted `wrote` call, which the family closure test does not see;
+//! - whether a pin in [`FAMILIES`] or [`META_NAMES`] fits its entry, which is for review;
+//! - a file made and removed again between two checkpoints;
+//! - a file of Grax's own that has the name of an engine file;
+//! - family options after each script step: they are read only from a store just created and
+//!   reopened.
 
 use std::collections::BTreeMap;
 

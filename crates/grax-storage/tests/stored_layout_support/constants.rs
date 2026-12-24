@@ -1,6 +1,8 @@
 //! Finds the `meta` key constants in Rust source, reading tokens so that comments, string
 //! contents and spelling variants cannot hide or invent one.
 
+use super::expected::META_NAMES;
+
 enum Token {
     Word(String),
     Text(String),
@@ -147,4 +149,26 @@ pub fn meta_constants(source: &str) -> Vec<(String, String)> {
         found.push((name.clone(), value.to_owned()));
     }
     found
+}
+
+/// A line for each difference between the constants `source` declares and [`META_NAMES`].
+pub fn constant_drift(source: &str) -> Vec<String> {
+    let drift = |name: &str, value: &str, fault: &str| {
+        format!("stored layout drift in the `meta` key names: `{name}` = \"{value}\" {fault}")
+    };
+    let mut listed: Vec<(&str, &str)> = META_NAMES.iter().map(|(n, v, _)| (*n, *v)).collect();
+    let mut lines = Vec::new();
+    for (name, value) in meta_constants(source) {
+        match listed.iter().position(|item| *item == (&*name, &*value)) {
+            Some(at) => drop(listed.swap_remove(at)),
+            None => lines.push(drift(&name, &value, "is not listed")),
+        }
+    }
+    lines.extend(
+        listed
+            .iter()
+            .map(|(name, value)| drift(name, value, "is listed and not declared")),
+    );
+    lines.sort();
+    lines
 }

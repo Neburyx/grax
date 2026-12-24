@@ -1308,8 +1308,15 @@ mod phase5_gate {
             "the backpressured producer still holds exactly the one allowed snapshot"
         );
         drop(response);
+        // Wait for the permit, not the snapshot count: the detached producer drops its database share
+        // after its snapshot and before its permit, and the checked cleanup needs that share gone.
         assert!(
-            wait_until(|| db.storage().open_read_txn_count() == 0),
+            wait_until(|| svc.active_reads() == 0),
+            "dropping the stream ends the producer"
+        );
+        assert_eq!(
+            db.storage().open_read_txn_count(),
+            0,
             "dropping the stream releases the sole producer snapshot"
         );
 

@@ -42,6 +42,7 @@ const PUBLIC = [
     'SCHEDULER_STOPPED',
     "The database's index scheduler has stopped; reopen the database to restart serving.",
   ],
+  ['STORAGE_UNAVAILABLE', 'The store cannot accept writes. This request was not applied.'],
 ] as const;
 
 export type ErrorCode = (typeof PUBLIC)[number][0];

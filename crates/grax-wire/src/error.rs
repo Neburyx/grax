@@ -140,6 +140,7 @@ pub enum WireErrorCode {
     InternalError,
     ResponseBufferOverflow,
     SchedulerStopped,
+    StorageUnavailable,
 }
 
 impl From<ErrorCode> for WireErrorCode {
@@ -184,6 +185,7 @@ impl From<ErrorCode> for WireErrorCode {
             ErrorCode::InternalError => WireErrorCode::InternalError,
             ErrorCode::ResponseBufferOverflow => WireErrorCode::ResponseBufferOverflow,
             ErrorCode::SchedulerStopped => WireErrorCode::SchedulerStopped,
+            ErrorCode::StorageUnavailable => WireErrorCode::StorageUnavailable,
         }
     }
 }
@@ -230,6 +232,7 @@ impl From<WireErrorCode> for ErrorCode {
             WireErrorCode::InternalError => ErrorCode::InternalError,
             WireErrorCode::ResponseBufferOverflow => ErrorCode::ResponseBufferOverflow,
             WireErrorCode::SchedulerStopped => ErrorCode::SchedulerStopped,
+            WireErrorCode::StorageUnavailable => ErrorCode::StorageUnavailable,
         }
     }
 }

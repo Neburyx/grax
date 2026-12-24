@@ -424,6 +424,7 @@ enum ErrorCode {
   ERROR_CODE_INTERNAL_ERROR = 37;
   ERROR_CODE_RESPONSE_BUFFER_OVERFLOW = 38;
   ERROR_CODE_SCHEDULER_STOPPED = 39;
+  ERROR_CODE_STORAGE_UNAVAILABLE = 40;
 }
 
 // ============================================================================================

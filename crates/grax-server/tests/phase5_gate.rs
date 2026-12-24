@@ -4792,17 +4792,17 @@ mod phase5_gate {
     //    Committed commit-truthfulness fallback, and the router() response-cap floor.
     // -------------------------------------------------------------------------------------------------
 
-    /// The exact `ErrorCode` -> HTTP status table (Design Decision D2), proven exhaustively over all 39
-    /// variants via a literal `[(ErrorCode, StatusCode); 39]` array (the same convention as
+    /// The exact `ErrorCode` -> HTTP status table (Design Decision D2), proven exhaustively over all 40
+    /// variants via a literal `[(ErrorCode, StatusCode); 40]` array (the same convention as
     /// `grax-query`'s `error_code_variants_are_exhaustive_and_stable`), PLUS the "different semantics
     /// must not collapse" property: codes with genuinely different meanings land on distinct statuses,
     /// so a parity test can never silently accept two equally-wrong mappings. The array order mirrors
     /// the `ErrorCode` enum declaration order.
-    /// The INDEPENDENT HTTP expectation helper (Slice 14a). Its `[(ErrorCode, StatusCode); 39]` table is
+    /// The INDEPENDENT HTTP expectation helper (Slice 14a). Its `[(ErrorCode, StatusCode); 40]` table is
     /// authored here directly and is NEVER derived from `grpc_code_for` (nor vice versa). The standalone
     /// `#[test]` wrapper below and the canonical `error_mapping` alias both invoke it.
     fn assert_http_error_mapping_independent() {
-        let table: [(ErrorCode, StatusCode); 39] = [
+        let table: [(ErrorCode, StatusCode); 40] = [
             (ErrorCode::SyntaxError, StatusCode::BAD_REQUEST),
             (ErrorCode::UnsupportedStatement, StatusCode::BAD_REQUEST),
             (ErrorCode::UnsupportedVersion, StatusCode::BAD_REQUEST),
@@ -4860,8 +4860,12 @@ mod phase5_gate {
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (ErrorCode::SchedulerStopped, StatusCode::CONFLICT),
+            (
+                ErrorCode::StorageUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
         ];
-        assert_eq!(table.len(), 39, "the mapping must cover exactly 39 codes");
+        assert_eq!(table.len(), 40, "the mapping must cover exactly 40 codes");
 
         for (code, expected) in table {
             assert_eq!(
@@ -4959,6 +4963,7 @@ mod phase5_gate {
             ErrorCode::InternalError => Code::Internal,
             ErrorCode::ResponseBufferOverflow => Code::ResourceExhausted,
             ErrorCode::SchedulerStopped => Code::FailedPrecondition,
+            ErrorCode::StorageUnavailable => Code::Unavailable,
         }
     }
 
@@ -4972,7 +4977,7 @@ mod phase5_gate {
         // The independently enumerated set of every variant (declaration order). Completeness is
         // enforced by `expected_grpc_code`'s wildcard-free match: a new variant that is missing here
         // would also fail to compile that match, so this list can never silently under-cover.
-        let all: [ErrorCode; 39] = [
+        let all: [ErrorCode; 40] = [
             ErrorCode::SyntaxError,
             ErrorCode::UnsupportedStatement,
             ErrorCode::UnsupportedVersion,
@@ -5012,11 +5017,12 @@ mod phase5_gate {
             ErrorCode::InternalError,
             ErrorCode::ResponseBufferOverflow,
             ErrorCode::SchedulerStopped,
+            ErrorCode::StorageUnavailable,
         ];
         assert_eq!(
             all.len(),
-            39,
-            "the enumerated set must cover exactly 39 codes"
+            40,
+            "the enumerated set must cover exactly 40 codes"
         );
 
         for code in all {
@@ -5668,6 +5674,7 @@ mod phase5_gate {
                 ("ERROR_CODE_INTERNAL_ERROR", 37),
                 ("ERROR_CODE_RESPONSE_BUFFER_OVERFLOW", 38),
                 ("ERROR_CODE_SCHEDULER_STOPPED", 39),
+                ("ERROR_CODE_STORAGE_UNAVAILABLE", 40),
             ],
         );
     }

@@ -76,6 +76,14 @@ class UnknownOutcome(RuntimeError):
     """A response was lost, so the statement may or may not have run."""
 
 
+def _error_code(text):
+    """The `code` of an error body, or None where the body is not one."""
+    try:
+        return json.loads(text).get("code")
+    except (ValueError, AttributeError):
+        return None
+
+
 def send(host, port, statement, mode="auto", retries=6):
     """POST one statement. Returns the decoded JSON body dict. Retries transient failures.
 
@@ -86,6 +94,8 @@ def send(host, port, statement, mode="auto", retries=6):
       * 429/503 (the statement was not applied): send it again under a new handle, because the
         refused one is already used up. Not after a lost response: the earlier attempt may be the
         one still running.
+      * STORAGE_UNAVAILABLE, a 503: the store takes no writes until a restart, so never send it
+        again. After a lost response it raises UnknownOutcome.
     """
     def new_body():
         return json.dumps({
@@ -116,6 +126,10 @@ def send(host, port, statement, mode="auto", retries=6):
         if resp.status == 200:
             return json.loads(data)
         text = data.decode("utf-8", "replace")
+        if resp.status == 503 and _error_code(text) == "STORAGE_UNAVAILABLE":
+            if lost:
+                raise UnknownOutcome(f"response lost and the store takes no writes; check before repeating\n  stmt: {statement[:200]}")
+            raise RuntimeError(f"HTTP 503: {text}\n  stmt: {statement[:200]}")
         if resp.status in (429, 503):  # writer lane momentarily saturated — back off and retry
             last = f"HTTP {resp.status}: {text}"
             if not lost:

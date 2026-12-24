@@ -121,6 +121,8 @@ pub enum ErrorCode {
     /// `ExecutionService::start` refusing to admit a SECOND service over a handle whose scheduler it
     /// cannot restart — the caller must reopen the database to get a fresh scheduler.
     SchedulerStopped,
+    /// The store can no longer write, so the request was refused before it reached the engine.
+    StorageUnavailable,
 }
 
 impl ErrorCode {
@@ -170,6 +172,9 @@ impl ErrorCode {
             ErrorCode::ResponseBufferOverflow => "The response exceeded the maximum buffered size.",
             ErrorCode::SchedulerStopped => {
                 "The database's index scheduler has stopped; reopen the database to restart serving."
+            }
+            ErrorCode::StorageUnavailable => {
+                "The store cannot accept writes. This request was not applied."
             }
         }
     }

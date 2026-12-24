@@ -232,6 +232,7 @@ pub const ROWS: &[Row] = &[
     query_row!("create_then_read"),
     query_row!("set_remove_then_read"),
     query_row!("delete_detach_then_read"),
+    query_row!("order_by_mixed"),
     recovery_row!("one_shot_single_commit"),
     recovery_row!("one_shot_index_registration"),
     recovery_row!("one_shot_ingest_batch"),

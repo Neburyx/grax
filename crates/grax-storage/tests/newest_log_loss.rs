@@ -4,6 +4,10 @@
 //! A maintenance run that stops on its limit can leave two live write-ahead logs, and a clean close
 //! keeps both. If the newer one is then removed or emptied, the store opens with no error and
 //! without the commits that log held. Losing the older one is refused.
+//!
+//! If a clean close comes to write everything to the table files, nothing may be only in a log
+//! after it, and the outcomes below for a cleanly closed store change. After a crash commits can
+//! still be only in the logs, and the gap stays there.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

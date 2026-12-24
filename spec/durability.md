@@ -24,6 +24,12 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   for the engine's own figures, so the memory ceiling in `perf-contract.md` is not established.
 - **Larger-than-RAM:** data is on disk; performance depends on the hot set, which is to be measured,
   never assumed.
+- **Table settings:** each column family's codecs, block size and filter apply to a table file when
+  the file is written. A store made with other settings opens and reads as it is, and its files take
+  the current settings only when the engine rewrites them. `maintain` does not force a rewrite of a
+  file already at the bottom level that nothing overlaps, so such a file can keep its old settings
+  indefinitely; the engine may still rewrite it on its own, for example after a snapshot is
+  released.
 
 ## 2. Durability = synced commits (ADR-018)
 

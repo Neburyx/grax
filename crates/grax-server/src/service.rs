@@ -1060,6 +1060,12 @@ impl ExecutionService {
     /// Consumes `db` by value (ruling #5 — the service owns it). A caller that needs to keep
     /// observing the database after starting passes a `db.clone()`.
     ///
+    /// The first successful start installs the process panic hook, if nothing has yet. Once it is
+    /// installed, a panic on an index scheduler's thread, of any database in the process, does not
+    /// reach a panic hook the embedding program installed earlier: only its thread and source
+    /// location are written to standard error. Such a panic before the installation still reaches
+    /// that hook.
+    ///
     /// # Errors
     /// - `Error::Core(CoreError::AlreadyServing)` (code `AlreadyServing`) if a service is already
     ///   active on `db`.
@@ -1082,6 +1088,8 @@ impl ExecutionService {
     /// Its shutdown also closes the database, within `options.close_limits`, and reports what became
     /// of it in [`ShutdownReport::release_status`](crate::ShutdownReport::release_status). Drop every
     /// clone of `db` before shutting down: the close needs the only one.
+    ///
+    /// Installs the panic hook as `start` does.
     ///
     /// # Errors
     /// Those of [`ExecutionService::start`], and `Error::InvalidServerConfig(_)` if a deadline in

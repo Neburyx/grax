@@ -159,6 +159,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.health_from(&|family, property| self.engine_property(family, property))
     }
 
+    fn store_signals(&self) -> crate::StoreSignals {
+        self.store_signals_from(&|family, property| self.signal_property(family, property))
+    }
+
     fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
         self.collect_maintenance_figures(store)
     }

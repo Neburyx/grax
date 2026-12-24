@@ -38,6 +38,7 @@ mod scratch;
 #[cfg(test)]
 mod seam_scans;
 mod shutdown;
+mod signals;
 mod snapshot;
 mod status;
 mod traversal;

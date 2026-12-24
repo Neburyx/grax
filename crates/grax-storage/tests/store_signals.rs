@@ -1,0 +1,285 @@
+//! The store's work and backpressure figures on a real engine.
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use grax_core::{PropKeyId, PropMap, Value};
+use grax_storage::{
+    Availability, Database, FaultPlan, Figure, FigureAnswer, FigureProperty, MaintenanceLimits,
+    MaintenancePoint, MeasurementAvailability, StoreSignals, WriteLimits,
+};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+
+const WAIT: Duration = Duration::from_secs(60);
+
+/// Ends the load when it drops, so a failed assertion cannot leave the writer running.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn temporary(
+    tag: &str,
+    create: impl FnOnce(&std::path::Path) -> Result<Database, grax_storage::StorageError>,
+) -> OwnedTemporaryDatabase<Database> {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    OwnedTemporaryDatabase::create(&authority, create).unwrap()
+}
+
+fn get<T: Copy + std::fmt::Debug>(figure: &Figure<T>) -> T {
+    match figure {
+        Ok(Availability::Available(value)) => *value,
+        other => panic!("expected a figure, got {other:?}"),
+    }
+}
+
+fn levels(signals: &StoreSignals) -> Vec<u64> {
+    signals.level_files.iter().map(get).collect()
+}
+
+fn flushed_node(db: &Database) {
+    db.create_node(Vec::new(), PropMap::new()).unwrap();
+    db.flush_for_test().unwrap();
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn a_quiet_new_store_reports_no_work_no_stall_and_no_snapshot() {
+    let owned = temporary("signals-quiet", |path| Database::create(path));
+    let db = owned.handle();
+    db.settle_background_work_for_test().unwrap();
+    let signals = db.store_signals();
+    assert_eq!(get(&signals.running_compactions), 0);
+    assert_eq!(get(&signals.running_flushes), 0);
+    assert!(!get(&signals.write_stopped));
+    assert_eq!(get(&signals.delayed_write_rate), 0);
+    assert_eq!(get(&signals.snapshot_count), 0);
+    assert_eq!(get(&signals.oldest_snapshot_unix_seconds), 0);
+    assert_eq!(get(&signals.pending_compaction_bytes), 0);
+}
+
+/// Every level and the largest level-0 count of one family, against the engine's list of its live
+/// table files. Returns the number of families holding a level-0 file.
+fn assert_files_match_the_engine(db: &Database) -> usize {
+    db.settle_background_work_for_test().unwrap();
+    let signals = db.store_signals();
+    let mut levels_listed = [0u64; 7];
+    let mut level0 = BTreeMap::<String, u64>::new();
+    for file in db.live_table_files_for_test().unwrap() {
+        levels_listed[usize::try_from(file.level).unwrap()] += 1;
+        if file.level == 0 {
+            *level0.entry(file.family).or_default() += 1;
+        }
+    }
+    assert_eq!(levels(&signals), levels_listed);
+    assert_eq!(
+        get(&signals.level0_files_largest_keyspace),
+        level0.values().copied().max().unwrap_or(0)
+    );
+    level0.len()
+}
+
+#[test]
+fn files_by_level_follow_flushes_and_a_compaction() {
+    let owned = temporary("signals-levels", |path| Database::create(path));
+    let db = owned.handle();
+    // Below the engine's compaction trigger of four.
+    for _ in 0..2 {
+        flushed_node(db);
+    }
+    // With two families at level 0, their sum and the largest of them differ.
+    assert!(assert_files_match_the_engine(db) >= 2);
+    let flushed = db.store_signals();
+    assert!(levels(&flushed)[0] > get(&flushed.level0_files_largest_keyspace));
+    db.maintain().unwrap();
+    assert_eq!(assert_files_match_the_engine(db), 0);
+    assert!(levels(&db.store_signals())[1..].iter().sum::<u64>() > 0);
+}
+
+#[test]
+fn snapshots_are_counted_and_the_oldest_is_dated() {
+    let owned = temporary("signals-snapshots", |path| Database::create(path));
+    let db = owned.handle();
+    let start = now();
+    let first = db.snapshot_read().unwrap();
+    let second = db.snapshot_read().unwrap();
+    for (held, snapshot) in [(2, Some(second)), (1, Some(first)), (0, None)] {
+        let signals = db.store_signals();
+        assert_eq!(get(&signals.snapshot_count), held);
+        let oldest = get(&signals.oldest_snapshot_unix_seconds);
+        if held == 0 {
+            assert_eq!(oldest, 0);
+        } else {
+            assert!((start..=now()).contains(&oldest), "{oldest}");
+        }
+        drop(snapshot);
+    }
+}
+
+#[test]
+fn a_running_flush_and_a_running_compaction_are_seen_under_load() {
+    let owned = temporary("signals-running", |path| Database::create(path));
+    let db = owned.handle();
+    let done = AtomicBool::new(false);
+    let (mut flushes, mut compactions) = (0, 0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            while !done.load(Ordering::Acquire) {
+                // Bytes that do not compress, so a flush and a compaction take a while.
+                let bytes = (0..1 << 20)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state as u8
+                    })
+                    .collect();
+                let props = PropMap::from([(PropKeyId(1), Value::Bytes(bytes))]);
+                db.create_node(Vec::new(), props).unwrap();
+                db.flush_for_test().unwrap();
+            }
+        });
+        let _stop = StopOnDrop(&done);
+        let deadline = Instant::now() + WAIT;
+        while (flushes == 0 || compactions == 0) && Instant::now() < deadline {
+            let signals = db.store_signals();
+            flushes = flushes.max(get(&signals.running_flushes));
+            compactions = compactions.max(get(&signals.running_compactions));
+        }
+    });
+    assert!(flushes > 0, "no running flush seen within {WAIT:?}");
+    assert!(
+        compactions > 0,
+        "no running compaction seen within {WAIT:?}"
+    );
+}
+
+#[test]
+fn pending_compaction_is_the_figure_maintenance_reports() {
+    let plan = FaultPlan::new();
+    let owned = temporary("signals-pending", |path| {
+        Database::create_with_fault_plan_for_test(path, plan.clone())
+    });
+    let db = owned.handle();
+    // A different value for each of the 25 families, so the sum shows that each is read once.
+    for family in 0..25 {
+        let bytes = FigureAnswer::Bytes(family as u64 + 1);
+        plan.arm_figure_answer(FigureProperty::PendingCompaction, family, bytes);
+    }
+    let report = db.maintain_with(MaintenanceLimits::default()).unwrap();
+    assert!(matches!(
+        report.pending_compaction,
+        Ok(MeasurementAvailability::Available(325))
+    ));
+    assert_eq!(get(&db.store_signals().pending_compaction_bytes), 325);
+}
+
+#[test]
+fn each_engine_wide_figure_is_read_from_its_own_property() {
+    let plan = FaultPlan::new();
+    let owned = temporary("signals-values", |path| {
+        Database::create_with_fault_plan_for_test(path, plan.clone())
+    });
+    for (property, value) in [
+        (FigureProperty::RunningCompactions, 11),
+        (FigureProperty::RunningFlushes, 12),
+        (FigureProperty::WriteStopped, 1),
+        (FigureProperty::DelayedWriteRate, 13),
+        (FigureProperty::SnapshotCount, 14),
+        (FigureProperty::OldestSnapshotTime, 15),
+    ] {
+        plan.arm_figure_answer(property, 0, FigureAnswer::Bytes(value));
+    }
+    let signals = owned.handle().store_signals();
+    assert_eq!(get(&signals.running_compactions), 11);
+    assert_eq!(get(&signals.running_flushes), 12);
+    assert!(get(&signals.write_stopped));
+    assert_eq!(get(&signals.delayed_write_rate), 13);
+    assert_eq!(get(&signals.snapshot_count), 14);
+    assert_eq!(get(&signals.oldest_snapshot_unix_seconds), 15);
+}
+
+#[test]
+fn a_figure_with_no_value_is_an_error_and_the_others_are_still_read() {
+    let plan = FaultPlan::new();
+    let owned = temporary("signals-faults", |path| {
+        Database::create_with_fault_plan_for_test(path, plan.clone())
+    });
+    let db = owned.handle();
+
+    plan.arm_figure_answer(FigureProperty::LevelFiles, 24, FigureAnswer::Missing);
+    plan.arm_figure_answer(FigureProperty::RunningFlushes, 0, FigureAnswer::Failed);
+    plan.arm_figure_answer(FigureProperty::WriteStopped, 0, FigureAnswer::Missing);
+    let signals = db.store_signals();
+    assert!(signals.level_files.iter().all(Result::is_err));
+    assert!(signals.level0_files_largest_keyspace.is_err());
+    assert!(signals.running_flushes.is_err());
+    assert!(signals.write_stopped.is_err());
+    get(&signals.pending_compaction_bytes);
+    get(&signals.running_compactions);
+    get(&signals.delayed_write_rate);
+    get(&signals.snapshot_count);
+    get(&signals.oldest_snapshot_unix_seconds);
+
+    plan.arm_figure_answer(FigureProperty::PendingCompaction, 7, FigureAnswer::Missing);
+    for property in [
+        FigureProperty::RunningCompactions,
+        FigureProperty::DelayedWriteRate,
+        FigureProperty::SnapshotCount,
+        FigureProperty::OldestSnapshotTime,
+    ] {
+        plan.arm_figure_answer(property, 0, FigureAnswer::Missing);
+    }
+    let signals = db.store_signals();
+    assert!(signals.pending_compaction_bytes.is_err());
+    assert!(signals.running_compactions.is_err());
+    assert!(signals.delayed_write_rate.is_err());
+    assert!(signals.snapshot_count.is_err());
+    assert!(signals.oldest_snapshot_unix_seconds.is_err());
+}
+
+#[test]
+fn the_read_returns_while_the_write_lane_maintenance_and_every_read_slot_are_taken() {
+    let plan = FaultPlan::new();
+    let limits = WriteLimits {
+        max_open_read_txns: 1,
+        ..WriteLimits::default()
+    };
+    let owned = temporary("signals-held", |path| {
+        Database::create_with_fault_plan_and_config_for_test(
+            path,
+            plan.clone(),
+            limits,
+            Default::default(),
+        )
+    });
+    let db = owned.handle();
+
+    let reader = db.snapshot_read().unwrap();
+    assert!(db.snapshot_read().is_err(), "every read slot is taken");
+    let writer = db.begin_write().unwrap();
+    assert!(db.write_lane_held());
+    assert_eq!(get(&db.store_signals().snapshot_count), 1);
+    drop((writer, reader));
+
+    let hold = plan.arm_maintenance_pause(MaintenancePoint::ReadsClosed);
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| db.maintain());
+        assert!(hold.wait_until_paused(WAIT));
+        get(&db.store_signals().pending_compaction_bytes);
+        hold.release();
+        run.join().unwrap().unwrap();
+    });
+}

@@ -80,6 +80,11 @@ impl RocksDatabaseOwner {
         figures
     }
 
+    /// The pending-compaction figure a report states.
+    pub(super) fn pending_compaction_figure(&self) -> MaintenanceFigure {
+        self.sum_over_families(Summed::PendingCompaction)
+    }
+
     /// One engine property summed over every family. A family the engine gives no value for makes
     /// the whole figure unavailable.
     fn sum_over_families(&self, property: Summed) -> MaintenanceFigure {

@@ -223,6 +223,9 @@ pub(crate) trait DatabaseOwner: Sized {
     /// The engine's stall and failure signals, then the recorded failure. Takes no write lane and
     /// writes nothing.
     fn storage_health(&self) -> crate::StorageHealth;
+    /// The engine's work and backpressure figures, each read on its own. Takes no write lane and
+    /// writes nothing.
+    fn store_signals(&self) -> crate::StoreSignals;
     /// Whether the latest native commit failed with an I/O status. Never calls the engine.
     fn latest_commit_failed_io(&self) -> bool;
     /// Refuses a write once a failure has said the store can no longer write.

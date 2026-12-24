@@ -1394,6 +1394,11 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         ("signals.rs", "fn stored_bytes_signal(", "self.sum_over(property,&STORED_BYTES_FAMILIES)"),
         ("maintenance.rs", "fn reclaimable_figure(", "files.saturating_sub(live)"),
         ("maintenance.rs", "fn collect_maintenance_figures(", "reclaimable_estimate:self.reclaimable_figure()"),
+        ("signals.rs", "fn collect_file_signals(", "measure_target_wal_bytes(&resolve_portable_target(store)?)"),
+        ("signals.rs", "fn collect_file_signals(", "database_physical_bytes(store)"),
+        ("signals.rs", "fn collect_file_signals(", "letfiles=self.inner.live_files()"),
+        ("signals.rs", "fn collect_file_signals(", "disk_free_bytes:free_space(self.disk_headroom_figure(store))"),
+        ("owner.rs", "fn store_file_signals(", "self.collect_file_signals(store)"),
         ("signals.rs", "fn files_at_level(", "level_count(property.as_str(),&text)"),
         (
             "signals.rs",

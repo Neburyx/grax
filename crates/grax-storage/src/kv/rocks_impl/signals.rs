@@ -1,6 +1,6 @@
 //! The engine's work and backpressure figures, read from its properties.
 
-use std::ffi::CStr;
+use std::{ffi::CStr, path::Path};
 
 use rocksdb::{
     properties::{
@@ -19,9 +19,15 @@ use super::{
     status::Site, RocksDatabaseOwner,
 };
 use crate::{
-    kv::{family::CfId, lifecycle::MeasurementAvailability},
+    kv::{
+        family::CfId,
+        lifecycle::{
+            database_physical_bytes, measure_target_wal_bytes, resolve_portable_target,
+            MeasurementAvailability,
+        },
+    },
     maintenance::MaintenanceFigure,
-    Availability, Figure, StorageError, StoreSignals,
+    Availability, Figure, StorageError, StoreFileSignals, StoreSignals,
 };
 
 /// The binding has no constant for this report.
@@ -215,6 +221,54 @@ impl RocksDatabaseOwner {
         }
     }
 
+    /// Every figure of the store at `store` that costs a walk.
+    pub(super) fn collect_file_signals(&self, store: &Path) -> StoreFileSignals {
+        StoreFileSignals {
+            wal_bytes: self.file_figure(
+                #[cfg(any(test, feature = "fault-injection"))]
+                FigureProperty::WalBytes,
+                || measure_target_wal_bytes(&resolve_portable_target(store)?),
+            ),
+            physical_bytes: self.file_figure(
+                #[cfg(any(test, feature = "fault-injection"))]
+                FigureProperty::PhysicalBytes,
+                || database_physical_bytes(store),
+            ),
+            live_table_files: self.file_figure(
+                #[cfg(any(test, feature = "fault-injection"))]
+                FigureProperty::LiveTableFiles,
+                || {
+                    let files = self
+                        .inner
+                        .live_files()
+                        .map_err(|error| self.latch.engine_status(&error, Site::Measure))?;
+                    Ok(files.len() as u64)
+                },
+            ),
+            disk_free_bytes: free_space(self.disk_headroom_figure(store)),
+        }
+    }
+
+    /// What `read` gives, or the answer a test armed for `property`.
+    fn file_figure(
+        &self,
+        #[cfg(any(test, feature = "fault-injection"))] property: FigureProperty,
+        read: impl FnOnce() -> Result<u64, StorageError>,
+    ) -> Figure<u64> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(answer) = self
+            .faults
+            .as_ref()
+            .and_then(|plan| plan.figure_answer(property, 0))
+        {
+            let value = answer.reading()?;
+            return value
+                .map(Availability::Available)
+                .ok_or_else(|| no_value("armed figure"));
+        }
+        read().map(Availability::Available)
+    }
+
     /// The engine's reading of an engine-wide property, or the answer a test armed for it.
     pub(super) fn signal_property(
         &self,
@@ -326,6 +380,18 @@ fn armed_signal(property: &PropName) -> Option<FigureProperty> {
     ]
     .into_iter()
     .find_map(|(named, armed)| (named.as_c_str() == property.as_c_str()).then_some(armed))
+}
+
+/// The free-space figure. Only a platform with no source for it gives a gap; on Unix a reading
+/// with no value is an error.
+fn free_space(figure: MaintenanceFigure) -> Figure<u64> {
+    match figure? {
+        MeasurementAvailability::Available(bytes) => Ok(Availability::Available(bytes)),
+        MeasurementAvailability::Unavailable if cfg!(unix) => Err(no_value("free disk space")),
+        MeasurementAvailability::Unavailable => Ok(Availability::NotExposed(
+            "no free-space source on this platform",
+        )),
+    }
 }
 
 /// A summed figure, with a family the engine gave no value for as an error.

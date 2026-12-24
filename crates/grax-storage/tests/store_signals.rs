@@ -165,6 +165,15 @@ fn a_running_flush_and_a_running_compaction_are_seen_under_load() {
             ] {
                 get(figure);
             }
+            let files = db.store_file_signals();
+            for figure in [
+                &files.wal_bytes,
+                &files.physical_bytes,
+                &files.live_table_files,
+                &files.disk_free_bytes,
+            ] {
+                get(figure);
+            }
             flushes = flushes.max(get(&signals.running_flushes));
             compactions = compactions.max(get(&signals.running_compactions));
         }
@@ -248,6 +257,126 @@ fn size_figures_agree_with_the_files_and_the_measurements_of_a_quiet_store() {
         measured.backend_live_bytes,
         MeasurementAvailability::Available(bytes) if bytes == get(&signals.estimated_live_bytes)
     ));
+}
+
+/// The lengths of the regular files under `directory` whose path `counts` accepts, subdirectories
+/// included.
+fn file_bytes(directory: &std::path::Path, counts: &dyn Fn(&std::path::Path) -> bool) -> u64 {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .map(|entry| {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                file_bytes(&entry.path(), counts)
+            } else if kind.is_file() && counts(&entry.path()) {
+                entry.metadata().unwrap().len()
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+#[test]
+fn file_figures_agree_with_the_directory_and_the_measurements_of_a_quiet_store() {
+    let target = TemporaryDatabaseTarget::reserve("signals-files").unwrap();
+    let store = target.path();
+    let db = Database::create(store).unwrap();
+    flushed_node(&db);
+    // Left in the log.
+    db.create_node(Vec::new(), PropMap::new()).unwrap();
+    // Bytes the physical figure counts and the log figure does not.
+    std::fs::create_dir(store.join("sub")).unwrap();
+    std::fs::write(store.join("sub/000001.log"), [0u8; 1000]).unwrap();
+    db.settle_background_work_for_test().unwrap();
+
+    let signals = db.store_file_signals();
+    let log = |path: &std::path::Path| {
+        path.parent() == Some(store) && path.extension().is_some_and(|ext| ext == "log")
+    };
+    let wal = file_bytes(store, &log);
+    assert!(wal > 0);
+    assert_eq!(get(&signals.wal_bytes), wal);
+    assert_eq!(get(&signals.physical_bytes), file_bytes(store, &|_| true));
+    let files = db.live_table_files_for_test().unwrap().len() as u64;
+    assert!(files > 1);
+    assert_eq!(get(&signals.live_table_files), files);
+    assert_eq!(get(&signals.live_table_files), table_files_in(store) as u64);
+    assert!(get(&signals.disk_free_bytes) > 0);
+
+    let measured = db.lifecycle_measurements().unwrap();
+    assert_eq!(get(&signals.physical_bytes), measured.physical_bytes);
+    assert!(matches!(
+        measured.wal_bytes,
+        MeasurementAvailability::Available(bytes) if bytes == get(&signals.wal_bytes)
+    ));
+    assert!(matches!(
+        measured.store_file_count,
+        MeasurementAvailability::Available(count) if count == get(&signals.live_table_files)
+    ));
+}
+
+#[test]
+fn a_walk_that_fails_makes_its_figures_errors() {
+    let target = TemporaryDatabaseTarget::reserve("signals-walk").unwrap();
+    let db = Database::create(target.path()).unwrap();
+    let root = target.path().join("deep");
+    // Deeper than a measurement walk goes.
+    let mut deepest = root.clone();
+    for _ in 0..300 {
+        deepest.push("d");
+    }
+    std::fs::create_dir_all(&deepest).unwrap();
+    let signals = db.store_file_signals();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(signals.wal_bytes.is_err());
+    assert!(signals.physical_bytes.is_err());
+    get(&signals.live_table_files);
+    get(&signals.disk_free_bytes);
+}
+
+#[test]
+fn each_file_figure_is_armed_and_fails_on_its_own() {
+    let plan = FaultPlan::new();
+    let owned = temporary("signals-file-faults", |path| {
+        Database::create_with_fault_plan_for_test(path, plan.clone())
+    });
+    let db = owned.handle();
+    let armed = [
+        FigureProperty::WalBytes,
+        FigureProperty::PhysicalBytes,
+        FigureProperty::LiveTableFiles,
+    ];
+    for (property, value) in armed.into_iter().zip(11..) {
+        plan.arm_figure_answer(property, 0, FigureAnswer::Bytes(value));
+    }
+    plan.arm_headroom_answer(FigureAnswer::Bytes(14));
+    let read = || {
+        let signals = db.store_file_signals();
+        [
+            signals.wal_bytes,
+            signals.physical_bytes,
+            signals.live_table_files,
+            signals.disk_free_bytes,
+        ]
+    };
+    assert_eq!(read().map(|figure| get(&figure)), [11, 12, 13, 14]);
+    for (failed, property) in armed.into_iter().enumerate() {
+        plan.arm_figure_answer(property, 0, FigureAnswer::Missing);
+        let errors = read().map(|figure| figure.is_err());
+        assert_eq!(
+            errors,
+            std::array::from_fn(|at| at == failed),
+            "{property:?}"
+        );
+        plan.arm_figure_answer(property, 0, FigureAnswer::Bytes(0));
+    }
+    plan.arm_headroom_answer(FigureAnswer::Missing);
+    assert_eq!(
+        read().map(|figure| figure.is_err()),
+        [false, false, false, true]
+    );
 }
 
 /// Arms every family with `rest`, and family zero with `first`.
@@ -505,6 +634,10 @@ fn the_read_returns_while_the_write_lane_maintenance_and_every_read_slot_are_tak
     let held = db.store_signals();
     assert_eq!(get(&held.snapshot_count), 1);
     get(&held.stored_bytes);
+    let files = db.store_file_signals();
+    get(&files.wal_bytes);
+    get(&files.physical_bytes);
+    get(&files.live_table_files);
     drop((writer, reader));
 
     let hold = plan.arm_maintenance_pause(MaintenancePoint::ReadsClosed);

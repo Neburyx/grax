@@ -138,6 +138,13 @@ pub enum FigureProperty {
     EstimatedEntries,
     /// The bytes of the memtables.
     MemtableBytes,
+    /// The bytes of the write-ahead-log files. The free space beside them is armed by
+    /// [`FaultPlan::arm_headroom_answer`].
+    WalBytes,
+    /// The bytes of the files under the store directory.
+    PhysicalBytes,
+    /// The number of live table files.
+    LiveTableFiles,
     /// The compactions running.
     RunningCompactions,
     /// The flushes running.

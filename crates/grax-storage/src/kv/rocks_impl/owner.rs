@@ -163,6 +163,10 @@ impl DatabaseOwner for RocksDatabaseOwner {
         self.store_signals_from(&|family, property| self.signal_property(family, property))
     }
 
+    fn store_file_signals(&self, store: &Path) -> crate::StoreFileSignals {
+        self.collect_file_signals(store)
+    }
+
     fn maintenance_figures(&self, store: &Path) -> MaintenanceFigures {
         self.collect_maintenance_figures(store)
     }

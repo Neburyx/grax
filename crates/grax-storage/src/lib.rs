@@ -110,7 +110,7 @@ pub use scheduler::{
 };
 pub use shutdown::{Alive, CloseCause, CloseError, CloseLimits, CloseReport, CloseStep};
 pub use stats::StoreGraphStats;
-pub use store_signals::StoreSignals;
+pub use store_signals::{StoreFileSignals, StoreSignals};
 
 use crate::kv::{
     codec::{DecodedValue, LogicalValue},

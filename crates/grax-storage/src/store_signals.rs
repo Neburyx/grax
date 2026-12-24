@@ -1,4 +1,4 @@
-//! The engine's work and backpressure figures, in engine-neutral terms.
+//! The engine's and the store directory's figures, in engine-neutral terms.
 
 use crate::Figure;
 
@@ -58,4 +58,30 @@ pub struct StoreSignals {
     /// When the oldest snapshot held now was taken, in seconds since the Unix epoch. Zero when
     /// none is held.
     pub oldest_snapshot_unix_seconds: Figure<u64>,
+}
+
+/// The figures that cost a walk of the store directory or of the engine's file list, so a caller
+/// can read them less often than [`StoreSignals`].
+///
+/// Each is read on its own, and one that cannot be read is an error, never zero. A walk is an
+/// observation of a directory that may be changing: files created or removed while it runs can
+/// make its figure low or high.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct StoreFileSignals {
+    /// The bytes of the write-ahead-log files, sampled by a walk and exact only for a quiet
+    /// store. A file created or removed while the walk runs can be missed, so log rotation or
+    /// removal can make the figure low.
+    pub wal_bytes: Figure<u64>,
+    /// The bytes of every regular file under the store directory, as
+    /// [`crate::database_physical_bytes`] states them: sampled by a walk and exact only for a quiet
+    /// store. A file created or removed while the walk runs can be missed or counted beside the
+    /// one it replaced, so the figure can be low or high: a walk can count a compaction's input
+    /// and then its output.
+    pub physical_bytes: Figure<u64>,
+    /// The table files of the current version of every family.
+    pub live_table_files: Figure<u64>,
+    /// The bytes free to an unprivileged writer on the file system holding the store. Not exposed
+    /// on a platform other than Unix.
+    pub disk_free_bytes: Figure<u64>,
 }

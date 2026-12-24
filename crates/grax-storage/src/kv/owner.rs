@@ -226,6 +226,9 @@ pub(crate) trait DatabaseOwner: Sized {
     /// The engine's work and backpressure figures, each read on its own. Takes no write lane and
     /// writes nothing.
     fn store_signals(&self) -> crate::StoreSignals;
+    /// The figures of the store at `store` that cost a walk, each read on its own. Takes no write
+    /// lane and writes nothing.
+    fn store_file_signals(&self, store: &Path) -> crate::StoreFileSignals;
     /// Whether the latest native commit failed with an I/O status. Never calls the engine.
     fn latest_commit_failed_io(&self) -> bool;
     /// Refuses a write once a failure has said the store can no longer write.

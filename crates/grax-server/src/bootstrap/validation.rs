@@ -1,15 +1,22 @@
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::{HttpConfig, ListenerError, ServerConfig};
+use crate::{GrpcConfig, HttpConfig, ListenerError, ServerConfig};
 
+use super::path::classify_database_path;
 use super::{
-    parse_bootstrap_file_layer, resolve_bootstrap_layers, validate_database_path,
-    BootstrapConfigError, BootstrapConfigKey, BootstrapLoggingError, BootstrapOverride,
-    BootstrapOverrideError, BootstrapValueSource, DatabasePathContext, DatabasePathError,
+    parse_bootstrap_file_layer, resolve_bootstrap_layers, BootstrapConfigError, BootstrapConfigKey,
+    BootstrapExtendedKey, BootstrapLoggingError, BootstrapOverride, BootstrapOverrideError,
+    BootstrapShutdownLimits, BootstrapValueSource, DatabasePathContext, DatabasePathError,
     ResolvedBootstrapCandidate, ValidatedDatabasePath,
 };
+
+const MIN_SHUTDOWN_LIMIT: Duration = Duration::from_millis(1);
+const MAX_SHUTDOWN_LIMIT: Duration = Duration::from_secs(3600);
+const MIN_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(1);
+const MAX_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(3600);
 
 /// A bounded bootstrap listener preflight failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,7 +69,8 @@ pub enum BootstrapValidationError {
     Listener(BootstrapListenerError),
     /// The explicit logging policy was invalid.
     Logging(BootstrapLoggingError),
-    /// The query deadline policy was zero, unrepresentable, fractional, or inverted.
+    /// The query deadline policy was zero, unrepresentable, fractional, or inverted, or a
+    /// shutdown limit was outside 1 ms to 1 h, or the close time limit outside 1 s to 1 h.
     DeadlinePolicy,
 }
 
@@ -127,6 +135,26 @@ impl ValidatedBootstrapPlan {
         self.candidate.config().http_config()
     }
 
+    /// Return bounded provenance for one extended value.
+    pub fn extended_source_for(&self, key: BootstrapExtendedKey) -> BootstrapValueSource {
+        self.candidate.extended_source_for(key)
+    }
+
+    /// The validated time limits of an orderly shutdown.
+    pub fn shutdown_limits(&self) -> BootstrapShutdownLimits {
+        self.candidate.config().shutdown
+    }
+
+    /// The validated time limit of a database close.
+    pub fn close_time_limit(&self) -> Duration {
+        self.candidate.config().close_time_limit
+    }
+
+    /// Project the already-validated loopback gRPC listener configuration.
+    pub fn grpc_config(&self) -> GrpcConfig {
+        self.candidate.config().grpc_config()
+    }
+
     /// Project the server configuration whose bootstrap deadline policy was validated.
     pub fn server_config(&self) -> ServerConfig {
         self.candidate.config().server_config()
@@ -144,12 +172,36 @@ impl fmt::Debug for ValidatedBootstrapPlan {
     }
 }
 
+/// A bootstrap refusal and, for a database path, the target that may be examined further.
+pub(crate) struct BootstrapRefusal {
+    pub(crate) error: BootstrapValidationError,
+    pub(crate) database_target: Option<PathBuf>,
+}
+
+impl From<BootstrapValidationError> for BootstrapRefusal {
+    fn from(error: BootstrapValidationError) -> Self {
+        Self {
+            error,
+            database_target: None,
+        }
+    }
+}
+
 /// Resolve and validate every bootstrap input atomically before constructing a consumer plan.
 pub fn resolve_and_validate_bootstrap(
     context: BootstrapResolutionContext<'_>,
     environment: &[BootstrapOverride<'_>],
     cli: &[BootstrapOverride<'_>],
 ) -> Result<ValidatedBootstrapPlan, BootstrapValidationError> {
+    classify_bootstrap(context, environment, cli).map_err(|refusal| refusal.error)
+}
+
+/// [`resolve_and_validate_bootstrap`], keeping a refused database target.
+pub(crate) fn classify_bootstrap(
+    context: BootstrapResolutionContext<'_>,
+    environment: &[BootstrapOverride<'_>],
+    cli: &[BootstrapOverride<'_>],
+) -> Result<ValidatedBootstrapPlan, BootstrapRefusal> {
     let (file, path_context) = match context {
         BootstrapResolutionContext::InvocationDirectory(path) => {
             (None, DatabasePathContext::invocation_directory(path))
@@ -166,9 +218,15 @@ pub fn resolve_and_validate_bootstrap(
     let candidate = resolve_bootstrap_layers(file.as_ref(), environment, cli)
         .map_err(BootstrapValidationError::Override)?;
     let config = candidate.config();
-    let database_path = validate_database_path(config.database_path(), &path_context)
-        .map_err(BootstrapValidationError::DatabasePath)?;
+    let database_path =
+        classify_database_path(config.database_path(), &path_context).map_err(|refusal| {
+            BootstrapRefusal {
+                error: BootstrapValidationError::DatabasePath(refusal.error),
+                database_target: refusal.target,
+            }
+        })?;
     validate_bootstrap_listener(config.listen()).map_err(BootstrapValidationError::Listener)?;
+    validate_bootstrap_listener(config.grpc_listen).map_err(BootstrapValidationError::Listener)?;
     let tracing_config = config
         .tracing_config()
         .map_err(BootstrapValidationError::Logging)?;
@@ -176,6 +234,17 @@ pub fn resolve_and_validate_bootstrap(
         .server_config()
         .validate_query_deadline_policy()
         .map_err(|_| BootstrapValidationError::DeadlinePolicy)?;
+    if !config
+        .shutdown
+        .0
+        .iter()
+        .all(|limit| (MIN_SHUTDOWN_LIMIT..=MAX_SHUTDOWN_LIMIT).contains(limit))
+    {
+        return Err(BootstrapValidationError::DeadlinePolicy.into());
+    }
+    if !(MIN_CLOSE_TIME_LIMIT..=MAX_CLOSE_TIME_LIMIT).contains(&config.close_time_limit) {
+        return Err(BootstrapValidationError::DeadlinePolicy.into());
+    }
 
     Ok(ValidatedBootstrapPlan {
         candidate,

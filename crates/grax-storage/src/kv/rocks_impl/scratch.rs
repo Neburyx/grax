@@ -1,18 +1,11 @@
 //! Test support: private scratch directories, byte-exact tree contents, and stores fabricated
-//! with a chosen family set.
+//! with a chosen family set (from `rejection_fixtures`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rocksdb::ColumnFamilyDescriptor;
-
-use crate::kv::family::CfId;
-
-use super::definitions::{
-    column_family_name, default_resources, family_names, recovery_options, NativeDb,
-    DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
-};
+pub(super) use super::rejection_fixtures::fabricate_store;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -66,25 +59,4 @@ pub(super) fn tree_contents(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut out = BTreeMap::new();
     walk(path, path, &mut out);
     out
-}
-
-/// Create a store at `path` holding the expected families minus `skip` plus `extra`, then close it.
-pub(super) fn fabricate_store(path: &Path, skip: Option<&str>, extra: Option<&str>) {
-    let resources = default_resources();
-    let mut options = recovery_options(DEFAULT_WAL_FLUSH_TRIGGER_BYTES, &resources).unwrap();
-    options.create_if_missing(true);
-    options.create_missing_column_families(true);
-    let descriptors: Vec<_> = family_names()
-        .filter(|name| Some(*name) != skip)
-        .map(str::to_owned)
-        .chain(extra.map(str::to_owned))
-        .map(|name| {
-            // A name that is no Grax family, `default` included, takes the settings of `default`.
-            let family = CfId::ALL
-                .into_iter()
-                .find(|id| column_family_name(*id) == name);
-            ColumnFamilyDescriptor::new(name, resources.family_options(family))
-        })
-        .collect();
-    drop(NativeDb::open_cf_descriptors(&options, path, descriptors).unwrap());
 }

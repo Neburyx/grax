@@ -11,6 +11,7 @@ mod capabilities;
 mod config;
 mod grpc;
 mod host;
+mod host_log;
 mod hosted;
 mod http;
 mod lifecycle;
@@ -62,6 +63,9 @@ pub use config::ServerConfig;
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
 pub use grax_storage::{CloseLimits, CloseStep};
 pub use host::{run_host, ExitClass, HostInput, HostRun};
+pub use host_log::{
+    HostLog, HostLogMonitor, HostLogWriter, LogAttachError, LogCloser, LogOutcome, LogOutcomes,
+};
 pub use hosted::{CloseDetail, HostedOptions, ReleaseStatus, RetainedDatabase, ShutdownDeadlines};
 // The minimal public shutdown facade: the step names, their
 // outcomes and causes, the closed terminal status, an immutable post-hoc report, and one
@@ -70,7 +74,7 @@ pub use hosted::{CloseDetail, HostedOptions, ReleaseStatus, RetainedDatabase, Sh
 // internal result/failure/barrier-outcome type, listener spawn/join wrapper, or the listener-owning
 // `shutdown_and_join` bridge is exported here — only this crate-root vocabulary and entry point.
 pub use lifecycle::{FailureCause, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome};
-pub use runtime_bridge::shutdown;
+pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdownError};
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
 // HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, and the Slice 18 admin
 // routes (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`); handlers, uniform
@@ -97,7 +101,9 @@ pub use grpc::{
 // The real loopback-default HTTP listener (Phase 5 Slice 14f). Re-exported from the crate root — like
 // `router`/`ExecutionService` — so the external `tests/phase5_gate.rs` integration-test crate can bind
 // a real socket and drive `serve_http` directly.
-pub use listener::{bind_listener, serve_http, HttpConfig, ListenerError};
+pub use listener::{
+    bind_listener, serve_http, HttpConfig, Listener, ListenerError, ListenerOutcome,
+};
 // Only the consumer-facing handle + its typed error are public. `ServerReadExecutor` +
 // `ServerReadMessage` stay crate-private so reads enter ONLY through `ExecutionService::execute_read`
 // (never bypassing the service lifecycle or the Slice 10b admission gate).

@@ -127,7 +127,9 @@ mod tests {
     fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        Pin::new(fut).poll(&mut cx)
+        // Unconstrained: with the task's cooperative budget used up, a budgeted wait can report
+        // pending without completing, and the no-op waker never polls it again.
+        Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
     }
 
     /// Round-1 review finding: an assertion failure BEFORE the sentinel's own latch is explicitly
@@ -151,6 +153,17 @@ mod tests {
         fn drop(&mut self) {
             self.0.open();
         }
+    }
+
+    /// The longest any thread-blocking wait in these tests may last: far above what a loaded host
+    /// needs, and below the test runner's own kill limit, so a stuck wait fails here with a message.
+    const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Block on an arrival signal, naming what was awaited if it does not come within [`WAIT_LIMIT`].
+    fn await_arrival(arrived: &std::sync::mpsc::Receiver<()>, what: std::fmt::Arguments<'_>) {
+        arrived
+            .recv_timeout(WAIT_LIMIT)
+            .unwrap_or_else(|e| panic!("waited {WAIT_LIMIT:?} for {what}: {e}"));
     }
 
     /// A start gate for `total` racing participants: [`StartGate::arrive_and_wait`] blocks each
@@ -202,9 +215,16 @@ mod tests {
                 self.condvar.notify_all();
                 return;
             }
-            while !state.open {
-                state = self.condvar.wait(state).expect("start gate wait");
-            }
+            let (state, wait) = self
+                .condvar
+                .wait_timeout_while(state, WAIT_LIMIT, |state| !state.open)
+                .expect("start gate wait");
+            let (arrived, total) = (state.arrived, state.total);
+            drop(state);
+            assert!(
+                !wait.timed_out(),
+                "waited {WAIT_LIMIT:?} at the start gate: {arrived} of {total} participants arrived"
+            );
         }
 
         fn abort(&self) {
@@ -270,9 +290,10 @@ mod tests {
                 poll_once(&mut sentinel).is_pending(),
                 "depth={depth}: sentinel enqueued, awaiting terminal"
             );
-            arrived_rx
-                .recv()
-                .expect("depth={depth}: sentinel entered the writer and parked at the entry latch");
+            await_arrival(
+                &arrived_rx,
+                format_args!("depth={depth}: the sentinel to park at the writer entry latch"),
+            );
 
             // Offer depth+1 MORE jobs -- exactly `depth` must fit in the now-empty buffer, in order,
             // and ONLY the LAST ((depth+1)-th, index `depth`) may be immediately Busy. Asserting on
@@ -449,9 +470,13 @@ mod tests {
                         poll_once(&mut sentinel).is_pending(),
                         "depth={depth},wave={wave},rep={rep}: sentinel enqueued"
                     );
-                    arrived_rx
-                        .recv()
-                        .expect("depth={depth},wave={wave},rep={rep}: sentinel entered and parked");
+                    await_arrival(
+                        &arrived_rx,
+                        format_args!(
+                            "depth={depth},wave={wave},rep={rep}: the sentinel to park at the \
+                             writer entry latch"
+                        ),
+                    );
 
                     // `wave` real OS threads race to offer concurrently -- see this test's own doc
                     // comment for why `std::thread::scope` (not `tokio::spawn` on the forbidden
@@ -512,7 +537,17 @@ mod tests {
                             drop(tx);
                             let mut accepted = Vec::new();
                             let mut rejected = 0usize;
-                            for offer in rx {
+                            loop {
+                                let offer = match rx.recv_timeout(WAIT_LIMIT) {
+                                    Ok(offer) => offer,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                                    Err(e) => panic!(
+                                        "depth={depth},wave={wave},rep={rep}: waited \
+                                         {WAIT_LIMIT:?} for an offer outcome, {} of {wave} \
+                                         received: {e}",
+                                        accepted.len() + rejected
+                                    ),
+                                };
                                 match offer {
                                     Offer::Accepted(fut) => accepted.push(fut),
                                     Offer::Rejected => rejected += 1,
@@ -644,9 +679,13 @@ mod tests {
                     });
                 handles.push(handle);
             }
-            for _ in 0..concurrency {
-                arrived_rx.recv().expect(
-                    "concurrency={concurrency},inflight={inflight}: each parked drive signals arrival",
+            for n in 0..concurrency {
+                await_arrival(
+                    &arrived_rx,
+                    format_args!(
+                        "concurrency={concurrency},inflight={inflight}: a drive to park, {n} of \
+                         {concurrency} parked"
+                    ),
                 );
             }
             assert_eq!(
@@ -768,6 +807,20 @@ mod tests {
                     let src = "MATCH (p:Person) RETURN p.name";
                     let expected_running = concurrency.min(wave);
 
+                    // Start every wave with this task's cooperative budget used up, the state in
+                    // which a budgeted offer takes no permit and its drive never arrives. The
+                    // bound covers a runtime that sets no budget.
+                    for _ in 0..1024 {
+                        if !tokio::task::coop::has_budget_remaining() {
+                            break;
+                        }
+                        tokio::task::coop::consume_budget().await;
+                    }
+                    assert!(
+                        !tokio::task::coop::has_budget_remaining(),
+                        "the cooperative budget must be used up before the offers"
+                    );
+
                     // Offer all `wave` reads; each must poll to Pending immediately (held before
                     // publishing `Columns` if it got a permit, waiting on the permit semaphore
                     // otherwise -- `wave <= inflight` above rules out an immediate `AdmissionFull`
@@ -788,13 +841,23 @@ mod tests {
                     }
                     // Every offer has been polled, so drives may now publish `Columns`.
                     pre_columns.open();
+                    // A permit is counted by the poll that takes it, so the count is already final.
+                    assert_eq!(
+                        exec.active_reads(),
+                        expected_running,
+                        "concurrency={concurrency},inflight={inflight},wave={wave},rep={rep}: exactly \
+                         min(concurrency, wave) offers must hold a permit after their first poll"
+                    );
 
                     // Exactly `expected_running` reach the shared latch (the rest wait on the
                     // permit semaphore, signaling nothing).
-                    for _ in 0..expected_running {
-                        arrived_rx.recv().expect(
-                            "concurrency={concurrency},inflight={inflight},wave={wave},rep={rep}: \
-                             a parked drive signals arrival",
+                    for n in 0..expected_running {
+                        await_arrival(
+                            &arrived_rx,
+                            format_args!(
+                                "concurrency={concurrency},inflight={inflight},wave={wave},\
+                                 rep={rep}: a drive to park, {n} of {expected_running} parked"
+                            ),
                         );
                     }
                     assert_eq!(

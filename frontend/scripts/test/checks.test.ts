@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   browserResults,
+  caseProblems,
   corpusProblems,
   entryScript,
   fullRecordProblems,
@@ -10,16 +11,19 @@ import {
   gateChoice,
   gateSummary,
   inventoryDifference,
+  REQUIRED_CASES,
   STREAM_FULL,
   STREAM_SMALL,
   scannedTestSources,
   specProblems,
   streamProblems,
+  type TestProject,
   testDisablers,
   testFileProblems,
   testReportProblems,
   trackedBuildOutput,
   uncommittedServer,
+  unlistedTestFiles,
   unsupportedSources,
 } from '../checks.ts';
 import { REPOSITORY } from '../repository.ts';
@@ -129,6 +133,7 @@ it('asks for every case of the corpus to be decoded or refused once, and for 134
 const fixtures = [
   'packages/wire/test/fixtures/cells.test.ts',
   'packages/wire/test/fixtures/lists.test.ts',
+  'scripts/test/fixtures/client-states.test.ts',
   'scripts/test/fixtures/client-versions.test.ts',
   'scripts/test/fixtures/splitting.test.ts',
 ];
@@ -249,9 +254,20 @@ it('refuses a whole run that does not say it takes the benchmark, and says why',
 });
 
 it('asks for every spec file to be listed, and for those that must be there', () => {
-  const both = ['frame', 'health', 'load', 'run', 'shapes', 'stream'].map(
-    (name) => `${name}.spec.ts`,
-  );
+  const names = [
+    'admission',
+    'deadline',
+    'frame',
+    'health',
+    'limits',
+    'load',
+    'run',
+    'shapes',
+    'states',
+    'stop',
+    'stream',
+  ];
+  const both = names.map((name) => `${name}.spec.ts`);
   expect(specProblems(both, both)).toEqual([]);
   for (const gone of both) {
     const rest = both.filter((name) => name !== gone);
@@ -414,5 +430,74 @@ describe('entry script', () => {
     expect(entryScript(html)).toBe('assets/index-a1.js');
     expect(entryScript('<script type="module" src="./main.ts"></script>')).toBeUndefined();
     expect(entryScript('<p>no script</p>')).toBeUndefined();
+  });
+});
+
+describe('the fewest cases of each test file', () => {
+  const fileOfProject: Record<TestProject, RegExp> = {
+    unit: /^(?!e2e\/)(?!.*test\/fixtures\/)/,
+    fixtures: /test\/fixtures\//,
+    browser: /^e2e\//,
+  };
+  /** One entry for every case the table asks of a project. */
+  const asked = (project: TestProject) =>
+    Object.entries(REQUIRED_CASES)
+      .filter(([file]) => fileOfProject[project].test(file))
+      .flatMap(([file, cases]) => Array<string>(cases).fill(file));
+  /** The same, with so many cases of one file taken away. */
+  const without = (project: TestProject, file: string, cases = Number.POSITIVE_INFINITY) => {
+    let left = cases;
+    return asked(project).filter((other) => other !== file || left-- <= 0);
+  };
+
+  it.each<TestProject>(['unit', 'fixtures', 'browser'])('takes all of %s, and more', (project) => {
+    const all = asked(project);
+    expect(all.length).toBeGreaterThan(0);
+    expect(caseProblems(project, all, all)).toEqual([]);
+    expect(caseProblems(project, [...all, ...all], [...all, ...all])).toEqual([]);
+  });
+
+  it.each<[string, TestProject, string, number | undefined]>([
+    ['a whole unit file', 'unit', 'packages/client/test/stop.test.ts', undefined],
+    ['one case of a spec', 'browser', 'e2e/limits.spec.ts', 1],
+    ['a generated group', 'fixtures', 'scripts/test/fixtures/client-states.test.ts', 39],
+  ])('refuses a run without %s', (_, project, file, cases) => {
+    const least = REQUIRED_CASES[file] ?? 0;
+    const rest = without(project, file, cases);
+    const found = least - Math.min(cases ?? least, least);
+    expect(caseProblems(project, rest, rest)).toEqual([
+      `listed ${found} cases, not at least ${least}: ${file}`,
+      `passed ${found} cases, not at least ${least}: ${file}`,
+    ]);
+  });
+
+  it('refuses a test file that has no line, whichever project would run it', () => {
+    const added = [
+      'packages/client/test/new.test.ts',
+      'scripts/test/fixtures/new.test.ts',
+      'e2e/new.spec.ts',
+    ];
+    const known = Object.keys(REQUIRED_CASES);
+    expect(unlistedTestFiles([...known, 'e2e/page.ts', 'packages/client/test/harness.ts'])).toEqual(
+      [],
+    );
+    expect(unlistedTestFiles([...known, ...added])).toEqual(
+      added.map((path) => `no line in the table of required cases: ${path}`),
+    );
+  });
+
+  it('refuses a case that is listed and did not pass', () => {
+    const file = 'e2e/limits.spec.ts';
+    const passed = without('browser', file, 1);
+    expect(caseProblems('browser', asked('browser'), passed)).toHaveLength(1);
+  });
+
+  it('asks one case less of the stream spec when the full-size one is left out', () => {
+    const file = 'e2e/stream.spec.ts';
+    const one = without('browser', file, 1);
+    expect(caseProblems('browser', one, one, false)).toEqual([]);
+    expect(caseProblems('browser', one, one, true)).toHaveLength(2);
+    const two = without('browser', file, 2);
+    expect(caseProblems('browser', two, two, false)).toHaveLength(2);
   });
 });

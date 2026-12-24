@@ -5,12 +5,32 @@ A pnpm workspace with two packages:
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
-`test-page/` is a minimal page that runs a statement through the client. The client sets no limit on the
-rows of a result and does not yet say whether a run that failed took effect: it is for this page only.
-The page's Stop button breaks off the request; it does not send the server's cancel request. Neither
-server lets the page be framed.
-It runs one statement at a time and writes values in its own spelling: only strings and names are in
-quotes, and bytes are in hex.
+`test-page/` is a minimal page that runs a statement through the client. Of a streamed result the client
+keeps at most 10,000 rows and 50 MiB of header and row records, and says that it cut the result; of a
+result that came in one document it keeps at most 10,000 rows and says how many it dropped. A cut
+breaks off the request and asks the server, once, to cancel the statement; the server need not. It says of each
+run whether the statement is complete, cut, committed, stopped, past its deadline, failed, or
+*unknown*: it may or may not have taken effect.
+A run has two promises: `done` says how it ended, and `released` that nothing of it is outstanding
+any more. `close()` settles `done` at once; `released` waits until the request is gone, or the client
+is closed.
+At most three runs of a tab are not released, over all its clients: `start` refuses a fourth with
+`RunRefused` (reason `too-many-runs`) and sends nothing. `close()` alone does not make room;
+`released` does.
+`released` also says when that cancel request was answered in another wire version.
+A run's `stop()` asks the server to cancel the statement and waits up to 2 s for its answer to say how
+it ended; after that the run is `stopped`, or *unknown* if it could write. The page's Stop button calls
+it. Neither server lets the page be framed.
+A run that is not in read mode sends the server a deadline: `deadlineMs`, a whole number of
+milliseconds from 20,000 to 300,000, or 20,000 if none is given; `start` refuses any other value. If
+no whole answer has come 5 s after that deadline, the run ends with the failure `overdue`: the page's
+side has given up and sends no cancel, so the statement may have run and the run is *unknown*. An end
+that came before stands, and a cancel that Stop had sent keeps its own second. A read is sent no
+deadline and has no such end; the server's own time limit still holds for it.
+The page's `Deadline (ms)` field sets `deadlineMs`; left empty, none is given.
+Its Run button runs one statement at a time; `Start alongside` starts another beside it and says only
+how that one ended. It writes values in its own spelling: only strings and names are in quotes, and
+bytes are in hex.
 
 ## Setup
 
@@ -27,13 +47,14 @@ pnpm install --frozen-lockfile --ignore-scripts
 pnpm exec vite
 ```
 
-It serves the test page on `http://127.0.0.1:5173` and forwards `GET /health` and `POST /query` to a
+It serves the test page on `http://127.0.0.1:5173` and forwards `GET /health`, `POST /query` and
+`POST /query/cancel` to a
 database server on `127.0.0.1:8080`, for requests of its own page only. That check is development and
 test tooling: a local program can forge the headers it reads, and it does not protect the database
 server's own port.
 
-The example database server accepts a `text/plain` POST from any web page, without a preflight. Until
-it checks this itself, do not run it with data you value while untrusted pages are open.
+The example database server accepts a `text/plain` POST from any web page, without a preflight, on
+both routes. Until it checks this itself, do not run it with data you value while untrusted pages are open.
 
 ## Gate
 
@@ -54,7 +75,8 @@ ends abruptly can leave there. It
 needs `cargo` and `lsof`, and refuses uncommitted changes to the Rust files: if you change those and
 `frontend/` together, commit the Rust part before running it.
 
-One browser test reads a 50 MiB answer and holds the page to limits of time, so it is a benchmark: run it
+Another browser test reads past the 50 MiB limit of the client; it times nothing and runs with the
+rest. One browser test reads a 50 MiB answer and holds the page to limits of time, so it is a benchmark: run it
 only when it has been allowed, on an idle machine. Nothing runs it unasked: a plain `pnpm gate` fails at
 once, the browser stage takes `--full-size` or `--without-full-size`, and the test itself fails unless
 `GRAX_FULL_SIZE_BENCHMARK=1` is set. It writes its figures to `target/frontend/test-results/stream-full.json`,

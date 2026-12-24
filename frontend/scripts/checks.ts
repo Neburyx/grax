@@ -103,16 +103,114 @@ export interface TestResult {
 const TEST_FILE = /\.(test|spec)\.[^/]*$/i;
 /** The specs of the browser stage, which itself asks that each of them is listed. */
 const BROWSER_SPEC = /^e2e\/[^/]+\.spec\.ts$/;
-/** The fixture tests that must run, whatever else there is. */
-export const REQUIRED_FIXTURES = [
-  'packages/wire/test/fixtures/cells.test.ts',
-  'packages/wire/test/fixtures/lists.test.ts',
-  'scripts/test/fixtures/client-versions.test.ts',
-  'scripts/test/fixtures/splitting.test.ts',
-];
-
 /** A file that the unit or the fixture tests are to run. */
 const isTestFile = (path: string) => TEST_FILE.test(path) && !BROWSER_SPEC.test(path);
+
+export type TestProject = 'unit' | 'fixtures' | 'browser';
+
+const projectOf = (path: string): TestProject => {
+  if (BROWSER_SPEC.test(path)) return 'browser';
+  return /(^|\/)test\/fixtures\//.test(path) ? 'fixtures' : 'unit';
+};
+
+/**
+ * The test files that must run, each with the fewest cases it must list and pass, generated ones
+ * included. Cases may be added without an edit here; taking one away needs its figure lowered.
+ */
+export const REQUIRED_CASES: Record<string, number> = {
+  'e2e/admission.spec.ts': 1,
+  'e2e/deadline.spec.ts': 2,
+  'e2e/frame.spec.ts': 1,
+  'e2e/health.spec.ts': 1,
+  'e2e/limits.spec.ts': 2,
+  'e2e/load.spec.ts': 1,
+  'e2e/run.spec.ts': 2,
+  'e2e/shapes.spec.ts': 11,
+  'e2e/states.spec.ts': 3,
+  'e2e/stop.spec.ts': 2,
+  'e2e/stream.spec.ts': 3,
+  'packages/client/test/cancel.test.ts': 41,
+  'packages/client/test/client.test.ts': 91,
+  'packages/client/test/execute.test.ts': 79,
+  'packages/client/test/handle.test.ts': 2,
+  'packages/client/test/lifetime.test.ts': 60,
+  'packages/client/test/limits.test.ts': 65,
+  'packages/client/test/lines.test.ts': 11,
+  'packages/client/test/outcome.test.ts': 76,
+  'packages/client/test/slots.test.ts': 25,
+  'packages/client/test/stop.test.ts': 100,
+  'packages/client/test/worker.test.ts': 8,
+  'packages/wire/test/cells.test.ts': 144,
+  'packages/wire/test/documents.test.ts': 23,
+  'packages/wire/test/entities.test.ts': 23,
+  'packages/wire/test/fixtures/cells.test.ts': 203,
+  'packages/wire/test/fixtures/lists.test.ts': 14,
+  'packages/wire/test/plan.test.ts': 13,
+  'packages/wire/test/query-handle.test.ts': 2,
+  'packages/wire/test/reader.test.ts': 63,
+  'packages/wire/test/request.test.ts': 70,
+  'packages/wire/test/response.test.ts': 44,
+  'packages/wire/test/shape.test.ts': 15,
+  'packages/wire/test/stream.test.ts': 35,
+  'packages/wire/test/terminal.test.ts': 25,
+  'scripts/test/altering.test.ts': 3,
+  'scripts/test/big-stream.test.ts': 27,
+  'scripts/test/boundaries.test.ts': 61,
+  'scripts/test/checks.test.ts': 95,
+  'scripts/test/closing.test.ts': 10,
+  'scripts/test/content.test.ts': 91,
+  'scripts/test/dev-proxy.test.ts': 8,
+  'scripts/test/fixtures/client-states.test.ts': 54,
+  'scripts/test/fixtures/client-versions.test.ts': 14,
+  'scripts/test/fixtures/splitting.test.ts': 1,
+  'scripts/test/forward.test.ts': 17,
+  'scripts/test/guard.test.ts': 81,
+  'scripts/test/holding.test.ts': 15,
+  'scripts/test/load.test.ts': 37,
+  'scripts/test/occupy.test.ts': 5,
+  'scripts/test/policy.test.ts': 80,
+  'scripts/test/provenance.test.ts': 19,
+  'scripts/test/server.test.ts': 40,
+  'scripts/test/static-server.test.ts': 2,
+  'test-page/test/show.test.ts': 55,
+  'test-page/test/tally.test.ts': 12,
+};
+
+const required = (project: TestProject) =>
+  Object.keys(REQUIRED_CASES).filter((path) => projectOf(path) === project);
+
+/** A test file of any project, the browser one included, that the table has no line for. */
+export function unlistedTestFiles(files: string[]): string[] {
+  return files
+    .filter((path) => TEST_FILE.test(path) && !(path in REQUIRED_CASES))
+    .map((path) => `no line in the table of required cases: ${path}`);
+}
+
+/** The fixture tests that must run, whatever else there is. */
+export const REQUIRED_FIXTURES = required('fixtures');
+
+/** The benchmark case is in this file, and a run that leaves it out has one case fewer there. */
+const FULL_SIZE_FILE = 'e2e/stream.spec.ts';
+
+/**
+ * Whether each required file of a project has its cases. `listed` and `passed` name the file of
+ * every case listed and of every case passed.
+ */
+export function caseProblems(
+  project: TestProject,
+  listed: string[],
+  passed: string[],
+  fullSize = true,
+): string[] {
+  return required(project).flatMap((file) => {
+    const left = fullSize || file !== FULL_SIZE_FILE ? 0 : 1;
+    const least = (REQUIRED_CASES[file] ?? 0) - left;
+    return Object.entries({ listed, passed }).flatMap(([what, files]) => {
+      const count = files.filter((other) => other === file).length;
+      return count < least ? [`${what} ${count} cases, not at least ${least}: ${file}`] : [];
+    });
+  });
+}
 
 /** What the test stages read for a switched-off test: the test files and the helpers beside them. */
 export function scannedTestSources(files: string[]): string[] {
@@ -129,11 +227,10 @@ export function testFileProblems(
   files: string[],
   listed: { unit: string[]; fixtures: string[] },
 ): string[] {
-  const meant = (path: string) => (/(^|\/)test\/fixtures\//.test(path) ? 'fixtures' : 'unit');
   const tests = files.filter(isTestFile);
   return [
     ...(['unit', 'fixtures'] as const).flatMap((project) => {
-      const own = tests.filter((path) => meant(path) === project);
+      const own = tests.filter((path) => projectOf(path) === project);
       return [
         ...own
           .filter((path) => !listed[project].includes(path))
@@ -230,15 +327,8 @@ export function browserResults(suites: BrowserSuite[], path: string[] = []): Tes
   });
 }
 
-/** Spec files that must run whatever else there is. */
-const REQUIRED_SPECS = [
-  'frame.spec.ts',
-  'health.spec.ts',
-  'load.spec.ts',
-  'run.spec.ts',
-  'shapes.spec.ts',
-  'stream.spec.ts',
-];
+/** Spec files that must run whatever else there is, by name. */
+const REQUIRED_SPECS = required('browser').map((path) => path.slice('e2e/'.length));
 
 /** The spec files of the workspace and those Playwright lists must be the same, by name. */
 export function specProblems(present: string[], listed: string[]): string[] {

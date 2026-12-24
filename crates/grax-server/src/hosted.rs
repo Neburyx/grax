@@ -1,4 +1,5 @@
-//! Options for a service run by a host process, which wants a bounded, reported shutdown.
+//! What a service run by a host process adds for a bounded, reported shutdown: its options, the
+//! durable work to finish before anything is closed, and the release of the database at the end.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -221,7 +222,9 @@ impl DurableWork {
 pub enum ReleaseStatus {
     /// The database closed. `overran` if that took longer than its time limit.
     Released { overran: bool },
-    /// Something else still held the database, so it was not closed.
+    /// Something else still held the database, so it was not closed. Nothing is invalidated:
+    /// reads opened from the database keep working, and the path stays claimed while anything
+    /// still holds it, the service included.
     Refused,
     /// The close was not attempted or did not complete.
     NotCompleted,
@@ -233,11 +236,17 @@ pub enum ReleaseStatus {
 pub enum CloseDetail {
     /// Another handle of the database facade, or a read opened through it, exists.
     FacadeHeld,
-    /// Storage found itself still in use. Each field says one way in which it was.
+    /// Storage found itself still in use. Each field says one way in which it was, and more than
+    /// one can be true.
     StorageRefused {
+        /// Something besides the handle being closed shared the storage: another handle, or a
+        /// read pin.
         shared_handle: bool,
+        /// A lease or an unfinished cursor retained a read pin.
         open_reads: bool,
+        /// A write transaction was registered.
         writer_active: bool,
+        /// An index scheduler was registered.
         scheduler_registered: bool,
     },
     /// Reads of the service had not let go of the database, so no close was tried.
@@ -523,9 +532,10 @@ mod tests {
     use crate::read_executor::TestHook;
     use crate::writer::WriterHook;
     use crate::{ExecutionService, QueryMode, ServerConfig, ServerWriteError, WriteStatus};
-    use grax::log::{BoundedLogController, LogConfig};
+    use crate::{HostLog, HostLogWriter, LogCloser};
+    use grax::log::{BoundedLogController, LogConfig, LogSink};
     use grax::Database;
-    use grax_core::ActiveServiceClaim;
+    use grax_core::{ActiveServiceClaim, MemoryGovernor, MemoryOwner};
     use grax_storage::{path_is_claimed_for_test, CloseFaultPoint};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::collections::HashMap;
@@ -1303,6 +1313,14 @@ mod tests {
         });
     }
 
+    /// A host log with nothing to write, its sink reserved from `governor`.
+    fn host_log(governor: &MemoryGovernor) -> HostLog {
+        let closer = LogCloser::start().expect("closer");
+        let (writer, monitor) = HostLogWriter::new(std::io::sink());
+        let sink = LogSink::with_writer(governor, LogConfig::default(), writer).expect("sink");
+        closer.attach(sink, monitor).expect("attach")
+    }
+
     #[test]
     fn an_operation_that_keeps_failing_leaves_logs_open_and_cells_full() {
         bounded(|| {
@@ -1310,6 +1328,12 @@ mod tests {
             // `JoinWriter`, then `JoinLog` running it first.
             run.fail(DurableOp::Writer);
             run.fail(DurableOp::Writer);
+            let sinks = MemoryGovernor::new(256 << 20);
+            run.service
+                .adopt_host_log(host_log(&sinks))
+                .expect("adopted");
+            let held = sinks.in_use_by(MemoryOwner::Logging);
+            assert!(held > 0);
 
             let report = shut_down(&run.service)
                 .recv_timeout(BOUND)
@@ -1324,6 +1348,8 @@ mod tests {
                     UNRELEASED,
                 ])
             );
+            assert_eq!(report.log_outcomes(), None);
+            assert_eq!(sinks.in_use_by(MemoryOwner::Logging), held);
             assert_eq!(report.durable_work_settled(), Some(false));
             assert_eq!(report.release_status(), Some(ReleaseStatus::NotCompleted));
             run.assert_left_open();
@@ -1332,6 +1358,7 @@ mod tests {
             assert!(!run.service.finish_durable_work(), "the retry unwound");
             run.assert_left_open();
             assert!(run.service.finish_durable_work());
+            assert_eq!(sinks.in_use_by(MemoryOwner::Logging), held);
             assert_eq!(run.report(), report, "the report is as published");
             run.assert_left_open();
 

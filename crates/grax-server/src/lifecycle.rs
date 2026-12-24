@@ -29,6 +29,7 @@
 //! `ShutdownCoordinator`/`Lifecycle`) a real, live, non-test caller. Any item still dead after that
 //! wiring carries its own narrow, individually justified `#[allow(dead_code)]`.
 
+use crate::host_log::{HostedLogs, LogOutcomes};
 use crate::hosted::{CloseDetail, DurableWork, Release, ReleaseStatus, RetainedDatabase};
 use crate::writer::{WriteRecord, WritesAtShutdown};
 use std::any::Any;
@@ -122,6 +123,10 @@ pub(crate) struct WorkRegistration {
 
 impl WorkRegistration {
     pub(crate) fn with_query(mut self, query: crate::query_registry::QueryRegistration) -> Self {
+        // A reader runs on a read snapshot and cannot write.
+        if self.lease.kind.class() == WorkClass::Reader {
+            query.mark_read_only();
+        }
         self.query = Some(query);
         self
     }
@@ -367,7 +372,6 @@ fn class_count(data: &LifecycleData, class: WorkClass) -> usize {
 struct WorkLease {
     lifecycle: Weak<LifecycleInner>,
     id: WorkId,
-    #[cfg(test)] // read only by the test-only `WorkRegistration::class` probe
     kind: WorkKind,
     cancellation: CancellationToken,
 }
@@ -526,7 +530,6 @@ impl Lifecycle {
             lease: Arc::new(WorkLease {
                 lifecycle: Arc::downgrade(&self.inner),
                 id,
-                #[cfg(test)]
                 kind,
                 cancellation,
             }),
@@ -951,9 +954,19 @@ pub struct ShutdownReport {
     durable_work_settled: Option<bool>,
     steps_finished_late: Option<Vec<ShutdownStep>>,
     release_status: Option<ReleaseStatus>,
+    log_outcomes: Option<LogOutcomes>,
 }
 
 impl ShutdownReport {
+    /// What became of each log, as of when the report was made: a log that timed out is still being
+    /// closed. `None` for a service started with
+    /// [`ExecutionService::start`](crate::ExecutionService::start), and if the log step did not
+    /// close them: for example because the durable work was unfinished, when the service still
+    /// holds both, or because the step never ran or unwound first.
+    pub fn log_outcomes(&self) -> Option<LogOutcomes> {
+        self.log_outcomes
+    }
+
     /// What became of the database. It records what the close did, whatever the steps and
     /// [`status`](Self::status) say. `None` for a service started with
     /// [`ExecutionService::start`](crate::ExecutionService::start).
@@ -1114,6 +1127,10 @@ struct ShutdownRun {
     release: Option<Arc<Release>>,
     /// Read from it as the result is published.
     release_status: Option<ReleaseStatus>,
+    /// Set for a hosted service.
+    logs: Option<Arc<HostedLogs>>,
+    /// Read from them as the result is published.
+    log_outcomes: Option<LogOutcomes>,
     /// Steps that ended with their own durable work not done.
     missed: Vec<ShutdownStep>,
     /// Read from it as the result is published, like `steps_finished_late`.
@@ -1205,6 +1222,8 @@ impl ShutdownCoordinator {
                     durable: None,
                     release: None,
                     release_status: None,
+                    logs: None,
+                    log_outcomes: None,
                     missed: Vec::new(),
                     durable_work_settled: None,
                     steps_finished_late: None,
@@ -1233,6 +1252,16 @@ impl ShutdownCoordinator {
     /// Report the release status of a hosted service.
     pub(crate) fn track_release(&self, release: Arc<Release>) {
         lock_run(&self.inner).release = Some(release);
+    }
+
+    /// Track the logs of a hosted service.
+    pub(crate) fn track_logs(&self, logs: Arc<HostedLogs>) {
+        lock_run(&self.inner).logs = Some(logs);
+    }
+
+    /// Whether shutdown has been started.
+    pub(crate) fn has_begun(&self) -> bool {
+        !matches!(lock_run(&self.inner).phase, ShutdownPhase::Ready)
     }
 
     /// The handle a hosted service's close did not give up, once.
@@ -1307,6 +1336,7 @@ impl ShutdownCoordinator {
             durable_work_settled: run.durable_work_settled,
             steps_finished_late: run.steps_finished_late.clone(),
             release_status: run.release_status,
+            log_outcomes: run.log_outcomes,
         }
     }
 
@@ -1592,6 +1622,8 @@ impl ShutdownCoordinator {
         let settled = durable.as_ref().map(|durable| durable.settled());
         let release = lock_run(&self.inner).release.clone();
         let release_status = release.map(|release| release.status());
+        let logs = lock_run(&self.inner).logs.clone();
+        let log_outcomes = logs.and_then(|logs| logs.outcomes());
         let late = durable.map(|durable| {
             late.retain(|&step| durable.done(step) == Some(true));
             late
@@ -1603,6 +1635,7 @@ impl ShutdownCoordinator {
             run.durable_work_settled = settled;
             run.steps_finished_late = late;
             run.release_status = release_status;
+            run.log_outcomes = log_outcomes;
             run.writes_at_shutdown = writes;
             #[cfg(test)]
             if let Some(gate) = run.publish_hold.take() {
@@ -1782,8 +1815,9 @@ fn public_outcome(barrier: &ShutdownBarrier) -> StepOutcome {
     }
 }
 
-/// What an action's error means at each step: the production scheduler, writer and log actions have
-/// only the one way to fail.
+/// What an action's error means at each step. The production scheduler and writer actions have only
+/// the one way to fail. The log action also reports unfinished durable work, a defensive case that
+/// is classed as a log failure too.
 fn action_failure_cause(step: ShutdownStep) -> FailureCause {
     match step {
         ShutdownStep::StopScheduler => FailureCause::SchedulerWorkerPanicked,
@@ -3188,6 +3222,7 @@ mod phase5_tests {
                     durable_work_settled: None,
                     steps_finished_late: None,
                     release_status: None,
+                    log_outcomes: None,
                 };
                 let expected = (result, report);
 
@@ -3384,6 +3419,7 @@ mod phase5_tests {
                 durable_work_settled: None,
                 steps_finished_late: None,
                 release_status: None,
+                log_outcomes: None,
             };
 
             assert!(leader.is_err(), "the second unwind reaches the leader");

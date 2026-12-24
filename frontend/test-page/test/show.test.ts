@@ -1,4 +1,4 @@
-import type { RunEnd } from '@grax/client';
+import type { RunEnd, RunResult } from '@grax/client';
 import type { Cell } from '@grax/wire';
 import { describe, expect, it } from 'vitest';
 import { linesOf, shown, words } from '../show.ts';
@@ -49,8 +49,17 @@ describe('a value', () => {
   });
 });
 
-const answer = (body: object) => ({ kind: 'response', response: { body } });
-const stream = (kind: string, body: object) => ({ kind, end: { body } });
+const answer = (body: object, rowsDropped = 0) => ({
+  kind: 'response',
+  response: { body },
+  rowsDropped,
+  state: 'complete',
+});
+const stream = (kind: string, body: { kind: string; [name: string]: unknown }) => ({
+  kind,
+  end: { body },
+  state: body.kind === 'clean' && kind === 'stream' ? 'complete' : 'failed',
+});
 const reason = { kind: 'reason', reason: 'deadline' };
 const error = { kind: 'error', code: 'INTERNAL' };
 const refused = (partialPlan: object | null) => ({
@@ -62,6 +71,15 @@ describe('the end of a run', () => {
   it.each<[object, string]>([
     [answer({ kind: 'rows' }), 'complete'],
     [answer({ kind: 'write' }), 'complete'],
+    [answer({ kind: 'rows' }, 2), 'complete, 2 more rows not shown'],
+    [
+      { kind: 'cut', limit: 'rows', rows: 10000, bytes: 280054, state: 'cut' },
+      'cut at the row limit, rows shown are not all: 10000 rows in 280054 bytes',
+    ],
+    [
+      { kind: 'cut', limit: 'bytes', rows: 49, bytes: 51380278, state: 'cut' },
+      'cut at the byte limit, rows shown are not all: 49 rows in 51380278 bytes',
+    ],
     [
       answer({ kind: 'ddl', jobId: 1, indexId: 2, generation: 3, state: 'building' }),
       'complete: index job 1, index 2, generation 3, building',
@@ -82,16 +100,62 @@ describe('the end of a run', () => {
       { kind: 'version-mismatch', source: 'refusal' },
       'failed, any rows shown may not be all: version-mismatch (refusal)',
     ],
+    [
+      { kind: 'failure', failure: 'stopped', state: 'stopped' },
+      'stopped, any rows shown may not be all',
+    ],
+    [
+      { ...stream('stream', { kind: 'error', code: 'CANCELLED' }), state: 'stopped' },
+      'ended early, rows shown may not be all: CANCELLED',
+    ],
+    [
+      { ...stream('terminal', { kind: 'error', code: 'CANCELLED' }), state: 'stopped' },
+      'ended early, no rows came: CANCELLED',
+    ],
+    [
+      { ...stream('stream', { kind: 'error', code: 'DEADLINE_EXCEEDED' }), state: 'deadline' },
+      'ended early, rows shown may not be all: DEADLINE_EXCEEDED',
+    ],
+    [
+      { ...stream('terminal', { kind: 'error', code: 'DEADLINE_EXCEEDED' }), state: 'deadline' },
+      'ended early, no rows came: DEADLINE_EXCEEDED',
+    ],
   ])('is told %#', (end, text) => {
-    expect(words(end as RunEnd)).toBe(text);
+    expect(words(end as RunResult)).toBe(text);
+  });
+
+  const unsure = (end: object, text?: string) =>
+    words({ ...end, state: 'unknown', ...(text && { text }) } as unknown as RunResult);
+  const sure = 'unknown, the statement may have run';
+  it.each<[object, string]>([
+    [stream('terminal', { kind: 'reason', reason: 'commit_critical' }), 'commit_critical'],
+    [stream('terminal', error), 'INTERNAL'],
+    [refused(null), 'SYNTAX_ERROR'],
+    [refused({}), 'SYNTAX_ERROR, with a partial plan, which this page does not show'],
+    [{ kind: 'failure', failure: 'network' }, 'network, any rows shown may not be all'],
+    [{ kind: 'failure', failure: 'stopped' }, 'stopped, any rows shown may not be all'],
+    [{ kind: 'failure', failure: 'overdue' }, 'overdue, any rows shown may not be all'],
+    [
+      { kind: 'version-mismatch', source: 'answer' },
+      'version-mismatch (answer), any rows shown may not be all',
+    ],
+  ])('says of an unknown outcome what is known, and no more %#', (end, detail) => {
+    expect(unsure(end)).toBe(`${sure}: ${detail}`);
+  });
+
+  it('says of an unknown outcome the words that came with it', () => {
+    const end = stream('terminal', { kind: 'error', code: 'INVALID_ARGUMENT' });
+    expect(unsure(end, 'the statement was refused or may already have run')).toBe(
+      'unknown, the statement was refused or may already have run: INVALID_ARGUMENT',
+    );
   });
 
   it('adds the lines of an answer that came in one document, and of no other', () => {
     for (const kind of ['rows', 'write']) {
       const body = { kind, columns: ['n'], rows: [['x']] };
-      expect(linesOf(answer(body) as RunEnd)).toEqual([['"n"'], ['"x"']]);
+      expect(linesOf(answer(body) as unknown as RunEnd)).toEqual([['"n"'], ['"x"']]);
     }
-    expect(linesOf(answer({ kind: 'committed' }) as RunEnd)).toEqual([]);
-    expect(linesOf(stream('stream', { kind: 'clean' }) as RunEnd)).toEqual([]);
+    expect(linesOf(answer({ kind: 'committed' }) as unknown as RunEnd)).toEqual([]);
+    expect(linesOf(stream('stream', { kind: 'clean' }) as unknown as RunEnd)).toEqual([]);
   });
 });

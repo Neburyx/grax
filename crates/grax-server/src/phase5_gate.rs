@@ -452,7 +452,9 @@ fn cfg(max_write_queue_depth: usize) -> ServerConfig {
 fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    Pin::new(fut).poll(&mut cx)
+    // Unconstrained: with the task's cooperative budget used up, a budgeted wait can report
+    // pending without completing, and the no-op waker never polls it again.
+    Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
 }
 
 /// A yielding busy-wait with a generous deadlock failsafe. A passing test satisfies `cond` within
@@ -3123,7 +3125,7 @@ fn poll_next_once(
 ) -> Poll<Option<Result<proto::RowBatch, tonic::Status>>> {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    let fut = std::pin::pin!(stream.next());
+    let fut = std::pin::pin!(tokio::task::coop::unconstrained(stream.next()));
     fut.poll(&mut cx)
 }
 
@@ -3840,6 +3842,11 @@ async fn grpc_response_batch_reservation_lifetime() {
 
     // Dropping the stream releases the retained batch (and the handle lease) back to baseline.
     drop(stream);
+    // The producer holds its database share until just before it returns its permit.
+    assert!(
+        wait_until(|| svc.active_reads() == 0),
+        "dropping the stream ends the producer"
+    );
     assert!(
         wait_until(|| svc
             .governor()
@@ -3908,6 +3915,11 @@ async fn grpc_single_oversize_value_returns_response_buffer_overflow() {
     );
     assert!(stream.next().await.is_none(), "the errored stream ends");
 
+    // The producer holds its database share until just before it returns its permit.
+    assert!(
+        wait_until(|| svc.active_reads() == 0),
+        "the abandoned read ends its producer"
+    );
     drop(svc);
 }
 

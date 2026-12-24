@@ -241,8 +241,8 @@ impl<R: Clone + Send + 'static> SnapshotTraversal for RocksSnapshot<R> {
                 family.descriptor().name
             )));
         }
-        let scan = Scan::new(family, bounds)?;
-        let iter = LeasedIter::open(self.handle(), family)?;
+        let mut scan = Scan::new(family, bounds)?;
+        let iter = LeasedIter::open(self.handle(), family, &mut scan)?;
         Ok(RocksTraversal {
             iter: Some(iter),
             scan,

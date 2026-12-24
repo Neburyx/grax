@@ -35,6 +35,7 @@ use grax_storage::{IndexState, JobKind, StorageError};
 
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
+use crate::host_log::{HostLog, HostedLogs};
 use crate::hosted::{DurableWork, HostedOptions, Release};
 use crate::lifecycle::{
     AdmissionError, Lifecycle, LifecycleState, ShutdownActionError, ShutdownActions,
@@ -536,6 +537,8 @@ pub struct ExecutionService {
     /// or worker; the slot-8 action is the production authority, never the field's own `Drop`.
     /// Held for ownership, not read directly (hence the leading underscore).
     _log_controller: Arc<Mutex<BoundedLogController>>,
+    /// For a hosted service, what closes that controller and the host's log at shutdown.
+    hosted_logs: Option<Arc<HostedLogs>>,
     /// The service's one explicit shutdown owner (Phase 5 Slice 20.2-S3a): the S2 coordinator that
     /// drives the real, now-complete nine-step D7 shutdown (Phase 5 Slice 20.2-S3s) — every action slot
     /// has landed, live or deliberately permanent-no-op. [`ExecutionService::shutdown`] (Phase 5 Slice
@@ -559,8 +562,7 @@ pub struct ExecutionService {
     /// `signal_stop()` call from that action publishes to the same receivers this field's
     /// `subscribe()` hands out.
     listener_control: StopListeners,
-    /// Set for a hosted service; read by its shutdown steps.
-    #[allow(dead_code)]
+    /// Set for a hosted service; read through [`ExecutionService::hosted_options`].
     hosted: Option<HostedOptions>,
 }
 
@@ -627,8 +629,10 @@ impl ExecutionService {
     /// `ServerReadHandle`) to drop; a completed producer task alone does not release the registration
     /// while any such owner remains live. The existing S2 core publishes `Stopping` only after this
     /// action returns, so a live Reader registration keeps the service `Draining`. This closure adds
-    /// no domain-error branch, callback, I/O, or second cancellation authority, so it always returns
-    /// `Ok(())`.
+    /// no callback, I/O, or second cancellation authority, and for a service started with
+    /// [`ExecutionService::start`] it always returns `Ok(())`. A hosted service instead gives up at
+    /// its `reader_drain` deadline and records the step as timed out, with the readers still
+    /// registered.
     ///
     /// Slot 7 (`JoinWriter`, Phase 5 Slice 20.2-S3p) is the fourth live blocking action, after the
     /// slot-4 writer-work drain, slot-5 scheduler stop, and slot-6 reader drain: it owns `writer_lane`, a
@@ -659,7 +663,10 @@ impl ExecutionService {
     /// `Arc<ActiveServiceGuard>` and clears the underlying claim, all while this service, its read
     /// executor, and their introspection remain fully allocated and readable. This is infallible
     /// (dropping an `Option::take()`'d value has no error case) and idempotent (a repeat release finds
-    /// an already-empty cell and does nothing), so this closure always returns `Ok(())`.
+    /// an already-empty cell and does nothing), so for a service started with
+    /// [`ExecutionService::start`] this closure always returns `Ok(())`. A hosted service instead
+    /// closes the database (`Release`), which can fail the step and keep what it did not close; it
+    /// can reach this slot with readers still registered.
     ///
     /// This is the complete, final nine-slot production D7 table (Phase 5 Slice 20.2-S3s): every slot
     /// action is implemented, so nothing here remains a staged placeholder — the two
@@ -687,6 +694,7 @@ impl ExecutionService {
         read_guard: ActiveServiceGuardCell,
         write_record: Option<Arc<WriteRecord>>,
         hosted: Option<HostedOptions>,
+        hosted_logs: Option<Arc<HostedLogs>>,
     ) -> ShutdownCoordinator {
         let reader_drain = hosted.map(|options| options.deadlines.reader_drain);
         // A hosted service keeps track of what must finish before anything is closed; its steps
@@ -712,6 +720,7 @@ impl ExecutionService {
             ))
         });
         let close = release.clone();
+        let close_logs = hosted_logs.clone();
         let scheduler_db = durable.is_none().then_some(scheduler_db);
         let close_admission_lifecycle = lifecycle.clone();
         let close_admission_record = write_record.clone();
@@ -807,8 +816,13 @@ impl ExecutionService {
                 if let Some(durable) = &log {
                     let _ = durable.join_writer();
                     if !durable.settled() {
+                        // Defensive: the earlier steps leave no way to get here with work unfinished.
                         return Err(ShutdownActionError::new("durable work is unfinished"));
                     }
+                }
+                // A hosted service's logs are closed on threads of their own, within a limit.
+                if let Some(logs) = &close_logs {
+                    return logs.close_step();
                 }
                 let mut guard = log_controller
                     .lock()
@@ -848,6 +862,9 @@ impl ExecutionService {
         }
         if let Some(release) = release {
             coordinator.track_release(release);
+        }
+        if let Some(logs) = hosted_logs {
+            coordinator.track_logs(logs);
         }
         coordinator
     }
@@ -913,6 +930,13 @@ impl ExecutionService {
         };
         // Wrap in Arc<Mutex<>> for shared ownership between the service field and the slot-8 closure.
         let log_controller = Arc::new(Mutex::new(controller));
+        // Its closing thread is started now: a shutdown must not depend on starting one.
+        let hosted_logs = hosted
+            .map(|options| {
+                HostedLogs::start(log_controller.clone(), options.deadlines.log_join).map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| grax::Error::Storage(grax_storage::StorageError::Io(e.to_string())))?;
         #[cfg(test)]
         if hosted.is_some() {
             crate::hosted::start_panic_point();
@@ -936,8 +960,10 @@ impl ExecutionService {
             read_guard,
             write_record,
             hosted,
+            hosted_logs.clone(),
         );
         Self::finish_start(
+            hosted_logs,
             service_db_cell,
             governor,
             service_guard,
@@ -976,6 +1002,7 @@ impl ExecutionService {
     /// ordering/observability.
     #[allow(clippy::too_many_arguments)]
     fn finish_start(
+        hosted_logs: Option<Arc<HostedLogs>>,
         db: DatabaseCell,
         governor: MemoryGovernor,
         guard: ActiveServiceGuardCell,
@@ -1007,6 +1034,7 @@ impl ExecutionService {
             read_executor,
             writer,
             _log_controller: log_controller,
+            hosted_logs,
             shutdown_coordinator,
             lifecycle,
             listener_control,
@@ -1355,6 +1383,7 @@ impl ExecutionService {
         // Q27: finish_start now accepts DatabaseCell; wrap db (no cell clone into coordinator here).
         let service_db_cell = DatabaseCell::new(db);
         Self::finish_start(
+            None,
             service_db_cell,
             governor,
             service_guard,
@@ -1518,6 +1547,19 @@ impl ExecutionService {
         self.shutdown_coordinator.take_retained()
     }
 
+    /// Give a hosted service its host's log. The log step of shutdown closes it beside the
+    /// service's own, each within [`ShutdownDeadlines::log_join`](crate::ShutdownDeadlines), and
+    /// [`ShutdownReport::log_outcomes`](crate::ShutdownReport::log_outcomes) reports both.
+    ///
+    /// Gives the log back, untouched, if the service already has one, if its shutdown has begun,
+    /// or if it was started with [`ExecutionService::start`], whose shutdown closes no host log.
+    pub fn adopt_host_log(&self, log: HostLog) -> Result<(), HostLog> {
+        match &self.hosted_logs {
+            Some(logs) => logs.adopt(log, || self.shutdown_coordinator.has_begun()),
+            None => Err(log),
+        }
+    }
+
     /// Finish what a hosted shutdown could not: seal admission, drain commits, and join the
     /// scheduler and writer threads, running only what is still missing. Returns whether all of it
     /// is now done.
@@ -1558,7 +1600,6 @@ impl ExecutionService {
         self.writer.write_record()
     }
 
-    #[cfg(test)]
     pub(crate) fn hosted_options(&self) -> Option<HostedOptions> {
         self.hosted
     }
@@ -2435,7 +2476,7 @@ mod phase5_tests {
             (
                 active_capacity,
                 retained_capacity,
-                std::time::Duration::from_secs(30)
+                std::time::Duration::from_secs(360)
             )
         );
         assert_eq!(service.shutdown(), ShutdownResult::Stopped);
@@ -3538,7 +3579,9 @@ mod phase5_tests {
     fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        Pin::new(fut).poll(&mut cx)
+        // Unconstrained: with the task's cooperative budget used up, a budgeted wait can report
+        // pending without completing, and the no-op waker never polls it again.
+        Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
     }
 
     /// The default coordinator's D7 slot 1 calls the production `signal_stop()` on the

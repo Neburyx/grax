@@ -28,9 +28,9 @@ it.each(others)('ends a run answered with $id as a mismatch', async ({ path }) =
     body: '',
   } as const;
   await execute(start, new AbortController().signal, (message) => posted.push(message));
-  expect(posted.at(-1)).toEqual({
-    type: 'end',
-    runId: 1,
-    end: { kind: 'version-mismatch', source: 'answer', status: 200 },
-  });
+  expect(posted).toEqual([
+    { type: 'response', runId: 1, status: 200 },
+    { type: 'end', runId: 1, end: { kind: 'version-mismatch', source: 'answer', status: 200 } },
+    { type: 'released', runId: 1 },
+  ]);
 });

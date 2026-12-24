@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { type IncomingMessage, request, type ServerResponse } from 'node:http';
 import { PassThrough } from 'node:stream';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { altering } from '../../e2e/altering.ts';
 import { closing } from '../../e2e/closing.ts';
 
@@ -23,7 +23,7 @@ describe('the altering relay', () => {
       await asked;
       asking.destroy();
       await gone;
-    });
+    }, onTestFinished);
   });
 
   it('ends no answer it holds, and gives it no length', async () => {
@@ -42,10 +42,10 @@ describe('the altering relay', () => {
       expect(String(first)).toBe('{"format_version":3}\n');
       expect(answer.headers['content-length']).toBeUndefined();
       // Another round to the relay and back, after which an ending would have been here.
-      await (await fetch(`${relay}/other`)).text();
+      await (await fetch(`${relay}/other`, { signal: AbortSignal.timeout(10_000) })).text();
       expect(ended).toBe(false);
       asking.destroy();
-    });
+    }, onTestFinished);
   });
 
   it('begins no request for one who has left', async () => {

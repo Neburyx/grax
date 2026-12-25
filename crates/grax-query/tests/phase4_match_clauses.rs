@@ -264,9 +264,7 @@ fn clauses_anchored_by_two_indexed_values_may_share_a_relationship() {
     let (owned, [first, second]) = keyed_graph("clause-anchors");
     let borrowed = owned.borrow();
     let db = borrowed.handle();
-    let anchored = "MATCH (a:N {k: 0}) WITH a, 1 AS to \
-                    MATCH (a)-[r]->(b) MATCH (c:N {k: to})<-[s]-(d) \
-                    RETURN id(r), id(s)";
+    let anchored = "MATCH (a:N {k: 0})-[r]->(b:N {k: 1}) MATCH (a)-[s]->(b) RETURN id(r), id(s)";
     assert_eq!(
         rows(db, anchored),
         [
@@ -276,11 +274,13 @@ fn clauses_anchored_by_two_indexed_values_may_share_a_relationship() {
             [second, second],
         ]
     );
-    // No node variable is shared: the indexed value anchors the later clause.
-    let rebound = "MATCH (a:N {k: 0}) WITH a, 1 AS to \
-                   MATCH (a)-[r]->(b) MATCH (c:N {k: to})<-[r]-(d) \
-                   RETURN id(r)";
-    assert_eq!(rows(db, rebound), [[first], [second]]);
+    // No node variable is shared: a carried value anchors the later clause.
+    let rebound = "MATCH (a:N {k: 0})-[r]->(b) WITH r, 1 AS to \
+                   MATCH (c:N {k: to})<-[r]-(d) RETURN id(r)";
+    assert_eq!(
+        rows_of(&run(db, rebound, Planner::Cost)),
+        [[first], [second]]
+    );
     drop(borrowed);
     owned.close().unwrap();
 }

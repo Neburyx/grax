@@ -5270,6 +5270,7 @@ mod phase5_gate {
                 "SchemaResponse",
                 "HealthResponse",
                 "StorageHealth",
+                "ReadinessHold",
                 "ErrorDetail",
                 "QueryHandle",
                 "ControlMetadata",
@@ -5587,9 +5588,20 @@ mod phase5_gate {
                 ("readiness", 15, Type::Enum, None),
                 ("reasons", 16, Type::Enum, None),
                 ("generation", 17, Type::Uint64, None),
+                ("holds", 18, Type::Message, None),
             ],
         );
         assert_field_type_name("HealthResponse", "storage_health", ".grax.v1.StorageHealth");
+        assert_field_type_name("HealthResponse", "holds", ".grax.v1.ReadinessHold");
+        assert_message(
+            "ReadinessHold",
+            &[],
+            &[
+                ("reason", 1, Type::Enum, None),
+                ("condition_observed", 2, Type::Enum, None),
+                ("remaining_ms", 3, Type::Uint64, None),
+            ],
+        );
         // Each `optional` member has the one-member oneof protobuf gives it.
         assert_message(
             "StorageHealth",
@@ -5643,6 +5655,7 @@ mod phase5_gate {
                 "MemoryPressure",
                 "Readiness",
                 "ReadinessReason",
+                "ConditionObserved",
                 "ErrorCode",
                 "TerminalReason"
             ]),
@@ -5728,6 +5741,14 @@ mod phase5_gate {
                 ("READINESS_REASON_MEMORY_PRESSURE", 13),
                 ("READINESS_REASON_SCHEDULER_FAILING", 14),
                 ("READINESS_REASON_MAINTENANCE", 15),
+            ],
+        );
+        assert_enum(
+            "ConditionObserved",
+            &[
+                ("CONDITION_OBSERVED_UNSPECIFIED", 0),
+                ("CONDITION_OBSERVED_ABSENT", 1),
+                ("CONDITION_OBSERVED_UNKNOWN", 2),
             ],
         );
         assert_enum(

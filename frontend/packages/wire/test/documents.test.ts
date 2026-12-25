@@ -195,6 +195,48 @@ describe('health', () => {
     refuses(decodeHealth, health({ generation: '-1' }), 'invalid-member');
   });
 
+  const held = (reason: string, rest = '"condition_observed":"absent","remaining_ms":1') =>
+    `{"reason":${reason},${rest}}`;
+  const stalled = held('"stalled"');
+  const pressured = held(
+    '"memory_pressure"',
+    `"condition_observed":"unknown","remaining_ms":${U64}`,
+  );
+  const withHolds = (holds: string) =>
+    health({
+      readiness: '"not_ready"',
+      reasons: '["draining","stalled","memory_pressure"]',
+      holds,
+    });
+
+  it('reads the held conditions in the order of the reasons', () => {
+    expect(decodeHealth(withHolds(`[${stalled},${pressured}]`)).holds).toEqual([
+      { reason: 'stalled', conditionObserved: 'absent', remainingMs: 1n },
+      { reason: 'memory_pressure', conditionObserved: 'unknown', remainingMs: BigInt(U64) },
+    ]);
+  });
+
+  it('refuses a hold that does not fit the reasons or is not one', () => {
+    const rest = (observed: string, left: string) =>
+      held('"stalled"', `"condition_observed":${observed},"remaining_ms":${left}`);
+    const cases: [string, WireErrorKind][] = [
+      [`[${pressured},${stalled}]`, 'invalid-metadata'],
+      [`[${stalled},${stalled}]`, 'invalid-metadata'],
+      [`[${held('"draining"')}]`, 'invalid-metadata'],
+      [`[${rest('"absent"', '0')}]`, 'invalid-metadata'],
+      [`[${held('"compacting"')}]`, 'invalid-member'],
+      [`[${held('{"stalled":null}')}]`, 'invalid-member'],
+      [`[${rest('"present"', '1')}]`, 'invalid-member'],
+      [`[${rest('{"absent":null}', '1')}]`, 'invalid-member'],
+      [`[${rest('"absent"', '-1')}]`, 'invalid-member'],
+      [`[${held('"stalled"', '"condition_observed":"absent"')}]`, 'missing-member'],
+      ['[null]', 'invalid-member'],
+      ['null', 'invalid-member'],
+    ];
+    for (const [holds, kind] of cases) refuses(decodeHealth, withHolds(holds), kind);
+    refuses(decodeHealth, health({ holds: `[${stalled}]` }), 'invalid-metadata');
+  });
+
   it('judges the advertisement by its own version', () => {
     const nested = (capabilities: string) => health({ capabilities });
     refuses(decodeHealth, nested('null'), 'invalid-member');

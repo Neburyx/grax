@@ -371,6 +371,25 @@ message HealthResponse {
   Readiness readiness = 15;
   repeated ReadinessReason reasons = 16;
   uint64 generation = 17;
+  // The reasons that are held: not seen, but not yet clear for long enough. In the order of
+  // `reasons`. A listed reason without an entry is active or could not be read.
+  repeated ReadinessHold holds = 18;
+}
+
+// A held condition. `reason` is STALLED or MEMORY_PRESSURE.
+message ReadinessHold {
+  ReadinessReason reason = 1;
+  ConditionObserved condition_observed = 2;
+  // How much longer the condition must be seen to be clear, rounded up.
+  uint64 remaining_ms = 3;
+}
+
+enum ConditionObserved {
+  CONDITION_OBSERVED_UNSPECIFIED = 0;
+  // The latest observation is current and shows the condition gone.
+  CONDITION_OBSERVED_ABSENT = 1;
+  // It could not be read, or is too old to show that the condition has gone.
+  CONDITION_OBSERVED_UNKNOWN = 2;
 }
 
 enum Readiness {

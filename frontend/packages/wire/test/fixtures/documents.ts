@@ -30,6 +30,7 @@ const health = (
   memoryPressure: Health['memoryPressure'],
   reasons: Health['reasons'],
   generation: bigint,
+  holds: Health['holds'] = [],
 ): Health => ({
   state: 'running',
   activeReads: 1n,
@@ -47,6 +48,7 @@ const health = (
   readiness: 'not_ready',
   reasons,
   generation,
+  holds,
 });
 const unread = health(
   [],
@@ -60,13 +62,14 @@ const stale = health(
   [fixtureCapability],
   {
     state: 'unknown',
-    observedState: 'stalled',
+    observedState: 'healthy',
     observedAgeMs: 9007199254740993n,
     backgroundErrors: 9007199254740993n,
   },
   'pressured',
   ['storage_unknown', 'maintenance', 'stalled', 'memory_pressure'],
   9007199254740993n,
+  [{ reason: 'stalled', conditionObserved: 'unknown', remainingMs: 9007199254740993n }],
 );
 const atTheEntryLimit = Array.from({ length: 64 }, (_, at) => `cap.fixture.${at}`)
   .sort()

@@ -6,7 +6,7 @@
 #![cfg(unix)]
 
 use grax_core::RelTypeId;
-use grax_storage::{Database, WriteLimits};
+use grax_storage::{Database, StorageError, WriteLimits};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -93,7 +93,7 @@ fn readers_never_observe_a_torn_commit() {
             let a = dbw.create_node(vec![], Props::new()).unwrap();
             commitsw.fetch_add(1, Ordering::Release);
             if let Some(p) = prev {
-                let _ = dbw.create_edge(p, a, RelTypeId(0), Props::new());
+                dbw.create_edge(p, a, RelTypeId(0), Props::new()).unwrap();
             }
             prev = Some(a);
         }
@@ -129,6 +129,10 @@ fn readers_never_observe_a_torn_commit() {
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();
 
+    assert!(
+        db.edge_count().unwrap() > 0,
+        "the reads had no edge to check"
+    );
     db.verify_consistency_for_test().unwrap();
     owned.close().unwrap();
 }
@@ -190,23 +194,37 @@ fn read_admission_no_leak_under_contention() {
     .unwrap();
     let db = owned.handle();
 
+    let admitted = Arc::new(AtomicU64::new(0));
     let mut handles = Vec::new();
     for _ in 0..8 {
         let dbr = db.clone();
+        let admitted = admitted.clone();
         handles.push(thread::spawn(move || {
             for _ in 0..300 {
-                if let Ok(rt) = dbr.begin_read() {
-                    // touch the snapshot, then release
-                    let _ = rt.snapshot().unwrap().node_count();
-                    drop(rt);
+                match dbr.begin_read() {
+                    Ok(rt) => {
+                        // touch the snapshot, then release
+                        rt.snapshot().unwrap().node_count().unwrap();
+                        admitted.fetch_add(1, Ordering::Relaxed);
+                        drop(rt);
+                    }
+                    // a rejection under contention is expected and fine
+                    Err(StorageError::Busy { .. }) => {}
+                    Err(error) => panic!("a read was refused for another reason: {error:?}"),
                 }
-                // a `Busy` rejection under contention is expected and fine
             }
         }));
     }
     for h in handles {
         h.join().unwrap();
     }
+    assert!(admitted.load(Ordering::Relaxed) > 0, "no read was admitted");
+
+    // The limit is reached whatever the storm above did.
+    let held: Vec<_> = (0..4).map(|_| db.begin_read().unwrap()).collect();
+    let fifth = db.begin_read().map(|_| ());
+    assert!(matches!(fifth, Err(StorageError::Busy { .. })), "{fifth:?}");
+    drop(held);
 
     assert_eq!(
         db.open_read_txn_count(),

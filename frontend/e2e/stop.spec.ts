@@ -1,9 +1,8 @@
 /** Stop, against the real server, behind a relay that holds the answer back. */
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { decodeHealth } from '@grax/wire';
 import { expect, type Page } from '@playwright/test';
-import { REPOSITORY } from '../scripts/repository.ts';
+import { HARNESS } from '../scripts/outputs.ts';
 import { closing, type Own } from './closing.ts';
 import { type Holding, holding } from './holding.ts';
 import { ended, rows, stopTimed, submit } from './page.ts';
@@ -19,10 +18,7 @@ const ABORTED = /^request failed: .*\/query net::ERR_ABORTED$/;
 async function held(own: Own, page: Page, site: Site, how: Holding, failing: RegExp[]) {
   const relay = holding(site.database, { ...how, keep: true });
   own.later(async () => relay.close());
-  const served = await staticServer(
-    join(REPOSITORY, 'target/frontend/dist'),
-    await own.listen(relay.listener),
-  );
+  const served = await staticServer(HARNESS, await own.listen(relay.listener));
   own.later(() => served.close());
   const asked = await loadPage(page, { ...served, database: site.database }, failing);
   /** The statement that each request of the page named, by its path. */

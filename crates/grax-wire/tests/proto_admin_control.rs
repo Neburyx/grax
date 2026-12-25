@@ -486,7 +486,10 @@ fn health_holds_are_strict() {
     // Both ways, with each observed condition.
     let held = decode(&[stalled, pressured]).expect("two holds");
     let again = proto::wire_health_to_proto(&held);
-    assert_eq!(proto::proto_health_to_wire(&through_bytes(&again)), Ok(held));
+    assert_eq!(
+        proto::proto_health_to_wire(&through_bytes(&again)),
+        Ok(held)
+    );
     let mut timeless = valid.clone();
     timeless.holds = vec![proto::ReadinessHold {
         reason: stalled.0,

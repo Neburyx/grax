@@ -1642,6 +1642,7 @@ impl WriterLane {
         let governor = db.governor().clone();
         let handle = std::thread::Builder::new()
             .name("grax-writer".to_owned())
+            .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
             .spawn(move || {
                 writer_loop(
                     db,

@@ -755,7 +755,7 @@ mod phase5_error {
 
     /// Phase 5 Slice 05e3b gate: `ParseError` is the second query-owned exhaustive stable-code
     /// mapping. `UnexpectedToken`/`ReadAfterWrite` collapse to `SyntaxError` (invalid grammar/grammar
-    /// position), `NestingTooDeep` is the protective recursion cap (`ResourceLimit`), `UnsupportedClause`
+    /// position), `NestingTooDeep` is a statement past a size bound (`RequestTooLarge`), `UnsupportedClause`
     /// names a deliberately unsupported v1 feature (`UnsupportedStatement`), and `Lex` delegates
     /// structurally to the already-accepted `LexError::code()`.
     #[test]
@@ -768,6 +768,7 @@ mod phase5_error {
         let nesting_too_deep = ParseError::NestingTooDeep {
             span: PARSE_NTD_SPAN,
             limit: PARSE_NTD_LIMIT,
+            bound: "query parts",
         };
         let unsupported_clause = ParseError::UnsupportedClause {
             keyword: PARSE_UC_KEYWORD,
@@ -825,7 +826,7 @@ mod phase5_error {
                 "NestingTooDeep",
                 &nesting_too_deep,
                 ParseVariantTag::NestingTooDeep,
-                ErrorCode::ResourceLimit,
+                ErrorCode::RequestTooLarge,
                 vec![PARSE_NTD_SPAN.to_string(), PARSE_NTD_LIMIT.to_string()],
             ),
             (
@@ -906,9 +907,9 @@ mod phase5_error {
             "UnexpectedToken, ReadAfterWrite, and Lex must all collapse to SyntaxError"
         );
         assert_eq!(
-            code_counts.get(&ErrorCode::ResourceLimit).copied(),
+            code_counts.get(&ErrorCode::RequestTooLarge).copied(),
             Some(1),
-            "NestingTooDeep must remain the sole ResourceLimit case"
+            "NestingTooDeep must remain the sole RequestTooLarge case"
         );
         assert_eq!(
             code_counts.get(&ErrorCode::UnsupportedStatement).copied(),

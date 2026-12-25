@@ -1030,8 +1030,10 @@ defaults, logical cell/depth constraints, stable error semantics, and bounded be
 ### Request-size preflight and correlation
 
 The generated `GraxServer<GrpcAdapter>` is wrapped by one outer Tower service, `GrpcService`
-(`GrpcAdapter::into_service()`), which is the exact service both the in-process harness and the
-`serve_grpc` listener drive. Per request it does the following. Steps 1 and 2 run BEFORE any protobuf
+(`GrpcAdapter::into_service()`), which both the in-process harness and the `serve_grpc` listener
+drive. The listener puts the [request header](#request-headers) checks in front of it: a call they
+refuse does not reach it, and gets its own `x-request-id` and access event there. Per request that
+reaches it, `GrpcService` does the following. Steps 1 and 2 run BEFORE any protobuf
 decode; steps 3 and 4 act on the codec's response:
 
 1. mints one server-owned `x-request-id` (from the shared `ExecutionService`) and injects it into the

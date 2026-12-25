@@ -274,8 +274,9 @@ a loopback bind never warns.
 
 `GrpcAdapter::new(service, config)` implements the generated `Grax` trait
 (`GraxServer<GrpcAdapter>`) over the same shared `Arc<ExecutionService>`; calling
-`.into_service()` on it consumes the adapter and returns `GrpcService`, the outer Tower wrapper
-actually passed to `serve_grpc`:
+`.into_service()` on it consumes the adapter and returns `GrpcService`, the outer Tower wrapper.
+The listener (`serve_grpc`) serves it behind the request header checks described below, and a call
+they refuse gets its request id and access line there:
 
 | RPC | Shape | Purpose |
 |---|---|---|

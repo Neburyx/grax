@@ -73,9 +73,10 @@ test tooling: a local program can forge the headers it reads, and it does not pr
 server's own port.
 
 The database server itself refuses a request that has an `Origin` header or that names it by
-anything but an IP address or `localhost` ([request headers](../spec/wire-format.md#request-headers)),
-so a web page cannot call it. It has no authentication: any program that can connect can read and
-change its data.
+anything but an IP address or `localhost`, and a request other than `GET` or `HEAD` that is not
+`application/json` ([request headers](../spec/wire-format.md#request-headers)), so a web page cannot
+change anything or read an answer. It has no authentication: any program that can connect can read
+and change its data.
 
 ## Gate
 

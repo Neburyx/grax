@@ -1798,6 +1798,9 @@ pub(crate) fn not_permitted_response(
 /// other codec-level failures and logs exactly one sanitized access event for a request that never
 /// reached a handler ([`correlate_response`]). It owns no executor/lane/scheduler/governor/runtime
 /// (D13) — only this thin protocol framing.
+///
+/// The listener puts the request header checks in front of this service. A call they refuse does not
+/// reach it, and gets its request id and access event there.
 #[derive(Clone)]
 pub struct GrpcService {
     inner: GraxServer<GrpcAdapter>,
@@ -3787,7 +3790,7 @@ mod phase5_tests {
         let join = spawn_grpc_listener(service.clone(), GrpcConfig::default())
             .await
             .expect("gRPC binds");
-        let address = join.bound_addr();
+        let address = join.addr;
         let running = CancellationToken::new();
         let handle = test_query_handle();
         let registration = service

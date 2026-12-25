@@ -147,9 +147,10 @@ with the exit class, `result` for the shutdown itself and `release` for the data
 started no service gets no `event=exit`. These lines can be lost when a log did not close in time
 or how it closed is not known. A standard error that is blocked otherwise holds the exit until the limit described below
 ends the process. If the thread that reads the signals panics, the server shuts down as for a stop
-and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure, such as a
-listener that panicked, the class is already decided and no `detail=signals` line is added. That
-stop waits for the panic's own line, so a blocked standard error delays it
+and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure that keeps
+its class, such as a listener that panicked, no `detail=signals` line is added, while one that would
+have exited with `7` now exits with `6` and the line is written. That stop waits for the panic's own
+line, so a blocked standard error delays it
 too. A database that cannot be opened or created exits with `3`, or with `4` when the refusal is a
 resource limit or the memory settings. The line of a refusal names what was detected where that is
 known: the engine, the layout finding, and in `detected_schema` the schema number the store holds. A
@@ -175,9 +176,10 @@ memory budget, so a very small memory setting now exits with `4`. A run that wou
 exits with `7` if its log did not close cleanly and in time. A run that would otherwise exit with
 `0` or `7` exits with `6` if one of the server's own threads or tasks panicked between the start of
 the run and the decision to stop, or if the signal thread or the log's writer panicked at any time.
-A panic inside a read's or a write's execution, which the server catches there and answers with an
-error, does not count. A panic anywhere else on one of its threads counts, even if the request was
-answered, and a panic in a step of the shutdown gives `7`. Diagnostics name keys, error kinds, what
+A panic inside the execution of a read, a write, a compaction or a backup, which the server catches
+there and answers with an error, does not count. A panic anywhere else on one of its threads counts,
+even if the request was answered, and a panic in a step of the shutdown gives `7`. Diagnostics name
+keys, error kinds, what
 was detected of a refused database and, for a panic, the code location, never your configuration
 values or paths, stored data or panic messages. The two values from outside that they do show are
 the addresses the server listens on and the request id of a write awaited at shutdown. The server

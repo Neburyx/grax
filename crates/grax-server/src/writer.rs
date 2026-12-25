@@ -3155,6 +3155,7 @@ fn process_batch(
                 // fails immediately and clearly too: the channel's `rx` drops with this thread's
                 // stack, so `tx.try_send` reports `Disconnected`, mapped the same way. No caller
                 // hangs and no caller receives a wrong answer.
+                crate::panic_hook::report_rethrown_panic();
                 std::panic::resume_unwind(payload);
             }
             // The two LEGAL states, both already correct: (a) every slot empty -- the panic

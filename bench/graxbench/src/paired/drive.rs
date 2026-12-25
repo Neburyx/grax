@@ -21,8 +21,9 @@ use super::{
     identity::Host,
     latency::Histogram,
     lookup::{check_sample, expected_answers, read_sample, Answers, Observation, Since},
-    memory,
+    mapping, memory,
     observe::{open_observed, Sources},
+    prefix,
     quiesce::{self, RULE},
     record::publishable,
     record::CLOCK_FIGURES,
@@ -40,16 +41,17 @@ use super::{
 };
 use crate::arm;
 
-/// The commits a store holds beyond the stream's own: the one that interns the names.
+/// The commits a generated stream's store holds beyond the stream's own: the one that interns the
+/// names.
 pub(super) const DRIVER_COMMITS: u64 = 1;
 /// Interned in this order, so that a key's id is its place here.
-const PROPERTY_KEYS: [&str; 4] = ["weight", "category", "ordering", "characters"];
+pub(super) const PROPERTY_KEYS: [&str; 4] = ["weight", "category", "ordering", "characters"];
 
 /// The stream a run uses and how its base store holds it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
-    /// `tuning` or `holdout`.
+    /// `tuning`, `holdout` or `remapped-prefix-300`.
     pub profile: String,
     pub payload: Payload,
     /// The length of the stream.
@@ -61,7 +63,24 @@ pub struct Input {
 }
 
 impl Input {
+    fn is_prefix(&self) -> bool {
+        self.profile == prefix::PROFILE
+    }
+
+    /// The commits of the store that are not the stream's. The prefix's store interns no name, as
+    /// its replay expects the dictionaries empty.
+    fn own_commits(&self) -> u64 {
+        if self.is_prefix() {
+            0
+        } else {
+            DRIVER_COMMITS
+        }
+    }
+
     pub(super) fn stream(&self) -> Outcome<Stream> {
+        if self.is_prefix() {
+            return prefix::stream(self);
+        }
         let profile = [TUNING, HOLDOUT]
             .into_iter()
             .find(|profile| profile.name == self.profile)
@@ -129,6 +148,9 @@ pub struct Expected {
     pub(super) after: Vec<Point>,
     /// One per lookup phase.
     answers: Vec<Answers>,
+    /// What the replay of the remapped prefix expects, when that is the input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<prefix::Replayed>,
 }
 
 /// Adds one commit to a grouping digest: its number, the first edge it created and how many.
@@ -138,6 +160,14 @@ fn grouped(digest: u64, commit: u64, first: u64, count: u64) -> u64 {
         .fold(digest, |digest, word| {
             super::second::mix::mix(digest ^ word)
         })
+}
+
+/// Where each phase that writes stops.
+fn applied(phases: &[Phase]) -> impl Iterator<Item = u64> + '_ {
+    phases.iter().filter_map(|phase| match *phase {
+        Phase::Apply { end, .. } => Some(end),
+        _ => None,
+    })
 }
 
 /// Opens no store.
@@ -188,8 +218,25 @@ pub fn expect(input: &Input, phases: &[Phase]) -> Outcome<Expected> {
             }
         }
     }
+    let prefix = match input.is_prefix() {
+        true => Some(prefix::expect(input, phases)?),
+        false => None,
+    };
+    if let Some(replayed) = &prefix {
+        // The replay and the driver count the same commits.
+        let points = std::iter::once((input.loaded, base.commits)).chain(
+            after
+                .iter()
+                .zip(applied(phases))
+                .map(|(point, end)| (end, point.at.commits)),
+        );
+        for (edges, commits) in points.filter(|(edges, _)| *edges > 0) {
+            replayed.agree(edges, commits)?;
+        }
+    }
     Ok(Expected {
         input: input.clone(),
+        prefix,
         phases: phases.to_vec(),
         base,
         after,
@@ -382,6 +429,9 @@ fn fill(path: &Path, settings: &Requested, input: &Input) -> Outcome<Database> {
     let stream = input.stream()?;
     // Refuses a grouping of nothing and a base longer than the stream before a store is made.
     input.loaded(&stream)?;
+    if input.is_prefix() {
+        return fill_prefix(path, settings, input);
+    }
     let database = arm::create(path, settings)?;
     intern_names(&database)?;
     for ids in runs(0..stream.nodes(), input.nodes_per_commit) {
@@ -396,6 +446,18 @@ fn fill(path: &Path, settings: &Requested, input: &Input) -> Outcome<Database> {
     for ids in runs(0..input.loaded, input.edges_per_commit) {
         commit(&database, &stream, ids, WritePath::Ordinary, None)?;
     }
+    Ok(database)
+}
+
+/// The base store of the remapped prefix, written by the shared replay's own writes.
+fn fill_prefix(path: &Path, settings: &Requested, input: &Input) -> Outcome<Database> {
+    // Refuses a grouping the replay does not approve before a store is made.
+    let base = prefix::transactions(0..input.loaded, WritePath::Ordinary, input.edges_per_commit)?;
+    let payload = prefix::kind(input.payload);
+    let database = arm::create(path, settings)?;
+    let fault = |fault| format!("the replay's writes: {fault:?}");
+    mapping::bootstrap_nodes(&database, input.stream()?.nodes()).map_err(fault)?;
+    mapping::write_transactions(&database, &base, payload).map_err(fault)?;
     Ok(database)
 }
 
@@ -458,17 +520,17 @@ fn observe_state(database: &Database, nodes: u64) -> Outcome<State> {
     Ok(state.finish()?)
 }
 
-fn observed(database: &Database, nodes: u64) -> Outcome<Base> {
+fn observed(database: &Database, nodes: u64, own_commits: u64) -> Outcome<Base> {
     Ok(Base {
         state: observe_state(database, nodes)?,
-        commits: stream_commits(database.commit_seq()?)?,
+        commits: stream_commits(database.commit_seq()?, own_commits)?,
     })
 }
 
 /// The commits of the stream, from a store's sequence number.
-fn stream_commits(sequence: u64) -> Outcome<u64> {
+fn stream_commits(sequence: u64, own_commits: u64) -> Outcome<u64> {
     Ok(sequence
-        .checked_sub(DRIVER_COMMITS)
+        .checked_sub(own_commits)
         .ok_or("the store was not loaded by this driver")?)
 }
 
@@ -477,7 +539,8 @@ fn stream_commits(sequence: u64) -> Outcome<u64> {
 pub fn verify(path: &Path, settings: &Requested, expected: &Expected) -> Outcome<()> {
     let nodes = expected.input.stream()?.nodes();
     let database = arm::open(path, settings)?;
-    expected.base.check(observed(&database, nodes)?)?;
+    let own = expected.input.own_commits();
+    expected.base.check(observed(&database, nodes, own)?)?;
     Ok(())
 }
 
@@ -609,7 +672,8 @@ pub fn drive(
     };
     let mut opened = open_observed(path, &cell.settings, mode, opening)?;
     // Only the count: reading the rows here would fill the caches the run is about to use.
-    let commits = stream_commits(opened.commit_seq()?)?;
+    let own = cell.input.own_commits();
+    let commits = stream_commits(opened.commit_seq()?, own)?;
     if commits != expected.base.commits {
         return Err("the store is not the base: it holds another number of commits".into());
     }
@@ -664,7 +728,7 @@ pub fn drive(
                     if let Some((start, end)) = made.span {
                         written = Some((written.map_or(start, |span| span.0), end));
                     }
-                    commits = made.sequence - DRIVER_COMMITS;
+                    commits = made.sequence - own;
                     grouping = grouped(grouping, commits, made.first, made.count);
                 }
                 groupings.push(grouping);
@@ -836,7 +900,7 @@ pub fn drive(
     };
 
     let database = arm::open(path, &cell.settings)?;
-    let found = observed(&database, stream.nodes())?;
+    let found = observed(&database, stream.nodes(), own)?;
     let last = expected
         .after
         .last()
@@ -954,6 +1018,143 @@ pub(in crate::paired) mod tests {
     fn expected(cell: &Cell) -> Expected {
         let made = expect(&cell.input, &cell.phases).unwrap();
         serde_json::from_str(&serde_json::to_string(&made).unwrap()).unwrap()
+    }
+
+    fn on_prefix(payload: Payload, loaded: u64, phases: Vec<Phase>) -> Cell {
+        Cell {
+            input: Input {
+                profile: prefix::PROFILE.into(),
+                payload,
+                edges: 1_001,
+                nodes_per_commit: 10_000,
+                edges_per_commit: 32,
+                loaded,
+            },
+            phases,
+            ..cell(false)
+        }
+    }
+
+    /// The remapped prefix through the driver: each payload's base verified and its interval written
+    /// by each path. The pinned digests are those the replay reaches from the input; no store is
+    /// read for them. The store is held to the driver's own digest of the same edges.
+    #[test]
+    fn the_remapped_prefix_is_written_by_both_paths_and_its_replay_reaches_the_pinned_digests() {
+        const PINNED: [(Payload, &str, &str); 2] = [
+            (
+                Payload::ThreeProperty,
+                "d15900ab781db35b72e1e3c58d0ea730d70896c29143db33ba2a84c53b84b0ba",
+                "ecb81abaa1c54d0e5156516edba5adf98b305b67cfb150180688d30bf1168959",
+            ),
+            (
+                Payload::OneProperty,
+                "da9da2bd872f428521daaf6f2ecad8fcd4b759890e5200d3902ba7228de82a4e",
+                "e231874cba78912504f72032a92d38e559397f692f91fe77f0e1472e832c43a7",
+            ),
+        ];
+        for (payload, after_base, after_all) in PINNED {
+            // The interval's write path and setting, its commits, the smallest and largest of them,
+            // and the sequence the run ends at.
+            for (path, setting, commits, smallest, largest, last) in [
+                (WritePath::Ordinary, 32, 16, 21, 32, 33),
+                (WritePath::Ingest, 1_000, 1, 501, 501, 18),
+                // The base edge by edge and the interval in ingests.
+                (WritePath::Ingest, 100, 6, 1, 100, 23),
+            ] {
+                let lookup = Phase::Lookup {
+                    observation: Observation::PostBurst,
+                    seed: 7,
+                    count: 12,
+                };
+                let cell = on_prefix(payload, 500, vec![apply(path, setting, 1_001), lookup]);
+                let expected = expected(&cell);
+                let replayed = expected.prefix.as_ref().unwrap();
+                let [base, end] = &replayed.intervals[..] else {
+                    panic!("{replayed:?}");
+                };
+                assert_eq!(
+                    (
+                        &base.graph_sha256[..],
+                        base.commits,
+                        base.final_commit_sequence
+                    ),
+                    (after_base, 16, 17)
+                );
+                assert_eq!(
+                    (
+                        &end.graph_sha256[..],
+                        end.commits,
+                        end.final_commit_sequence
+                    ),
+                    (after_all, commits, last)
+                );
+                assert_eq!((end.smallest_group, end.largest_group), (smallest, largest));
+                let scratch = Scratch::new("prefix");
+                let store = loaded(&scratch, &cell);
+                verify(&store, &cell.settings, &expected).unwrap();
+                let record = check(&store, &cell, &expected).unwrap();
+                assert_eq!(
+                    (record.base_commits, record.end),
+                    (17, expected.after[0].at)
+                );
+                assert_eq!(record.end.commits, last);
+            }
+        }
+    }
+
+    /// A base of every edge is written by the replay's own writes. It holds what the driver expects
+    /// of its own reading of the same edges, so the two write one store.
+    #[test]
+    fn the_replay_s_writes_leave_what_the_driver_expects_of_the_prefix() {
+        for (payload, other) in [
+            (Payload::OneProperty, Payload::ThreeProperty),
+            (Payload::ThreeProperty, Payload::OneProperty),
+        ] {
+            let cell = on_prefix(payload, 1_001, Vec::new());
+            let scratch = Scratch::new("prefix-whole");
+            let store = loaded(&scratch, &cell);
+            verify(&store, &cell.settings, &expected(&cell)).unwrap();
+            // The other payload's edges are not these.
+            let other = expected(&on_prefix(other, 1_001, Vec::new()));
+            let refused = verify(&store, &cell.settings, &other)
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("restored base"), "{refused}");
+        }
+    }
+
+    /// A change to an input, and what the refusal of it says.
+    type Refusal = (fn(&mut Input), &'static str);
+
+    #[test]
+    fn what_the_remapped_prefix_cannot_be_is_refused() {
+        let cell = on_prefix(Payload::OneProperty, 500, Vec::new());
+        let changes: [Refusal; 5] = [
+            (|input| input.edges = 1_000, "has 1001 edges"),
+            (|input| input.nodes_per_commit = 2, "as the replay does"),
+            (|input| input.edges_per_commit = 7, "not approved"),
+            (|input| input.loaded = 1_002, "longer than the stream"),
+            (|input| input.loaded = 0, "at least one edge"),
+        ];
+        for (change, why) in changes {
+            let mut input = cell.input.clone();
+            change(&mut input);
+            let refused = expect(&input, &[]).unwrap_err().to_string();
+            assert!(refused.contains(why), "{refused}");
+            let scratch = Scratch::new("prefix-refused");
+            let store = scratch.0.join("store");
+            assert!(load(&store, &cell.settings, &input).is_err());
+            assert!(!store.exists(), "{why}");
+        }
+        // A grouping the replay does not approve for the path.
+        let phases = [apply(WritePath::Ordinary, 100, 1_001)];
+        let refused = expect(&cell.input, &phases).unwrap_err().to_string();
+        assert!(refused.contains("not approved"), "{refused}");
+        // A base one edge short of the one expected.
+        let scratch = Scratch::new("prefix-short");
+        let short = on_prefix(Payload::OneProperty, 499, Vec::new());
+        let store = loaded(&scratch, &short);
+        assert!(verify(&store, &cell.settings, &expected(&cell)).is_err());
     }
 
     fn asked(cell: &Cell) -> Run {

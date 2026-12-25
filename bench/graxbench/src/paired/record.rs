@@ -776,13 +776,20 @@ pub(in crate::paired) mod tests {
         // The device's figures are not this run's to take.
         assert!(record.check().is_err());
         disk::leave_device_to_runner(&mut record.figures);
-        // Neither statement of a run with disk waits holds for this one.
-        for waited in [&record.quiescence, &record.persist] {
-            assert!(waited.is_some());
-            assert!(record.check().is_err());
-        }
+        // Neither statement of a run with disk waits holds for this one: each is refused alone.
+        let waited = (record.quiescence.clone(), record.persist.clone());
+        assert!(waited.0.is_some() && waited.1.is_some());
+        record.persist = Some(arm::persist(false));
+        assert!(
+            record.check().is_err(),
+            "the quiescence of a run with disk waits"
+        );
         record.quiescence = Some(arm::quiescence(false));
-        assert!(record.check().is_err());
+        record.persist = waited.1;
+        assert!(
+            record.check().is_err(),
+            "the persisting of a run with disk waits"
+        );
         record.persist = Some(arm::persist(false));
         let text = record.write().unwrap();
         assert_eq!(Record::read(&text).unwrap(), record);

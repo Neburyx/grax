@@ -907,6 +907,7 @@ dependencies = [
  "grax-storage",
  "grax-testkit",
  "grax-traverse",
+ "rocksdb-spike-workload",
  "serde",
  "serde_json",
  "tokio",

@@ -357,6 +357,10 @@ fn held_edges(input: &Input, phases: &[Phase]) -> u64 {
 /// rows compared, by point.
 pub fn parity(run: &Run, files: &Files<'_>) -> Outcome<String> {
     let (input, phases) = (&run.cell.input, &run.cell.phases);
+    // The rows derived here are those of a generated stream's store, which holds interned names.
+    if input.profile == super::prefix::PROFILE {
+        return Err("the rows of the remapped prefix are not derived here".into());
+    }
     let expected = expect(input, phases)?;
     let stream = input.stream()?;
     let commits = |base: Base| base.commits + super::drive::DRIVER_COMMITS;
@@ -656,6 +660,19 @@ mod tests {
         let run: Run = serde_json::from_value(run).unwrap();
         let expected = expect(&run.cell.input, &run.cell.phases).unwrap();
         (run, expected, record)
+    }
+
+    #[test]
+    fn a_run_on_the_remapped_prefix_is_refused_before_any_file_is_read() {
+        let (mut run, ..) = a_run();
+        run.cell.input.profile = super::super::prefix::PROFILE.into();
+        let none = Files {
+            base: [""; 2],
+            end: [""; 2],
+            records: [""; 2],
+        };
+        let refused = parity(&run, &none).unwrap_err().to_string();
+        assert!(refused.contains("not derived here"), "{refused}");
     }
 
     #[test]

@@ -19,6 +19,14 @@ mod lookup;
 pub mod memory;
 mod observe;
 mod parity;
+// The shared replay source, the same the storage tests replay, used here for the remapped prefix.
+#[path = "../../../frozen-replay/mapping.rs"]
+#[allow(dead_code, reason = "the driver uses a part of the shared replay")]
+mod mapping;
+mod prefix;
+#[path = "../../../frozen-replay/projection.rs"]
+#[allow(dead_code, reason = "the driver uses a part of the shared replay")]
+mod projection;
 pub mod quiesce;
 pub mod record;
 mod second;

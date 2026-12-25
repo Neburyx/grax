@@ -55,9 +55,8 @@ const BASELINE_JSON: &str = concat!(
     "]}"
 );
 
-/// Tier-3 fixture `crates/grax-wire/fixtures/v3/health/capability_populated.json`, as recorded in
-/// `bench/claim-surface-inventory.json`.
-const HEALTH_FIXTURE: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]}}"#;
+/// Tier-3 fixture `crates/grax-wire/fixtures/v3/health/capability_populated.json`.
+const HEALTH_FIXTURE: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0"}"#;
 
 const EMPTY_ADVERTISEMENT: &str = r#"{"format_version":3,"entries":[]}"#;
 
@@ -105,7 +104,7 @@ fn advertisement_json(entries: &[String]) -> String {
 /// (`None` omits it).
 fn health_json(version: u32, capabilities: Option<&str>) -> String {
     let mut text = format!(
-        r#"{{"format_version":{version},"state":"running","active_reads":0,"active_writes":0,"read_queue_depth":0,"reserved_bytes":0,"scheduler_id":0,"config_fingerprint":0"#
+        r#"{{"format_version":{version},"state":"running","active_reads":0,"active_writes":0,"read_queue_depth":0,"reserved_bytes":0,"scheduler_id":0,"config_fingerprint":0,"storage_engine":"e","schema_version":1,"build_version":"v""#
     );
     if let Some(capabilities) = capabilities {
         text.push_str(&format!(r#","capabilities":{capabilities}"#));
@@ -128,6 +127,9 @@ fn health(
         scheduler_id: 0,
         config_fingerprint: 0,
         capabilities,
+        storage_engine: "e".to_owned(),
+        schema_version: 1,
+        build_version: "v".to_owned(),
     }
 }
 
@@ -563,6 +565,9 @@ fn health_fixture_and_states() {
             &[("example", "fixture")],
         )])
         .expect("fixture advertisement"),
+        storage_engine: "rocksdb".to_owned(),
+        schema_version: 5,
+        build_version: "0.1.0".to_owned(),
     };
     assert_eq!(to_json(&fixture).expect("encode"), HEALTH_FIXTURE);
     assert!(HEALTH_FIXTURE.contains(r#""state":"running""#));
@@ -681,6 +686,9 @@ fn decode_health_response_checks_versions() {
         "reserved_bytes",
         "scheduler_id",
         "config_fingerprint",
+        "storage_engine",
+        "schema_version",
+        "build_version",
     ] {
         let value: Value = serde_json::from_str(&full).expect("json");
         let mut object = value.as_object().expect("object").clone();
@@ -714,9 +722,61 @@ fn decode_health_response_checks_versions() {
         );
     }
     let members_reversed = format!(
-        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":3}}"#
+        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":3,"build_version":"v","schema_version":1,"storage_engine":"e"}}"#
     );
     assert_eq!(decode(&members_reversed), Ok(absent));
+}
+
+/// Each identity member, one at a time, in a document that is otherwise good.
+#[test]
+fn health_identity_members_are_bounded() {
+    let decode = |name: &str, value: &str| {
+        let full = health_json(WIRE_VERSION.0, None);
+        let good = if name == "schema_version" {
+            format!(r#""{name}":1"#)
+        } else if name == "storage_engine" {
+            format!(r#""{name}":"e""#)
+        } else {
+            format!(r#""{name}":"v""#)
+        };
+        assert!(full.contains(&good), "{good}");
+        decode_health_response(
+            full.replacen(&good, &format!(r#""{name}":{value}"#), 1)
+                .as_bytes(),
+        )
+    };
+    let text = |bytes: usize| format!(r#""{}""#, "a".repeat(bytes));
+    for name in ["storage_engine", "build_version"] {
+        for good in [text(1), text(64)] {
+            assert!(decode(name, &good).is_ok(), "{name}: {good}");
+        }
+        for bad in [text(0), text(65), format!(r#""{}""#, "é".repeat(33))] {
+            assert_eq!(
+                decode(name, &bad),
+                Err(WireError::InvalidMetadata),
+                "{name}: {bad}"
+            );
+        }
+        for bad in ["null", "1", "true", r#"["a"]"#, r#"{"a":1}"#] {
+            assert!(
+                matches!(decode(name, bad), Err(WireError::Codec(_))),
+                "{name}: {bad}"
+            );
+        }
+    }
+    for good in ["1", "5", "4294967295"] {
+        assert!(decode("schema_version", good).is_ok(), "{good}");
+    }
+    assert_eq!(
+        decode("schema_version", "0"),
+        Err(WireError::InvalidMetadata)
+    );
+    for bad in ["null", "-1", "1.5", r#""5""#, "4294967296"] {
+        assert!(
+            matches!(decode("schema_version", bad), Err(WireError::Codec(_))),
+            "{bad}"
+        );
+    }
 }
 
 #[test]

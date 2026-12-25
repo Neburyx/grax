@@ -70,6 +70,7 @@ impl TestClient {
         };
         let body = to_json(&wire).expect("encode test-client write request");
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(header::CONTENT_TYPE, "application/json")
@@ -117,7 +118,7 @@ impl TestClient {
 /// machine-readable discriminant lands in Slice 17. This test-only client reverses that allowlist so
 /// it can expose the requested `Failed(ErrorCode)` classification without changing `grax-wire`.
 fn error_code_for_public_message(message: &str) -> ErrorCode {
-    const CODES: [ErrorCode; 39] = [
+    const CODES: [ErrorCode; 41] = [
         ErrorCode::SyntaxError,
         ErrorCode::UnsupportedStatement,
         ErrorCode::UnsupportedVersion,
@@ -157,6 +158,8 @@ fn error_code_for_public_message(message: &str) -> ErrorCode {
         ErrorCode::InternalError,
         ErrorCode::ResponseBufferOverflow,
         ErrorCode::SchedulerStopped,
+        ErrorCode::StorageUnavailable,
+        ErrorCode::NotPermitted,
     ];
 
     CODES

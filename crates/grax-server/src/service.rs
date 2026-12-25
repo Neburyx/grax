@@ -34,6 +34,7 @@ use grax_query::{parse_statement, ParseError, StatementClass};
 use grax_storage::{IndexState, JobKind, StorageError};
 use tokio::sync::oneshot;
 
+use crate::backup::{self, Backed, BackupError};
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
 use crate::host_log::{HostLog, HostedLogs};
@@ -46,7 +47,8 @@ use crate::lifecycle::{
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
 };
 use crate::listener_control::{SignalStopOutcome, StopListeners};
-use crate::operator::{Compacted, CompactionError, Operator};
+use crate::metrics::Sampler;
+use crate::operator::{Compacted, CompactionError, OperationKind, Operator, Unstarted};
 use crate::panic_hook::install_sanitizing_panic_hook;
 use crate::query_registry::{
     QueryHandle, QueryOwner, QueryRegistration, QueryRegistry, QueryTerminalOutcome,
@@ -555,6 +557,8 @@ pub struct ExecutionService {
     /// Watches the store and keeps the answer to whether this service is ready. The shutdown steps
     /// share it, to stop and join it.
     poller: Arc<Poller>,
+    /// Fills the registry `GET /metrics` renders. The shutdown steps share it too.
+    sampler: Arc<Sampler>,
     /// The slot for the operation a hosted service runs. Its shutdown joins it.
     operator: Arc<Operator>,
     /// The directory a hosted service's backups go under, once its host has given one.
@@ -718,6 +722,7 @@ impl ExecutionService {
         hosted: Option<HostedOptions>,
         hosted_logs: Option<Arc<HostedLogs>>,
         poller: Arc<Poller>,
+        sampler: Arc<Sampler>,
         operator: Arc<Operator>,
     ) -> ShutdownCoordinator {
         let drain = hosted.map(|options| {
@@ -768,6 +773,7 @@ impl ExecutionService {
         let finish_commits_lifecycle = lifecycle.clone();
         let drain_readers_lifecycle = lifecycle.clone();
         let stopping_poller = Arc::clone(&poller);
+        let stopping_sampler = Arc::clone(&sampler);
         let shutdown_actions = ShutdownActions::new(
             Box::new(move || match listener_control.signal_stop() {
                 Ok(SignalStopOutcome::Signalled | SignalStopOutcome::AlreadyStopped) => Ok(()),
@@ -780,6 +786,7 @@ impl ExecutionService {
             Box::new(move || {
                 // No poll starts from here on, and the draining answer is logged.
                 stopping_poller.stop_for_shutdown();
+                stopping_sampler.stop();
                 if let Some(record) = &close_admission_record {
                     record.turn_on_if_sealed(&close_admission_lifecycle);
                 }
@@ -876,6 +883,8 @@ impl ExecutionService {
             // db.is_serving() stays true during the db-clone teardown, clearing only when the last
             // Arc<Guard> drops. A hosted service closes the database between the two (`Release`).
             Box::new(move || {
+                // The sampler ends first: a read under way holds the database.
+                let sampled = sampler.join();
                 // A hosted release ends the poller itself, once the durable work is done.
                 if let Some(release) = &close {
                     return release.run();
@@ -888,6 +897,11 @@ impl ExecutionService {
                 if !ended {
                     return Err(ShutdownActionError::new(
                         "a readiness poll still holds the database",
+                    ));
+                }
+                if !sampled {
+                    return Err(ShutdownActionError::new(
+                        "a metrics sample still holds the database",
                     ));
                 }
                 if poller.panicked() {
@@ -995,6 +1009,7 @@ impl ExecutionService {
             |options| options.deadlines.reader_drain,
         );
         let poller = Poller::new(lifecycle.clone(), join_limit);
+        let sampler = Sampler::new(join_limit);
         let operator = Arc::<Operator>::default();
         let shutdown_coordinator = Self::default_shutdown_coordinator(
             lifecycle,
@@ -1010,10 +1025,12 @@ impl ExecutionService {
             hosted,
             hosted_logs.clone(),
             Arc::clone(&poller),
+            Arc::clone(&sampler),
             Arc::clone(&operator),
         );
         poller
             .watch(read_executor.db_cell(), read_executor.guard_cell())
+            .and_then(|()| sampler.watch(read_executor.db_cell(), read_executor.guard_cell()))
             .map_err(|e| grax::Error::Storage(grax_storage::StorageError::Io(e.to_string())))?;
         #[cfg(any(test, feature = "host-selectors"))]
         if hosted.is_some() {
@@ -1033,6 +1050,7 @@ impl ExecutionService {
             listener_control,
             hosted,
             poller,
+            sampler,
             operator,
         )
     }
@@ -1074,6 +1092,7 @@ impl ExecutionService {
         listener_control: StopListeners,
         hosted: Option<HostedOptions>,
         poller: Arc<Poller>,
+        sampler: Arc<Sampler>,
         operator: Arc<Operator>,
     ) -> grax::Result<Arc<ExecutionService>> {
         let query_registry =
@@ -1097,6 +1116,7 @@ impl ExecutionService {
             _log_controller: log_controller,
             hosted_logs,
             poller,
+            sampler,
             operator,
             backup_root: OnceLock::new(),
             shutdown_coordinator,
@@ -1123,6 +1143,11 @@ impl ExecutionService {
     ///
     /// Consumes `db` by value (ruling #5 — the service owns it). A caller that needs to keep
     /// observing the database after starting passes a `db.clone()`.
+    ///
+    /// A shutdown that fails to release the database can leave a thread still reading the store.
+    /// Do not then end the process by returning from `main` or calling `std::process::exit` while
+    /// that read may be running: the exit handlers destroy data the storage engine uses, and a
+    /// thread inside the engine can crash with a segmentation fault (seen on Linux).
     ///
     /// The first successful start installs the process panic hook, if nothing has yet. Once the hook
     /// is installed, a panic on a thread whose name starts with `grax-` (reserved for Grax) writes
@@ -1465,6 +1490,7 @@ impl ExecutionService {
             None,
             // Not started: the caller's coordinator has no step that ends one.
             Poller::new(Lifecycle::new(), std::time::Duration::ZERO),
+            Sampler::new(std::time::Duration::ZERO),
             Arc::default(),
         )
     }
@@ -1575,6 +1601,10 @@ impl ExecutionService {
         ServiceState::from(self.lifecycle.state())
     }
 
+    pub(crate) fn sampler(&self) -> &Sampler {
+        &self.sampler
+    }
+
     #[cfg(test)]
     pub(crate) fn operator(&self) -> &Operator {
         &self.operator
@@ -1597,7 +1627,8 @@ impl ExecutionService {
     }
 
     /// Whether this service should be given work, as of now. It reads what the service's own polls
-    /// of the store have seen and calls no engine, so it never blocks on one.
+    /// of the store have seen and calls no engine, so it never blocks on one. It also asks the
+    /// database itself whether reads are refused for maintenance, which calls no engine either.
     pub fn readiness(&self) -> ReadinessSnapshot {
         self.poller.snapshot()
     }
@@ -1667,8 +1698,9 @@ impl ExecutionService {
     ///
     /// The run is [`grax::Database::maintain_with_cancel`] with the default limits: new reads are
     /// refused and writes wait while it holds the write lane, and
-    /// [`ExecutionService::readiness`] still answers ready during that time. While the run waits
-    /// for the reads already open, up to 30 s, it already holds the write lane and refuses new ones.
+    /// [`ExecutionService::readiness`] answers not ready, for `maintenance`, while reads are
+    /// refused. While the run waits for the reads already open, up to 30 s, it already holds the
+    /// write lane and refuses new ones.
     ///
     /// `Ok` does not mean the compaction completed: a run cancelled after it began, by a shutdown
     /// too, gives a report whose end is [`grax::MaintenanceEnd::Stopped`].
@@ -1683,37 +1715,96 @@ impl ExecutionService {
     pub async fn compact(&self) -> Result<grax::MaintenanceReport, CompactionError> {
         let result = self.start_compaction()?;
         // The thread always sends before it ends.
-        result.await.unwrap_or(Err(CompactionError::Panicked))
+        match result.await.ok().flatten() {
+            Some(ran) => ran.map_err(CompactionError::Refused),
+            None => Err(CompactionError::Panicked),
+        }
     }
 
-    /// Register the run and hand it to the operator inside one submission bracket, so that it is
-    /// refused, or started before admission is sealed and so cancelled and joined by shutdown.
     fn start_compaction(&self) -> Result<oneshot::Receiver<Compacted>, CompactionError> {
         if self.hosted_logs.is_none() {
             return Err(CompactionError::NotHosted);
         }
+        let started = self.submit_operation(WorkKind::Compaction, |registration| {
+            self.operator
+                .start_compaction(&self.db, &self._guard, registration)
+        });
+        Ok(started?)
+    }
+
+    /// Register an operation and hand it to the operator inside one submission bracket, so that it
+    /// is refused, or started before admission is sealed and so cancelled and joined by shutdown.
+    fn submit_operation<T>(
+        &self,
+        kind: WorkKind,
+        start: impl FnOnce(WorkRegistration) -> Result<T, Unstarted>,
+    ) -> Result<T, Unstarted> {
         let (registration, handoff) = self
             .lifecycle
-            .register_work_with_handoff(WorkKind::Compaction, CancellationToken::new())
+            .register_work_with_handoff(kind, CancellationToken::new())
             .map_err(|refused| match refused {
-                AdmissionError::NotRunning(_) | AdmissionError::Sealed => {
-                    CompactionError::ShuttingDown
-                }
-                AdmissionError::WorkIdExhausted => CompactionError::NotStarted,
+                AdmissionError::NotRunning(_) | AdmissionError::Sealed => Unstarted::ShuttingDown,
+                AdmissionError::WorkIdExhausted => Unstarted::NotStarted,
             })?;
         let submission = handoff
             .begin_submission()
-            .map_err(|_| CompactionError::ShuttingDown)?;
-        let started = self
-            .operator
-            .start_compaction(&self.db, &self._guard, registration);
+            .map_err(|_| Unstarted::ShuttingDown)?;
+        let started = start(registration);
         drop(submission);
         started
     }
 
+    /// Back the database up into a new directory, named `label`, under the configured backup root,
+    /// while the service goes on serving it, and give storage's report. Only a hosted service
+    /// does, one operation at a time, on a thread of its own.
+    ///
+    /// The run is [`grax::Database::backup_with_cancel`] with the default limits. The backup holds
+    /// the commits up to the report's `commit_seq` and none after. Writes are not refused; they
+    /// wait while the backup holds the write lane, which is for as long as every file takes to copy
+    /// when the root is on another device or where the filesystem cannot link.
+    ///
+    /// Dropping the returned future after it was first polled does not stop the backup. Shutdown
+    /// cancels it and waits for it, without limit: the engine's checkpoint is not interrupted, and a
+    /// backup which is already being published completes. Dropping the service without a shutdown
+    /// does not cancel it.
+    ///
+    /// # Errors
+    ///
+    /// See [`BackupError`].
+    pub async fn backup(&self, label: &str) -> Result<grax::BackupReport, BackupError> {
+        let result = self.start_backup(label)?;
+        // The thread always sends before it ends.
+        result
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Err(BackupError::Panicked))
+    }
+
+    fn start_backup(&self, label: &str) -> Result<oneshot::Receiver<Backed>, BackupError> {
+        if self.hosted_logs.is_none() {
+            return Err(BackupError::NotHosted);
+        }
+        let root = self.backup_root().ok_or(BackupError::NoBackupRoot)?;
+        if !backup::valid_label(label) {
+            return Err(BackupError::InvalidLabel);
+        }
+        let destination = root.join(label);
+        let started = self.submit_operation(WorkKind::Backup, |registration| {
+            self.operator.start(
+                OperationKind::Backup,
+                &self.db,
+                &self._guard,
+                registration,
+                move |database, stop| backup::run(database, &destination, stop),
+            )
+        });
+        Ok(started?)
+    }
+
     /// Give a hosted service the directory its backups go under. The service takes the path as
-    /// given: the caller has checked it, as the server's own configuration does. The service takes no
-    /// backups yet; it only keeps the path.
+    /// given: the caller has checked it, as the server's own configuration does.
+    /// [`ExecutionService::backup`] writes under it.
     ///
     /// Gives the path back if the service already has one, or if it was started with
     /// [`ExecutionService::start`].
@@ -4083,8 +4174,7 @@ mod phase5_tests {
                     ),
                     "case {n}: {refusal:?}"
                 );
-                assert_eq!(refusal.code(), code, "case {n}");
-                assert_eq!(refusal.code().public_message(), public, "case {n}");
+                assert_eq!(refusal.code(), ErrorCode::StorageUnavailable, "case {n}");
                 assert_eq!(db.storage().commit_seq().unwrap(), sequence, "case {n}");
                 assert_eq!(
                     service.shutdown_coordinator().shutdown(),
@@ -5267,8 +5357,10 @@ mod phase5_tests {
         let output_baseline = governor.in_use_by(MemoryOwner::OutputChannel);
         let active_baseline = service.active_reads();
         let queue_baseline = service.read_queue_depth();
-        // A poll holds a share of its own, so none may run while shares are counted.
+        // A poll or a metrics sample holds a share of its own, so none may run while shares are
+        // counted.
         service.poller.join();
+        service.sampler.join();
         let guard_strong_baseline = service.read_executor.guard_cell().strong_count();
         assert_eq!(active_baseline, 0);
         assert_eq!(queue_baseline, 0);
@@ -5572,8 +5664,10 @@ mod phase5_tests {
         let output_baseline = governor.in_use_by(MemoryOwner::OutputChannel);
         let active_baseline = service.active_reads();
         let queue_baseline = service.read_queue_depth();
-        // A poll holds a share of its own, so none may run while shares are counted.
+        // A poll or a metrics sample holds a share of its own, so none may run while shares are
+        // counted.
         service.poller.join();
+        service.sampler.join();
         let guard_strong_baseline = service.read_executor.guard_cell().strong_count();
         assert_eq!(active_baseline, 0);
         assert_eq!(queue_baseline, 0);

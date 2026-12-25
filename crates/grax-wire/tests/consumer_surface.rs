@@ -198,6 +198,7 @@ const INVENTORY_MEMBERS: &str = "
 392 field WireHealthResponse format_version state active_reads active_writes
 392 field WireHealthResponse read_queue_depth reserved_bytes scheduler_id
 392 field WireHealthResponse config_fingerprint capabilities
+392 field WireHealthResponse storage_engine schema_version build_version
 397 assoc WireCapabilityAdvertisement new
 398 method WireCapabilityAdvertisement entries
 400 field WireCapabilityEntry id metadata
@@ -936,8 +937,8 @@ fn inventory_members_are_candidates() {
         }
     }
     assert_eq!(
-        count, 116,
-        "inventory §1 names 116 methods, functions and fields"
+        count, 119,
+        "inventory §1 names 119 methods, functions and fields"
     );
     for row in rows(EXCLUDED_TRAIT_IMPLS) {
         let [line, ty, items @ ..] = &row[..] else {

@@ -5,13 +5,27 @@ const BUILT_FRONTEND = /^frontend\/(.*\/)?(dist|build|coverage|test-results|play
 const DISABLERS = new Set(['skip', 'skipIf', 'runIf', 'todo', 'only', 'fail', 'fails', 'fixme']);
 const TEST_APIS = ['it', 'test', 'describe', 'suite'];
 const HOOKS = ['beforeEach', 'afterEach'];
-const UNSUPPORTED = /\.([cm]?[jt]sx?|vue|svelte|astro|mdx)$/i;
-const SUPPORTED = /\.[cm]?[jt]s$/;
+const UNSUPPORTED =
+  /\.([cm]?[jt]sx?|vue|svelte|astro|mdx|css|scss|sass|less|styl|stylus|pcss|postcss|sss)$/i;
+const SUPPORTED = /\.([cm]?[jt]s|tsx|css)$/;
+/** A CSS Module, which imports in forms of its own; other style kinds are refused as they are. */
+const MODULE_SHEET = /\.module\.css$/i;
 
-/** Script files that the checks cannot read. */
+/** Scripts and style sheets that the checks cannot read. */
 export function unsupportedSources(paths: string[]): string[] {
-  return paths.filter((path) => UNSUPPORTED.test(path) && !SUPPORTED.test(path));
+  return paths.filter(
+    (path) => (UNSUPPORTED.test(path) && !SUPPORTED.test(path)) || MODULE_SHEET.test(path),
+  );
 }
+
+/** What format and lint read. */
+export const isSource = (path: string) => /\.([cm]?[jt]s|tsx|json|css|html)$/.test(path);
+/** What lint also holds to the boundaries between folders. */
+export const isCode = (path: string) => /\.([cm]?[jt]s|tsx|html|css)$/.test(path);
+/** What has to be in a TypeScript project. */
+export const isTypeSource = (path: string) => /\.([cm]?ts|tsx)$/.test(path);
+/** A manifest whose folder has to have a TypeScript project. */
+export const needsProject = (path: string) => /^(packages|apps)\/[^/]+\/package\.json$/.test(path);
 
 /** Tracked paths, relative to the repository root, that are built output. */
 export function trackedBuildOutput(paths: string[]): string[] {
@@ -119,18 +133,33 @@ const projectOf = (path: string): TestProject => {
  */
 export const REQUIRED_CASES: Record<string, number> = {
   'e2e/admission.spec.ts': 1,
+  'e2e/app.spec.ts': 1,
+  'e2e/console.spec.ts': 47,
   'e2e/deadline.spec.ts': 2,
+  'e2e/editor.spec.ts': 11,
+  'e2e/keyboard.spec.ts': 4,
   'e2e/frame.spec.ts': 1,
   'e2e/health.spec.ts': 1,
+  'e2e/highlight.spec.ts': 9,
+  'e2e/hostile.spec.ts': 6,
   'e2e/limits.spec.ts': 2,
   'e2e/load.spec.ts': 1,
+  'e2e/resend.spec.ts': 5,
   'e2e/run.spec.ts': 2,
   'e2e/shapes.spec.ts': 11,
+  'e2e/states-app.spec.ts': 2,
   'e2e/states.spec.ts': 3,
   'e2e/stop.spec.ts': 2,
   'e2e/stream.spec.ts': 3,
+  'apps/browser/test/controller.test.ts': 42,
+  'apps/browser/test/details.test.ts': 41,
+  'apps/browser/test/drawn.test.ts': 19,
+  'apps/browser/test/json.test.ts': 24,
+  'apps/browser/test/statement.test.ts': 30,
+  'apps/browser/test/value.test.ts': 68,
+  'apps/browser/test/words.test.ts': 109,
   'packages/client/test/cancel.test.ts': 41,
-  'packages/client/test/client.test.ts': 91,
+  'packages/client/test/client.test.ts': 90,
   'packages/client/test/execute.test.ts': 79,
   'packages/client/test/handle.test.ts': 2,
   'packages/client/test/lifetime.test.ts': 60,
@@ -138,8 +167,9 @@ export const REQUIRED_CASES: Record<string, number> = {
   'packages/client/test/lines.test.ts': 11,
   'packages/client/test/outcome.test.ts': 76,
   'packages/client/test/slots.test.ts': 25,
-  'packages/client/test/stop.test.ts': 100,
+  'packages/client/test/stop.test.ts': 111,
   'packages/client/test/worker.test.ts': 8,
+  'packages/language/test/tokens.test.ts': 26,
   'packages/wire/test/cells.test.ts': 144,
   'packages/wire/test/documents.test.ts': 23,
   'packages/wire/test/entities.test.ts': 23,
@@ -148,18 +178,19 @@ export const REQUIRED_CASES: Record<string, number> = {
   'packages/wire/test/plan.test.ts': 13,
   'packages/wire/test/query-handle.test.ts': 2,
   'packages/wire/test/reader.test.ts': 63,
-  'packages/wire/test/request.test.ts': 70,
-  'packages/wire/test/response.test.ts': 44,
+  'packages/wire/test/request.test.ts': 71,
+  'packages/wire/test/response.test.ts': 45,
   'packages/wire/test/shape.test.ts': 15,
   'packages/wire/test/stream.test.ts': 35,
   'packages/wire/test/terminal.test.ts': 25,
   'scripts/test/altering.test.ts': 3,
   'scripts/test/big-stream.test.ts': 27,
-  'scripts/test/boundaries.test.ts': 61,
-  'scripts/test/checks.test.ts': 95,
+  'scripts/test/boundaries.test.ts': 151,
+  'scripts/test/checks.test.ts': 104,
   'scripts/test/closing.test.ts': 10,
-  'scripts/test/content.test.ts': 91,
-  'scripts/test/dev-proxy.test.ts': 8,
+  'scripts/test/colours.test.ts': 8,
+  'scripts/test/content.test.ts': 113,
+  'scripts/test/dev-proxy.test.ts': 9,
   'scripts/test/fixtures/client-states.test.ts': 54,
   'scripts/test/fixtures/client-versions.test.ts': 14,
   'scripts/test/fixtures/splitting.test.ts': 1,
@@ -168,9 +199,11 @@ export const REQUIRED_CASES: Record<string, number> = {
   'scripts/test/holding.test.ts': 15,
   'scripts/test/load.test.ts': 37,
   'scripts/test/occupy.test.ts': 5,
-  'scripts/test/policy.test.ts': 80,
-  'scripts/test/provenance.test.ts': 19,
-  'scripts/test/server.test.ts': 40,
+  'scripts/test/outputs.test.ts': 12,
+  'scripts/test/policy.test.ts': 92,
+  'scripts/test/provenance.test.ts': 26,
+  'scripts/test/resend-proxy.test.ts': 4,
+  'scripts/test/server.test.ts': 50,
   'scripts/test/static-server.test.ts': 2,
   'test-page/test/show.test.ts': 55,
   'test-page/test/tally.test.ts': 12,
@@ -247,7 +280,7 @@ export function testFileProblems(
 }
 
 /** The JSON cases of the server's wire corpus, each of which one test decodes or refuses. */
-export const CORPUS_CASES = 134;
+export const CORPUS_CASES = 136;
 const CORPUS_TEST =
   /\/test\/fixtures\/cells\.test\.ts: fixture cells > (?:decodes (\S+)|refuses (\S+) as \S+)$/;
 

@@ -305,7 +305,7 @@ fn proto_terminal_conversion_failures_route_through_the_mapping() {
             proto_envelope(
                 WIRE_VERSION.0,
                 Some(terminal_envelope::Body::Error(proto::TerminalError {
-                    code: 40,
+                    code: 42,
                     message: String::new(),
                 })),
             ),

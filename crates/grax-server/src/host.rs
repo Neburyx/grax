@@ -2,6 +2,8 @@
 //! diagnostic lines and an exit class out.
 
 mod args;
+#[cfg(test)]
+mod failure_matrix_tests;
 mod logging;
 mod open;
 #[cfg(test)]
@@ -39,6 +41,10 @@ mod stop;
 mod supervision;
 #[cfg(test)]
 mod tests;
+#[cfg_attr(not(unix), allow(dead_code))] // only Unix can start it
+mod watchdog;
+#[cfg(all(test, unix))]
+mod watchdog_tests;
 
 pub use stop::HostStop;
 
@@ -75,6 +81,9 @@ pub struct HostInput {
     /// Whether the run takes SIGINT and SIGTERM.
     #[cfg(unix)]
     signals: bool,
+    /// Whether the run may end the process.
+    #[cfg(unix)]
+    exit_watchdog: bool,
     /// Runs inside the startup path, so a test can make it fail there.
     #[cfg(test)]
     startup_probe: Option<fn()>,
@@ -138,6 +147,9 @@ struct Probes {
     /// Stands in for the registration of the signals, which then fails with this.
     #[cfg(all(test, unix))]
     refused_signals: Option<ErrorKind>,
+    /// Stands in for the start of the watchdog, which then fails with this.
+    #[cfg(all(test, unix))]
+    refused_watchdog: Option<ErrorKind>,
 }
 
 impl HostInput {
@@ -159,6 +171,8 @@ impl HostInput {
             stop: HostStop::new(),
             #[cfg(unix)]
             signals: false,
+            #[cfg(unix)]
+            exit_watchdog: false,
             #[cfg(test)]
             startup_probe: None,
             #[cfg(test)]
@@ -179,6 +193,16 @@ impl HostInput {
     #[cfg(unix)]
     pub fn with_signals(mut self) -> Self {
         self.signals = true;
+        self
+    }
+
+    /// Let the run end the process if something blocks after the run was allowed to end. It is for
+    /// the `grax-server` binary. **It ends the process**, also after `run_host` has returned: once
+    /// the limit has started nothing stops it. See [`run_host`].
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn with_exit_watchdog(mut self) -> Self {
+        self.exit_watchdog = true;
         self
     }
 }
@@ -337,13 +361,14 @@ impl HostRun {
 /// says so once. For a run that started a service, after the shutdown and the late close where one
 /// ran, the error stream gets each step, each listener's and each log's end, each write the
 /// shutdown waited for with the id of its request, what became of the database, `event=failed`
-/// where the shutdown or a panic is what failed the run or the signal thread panicked (a failure of the start or of serving is said before
-/// the shutdown; every such line ends with the store's health as last observed, `unknown` before
-/// the first check) and, last, `event=exit` with the class, the shutdown's result and the release.
-/// A run that started no service gets no `event=exit`. An address that cannot be bound ends the
-/// run as a listener bind failure, and nothing stays bound. The shutdown waits for the requests of
-/// the listeners at most `shutdown.transport_join_ms`, and one still being served then ends the run
-/// as a failed shutdown step.
+/// where the shutdown or a panic is what failed the run or the signal thread panicked (a failure of
+/// the start or of serving is said before the shutdown; every such line ends with the store's
+/// health as last observed, `unknown` before the first check) and, last, `event=exit` with the
+/// class, the shutdown's result and the release. A run that started no service gets no
+/// `event=exit`. An address that cannot be bound ends the run as a listener bind failure, and
+/// nothing stays bound. The shutdown waits for the requests of the listeners at most
+/// `shutdown.transport_join_ms`, and one still being served then ends the run as a failed shutdown
+/// step.
 ///
 /// Once the database is open the process log is installed over the configured stream. The host then
 /// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream
@@ -366,8 +391,9 @@ impl HostRun {
 /// A run that would be clean or a failed shutdown step is task panicked if a thread or task of the
 /// server panicked between the start of the run and the stop being decided, or if the signal thread
 /// or the log's writer panicked at any time. A panic inside a read's or a write's execution, which is
-/// caught there and answered with an error, does not count. A panic in the shutdown's coordinator or its steps keeps the run a
-/// failed shutdown step, and every other class is kept whatever panicked.
+/// caught there and answered with an error, does not count. A panic in the shutdown's coordinator
+/// or its steps keeps the run a failed shutdown step, and every other class is kept whatever
+/// panicked.
 ///
 /// If the shutdown coordinator panics twice, the logs and the database can be left unclosed though
 /// the work is finished: the run then ends as a failed shutdown step and keeps the service, and
@@ -388,6 +414,18 @@ impl HostRun {
 /// The run builds a runtime of its own, so it is not to be called from inside one. It ends that
 /// runtime once the service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work
 /// still running on its threads.
+///
+/// With [`HostInput::with_exit_watchdog`], which the `grax-server` binary uses, something that
+/// blocks once the run is allowed to end no longer holds the process: after
+/// `shutdown.runtime_teardown_ms` and 5 s more it is ended without exit handlers, with the exit
+/// number of the failure already decided, or 7, and nothing more is written. Such an end cannot be
+/// told from an ordinary 7. The run is allowed to end once the database close has returned or will
+/// not run, or no database is held, no durable work is unfinished and no close after it is due or
+/// running. Before that nothing is ended by force: a stream that blocks while a line of the start, a failure that is
+/// said ahead of the shutdown or a notice of a wait is written still holds the process, as does a
+/// close that never returns. Then only killing the process ends it, which loses no acknowledged
+/// commit.
+///
 /// A close that gave up on a stuck disk operation returns with the database still held. Dropping
 /// the returned value, or an ordinary process exit, can then wait without limit; the `grax-server`
 /// binary ends without either. While a call into the storage engine has not returned at all,
@@ -423,6 +461,8 @@ pub fn run_host(input: HostInput) -> HostRun {
         stop,
         #[cfg(unix)]
         signals,
+        #[cfg(unix)]
+        exit_watchdog,
         #[cfg(test)]
         startup_probe,
         #[cfg(test)]
@@ -436,6 +476,7 @@ pub fn run_host(input: HostInput) -> HostRun {
         required: None,
         engine: EngineIdentity::of_this_build().persisted_name(),
         health: None,
+        watchdog: watchdog::Watchdog::default(),
     };
     // Its own failure is said once the run has begun.
     #[cfg(feature = "host-selectors")]
@@ -449,6 +490,10 @@ pub fn run_host(input: HostInput) -> HostRun {
     let started = contained(|| {
         diagnostics.startup_line(format_args!("event=starting"))?;
         #[cfg(unix)]
+        if exit_watchdog {
+            start_watchdog(&mut diagnostics.watchdog, &probes)?;
+        }
+        #[cfg(unix)]
         if signals {
             signal_thread = Some(listen_for_signals(stop.clone(), &probes)?);
         }
@@ -459,6 +504,8 @@ pub fn run_host(input: HostInput) -> HostRun {
         #[cfg(feature = "host-selectors")]
         selected?;
         let plan = configure(arguments, environment, invocation_directory.as_deref())?;
+        let teardown = plan.shutdown_limits().runtime_teardown();
+        diagnostics.watchdog.set_teardown(teardown);
         if stopped_in_start(&stop, &mut diagnostics) {
             return Ok(None);
         }
@@ -511,6 +558,12 @@ pub fn run_host(input: HostInput) -> HostRun {
     #[cfg(not(unix))]
     let signals_panicked = || false;
 
+    // With no database held there is no close to wait for: what is left is saying why and
+    // returning.
+    if matches!(served, running::Served::NoService(_)) && !holder.holds_database() {
+        diagnostics.watchdog.arm();
+    }
+
     let mut run = HostRun {
         exit_class: ExitClass::Clean,
         close_status: None,
@@ -526,6 +579,10 @@ pub fn run_host(input: HostInput) -> HostRun {
                 threads: reported_panics() != panics_before,
                 ..Panics::default()
             };
+            // Told before the lines of a release, which may block.
+            if result.is_ok() && panics.threads {
+                diagnostics.watchdog.class(ExitClass::TaskPanicked);
+            }
             let mut raised = false;
             let (exit_class, release) = match result {
                 Ok(()) => {
@@ -698,6 +755,20 @@ fn listen_for_signals(stop: HostStop, probes: &Probes) -> Result<signals::Signal
     signals::start(stop).map_err(refused_signals)
 }
 
+/// Start the watchdog. Nothing has been acquired when this fails.
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+fn start_watchdog(watchdog: &mut watchdog::Watchdog, probes: &Probes) -> Result<(), Failure> {
+    let refused = |error: std::io::Error| {
+        Failure::new("watchdog", error.kind()).with_class(ExitClass::ServiceRefused)
+    };
+    #[cfg(test)]
+    if let Some(kind) = probes.refused_watchdog {
+        return Err(refused(kind.into()));
+    }
+    watchdog.start().map_err(refused)
+}
+
 #[cfg(unix)]
 fn refused_signals(error: std::io::Error) -> Failure {
     Failure::new("signals", error.kind()).with_class(ExitClass::ServiceRefused)
@@ -713,6 +784,8 @@ fn report_failure(diagnostics: &mut Diagnostics, failure: Failure) -> ExitClass 
         failure.fields,
         diagnostics.health.unwrap_or("unknown"),
     );
+    // Told before the line, which may block.
+    diagnostics.watchdog.class(failure.class);
     let _ = if diagnostics.required.is_some() {
         diagnostics.required_line(&fields)
     } else {
@@ -817,6 +890,8 @@ struct Diagnostics {
     engine: &'static str,
     /// The store's health as last observed, once the start has made its first check.
     health: Option<&'static str>,
+    /// Told each failure, and when the run is allowed to end. It does nothing unless started.
+    watchdog: watchdog::Watchdog,
 }
 
 impl Diagnostics {
@@ -844,6 +919,8 @@ impl Diagnostics {
             required: None,
             engine: self.engine,
             health: self.health,
+            // A notice decides no class and arms nothing.
+            watchdog: watchdog::Watchdog::default(),
         }
     }
 

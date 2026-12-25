@@ -4688,8 +4688,11 @@ mod embedded_gate {
                     ),
                     "case {n}: {refusal:?}"
                 );
-                assert_eq!(refusal.code(), code, "case {n}");
-                assert_eq!(refusal.code().public_message(), public, "case {n}");
+                assert_eq!(
+                    refusal.code(),
+                    grax::ErrorCode::StorageUnavailable,
+                    "case {n}"
+                );
                 assert_eq!(db.storage().commit_seq().unwrap(), sequence, "case {n}");
                 drop(owned);
                 let reopened = reopen(&authority);
@@ -4758,7 +4761,11 @@ mod embedded_gate {
                 ),
                 "{name}: {refusal:?}"
             );
-            assert_eq!(refusal.code(), code, "{name}");
+            assert_eq!(
+                refusal.code(),
+                grax::ErrorCode::StorageUnavailable,
+                "{name}"
+            );
             // A second schema change is turned away before it is planned, not as a failed DDL.
             let refusal = db
                 .session()
@@ -4776,7 +4783,11 @@ mod embedded_gate {
                 ),
                 "{name}: {refusal:?}"
             );
-            assert_eq!(refusal.code(), code, "{name}");
+            assert_eq!(
+                refusal.code(),
+                grax::ErrorCode::StorageUnavailable,
+                "{name}"
+            );
             drop(owned);
 
             // After a reopen the failed DDL left no index and no job row.

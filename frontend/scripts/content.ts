@@ -1,6 +1,6 @@
 import { extname } from 'node:path';
 import { NOTICES } from './provenance.ts';
-import { bare, literalText, type Node, propertyName, syntaxNodes } from './source.ts';
+import { bare, literalText, markupTags, type Node, propertyName, syntaxNodes } from './source.ts';
 
 /** A URL that leaves the page's own files. A bare scheme, as in `'http://' + host`, names none. */
 const EXTERNAL =
@@ -15,6 +15,14 @@ const NAMES = new Set([
   'http://www.w3.org/XML/1998/namespace',
   'https://react.dev/errors/',
 ]);
+/**
+ * What `react-dom` writes into a `javascript:` address it has blocked, and into a form to say that it
+ * was submitted wrongly. Each passes only where `react-dom` holds it: see `reactsOwn`.
+ */
+const REACT_BLOCKED =
+  "javascript:throw new Error('React has blocked a javascript: URL as a security precaution.')";
+const REACT_SUBMITTED =
+  "javascript:throw new Error('A React form was unexpectedly submitted. If you called form.submit() manually, consider using form.requestSubmit() instead. If you\\'re trying to use event.stopPropagation() in a submit event handler, consider also calling event.preventDefault().')";
 const TELEMETRY = new Set(['sendBeacon', 'gtag', 'fbq', 'dataLayer', 'posthog', 'mixpanel']);
 const ELEMENTS = new Set(['style', 'base', 'iframe', 'frame', 'object', 'embed']);
 
@@ -80,24 +88,18 @@ function attributeProblems(element: string, name: string, value: string): string
 /** Reads tags strictly: what it cannot read is refused, not skipped. */
 function markupProblems(text: string): string[] {
   const problems: string[] = [];
-  const markup =
-    /<!--(?:-?>|[\s\S]*?--!?>)|<!doctype[^[>]*>|<\?xml\s[^>]*\?>|<\/?([a-z][\w:.-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>|</gi;
-  for (const match of text.matchAll(markup)) {
-    const [tag, name = '', attributes = ''] = match;
-    if (tag === '<')
-      problems.push(`unreadable markup: ${text.slice(match.index, match.index + 30)}`);
+  for (const { text: tag, name, index, attributes } of markupTags(text)) {
+    if (tag === '<') problems.push(`unreadable markup: ${text.slice(index, index + 30)}`);
     if (name === '' || tag.startsWith('</')) continue;
     const element = name.toLowerCase().split(':').at(-1) ?? '';
     if (ELEMENTS.has(element)) problems.push(`refused element ${element}`);
     const found = new Set<string>();
-    const attribute = /([^\s/="'<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-    for (const [, key = '', double, single, plain] of attributes.matchAll(attribute)) {
-      found.add(key.toLowerCase());
-      const value = double ?? single ?? plain ?? '';
-      problems.push(...attributeProblems(element, key.toLowerCase(), value));
+    for (const { key, value } of attributes) {
+      found.add(key);
+      problems.push(...attributeProblems(element, key, value));
     }
     if (element !== 'script') continue;
-    const body = text.slice(match.index + tag.length).split(/<\/script/i)[0] ?? '';
+    const body = text.slice(index + tag.length).split(/<\/script/i)[0] ?? '';
     if (!found.has('src') || body.trim() !== '') problems.push('inline script');
   }
   return problems;
@@ -138,7 +140,7 @@ function loaded(node: Node): unknown[] {
   if (callee === 'setAttribute') {
     return /^(src|href)$/i.test(literalText(operands[0]) ?? '') ? [operands[1]] : [];
   }
-  if (!LOADERS.test(callee) || (callee === 'URL' && operands.length < 2)) return [];
+  if (!LOADERS.test(callee)) return [];
   // `open` takes the method first; `importScripts` takes any number of files.
   if (callee === 'open') return operands.slice(0, 2);
   return callee === 'importScripts' ? operands : operands.slice(0, 1);
@@ -171,7 +173,34 @@ function inertFunction(node: Node): unknown[] {
     : [];
 }
 
-function nodeProblems(node: Node, inert: Set<unknown>): string[] {
+/**
+ * The two places where `react-dom` holds its strings: what a function returns when the test holds,
+ * and the value of an attribute whose name it was handed.
+ */
+function reactsOwn(node: Node): unknown[] {
+  const place = (value: unknown, text: string) => {
+    const held = bare(value);
+    if (!held || literalText(held) !== text) return [];
+    return held.type === 'TemplateLiteral' ? (held.quasis as Node[]) : [held];
+  };
+  if (node.type === 'ReturnStatement') {
+    const returned = bare(node.argument);
+    return returned?.type === 'ConditionalExpression'
+      ? place(returned.consequent, REACT_BLOCKED)
+      : [];
+  }
+  if (node.type !== 'CallExpression' || calledName(node.callee) !== 'setAttribute') return [];
+  const [name, value, more] = node.arguments as Node[];
+  return more || literalText(name) !== undefined ? [] : place(value, REACT_SUBMITTED);
+}
+
+/** `react-dom` asks by this whether the browser knows the input event; it handles nothing. */
+const inputProbe = (operands: Node[]) =>
+  operands.length === 2 &&
+  literalText(operands[0]) === 'oninput' &&
+  literalText(operands[1]) === 'return;';
+
+function nodeProblems(node: Node, inert: Set<unknown>, own: Set<unknown>): string[] {
   // What is loaded gets the whole rule: nothing there is only a name.
   const single = loaded(node).map((value) => beginning(value) ?? '');
   const refused = [...single.filter(barred), ...barredSources(beginning(sourceSet(node)) ?? '')];
@@ -191,7 +220,13 @@ function nodeProblems(node: Node, inert: Set<unknown>): string[] {
       return ['eval of a timer string'];
     }
     const attribute = callee === 'setAttribute' ? literalText(first) : undefined;
-    if (attribute?.toLowerCase().startsWith('on') && second) return ['inline handler'];
+    if (attribute?.toLowerCase().startsWith('on') && second) {
+      if (!inputProbe(node.arguments as Node[])) return ['inline handler'];
+    }
+    // The probe's body under a name that cannot be read is not the probe.
+    if (callee === 'setAttribute' && attribute === undefined && literalText(second) === 'return;') {
+      return ['inline handler'];
+    }
   }
   const value =
     node.type === 'TemplateElement'
@@ -200,7 +235,7 @@ function nodeProblems(node: Node, inert: Set<unknown>): string[] {
         ? node.value
         : undefined;
   if (typeof value !== 'string' || NAMES.has(value)) return [];
-  if (executable(value)) return [`executable address ${value}`];
+  if (executable(value)) return own.has(node) ? [] : [`executable address ${value}`];
   return external(value) ? [`external reference ${value}`] : [];
 }
 
@@ -232,7 +267,8 @@ async function fileProblems(path: string, body: Buffer): Promise<string[]> {
     case '.js': {
       const nodes = await syntaxNodes(path, text);
       const inert = new Set(nodes.flatMap(inertFunction));
-      return nodes.flatMap((node) => nodeProblems(node, inert));
+      const own = new Set(nodes.flatMap(reactsOwn));
+      return nodes.flatMap((node) => nodeProblems(node, inert, own));
     }
     case '.json':
       return dataProblems(JSON.parse(text));

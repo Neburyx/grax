@@ -91,7 +91,7 @@ fn a_store_that_refuses_writes_ends_the_tick_without_a_job_error() {
     assert!(wait_until_within(STOP, || s.consecutive_failures() == 1));
     let report = s.failures();
     assert!(report.entries.is_empty(), "{:?}", report.entries);
-    assert_eq!(report.ended_by, Some(ErrorCode::IoError));
+    assert_eq!(report.ended_by, Some(ErrorCode::StorageUnavailable));
 
     // A wake cuts the backoff short; the next tick ends the same way.
     s.deliver_post_commit_wake_for_test(7);
@@ -182,7 +182,11 @@ fn a_refused_reclaim_or_prune_ends_the_tick() {
         s.stop();
         let report = s.failures();
         assert!(report.entries.is_empty(), "{tag}: {:?}", report.entries);
-        assert_eq!(report.ended_by, Some(ErrorCode::IoError), "{tag}");
+        assert_eq!(
+            report.ended_by,
+            Some(ErrorCode::StorageUnavailable),
+            "{tag}"
+        );
         assert_eq!(s.segments_started(), 0, "{tag}");
         let after = (db.store_rows_for_test().unwrap(), db.commit_seq().unwrap());
         assert!(after == before, "{tag}: the tick wrote");

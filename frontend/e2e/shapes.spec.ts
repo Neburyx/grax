@@ -1,10 +1,9 @@
 /** Every shape of an answer that the real server can be made to give, and what the page makes of it. */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { decodeHealth, encodeQueryHandle, encodeRequest } from '@grax/wire';
 import { expect, type Request } from '@playwright/test';
-import { REPOSITORY } from '../scripts/repository.ts';
 import { altering, type Change } from './altering.ts';
+import { HARNESS } from '../scripts/outputs.ts';
 import { closing } from './closing.ts';
 import { holding } from './holding.ts';
 import { ended, rows, submit } from './page.ts';
@@ -169,7 +168,7 @@ test('a statement the server does not run is an error document', async ({ page, 
 test('Stop ends a long answer, and its connection', async ({ page, site }) => {
   await closing(async ({ listen, later }) => {
     const held = await listen(holding(site.database, { lines: 2 }).listener);
-    const served = await staticServer(join(REPOSITORY, 'target/frontend/dist'), held);
+    const served = await staticServer(HARNESS, held);
     later(() => served.close());
     const front = { ...served, database: site.database };
     const asked = await loadPage(page, front, [/^request failed: .*\/query net::ERR_ABORTED$/]);
@@ -217,7 +216,7 @@ test('another version, on either side, is told as a mismatch and nothing is sent
   await closing(async ({ listen, later }) => {
     const changes: Change[] = ['request', 'none', 'answer-held', 'answer', 'terminal-held'];
     const proxy = await listen(altering(site.database, changes));
-    const served = await staticServer(join(REPOSITORY, 'target/frontend/dist'), proxy);
+    const served = await staticServer(HARNESS, proxy);
     later(() => served.close());
     const front = { ...served, database: site.database };
     // The client gives up an answer as soon as it knows the version. The relay holds that of the

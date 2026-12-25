@@ -284,6 +284,7 @@ mod phase5_gate {
     async fn post_query_response(app: axum::Router, req: &WireRequest) -> axum::response::Response {
         let body = to_json(req).expect("encode request");
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(header::CONTENT_TYPE, "application/json")
@@ -296,6 +297,7 @@ mod phase5_gate {
     /// body tests.
     async fn post_raw(app: axum::Router, raw_body: String) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(header::CONTENT_TYPE, "application/json")
@@ -313,6 +315,7 @@ mod phase5_gate {
     /// return the response's status and raw body bytes (Phase 5 Slice 14e).
     async fn get_health(app: axum::Router) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri("/health")
             .body(Body::empty())
@@ -446,6 +449,7 @@ mod phase5_gate {
         raw_body: String,
     ) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method(method)
             .uri("/indexes")
             .header(header::CONTENT_TYPE, "application/json")
@@ -476,6 +480,7 @@ mod phase5_gate {
     /// `GET /index-jobs/{raw_id}` (a raw segment, so a malformed id can be exercised too).
     async fn get_index_job_raw(app: axum::Router, raw_id: &str) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri(format!("/index-jobs/{raw_id}"))
             .body(Body::empty())
@@ -507,6 +512,7 @@ mod phase5_gate {
     /// `GET` a URI-less admin route (`/indexes` or `/schema`) and return status + raw body.
     async fn get_admin(app: axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri(uri)
             .body(Body::empty())
@@ -4250,7 +4256,13 @@ mod phase5_gate {
             )
         };
         let response = post_query_response(app, &request).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        if response.status() != StatusCode::OK {
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("collect refusal body");
+            panic!("{status}: {}", String::from_utf8_lossy(&body));
+        }
 
         // Do not poll the body until the final send has timed out and the producer has exited.
         assert!(
@@ -4792,17 +4804,17 @@ mod phase5_gate {
     //    Committed commit-truthfulness fallback, and the router() response-cap floor.
     // -------------------------------------------------------------------------------------------------
 
-    /// The exact `ErrorCode` -> HTTP status table (Design Decision D2), proven exhaustively over all 39
-    /// variants via a literal `[(ErrorCode, StatusCode); 39]` array (the same convention as
+    /// The exact `ErrorCode` -> HTTP status table (Design Decision D2), proven exhaustively over all 41
+    /// variants via a literal `[(ErrorCode, StatusCode); 41]` array (the same convention as
     /// `grax-query`'s `error_code_variants_are_exhaustive_and_stable`), PLUS the "different semantics
     /// must not collapse" property: codes with genuinely different meanings land on distinct statuses,
     /// so a parity test can never silently accept two equally-wrong mappings. The array order mirrors
     /// the `ErrorCode` enum declaration order.
-    /// The INDEPENDENT HTTP expectation helper (Slice 14a). Its `[(ErrorCode, StatusCode); 39]` table is
+    /// The INDEPENDENT HTTP expectation helper (Slice 14a). Its `[(ErrorCode, StatusCode); 41]` table is
     /// authored here directly and is NEVER derived from `grpc_code_for` (nor vice versa). The standalone
     /// `#[test]` wrapper below and the canonical `error_mapping` alias both invoke it.
     fn assert_http_error_mapping_independent() {
-        let table: [(ErrorCode, StatusCode); 39] = [
+        let table: [(ErrorCode, StatusCode); 41] = [
             (ErrorCode::SyntaxError, StatusCode::BAD_REQUEST),
             (ErrorCode::UnsupportedStatement, StatusCode::BAD_REQUEST),
             (ErrorCode::UnsupportedVersion, StatusCode::BAD_REQUEST),
@@ -4860,8 +4872,13 @@ mod phase5_gate {
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (ErrorCode::SchedulerStopped, StatusCode::CONFLICT),
+            (
+                ErrorCode::StorageUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (ErrorCode::NotPermitted, StatusCode::FORBIDDEN),
         ];
-        assert_eq!(table.len(), 39, "the mapping must cover exactly 39 codes");
+        assert_eq!(table.len(), 41, "the mapping must cover exactly 41 codes");
 
         for (code, expected) in table {
             assert_eq!(
@@ -4959,6 +4976,8 @@ mod phase5_gate {
             ErrorCode::InternalError => Code::Internal,
             ErrorCode::ResponseBufferOverflow => Code::ResourceExhausted,
             ErrorCode::SchedulerStopped => Code::FailedPrecondition,
+            ErrorCode::StorageUnavailable => Code::Unavailable,
+            ErrorCode::NotPermitted => Code::PermissionDenied,
         }
     }
 
@@ -4972,7 +4991,7 @@ mod phase5_gate {
         // The independently enumerated set of every variant (declaration order). Completeness is
         // enforced by `expected_grpc_code`'s wildcard-free match: a new variant that is missing here
         // would also fail to compile that match, so this list can never silently under-cover.
-        let all: [ErrorCode; 39] = [
+        let all: [ErrorCode; 41] = [
             ErrorCode::SyntaxError,
             ErrorCode::UnsupportedStatement,
             ErrorCode::UnsupportedVersion,
@@ -5012,11 +5031,13 @@ mod phase5_gate {
             ErrorCode::InternalError,
             ErrorCode::ResponseBufferOverflow,
             ErrorCode::SchedulerStopped,
+            ErrorCode::StorageUnavailable,
+            ErrorCode::NotPermitted,
         ];
         assert_eq!(
             all.len(),
-            39,
-            "the enumerated set must cover exactly 39 codes"
+            41,
+            "the enumerated set must cover exactly 41 codes"
         );
 
         for code in all {
@@ -5070,7 +5091,7 @@ mod phase5_gate {
         );
     }
 
-    /// All 39 core `ErrorCode` variants have the settled independent gRPC mapping, with the
+    /// All 41 core `ErrorCode` variants have the settled independent gRPC mapping, with the
     /// semantic distinctions preserved.
     #[test]
     fn grpc_error_mapping_is_exhaustive_and_distinguishes_semantics() {
@@ -5537,6 +5558,9 @@ mod phase5_gate {
                 ("scheduler_id", 7, Type::Uint64, None),
                 ("config_fingerprint", 8, Type::Uint64, None),
                 ("capabilities", 9, Type::Message, None),
+                ("storage_engine", 10, Type::String, None),
+                ("schema_version", 11, Type::Uint32, None),
+                ("build_version", 12, Type::String, None),
             ],
         );
         assert_field_type_name(
@@ -5668,6 +5692,8 @@ mod phase5_gate {
                 ("ERROR_CODE_INTERNAL_ERROR", 37),
                 ("ERROR_CODE_RESPONSE_BUFFER_OVERFLOW", 38),
                 ("ERROR_CODE_SCHEDULER_STOPPED", 39),
+                ("ERROR_CODE_STORAGE_UNAVAILABLE", 40),
+                ("ERROR_CODE_NOT_PERMITTED", 41),
             ],
         );
     }
@@ -8193,6 +8219,7 @@ mod phase5_gate {
             polls_after_envelope: polls_after_envelope.clone(),
         };
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .version(axum::http::Version::HTTP_2)
             .uri("/grax.v1.Grax/Run")
@@ -10774,6 +10801,7 @@ mod phase5_gate {
             body: Body,
         ) -> (StatusCode, String) {
             let request = HttpRequest::builder()
+                .header("host", "localhost")
                 .method(method)
                 .uri(uri)
                 .header(header::CONTENT_TYPE, "application/json")

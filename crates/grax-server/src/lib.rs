@@ -6,6 +6,7 @@
 
 mod admin;
 mod admission;
+mod backup;
 mod bootstrap;
 mod capabilities;
 mod config;
@@ -17,6 +18,7 @@ mod http;
 mod lifecycle;
 mod listener;
 mod listener_control;
+mod metrics;
 mod operator;
 mod panic_hook;
 mod query_registry;
@@ -79,6 +81,7 @@ pub use hosted::{
 // `runtime_bridge` modules: no coordinator,
 // internal result/failure/barrier-outcome type, listener spawn/join wrapper, or the listener-owning
 // `shutdown_and_join` bridge is exported here — only this crate-root vocabulary and entry point.
+pub use backup::BackupError;
 pub use lifecycle::{FailureCause, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome};
 pub use operator::{CompactionError, OperationAtShutdown, OperationKind, OperationOutcome};
 pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdownError};

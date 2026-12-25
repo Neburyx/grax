@@ -18,10 +18,11 @@ use grax_wire::{
 mod support;
 
 /// Every route: its pattern as the router has it, and a path that matches it.
-const ROUTES: [(&str, &str); 6] = [
+const ROUTES: [(&str, &str); 7] = [
     ("/query", "/query"),
     ("/query/cancel", "/query/cancel"),
     ("/health", "/health"),
+    ("/metrics", "/metrics"),
     ("/indexes", "/indexes"),
     ("/index-jobs/{id}", "/index-jobs/1"),
     ("/schema", "/schema"),
@@ -174,7 +175,7 @@ fn a_write_needs_the_json_content_type() {
         }
         assert_written(address, 0);
 
-        for line in [JSON, "content-type: Application/JSON ; charset=utf-8"] {
+        for line in [JSON, "Content-Type: Application/JSON ; charset=utf-8"] {
             let body = query("CREATE (:Written)", WireFramingPreference::Json);
             let answer = send(address, "POST", "/query", &[line], &body);
             assert_eq!(answer.status, 200, "{line}: {}", answer.body);

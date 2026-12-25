@@ -16,6 +16,7 @@ import test_write_runs as planted_runs
 import write_attempts as wa
 import write_bytes as wb
 import write_cells as wc
+import write_lists
 import write_records as wr
 import write_report as report
 from test_write_rows import BULK_CELL, FROZEN, SECOND, measured, planted
@@ -107,6 +108,26 @@ class Set:
         self.steps.pop(run.sha256, None)
         self.written.pop(run.sha256, None)
 
+    def lists(self, excluded=()):
+        """The hand-kept lists as they should be, with a decision on each excluded key."""
+        cases = {}
+        for at, attempt in self.attempts.items():
+            decision = None
+            if at in excluded:
+                cause = write_lists.CAUSES.get(attempt.state, ("machine lost",))[0]
+                seen = "none"
+                if attempt.state in (wa.FINISHED, wa.INCOMPLETE):
+                    seen = "4 times redb's rate, on both clocks"
+                decision = {"cause": cause, "evidence": "a log", "figures_seen": seen}
+            entry = {"id": attempt.id, "end_state": attempt.state, "decision": decision}
+            cases.setdefault((attempt.cell, attempt.engine), []).append(entry)
+        return {
+            f"{cell}.{engine}.json": json.dumps(
+                {"cell": cell, "engine": engine, "attempts": entries}
+            )
+            for (cell, engine), entries in cases.items()
+        }
+
     def inputs(self, excluded=(), **changes):
         evidence = report.write_runs.Evidence(
             tuple(self.records.values()),
@@ -115,10 +136,10 @@ class Set:
             "one",
             MACHINES,
             self.steps,
-            frozenset(self.attempts[key].id for key in excluded),
         )
         proof = {identity: True for identity in MACHINES.values()}
-        return dataclasses.replace(report.Inputs(evidence, proof, self.written), **changes)
+        inputs = report.Inputs(evidence, proof, self.written, lists=self.lists(excluded))
+        return dataclasses.replace(inputs, **changes)
 
 
 def cell_of(found, cell, warm=False):
@@ -430,6 +451,9 @@ class Command(unittest.TestCase):
         }
         (at / "records").mkdir()
         (at / "attempts").mkdir()
+        (at / "lists").mkdir()
+        for name, text in made.lists(plan.pop("excluding", ())).items():
+            (at / "lists" / name).write_text(text)
         (at / "plan.json").write_text(json.dumps({**stated, **plan}))
         for index, text in enumerate(made.texts.values()):
             (at / "records" / f"{index}.json").write_text(text)
@@ -466,7 +490,7 @@ class Command(unittest.TestCase):
             (at / "records" / "broken.json").write_text("{")
             text = self.run_in(at)[1]
             self.assertIn("refused: a record that cannot be read, and no attempt names it", text)
-            self.assertIn("record not read, broken.json, of no attempt: not JSON", text)
+            self.assertIn("record not read, broken.json, of no attempt by its hash: not JSON", text)
             self.assertIn("Bulk write throughput: no verdict", text)
 
     def test_an_unread_record_names_its_attempt_and_a_machine_without_a_file_is_named(self):

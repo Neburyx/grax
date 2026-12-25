@@ -121,7 +121,7 @@ def checked(evidence: Evidence):
     if len(by_id) != len(evidence.attempts):
         raise Refused("an attempt is given twice")
     released = set()
-    for key in evidence.excluded:
+    for key in sorted(evidence.excluded):
         attempt = by_id.get(key)
         if attempt is not None and attempt.state in wa.EXCUSABLE:
             continue
@@ -170,6 +170,12 @@ def checked(evidence: Evidence):
         raise Refused("a step of a record that is not given")
     if any(step.failure not in (None, *write_bytes.FAILURES) for step in evidence.steps.values()):
         raise Refused("an unknown end of a step")
+    # A store that filled the disk or ran out of memory in its step did so itself, however the
+    # attempt ended.
+    for key in sorted(evidence.excluded):
+        step = evidence.steps.get(by_id[key].record_sha256)
+        if step is not None and step.failure in write_bytes.STORE_FAILURES:
+            raise Refused(f"the step failed {step.failure}, so no decision can exclude {key}")
     for judged in (lambda run: run.commits, lambda run: run.driver_source):
         if len({judged(run) for run in runs.values()}) > 1:
             raise Refused("the runs are of different comparisons")

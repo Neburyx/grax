@@ -6,10 +6,8 @@ text, from one admitted set of records: those of counted attempts that finished.
 missing, refused or not yet settled is shown as a pass, as "not raised" or as a hypothesis outcome.
 The same input gives the same bytes. Each figure is of one run; nothing is averaged.
 
-The command takes a folder with `plan.json`, `records/` and `attempts/` and prints the report. It
-takes no exclusions: an attempt that needs a written decision leaves its cell without a verdict,
-and once such a run has been made again, two attempts count for it and the whole evidence is
-refused.
+The command takes a folder with `plan.json`, `records/`, `attempts/` and `lists/` and prints the
+report. An attempt is excluded only by a written decision in its case's list (`write_lists`).
 """
 
 from __future__ import annotations
@@ -28,6 +26,7 @@ import write_bytes
 import write_cells
 import write_flags
 import write_hypothesis as hyp
+import write_lists
 import write_records
 import write_rows
 import write_runs
@@ -67,6 +66,9 @@ class Inputs:
     unread: tuple = ()
     # Machines of the plan with no attempts file.
     no_file: tuple = ()
+    # `{file name: text}` of the cases' lists. Their decisions are the only exclusions: whatever
+    # `evidence.excluded` holds is replaced.
+    lists: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,8 @@ class Assessment:
     hypothesis_runs: tuple
     # The admitted runs, by record hash.
     admitted: tuple
+    # `{attempt id: write_lists.Decision}` of the excluded attempts.
+    decisions: dict
 
 
 def _sorted(evidence: write_runs.Evidence) -> write_runs.Evidence:
@@ -110,7 +114,7 @@ def _refused(evidence, filter_proof, why) -> Assessment:
     except Refused:
         flags = ()
     flags = tuple(replace(found, reasons=(why,)) for found in flags)
-    return Assessment(why, cells, flags, None, (why,), (), ())
+    return Assessment(why, cells, flags, None, (why,), (), (), {})
 
 
 def _stopped(evidence) -> dict:
@@ -205,13 +209,37 @@ def _hypothesis(evidence, admitted, written, cells, counted, stopped):
     return found.outcome, found.reasons, found.runs
 
 
+def _damaged_unnamed(attempts) -> list:
+    """The attempts whose damaged record no hash ties to a file."""
+    return sorted(
+        a.id for a in attempts if a.state == "record damaged" and a.record_sha256 is None
+    )
+
+
+def _records_kept(evidence, unread):
+    """Refuses evidence that lost the record of an excluded attempt, or that holds an unreadable
+    record which can be no attempt's."""
+    named = {a.record_sha256 for a in evidence.attempts}
+    # A damaged record with no hash may be any one of the files that no hash names.
+    stray = [name for name, sha256, _ in sorted(unread) if sha256 not in named]
+    spare = len(_damaged_unnamed(evidence.attempts))
+    if len(stray) > spare:
+        raise Refused(f"a record that cannot be read, and no attempt names it: {stray[spare]}")
+    # A counted attempt that names a record which is gone is not refused here: one with figures is
+    # refused by `write_runs.checked`, and any other shows as having no record, which withholds the
+    # hypothesis.
+    held = {run.sha256 for run in evidence.runs} | {sha256 for _, sha256, _ in unread}
+    for attempt in evidence.attempts:
+        if attempt.id in evidence.excluded and attempt.record_sha256 not in (None, *held):
+            raise Refused(f"the record of an excluded attempt is not kept: {attempt.id}")
+
+
 def assess(inputs: Inputs) -> Assessment:
     evidence = _sorted(inputs.evidence)
     try:
-        named = {a.record_sha256 for a in evidence.attempts}
-        for name, sha256, _ in sorted(inputs.unread):
-            if sha256 not in named:
-                raise Refused(f"a record that cannot be read, and no attempt names it: {name}")
+        decisions = write_lists.decisions(evidence.attempts, inputs.lists)
+        evidence = replace(evidence, excluded=frozenset(decisions))
+        _records_kept(evidence, inputs.unread)
         if set(inputs.tenths) - {run.sha256 for run in evidence.runs}:
             raise Refused("rates of the tenths for a record that is not given")
         given, counted = write_runs.checked(evidence)
@@ -242,7 +270,7 @@ def assess(inputs: Inputs) -> Assessment:
         )
     except Refused as refused:
         return _refused(evidence, inputs.filter_proof, str(refused))
-    return Assessment(None, cells, flags, outcome, reasons, judged, admitted)
+    return Assessment(None, cells, flags, outcome, reasons, judged, admitted, decisions)
 
 
 def _label(cell: write_cells.Cell, warm) -> str:
@@ -480,7 +508,7 @@ def _per_cell(found: Assessment, inputs, plan):
     notes = {run.sha256: "" for run in found.admitted}
     if found.refusal is None:
         for attempt in inputs.evidence.attempts:
-            why = "excluded" if attempt.id in inputs.evidence.excluded else attempt.state
+            why = "excluded" if attempt.id in found.decisions else attempt.state
             if why != wa.FINISHED and attempt.record_sha256 is not None:
                 notes[attempt.record_sha256] = f" (not admitted: {why})"
     shown = [run for run in inputs.evidence.runs if run.sha256 in notes]
@@ -494,25 +522,57 @@ def _per_cell(found: Assessment, inputs, plan):
                 yield from _run_figures(run, inputs, plan, notes[run.sha256])
 
 
-def _attempts(inputs):
+def _claimed(lists) -> set:
+    """The ids on which a list states a decision, from whatever can be read of refused evidence."""
+    claimed = set()
+    for text in lists.values():
+        try:
+            entries = json.loads(text)["attempts"]
+            claimed |= {entry["id"] for entry in entries if entry["decision"] is not None}
+        except (ValueError, TypeError, KeyError, RecursionError):
+            continue
+    return claimed
+
+
+def _attempts(found: Assessment, inputs):
     evidence = _sorted(inputs.evidence)
     yield f"attempts: {len(evidence.attempts)}; admitted only if finished and not excluded"
+    damaged = _damaged_unnamed(evidence.attempts)
+    named = {a.record_sha256 for a in evidence.attempts}
+    stray = ", ".join(sorted(name for name, sha256, _ in inputs.unread if sha256 not in named))
+    claimed = _claimed(inputs.lists) if found.refusal else set()
     for attempt in evidence.attempts:
-        excluded = attempt.id in evidence.excluded
-        if attempt.state == wa.FINISHED and not excluded:
+        decision = found.decisions.get(attempt.id)
+        excluded = decision is not None
+        if attempt.state == wa.FINISHED and not excluded and attempt.id not in claimed:
             continue
+        record = attempt.record_sha256 or "none"
+        if attempt.id in damaged:
+            candidates = f"may be among: {stray}" if stray else "no unread file can be it"
+            record = f"damaged, with no hash ({candidates})"
         yield (
             f"- {attempt.id}: {attempt.cell}, {attempt.engine}, {attempt.machine}, run "
             f"{attempt.repetition}, ended {attempt.state}{', excluded' if excluded else ''}; "
-            f"record {attempt.record_sha256 or 'none'}"
+            f"record {record}"
         )
+        if attempt.id in claimed:
+            yield "  - a list states a decision, which refused evidence does not apply"
+        if excluded:
+            # Quoted, so that a text of several lines stays on its own line.
+            yield "  - decision: " + "; ".join(
+                f"{name.replace('_', ' ')} {json.dumps(getattr(decision, name))}"
+                for name in write_lists.DECISION
+            )
 
 
 def _evidence(found: Assessment, inputs):
     yield f"refused: {found.refusal}" if found.refusal else "accepted"
     for name, sha256, why in sorted(inputs.unread):
         of = sorted(a.id for a in inputs.evidence.attempts if a.record_sha256 == sha256)
-        attempt = f"of the attempt {', '.join(of)}" if of else "of no attempt"
+        attempt = f"of the attempt {', '.join(of)}" if of else "of no attempt by its hash"
+        damaged = _damaged_unnamed(inputs.evidence.attempts)
+        if not of and damaged:
+            attempt += f", perhaps of one that ended record damaged: {', '.join(damaged)}"
         yield f"- record not read, {name}, {attempt}: {why}"
     yield from (f"- no attempts file of the machine {name}" for name in inputs.no_file)
 
@@ -529,7 +589,7 @@ def render(inputs: Inputs) -> str:
         ("Flush and compaction against the rest", _other_bytes(found)),
         ("Edges per second against base size", _by_base(found, plan)),
         ("Figures of each cell", _per_cell(found, inputs, plan)),
-        ("Attempts that did not finish or are excluded", _attempts(inputs)),
+        ("Attempts that did not finish or are excluded", _attempts(found, inputs)),
     ]
     lines = ["# Paired write benchmark"]
     for title, body in sections:
@@ -562,6 +622,10 @@ def load(folder: Path, frozen_profile: str) -> Inputs:
         # The first line of each file, which was just read, names its machine.
         filed = {json.loads(text.splitlines()[0])["machine"] for text in files}
         no_file = tuple(sorted(set(plan["machines"]) - filed))
+        listed = folder / "lists"
+        lists = {}
+        if listed.is_dir():
+            lists = {path.name: path.read_text() for path in sorted(listed.iterdir())}
         runs, unread = [], []
         for path in sorted((folder / "records").iterdir()):
             data = path.read_bytes()
@@ -580,6 +644,7 @@ def load(folder: Path, frozen_profile: str) -> Inputs:
         tenths=plan.get("tenths", {}),
         unread=tuple(unread),
         no_file=no_file,
+        lists=lists,
     )
 
 

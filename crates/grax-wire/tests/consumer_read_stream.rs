@@ -2,6 +2,7 @@
 //! One logical case table runs on both encodings, each against one explicit expectation, so the
 //! two encodings are held to the same grammar.
 
+use grax_wire::WIRE_VERSION;
 use std::collections::BTreeMap;
 
 use grax_core::{DatabaseId, EdgeId, NodeId};
@@ -52,7 +53,7 @@ fn ndjson(steps: &[Step]) -> Vec<WireNdjsonRecord> {
 
 fn batch(body: Frame) -> proto::RowBatch {
     proto::RowBatch {
-        format_version: 2,
+        format_version: WIRE_VERSION.0,
         handle: None,
         body: Some(body),
     }
@@ -93,7 +94,7 @@ fn columns(names: &[&str]) -> Vec<String> {
 }
 
 fn header(names: &[&str]) -> Step {
-    Step::Header(2, columns(names))
+    Step::Header(WIRE_VERSION.0, columns(names))
 }
 
 fn row(values: Vec<WireCell>) -> Step {
@@ -312,12 +313,18 @@ fn cases() -> Vec<(String, Vec<Step>, Expected)> {
         ),
         (
             "unsupported header version once the header is legal".to_owned(),
-            vec![Step::Header(3, columns(&["n"])), terminal(clean(0))],
+            vec![
+                Step::Header(WIRE_VERSION.0 + 1, columns(&["n"])),
+                terminal(clean(0)),
+            ],
             Err(ConsumerError::UnsupportedVersion),
         ),
         (
             "unsupported header version in a duplicate position".to_owned(),
-            vec![header(&["n"]), Step::Header(3, columns(&["n"]))],
+            vec![
+                header(&["n"]),
+                Step::Header(WIRE_VERSION.0 + 1, columns(&["n"])),
+            ],
             violation(DuplicateHeader),
         ),
         (
@@ -334,7 +341,7 @@ fn cases() -> Vec<(String, Vec<Step>, Expected)> {
             vec![
                 header(&["n"]),
                 Step::Terminal(WireTerminalEnvelope {
-                    format_version: WireVersion(3),
+                    format_version: WireVersion(WIRE_VERSION.0 + 1),
                     ..envelope(clean(0), None, None)
                 }),
             ],
@@ -431,7 +438,7 @@ fn ndjson_rows_get_the_json_cell_checks() {
     let read = |cells: Vec<WireCell>, width: usize| {
         let names: Vec<String> = (0..width).map(|i| format!("c{i}")).collect();
         consume_json_ndjson_read(ndjson(&[
-            Step::Header(2, names),
+            Step::Header(WIRE_VERSION.0, names),
             row(cells),
             terminal(clean(1)),
         ]))
@@ -510,7 +517,7 @@ fn clean_frame(rows_returned: u64) -> proto::RowBatch {
 
 fn bodyless() -> proto::RowBatch {
     proto::RowBatch {
-        format_version: 2,
+        format_version: WIRE_VERSION.0,
         handle: None,
         body: None,
     }
@@ -533,7 +540,7 @@ fn bodyless_frames_are_rejected_first() {
         vec![header_frame(), one(), bodyless()],
         vec![header_frame(), one(), clean_frame(1), bodyless()],
         vec![proto::RowBatch {
-            format_version: 3,
+            format_version: WIRE_VERSION.0 + 1,
             handle: bad_handle(),
             body: None,
         }],
@@ -555,7 +562,7 @@ fn proto_frame_checks_run_version_then_handle_then_content() {
     let unsupported = Err(ConsumerError::UnsupportedVersion);
     let bad = Err(ConsumerError::InvalidPayload(WireError::InvalidQueryHandle));
     // The version, on every position.
-    for version in [0, 1, 3, u32::MAX] {
+    for version in [0, 1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         assert_eq!(
             consume_proto_run(&[with(header_frame(), version, None), one(), clean_frame(1)]),
             unsupported
@@ -581,15 +588,23 @@ fn proto_frame_checks_run_version_then_handle_then_content() {
     }
     // A non-canonical outer handle, on every position.
     assert_eq!(
-        consume_proto_run(&[with(header_frame(), 2, bad_handle())]),
+        consume_proto_run(&[with(header_frame(), WIRE_VERSION.0, bad_handle())]),
         bad
     );
     assert_eq!(
-        consume_proto_run(&[header_frame(), with(one(), 2, bad_handle()), clean_frame(1)]),
+        consume_proto_run(&[
+            header_frame(),
+            with(one(), WIRE_VERSION.0, bad_handle()),
+            clean_frame(1)
+        ]),
         bad
     );
     assert_eq!(
-        consume_proto_run(&[header_frame(), one(), with(clean_frame(1), 2, bad_handle())]),
+        consume_proto_run(&[
+            header_frame(),
+            one(),
+            with(clean_frame(1), WIRE_VERSION.0, bad_handle())
+        ]),
         bad
     );
     // The handle outranks content: a bad cell and a malformed embedded terminal.
@@ -599,12 +614,15 @@ fn proto_frame_checks_run_version_then_handle_then_content() {
         }],
     }));
     assert_eq!(
-        consume_proto_run(&[header_frame(), with(bad_cell, 2, bad_handle())]),
+        consume_proto_run(&[header_frame(), with(bad_cell, WIRE_VERSION.0, bad_handle())]),
         bad
     );
     let bodyless_terminal = batch(Frame::Terminal(proto::TerminalEnvelope::default()));
     assert_eq!(
-        consume_proto_run(&[header_frame(), with(bodyless_terminal, 2, bad_handle())]),
+        consume_proto_run(&[
+            header_frame(),
+            with(bodyless_terminal, WIRE_VERSION.0, bad_handle())
+        ]),
         bad
     );
     // A canonical outer handle passes on every frame and is never the reported handle.
@@ -614,9 +632,9 @@ fn proto_frame_checks_run_version_then_handle_then_content() {
     let terminal = proto::wire_terminal_envelope_to_proto(&envelope(clean(1), None, None));
     assert_eq!(
         consume_proto_run(&[
-            with(header_frame(), 2, other.clone()),
-            with(one(), 2, other.clone()),
-            with(batch(Frame::Terminal(terminal)), 2, other),
+            with(header_frame(), WIRE_VERSION.0, other.clone()),
+            with(one(), WIRE_VERSION.0, other.clone()),
+            with(batch(Frame::Terminal(terminal)), WIRE_VERSION.0, other),
         ]),
         rows_outcome(&["n"], vec![vec![WireCell::Int(1)]], None, None, None)
     );
@@ -685,7 +703,7 @@ fn malformed_embedded_terminal_maps_as_consume_proto_terminal() {
             ..base.clone()
         },
         proto::TerminalEnvelope {
-            format_version: 3,
+            format_version: WIRE_VERSION.0 + 1,
             ..base.clone()
         },
         proto::TerminalEnvelope {
@@ -729,10 +747,10 @@ fn malformed_embedded_terminal_maps_as_consume_proto_terminal() {
         );
     }
     // Including the version fault, which is ConsumerError::UnsupportedVersion on both.
-    let mut v3 = proto::wire_terminal_envelope_to_proto(&envelope(clean(0), None, None));
-    v3.format_version = 3;
+    let mut next = proto::wire_terminal_envelope_to_proto(&envelope(clean(0), None, None));
+    next.format_version = WIRE_VERSION.0 + 1;
     assert_eq!(
-        consume_proto_run(&[header_frame(), batch(Frame::Terminal(v3))]),
+        consume_proto_run(&[header_frame(), batch(Frame::Terminal(next))]),
         Err(ConsumerError::UnsupportedVersion)
     );
 }
@@ -797,7 +815,7 @@ fn grpc_built_streams_fold_as_the_consumers_expect() {
             .collect(),
     }));
     let complete = batch(Frame::Terminal(proto::TerminalEnvelope {
-        format_version: 2,
+        format_version: WIRE_VERSION.0,
         handle: Some(proto::wire_query_handle_to_proto(&query_handle)),
         effective_deadline: deadline()
             .as_ref()

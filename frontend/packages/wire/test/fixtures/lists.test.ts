@@ -56,7 +56,7 @@ describe('closed lists', () => {
     for (const [, name = '', message] of found) {
       const code = snake(name).toUpperCase();
       const body = { kind: 'error', code, message };
-      expect(decodeTerminal(JSON.stringify({ format_version: 2, body })).body).toEqual(body);
+      expect(decodeTerminal(JSON.stringify({ format_version: 3, body })).body).toEqual(body);
     }
   });
 
@@ -89,7 +89,7 @@ describe('capability bounds', () => {
     metadata: { reserved },
   });
   const decode = (...entries: Entry[]) =>
-    decodeCapabilities(JSON.stringify({ format_version: 2, entries }));
+    decodeCapabilities(JSON.stringify({ format_version: 3, entries }));
   const holds = (limit: number, built: (size: number) => Entry[]) => {
     expect(() => decode(...built(limit))).not.toThrow();
     expect(() => decode(...built(limit + 1))).toThrow(new WireError('invalid-metadata'));

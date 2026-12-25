@@ -32,7 +32,7 @@ const QUERY_HANDLE_METADATA: &[(&str, &str)] = &[
     ("server_validation", "canonical-form-only"),
 ];
 const STREAMING_TERMINAL_METADATA: &[(&str, &str)] = &[("grammar", "header-rows-terminal")];
-const WIRE_FORMAT_METADATA: &[(&str, &str)] = &[("version", "2")];
+const WIRE_FORMAT_METADATA: &[(&str, &str)] = &[("version", "3")];
 
 const PRODUCTION_CAPABILITY_FACTS: &[CapabilityFact<'static>] = &[
     CapabilityFact {
@@ -567,7 +567,7 @@ mod tests {
                         .reserved()
                         .get("version")
                         .map(String::as_str),
-                    Some("2")
+                    Some("3")
                 );
                 assert_eq!(
                     by_id("cap.v2.query_handle")

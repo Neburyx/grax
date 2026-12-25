@@ -1,6 +1,7 @@
 //! Criterion 2b: `decode_cancel_request` (spec :237-252), control metadata bounds, and the
 //! acknowledgement.
 
+use grax_wire::WIRE_VERSION;
 use std::collections::BTreeMap;
 
 use grax_core::ErrorCode;
@@ -12,7 +13,7 @@ use grax_wire::{
 
 /// spec :242.
 const SPEC_CANCEL: &str =
-    r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}"#;
+    r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}"#;
 
 const HANDLE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
 
@@ -59,7 +60,7 @@ fn metadata(map: BTreeMap<String, String>) -> WireControlMetadata {
 fn cancel_version_is_checked_first() {
     let handle = quoted(HANDLE);
     let over_bound = reserved_json(&entries(MAX_CAPABILITY_METADATA_ENTRIES + 1));
-    for version in [1, 3, u32::MAX] {
+    for version in [1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         let bodies = [
             cancel(version, Some(r#""bad""#), None),
             cancel(version, None, None),
@@ -81,15 +82,15 @@ fn cancel_version_is_checked_first() {
         r#"{not valid json"#,
         r#"{"handle":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
         r#"[2]"#,
-        r#"{"format_version":"2","handle":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
-        r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA"} trailing"#,
+        r#"{"format_version":"3","handle":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
+        r#"{"format_version":4,"handle":"AAAAAAAAAAAAAAAAAAAAAA"} trailing"#,
         "",
     ];
     for body in codec_bodies {
         assert!(matches!(decode(body), Err(WireError::Codec(_))), "{body}");
     }
     assert!(matches!(
-        decode_cancel_request(b"{\"format_version\":2,\"handle\":\"\xff\"}"),
+        decode_cancel_request(b"{\"format_version\":3,\"handle\":\"\xff\"}"),
         Err(WireError::Codec(_))
     ));
 }
@@ -112,7 +113,7 @@ fn cancel_handle_is_canonical() {
         Some(&plus),
     ];
     for handle in cases {
-        let result = decode(&cancel(2, handle, None));
+        let result = decode(&cancel(WIRE_VERSION.0, handle, None));
         assert_eq!(result, Err(WireError::InvalidQueryHandle), "{handle:?}");
         assert_eq!(
             WireError::InvalidQueryHandle.code(),
@@ -121,7 +122,11 @@ fn cancel_handle_is_canonical() {
     }
     // The handle is checked before the control member.
     assert_eq!(
-        decode(&cancel(2, Some("null"), Some(&reserved(r#""k":1"#)))),
+        decode(&cancel(
+            WIRE_VERSION.0,
+            Some("null"),
+            Some(&reserved(r#""k":1"#))
+        )),
         Err(WireError::InvalidQueryHandle)
     );
 }
@@ -141,7 +146,7 @@ fn cancel_request_round_trips_byte_exact() {
     assert_eq!(to_json(&expected).as_deref(), Ok(SPEC_CANCEL));
 
     // Absent `control` is the default, on the strict and the lax path.
-    let without = cancel(2, Some(&quoted(HANDLE)), None);
+    let without = cancel(WIRE_VERSION.0, Some(&quoted(HANDLE)), None);
     assert_eq!(decode(&without), Ok(expected.clone()));
     assert_eq!(from_json::<WireCancelRequest>(&without), Ok(expected));
 
@@ -153,13 +158,13 @@ fn cancel_request_round_trips_byte_exact() {
             ("sentinel".to_owned(), "S3A_B".to_owned()),
         ])),
     };
-    let json = r#"{"format_version":2,"handle":"_____________________w","control":{"reserved":{"a":"1","sentinel":"S3A_B"}}}"#;
+    let json = r#"{"format_version":3,"handle":"_____________________w","control":{"reserved":{"a":"1","sentinel":"S3A_B"}}}"#;
     assert_eq!(to_json(&populated).as_deref(), Ok(json));
     assert_eq!(decode(json), Ok(populated.clone()));
     assert_eq!(from_json::<WireCancelRequest>(json), Ok(populated));
 
     // Members decode in any order and with whitespace.
-    let reordered = r#" { "control" : { "reserved" : { } } , "handle" : "AAAAAAAAAAAAAAAAAAAAAA" , "format_version" : 2 } "#;
+    let reordered = r#" { "control" : { "reserved" : { } } , "handle" : "AAAAAAAAAAAAAAAAAAAAAA" , "format_version" : 3 } "#;
     assert_eq!(
         decode(reordered).map(|r| r.handle),
         Ok(WireQueryHandle::from_bytes([0; 16]))
@@ -182,7 +187,8 @@ fn cancel_request_round_trips_byte_exact() {
 #[test]
 fn control_bounds_on_new_and_decode() {
     let handle = quoted(HANDLE);
-    let decode_control = |control: &str| decode(&cancel(2, Some(&handle), Some(control)));
+    let decode_control =
+        |control: &str| decode(&cancel(WIRE_VERSION.0, Some(&handle), Some(control)));
     let key = |len: usize| "k".repeat(len);
     let value = |len: usize| "v".repeat(len);
     let at_limit = [
@@ -256,7 +262,7 @@ fn control_bounds_on_new_and_decode() {
 #[test]
 fn control_shape_faults() {
     let handle = quoted(HANDLE);
-    let strict = |control: &str| decode(&cancel(2, Some(&handle), Some(control)));
+    let strict = |control: &str| decode(&cancel(WIRE_VERSION.0, Some(&handle), Some(control)));
     let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
 
     let duplicates = [
@@ -326,11 +332,11 @@ fn control_shape_faults() {
     }
 
     // Unknown top-level members are refused after the handle and control are checked.
-    let extra = format!(r#"{{"format_version":2,"handle":{handle},"{sentinel}":1}}"#);
+    let extra = format!(r#"{{"format_version":3,"handle":{handle},"{sentinel}":1}}"#);
     let error = decode(&extra).expect_err("unknown member");
     assert!(matches!(&error, WireError::Codec(m) if !m.contains(sentinel)));
     let extra_bad_control = format!(
-        r#"{{"format_version":2,"handle":{handle},"control":{},"extra":1}}"#,
+        r#"{{"format_version":3,"handle":{handle},"control":{},"extra":1}}"#,
         reserved(r#""k":1"#)
     );
     assert_eq!(decode(&extra_bad_control), Err(WireError::InvalidMetadata));
@@ -342,7 +348,7 @@ fn cancel_ack_is_stamped_and_byte_exact() {
         format_version: WireVersion::CURRENT,
     };
     // http.rs:2584
-    let json = r#"{"format_version":2}"#;
+    let json = r#"{"format_version":3}"#;
     assert_eq!(to_json(&ack).as_deref(), Ok(json));
     assert_eq!(from_json::<WireCancelResponse>(json), Ok(ack));
     for held in [WireVersion(1), WireVersion(u32::MAX)] {

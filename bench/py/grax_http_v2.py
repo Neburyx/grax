@@ -24,7 +24,7 @@ def read(connection, statement, params=None, requested_deadline_ms=None):
         "params": {} if params is None else params,
         "mode": "read",
         "framing": "json",
-        "format_version": 2,
+        "format_version": 3,
     })
     connection.request(
         "POST",
@@ -41,7 +41,7 @@ def read(connection, statement, params=None, requested_deadline_ms=None):
     if not isinstance(document, dict) or set(document) != {
             "format_version", "handle", "effective_deadline", "body"}:
         raise RuntimeError("malformed Grax success envelope")
-    if document["format_version"] != 2 or document["handle"] != query_handle:
+    if document["format_version"] != 3 or document["handle"] != query_handle:
         raise RuntimeError("mismatched Grax success identity")
 
     deadline = document["effective_deadline"]

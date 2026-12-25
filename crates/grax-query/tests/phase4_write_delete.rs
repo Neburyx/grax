@@ -726,11 +726,51 @@ fn a_key_taking_from_a_hidden_variable_is_refused_before_the_write() {
                 ),
             );
             assert!(
-                matches!(res, Err(ExecError::Unsupported(_))),
+                matches!(&res, Err(ExecError::HiddenSortName(name)) if name == "a"),
                 "{key}: {res:?}"
             );
         }
         assert_eq!(int_rows(&run(db, "MATCH (n:P) RETURN n.k")).len(), 4);
+    });
+}
+
+#[test]
+fn a_key_taking_from_a_hidden_variable_is_refused_without_an_aggregate_too() {
+    with_two_pairs("order-hidden-plain", |db| {
+        let pairs = "MATCH (a:P)-[:R]->(b:P)";
+        for distinct in ["", "DISTINCT "] {
+            for key in ["a.k + 1", "a.w", "[a.k]", "a.k IS NULL", "a:P"] {
+                for tail in [
+                    format!("RETURN {distinct}a.k AS a ORDER BY {key}"),
+                    format!(
+                        "WITH {distinct}a.k AS a ORDER BY {key} LIMIT 1 CREATE (:P {{k: a + 100}})"
+                    ),
+                ] {
+                    let res = run_write_res(db, &format!("{pairs} {tail}"));
+                    assert!(
+                        matches!(&res, Err(ExecError::HiddenSortName(name)) if name == "a"),
+                        "{tail}: {res:?}"
+                    );
+                }
+            }
+        }
+        // Written as an item, but `a` now means the old `b`, so `b.k` would read the new `b`.
+        let res = run_write_res(
+            db,
+            &format!(
+                "{pairs} WITH b AS a, a.k AS b, b.k + a.k AS s ORDER BY b.k + a.k LIMIT 1 \
+                 CREATE (:P {{k: s}})"
+            ),
+        );
+        assert!(
+            matches!(&res, Err(ExecError::HiddenSortName(name)) if name == "b"),
+            "{res:?}"
+        );
+        assert_eq!(int_rows(&run(db, "MATCH (n:P) RETURN n.k")).len(), 4);
+
+        // The new value itself may be sorted on.
+        let rs = run(db, &format!("{pairs} RETURN a.k AS a ORDER BY 0 - a"));
+        assert_eq!(int_rows(&rs), vec![vec![2], vec![1]]);
     });
 }
 

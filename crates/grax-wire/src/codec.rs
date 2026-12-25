@@ -217,7 +217,7 @@ pub(crate) fn check_version(text: &str) -> Result<(), WireError> {
     }
 }
 
-fn utf8(bytes: &[u8]) -> Result<&str, WireError> {
+pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, WireError> {
     std::str::from_utf8(bytes).map_err(|_| WireError::Codec("body is not UTF-8".to_owned()))
 }
 
@@ -771,7 +771,7 @@ fn canonical_u64_decimal(text: &str) -> bool {
         && text.parse::<u64>().is_ok()
 }
 
-fn object_level<'a>(
+pub(crate) fn object_level<'a>(
     text: &'a str,
     message: &str,
 ) -> Result<BTreeMap<String, &'a RawValue>, WireError> {
@@ -802,7 +802,7 @@ fn handle_member(
 }
 
 /// Unknown members are refused with fixed text that never names the member.
-fn only_members(
+pub(crate) fn only_members(
     members: &BTreeMap<String, &RawValue>,
     known: &[&str],
     message: &str,
@@ -814,7 +814,7 @@ fn only_members(
     }
 }
 
-fn member<'a>(
+pub(crate) fn member<'a>(
     members: &BTreeMap<String, &'a RawValue>,
     name: &str,
 ) -> Result<&'a RawValue, WireError> {
@@ -859,7 +859,10 @@ fn u32_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<u32, 
 }
 
 /// Fixed text: serde's integer error would echo the number.
-fn u64_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<u64, WireError> {
+pub(crate) fn u64_member(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<u64, WireError> {
     serde_json::from_str(member(members, name)?.get())
         .map_err(|_| WireError::Codec(format!("member `{name}` must be a u64")))
 }
@@ -879,7 +882,10 @@ fn optional_string(
     }
 }
 
-fn string_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<String, WireError> {
+pub(crate) fn string_member(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<String, WireError> {
     match parse_level(member(members, name)?.get())? {
         RawJson::Str(s) => Ok(s),
         _ => Err(not_a_string(name)),
@@ -887,7 +893,7 @@ fn string_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<St
 }
 
 /// A unit-variant enum spelled as a JSON string; serde's `{"variant":null}` map form is refused.
-fn enum_member<T: DeserializeOwned>(
+pub(crate) fn enum_member<T: DeserializeOwned>(
     members: &BTreeMap<String, &RawValue>,
     name: &str,
 ) -> Result<T, WireError> {

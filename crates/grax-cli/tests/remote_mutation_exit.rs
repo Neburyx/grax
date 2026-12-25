@@ -291,3 +291,40 @@ fn dash_c_reports_status_2_for_a_mutation_whose_response_declares_an_over_cap_le
          problem, stderr {stderr:?}"
     );
 }
+
+/// A server that accepts and never answers ends an administration command after the response bound.
+#[test]
+fn command_mode_administration_command_ends_when_the_server_never_answers() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let url = format!(
+        "http://{}",
+        listener.local_addr().expect("loopback address")
+    );
+    std::thread::spawn(move || {
+        let held: Vec<_> = listener.incoming().collect();
+        drop(held);
+    });
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_grax"))
+        .args(["connect", &url, "-c", ":schema"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn the grax binary");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.try_wait().expect("poll the grax binary").is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("`:schema` against a silent server did not end");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let output = child.wait_with_output().expect("collect the output");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("error: :schema failed: no complete answer from {url} within 30 s; nothing was changed\n")
+    );
+}

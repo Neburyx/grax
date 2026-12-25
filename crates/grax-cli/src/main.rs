@@ -49,6 +49,17 @@ impl OutputSink for ProcessOutput {
 }
 
 fn main() -> ExitCode {
+    // The main thread's own stack differs by platform, and this one parses and runs statements.
+    std::thread::Builder::new()
+        .name("grax-main".to_owned())
+        .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
+        .spawn(run)
+        .expect("spawn the main thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn run() -> ExitCode {
     // Phase 6 Slice 7, sub-slice 7a, Story 1a: the single real-stdio acquisition in this crate's
     // production code. Everything below writes through this borrow, never through a macro or a
     // locally constructed handle, so 7b can drive the same paths with captured buffers instead.

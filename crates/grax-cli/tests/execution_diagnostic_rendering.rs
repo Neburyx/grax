@@ -74,10 +74,11 @@ fn renders_all_direct_parse_error_variants_with_locations() {
     let error = grax::Error::Parse(ParseError::NestingTooDeep {
         span: Span::new(0, 3),
         limit: 64,
+        bound: "levels of nested expression",
     });
     assert_eq!(
         render_execution_diagnostic(&error, "abc"),
-        "error: statement failed: expression nesting exceeds the 64 depth limit at 0..3\nabc\n^^^"
+        "error: statement failed: more than 64 levels of nested expression at 0..3\nabc\n^^^"
     );
 
     let error = grax::Error::Parse(ParseError::UnsupportedClause {

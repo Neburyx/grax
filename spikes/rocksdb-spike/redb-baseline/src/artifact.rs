@@ -446,8 +446,8 @@ fn validate_output_dir(path: &Path) -> Result<(), String> {
     let canonical = path
         .canonicalize()
         .map_err(|error| format!("artifact directory cannot be canonicalized: {error}"))?;
-    if !canonical.starts_with("/ins") {
-        return Err("artifact output must be on /ins".into());
+    if !canonical.starts_with("/bench") {
+        return Err("artifact output must be on /bench".into());
     }
     if canonical != path {
         return Err("artifact output path must not contain filesystem aliases".into());

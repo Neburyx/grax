@@ -677,6 +677,7 @@ mod tests {
     async fn an_http2_connection_is_kept_while_its_client_takes_what_is_queued() {
         const LIMIT: Duration = Duration::from_millis(200);
         let (mut server, _client) = connection(LIMIT).await;
+        tokio::time::pause();
         let call = Arc::new(server.connection.call());
         let pieces: Vec<Piece> = (0..4)
             .map(|_| Piece {
@@ -702,6 +703,7 @@ mod tests {
     async fn a_stop_gives_a_waiting_http2_call_the_whole_stopping_limit() {
         const LIMIT: Duration = Duration::from_millis(200);
         let (server, _client) = connection(LIMIT * 100).await;
+        tokio::time::pause();
         let mut server = server.closing_on(Box::pin(std::future::ready(())), LIMIT);
         let call = server.connection.call();
         call.turn().set_serving(false);

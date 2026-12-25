@@ -5,10 +5,12 @@ comes with an interactive REPL (`grax`, from `grax-cli`), and uses a Cypher-styl
 It is a server, not an embeddable database.
 
 The storage engine is RocksDB, behind a backend-neutral boundary, and a database is a directory. A
-commit returns only after it has been synced to disk ([`spec/durability.md`](spec/durability.md)).
+commit returns only after it has been synced to disk ([`spec/durability.md`](spec/durability.md));
+on macOS that sync does not flush the drive's own cache.
 
 `main` is a pre-release line. Grax is not yet production-qualified. A closed database can be copied on Apple,
 Linux and Android platforms, and an open one can be backed up (`Database::backup`); writers wait while the checkpoint is made and inspected, and resume before publication.
+These are library calls: the `grax-server` binary has no request for either.
 
 ## Key properties
 
@@ -40,6 +42,7 @@ Linux and Android platforms, and an open one can be backed up (`Database::backup
 | [`crates/grax-cli`](crates/grax-cli) | The `grax` REPL binary |
 | [`crates/grax-testkit`](crates/grax-testkit) | Dev-only oracle model, generators, fakes, vector loader |
 | [`crates/fence-windows`](crates/fence-windows) | Windows file-fence shim (placeholder stub) |
+| [`frontend/`](frontend) | Browser console (in development) |
 | [`xtask`](xtask) | Workspace automation: gates, feature policy, wire contract, coverage |
 | [`bench/`](bench) | `graxbench` crate and Grax vs Neo4j harness |
 | [`spec/`](spec) | Normative specs |
@@ -75,8 +78,10 @@ header, and over HTTP a method other than `GET` or `HEAD` needs `Content-Type: a
 ([request headers](spec/wire-format.md#request-headers)). So give a client an address or
 `localhost`: a server reached by a name (a container's or machine's host name,
 `host.docker.internal`) must be called by its IP address or through `localhost`. The server's log
-names the rule that refused a request. There is no authentication or TLS yet: any program that can
-connect can read and change all the data. This applies to both the example server and the
+names the rule that refused a request.
+
+Warning: there is no authentication or TLS yet: any program that can connect can read and change all
+the data. Do not keep data in it that you cannot lose. This applies to both the example server and the
 `grax-server` binary.
 
 In a second terminal, connect with the REPL
@@ -97,6 +102,17 @@ Type `:help` in the REPL for its meta-commands. Both modes support, for example,
 `:profile <query>`, `:schema`, `:indexes` and `:quit`. `:begin`, `:commit` and `:rollback` work only
 in a local session, started with `grax open <path>` or entered with `:open <path>`; a REPL connected to a server rejects them.
 
+In a session, a statement ends with `;`. `:source <file>` runs statements from a file, nested at most
+16 deep. The history of lines is kept only when `GRAX_HISTORY_FILE` names a file. `connect` takes
+`http://` URLs only. From a server the REPL reads an answer of at most 1 MiB; a larger one is an
+error, and for a write the outcome is then unknown.
+
+A run that is not interactive (`-c` or piped input) exits with `0` for success, `1` for a failure, `2`
+when the outcome of a write is unknown and `3` when a write was committed but its result could not be
+shown; a script must not repeat that write. A script (`-c`, piped input or `:source`) stops at an
+unknown command, at a command that is not on its own line, and at a `:begin`, `:commit` or `:rollback`
+that cannot be carried out. A line typed in a terminal keeps its error and the session goes on.
+
 `grax open <path>` opens an existing database directory directly. It cannot open a database that a
 running server holds, so stop the server first.
 
@@ -108,8 +124,9 @@ bash scripts/grax-query.sh 'MATCH (p:Person) RETURN p.name AS name, p.age AS age
 bash scripts/grax-query.sh --health
 ```
 
-The example server has no authentication or TLS; see Quick start above for what it requires. gRPC is
-provided by the `grax-server` library (`serve_grpc`); the example does not serve it.
+The example server has no authentication or TLS; see Quick start above for what it requires. The
+`grax-server` binary serves HTTP on `127.0.0.1:7474` and gRPC on `127.0.0.1:7475` by default; the
+example serves HTTP only.
 
 ## Query language
 
@@ -118,13 +135,17 @@ Defined in [`spec/query-language.md`](spec/query-language.md). Supported, per th
 | Area | Supported |
 |---|---|
 | Reading | `MATCH` with `WHERE` (5.2). The parser accepts comma-separated patterns. The binder requires connected patterns and rejects general disjoint ones. It admits specific correlated and uncorrelated cases, for example two independently matched nodes that a following `CREATE` connects with a relationship |
-| Generators | `UNWIND ... AS`, only as the first clause or directly after `WITH` (5.3) |
+| Generators | `UNWIND $list AS x`, or `UNWIND r.key AS x` where `r` comes from an earlier `UNWIND`; only as the first clause or directly after `WITH` (5.3) |
 | Projection | `WITH` and `RETURN` with `DISTINCT`, `AS`, `ORDER BY`, `SKIP`, `LIMIT` (5.4) |
 | Writing | `CREATE`, `SET` (property, labels, `=` and `+=` maps), `REMOVE`, `DELETE`, `DETACH DELETE` (5.5) |
 | Indexes | `CREATE INDEX ON :Label(property)` and `DROP INDEX ON :Label(property)` (5.7) |
 | Plans | `EXPLAIN` and `PROFILE` prefixes (5.1) |
 | Expressions | Boolean, comparison, arithmetic, `IS [NOT] NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, lists, parameters (`$name`), function calls (3) |
-| Not supported | `MERGE`, `CALL`, `OPTIONAL MATCH` (rejected as unsupported, 6.1.1); comments; backtick-quoted names (2.1, 2.3) |
+| Not supported | `MERGE`, `CALL`, `OPTIONAL MATCH` (rejected as unsupported, 6.1.1); comments; backtick-quoted names (2.1, 2.3); among others, `UNION`, `CASE`, `RETURN *`, `count(DISTINCT x)`, `[:A\|B]`, `-->`, named paths, map literals as values, `x[0]` and a `;` ending the query text sent to the server or the library (3.2, 4, 9) |
+
+A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` needs an online index on that
+label and property; without one the statement is refused. Create the index first and wait until it is
+online.
 
 Value, result and aggregate semantics are pinned in
 [`value-semantics.md`](spec/value-semantics.md), [`resultcell-semantics.md`](spec/resultcell-semantics.md)
@@ -134,7 +155,7 @@ and [`aggregate-semantics.md`](spec/aggregate-semantics.md).
 
 | What | Where |
 |---|---|
-| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /metrics`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) (its route table omits `POST /query/cancel`; see the cancellation section of [`spec/wire-format.md`](spec/wire-format.md)) |
+| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /metrics`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) |
 | JSON and protobuf contract, value encoding, errors | [`spec/wire-format.md`](spec/wire-format.md) |
 | gRPC service `Grax` (exactly four RPCs: `Run`, `Schema`, `Health`, `Cancel`) | [`crates/grax-server/proto/grax.proto`](crates/grax-server/proto/grax.proto) |
 | In-process Rust API (`Database`, `Session`, `ReadTxn`, `WriteTxn`) | [`crates/grax/README.md`](crates/grax/README.md) |

@@ -297,6 +297,12 @@ reported open and refuses nothing; only backup's space preflight enforces.
   work goes on; any other failure ends the tick, a corruption reported by the engine included.
   `IndexScheduler::failures` lists at most sixteen failing or
   refused subjects, with their error codes and counts, and says when the list left one out.
+- **A store error while failed builds are retired.** Each scheduler tick retires failed index builds,
+  whose data is cleaned later, before it runs any job. An engine error there that is not a resource
+  refusal ends the tick. While the error stays (for example, because the store's own files are
+  damaged), no further index is built or removed; the store has to be restored from a backup. After
+  repeated failures `/health` lists `scheduler_failing`. The scheduler's failure does not by itself
+  stop reads or writes.
 - **Unreadable catalog rows.** A catalog row whose value cannot be decoded, or whose key is not
   eight bytes, is left as it is. The scheduler reports it, passes over it when it looks for due jobs
   and lists failed generations, and counts the tick like a refused one. The other readers treat the
@@ -419,8 +425,8 @@ reported open and refuses nothing; only backup's space preflight enforces.
 
 ### In-process write-handle liveness
 - An explicit in-process `WriteTxn` holds the **sole writer** until commit/rollback/drop. Rust cannot
-  safely revoke an abandoned caller-owned handle, so Grax defines **age telemetry/warnings** and
-  documents this as a host responsibility. Network users never receive such a handle (per-request
+  safely revoke an abandoned caller-owned handle. Grax does not warn about a write transaction that is
+  held for long. The program that holds it must end it. Network users never receive such a handle (per-request
   auto-commit).
 
 ## 6. Storage lifecycle — exclusive maintenance (ADR-063)
@@ -429,7 +435,8 @@ A **common exclusive-maintenance protocol** underlies backup/compaction/migratio
 user txns/DDL, pause the index scheduler + cache builds, cancel queued scheduler gate waits, acquire
 the `WriteGate`, quiesce the scheduler/effect consumer, and **drain the transaction registry within
 `maintenance_drain_timeout`**. On timeout, reverse the steps (incl. the gate-held cache reset),
-restore admission, and return **`Busy { reason, oldest_snapshot_age?, current_write_age? }`** — never
+restore admission, and return **`Busy { reason }`** (a refused compaction reports `MaintenanceBusy`, with `writer_age` and
+`oldest_read_age`) — never
 hang, never forcibly invalidate a retained Rust handle. This protocol is the design; it is only partly
 implemented. **Manual compaction implements this much today.** `Database::maintain_with` claims the single
 maintenance slot, waits in the gate's FIFO for the write lane until a bound counted from its entry
@@ -650,10 +657,7 @@ the write lane.
   later read has finished. Deletes not yet committed in your own transaction are stepped over too, so a
   very large job is faster split into several transactions.
 - **Migration** — ordinary `open` returns **`MigrationRequired`** for an old supported Grax schema
-  (never an automatic surprise). Explicit `grax migrate` / `open_with_migrate` requires a **verified
-  offline backup + free-space preflight**, then runs **registered, journaled,
-  `(from,to,state,watermark,generation)`, bounded, crash-resumable** steps. Unknown/downgrade refuses
-  clearly.
+  (never an automatic surprise). A migration command is planned and does not exist.
   - **Current boundary:** schema version **5** adds the `stat_index_value_count` family, which holds
     one entry count for each indexed value of a generation; an index write reads that count and
     searches no range. A count that is lost leaves the index's total of different values wrong once

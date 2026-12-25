@@ -12,13 +12,13 @@ use tower::ServiceExt as _;
 
 use grax::{Database, SchedulerConfig, StorageHealthState};
 use grax_core::{LabelId, MemoryOwner, PropKeyId, PropMap, Value};
-use grax_server::readiness::{Readiness, ReadinessSnapshot};
+use grax_server::readiness::{ObservedCondition, Readiness, ReadinessSnapshot};
 use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfig};
 use grax_storage::{Database as StorageDatabase, FaultSite, FaultStatusKind, StallSignal};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    decode_health_response, proto, WireHealthResponse, WireMemoryPressure as Pressure,
-    WireReadiness, WireReadinessReason as Reason, WireServiceState,
+    decode_health_response, proto, WireConditionObserved as Observed, WireHealthResponse,
+    WireMemoryPressure as Pressure, WireReadiness, WireReadinessReason as Reason, WireServiceState,
     WireStorageHealthState as State, WIRE_VERSION,
 };
 
@@ -72,6 +72,7 @@ async fn answer(
                 assert_eq!(http.state, grpc.state);
                 assert_eq!(http.readiness, grpc.readiness);
                 assert_eq!(http.reasons, grpc.reasons);
+                assert_eq!(http.holds, grpc.holds);
                 assert_eq!(http.memory_pressure, grpc.memory_pressure);
                 // The age is of each answer, not of the snapshot.
                 let without_age = |health: &WireHealthResponse| {
@@ -201,6 +202,79 @@ async fn each_state_of_the_store_is_reported_with_its_reason() {
     assert_eq!(
         not_ready(&health, Reason::StorageFailed),
         (State::Failed, State::Failed)
+    );
+}
+
+/// The holds of a snapshot, without the time left.
+fn holding(wanted: &[ObservedCondition]) -> impl Fn(&ReadinessSnapshot) -> bool + '_ {
+    move |snapshot| {
+        let held = snapshot.evaluation.held.iter().map(|held| held.observed);
+        held.eq(wanted.iter().copied())
+    }
+}
+
+/// The reason and observed condition of each hold, all with time left within the hold.
+fn holds(health: &WireHealthResponse) -> Vec<(Reason, Observed)> {
+    for hold in &health.holds {
+        assert!((1..=10_000).contains(&hold.remaining_ms), "{hold:?}");
+        assert!(
+            health.reasons.contains(&hold.reason),
+            "{:?}",
+            health.reasons
+        );
+    }
+    assert_eq!(health.readiness, WireReadiness::NotReady);
+    health
+        .holds
+        .iter()
+        .map(|hold| (hold.reason, hold.condition_observed))
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_condition_that_has_gone_is_held_and_both_transports_say_for_how_long() {
+    use ObservedCondition::{Absent, Unknown};
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("health-holds").unwrap());
+    let storage = StorageDatabase::create(authority.path().unwrap()).unwrap();
+    let database = Database::from_storage(storage.clone(), SchedulerConfig::default()).unwrap();
+    let governor = database.governor().clone();
+    let service = ExecutionService::start(database, ServerConfig::default()).unwrap();
+
+    let reserved = governor
+        .try_reserve(
+            MemoryOwner::Query,
+            (governor.cap() / 10 * 9).saturating_sub(governor.in_use()),
+        )
+        .unwrap();
+    storage.force_stall_signal_for_test(Some(StallSignal::Stalled));
+    let active = answer(&service, |snapshot| {
+        let reasons = &snapshot.evaluation.assessment.reasons;
+        reasons.contains(&grax_server::readiness::Reason::Stalled)
+            && reasons.contains(&grax_server::readiness::Reason::MemoryPressure)
+    })
+    .await;
+    assert_eq!(active.holds, [], "what is seen is not held");
+
+    drop(reserved);
+    storage.force_stall_signal_for_test(None);
+    let held = answer(&service, holding(&[Absent, Absent])).await;
+    assert_eq!(
+        holds(&held),
+        [
+            (Reason::Stalled, Observed::Absent),
+            (Reason::MemoryPressure, Observed::Absent)
+        ]
+    );
+
+    storage.force_stall_signal_for_test(Some(StallSignal::Unknown));
+    let unread = answer(&service, holding(&[Unknown, Absent])).await;
+    assert_eq!(
+        holds(&unread),
+        [
+            (Reason::Stalled, Observed::Unknown),
+            (Reason::MemoryPressure, Observed::Absent)
+        ]
     );
 }
 

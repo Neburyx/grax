@@ -325,6 +325,24 @@ refuses the whole document, as does an unknown value or, in protobuf, an unspeci
 are equal in all of them except `observed_age_ms`. The counters of the answer are not part of it. This
 holds within one run of the server: the generation starts again after a restart.
 
+#### Held conditions
+
+`stalled` and `memory_pressure` can stay listed after they are last seen: each counts until it has been
+seen clear for long enough. After `generation` comes `holds` (field 18), required in JSON and empty when
+nothing is held, of the same snapshot as `reasons`.
+
+| Member | JSON | Protobuf (`ReadinessHold`) | Value |
+|---|---|---|---|
+| `reason` | string | enum `ReadinessReason`, 1 | `stalled` or `memory_pressure` |
+| `condition_observed` | string | enum `ConditionObserved`, 2 | `absent` or `unknown` |
+| `remaining_ms` | integer | `uint64`, 3 | how much longer the condition must be seen clear, rounded up; never 0 |
+
+`absent` says that the latest observation is current and shows the condition gone; `unknown`, that it
+could not be read or is too old. A reason in `reasons` without an entry is active or could not be read.
+The entries are in the order of `reasons`. An entry for another reason or for one `reasons` does not
+list, a repeat, entries out of order, `remaining_ms` of 0, a missing or unknown member or an unknown or
+unspecified value refuses the whole document.
+
 ### Capability advertisement
 
 The `GET /health` response (and its gRPC `HealthResponse` mirror) carries a `capabilities` field: a

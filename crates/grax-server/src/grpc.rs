@@ -1582,6 +1582,7 @@ impl GrpcAdapter {
             readiness,
             reasons,
             generation: snapshot.generation,
+            holds: crate::admin::health_holds_to_wire(&snapshot),
         };
         let response = proto::wire_health_to_proto(&wire);
         if proto::message_encoded_len(&response) > MAX_HEALTH_RESPONSE_ENCODED_BYTES {

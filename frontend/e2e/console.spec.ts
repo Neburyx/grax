@@ -1782,7 +1782,7 @@ test('each end that a result can come to is drawn unlike the others', async ({
   await ends(`MATCH (n:${name}) RETURN 7`, 'Cut');
   await answer(() => ({
     code: 'CANCELLED',
-    message: 'The operation was cancelled before commit.',
+    message: 'The operation was cancelled before it took effect.',
   }));
   await ends('RETURN 2', 'Stopped');
   await answer(() => ({

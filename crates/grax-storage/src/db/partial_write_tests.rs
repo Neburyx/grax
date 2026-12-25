@@ -257,6 +257,29 @@ fn a_detach_delete_that_fails_at_the_node_leaves_the_transaction_rollback_only()
     owned.close().unwrap();
 }
 
+/// A relationship row that names a relationship with no record is damage too. As the only row, it
+/// is found before anything is staged. A plain relationship delete of that id still finds nothing.
+#[test]
+fn a_detach_delete_that_finds_a_row_with_no_relationship_reports_a_damaged_store() {
+    let owned = owned("partial-write-detach-absent");
+    let db = owned.handle();
+    let f = fixture(db);
+    let absent = EdgeId(u64::MAX - 1);
+    db.plant_stray_adjacency_for_test(f.lone, TY, absent)
+        .unwrap();
+    let before = db.store_rows_for_test().unwrap();
+
+    let w = db.begin_write().unwrap();
+    let plain = w.delete_edge(absent).unwrap_err();
+    assert!(matches!(plain, StorageError::MissingEdge(_)), "{plain:?}");
+    let error = w.detach_delete(f.lone).unwrap_err();
+    assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
+    assert!(!w.is_poisoned(), "nothing was staged");
+    drop(w);
+    assert_eq!(db.store_rows_for_test().unwrap(), before);
+    owned.close().unwrap();
+}
+
 /// A bulk ingest whose counter flush fails, or that unwinds, after an earlier failure keeps the
 /// earlier error, and reads stop because the counters are incomplete.
 #[test]

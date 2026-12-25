@@ -6655,7 +6655,14 @@ fn batch_apply_detach_delete(
     }
     let mut cost = WriteCost::default();
     for e in edge_ids {
-        cost.merge(batch_apply_delete_edge(tables, EdgeId(e))?);
+        // A row named this id, so a relationship with no record is damage, not a missing target.
+        let deleted = batch_apply_delete_edge(tables, EdgeId(e)).map_err(|error| match error {
+            StorageError::MissingEdge(edge) => StorageError::Corrupt(format!(
+                "node {node}: a relationship row names relationship {edge}, which has no record"
+            )),
+            other => other,
+        })?;
+        cost.merge(deleted);
     }
     drop(reservation); // the loop consumed the set; its table is freed
 

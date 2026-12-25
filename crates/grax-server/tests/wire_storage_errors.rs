@@ -633,6 +633,10 @@ async fn a_leftover_relationship_row_fails_a_detach_delete_whole() {
         .await;
     assert_eq!(served.rows(), before);
     served.assert_still_serves().await;
+    // Damage that a check of Grax's own finds does not stop later writes.
+    let (status, body) = query(&served.app, "CREATE (:Hub)", handle(), false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(served.rows(), before);
     assert_writes_on_a_sound_store(&[statement]).await;
 }
 

@@ -208,6 +208,7 @@ async fn live_capability_health_is_shared_ordered_v2_and_http_generic_cap_exempt
         readiness: http_health.readiness,
         reasons: http_health.reasons.clone(),
         generation: http_health.generation,
+        holds: http_health.holds.clone(),
         ..grpc_health
     };
     assert_eq!(http_health, grpc_health);

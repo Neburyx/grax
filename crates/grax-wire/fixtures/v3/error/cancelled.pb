@@ -1,1 +1,1 @@
-*The operation was cancelled before commit.
+2The operation was cancelled before it took effect.

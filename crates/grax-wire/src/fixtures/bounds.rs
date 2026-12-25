@@ -18,7 +18,7 @@ const PRIOR: u32 = WireVersion::CURRENT.0 - 1;
 
 /// `(class, the valid case rewritten)`. `WireCancelResponse` has no strict JSON decoder (its derive
 /// accepts any version), so it has no JSON row.
-const JSON: [(&str, &str); 13] = [
+const JSON: [(&str, &str); 14] = [
     ("request", "request.mode_read"),
     ("response", "response.committed"),
     ("error_response", "error.invalid_argument"),
@@ -35,6 +35,7 @@ const JSON: [(&str, &str); 13] = [
     ("schema_response", "admin.schema"),
     ("ndjson_header", "ndjson.header"),
     ("ndjson_terminal", "ndjson.terminal_clean"),
+    ("operation_refusal", "admin.operation_refusal_busy_reads"),
 ];
 
 type Rewrite = fn(&[u8]) -> Vec<u8>;

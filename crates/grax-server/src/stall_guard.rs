@@ -6,8 +6,11 @@
 //! piece has been waiting to be taken for too long, the task records why the read ended, keeps the
 //! few bytes that say so, and drops the read with its slot, memory and producer.
 //!
-//! An HTTP/1 connection carries one response at a time, so bytes its socket takes are that
-//! response's.
+//! What counts as the client taking the response differs by transport. An HTTP/1 connection
+//! carries one response at a time, so bytes its socket takes are that response's. A gRPC
+//! connection carries many, so each response is handed over in small pieces ([`Paced`]); and as
+//! the HTTP/2 stack keeps what it was handed until the client makes room, a response whose pieces
+//! are no longer taken after its read has gone fails its connection.
 //!
 //! The lock on the read is held for one synchronous poll or one release, never across an await.
 //! The waker a poll leaves behind takes only the small locks of [`Progress`], so a wake from inside
@@ -15,16 +18,19 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use bytes::Bytes;
 use grax_wire::WireTerminalReason;
+use http_body::Frame;
 use tokio::time::Instant;
 
 use crate::config::NormalizedQueryDeadline;
 use crate::query_registry::QueryTerminalOutcome;
-use crate::write_limit::ConnectionHandle;
+use crate::write_limit::{Call, CallTurn, ConnectionHandle};
 use crate::ServerReadHandle;
 
 /// How long a piece may wait once the read has already ended for another reason: its deadline, a
@@ -34,6 +40,9 @@ const ENDED_GRACE: Duration = Duration::from_secs(1);
 /// The bounds on how often the timer task looks.
 const SHORTEST_TICK: Duration = Duration::from_millis(5);
 const LONGEST_TICK: Duration = Duration::from_millis(250);
+
+/// The most of a gRPC response handed to the HTTP/2 stack at once.
+const PIECE: usize = 16 * 1024;
 
 /// The state behind one streamed response.
 pub(crate) trait StreamedRead: Send + 'static {
@@ -61,6 +70,14 @@ pub(crate) struct Progress {
     transport: Mutex<Option<Waker>>,
     /// HTTP/1: the connection whose writes are this response's.
     written: Option<ConnectionHandle>,
+    /// gRPC: the connection to fail if the response stops being taken after its read has gone.
+    closes: Option<ConnectionHandle>,
+    delivered: AtomicBool,
+    /// gRPC: tells the connection whether this call waits for the server or for the client.
+    turn: Option<Arc<CallTurn>>,
+    /// Keeps the read from being released while a test looks at it.
+    #[cfg(test)]
+    held: AtomicBool,
 }
 
 impl Progress {
@@ -71,12 +88,46 @@ impl Progress {
         })
     }
 
+    pub(crate) fn grpc(
+        connection: Option<ConnectionHandle>,
+        turn: Option<Arc<CallTurn>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            closes: connection,
+            turn,
+            ..Self::default()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::SeqCst);
+    }
+
+    fn server_turn(&self, serving: bool) {
+        if let Some(turn) = &self.turn {
+            turn.set_serving(serving);
+        }
+    }
+
     fn waiting(&self) {
         lock(&self.waiting_since).get_or_insert_with(Instant::now);
+        self.server_turn(false);
+    }
+
+    /// The transport has just taken a piece.
+    fn moved(&self) {
+        *lock(&self.waiting_since) = Some(Instant::now());
+        self.server_turn(false);
     }
 
     fn idle(&self) {
         *lock(&self.waiting_since) = None;
+        self.server_turn(true);
+    }
+
+    fn waited(&self) -> Option<Duration> {
+        lock(&self.waiting_since).map(|since| since.elapsed())
     }
 
     fn wake_transport(&self) {
@@ -158,7 +209,8 @@ fn deadline_instant(deadline: NormalizedQueryDeadline) -> Option<Instant> {
     deadline.deadline.instant().map(Instant::from_std)
 }
 
-/// Release the read once its client has stopped taking it. Ends with the response.
+/// Release the read once its client has stopped taking it, and then, where the connection can be
+/// failed, do so if what is left of the response is not taken either. Ends with the response.
 async fn watch<R: StreamedRead>(
     shared: Weak<Mutex<Shared<R>>>,
     progress: Weak<Progress>,
@@ -166,30 +218,61 @@ async fn watch<R: StreamedRead>(
     deadline: Option<Instant>,
 ) {
     let tick = (limit / 8).clamp(SHORTEST_TICK, LONGEST_TICK);
+    let mut reading = true;
     loop {
         tokio::time::sleep(tick).await;
-        let (Some(shared), Some(progress)) = (shared.upgrade(), progress.upgrade()) else {
+        let Some(progress) = progress.upgrade() else {
             return;
         };
-        if release_if_stalled(&shared, &progress, limit, deadline) {
+        if reading {
+            let state = shared.upgrade().map_or(ReadNow::Gone, |shared| {
+                release_if_stalled(&shared, &progress, limit, deadline)
+            });
+            match state {
+                ReadNow::Held => continue,
+                // What is left has one more limit to be taken.
+                ReadNow::Released => progress.moved(),
+                ReadNow::Gone => {}
+            }
+            reading = false;
+        }
+        let Some(connection) = &progress.closes else {
+            return;
+        };
+        if progress.delivered.load(Ordering::Acquire) {
+            return;
+        }
+        if progress.waited().is_some_and(|waited| waited >= limit) {
+            connection.close();
             return;
         }
     }
 }
 
-/// Whether the read is gone, whether released here or let go of by the response itself.
+enum ReadNow {
+    Held,
+    /// Released here, its client having stopped taking it.
+    Released,
+    /// The response had already let go of it.
+    Gone,
+}
+
 fn release_if_stalled<R: StreamedRead>(
     shared: &Mutex<Shared<R>>,
     progress: &Progress,
     limit: Duration,
     deadline: Option<Instant>,
-) -> bool {
+) -> ReadNow {
+    #[cfg(test)]
+    if progress.held.load(Ordering::SeqCst) {
+        return ReadNow::Held;
+    }
     let mut shared = lock(shared);
     let Some(handle) = shared.read.as_ref().and_then(StreamedRead::handle) else {
-        return true;
+        return ReadNow::Gone;
     };
     let Some(since) = *lock(&progress.waiting_since) else {
-        return false;
+        return ReadNow::Held;
     };
     let cancelled = QueryTerminalOutcome::Reason(WireTerminalReason::Cancelled);
     let past_deadline = deadline.is_some_and(|at| Instant::now() >= at);
@@ -215,12 +298,79 @@ fn release_if_stalled<R: StreamedRead>(
         {
             cancelled
         }
-        _ => return false,
+        _ => return ReadNow::Held,
     };
     if let Some(read) = shared.read.take() {
         shared.ending = read.abandon(outcome);
     }
     drop(shared);
     progress.wake_transport();
-    true
+    ReadNow::Released
+}
+
+/// A gRPC response body handed over in pieces of at most [`PIECE`] bytes, so that a client taking a
+/// large message is seen to be taking it.
+pub(crate) struct Paced {
+    body: tonic::body::Body,
+    rest: Bytes,
+    progress: Arc<Progress>,
+    /// Counted on the connection for as long as the response lives.
+    _call: Option<Call>,
+}
+
+impl Paced {
+    pub(crate) fn new(
+        body: tonic::body::Body,
+        progress: Arc<Progress>,
+        call: Option<Call>,
+    ) -> Self {
+        // The response is now the client's to take: the body is polled once it makes room.
+        progress.server_turn(false);
+        Self {
+            _call: call,
+            body,
+            rest: Bytes::new(),
+            progress,
+        }
+    }
+}
+
+impl http_body::Body for Paced {
+    type Data = Bytes;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        while this.rest.is_empty() {
+            let frame = match Pin::new(&mut this.body).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => frame,
+                Poll::Ready(end) => {
+                    this.progress.delivered.store(true, Ordering::Release);
+                    return Poll::Ready(end);
+                }
+                Poll::Pending => {
+                    this.progress.idle();
+                    return Poll::Pending;
+                }
+            };
+            match frame.into_data() {
+                Ok(data) => this.rest = data,
+                // The trailers, which are last.
+                Err(trailers) => {
+                    this.progress.delivered.store(true, Ordering::Release);
+                    return Poll::Ready(Some(Ok(trailers)));
+                }
+            }
+        }
+        let piece = this.rest.split_to(this.rest.len().min(PIECE));
+        this.progress.moved();
+        Poll::Ready(Some(Ok(Frame::data(piece))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty() && self.body.is_end_stream()
+    }
 }

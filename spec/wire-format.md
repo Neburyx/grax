@@ -1126,12 +1126,13 @@ rows have been converted and yielded, releasing on the next poll or on drop (ADR
 one engine batch plus one bounded message and adds **no** extra adapter queue — it rides HTTP/2 flow
 control plus the existing bounded engine channel. If a single row cannot fit its own bounded message,
 the stream ends with a `ResponseBufferOverflow` Status. A slow consumer stalls downstream polling.
-A streamed HTTP result whose next piece the client has not taken for the slow-client timeout releases
-its slots, memory and snapshot and ends with a `cancelled` terminal, a `deadline` terminal once the
-deadline has passed, or the recorded outcome where another had already ended the query; a connection
-closed first ends the body short. Over gRPC the already-bounded engine channel applies the timeout.
-Over either transport, a connection whose socket takes nothing for that timeout while the server has
-bytes for it is closed. While a listener is stopping, the limit on a blocked
+A streamed result, over HTTP or gRPC, whose next piece the client has not taken for the slow-client
+timeout releases its slots, memory and snapshot and ends with a `cancelled` terminal, a `deadline`
+terminal once the deadline has passed, or the recorded outcome where another had already ended the
+query; a connection closed first ends the body short. A gRPC server closes the connection, with its
+other calls, if the client takes none of what is left for another such timeout. Over either
+transport, a connection whose socket takes nothing for that timeout while the server has bytes for it
+is closed. While a listener is stopping, the limit on a blocked
 write is that timeout or a quarter of the transport join deadline, whichever is less, and a gRPC
 connection with no call the server is still working on, on which nothing moves for as long, is closed
 too. Client

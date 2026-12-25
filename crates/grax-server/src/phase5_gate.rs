@@ -63,6 +63,7 @@ use crate::read_executor::phase5_tests::{
 };
 use crate::read_executor::{AdminFault, CapLatch, ServerReadError, TestHook};
 use crate::service::{ExecutionControl, QueryMode, ServerAdminError};
+use crate::stall_guard::Progress;
 use crate::writer::{Latch, Q19PlainArbitrationEvent, ServerWriteError, WriterHook, WriterLane};
 use crate::{
     http_status_for, router, ExecutionService, Grax, GrpcAdapter, GrpcConfig, ServerConfig,
@@ -469,6 +470,18 @@ fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
     // Unconstrained: with the task's cooperative budget used up, a budgeted wait can report
     // pending without completing, and the no-op waker never polls it again.
     Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
+}
+
+/// [`wait_until`] that lets the runtime run meanwhile, for what one of its own tasks has to do.
+async fn wait_until_running(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cond()
 }
 
 /// A yielding busy-wait with a generous deadlock failsafe. A passing test satisfies `cond` within
@@ -3258,11 +3271,16 @@ async fn grpc_slow_consumer_applies_bounded_backpressure() {
     let baseline_snap = db.storage().open_read_txn_count();
     let adapter = grpc_adapter(&svc);
 
+    let mut request = grpc_run(
+        "MATCH (p:Person) RETURN p.name AS name",
+        proto::ExecutionMode::Read,
+    );
+    // Holds the release of the stalled read until the test has looked at it.
+    let progress = Arc::new(Progress::default());
+    progress.hold(true);
+    request.extensions_mut().insert(Arc::clone(&progress));
     let response = adapter
-        .run(grpc_run(
-            "MATCH (p:Person) RETURN p.name AS name",
-            proto::ExecutionMode::Read,
-        ))
+        .run(request)
         .await
         .expect("the read admits and delivers columns");
     let mut stream = response.into_inner();
@@ -3277,13 +3295,15 @@ async fn grpc_slow_consumer_applies_bounded_backpressure() {
         baseline_snap + 1,
         "exactly one snapshot: bounded backpressure, no unbounded adapter queue"
     );
+    progress.hold(false);
 
-    // With the consumer stalled, the bounded channel stays continuously full; after slow_client_timeout
-    // the producer cancels and reclaims its permit + snapshot WHILE the stream stays alive.
+    // The consumer takes nothing more; after slow_client_timeout the read is released and its permit
+    // and snapshot reclaimed WHILE the stream stays alive.
     assert!(
-        wait_until(
+        wait_until_running(
             || svc.active_reads() == 0 && db.storage().open_read_txn_count() == baseline_snap
-        ),
+        )
+        .await,
         "the slow-consumer timeout reclaims the producer's permit + snapshot"
     );
 
@@ -3308,8 +3328,8 @@ async fn grpc_slow_consumer_applies_bounded_backpressure() {
     assert!(
         matches!(
             envelope.body,
-            WireTerminalBody::Error {
-                code: WireErrorCode::Cancelled,
+            WireTerminalBody::Reason {
+                reason: grax_wire::WireTerminalReason::Cancelled,
                 ..
             }
         ),
@@ -3858,13 +3878,12 @@ async fn grpc_response_batch_reservation_lifetime() {
 
     // An ENTITY read (Person nodes) so the single batch carries a nonzero name reservation on top of
     // the slot; the small cap forces that one batch to split into multiple Rows messages.
-    let response = adapter
-        .run(grpc_run(
-            "MATCH (p:Person) RETURN p",
-            proto::ExecutionMode::Read,
-        ))
-        .await
-        .expect("the entity read admits");
+    let mut request = grpc_run("MATCH (p:Person) RETURN p", proto::ExecutionMode::Read);
+    // The stream is left unread for as long as the test looks at it: it must not be released.
+    let progress = Arc::new(Progress::default());
+    progress.hold(true);
+    request.extensions_mut().insert(progress);
+    let response = adapter.run(request).await.expect("the entity read admits");
     // The producer emits exactly ONE batch (N < 1024), so nothing else can be queued behind it.
     let mut stream = response.into_inner();
     // Header, then the FIRST of several Rows messages for the single retained batch. Because the batch

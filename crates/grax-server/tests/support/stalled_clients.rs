@@ -159,6 +159,7 @@ pub const DATA: u8 = 0;
 pub const HEADERS: u8 = 1;
 pub const RST_STREAM: u8 = 3;
 pub const SETTINGS: u8 = 4;
+const PING: u8 = 6;
 pub const WINDOW_UPDATE: u8 = 8;
 pub const END_STREAM: u8 = 1;
 pub const END_HEADERS: u8 = 4;
@@ -303,6 +304,13 @@ pub fn read_grpc_rows(stream: &mut TcpStream, pace: Pace) -> Option<u64> {
         Some(WireTerminalBody::Clean { stats }) => Some(stats.rows_returned),
         _ => None,
     }
+}
+
+/// Wait, up to `bound`, for the server to have closed the connection, without reading from it: a
+/// write to it then fails.
+pub async fn wait_for_close(stream: &mut TcpStream, bound: Duration) -> bool {
+    let ping = frame(PING, 0, 0, &[0; 8]);
+    wait_until(bound, || stream.write_all(&ping).is_err()).await
 }
 
 /// A `Run` call that grants the server no window at all, read up to the response headers.

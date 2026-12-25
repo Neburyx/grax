@@ -18,15 +18,13 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use axum::extract::connect_info::Connected;
 use axum::serve::IncomingStream;
-use bytes::Bytes;
-use http_body::{Frame, SizeHint};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -42,7 +40,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a request can see of the connection it arrived on.
+/// What a request can see of, and do to, the connection it arrived on.
 #[derive(Clone, Default)]
 pub(crate) struct ConnectionHandle(Arc<Connection>);
 
@@ -52,6 +50,7 @@ struct Connection {
     serving: AtomicUsize,
     last_served: Mutex<Option<Instant>>,
     last_write: Mutex<Option<Instant>>,
+    closed: AtomicBool,
     /// The task driving the connection.
     task: Mutex<Option<Waker>>,
 }
@@ -72,6 +71,12 @@ impl ConnectionHandle {
         *lock(&self.0.last_write)
     }
 
+    /// Fail the connection, with all its calls.
+    pub(crate) fn close(&self) {
+        self.0.closed.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
     fn wake(&self) {
         let task = lock(&self.0.task).take();
         if let Some(task) = task {
@@ -79,9 +84,14 @@ impl ConnectionHandle {
         }
     }
 
-    /// Note the task to wake when the last call leaves the server's turn.
-    fn watch(&self, cx: &Context<'_>) {
+    /// Note the task to wake, and fail if the connection has been closed.
+    fn check_open(&self, cx: &Context<'_>) -> io::Result<()> {
+        // Kept before the check, so a close cannot fall between them unseen.
         *lock(&self.0.task) = Some(cx.waker().clone());
+        if self.0.closed.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
     }
 }
 
@@ -134,55 +144,6 @@ impl Call {
 impl Drop for Call {
     fn drop(&mut self) {
         self.0.end();
-    }
-}
-
-/// A response body that keeps its call counted for as long as it lives, and says whose turn it is:
-/// the server's while the body is working on a frame, the client's once one is there to be taken.
-pub(crate) struct InCall {
-    body: tonic::body::Body,
-    call: Option<Call>,
-}
-
-impl InCall {
-    pub(crate) fn new(body: tonic::body::Body, call: Option<Call>) -> Self {
-        // The response is now the client's to take: the body is polled once it makes room.
-        if let Some(call) = &call {
-            call.turn().set_serving(false);
-        }
-        Self { body, call }
-    }
-
-    fn set_serving(&self, serving: bool) {
-        if let Some(call) = &self.call {
-            call.turn().set_serving(serving);
-        }
-    }
-}
-
-impl http_body::Body for InCall {
-    type Data = Bytes;
-    type Error = tonic::Status;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let this = self.get_mut();
-        this.set_serving(true);
-        let polled = Pin::new(&mut this.body).poll_frame(cx);
-        if polled.is_ready() {
-            this.set_serving(false);
-        }
-        polled
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
     }
 }
 
@@ -341,6 +302,7 @@ impl WriteLimited {
         write: impl FnOnce(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<usize>>,
         send: impl Fn(SockRef<'_>) -> io::Result<usize>,
     ) -> Poll<io::Result<usize>> {
+        self.connection.check_open(cx)?;
         self.notice_stop(cx);
         let (pause, limit, stopped_at) = (self.pause(), self.current_limit(), self.stopped_at);
         let mut polled = write(Pin::new(&mut self.stream), cx);
@@ -382,7 +344,7 @@ impl AsyncRead for WriteLimited {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.connection.watch(cx);
+        self.connection.check_open(cx)?;
         self.notice_stop(cx);
         self.check_quiet(cx)?;
         let before = buf.filled().len();
@@ -425,6 +387,7 @@ impl AsyncWrite for WriteLimited {
 
     // A TCP stream holds nothing of its own back, so neither of these waits for the client.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.connection.check_open(cx)?;
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 

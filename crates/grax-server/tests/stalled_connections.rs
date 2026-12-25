@@ -109,18 +109,6 @@ impl Server {
         }
     }
 
-    /// A server with one batch in the row channel, so that a read is still running when its client
-    /// stops, and is held until its response is dropped with the connection.
-    async fn start_stallable(transport: Transport) -> (Self, usize) {
-        let config = ServerConfig {
-            batch_channel_capacity: 1,
-            ..ServerConfig::default()
-        };
-        let server = Self::start_with(transport, ROWS, LIMIT, config).await;
-        let idle = server.service.reserved_bytes();
-        (server, idle)
-    }
-
     async fn next_read_is_admitted(&self) -> bool {
         let next = self
             .service
@@ -136,13 +124,6 @@ impl Server {
         assert!(
             wait_until(BOUND, || self.service.reserved_bytes() == idle).await,
             "the answer is still held"
-        );
-    }
-
-    async fn wait_for_the_connection_to_end(&self, idle: usize) {
-        assert!(
-            wait_until(BOUND, || self.service.reserved_bytes() == idle).await,
-            "the connection was kept"
         );
     }
 
@@ -213,7 +194,7 @@ async fn an_unread_buffered_answer_stays_accounted_until_its_connection_is_close
 
 #[tokio::test]
 async fn a_grpc_client_that_takes_nothing_is_disconnected() {
-    let (server, idle) = Server::start_stallable(Transport::Grpc).await;
+    let server = Server::start(Transport::Grpc, ROWS, LIMIT).await;
     let mut client = send_grpc(server.listener.bound_addr());
     widen(&mut client, WIDE_WINDOW);
     let mut client = tokio::task::spawn_blocking(move || {
@@ -223,7 +204,10 @@ async fn a_grpc_client_that_takes_nothing_is_disconnected() {
     .await
     .expect("the client");
 
-    server.wait_for_the_connection_to_end(idle).await;
+    assert!(
+        wait_for_close(&mut client, BOUND).await,
+        "the connection was kept"
+    );
     tokio::task::spawn_blocking(move || {
         let rest = read_to_close(&mut client, None);
         assert!(

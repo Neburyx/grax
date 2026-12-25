@@ -78,7 +78,8 @@ use crate::query_registry::{QueryHandle, QueryRegistration, QueryTerminalOutcome
 use crate::read_executor::ServerReadBatch;
 use crate::resolver::ResolvedStatementOutcome;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome};
-use crate::write_limit::{ConnectionHandle, InCall, WriteLimited};
+use crate::stall_guard::{Guarded, Paced, Progress, StreamedRead};
+use crate::write_limit::{Call, ConnectionHandle, WriteLimited};
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadHandle};
 
 /// The metadata key carrying the server-owned correlation id on every adapter-built [`Status`], and —
@@ -748,7 +749,7 @@ enum RunState {
     Buffered(VecDeque<proto::RowBatch>),
     /// A live read. Boxed so the enum stays small (the read state owns the handle, columns, and the
     /// retained batch).
-    Read(Box<ReadState>),
+    Read(Guarded<ReadState>),
     /// Exhausted.
     Done,
 }
@@ -769,6 +770,9 @@ struct PendingState {
 struct PendingDispatch {
     future: DispatchFuture,
     disconnect: PendingDisconnect,
+    /// How long a read's message may wait for the transport before the read is released.
+    stall_limit: Duration,
+    progress: Arc<Progress>,
 }
 
 struct PendingDisconnect {
@@ -984,14 +988,19 @@ impl Stream for RunStream {
                                 }
                                 Ok(ResolvedQueryOutcome::Read(handle)) => {
                                     let columns = handle.columns().to_vec();
-                                    this.state = RunState::Read(Box::new(ReadState::new(
+                                    let state = ReadState::new(
                                         handle,
                                         columns,
                                         std::mem::take(&mut pending.request_id),
                                         pending.deadline,
                                         pending.max_message_bytes_read,
                                         pending.query_handle,
-                                    )));
+                                    );
+                                    this.state = RunState::Read(Guarded::new(
+                                        state,
+                                        pending.dispatch.stall_limit,
+                                        Arc::clone(&pending.dispatch.progress),
+                                    ));
                                     continue;
                                 }
                                 Ok(ResolvedQueryOutcome::Write(resolved)) => {
@@ -1028,11 +1037,14 @@ impl Stream for RunStream {
                         Poll::Ready(None)
                     }
                 },
-                RunState::Read(read) => {
-                    let item = read.poll(cx);
-                    error_grax_code = read.last_error_code;
-                    item
-                }
+                RunState::Read(read) => match read.poll_item(cx) {
+                    Poll::Ready(Some((item, code))) => {
+                        error_grax_code = code;
+                        Poll::Ready(Some(item))
+                    }
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                },
             };
             // Record the disposition for the deferred access event (decision D12): on a terminal error,
             // both the gRPC status AND the stable Grax code.
@@ -1298,6 +1310,42 @@ impl ReadState {
     }
 }
 
+impl StreamedRead for ReadState {
+    /// A message and the stable Grax code it reports, if it reports a failure.
+    type Item = (Result<proto::RowBatch, Status>, Option<ErrorCode>);
+
+    fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = self.poll(cx);
+        item.map(|item| item.map(|item| (item, self.last_error_code)))
+    }
+
+    fn handle(&self) -> Option<&ServerReadHandle> {
+        self.handle.as_ref()
+    }
+
+    fn abandon(mut self, outcome: QueryTerminalOutcome) -> VecDeque<Self::Item> {
+        let mut ending = VecDeque::new();
+        if self.phase == ReadPhase::Header {
+            let header = cap_or_overflow(
+                header_row_batch(&self.columns),
+                self.max_message_bytes,
+                &self.request_id,
+            );
+            if let Ok(header) = header {
+                ending.push_back((Ok(header), None));
+            }
+        }
+        if let Some(handle) = self.handle.as_mut() {
+            handle.end_unread(outcome);
+        }
+        self.current = None;
+        if let Poll::Ready(Some(item)) = self.finish_with_terminal(outcome) {
+            ending.push_back((item, self.last_error_code));
+        }
+        ending
+    }
+}
+
 // The `Grax::RunStream` associated type must be `Send + 'static` — assert it structurally.
 const _: fn() = || {
     fn assert_send_static<T: Send + 'static>() {}
@@ -1357,6 +1405,12 @@ impl Grax for GrpcAdapter {
 
         // Parse the optional grpc-timeout duration before consuming the request (needs metadata).
         let timeout = parse_timeout_duration(request.metadata());
+        // Put there by the listener, which hands the response's body over piece by piece.
+        let progress = request
+            .extensions()
+            .get::<Arc<Progress>>()
+            .cloned()
+            .unwrap_or_default();
         let req = request.into_inner();
 
         // Validation order: grpc-timeout grammar → format version → mandatory canonical handle →
@@ -1430,7 +1484,8 @@ impl Grax for GrpcAdapter {
             cancellation: cancellation.clone(),
         };
         let control =
-            ExecutionControl::registered(cancellation, normalized_deadline, query_registration);
+            ExecutionControl::registered(cancellation, normalized_deadline, query_registration)
+                .sent_by_transport();
 
         // Finding-1 fix (D7): build a DEFERRED-dispatch stream. The owned future calls the ONE
         // controlled engine seam (threading a fresh cancellation token + the deadline) on the FIRST
@@ -1466,6 +1521,8 @@ impl Grax for GrpcAdapter {
             PendingDispatch {
                 future: dispatch,
                 disconnect: pending_disconnect,
+                stall_limit: self.service.slow_client_timeout(),
+                progress,
             },
             request_id.clone(),
             Some(normalized_deadline.deadline),
@@ -1946,6 +2003,11 @@ where
             // Reconstruct the request by replaying the peeked prefix ahead of the streamed remainder, and
             // delegate to the generated server. Its own max-decoding-message-size is the actual-size
             // defense in depth beneath this preflight.
+            let progress = Progress::grpc(
+                parts.extensions.get::<ConnectionHandle>().cloned(),
+                call.as_ref().map(Call::turn),
+            );
+            parts.extensions.insert(Arc::clone(&progress));
             let inner_req = http::Request::from_parts(parts, tonic::body::Body::new(reconstructed));
             let response = match inner.call(inner_req).await {
                 Ok(response) => response,
@@ -1968,7 +2030,7 @@ where
 
             // (4) Correlate the response; a handler-reached request already logged its own event.
             let response = correlate_response(response, &request_id, rpc, start);
-            Ok(response.map(|body| tonic::body::Body::new(InCall::new(body, call))))
+            Ok(response.map(|body| tonic::body::Body::new(Paced::new(body, progress, call))))
         })
     }
 }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use grax::{Database, SchedulerConfig};
-use grax_server::{ExecutionService, HttpConfig, Listener, ServerConfig};
+use grax_server::{ExecutionService, GrpcConfig, HttpConfig, Listener, ServerConfig};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{WireFramingPreference, WireTerminalBody};
 
@@ -31,14 +31,30 @@ enum Limit {
     Deadline,
 }
 
+#[derive(Clone, Copy)]
+enum Transport {
+    Http,
+    Grpc,
+}
+
 #[tokio::test]
 async fn http_stalled_reader_is_released_by_the_slow_client_limit() {
-    stalled_reader(Limit::SlowClient).await;
+    stalled_reader(Transport::Http, Limit::SlowClient).await;
 }
 
 #[tokio::test]
 async fn http_stalled_reader_is_released_by_the_query_deadline() {
-    stalled_reader(Limit::Deadline).await;
+    stalled_reader(Transport::Http, Limit::Deadline).await;
+}
+
+#[tokio::test]
+async fn grpc_stalled_reader_is_released_by_the_slow_client_limit() {
+    stalled_reader(Transport::Grpc, Limit::SlowClient).await;
+}
+
+#[tokio::test]
+async fn grpc_stalled_reader_is_released_by_the_query_deadline() {
+    stalled_reader(Transport::Grpc, Limit::Deadline).await;
 }
 
 /// A database of `rows` blobs, with no repeat scheduler ticks, so that a count of open read
@@ -89,12 +105,23 @@ fn one_read() -> ServerConfig {
     }
 }
 
-async fn open(service: &Arc<ExecutionService>) -> (Listener, TcpStream) {
-    let listener = Listener::bind_http(service.clone(), HttpConfig::default())
-        .await
-        .expect("HTTP binds");
-    let client = send_http(listener.bound_addr(), WireFramingPreference::Ndjson);
-    (listener, client)
+async fn open(service: &Arc<ExecutionService>, transport: Transport) -> (Listener, TcpStream) {
+    match transport {
+        Transport::Http => {
+            let listener = Listener::bind_http(service.clone(), HttpConfig::default())
+                .await
+                .expect("HTTP binds");
+            let client = send_http(listener.bound_addr(), WireFramingPreference::Ndjson);
+            (listener, client)
+        }
+        Transport::Grpc => {
+            let listener = Listener::bind_grpc(service.clone(), GrpcConfig::default())
+                .await
+                .expect("gRPC binds");
+            let client = send_grpc(listener.bound_addr());
+            (listener, client)
+        }
+    }
 }
 
 async fn next_read_is_admitted(service: &ExecutionService) -> bool {
@@ -113,7 +140,7 @@ async fn finish(service: Arc<ExecutionService>, listener: Listener, store: Store
     store.close();
 }
 
-async fn stalled_reader(limit: Limit) {
+async fn stalled_reader(transport: Transport, limit: Limit) {
     let store = Store::seeded(ROWS).await;
     // One batch in the channel, so the producer is still reading the store when the client stops.
     let mut config = ServerConfig {
@@ -130,7 +157,7 @@ async fn stalled_reader(limit: Limit) {
     let service = ExecutionService::start(store.db().clone(), config).expect("start");
     let idle = service.reserved_bytes();
 
-    let (listener, mut client) = open(&service).await;
+    let (listener, mut client) = open(&service, transport).await;
 
     // The client reads nothing from here on.
     let admitted = wait_until(PATIENT, || service.reserved_bytes() >= idle + floor).await;
@@ -154,9 +181,14 @@ async fn stalled_reader(limit: Limit) {
     drop(db);
 
     // The client starts reading again.
-    tokio::task::spawn_blocking(move || assert_http_end(&mut client))
-        .await
-        .expect("the client's end");
+    tokio::task::spawn_blocking(move || match (transport, limit) {
+        (Transport::Http, _) => assert_http_end(&mut client),
+        // The message it was not taking goes too, with the connection.
+        (Transport::Grpc, Limit::SlowClient) => assert_closed(&mut client),
+        (Transport::Grpc, Limit::Deadline) => assert_grpc_end(&mut client),
+    })
+    .await
+    .expect("the client's end");
 
     finish(service, listener, store).await;
 }
@@ -167,10 +199,15 @@ const SLOW: Pace = Some((256 * 1024, Duration::from_secs(12)));
 
 #[tokio::test]
 async fn a_slow_http_client_keeps_a_read_that_waits_on_it() {
-    slow_reader().await;
+    slow_reader(Transport::Http).await;
 }
 
-async fn slow_reader() {
+#[tokio::test]
+async fn a_slow_grpc_client_keeps_a_read_that_waits_on_it() {
+    slow_reader(Transport::Grpc).await;
+}
+
+async fn slow_reader(transport: Transport) {
     let store = Store::seeded(ROWS).await;
     // One batch in the channel, so the producer waits on this client for as long as it can.
     let config = ServerConfig {
@@ -179,11 +216,14 @@ async fn slow_reader() {
         ..one_read()
     };
     let service = ExecutionService::start(store.db().clone(), config).expect("start");
-    let (listener, mut client) = open(&service).await;
+    let (listener, mut client) = open(&service, transport).await;
 
-    let rows = tokio::task::spawn_blocking(move || read_http_rows(&mut client, SLOW))
-        .await
-        .expect("the slow client");
+    let rows = tokio::task::spawn_blocking(move || match transport {
+        Transport::Http => read_http_rows(&mut client, SLOW),
+        Transport::Grpc => read_grpc_rows(&mut client, SLOW),
+    })
+    .await
+    .expect("the slow client");
     assert_eq!(rows, Some(ROWS as u64), "the slow client was cut");
 
     finish(service, listener, store).await;
@@ -192,6 +232,24 @@ async fn slow_reader() {
 /// Either the body is cut short, or its last record says the result is not complete.
 fn assert_http_end(stream: &mut TcpStream) {
     let end = read_http(stream, None);
+    assert!(
+        !matches!(end, Some(WireTerminalBody::Clean { .. })),
+        "a stalled read ended as a complete result"
+    );
+}
+
+/// The server closes the connection, although it is granted nothing.
+fn assert_closed(stream: &mut TcpStream) {
+    let began = Instant::now();
+    while read_frame(stream).is_some() {
+        assert!(began.elapsed() < BOUND, "the connection was left open");
+    }
+}
+
+/// Either the stream is reset or cut short, or its last message says the result is not complete.
+fn assert_grpc_end(stream: &mut TcpStream) {
+    grant(stream, 1 << 30);
+    let end = read_grpc(stream, None);
     assert!(
         !matches!(end, Some(WireTerminalBody::Clean { .. })),
         "a stalled read ended as a complete result"

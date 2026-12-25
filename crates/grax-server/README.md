@@ -260,7 +260,7 @@ fingerprint):
 | `max_write_queue_depth` | `usize` | `256` | The bound on queued writes on the single writer lane. |
 | `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
 | `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. Must not be zero. |
-| `slow_client_timeout` | `Duration` | `30s` | How long an HTTP response, or a connection, may wait for its client to take more before the read is released or the connection closed. For a gRPC read and a read handle consumed directly, how long the row channel may stay full before the read is cancelled. Must not be zero. |
+| `slow_client_timeout` | `Duration` | `30s` | How long a response may wait for its client to take more of it before the read is released and, where nothing more is taken, the connection closed. For a read handle consumed directly, how long it may leave its row channel full. Must not be zero. |
 | `max_write_batch_size` | `usize` | `32` | The most queued plain writes committed as one; `1` turns this off. |
 | `max_retained_queries` | `usize` | `100,000` | The most finished queries remembered, so that a retry with the same handle is not run again. |
 | `default_query_deadline` | `Duration` | `30s` | The deadline of a query that asks for none. |
@@ -453,12 +453,13 @@ independently-tracked budgets.
 | `read_queue_depth()` | Reads admitted (holding an inflight slot) but not yet holding an execution permit, including the FIFO front waiter. |
 
 A client that stops reading or disconnects does not hold a read indefinitely, though reclamation
-timing differs by where in the lifecycle the read is. A streamed HTTP result whose next piece the
-client has not taken for `slow_client_timeout` gives up its execution slot, inflight slot, memory and
-snapshot; one past its deadline or cancelled does so within about a second. A buffered JSON answer
-keeps its inflight slot, and the charge for its own bytes, until it is sent. A gRPC read, or a read
-handle consumed directly, is cancelled when its consumer leaves the row channel full for
-`slow_client_timeout`.
+timing differs by where in the lifecycle the read is. A streamed result whose next piece the client
+has not taken for `slow_client_timeout` gives up its execution slot, inflight slot, memory and
+snapshot; one past its deadline or cancelled does so within about a second. A gRPC client that takes
+none of what is left for another such timeout has its connection closed, with every call on it. A
+buffered JSON answer keeps its inflight slot, and the charge for its own bytes, until it is sent. A read handle consumed
+directly is cancelled when its consumer leaves the row channel full for `slow_client_timeout`; the
+HTTP and gRPC transports do not apply that limit to the reads they stream.
 
 A read cancelled **while still queued** (not yet holding an execution permit) releases its inflight
 permit and channel-slot reservation immediately, and the next FIFO waiter proceeds right away; a
@@ -478,10 +479,10 @@ the floor is taken for one that has stopped: its connection is closed part-way t
 so it gets a body cut short (over HTTP) or a failed connection (over gRPC) instead of a complete
 result, and retrying at the same rate ends the same way. A longer `slow_client_timeout` lowers the
 floor, for a program that builds its own `ServerConfig`; the server binary has no setting for it and
-runs with 30 s. A gRPC
-read has the row channel's limit too: it is cancelled although its connection is kept, so a client
-that takes longer than `slow_client_timeout` over one batch of large rows loses the read (at
-256 KiB/s, a batch of 8 MiB at the default 30 s).
+runs with 30 s. Over gRPC there is a second
+step: an HTTP/2 client returns flow-control credit in large steps, often half its window, and a read
+whose client returns none for the limit is released. With a 2 MiB window that is about 35 KiB/s at the
+default.
 
 Once a listener is stopping, the limit on a blocked write becomes `slow_client_timeout` or a quarter
 of the transport join deadline, whichever is less, and gRPC gains a second bound: a connection with

@@ -1,0 +1,68 @@
+/* The rules of the Schema drawer. */
+.schema p {
+  margin: 8px 0;
+  color: var(--text-2);
+}
+
+.schema h3 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+}
+
+.schema ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.schema-pages {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  color: var(--text-2);
+}
+
+.schema-pages button {
+  padding: 0 8px;
+}
+
+.schema li {
+  max-width: 100%;
+}
+
+.schema-unwritten {
+  display: block;
+  font: 12px / 1.45 var(--mono);
+  white-space: pre-wrap;
+}
+
+.schema li button {
+  max-width: 100%;
+  height: auto;
+  min-height: 30px;
+  padding: 5px 8px;
+  font: 12px / 1.45 var(--mono);
+  text-align: left;
+  white-space: pre-wrap;
+}
+
+.schema li button:hover {
+  background: var(--hover);
+}
+
+/* A name of many lines takes no more than a few. */
+.schema li bdi {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.schema li .more {
+  display: block;
+}

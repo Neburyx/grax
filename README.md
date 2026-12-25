@@ -73,10 +73,15 @@ It takes two optional positional arguments after `--`: a database path (a direct
 `grax.db`, created if missing) and a bind address (default `127.0.0.1:8080`). The example serves HTTP only and binds loopback
 only; it rejects non-loopback addresses.
 
-Warning: the server has no authentication or TLS, so any program on the same machine can connect and
-read or change the data. Do not keep data in it that you cannot lose. Its HTTP listener refuses a
-request with an `Origin` header, or one not addressed to an IP address or `localhost`, so a web page
-cannot change anything or read an answer. This applies to both the example server and the
+The server requires a request to name it by an IP address or `localhost` and to carry no `Origin`
+header, and over HTTP a method other than `GET` or `HEAD` needs `Content-Type: application/json`
+([request headers](spec/wire-format.md#request-headers)). So give a client an address or
+`localhost`: a server reached by a name (a container's or machine's host name,
+`host.docker.internal`) must be called by its IP address or through `localhost`. The server's log
+names the rule that refused a request.
+
+Warning: there is no authentication or TLS yet: any program that can connect can read and change all
+the data. Do not keep data in it that you cannot lose. This applies to both the example server and the
 `grax-server` binary.
 
 In a second terminal, connect with the REPL
@@ -105,8 +110,8 @@ error, and for a write the outcome is then unknown.
 A run that is not interactive (`-c` or piped input) exits with `0` for success, `1` for a failure, `2`
 when the outcome of a write is unknown and `3` when a write was committed but its result could not be
 shown; a script must not repeat that write. A script (`-c`, piped input or `:source`) stops at an
-unknown command, and at a `:begin`, `:commit` or `:rollback` that cannot be carried out. A line typed
-in a terminal keeps its error and the session goes on.
+unknown command, at a command that is not on its own line, and at a `:begin`, `:commit` or `:rollback`
+that cannot be carried out. A line typed in a terminal keeps its error and the session goes on.
 
 `grax open <path>` opens an existing database directory directly. It cannot open a database that a
 running server holds, so stop the server first.
@@ -119,7 +124,7 @@ bash scripts/grax-query.sh 'MATCH (p:Person) RETURN p.name AS name, p.age AS age
 bash scripts/grax-query.sh --health
 ```
 
-The example server has no authentication or TLS. See the warning under Quick start above. The
+The example server has no authentication or TLS; see Quick start above for what it requires. The
 `grax-server` binary serves HTTP on `127.0.0.1:7474` and gRPC on `127.0.0.1:7475` by default; the
 example serves HTTP only.
 

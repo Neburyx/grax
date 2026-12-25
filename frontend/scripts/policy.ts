@@ -51,7 +51,11 @@ const KINDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerD
 export const EDGES: Record<string, string[]> = {
   'packages/wire/package.json': [],
   'packages/client/package.json': ['@grax/wire'],
-  'packages/language/package.json': ['@codemirror/state', '@codemirror/view'],
+  'packages/language/package.json': [
+    '@codemirror/autocomplete',
+    '@codemirror/state',
+    '@codemirror/view',
+  ],
   'apps/browser/package.json': [
     '@grax/client',
     '@grax/language',

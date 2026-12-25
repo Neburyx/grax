@@ -8754,9 +8754,15 @@ async fn write_coalescing_a_half_done_write_claimed_by_cancel_or_deadline_fails_
     }
 }
 
-/// Three writes that each fit a limit alone but not together: the group is rolled back and every
-/// one of them, the one that crossed the limit too, is stored.
-async fn three_writes_too_large_together(tag: &str, max_write_bytes: u64, governed: Option<usize>) {
+/// Writes that each fit a limit but not together: the group is rolled back and every one of them,
+/// the one that crossed the limit too, is stored. With a byte limit, the first two stay under a
+/// quarter of it, so the third joins them.
+async fn writes_too_large_together(
+    tag: &str,
+    max_write_bytes: u64,
+    lengths: [usize; 3],
+    governed: Option<usize>,
+) {
     let path = tmp_path(tag);
     let _g = TempPath(path.clone());
     let limits = grax_storage::WriteLimits {
@@ -8777,6 +8783,7 @@ async fn three_writes_too_large_together(tag: &str, max_write_bytes: u64, govern
         entry_latch: Some(Arc::clone(&entry)),
         ..WriterHook::default()
     };
+    let run_again = Arc::clone(&hook.groups_run_again);
     let lane =
         WriterLane::new_with_hook(db.clone(), &cfg(64), claim(&db), hook).expect("build lane");
     let _open_entry = OpenLatchOnDrop(Arc::clone(&entry));
@@ -8789,9 +8796,9 @@ async fn three_writes_too_large_together(tag: &str, max_write_bytes: u64, govern
     entry_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("sentinel parked");
-    let big = "x".repeat(1_500);
-    let mut writes: Vec<_> = (0..3)
-        .map(|_| submit(format!("CREATE (:K {{p: '{big}'}})")))
+    let mut writes: Vec<_> = lengths
+        .into_iter()
+        .map(|len| submit(format!("CREATE (:K {{p: '{}'}})", "x".repeat(len))))
         .collect();
     for write in &mut writes {
         assert!(poll_once(write).is_pending());
@@ -8813,19 +8820,254 @@ async fn three_writes_too_large_together(tag: &str, max_write_bytes: u64, govern
         write.await.expect("each write fits alone");
     }
     drop(held);
+    assert_eq!(run_again.load(Ordering::SeqCst), 1);
     assert_eq!(node_count(&db), 4);
     assert_eq!(lane.active_writes(), 0);
 }
 
 #[tokio::test]
 async fn write_coalescing_writes_over_a_limit_together_are_all_stored() {
-    three_writes_too_large_together("coalesce-limit", 4_000, None).await;
+    writes_too_large_together("coalesce-limit", 8_000, [400, 400, 7_400], None).await;
 }
 
 #[tokio::test]
 async fn write_coalescing_writes_over_the_memory_ceiling_together_are_all_stored() {
     let unlimited = grax_storage::WriteLimits::default().max_write_bytes;
-    three_writes_too_large_together("coalesce-memory", unlimited, Some(4_000)).await;
+    let lengths = [1_500; 3];
+    writes_too_large_together("coalesce-memory", unlimited, lengths, Some(4_000)).await;
+}
+
+/// How many commits `writes` queued behind one another take, after the one that holds the writer.
+async fn commits_for(
+    tag: &str,
+    limits: grax_storage::WriteLimits,
+    mut hook: WriterHook,
+    writes: &[String],
+    deadline: Option<Duration>,
+) -> u64 {
+    let path = tmp_path(tag);
+    let _g = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create_with_limits(path, limits))
+        .expect("create database");
+    {
+        let w = db.storage().begin_write().expect("seed");
+        w.intern_label("K").expect("intern K");
+        w.intern_propkey("i").expect("intern i");
+        w.commit().expect("seed commit");
+    }
+    let (entry_tx, entry_rx) = std::sync::mpsc::channel::<()>();
+    let entry = Arc::new(Latch::new(entry_tx));
+    hook.entry_latch = Some(Arc::clone(&entry));
+    let lane =
+        WriterLane::new_with_hook(db.clone(), &cfg(64), claim(&db), hook).expect("build lane");
+    let _open_entry = OpenLatchOnDrop(Arc::clone(&entry));
+    let submit = |statement: String| {
+        let deadline = deadline.map(Deadline::after);
+        Box::pin(lane.execute_write(statement, no_params(), CancellationToken::new(), deadline))
+    };
+
+    let mut sentinel = submit("CREATE (:Sentinel)".to_owned());
+    assert!(poll_once(&mut sentinel).is_pending());
+    entry_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("sentinel parked");
+    let mut queued: Vec<_> = writes.iter().cloned().map(submit).collect();
+    for write in &mut queued {
+        assert!(poll_once(write).is_pending());
+    }
+    let commit_seq = || db.storage().begin_read().unwrap().commit_seq();
+    let before = commit_seq();
+    entry.open();
+    sentinel.await.expect("sentinel terminal");
+    for write in queued {
+        write.await.expect("stored");
+    }
+    // First in, first stored: node ids follow the order of submission.
+    let stored: Vec<i64> = (0..=writes.len() as u64 + 1)
+        .filter_map(|id| db.storage().node(grax_core::NodeId(id)).unwrap())
+        .filter_map(|node| match node.props.values().next() {
+            Some(Value::Int(i)) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stored, (1..=writes.len() as i64).collect::<Vec<_>>());
+    // The sentinel's own commit is not counted.
+    commit_seq() - before - 1
+}
+
+fn numbered_writes(count: usize) -> Vec<String> {
+    (1..=count)
+        .map(|i| format!("CREATE (:K {{i: {i}}})"))
+        .collect()
+}
+
+#[tokio::test]
+async fn write_coalescing_a_group_ends_when_its_time_is_up() {
+    let limits = grax_storage::WriteLimits::default();
+    let writes = numbered_writes(3);
+    let unbounded = commits_for(
+        "coalesce-time-off",
+        limits,
+        WriterHook::default(),
+        &writes,
+        None,
+    )
+    .await;
+    assert_eq!(unbounded, 1);
+    let hook = WriterHook {
+        group_time_budget: Some(Duration::ZERO),
+        ..WriterHook::default()
+    };
+    let bounded = commits_for("coalesce-time", limits, hook, &writes, None).await;
+    assert_eq!(bounded, 3);
+}
+
+#[tokio::test]
+async fn write_coalescing_a_group_ends_at_a_quarter_of_a_write_limit() {
+    let defaults = grax_storage::WriteLimits::default();
+    let writes = numbered_writes(6);
+    for (tag, limits) in [
+        (
+            "coalesce-quarter-bytes",
+            grax_storage::WriteLimits {
+                max_write_bytes: 400,
+                ..defaults
+            },
+        ),
+        (
+            "coalesce-quarter-mutations",
+            grax_storage::WriteLimits {
+                max_write_mutations: 24,
+                ..defaults
+            },
+        ),
+    ] {
+        let hook = WriterHook::default();
+        let run_again = Arc::clone(&hook.groups_run_again);
+        let commits = commits_for(tag, limits, hook, &writes, None).await;
+        assert!(commits > 1, "{tag}: {commits}");
+        assert_eq!(run_again.load(Ordering::SeqCst), 0, "{tag}");
+    }
+}
+
+#[tokio::test]
+async fn write_coalescing_a_group_ends_when_a_deadline_is_near() {
+    let limits = grax_storage::WriteLimits::default();
+    let writes = numbered_writes(3);
+    let hour = Duration::from_secs(3_600);
+    for (tag, margin, expected) in [
+        ("coalesce-far", Duration::ZERO, 1),
+        ("coalesce-near", 2 * hour, 3),
+    ] {
+        let hook = WriterHook {
+            group_deadline_margin: Some(margin),
+            ..WriterHook::default()
+        };
+        let commits = commits_for(tag, limits, hook, &writes, Some(hour)).await;
+        assert_eq!(commits, expected, "{tag}");
+    }
+}
+
+/// A member that expired while queued is answered where it stands and does not split the group.
+#[tokio::test]
+async fn write_coalescing_an_expired_member_does_not_end_a_group() {
+    let path = tmp_path("coalesce-expired");
+    let _g = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let (entry_tx, entry_rx) = std::sync::mpsc::channel::<()>();
+    let entry = Arc::new(Latch::new(entry_tx));
+    let hook = WriterHook {
+        entry_latch: Some(Arc::clone(&entry)),
+        ..WriterHook::default()
+    };
+    let lane =
+        WriterLane::new_with_hook(db.clone(), &cfg(64), claim(&db), hook).expect("build lane");
+    let _open_entry = OpenLatchOnDrop(Arc::clone(&entry));
+    let submit = |statement: &str, deadline: Option<Deadline>| {
+        Box::pin(lane.execute_write(
+            statement.into(),
+            no_params(),
+            CancellationToken::new(),
+            deadline,
+        ))
+    };
+
+    let mut sentinel = submit("CREATE (:Sentinel)", None);
+    assert!(poll_once(&mut sentinel).is_pending());
+    entry_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("sentinel parked");
+    let mut first = submit("CREATE (:First)", None);
+    let mut expired = submit("CREATE (:Expired)", Some(Deadline::after(Duration::ZERO)));
+    let mut last = submit("CREATE (:Last)", None);
+    for write in [&mut first, &mut expired, &mut last] {
+        assert!(poll_once(write).is_pending());
+    }
+    let commit_seq = || db.storage().begin_read().unwrap().commit_seq();
+    let before = commit_seq();
+
+    entry.open();
+    sentinel.await.expect("sentinel terminal");
+    first.await.expect("first");
+    let error = expired.await.expect_err("expired");
+    assert!(
+        matches!(error, ServerWriteError::DeadlineExceeded),
+        "{error:?}"
+    );
+    last.await.expect("last");
+    assert_eq!(commit_seq() - before, 2, "the sentinel's and one shared");
+}
+
+/// The parameters of a queued write count against the memory ceiling until it is answered.
+#[tokio::test]
+async fn write_coalescing_the_parameters_of_a_queued_write_are_charged() {
+    let path = tmp_path("coalesce-parameters");
+    let _g = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let (entry_tx, entry_rx) = std::sync::mpsc::channel::<()>();
+    let entry = Arc::new(Latch::new(entry_tx));
+    let hook = WriterHook {
+        entry_latch: Some(Arc::clone(&entry)),
+        ..WriterHook::default()
+    };
+    let lane =
+        WriterLane::new_with_hook(db.clone(), &cfg(64), claim(&db), hook).expect("build lane");
+    let _open_entry = OpenLatchOnDrop(Arc::clone(&entry));
+    let params = || HashMap::from([("v".to_owned(), Value::List(vec![Value::Int(1); 10_000]))]);
+    let submit = |statement: &str, params: HashMap<String, Value>| {
+        Box::pin(lane.execute_write(statement.into(), params, CancellationToken::new(), None))
+    };
+
+    let mut sentinel = submit("CREATE (:Sentinel)", no_params());
+    assert!(poll_once(&mut sentinel).is_pending());
+    entry_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("sentinel parked");
+    let governor = db.governor();
+    let before = governor.in_use_by(MemoryOwner::Query);
+    let mut queued = submit("CREATE (:K {p: $v})", params());
+    assert!(poll_once(&mut queued).is_pending());
+    let charged = governor.in_use_by(MemoryOwner::Query) - before;
+    assert!(charged >= 10_000 * size_of::<Value>(), "{charged}");
+
+    let held = governor
+        .try_reserve(
+            MemoryOwner::WriteOverlay,
+            governor.cap() - governor.in_use(),
+        )
+        .expect("hold the rest of the ceiling");
+    let refused = submit("CREATE (:K {p: $v})", params()).await;
+    let error = refused.expect_err("no room for the parameters");
+    assert_eq!(error.code(), ErrorCode::ResourceLimit, "{error:?}");
+    drop(held);
+
+    entry.open();
+    sentinel.await.expect("sentinel terminal");
+    queued.await.expect("queued write");
+    // The answer is sent before the job is dropped; the writer is joined first.
+    drop(lane);
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), before);
+    assert_eq!(node_count(&db), 2);
 }
 
 /// A member that fails with nothing staged may have failed on an earlier member's uncommitted
@@ -9031,6 +9273,10 @@ async fn a_value_the_index_refuses_in_a_group(statement: &str) -> (bool, bool, S
     let _g = TempPath(path.clone());
     let db =
         TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create database");
+    // The index is built by hand below. The scheduler would take the same job, and a segment run
+    // while it holds or waits for the write lane is refused as `Busy`.
+    db.begin_shutdown();
+    db.join().expect("stop the index scheduler");
     {
         let w = db.storage().begin_write().expect("seed");
         let l = w.intern_label("L").expect("intern L");

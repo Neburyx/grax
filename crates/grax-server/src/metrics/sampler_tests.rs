@@ -105,8 +105,8 @@ fn a_held_write_and_a_held_read_stop_neither_the_samples_nor_a_scrape() {
 
     let sampler = Sampler::new(WAIT);
     sampler.watch(database, guard).unwrap();
-    let ages =
-        ["engine", "files"].map(|group| format!("store_sample_age_seconds{{group=\"{group}\"}}"));
+    let ages = ["engine", "files", "index"]
+        .map(|group| format!("store_sample_age_seconds{{group=\"{group}\"}}"));
     let shown = render_when(&sampler, |shown| {
         ages.iter().all(|age| shown.contains_key(age))
     });
@@ -119,28 +119,32 @@ fn a_held_write_and_a_held_read_stop_neither_the_samples_nor_a_scrape() {
 }
 
 #[test]
-fn both_groups_are_read_at_once_and_a_hanging_read_holds_back_no_scrape() {
+fn every_group_is_read_at_once_and_a_hanging_read_holds_back_no_scrape() {
     let sampler = Sampler::new(WAIT);
     let (seen, reads) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
     let mut count = 0;
     sampler
         .start(
-            [Duration::from_millis(1), Duration::from_secs(3600)],
+            [
+                Duration::from_millis(1),
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+            ],
             move |group, _| {
                 count += 1;
                 seen.send(group).unwrap();
-                if count == 5 {
+                if count == 6 {
                     let _ = released.recv();
                 }
                 true
             },
         )
         .unwrap();
-    let first: Vec<Group> = (0..5).map(|_| reads.recv_timeout(WAIT).unwrap()).collect();
-    assert_eq!(first[..2], [Group::Engine, Group::Files]);
-    assert_eq!(first[2..], [Group::Engine; 3]);
-    // The fifth read hangs: no sixth starts, and a scrape still answers.
+    let first: Vec<Group> = (0..6).map(|_| reads.recv_timeout(WAIT).unwrap()).collect();
+    assert_eq!(first[..3], Group::ALL);
+    assert_eq!(first[3..], [Group::Engine; 3]);
+    // The sixth read hangs: no seventh starts, and a scrape still answers.
     assert!(reads.recv_timeout(Duration::from_millis(50)).is_err());
     assert!(sampler.render(Instant::now()).contains("store_engine_info"));
     sampler.stop();
@@ -156,7 +160,7 @@ fn a_read_is_told_when_it_began_and_the_next_is_due_from_then() {
     let sampler = Sampler::new(WAIT);
     let (seen, reads) = mpsc::channel();
     sampler
-        .start([ENGINE, FILES], move |group, began| {
+        .start([ENGINE, FILES, FILES], move |group, began| {
             let entered = Instant::now();
             seen.send((group, began, entered)).unwrap();
             if group == Group::Engine {
@@ -165,7 +169,7 @@ fn a_read_is_told_when_it_began_and_the_next_is_due_from_then() {
             true
         })
         .unwrap();
-    let mut began_of = [Vec::new(), Vec::new()];
+    let mut began_of = [Vec::new(), Vec::new(), Vec::new()];
     while began_of[0].len() < 4 || began_of[1].len() < 2 {
         let (group, began, entered) = reads.recv_timeout(WAIT).unwrap();
         // The start of this read, not its end.
@@ -173,7 +177,7 @@ fn a_read_is_told_when_it_began_and_the_next_is_due_from_then() {
         began_of[group as usize].push(began);
     }
     assert!(sampler.join());
-    let [engine, files] = began_of;
+    let [engine, files, _] = began_of;
     let apart: Vec<_> = engine.windows(2).map(|pair| pair[1] - pair[0]).collect();
     assert!(apart.iter().all(|apart| *apart >= ENGINE), "{apart:?}");
     // Due from the start of a read: from its end, every gap would be at least this.
@@ -190,16 +194,16 @@ fn a_panicking_read_fails_its_group_and_the_next_still_runs() {
     let sampler = Sampler::new(WAIT);
     let (seen, reads) = mpsc::channel();
     sampler
-        .start([Duration::from_secs(3600); 2], move |group, _| {
+        .start([Duration::from_secs(3600); 3], move |group, _| {
             seen.send(group).unwrap();
             assert!(group != Group::Engine, "a planted panic");
             true
         })
         .unwrap();
-    let read: BTreeSet<_> = (0..2)
+    let read: BTreeSet<_> = (0..3)
         .map(|_| reads.recv_timeout(WAIT).unwrap().label())
         .collect();
-    assert_eq!(read, BTreeSet::from(["engine", "files"]));
+    assert_eq!(read, BTreeSet::from(["engine", "files", "index"]));
     let failed = format!(
         "store_metric_unavailable{{metric=\"store_snapshots\",series=\"\",reason=\"{}\"}}",
         "read_failed"
@@ -224,7 +228,7 @@ fn a_read_out_past_the_limit_times_out_its_group_until_it_returns() {
     let mut engine_reads = 0;
     // The second engine read is held; files stay due all the while.
     sampler
-        .start([Duration::from_millis(20); 2], move |group, began| {
+        .start([Duration::from_millis(20); 3], move |group, began| {
             seen.send(group).unwrap();
             if group == Group::Engine {
                 engine_reads += 1;
@@ -290,7 +294,7 @@ fn a_late_result_is_dated_at_the_start_of_its_read() {
 fn a_read_that_ends_the_sampler_is_not_left_under_way() {
     let sampler = Sampler::new(WAIT);
     sampler
-        .start([Duration::from_secs(3600); 2], |_, _| false)
+        .start([Duration::from_secs(3600); 3], |_, _| false)
         .unwrap();
     assert!(sampler.join());
     let shown = sampler.render(Instant::now() + READ_LIMIT + WAIT);
@@ -306,7 +310,7 @@ fn a_blocked_read_is_waited_for_only_to_the_limit_and_counted_as_a_reader() {
     let (release, released) = mpsc::channel::<()>();
     let held = database.clone();
     sampler
-        .start([Duration::from_secs(3600); 2], move |_, _| {
+        .start([Duration::from_secs(3600); 3], move |_, _| {
             let Some(_reader) = held.acquire(&guard) else {
                 return false;
             };

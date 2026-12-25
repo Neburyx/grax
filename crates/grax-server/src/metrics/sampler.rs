@@ -13,15 +13,27 @@ use std::sync::{
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use grax_storage::{Availability, Database, Figure, StoreFileSignals, StoreSignals};
+use grax_storage::{
+    Availability, Database, Figure, IndexState, IndexSummary, IndexSummaryUnavailable,
+    StoreFileSignals, StoreSignals,
+};
 
 use super::catalogue::{Group, Signal};
 use super::registry::{Reading, Reason, Registry};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 
 /// The time between the starts of two reads of each group, in the order of [`Group::ALL`]. A walk
-/// of the store directory costs more the more files there are, so it runs less often.
-const INTERVALS: [Duration; Group::ALL.len()] = [Duration::from_secs(10), Duration::from_secs(60)];
+/// of the store directory costs more the more files there are, and a walk of the index rows more
+/// the more rows there are, so both run less often.
+const INTERVALS: [Duration; Group::ALL.len()] = [
+    Duration::from_secs(10),
+    Duration::from_secs(60),
+    Duration::from_secs(30),
+];
+
+/// The most catalog rows and job records, together, that one read of the index group walks. The
+/// read has no other bound on how long it holds its snapshot.
+const INDEX_ROW_BUDGET: u64 = 100_000;
 
 /// How old a read may be for a dropped service to still wait it out.
 const DROP_GRACE: Duration = Duration::from_secs(1);
@@ -97,7 +109,11 @@ impl Sampler {
             if let Some(hook) = &mut hook {
                 hook();
             }
-            sample(&registry, db.storage(), group, began);
+            if group == Group::Index {
+                publish_index(&registry, db.index_summary(INDEX_ROW_BUDGET), began);
+            } else {
+                sample(&registry, db.storage(), group, began);
+            }
             true
         })
     }
@@ -222,7 +238,46 @@ pub(super) fn sample(registry: &Registry, store: &Database, group: Group, began:
             let signals = store.store_file_signals();
             registry.publish(group, began, |signal| file_reading(&signals, signal));
         }
+        Group::Index => publish_index(registry, store.index_summary(INDEX_ROW_BUDGET), began),
     }
+}
+
+/// Publishes a summary of the index rows as observed at `began`. Without a summary the group fails
+/// as a whole and keeps the time of its last observation.
+pub(super) fn publish_index(
+    registry: &Registry,
+    summary: Result<IndexSummary, IndexSummaryUnavailable>,
+    began: Instant,
+) {
+    match summary {
+        Ok(summary) => registry.publish(Group::Index, began, |signal| {
+            index_reading(&summary, signal)
+        }),
+        Err(IndexSummaryUnavailable::RowBudget { .. }) => {
+            registry.fail(Group::Index, Reason::RowBudget);
+        }
+        Err(IndexSummaryUnavailable::Read(_)) => registry.fail(Group::Index, Reason::ReadFailed),
+    }
+}
+
+/// A figure the summary leaves out is unavailable, never zero.
+fn index_reading(summary: &IndexSummary, signal: Signal) -> Reading {
+    let value = match signal {
+        Signal::IndexGenerations(state) => summary.generations.map(|counts| match state {
+            IndexState::Building => counts.building,
+            IndexState::Online => counts.online,
+            IndexState::Failed => counts.failed,
+            IndexState::Dropping => counts.dropping,
+        }),
+        Signal::IndexJobs(kind, status) => summary.jobs.map(|counts| counts.get(kind, status)),
+        Signal::BacklogGenerations => summary.backlog.map(|backlog| backlog.generations),
+        Signal::BacklogEntries => summary.backlog.map(|backlog| backlog.entries),
+        Signal::UnreadableCatalogRows => Some(summary.unreadable_catalog_rows),
+        Signal::UnreadableJobRows => Some(summary.unreadable_job_rows),
+        Signal::UnreadableCountRows => Some(summary.unreadable_count_rows),
+        _ => return Reading::Unavailable(Reason::NotSampled),
+    };
+    value.map_or(Reading::Unavailable(Reason::UnreadableRows), Reading::Value)
 }
 
 fn reading<T: Copy + Into<u64>>(figure: &Figure<T>) -> Reading {
@@ -259,7 +314,14 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         Signal::WalBytes
         | Signal::PhysicalBytes
         | Signal::LiveTableFiles
-        | Signal::DiskFreeBytes => Reading::Unavailable(Reason::NotSampled),
+        | Signal::DiskFreeBytes
+        | Signal::IndexGenerations(_)
+        | Signal::IndexJobs(..)
+        | Signal::BacklogGenerations
+        | Signal::BacklogEntries
+        | Signal::UnreadableCatalogRows
+        | Signal::UnreadableJobRows
+        | Signal::UnreadableCountRows => Reading::Unavailable(Reason::NotSampled),
     }
 }
 

@@ -170,6 +170,9 @@ struct Shared {
     /// Held from an evaluation until its line is written, so that lines keep the order of what
     /// they say. Taken before `state`, and by no poll or snapshot.
     logged: Mutex<Logged>,
+    /// How many snapshots were asked for.
+    #[cfg(test)]
+    snapshots: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -184,11 +187,12 @@ impl Shared {
         if !last_of_shutdown && self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        let key = LogKey::of(&self.evaluate().evaluation);
+        let snapshot = self.evaluate();
+        let key = LogKey::of(&snapshot.evaluation);
         if logged.last.as_ref() == Some(&key) {
             return;
         }
-        key.log();
+        key.log(snapshot.generation);
         #[cfg(test)]
         logged.history.push(key.clone());
         logged.last = Some(key);
@@ -418,6 +422,8 @@ impl Poller {
                 state: Mutex::default(),
                 database: OnceLock::new(),
                 logged: Mutex::default(),
+                #[cfg(test)]
+                snapshots: Default::default(),
             }),
             threads: StopJoin::new(join_limit),
             panicked: AtomicBool::new(false),
@@ -509,7 +515,14 @@ impl Poller {
     }
 
     pub(crate) fn snapshot(&self) -> ReadinessSnapshot {
+        #[cfg(test)]
+        self.shared.snapshots.fetch_add(1, Ordering::SeqCst);
         self.shared.evaluate()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshots_asked(&self) -> u64 {
+        self.shared.snapshots.load(Ordering::SeqCst)
     }
 
     /// The health the last poll found, with any failure the store has on record, however long ago
@@ -627,8 +640,12 @@ impl LogKey {
         }
     }
 
-    fn log(&self) {
+    /// `generation` is the one at which the publisher saw the change. It also rises without a
+    /// line, so it is no part of the key.
+    fn log(&self, generation: u64) {
         tracing::info!(
+            generation,
+            engine_identity = grax::build_identity().storage_engine.persisted_name(),
             readiness = self.readiness.as_str(),
             health = health_name(self.health),
             reasons = %reason_names(&self.reasons),

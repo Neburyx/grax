@@ -3,8 +3,11 @@
 //! A help text says what a figure leaves out, so that an estimate or a count with a gap is never
 //! read as exact.
 
-use grax::StorageHealthState;
+use grax::{PressureState, StorageHealthState};
 use grax_storage::{IndexState, JobKind, JobStatus, MemoryClassName};
+
+use crate::readiness::{ObservedCondition, Readiness, Reason};
+use crate::ServiceState;
 
 /// The label value naming the engine. It is the one place the engine is named.
 pub(super) const ENGINE: &str = "rocksdb";
@@ -37,16 +40,19 @@ pub(super) enum Group {
     Recovery,
     /// What the service's own polls of the store found.
     Health,
+    /// The service's answer to whether it should be given work, taken at the scrape.
+    Readiness,
 }
 
 impl Group {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Engine,
         Self::Files,
         Self::Index,
         Self::Process,
         Self::Recovery,
         Self::Health,
+        Self::Readiness,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -57,6 +63,7 @@ impl Group {
             Self::Process => "process",
             Self::Recovery => "recovery",
             Self::Health => "health",
+            Self::Readiness => "readiness",
         }
     }
 }
@@ -118,6 +125,21 @@ pub(super) enum Signal {
     /// One while the store's health is this one.
     HealthState(StorageHealthState),
     BackgroundErrors,
+    /// One while the answer is this one.
+    ReadinessIs(Readiness),
+    /// One while this reason holds.
+    ReasonHolds(Reason),
+    ReadinessGeneration,
+    /// One while the service is in this state.
+    ServiceStateIs(ServiceState),
+    /// One while this is the pressure that can be claimed, `None` for unknown.
+    PressureIs(Option<PressureState>),
+    /// One while the last poll found this health.
+    ObservedHealth(StorageHealthState),
+    /// One while the reason is held and its condition was last seen so.
+    HoldObserved(Reason, ObservedCondition),
+    HoldRemaining(Reason),
+    ResidentOverCeiling,
 }
 
 impl Signal {
@@ -739,5 +761,223 @@ pub(super) const METRICS: &[Metric] = &[
         single!(BackgroundErrors),
         "The engine's count of background errors since open, on the default keyspace only. It is \
          not a health state. It keeps its last value when the polls stop: see the group's age.",
+    ),
+    gauge(
+        Group::Process,
+        "store_resident_over_memory_ceiling",
+        Unit::Count,
+        single!(ResidentOverCeiling),
+        "1 while the process's resident memory is above the memory ceiling. It does not change readiness.",
+    ),
+    gauge(
+        Group::Readiness,
+        "store_readiness",
+        Unit::Count,
+        &[
+            Series {
+                labels: &[("state", "ready")],
+                signal: Signal::ReadinessIs(Readiness::Ready),
+            },
+            Series {
+                labels: &[("state", "degraded")],
+                signal: Signal::ReadinessIs(Readiness::Degraded),
+            },
+            Series {
+                labels: &[("state", "not_ready")],
+                signal: Signal::ReadinessIs(Readiness::NotReady),
+            },
+        ],
+        "1 for the answer to whether the service should be given work, 0 for the others.",
+    ),
+    gauge(
+        Group::Readiness,
+        "store_readiness_reason",
+        Unit::Count,
+        &[
+            Series {
+                labels: &[("reason", "lifecycle_failed")],
+                signal: Signal::ReasonHolds(Reason::LifecycleFailed),
+            },
+            Series {
+                labels: &[("reason", "stopped")],
+                signal: Signal::ReasonHolds(Reason::Stopped),
+            },
+            Series {
+                labels: &[("reason", "stopping")],
+                signal: Signal::ReasonHolds(Reason::Stopping),
+            },
+            Series {
+                labels: &[("reason", "draining")],
+                signal: Signal::ReasonHolds(Reason::Draining),
+            },
+            Series {
+                labels: &[("reason", "storage_failed")],
+                signal: Signal::ReasonHolds(Reason::StorageFailed),
+            },
+            Series {
+                labels: &[("reason", "write_unavailable")],
+                signal: Signal::ReasonHolds(Reason::WriteUnavailable),
+            },
+            Series {
+                labels: &[("reason", "write_check_failing")],
+                signal: Signal::ReasonHolds(Reason::WriteCheckFailing),
+            },
+            Series {
+                labels: &[("reason", "read_check_failing")],
+                signal: Signal::ReasonHolds(Reason::ReadCheckFailing),
+            },
+            Series {
+                labels: &[("reason", "storage_unknown")],
+                signal: Signal::ReasonHolds(Reason::StorageUnknown),
+            },
+            Series {
+                labels: &[("reason", "maintenance")],
+                signal: Signal::ReasonHolds(Reason::Maintenance),
+            },
+            Series {
+                labels: &[("reason", "writer_stopped")],
+                signal: Signal::ReasonHolds(Reason::WriterStopped),
+            },
+            Series {
+                labels: &[("reason", "scheduler_stopped")],
+                signal: Signal::ReasonHolds(Reason::SchedulerStopped),
+            },
+            Series {
+                labels: &[("reason", "stalled")],
+                signal: Signal::ReasonHolds(Reason::Stalled),
+            },
+            Series {
+                labels: &[("reason", "memory_pressure")],
+                signal: Signal::ReasonHolds(Reason::MemoryPressure),
+            },
+            Series {
+                labels: &[("reason", "scheduler_failing")],
+                signal: Signal::ReasonHolds(Reason::SchedulerFailing),
+            },
+        ],
+        "1 for each condition that holds against readiness.",
+    ),
+    gauge(
+        Group::Readiness,
+        "store_readiness_generation",
+        Unit::Count,
+        single!(ReadinessGeneration),
+        "Rises whenever the answer differs from the one before it, the time left of a hold included.",
+    ),
+    gauge(
+        Group::Readiness,
+        "store_service_state",
+        Unit::Count,
+        &[
+            Series {
+                labels: &[("state", "running")],
+                signal: Signal::ServiceStateIs(ServiceState::Running),
+            },
+            Series {
+                labels: &[("state", "draining")],
+                signal: Signal::ServiceStateIs(ServiceState::Draining),
+            },
+            Series {
+                labels: &[("state", "stopping")],
+                signal: Signal::ServiceStateIs(ServiceState::Stopping),
+            },
+            Series {
+                labels: &[("state", "stopped")],
+                signal: Signal::ServiceStateIs(ServiceState::Stopped),
+            },
+            Series {
+                labels: &[("state", "failed")],
+                signal: Signal::ServiceStateIs(ServiceState::Failed),
+            },
+        ],
+        "1 for the service's state, 0 for every other state.",
+    ),
+    gauge(
+        Group::Readiness,
+        "store_memory_pressure",
+        Unit::Count,
+        &[
+            Series {
+                labels: &[("state", "clear")],
+                signal: Signal::PressureIs(Some(PressureState::Normal)),
+            },
+            Series {
+                labels: &[("state", "pressured")],
+                signal: Signal::PressureIs(Some(PressureState::Pressure)),
+            },
+            Series {
+                labels: &[("state", "unknown")],
+                signal: Signal::PressureIs(None),
+            },
+        ],
+        "1 for the memory pressure that can be claimed. A clear reading that is no longer current counts as unknown.",
+    ),
+    gauge(
+        Group::Readiness,
+        "store_observed_storage_health",
+        Unit::Count,
+        &[
+            Series {
+                labels: &[("state", "healthy")],
+                signal: Signal::ObservedHealth(StorageHealthState::Healthy),
+            },
+            Series {
+                labels: &[("state", "stalled")],
+                signal: Signal::ObservedHealth(StorageHealthState::Stalled),
+            },
+            Series {
+                labels: &[("state", "unknown")],
+                signal: Signal::ObservedHealth(StorageHealthState::Unknown),
+            },
+            Series {
+                labels: &[("state", "write_unavailable")],
+                signal: Signal::ObservedHealth(StorageHealthState::WriteUnavailable),
+            },
+            Series {
+                labels: &[("state", "failed")],
+                signal: Signal::ObservedHealth(StorageHealthState::Failed),
+            },
+        ],
+        "1 for the health the last poll found, however old: see store_health_state for the health that still holds.",
+    ),
+    gauge(
+        Group::Readiness,
+        "store_readiness_hold_condition_observed",
+        Unit::Count,
+        &[
+            Series {
+                labels: &[("condition", "stalled"), ("observed", "absent")],
+                signal: Signal::HoldObserved(Reason::Stalled, ObservedCondition::Absent),
+            },
+            Series {
+                labels: &[("condition", "stalled"), ("observed", "unknown")],
+                signal: Signal::HoldObserved(Reason::Stalled, ObservedCondition::Unknown),
+            },
+            Series {
+                labels: &[("condition", "memory_pressure"), ("observed", "absent")],
+                signal: Signal::HoldObserved(Reason::MemoryPressure, ObservedCondition::Absent),
+            },
+            Series {
+                labels: &[("condition", "memory_pressure"), ("observed", "unknown")],
+                signal: Signal::HoldObserved(Reason::MemoryPressure, ObservedCondition::Unknown),
+            },
+        ],
+        "For a condition that still counts though it is no longer seen: 1 for how it was last seen. No series otherwise.",
+    ),
+    gauge(
+        Group::Readiness,
+        "store_readiness_hold_remaining_seconds",
+        Unit::Seconds,
+        &[
+            Series {
+                labels: &[("condition", "stalled")],
+                signal: Signal::HoldRemaining(Reason::Stalled),
+            },
+            Series {
+                labels: &[("condition", "memory_pressure")],
+                signal: Signal::HoldRemaining(Reason::MemoryPressure),
+            },
+        ],
+        "How much longer a held condition must be seen to be clear. No series for one not held.",
     ),
 ];

@@ -275,7 +275,7 @@ convenience `router` wrapper) build the complete route surface:
 | `POST` | `/query` | Execute a query (read, write, or DDL, per the request's mode) |
 | `POST` | `/query/cancel` | Cancel a query |
 | `GET` | `/health` | Service state and load (below) |
-| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. The index figures are read only from the first request on, so that one shows none; each read of them takes one of `max_open_read_txns` while it runs, so with `max_read_concurrency` as high as that limit a client read can be refused as busy meanwhile. One stuck read stops all sampling: the other groups keep their last values, and only `store_sample_age_seconds` shows it. The index scheduler's figures are read at the request, and are absent when there is no reading; failing background work is counted by kind and error code, and a warning in the log names the job or row; not subject to `max_response_bytes` |
+| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. The index figures are read only from the first request on, so that one shows none; each read of them takes one of `max_open_read_txns` while it runs, so with `max_read_concurrency` as high as that limit a client read can be refused as busy meanwhile. One stuck read stops all sampling: the other groups keep their last values, and only `store_sample_age_seconds` shows it. The index scheduler's state, failure count and ceiling flag come from the readiness answer, and its other figures are read at the request; each is absent when there is no reading; failing background work is counted by kind and error code, and a warning in the log names the job or row; not subject to `max_response_bytes` |
 | `GET` | `/indexes` | Enumerate indexes |
 | `POST` | `/indexes` | Create an index (committing) |
 | `DELETE` | `/indexes` | Drop an index (committing) |
@@ -475,12 +475,12 @@ involved.
 ## Readiness
 
 `ExecutionService::readiness()` says whether the service should be given work: `ready`, `degraded`
-(ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds. `Health`
-carries the answer, the reasons and, for a condition that is held, the time left over HTTP and gRPC
-(`spec/wire-format.md`). The service looks about
-once a second and logs a change it finds as `readiness changed`, so one that comes and goes between two
-looks, as a short compaction can, is not logged; in a shutdown the last such line is the one that says
-the service is draining.
+(ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds.
+`Health` carries the answer, the reasons and, for a condition that is held, the time left over HTTP
+and gRPC (`spec/wire-format.md`). The service looks about once a second and logs a change it finds
+as `readiness changed`, with the generation of the answer it saw and the storage engine's name
+(`engine_identity`). A change that comes and goes between two looks, as a short compaction can, is
+therefore not logged. In a shutdown the last such line is the one that says the service is draining.
 
 The service polls its store about once a second. One thread of its own makes the engine calls and
 a second publishes the answer, which itself calls no engine:
@@ -509,9 +509,11 @@ Prometheus text format (version `0.0.4`). Like every route it has no authenticat
 store and the server's process: there are no figures about requests or their latency.
 
 A scrape returns what was last read and never calls the engine. It also takes the answer to whether
-the service is ready, as `GET /health` does, for the health figures and the index scheduler's, which
-are absent when there is no reading. The figures come in groups,
-refreshed as follows, so a value can be that old, or older while a read is slow:
+the service is ready, as `GET /health` does, for the health and readiness figures and for the index
+scheduler's state, failure count and ceiling flag. The scheduler's segment and wait counters and its
+failing-work figures are read at the request. A scheduler figure with no reading is absent. The
+figures come in groups, refreshed as follows, so a value can be that old, or older while a read is
+slow:
 
 | Group | Holds | Refreshed |
 |---|---|---|
@@ -521,19 +523,23 @@ refreshed as follows, so a value can be that old, or older while a read is slow:
 | `process` | the process's memory and the open reads | every 10 s |
 | `recovery` | what the open of the database reported | once, when the server starts; there is none for a database that start created, or for a service handed an open one |
 | `health` | the store's health and its background-error count, from a poll about once a second | at each scrape, from the latest poll and any failure recorded since |
+| `readiness` | the readiness answer, the service's state, memory pressure and the holds | at each scrape; nothing is stored |
 
 One thread reads the `engine`, `files`, `index` and `process` groups. No new read starts once a
 shutdown has closed admission.
 
 - Store figures have names starting `store_`. The `# HELP` line of each says what it leaves out;
   several are estimates.
-- `store_sample_age_seconds` gives the age of each group. The age of `recovery` is the time since
-  the open was reported, so it only grows.
+- `store_sample_age_seconds` gives the age of each group but `readiness`, whose figures are the
+  answer at the scrape. The age of `recovery` is the time since the open was reported, so it only
+  grows.
 - The age of `health` is that of the latest poll. When that poll is more than 5 s old, `store_health_state`
   turns `unknown`, unless a failure is on record; `store_background_errors` keeps its last value.
 - A series with no value is left out and listed in `store_metric_unavailable`, with the reason
-  `not_sampled`, `read_failed`, `busy` (no read slot was free), `timed_out`, `unsupported_platform`,
-  `unreadable_rows` or `row_budget` (one read of the index figures walks at most 100,000 rows).
+  `not_sampled`, `read_failed`, `busy` (the store takes no new read now: no read slot is free, or a
+  compaction is running), `timed_out`, `unsupported_platform`, `unreadable_rows` or `row_budget`
+  (one read of the index figures walks at most 100,000 rows). The two hold figures are the
+  exception: for a condition that is not held they have no series and are not listed.
 - `store_metric_partial` lists a series whose value leaves something uncounted.
 - `store_signal_unimplemented` names the signals that are not published at all.
 - Counters start again from zero when the database is opened again.
@@ -561,6 +567,10 @@ shutdown has closed admission.
 | `store_open_reads`, `store_open_reads_max`, `store_oldest_read_age_seconds`, `store_oldest_snapshot_age_seconds` | reads open and their limit, and the age of the oldest read and engine snapshot |
 | `store_recovery_open_seconds`, `store_recovery_log_bytes_before_open` | how long the open took, and the log bytes there before it (not what was replayed) |
 | `store_health_state`, `store_background_errors` | 1 for the current health state, and the engine's count of background errors since open |
+| `store_readiness`, `store_readiness_reason`, `store_readiness_generation` | the answer `GET /health` gives, its reasons and its generation, taken at the scrape |
+| `store_service_state`, `store_memory_pressure`, `store_observed_storage_health` | the service's state, the memory pressure that can be claimed, and the health the last poll found |
+| `store_readiness_hold_condition_observed`, `store_readiness_hold_remaining_seconds` | for a condition that is still held: how it was last seen and how much longer it counts; no series otherwise |
+| `store_resident_over_memory_ceiling` | 1 while resident memory is above the memory ceiling; readiness does not change with it |
 | `store_scheduler_state`, `store_scheduler_consecutive_failures`, `store_scheduler_backoff_at_ceiling` | the index scheduler's state, its failed ticks in a row and whether it retries at its longest interval |
 | `store_scheduler_segments_started_total`, `store_scheduler_idle_waits_total` | work segments started and waits with no work |
 | `store_scheduler_failing_subjects`, `store_scheduler_failures_truncated`, `store_scheduler_tick_ended_by` | failing background work by kind and error code, whether the list was cut, and what ended the last tick |

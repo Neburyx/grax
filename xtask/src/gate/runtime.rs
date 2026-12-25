@@ -109,7 +109,7 @@ pub fn edge_id_skip_runs() -> [Vec<String>; 3] {
         run(
             "graxbench",
             &["--bin", "paired-driver", "--features", "edge-id-skip"],
-            "test(survivor_arm)",
+            "test(survivor_arm) | test(of_the_control)",
         ),
     ]
 }
@@ -216,7 +216,7 @@ mod tests {
                 ),
                 format!(
                     "{HEAD} -p graxbench --bin paired-driver --features edge-id-skip -E \
-                     test(survivor_arm)"
+                     test(survivor_arm) | test(of_the_control)"
                 ),
             ]
         );

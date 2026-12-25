@@ -9,6 +9,8 @@ use grax_storage::Database;
 use crate::arm;
 
 #[cfg(test)]
+mod chain;
+#[cfg(test)]
 mod chain_input;
 mod disk;
 mod drive;

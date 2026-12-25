@@ -12,6 +12,7 @@ arms=$(cd "$(dirname "$0")" && pwd)
 bench=$(dirname "$arms")
 tree=${1:?usage: tag-copy.sh TREE|--main-hash}
 shared=(graxbench/src/bin/paired-driver.rs
+    graxbench/src/paired/chain.rs
     graxbench/src/paired/chain_input.rs
     graxbench/src/paired/{mod,disk,drive,engine_log,gate,identity,latency,lookup,memory,mix,observe,record,settings}.rs
     graxbench/src/paired/space.rs

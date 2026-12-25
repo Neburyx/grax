@@ -68,7 +68,7 @@ class Comparison:
     marks: tuple
 
 
-def _checked(runs) -> dict:
+def checked(runs) -> dict:
     """The runs by cell and warm state, or a refusal of them all: a run counted twice could stand in
     for one that is missing."""
     if len({run.sha256 for run in runs}) != len(runs):
@@ -202,7 +202,7 @@ def compare(runs, filter_proof) -> tuple[Comparison, ...]:
     """
     if any(type(held) is not bool for held in filter_proof.values()):
         raise Refused("the filter's proof is stated as neither held nor not")
-    by_cell = _checked(tuple(runs))
+    by_cell = checked(tuple(runs))
     found = []
     for cell in write_cells.cells():
         if cell.kind not in KINDS:

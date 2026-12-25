@@ -41,6 +41,9 @@ class Run:
     driver_source: str
     figures: dict
     phases: list
+    # As the record holds them, not checked here: `None` when it holds none.
+    engine_records: object
+    engine_log_sha256: object
 
 
 def _get(holder, name, kind, what=None):
@@ -124,6 +127,8 @@ def read_run(text: str, frozen_profile: str) -> Run:
         driver_source=_get(record, "driver_source_sha256", str),
         figures=figures,
         phases=phases,
+        engine_records=record.get("engine_records"),
+        engine_log_sha256=record.get("engine_log_sha256"),
     )
 
 

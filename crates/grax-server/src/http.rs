@@ -130,6 +130,7 @@ pub fn http_status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::ArithmeticOverflow
         | ErrorCode::CapacityError
         | ErrorCode::SchedulerPanicked
+        | ErrorCode::OutcomeUnknown
         | ErrorCode::InvalidConfiguration
         | ErrorCode::UnsupportedFile
         | ErrorCode::IoError

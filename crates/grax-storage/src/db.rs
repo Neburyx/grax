@@ -2754,7 +2754,9 @@ impl Database {
                         .record(budget.totals());
                 }
                 drop(budget);
-            })?;
+            })
+            // Maintenance reports the cause: what a failed commit left is its own to say.
+            .map_err(|failure| failure.error)?;
         }
         Ok(outcome)
     }
@@ -2984,14 +2986,16 @@ impl Database {
     /// # Errors
     ///
     /// A failure before anything of this call's committed is returned as it is, and nothing
-    /// changed, unless it is the engine's commit itself that failed.
+    /// changed, unless the engine's commit failed without proving that nothing was written. A
+    /// conflict proves it (the engine turns the commit away while validating it) and counts as a
+    /// failure ahead of that commit.
     /// [`StorageError::WriteTooLarge`] for a generation left `Failed` is returned only when nothing
     /// else stopped the call: as it is if nothing committed, and otherwise as
     /// [`StorageError::PartialCompletion`] with the jobs created and [`CommitOutcome::Definite`]. A
     /// later failure ahead of a commit (a refused or cancelled wait for the lane included) is
     /// returned as [`StorageError::PartialCompletion`] with the cleanup jobs the committed
-    /// transactions created and [`CommitOutcome::Definite`]. A failure **of a commit itself** (I/O,
-    /// a full device, stopped writes, corruption, a conflict) is returned as
+    /// transactions created and [`CommitOutcome::Definite`]. Any other failure **of a commit
+    /// itself** (I/O, a full device, stopped writes, corruption) is returned as
     /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`], not as
     /// [`StorageError::Io`], [`StorageError::Busy`] or the like, which are its cause.
     /// [`StorageError::code`] gives the cause's code, but [`StorageError::Io`],
@@ -3227,12 +3231,14 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// A failure before anything was deleted is returned as it is, and nothing changed, unless it
-    /// is the engine's commit itself that failed. Once a chunk has committed, a failure before a
+    /// A failure before anything was deleted is returned as it is, and nothing changed, unless the
+    /// engine's commit failed without proving that nothing was written. A conflict proves it (the
+    /// engine turns the commit away while validating it) and counts as a failure ahead of that
+    /// commit. Once a chunk has committed, a failure before a
     /// later chunk's engine commit (a refused or cancelled wait for the lane, a read error) is
     /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Definite`] and `Pruned` counting
-    /// the rows of the committed chunks; those stay deleted. An error from the engine's commit
-    /// itself, on any chunk, is that wrapper with [`CommitOutcome::Unknown`], and `Pruned` counts
+    /// the rows of the committed chunks; those stay deleted. Any other error from the engine's
+    /// commit, on any chunk, is that wrapper with [`CommitOutcome::Unknown`], and `Pruned` counts
     /// the earlier chunks alone, which may be none. [`StorageError::code`] gives the cause's code,
     /// but [`StorageError::Io`], [`StorageError::NoSpace`], [`StorageError::BackgroundFailure`] and
     /// [`StorageError::WriteStopped`] share one, so a caller that needs the exact failure or the
@@ -5534,13 +5540,15 @@ impl<'db> WriteTxn<'db> {
     /// and expiry: it is never reinterpreted as either. Certainty has a later boundary, the engine's
     /// own commit, which is the last step of that call: a failure ahead of it, inside the session or
     /// before it, changed nothing, and an error from it leaves it unknown whether the writes are
-    /// durable.
+    /// durable and is returned as [`StorageError::CommitUnknown`]. A conflict the engine reports
+    /// from validating the commit wrote nothing and is [`StorageError::Busy`].
     #[doc(hidden)]
     pub fn commit_with_fallible_entry(
         mut self,
         on_commit_entry: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<u64, StorageError> {
-        Ok(self.commit_inner(on_commit_entry)?)
+        self.commit_inner(on_commit_entry)
+            .map_err(CommitError::into_public)
     }
 
     fn commit_inner(
@@ -5640,9 +5648,11 @@ impl<'db> WriteTxn<'db> {
     /// names are published and accumulated [`CommitEffects`] are delivered. Both are
     /// best-effort/infallible and cannot turn the `Ok` into an `Err` (ADR-036/041/048). A failure ahead of the engine's
     /// commit changed nothing; an error from that commit leaves it unknown whether the writes are
-    /// durable.
+    /// durable and is returned as [`StorageError::CommitUnknown`], unless the engine reports it from
+    /// validating the commit, which writes nothing.
     pub fn commit(mut self) -> Result<u64, StorageError> {
-        Ok(self.commit_inner(|| Ok(()))?)
+        self.commit_inner(|| Ok(()))
+            .map_err(CommitError::into_public)
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -11213,7 +11223,7 @@ mod phase5_tests {
 
         let refused = Database::run_prune_admitted_phase(w, 0, scope, None)
             .map(|(deleted, _)| deleted)
-            .map_err(StorageError::from);
+            .map_err(|failure| failure.error);
 
         assert!(
             matches!(refused, Err(StorageError::Corrupt(_))),

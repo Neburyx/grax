@@ -307,15 +307,17 @@ fsync begins, it is never interrupted:
 |---|---|
 | Cancellation observed → terminal `Cancelled` | Cancellation/deadline are no longer consulted |
 | Deadline exceeded → terminal `DeadlineExceeded` | Once fsync begins, it is **never interrupted** |
-| Any other terminal error → `Failed(error.code())` | A durable success is never turned into a timeout or cancellation — a successful commit → `Committed` |
+| Any other terminal error → `Failed(error.code())`, or `Unknown` | A durable success is never turned into a timeout or cancellation — a successful commit → `Committed` |
 
-The mapping from any terminal candidate to a recorded status is total, with no third option:
-`Ok(_) → Committed`, `Err(error) → Failed(error.code())`. **No `OutcomeUnknown` variant exists on
-the server write surface** — ADR-037 defines `OutcomeUnknown` as a **client-side** (SDK/CLI)
-classification, never a server response; today only test harnesses model it, since Phase 6's own
-CLI client doesn't exist yet.
+The mapping from any terminal candidate to a recorded status is total: `Ok(_) → Committed`, an error
+with the code `OUTCOME_UNKNOWN` → `Unknown`, and any other error → `Failed(error.code())`.
+**`OUTCOME_UNKNOWN`** (HTTP 500, gRPC `Unknown`) is answered when the storage engine's own commit
+returned an error that does not prove nothing was written: the change may or may not have been
+stored, so read the data back before you repeat the request
+([wire format, "Unknown outcomes"](../../spec/wire-format.md#unknown-outcomes)). A client that loses
+the connection before an answer arrives is in the same position (ADR-037).
 
-The definitive terminal status (`Committed` or `Failed`) is recorded independently of, and before,
+The terminal status (`Committed`, `Failed` or `Unknown`) is recorded independently of, and before,
 any attempt to deliver a response — a client that disconnects before receiving its response still
 gets a correctly recorded terminal outcome server-side; only delivery, not execution truth, is
 affected.

@@ -177,7 +177,10 @@ fn log_limit_child_entrypoint() {
     let db = Database::create(path).unwrap();
     let value = PropMap::from([(PropKeyId(1), Value::Str("x".repeat(32 * 1024)))]);
     let failed = (0..1_000).find_map(|_| db.create_node(Vec::new(), value.clone()).err());
-    assert!(matches!(failed, Some(StorageError::Io(_))), "{failed:?}");
+    assert!(
+        matches!(&failed, Some(StorageError::CommitUnknown { cause }) if matches!(**cause, StorageError::Io(_))),
+        "{failed:?}"
+    );
     assert!(
         db.write_refusal().is_none(),
         "the engine answers, not the record"

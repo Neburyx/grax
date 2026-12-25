@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use grax_core::{DatabaseId, ErrorCode};
+use grax_wire::decode_operation_refusal;
 use grax_wire::fixtures::{all_cases, FixtureCase, FixtureEncoding, FixtureFamily};
 use grax_wire::proto::{self, row_batch, RowBatch, RunRequest};
 use grax_wire::{
@@ -892,7 +893,13 @@ fn health_and_admin_cases_decode_with_their_twins() {
         expected.iter().map(String::as_str).collect()
     );
     // (name, decoder); only the schema has a `grax.v1` message, so only it has a twin.
-    let admin: [(&str, Decodes); 4] = [
+    let admin: [(&str, Decodes); 6] = [
+        ("operation_refusal_busy_reads", |b| {
+            decode_operation_refusal(b).is_ok()
+        }),
+        ("operation_refusal_failed", |b| {
+            decode_operation_refusal(b).is_ok()
+        }),
         ("index_ddl_request", |b| decode_index_ddl_request(b).is_ok()),
         ("index_job", |b| decode_index_job(b).is_ok()),
         ("index_list", |b| decode_index_list(b).is_ok()),
@@ -914,6 +921,14 @@ fn health_and_admin_cases_decode_with_their_twins() {
             r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown"},"memory_pressure":"unknown","readiness":"not_ready","reasons":["storage_unknown","memory_pressure"],"generation":1,"holds":[]}"#,
         ),
         ("health.capability_populated", HEALTH_POPULATED),
+        (
+            "admin.operation_refusal_busy_reads",
+            r#"{"format_version":3,"refusal":"busy_reads","writer_age":{"status":"absent"},"oldest_read_age":{"status":"present","age_ms":9007199254740993}}"#,
+        ),
+        (
+            "admin.operation_refusal_failed",
+            r#"{"format_version":3,"refusal":"failed","code":"IO_ERROR"}"#,
+        ),
         (
             "admin.index_ddl_request",
             r#"{"label":"Person","property":"name","format_version":3}"#,
@@ -1267,7 +1282,7 @@ type Refuses = fn(&[u8]) -> Result<(), String>;
 
 /// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
 /// refuses a version other than `CURRENT`.
-const JSON_VERSIONED: [(&str, &str, Refuses); 13] = [
+const JSON_VERSIONED: [(&str, &str, Refuses); 14] = [
     ("request", "request.mode_read", |b| {
         refusal(decode_request(b))
     }),
@@ -1309,6 +1324,11 @@ const JSON_VERSIONED: [(&str, &str, Refuses); 13] = [
     ("ndjson_terminal", "ndjson.terminal_clean", |b| {
         refusal(from_json::<WireNdjsonRecord>(text(b)))
     }),
+    (
+        "operation_refusal",
+        "admin.operation_refusal_busy_reads",
+        |b| refusal(decode_operation_refusal(b)),
+    ),
 ];
 
 const PROTOBUF_VERSIONED: [(&str, &str, Refuses); 7] = [
@@ -1643,6 +1663,8 @@ fn producer_covers_every_family_twin_and_pinned_id() {
     // Twinned rows only: the boundary and version cases are outside the twin rule, and so are the
     // Value refusals and the `.ndjson` streams. The query handle is twinned.
     let twinless = [
+        "admin.operation_refusal_busy_reads",
+        "admin.operation_refusal_failed",
         "admin.index_ddl_request",
         "admin.index_job",
         "admin.index_list",

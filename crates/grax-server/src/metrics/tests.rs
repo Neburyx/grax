@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use grax_storage::MemoryClassName;
+
 use super::catalogue::{Group, Kind, Signal, Unit, METRICS};
 use super::registry::{header, sample, Reading, Reason, Registry};
 
@@ -162,6 +164,42 @@ fn distinct(signal: Signal) -> u64 {
         Signal::UnreadableCatalogRows => 332,
         Signal::UnreadableJobRows => 333,
         Signal::UnreadableCountRows => 334,
+        Signal::ClassInfo(class) => 400 + place(class),
+        Signal::ClassBound(class) => 410 + place(class),
+        Signal::ClassUsed(class) => 420 + place(class),
+        Signal::ClassSampledHighWater(class) => 430 + place(class),
+        Signal::ForegroundPeak => 440,
+        Signal::GovernorCeiling => 441,
+        Signal::GovernorInUse => 442,
+        Signal::GovernorPeak => 443,
+        Signal::QueryReserved => 444,
+        Signal::QueryReservedPeak => 445,
+        Signal::MemtableActive => 446,
+        Signal::MemtableUnflushed => 447,
+        Signal::MemtableRetained => 448,
+        Signal::ResidentBytes => 500,
+        Signal::PeakResidentBytes => 501,
+        Signal::OpenReads => 502,
+        Signal::OpenReadsMax => 503,
+        Signal::OldestReadAge => 504,
+        Signal::OldestSnapshotAge => 505,
+        Signal::RecoveryOpenTime => 506,
+        Signal::RecoveryLogBytes => 507,
+        Signal::HealthState(state) => 510 + state as u64,
+        Signal::BackgroundErrors => 508,
+    }
+}
+
+fn place(class: MemoryClassName) -> u64 {
+    match class {
+        MemoryClassName::SharedCache => 0,
+        MemoryClassName::WriteBuffers => 1,
+        MemoryClassName::ForegroundWriteBatches => 2,
+        MemoryClassName::PinnedCachePressure => 3,
+        MemoryClassName::GovernedReadReservations => 4,
+        MemoryClassName::CompactionWork => 5,
+        MemoryClassName::NativeOverhead => 6,
+        other => panic!("a new class: {other:?}"),
     }
 }
 
@@ -201,6 +239,7 @@ fn a_fresh_registry_gives_no_value_and_says_every_series_is_not_sampled() {
         "exact_engine_memory_peak",
         "replayed_log_volume",
         "recovery_flush_count",
+        #[cfg(not(target_os = "linux"))]
         "process_resident_memory",
     ];
     assert_eq!(gaps, wanted);
@@ -279,6 +318,50 @@ fn every_series_shows_the_value_published_for_it() {
         "store_index_unreadable_rows{rows=\"catalog\"} 332",
         "store_index_unreadable_rows{rows=\"count\"} 334",
         "store_index_unreadable_rows{rows=\"job\"} 333",
+        "store_memory_class_info{class=\"shared_cache\",kind=\"capacity\"} 400",
+        "store_memory_class_info{class=\"write_buffers\",kind=\"soft_threshold\"} 401",
+        "store_memory_class_info{class=\"foreground_write_batches\",kind=\"configured_limit\"} 402",
+        "store_memory_class_info{class=\"pinned_cache_pressure\",kind=\"soft_capacity\"} 403",
+        "store_memory_class_info{class=\"governed_read_reservations\",kind=\"count_limit\"} 404",
+        "store_memory_class_info{class=\"compaction_work\",kind=\"none\"} 405",
+        "store_memory_class_info{class=\"native_overhead\",kind=\"none\"} 406",
+        "store_memory_bound_bytes{class=\"shared_cache\"} 410",
+        "store_memory_bound_bytes{class=\"write_buffers\"} 411",
+        "store_memory_bound_bytes{class=\"foreground_write_batches\"} 412",
+        "store_memory_bound_bytes{class=\"pinned_cache_pressure\"} 413",
+        "store_memory_bound_reads{class=\"governed_read_reservations\"} 414",
+        "store_memory_used_bytes{class=\"shared_cache\"} 420",
+        "store_memory_used_bytes{class=\"write_buffers\"} 421",
+        "store_memory_used_bytes{class=\"foreground_write_batches\"} 422",
+        "store_memory_used_bytes{class=\"pinned_cache_pressure\"} 423",
+        "store_memory_used_bytes{class=\"native_overhead\"} 426",
+        "store_memory_sampled_high_water_bytes{class=\"shared_cache\"} 430",
+        "store_memory_sampled_high_water_bytes{class=\"write_buffers\"} 431",
+        "store_memory_sampled_high_water_bytes{class=\"pinned_cache_pressure\"} 433",
+        "store_memory_sampled_high_water_bytes{class=\"native_overhead\"} 436",
+        "store_memory_peak_bytes{class=\"foreground_write_batches\"} 440",
+        "store_memory_ceiling_bytes 441",
+        "store_memory_governed_bytes 442",
+        "store_memory_governed_peak_bytes 443",
+        "store_query_reserved_bytes 444",
+        "store_query_reserved_peak_bytes 445",
+        "store_memtable_active_bytes 446",
+        "store_memtable_unflushed_bytes 447",
+        "store_memtable_retained_bytes 448",
+        "store_process_resident_bytes 500",
+        "store_process_resident_peak_bytes 501",
+        "store_open_reads 502",
+        "store_open_reads_max 503",
+        "store_oldest_read_age_seconds 504",
+        "store_oldest_snapshot_age_seconds 505",
+        "store_recovery_open_seconds 506",
+        "store_recovery_log_bytes_before_open 507",
+        "store_health_state{state=\"healthy\"} 510",
+        "store_health_state{state=\"stalled\"} 511",
+        "store_health_state{state=\"unknown\"} 512",
+        "store_health_state{state=\"write_unavailable\"} 513",
+        "store_health_state{state=\"failed\"} 514",
+        "store_background_errors 508",
     ]
     .into_iter()
     .map(str::to_owned)

@@ -255,6 +255,8 @@ path         := node_pattern ( rel_pattern node_pattern )*
 - Variable length: `*` (unbounded), `*N` (exactly N: minimum and maximum both N), `*N..M`, `*N..`, `*..M`.
   The bounds written are recorded as written; the absence of a bound is "not written", not a default.
   [oC; the range grammar is openCypher's `RangeLiteral`]
+- A range whose minimum is 0 matches its start node as the end node with no relationship, also when the store holds no
+  relationship of the type named. [Grax decision]
 - The property-map values are full expressions. [oC]
 - Named paths (`p = (a)-->(b)`), bracket-less relationships (`-->`, `--`, `<--`), type alternatives
   (`[:A|B]`) and `$params` as a pattern property map are not parsed. [Grax decision (§9.4, §9.11)]
@@ -319,8 +321,9 @@ item   := expr [AS ident]        order := expr [ASC | DESC]
 - `ORDER BY` reads the names its clause introduces. A sort key written exactly as an item sorts by that item's value,
   also where a computed alias reuses a name in it (`a.k AS a ... ORDER BY a.k`). Where a variable is renamed onto a
   name (`b AS a ... ORDER BY a.k`), a key reads the new variable; if the projection aggregates, only when it projects
-  all the key's names. After an aggregate, any other key may read only the names the clause projects, and may not
-  take a property, label or function result from a computed alias that reuses a variable's name. [Grax decision]
+  all the key's names. After an aggregate, any other key may read only the names the clause projects. In every
+  `RETURN` and `WITH`, a key not so written that takes a property, label or function result from a computed alias that
+  reuses a variable's name is refused with an error naming it. [Grax decision]
 - Order direction defaults to ascending. [oC]
 - `RETURN *`, `WITH *` and the spellings `ASCENDING`/`DESCENDING` of openCypher are not accepted.
   [Grax decision (§9.11)]
@@ -416,6 +419,8 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
   `NULL`.
 - `+` adds two numbers. With a string on one side and a string, number or boolean on the other it
   joins their text. Other operands, lists among them, and integer overflow yield `NULL`.
+- Returning a list that `collect` built copies it, so it needs about twice the list's size of the
+  statement's memory budget.
 - The variable of a variable-length relationship is a list of relationships.
 - A relationship is used at most once across all the `MATCH` clauses of a part; `WITH` starts anew.
 - `SKIP` and `LIMIT` must evaluate to a non-negative integer, or the statement fails with an invalid

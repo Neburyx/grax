@@ -11,24 +11,33 @@ use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, PoisonError,
 };
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use grax_core::MemoryGovernor;
 use grax_storage::{
-    Availability, Database, Figure, IndexState, IndexSummary, IndexSummaryUnavailable,
-    StorageError, StoreFileSignals, StoreSignals,
+    resident_size, Availability, ConformanceSample, Database, Figure, IndexState, IndexSummary,
+    IndexSummaryUnavailable, MeasurementAvailability, MemoryAccounting, StorageError,
+    StoreFileSignals, StoreSignals,
 };
 
 use super::catalogue::{Group, Signal};
+use super::memory::memory_reading;
 use super::registry::{Reading, Reason, Registry};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
+use crate::readiness::ReadinessSnapshot;
 
-/// The time between the starts of two reads of each group, in the order of [`Group::ALL`]. A walk
+/// The groups the thread reads. Recovery is written by the host, and health is taken from the
+/// readiness answer at each render.
+pub(super) const SAMPLED: [Group; 4] = [Group::Engine, Group::Files, Group::Index, Group::Process];
+
+/// The time between the starts of two reads of each group, in the order of [`SAMPLED`]. A walk
 /// of the store directory costs more the more files there are, and a walk of the index rows more
 /// the more rows there are, so both run less often.
-const INTERVALS: [Duration; Group::ALL.len()] = [
+const INTERVALS: [Duration; SAMPLED.len()] = [
     Duration::from_secs(10),
     Duration::from_secs(60),
     Duration::from_secs(30),
+    Duration::from_secs(10),
 ];
 
 /// The most catalog rows and job records, together, that one read of the index group walks. The
@@ -131,7 +140,7 @@ impl Sampler {
     #[cfg(test)]
     pub(super) fn start(
         &self,
-        intervals: [Duration; Group::ALL.len()],
+        intervals: [Duration; SAMPLED.len()],
         read: impl FnMut(Group, Instant) -> bool + Send + 'static,
     ) -> std::io::Result<()> {
         self.start_when(intervals, |_| true, read)
@@ -142,7 +151,7 @@ impl Sampler {
     /// again shortly. A `read` that panics fails its group.
     fn start_when(
         &self,
-        intervals: [Duration; Group::ALL.len()],
+        intervals: [Duration; SAMPLED.len()],
         wanted: impl Fn(Group) -> bool + Send + 'static,
         mut read: impl FnMut(Group, Instant) -> bool + Send + 'static,
     ) -> std::io::Result<()> {
@@ -153,23 +162,23 @@ impl Sampler {
             .name("grax-metrics-sample".to_owned())
             .spawn(move || {
                 let _alive = alive;
-                let mut due = [Instant::now(); Group::ALL.len()];
+                let mut due = [Instant::now(); SAMPLED.len()];
                 loop {
-                    let group = Group::ALL
-                        .into_iter()
-                        .min_by_key(|group| due[*group as usize])
-                        .unwrap_or(Group::Engine);
-                    let wait = due[group as usize].saturating_duration_since(Instant::now());
+                    let next = (0..SAMPLED.len())
+                        .min_by_key(|&next| due[next])
+                        .unwrap_or(0);
+                    let group = SAMPLED[next];
+                    let wait = due[next].saturating_duration_since(Instant::now());
                     // Also sees a stop when nothing is left to wait for.
                     if stopped.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
                         return;
                     }
                     let began = Instant::now();
                     if !wanted(group) {
-                        due[group as usize] = began + UNSCRAPED_RECHECK;
+                        due[next] = began + UNSCRAPED_RECHECK;
                         continue;
                     }
-                    due[group as usize] = began + intervals[group as usize];
+                    due[next] = began + intervals[next];
                     registry.begin(group, began);
                     let outcome = catch_unwind(AssertUnwindSafe(|| read(group, began)));
                     // A read that published nothing is not left marked. A failure clears the mark as
@@ -194,10 +203,26 @@ impl Sampler {
         &self.registry
     }
 
-    /// The exposition of what has been sampled. Waits on no read.
-    pub(super) fn render(&self, now: Instant) -> String {
+    /// The exposition of what has been sampled and of what `readiness` answers. Waits on no read.
+    pub(crate) fn scrape(&self, now: Instant, readiness: &ReadinessSnapshot) -> String {
+        self.scraped.store(true, Ordering::Relaxed);
+        self.registry.render_with(now, Some(readiness))
+    }
+
+    /// [`scrape`](Self::scrape) without an answer.
+    #[cfg(test)]
+    pub(crate) fn render(&self, now: Instant) -> String {
         self.scraped.store(true, Ordering::Relaxed);
         self.registry.render(now)
+    }
+
+    /// Records what the open of the store reported.
+    pub(crate) fn record_recovery(
+        &self,
+        elapsed: Duration,
+        log_bytes: MeasurementAvailability<u64>,
+    ) {
+        publish_recovery(&self.registry, elapsed, log_bytes);
     }
 
     /// Ask the thread to end, without waiting for it. No read starts after it has seen this.
@@ -258,14 +283,65 @@ pub(super) fn sample(registry: &Registry, store: &Database, group: Group, began:
     match group {
         Group::Engine => {
             let signals = store.store_signals();
-            registry.publish(group, began, |signal| engine_reading(&signals, signal));
+            let accounting = store.memory_accounting();
+            publish_engine(registry, began, &signals, &accounting, store.governor());
         }
         Group::Files => {
             let signals = store.store_file_signals();
             registry.publish(group, began, |signal| file_reading(&signals, signal));
         }
         Group::Index => publish_index(registry, store.index_summary(INDEX_ROW_BUDGET), began),
+        Group::Process => {
+            registry.publish(group, began, |signal| process_reading(store, signal));
+        }
+        // Not sampled.
+        Group::Recovery | Group::Health => {}
     }
+}
+
+fn process_reading(store: &Database, signal: Signal) -> Reading {
+    match signal {
+        Signal::ResidentBytes => reading(&resident_size()),
+        Signal::PeakResidentBytes => reading(&ConformanceSample::peak_resident_size()),
+        Signal::OpenReads => Reading::Value(store.open_read_txn_count()),
+        Signal::OpenReadsMax => Reading::Value(store.max_open_read_txns()),
+        Signal::OldestReadAge => {
+            let age = store.oldest_read_age().unwrap_or_default();
+            Reading::Millis(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
+        }
+        _ => Reading::Unavailable(Reason::NotSampled),
+    }
+}
+
+/// The age at `now`, in Unix seconds, of the oldest of `count` snapshots, the first of which was
+/// taken at `oldest`. A time ahead of `now` gives no age.
+pub(super) fn snapshot_age(count: &Figure<u64>, oldest: &Figure<u64>, now: Option<u64>) -> Reading {
+    let (count, oldest) = match (reading(count), reading(oldest)) {
+        (Reading::Value(count), Reading::Value(oldest)) => (count, oldest),
+        (Reading::Value(_), unavailable) | (unavailable, _) => return unavailable,
+    };
+    if count == 0 || oldest == 0 {
+        return Reading::Value(0);
+    }
+    now.and_then(|now| now.checked_sub(oldest))
+        .map_or(Reading::Unavailable(Reason::ReadFailed), Reading::Value)
+}
+
+pub(super) fn publish_recovery(
+    registry: &Registry,
+    elapsed: Duration,
+    log_bytes: MeasurementAvailability<u64>,
+) {
+    registry.publish(Group::Recovery, Instant::now(), |signal| match signal {
+        Signal::RecoveryOpenTime => {
+            Reading::Millis(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        }
+        Signal::RecoveryLogBytes => match log_bytes {
+            MeasurementAvailability::Available(bytes) => Reading::Value(bytes),
+            MeasurementAvailability::Unavailable => Reading::Unavailable(Reason::ReadFailed),
+        },
+        _ => Reading::Unavailable(Reason::NotSampled),
+    });
 }
 
 /// Publishes a summary of the index rows as observed at `began`. Without a summary the group fails
@@ -309,7 +385,21 @@ fn index_reading(summary: &IndexSummary, signal: Signal) -> Reading {
     value.map_or(Reading::Unavailable(Reason::UnreadableRows), Reading::Value)
 }
 
-fn reading<T: Copy + Into<u64>>(figure: &Figure<T>) -> Reading {
+/// Publishes one read of the engine group, observed at `began`.
+pub(super) fn publish_engine(
+    registry: &Registry,
+    began: Instant,
+    signals: &StoreSignals,
+    accounting: &Result<MemoryAccounting, StorageError>,
+    governor: &MemoryGovernor,
+) {
+    registry.publish(Group::Engine, began, |signal| {
+        memory_reading(accounting, governor, &registry.high_water, signal)
+            .unwrap_or_else(|| engine_reading(signals, signal))
+    });
+}
+
+pub(super) fn reading<T: Copy + Into<u64>>(figure: &Figure<T>) -> Reading {
     match figure {
         Ok(Availability::Available(value)) => Reading::Value((*value).into()),
         Ok(Availability::NotExposed(_)) => Reading::Unavailable(Reason::UnsupportedPlatform),
@@ -340,6 +430,14 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         Signal::Level0FilesLargestKeyspace => reading(&signals.level0_files_largest_keyspace),
         Signal::Snapshots => reading(&signals.snapshot_count),
         Signal::OldestSnapshotTime => reading(&signals.oldest_snapshot_unix_seconds),
+        Signal::OldestSnapshotAge => snapshot_age(
+            &signals.snapshot_count,
+            &signals.oldest_snapshot_unix_seconds,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|now| now.as_secs()),
+        ),
         Signal::WalBytes
         | Signal::PhysicalBytes
         | Signal::LiveTableFiles
@@ -350,7 +448,30 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         | Signal::BacklogEntries
         | Signal::UnreadableCatalogRows
         | Signal::UnreadableJobRows
-        | Signal::UnreadableCountRows => Reading::Unavailable(Reason::NotSampled),
+        | Signal::UnreadableCountRows
+        | Signal::ResidentBytes
+        | Signal::PeakResidentBytes
+        | Signal::OpenReads
+        | Signal::OpenReadsMax
+        | Signal::OldestReadAge
+        | Signal::RecoveryOpenTime
+        | Signal::RecoveryLogBytes
+        | Signal::HealthState(_)
+        | Signal::BackgroundErrors => Reading::Unavailable(Reason::NotSampled),
+        // Read by `memory_reading`.
+        Signal::ClassInfo(_)
+        | Signal::ClassBound(_)
+        | Signal::ClassUsed(_)
+        | Signal::ClassSampledHighWater(_)
+        | Signal::ForegroundPeak
+        | Signal::GovernorCeiling
+        | Signal::GovernorInUse
+        | Signal::GovernorPeak
+        | Signal::QueryReserved
+        | Signal::QueryReservedPeak
+        | Signal::MemtableActive
+        | Signal::MemtableUnflushed
+        | Signal::MemtableRetained => Reading::Unavailable(Reason::NotSampled),
     }
 }
 
@@ -360,6 +481,53 @@ fn file_reading(signals: &StoreFileSignals, signal: Signal) -> Reading {
         Signal::PhysicalBytes => reading(&signals.physical_bytes),
         Signal::LiveTableFiles => reading(&signals.live_table_files),
         Signal::DiskFreeBytes => reading(&signals.disk_free_bytes),
-        _ => Reading::Unavailable(Reason::NotSampled),
+        Signal::PendingCompactionBytes
+        | Signal::EstimatedEntries
+        | Signal::EstimatedLiveBytes
+        | Signal::LiveTableBytes
+        | Signal::HeldTableBytes
+        | Signal::StoredBytes
+        | Signal::ReclaimableBytes
+        | Signal::RunningCompactions
+        | Signal::RunningFlushes
+        | Signal::KeyspaceFlushes
+        | Signal::WriteStopped
+        | Signal::DelayedWriteRate
+        | Signal::StallDelays
+        | Signal::StallStops
+        | Signal::LevelFiles(_)
+        | Signal::Level0FilesLargestKeyspace
+        | Signal::Snapshots
+        | Signal::OldestSnapshotTime
+        | Signal::OldestSnapshotAge
+        | Signal::IndexGenerations(_)
+        | Signal::IndexJobs(..)
+        | Signal::BacklogGenerations
+        | Signal::BacklogEntries
+        | Signal::UnreadableCatalogRows
+        | Signal::UnreadableJobRows
+        | Signal::UnreadableCountRows
+        | Signal::ClassInfo(_)
+        | Signal::ClassBound(_)
+        | Signal::ClassUsed(_)
+        | Signal::ClassSampledHighWater(_)
+        | Signal::ForegroundPeak
+        | Signal::GovernorCeiling
+        | Signal::GovernorInUse
+        | Signal::GovernorPeak
+        | Signal::QueryReserved
+        | Signal::QueryReservedPeak
+        | Signal::MemtableActive
+        | Signal::MemtableUnflushed
+        | Signal::MemtableRetained
+        | Signal::ResidentBytes
+        | Signal::PeakResidentBytes
+        | Signal::OpenReads
+        | Signal::OpenReadsMax
+        | Signal::OldestReadAge
+        | Signal::RecoveryOpenTime
+        | Signal::RecoveryLogBytes
+        | Signal::HealthState(_)
+        | Signal::BackgroundErrors => Reading::Unavailable(Reason::NotSampled),
     }
 }

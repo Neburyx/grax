@@ -13,7 +13,7 @@ const others = manifest().filter(
 afterEach(() => vi.unstubAllGlobals());
 
 it('finds every document of another version', () => {
-  expect(others).toHaveLength(13);
+  expect(others).toHaveLength(14);
 });
 
 it.each(others)('ends a run answered with $id as a mismatch', async ({ path }) => {

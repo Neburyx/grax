@@ -341,6 +341,7 @@ fn aggregate_refuses_a_group_key_nested_past_the_bound() {
         let mut op = count_by_slot_zero(vec![nest(int(1), DEPTH, maps)]);
         let mut frame = Frame::new(4, 0);
         assert!(op.next(&mut frame, &ctx).expect("within the bound"));
+        drop(op);
 
         let mut op = count_by_slot_zero(vec![nest(EvalCell::Empty, DEPTH + 1, maps)]);
         let mut frame = Frame::new(4, 0);
@@ -424,7 +425,7 @@ fn eager_refuses_a_cell_nested_past_the_bound_without_a_charge() {
 }
 
 /// The `Query` bytes an `Aggregate` holds over two groups keyed `key` and `Int(1)`, after its
-/// first group has been emitted (the table is held until the last group).
+/// first group has been emitted (the table is held until the pull after the last group).
 fn aggregate_held(key: EvalCell) -> usize {
     let gov = MemoryGovernor::new(1 << 20);
     let profile = CollectProfile::new(3);
@@ -435,6 +436,7 @@ fn aggregate_held(key: EvalCell) -> usize {
     let held = gov.in_use_by(MemoryOwner::Query);
     assert_eq!(gov.in_use(), held);
     assert!(op.next(&mut frame, &ctx).expect("second group"));
+    assert!(!op.next(&mut frame, &ctx).expect("end"));
     assert_eq!(gov.in_use(), 0);
     held
 }

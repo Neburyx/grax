@@ -196,6 +196,9 @@ impl PatternGraphPlan {
     /// so continuing to search would be wasted work at best and silently wrong — an unrestricted
     /// scan, not an empty one — at worst if a caller forgot to check labels specifically). Physical
     /// lowering (`crate::physical`) is that later slice.
+    ///
+    /// A relationship whose range starts at zero is not counted: it matches its start node with no
+    /// relationship, whatever it names.
     pub fn has_unknown_name(&self) -> bool {
         self.scans.iter().any(|s| {
             s.labels.iter().any(|l| matches!(l, BoundLabel::Unknown(_)))
@@ -203,10 +206,12 @@ impl PatternGraphPlan {
                     .iter()
                     .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
         }) || self.relationships.iter().any(|e| {
-            matches!(e.rel_type, BoundRelType::Unknown(_))
-                || e.prop_filters
-                    .iter()
-                    .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
+            // A range that starts at zero matches its start node with no relationship at all.
+            !e.var_length.as_ref().is_some_and(|v| v.min == Some(0))
+                && (matches!(e.rel_type, BoundRelType::Unknown(_))
+                    || e.prop_filters
+                        .iter()
+                        .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_))))
         })
     }
 }

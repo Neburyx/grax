@@ -1,9 +1,8 @@
 //! The one thread that reads the store's figures into the registry, on a fixed schedule.
 //!
 //! A read can wait on the engine's mutex or walk many rows, so no scrape and no async worker makes
-//! it. The
-//! thread makes one read at a time, and holds the database only while it reads. A read that does
-//! not return holds up every later one; the registry shows its group as timed out.
+//! it. The thread makes one read at a time, and holds the database only while it reads. A read
+//! that does not return holds up every later one; the registry shows its group as timed out.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{

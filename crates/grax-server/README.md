@@ -227,18 +227,24 @@ convenience `router` wrapper) build the complete route surface:
 |---|---|---|
 | `POST` | `/query` | Execute a query (read, write, or DDL, per the request's mode) |
 | `GET` | `/health` | Service health/introspection |
-| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. One stuck read stops all sampling: the other group keeps its last values, and only `store_sample_age_seconds` shows it; not subject to `max_response_bytes` |
+| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. The index figures are read only from the first request on, so that one shows none; each read of them takes one of `max_open_read_txns` while it runs, so with `max_read_concurrency` as high as that limit a client read can be refused as busy meanwhile. One stuck read stops all sampling: the other groups keep their last values, and only `store_sample_age_seconds` shows it; not subject to `max_response_bytes` |
 | `GET` | `/indexes` | Enumerate indexes |
 | `POST` | `/indexes` | Create an index (committing) |
 | `DELETE` | `/indexes` | Drop an index (committing) |
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
 
+A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
+`:authority`. A server on another machine is reached by its IP address. A request with an `Origin`
+header is refused. Either refusal is `403` with code `NOT_PERMITTED`.
+
 A request with a method other than `GET` or `HEAD` needs exactly one `Content-Type`, of media type
 `application/json` (parameters such as `charset` are allowed), else the answer is `415` with code
 `INVALID_ARGUMENT` and the body is not read. Every answer to a request that could be parsed
-carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
-`Cross-Origin-Resource-Policy: same-origin`, and no CORS header.
+carries `Cache-Control: no-store` (unless it has a `Cache-Control` of its own),
+`X-Content-Type-Options: nosniff` and
+`Cross-Origin-Resource-Policy: same-origin`, and no CORS header. With these rules a web page cannot
+change anything or read an answer.
 
 `serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — these
 functions start no runtime. `HttpConfig` controls binding:

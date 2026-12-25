@@ -16,7 +16,7 @@ pub use hold::{assess_over_time, Evaluation, HeldCondition, Holds, Limits};
 #[cfg(test)]
 pub(crate) use poller::plant_poll_hook;
 pub(crate) use poller::Poller;
-pub use poller::ReadinessSnapshot;
+pub use poller::{LastReading, ReadinessSnapshot};
 
 /// What the policy is asked about.
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +26,8 @@ pub struct Observation {
     pub storage: Option<StorageReading>,
     pub write_check: WriteCheckOutcome,
     pub read_check: ReadCheckOutcome,
+    /// New reads are refused for maintenance.
+    pub maintenance: bool,
     pub scheduler: SchedulerState,
     pub scheduler_ticks: SchedulerObservation,
     /// `None` if it could not be read, which counts as pressure.
@@ -106,6 +108,8 @@ pub enum Reason {
     WriteCheckFailing,
     ReadCheckFailing,
     StorageUnknown,
+    /// New reads are refused while the database is maintained.
+    Maintenance,
     /// Reserved for a database whose writer has stopped. Nothing produces it yet.
     WriterStopped,
     /// The index scheduler has stopped, panicked or been asked to stop under a running service.
@@ -130,6 +134,7 @@ impl Reason {
             Reason::WriteCheckFailing => "write_check_failing",
             Reason::ReadCheckFailing => "read_check_failing",
             Reason::StorageUnknown => "storage_unknown",
+            Reason::Maintenance => "maintenance",
             Reason::WriterStopped => "writer_stopped",
             Reason::SchedulerStopped => "scheduler_stopped",
             Reason::Stalled => "stalled",
@@ -155,6 +160,7 @@ pub fn assess(observation: &Observation) -> Assessment {
         storage,
         write_check,
         read_check,
+        maintenance,
         scheduler,
         scheduler_ticks,
         memory_pressure,
@@ -206,6 +212,7 @@ pub fn assess(observation: &Observation) -> Assessment {
         (write_check == WriteCheckOutcome::Failed).then_some(Reason::WriteCheckFailing),
         (read_check == ReadCheckOutcome::Failed).then_some(Reason::ReadCheckFailing),
         storage_unknown.then_some(Reason::StorageUnknown),
+        maintenance.then_some(Reason::Maintenance),
         scheduler_stopped.then_some(Reason::SchedulerStopped),
         stalled.then_some(Reason::Stalled),
         (memory_pressure != Some(PressureState::Normal)).then_some(Reason::MemoryPressure),

@@ -485,6 +485,7 @@ mod tests {
                 "grax-index-scheduler",
                 "grax-log-closer",
                 "grax-log-writer",
+                "grax-metrics-sample",
                 "grax-operator",
                 "grax-readiness",
                 "grax-readiness-probe",

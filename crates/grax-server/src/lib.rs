@@ -18,6 +18,7 @@ mod http;
 mod lifecycle;
 mod listener;
 mod listener_control;
+mod metrics;
 mod operator;
 mod panic_hook;
 mod query_registry;

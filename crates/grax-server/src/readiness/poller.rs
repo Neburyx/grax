@@ -39,15 +39,60 @@ const DROP_GRACE: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReadinessSnapshot {
-    /// Rises whenever the evaluation differs from the one before, the time left of a hold included.
+    /// Rises whenever the evaluation differs from the one before, the time left of a hold included,
+    /// or the last reading says something else; the time of a reading alone does not raise it.
     pub generation: u64,
+    /// The service state the evaluation was made from.
+    pub lifecycle: ServiceState,
     pub evaluation: Evaluation,
+    /// What the latest poll read, `None` until a poll has ended.
+    pub last_reading: Option<LastReading>,
+    /// Whether that reading was current when this answer was made.
+    reading_is_current: bool,
+}
+
+/// What one poll read from the store, before the checks and the age are applied to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LastReading {
+    pub health: StorageHealthState,
+    /// The engine's count, `None` if it could not be read.
+    pub background_errors: Option<u64>,
+    /// `None` if it could not be read.
+    pub memory_pressure: Option<PressureState>,
+    /// When the poll began.
+    pub observed_at: Instant,
+}
+
+impl ReadinessSnapshot {
+    /// The memory pressure that can still be claimed: a pressure that was read, or a clear reading
+    /// while it is current. `None` is unknown.
+    #[must_use]
+    pub fn published_pressure(&self) -> Option<PressureState> {
+        match self.last_reading?.memory_pressure? {
+            PressureState::Normal if !self.reading_is_current => None,
+            state => Some(state),
+        }
+    }
+
+    /// Whether `other` answers the same, leaving out when the reading was taken.
+    fn says_the_same(&self, other: &ReadinessSnapshot) -> bool {
+        let read = |snapshot: &ReadinessSnapshot| {
+            snapshot
+                .last_reading
+                .map(|last| (last.health, last.background_errors, last.memory_pressure))
+        };
+        self.evaluation == other.evaluation
+            && read(self) == read(other)
+            && self.published_pressure() == other.published_pressure()
+    }
 }
 
 /// What one poll reads from the engine.
 #[derive(Clone, Copy, Debug)]
 struct Polled {
     reading: Option<StorageReading>,
+    background_errors: Option<u64>,
     write_check: WriteCheckOutcome,
     read_check: ReadCheckOutcome,
     memory_pressure: Option<PressureState>,
@@ -57,6 +102,7 @@ impl Polled {
     /// Before the first poll has ended.
     const NOTHING: Polled = Polled {
         reading: None,
+        background_errors: None,
         write_check: WriteCheckOutcome::Passed,
         read_check: ReadCheckOutcome::Passed,
         memory_pressure: None,
@@ -97,6 +143,10 @@ struct State {
     live: Option<Live>,
     /// When the poll now under way began.
     polling_since: Option<Instant>,
+    /// Whether reads were refused for maintenance when last asked. It stays once the database is
+    /// released. A hosted shutdown seals the storage, which keeps refused reads refused, so that
+    /// the reason of a run it cut short is kept; a service not started hosted seals nothing.
+    maintenance: bool,
     snapshot: Option<ReadinessSnapshot>,
 }
 
@@ -113,6 +163,8 @@ struct Shared {
     origin: Instant,
     stopped: AtomicBool,
     state: Mutex<State>,
+    /// The database of the service, once watched. Its cell may be locked under `state`.
+    database: OnceLock<DatabaseCell>,
     /// Held from an evaluation until its line is written, so that lines keep the order of what
     /// they say. Taken before `state`, and by no poll or snapshot.
     logged: Mutex<Logged>,
@@ -147,6 +199,7 @@ impl Shared {
             storage: with_recorded(polled.reading, live.and_then(|live| live.recorded.as_ref())),
             write_check: polled.write_check,
             read_check: polled.read_check,
+            maintenance: state.maintenance,
             scheduler: live.map_or(SchedulerState::Running, |live| live.scheduler),
             scheduler_ticks: live.map_or_else(Default::default, |live| live.scheduler_ticks),
             memory_pressure: polled.memory_pressure,
@@ -156,20 +209,36 @@ impl Shared {
     /// The answer now, from what has been stored and the present lifecycle.
     fn evaluate(&self) -> ReadinessSnapshot {
         let mut state = self.state();
+        // Asked here and not by a poll, which may be stuck behind the run. It calls no engine.
+        let held = self.database.get();
+        if let Some(held) = held.and_then(|db| db.peek(Database::reads_held_by_maintenance)) {
+            state.maintenance = held;
+        }
         let now = self.origin.elapsed();
+        let last_reading = state.polled.map(|(polled, taken_at)| LastReading {
+            health: polled
+                .reading
+                .map_or(StorageHealthState::Unknown, |reading| reading.health),
+            background_errors: polled.background_errors,
+            memory_pressure: polled.memory_pressure,
+            observed_at: self.origin + taken_at,
+        });
         let (polled, taken_at) = state.polled.unwrap_or((Polled::NOTHING, now));
         let observation = self.observation(&state, &polled);
+        let limits = Limits::default();
         let (holds, evaluation) =
-            assess_over_time(state.holds, &observation, taken_at, now, &Limits::default());
+            assess_over_time(state.holds, &observation, taken_at, now, &limits);
         state.holds = holds;
-        let generation = match &state.snapshot {
-            Some(last) if last.evaluation == evaluation => last.generation,
-            last => last.as_ref().map_or(0, |last| last.generation) + 1,
-        };
-        let snapshot = ReadinessSnapshot {
-            generation,
+        let mut snapshot = ReadinessSnapshot {
+            generation: 1,
+            lifecycle: observation.lifecycle,
             evaluation,
+            last_reading,
+            reading_is_current: limits.is_current(taken_at, now),
         };
+        if let Some(last) = &state.snapshot {
+            snapshot.generation = last.generation + u64::from(!snapshot.says_the_same(last));
+        }
         state.snapshot = Some(snapshot.clone());
         snapshot
     }
@@ -278,6 +347,7 @@ fn poll(store: &impl PolledStore, doubt: &mut Doubt) -> Polled {
     };
     Polled {
         reading: Some(StorageReading { health, stall }),
+        background_errors,
         write_check,
         read_check,
         memory_pressure: store.pressure(),
@@ -352,6 +422,7 @@ impl Poller {
                 origin: Instant::now(),
                 stopped: AtomicBool::new(false),
                 state: Mutex::default(),
+                database: OnceLock::new(),
                 logged: Mutex::default(),
             }),
             join_limit,
@@ -370,6 +441,7 @@ impl Poller {
         guard: ActiveServiceGuardCell,
     ) -> std::io::Result<()> {
         let live = database.clone();
+        let _ = self.shared.database.set(database.clone());
         self.start(store_probe(database, guard), move || {
             live.peek(|db| Live {
                 recorded: db.write_refusal(),

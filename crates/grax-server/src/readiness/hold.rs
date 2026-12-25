@@ -20,6 +20,13 @@ pub struct Limits {
     pub hold: Duration,
 }
 
+impl Limits {
+    /// Whether what was read at `taken_at` still counts as current at `now`.
+    pub(crate) fn is_current(&self, taken_at: Duration, now: Duration) -> bool {
+        now.saturating_sub(taken_at) <= self.freshness
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -131,7 +138,7 @@ pub fn assess_over_time(
     now: Duration,
     limits: &Limits,
 ) -> (Holds, Evaluation) {
-    let fresh = now.saturating_sub(taken_at) <= limits.freshness;
+    let fresh = limits.is_current(taken_at, now);
     let pressure = match observation.memory_pressure {
         Some(PressureState::Normal) => Seen::Clear,
         Some(PressureState::Pressure) => Seen::Present,

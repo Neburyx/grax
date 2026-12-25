@@ -639,6 +639,7 @@ impl HttpAdapter {
             .route("/query", post(handle_query))
             .route("/query/cancel", post(handle_cancel))
             .route("/health", get(handle_health))
+            .route("/metrics", crate::metrics::route())
             // Phase 5 Slice 18.1: the committing index-DDL convenience wrappers + the job status read.
             // Phase 5 Slice 18.2 adds the read-only `GET /indexes` enumeration on the same route.
             .route(
@@ -745,9 +746,13 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         }
     };
     let identity = grax::build_identity();
+    // One reading: the service state and everything read with it cannot disagree.
+    let snapshot = svc.readiness();
+    let (storage_health, memory_pressure) = crate::admin::health_storage_to_wire(&snapshot);
+    let (lifecycle, readiness, reasons) = crate::admin::health_readiness_to_wire(&snapshot);
     let health = WireHealthResponse {
         format_version: WIRE_VERSION,
-        state: crate::admin::health_service_state_to_wire(svc.state()),
+        state: lifecycle,
         active_reads: svc.active_reads() as u64,
         active_writes: svc.active_writes() as u64,
         read_queue_depth: svc.read_queue_depth() as u64,
@@ -758,6 +763,11 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         storage_engine: identity.storage_engine.persisted_name().to_owned(),
         schema_version: identity.schema_version,
         build_version: identity.build_version.to_owned(),
+        storage_health,
+        memory_pressure,
+        readiness,
+        reasons,
+        generation: snapshot.generation,
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;

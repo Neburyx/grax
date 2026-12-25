@@ -78,6 +78,13 @@ pub fn scrape_metric_names() -> Vec<&'static str> {
     metrics::names()
 }
 
+/// What `params` is charged to the memory ceiling, for the test that holds it against what an
+/// allocator counts.
+#[doc(hidden)]
+pub fn param_bytes_estimate(params: &std::collections::HashMap<String, grax_core::Value>) -> usize {
+    param_bytes::param_bytes(params)
+}
+
 /// Every name of the configuration, the environment and the command line, for the check of the
 /// public surface.
 #[doc(hidden)]

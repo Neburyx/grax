@@ -296,9 +296,10 @@ fn pushdown_splits_a_mixed_conjunction_correctly() {
 }
 
 #[test]
-fn pushdown_pushes_onto_every_occurrence_of_a_repeated_slot() {
-    // `a` occurs twice (a cyclic pattern) -- both BoundNode/LogicalScan entries share Slot(0), and
-    // a WHERE conjunct on `a` alone must land on both occurrences, not just one.
+fn pushdown_holds_a_repeated_slots_conjunct_once() {
+    // `a` occurs twice (a cyclic pattern) -- both BoundNode/LogicalScan entries share Slot(0).
+    // Physical lowering reads a slot's filters from all its occurrences together, so one copy of a
+    // WHERE conjunct on `a` is enough.
     let plan = optimized_plan(
         "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(a) WHERE a.age > 21 RETURN a, b",
     );
@@ -311,12 +312,13 @@ fn pushdown_pushes_onto_every_occurrence_of_a_repeated_slot() {
     };
     let a_occurrences: Vec<_> = graph.scans.iter().filter(|s| s.slot == Slot(0)).collect();
     assert_eq!(a_occurrences.len(), 2, "slot 0 (a) should appear twice");
-    assert!(a_occurrences.iter().all(|s| s.pushed_where.len() == 1));
+    let held: usize = a_occurrences.iter().map(|s| s.pushed_where.len()).sum();
+    assert_eq!(held, 1);
 }
 
 #[test]
 fn pushdown_cyclic_pattern_with_conjuncts_on_two_different_slots() {
-    // Combines the two properties `pushdown_pushes_onto_every_occurrence_of_a_repeated_slot` and
+    // Combines the two properties `pushdown_holds_a_repeated_slots_conjunct_once` and
     // `pushdown_splits_a_mixed_conjunction_correctly` exercise separately: a repeated slot (`a`
     // occurs twice, a cyclic pattern) *and* multiple single-slot conjuncts on two different
     // variables in the same WHERE. Every conjunct here is single-slot, so the whole Selection
@@ -334,9 +336,10 @@ fn pushdown_cyclic_pattern_with_conjuncts_on_two_different_slots() {
     };
     let a_occurrences: Vec<_> = graph.scans.iter().filter(|s| s.slot == Slot(0)).collect();
     assert_eq!(a_occurrences.len(), 2, "slot 0 (a) should appear twice");
-    assert!(
-        a_occurrences.iter().all(|s| s.pushed_where.len() == 2),
-        "both of a's conjuncts (age > 21, since < 100) must land on both occurrences of a"
+    let held: usize = a_occurrences.iter().map(|s| s.pushed_where.len()).sum();
+    assert_eq!(
+        held, 2,
+        "each of a's conjuncts (age > 21, since < 100) is held once"
     );
     let b_occurrences: Vec<_> = graph.scans.iter().filter(|s| s.slot == Slot(1)).collect();
     assert_eq!(b_occurrences.len(), 1, "slot 1 (b) should appear once");
@@ -345,6 +348,23 @@ fn pushdown_cyclic_pattern_with_conjuncts_on_two_different_slots() {
         1,
         "b's conjunct (name = 'x') must be pushed onto b's own scan"
     );
+}
+
+#[test]
+fn pushdown_holds_each_conjunct_once_however_often_the_pattern_names_its_node() {
+    for matches in [1, 50, 200] {
+        let src = "MATCH (n:Person) WHERE n.age > 1 ".repeat(matches) + "RETURN n";
+        let plan = optimized_plan(&src);
+        let LogicalPlan::Projection { input, .. } = only_segment(&plan) else {
+            panic!("expected Projection directly at the top")
+        };
+        let LogicalPlan::PatternScan(graph) = &**input else {
+            panic!("expected PatternScan directly under Projection")
+        };
+        assert_eq!(graph.scans.len(), matches);
+        let copies: usize = graph.scans.iter().map(|s| s.pushed_where.len()).sum();
+        assert_eq!(copies, matches);
+    }
 }
 
 #[test]

@@ -56,6 +56,8 @@ pub struct PathPat {
 pub enum Cond {
     Compare(Operand, &'static str, Operand),
     HasLabel(usize, &'static str),
+    /// The label test on the relationship of this name.
+    HasType(usize, &'static str),
     NotNull(usize, &'static str),
     Not(Box<Cond>),
     Either(Box<Cond>, Box<Cond>),
@@ -168,6 +170,7 @@ pub fn cond_text(c: &Cond) -> String {
     match c {
         Cond::Compare(l, op, r) => format!("{} {op} {}", l.text(), r.text()),
         Cond::HasLabel(v, label) => format!("{}:{label}", VARS[*v]),
+        Cond::HasType(r, ty) => format!("r{r}:{ty}"),
         Cond::NotNull(v, key) => format!("{}.{key} IS NOT NULL", VARS[*v]),
         Cond::Not(c) => format!("NOT ({})", cond_text(c)),
         Cond::Either(a, b) => format!("({} OR {})", cond_text(a), cond_text(b)),

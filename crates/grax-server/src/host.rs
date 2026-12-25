@@ -64,8 +64,9 @@ use std::sync::Arc;
 use grax_storage::{DatabaseTargetKind, EngineIdentity, RecordedEngine};
 
 use crate::bootstrap::{
-    classify_bootstrap, BootstrapOverride, BootstrapRefusal, BootstrapResolutionContext,
-    BootstrapValidationError, BootstrapValueSource, ValidatedBootstrapPlan,
+    classify_bootstrap, BootstrapConfigKey, BootstrapOverride, BootstrapRefusal,
+    BootstrapResolutionContext, BootstrapValidationError, BootstrapValueSource,
+    ValidatedBootstrapPlan,
 };
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, LateClose, ReleaseStatus, RetainedDatabase};
@@ -395,10 +396,10 @@ impl HostRun {
 ///
 /// A run that would be clean or a failed shutdown step is task panicked if a thread or task of the
 /// server panicked between the start of the run and the stop being decided, or if the signal thread
-/// or the log's writer panicked at any time. A panic inside a read's or a write's execution, which is
-/// caught there and answered with an error, does not count. A panic in the shutdown's coordinator
-/// or its steps keeps the run a failed shutdown step, and every other class is kept whatever
-/// panicked.
+/// or the log's writer panicked at any time. A panic inside the execution of a read, a write, a
+/// compaction or a backup, which is caught there and answered with an error, does not count. A
+/// panic in the shutdown's coordinator or its steps keeps the run a failed shutdown step, and every
+/// other class is kept whatever panicked.
 ///
 /// If the shutdown coordinator panics twice, the logs and the database can be left unclosed though
 /// the work is finished: the run then ends as a failed shutdown step and keeps the service, and
@@ -1148,6 +1149,14 @@ fn refused(error: BootstrapValidationError) -> Failure {
         BootstrapValidationError::Listener(error) => Failure::new("listener", error),
         BootstrapValidationError::Logging(error) => Failure::new("logging", error),
         error @ BootstrapValidationError::DeadlinePolicy => Failure::new("deadline_policy", error),
+        error @ BootstrapValidationError::DefaultDeadlineAboveMaximum => {
+            Failure::new("deadline_policy", error)
+                .with_key(Some(BootstrapConfigKey::QueryDefaultDeadlineMs.label()))
+                .with_field(
+                    "maximum_key",
+                    Some(BootstrapConfigKey::QueryMaxDeadlineMs.label()),
+                )
+        }
     }
 }
 

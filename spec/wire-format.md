@@ -491,8 +491,11 @@ completion only means execution finished. An execution error is still recorded b
 before. A completion the consumer can no longer receive, because it was dropped, is recorded as a
 disconnect. `Clean` is recorded only once the complete response, including its suffix, fits
 `max_response_bytes`. A suffix-only overflow records `Error(ResponseBufferOverflow)`, which matches
-the flat 500 `ResponseBufferOverflow` response with zero rows. An earlier winner is projected
-through the existing response path instead:
+the flat 500 `ResponseBufferOverflow` response with zero rows. The finished answer is held in
+memory until it has been sent, and is charged to the server's memory ceiling: an answer that does not
+fit records `Error(ResourceLimit)` and is answered, like any failure of the statement, with a terminal
+object of kind `error` and code `RESOURCE_LIMIT` under 503, with no rows. An earlier winner is
+projected through the existing response path instead:
 
 - A deadline whose timer is ready before the consumer observes producer completion wins, and the
   response is the 504 `Deadline` terminal.
@@ -787,7 +790,8 @@ scans `prop_index`.
 
 ## Operator documents
 
-The documents of the two operator operations, compaction and backup. No route serves them yet. They are
+The documents of the two operator operations, compaction and backup. `POST /admin/compaction` and
+`POST /admin/backup` serve them ("Operator routes"). They are
 JSON only, with no protobuf form. Each starts with `format_version` and is decoded strictly: the version
 first, then no member but the document's own. An absent member is omitted, never `null`. A 64-bit member
 is a JSON integer, read exactly.
@@ -865,6 +869,42 @@ removed by hand, and until then the same label answers `destination_exists`. A s
 confirming that its attempt is abandoned (`durability.md`). `cancelled` for a backup says that no backup
 was made, and `shutting_down` that nothing was started.
 
+### Operator routes
+
+| Route | Request | Success |
+|---|---|---|
+| `POST /admin/compaction` | the compaction request | 200, the compaction report |
+| `POST /admin/backup` | the backup request | 200, the backup report |
+
+The answer is sent when the run has ended; a caller that goes away does not stop it. A compaction
+that was stopped answers 200 with `"end":"stopped"`, so 200 does not mean that the compaction
+completed. The server's response-size limit does not apply; its request-size limit does.
+
+The routes are open only on the server's own HTTP listener, opened without `allow_insecure_remote`.
+There is no authentication: whoever reaches that listener can use them. Past the checks of "Request
+headers", a request is judged in this order, and nothing is started for one that is refused here,
+which gets an error response:
+
+| Case | Status | `code` |
+|---|---|---|
+| The route is not open (the body is not read) | 403 | `NOT_PERMITTED` |
+| Body over the request-size limit | 413 | `REQUEST_TOO_LARGE` |
+| Body unreadable or not a JSON object, or `format_version` absent or not a valid number | 400 | `CODEC_ERROR` |
+| Another `format_version`, whatever the other members | 400 | `UNSUPPORTED_VERSION` |
+| A member the request does not have, or a backup request whose `label` is absent or not a string | 400 | `CODEC_ERROR` |
+
+A method other than `POST` is answered 405 with no body. A request that gets no report is then
+answered with the refusal document:
+
+| `refusal` | Status |
+|---|---|
+| `invalid_label` | 400 |
+| `not_configured`, `already_running`, `destination_exists` | 409 |
+| `busy_scheduler`, `busy_writer`, `busy_reads`, `write_queue_full` | 429 |
+| `limit_reached` | 504 |
+| `cancelled`, `shutting_down` | 503 |
+| `failed` | the status of its `code` |
+
 ## Error responses
 
 An error response has `format_version`, `code`, and `message`. It is what a request turned away
@@ -872,7 +912,8 @@ before admission gets. **Most failures of `POST /query` come after admission** a
 `message` under `body` instead, or a `reason` and no code (see "Failed requests"). The exception is a
 `PROFILE` that fails while running and has a partial plan to send, which also gets this form, with
 `partial_plan` (see "Partial PROFILE failures"). Every other route
-uses this form for all its failures. It is always sent as `application/json`, also when `ndjson`
+uses this form for all its failures, except the two `/admin` routes: a request of theirs that gets
+past the checks but no report is answered with the refusal document ("Operator routes"). It is always sent as `application/json`, also when `ndjson`
 framing was asked for.
 
 ```json
@@ -961,8 +1002,9 @@ After a failure that shows the store can no longer write (for instance a full di
 reported by the engine), the store refuses every later write until it is opened again. A refused
 write, `PROFILE` write or index change, whichever route sent it, is answered with
 `STORAGE_UNAVAILABLE` (HTTP 503, gRPC `Unavailable`): "The store cannot accept writes. This request
-was not applied." The request whose failure caused this is not a refusal and keeps that failure's own
-code; it may or may not have been saved.
+was not applied." The request whose failure caused this is not a refusal. It keeps that failure's own
+code, or is answered `OUTCOME_UNKNOWN` ([below](#unknown-outcomes)) when the failure came from the
+storage engine's commit and does not prove that nothing was written; do not take it as not saved.
 
 Repeating a refused request is of no use until the server has been restarted, and a client must not
 repeat it on the status alone: 503 is also sent for conditions that pass. After the restart it is safe
@@ -1109,33 +1151,41 @@ RunHeader{columns}  →  Rows{rows}*  (zero or more, each bounded)  →  Termina
 
 exactly one `header`, zero or more `rows`, then exactly one `terminal`. The terminal's `body` is
 exactly one of `TerminalStats` (a clean completion), `TerminalError{code, message}` (a sanitized
-mid-stream failure — a decoded error terminal is a failure, never treated as a partial
-success), or `TerminalReasonBody{reason, stats}` (an early, non-error completion tagged with one of
-five reasons: deadline, cancellation, disconnect, administrative termination, or commit-critical
-completion). The server emits `TerminalError` or `TerminalReasonBody` when an admitted read's winning
-outcome is an error or a reason, and `TerminalStats` for a clean one; the consumer accepts all three, rejecting
+mid-stream failure — a decoded error terminal is a failure, never treated as a partial success), or
+`TerminalReasonBody{reason, stats}` (an early, non-error completion tagged with one of five reasons:
+deadline, cancellation, disconnect, administrative termination, or commit-critical completion). The
+server emits `TerminalError` or `TerminalReasonBody` when an admitted read's winning outcome is an
+error or a reason, and `TerminalStats` for a clean one; the consumer accepts all three, rejecting
 only the grammar violations (empty stream, missing terminal, duplicate terminal, a record after the
-terminal). EVERY emitted read message —
-the `header`, each `rows`, and the `terminal` — is measured with `encoded_len` and bounded:
-one engine batch is split across as many `rows` messages as needed so every emitted message's
-encoded length stays within `min(GrpcConfig.max_response_message_bytes, service max batch bytes)`; a
-message that cannot fit (e.g. a long column alias in the `header`) is a `ResponseBufferOverflow` Status,
-never an oversized frame. The stream retains the current engine batch (and its governor reservation) until all of its
-rows have been converted and yielded, releasing on the next poll or on drop (ADR-058); it holds at most
-one engine batch plus one bounded message and adds **no** extra adapter queue — it rides HTTP/2 flow
-control plus the existing bounded engine channel. If a single row cannot fit its own bounded message,
-the stream ends with a `ResponseBufferOverflow` Status. A slow consumer stalls downstream polling; the
-already-bounded engine channel then applies the existing slow-client timeout/reclamation. A
-connection whose socket takes nothing for that timeout while the server has bytes for it is closed,
-with every call on it, over HTTP as over gRPC. Client
+terminal). EVERY emitted read message — the `header`, each `rows`, and the `terminal` — is measured
+with `encoded_len` and bounded: one engine batch is split across as many `rows` messages as needed
+so every emitted message's encoded length stays within `min(GrpcConfig.max_response_message_bytes,
+service max batch bytes)`; a message that cannot fit (e.g. a long column alias in the `header`) is a
+`ResponseBufferOverflow` Status, never an oversized frame. The stream retains the current engine
+batch (and its governor reservation) until all of its rows have been converted and yielded,
+releasing on the next poll or on drop (ADR-058); it holds at most one engine batch plus one bounded
+message and adds **no** extra adapter queue — it rides HTTP/2 flow control plus the existing bounded
+engine channel. If a single row cannot fit its own bounded message, the stream ends with a
+`ResponseBufferOverflow` Status. A slow consumer stalls downstream polling. A streamed HTTP result
+whose next piece the client has not taken for the slow-client timeout (over HTTP/1, a quarter as
+long again after the socket last took bytes) releases its slots, memory and snapshot and ends with a
+`cancelled` terminal, a `deadline` terminal once the deadline has passed, or the recorded outcome
+where another had already ended the query; a connection closed first ends the body short. Over gRPC
+the already-bounded engine channel applies the timeout. Over either transport, a connection whose
+socket takes nothing for that timeout while the server has bytes for it is closed. So is, on the
+HTTP port, an HTTP/2 connection with calls that all wait for their client, of which the client takes
+nothing for that timeout. While a listener is stopping, the limit on a blocked write is that timeout
+or a quarter of the transport join deadline, whichever is less, and a connection with no call the
+server is still working on, on which nothing moves for as long, is closed too (on the HTTP port,
+pings and window updates of an HTTP/2 connection that has calls do not count as moving). Client
 disconnect (body drop) drops the stream, which drops the read handle, cancels the producer, and
-releases its snapshot/permit/reservations. The effective normalized request deadline (from HTTP input,
-gRPC metadata/protobuf input, or server default) bounds BOTH the wait for
-an execution permit (a read still QUEUED behind saturated permits) and the first-columns wait: an
-expiry in either stage yields `DeadlineExceeded` and reclaims admission (the wait is cancelled; a
-still-running background producer retains its admission until it actually finishes). An expiry during
-streaming ends the stream with a terminal message of reason `deadline` and gRPC status OK: the rows
-received are partial, so a client must always read the terminal before treating them as complete.
+releases its snapshot/permit/reservations. The effective normalized request deadline (from HTTP
+input, gRPC metadata/protobuf input, or server default) bounds BOTH the wait for an execution permit
+(a read still QUEUED behind saturated permits) and the first-columns wait: an expiry in either stage
+yields `DeadlineExceeded` and reclaims admission (the wait is cancelled; a still-running background
+producer retains its admission until it actually finishes). An expiry during streaming ends the
+stream with a terminal message of reason `deadline` and gRPC status OK: the rows received are
+partial, so a client must always read the terminal before treating them as complete.
 
 A non-read result is exactly one terminal `RowBatch` carrying the echoed query handle plus
 `write_result`, `ddl_result`, `plan`, or `committed`, bounded by

@@ -90,8 +90,10 @@ impl AdmissionParts {
     }
 }
 
-/// The consumer-side admission lease held by the `ServerReadHandle`: dropping it (on terminal
-/// consumption OR handle drop) releases the inflight slot and the receiver-side channel-slot share. Every field is held purely for its `Drop` (leading underscores).
+/// The consumer-side admission lease held by the `ServerReadHandle`: dropping it releases the
+/// inflight slot and the receiver-side channel-slot share. The handle drops it on terminal
+/// consumption or with itself, except that a buffered answer takes it and keeps it until the answer
+/// has been sent. Every field is held purely for its `Drop` (leading underscores).
 pub(crate) struct AdmissionLease {
     _inflight: OwnedSemaphorePermit,
     _slot_res: Arc<Reservation>,

@@ -89,7 +89,7 @@ const REASON_FRACTIONAL_QUERY_DEADLINE: &str =
     "query deadline policy must use exact whole milliseconds";
 const REASON_QUERY_DEADLINE_TOO_LARGE: &str =
     "query deadline policy exceeds the u64 millisecond maximum";
-const REASON_INVERTED_QUERY_DEADLINE: &str =
+pub(crate) const REASON_INVERTED_QUERY_DEADLINE: &str =
     "default_query_deadline must not exceed max_query_deadline";
 
 /// The transport-neutral server tuning surface (Phase 5 Slice 09b). Constructed by a host embedding
@@ -106,9 +106,10 @@ pub struct ServerConfig {
     /// Slice 09: it must not exceed the database's `max_open_read_txns`, and it is a term in ADR-070's
     /// concurrency-covering memory inequality.
     pub max_read_concurrency: usize,
-    /// The bound on TOTAL in-flight reads — queued PLUS actively executing (not waiting-only): the FIFO
-    /// admission cap enforced by the bounded admission gate (Slice 10b). **Validated** intrinsically
-    /// (non-zero, within `tokio::sync::Semaphore::MAX_PERMITS`; `< max_read_concurrency` is allowed).
+    /// The bound on TOTAL in-flight reads — queued, actively executing, or holding a buffered answer
+    /// not yet sent: the FIFO admission cap enforced by the bounded admission gate (Slice 10b).
+    /// **Validated** intrinsically (non-zero, within `tokio::sync::Semaphore::MAX_PERMITS`;
+    /// `< max_read_concurrency` is allowed).
     pub max_inflight_reads: usize,
     /// The per-query memory budget, in bytes. **Validated** in Slice 09 as the multiplicand of the
     /// ADR-070 concurrency-covering term (`max_read_concurrency * min_per_query_budget`).
@@ -141,8 +142,9 @@ pub struct ServerConfig {
     pub batch_channel_capacity: usize,
     /// The maximum serialized batch size, in bytes (Slice 15/wire). Defined-not-used in Slice 09.
     pub max_batch_bytes: usize,
-    /// How long a connection may take nothing while the server has bytes for it before it is
-    /// closed, and how long a read's row channel may stay full before the read is cancelled.
+    /// How long a response may wait for its client to take more of it before the read is released
+    /// and, where nothing more is taken, the connection closed. For a read handle consumed
+    /// directly, how long its row channel may stay full before the read is cancelled.
     pub slow_client_timeout: Duration,
     /// The programmatic deadline applied when a query request supplies no explicit duration.
     /// S3a-e/S3a-f later map validated `grax.toml` schema-v1 input onto this already-live field.

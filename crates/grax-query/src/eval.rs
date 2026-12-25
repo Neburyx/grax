@@ -14,7 +14,10 @@
 //! **A value that cannot be computed** (a wrong type, integer div/mod-by-zero, integer overflow) is
 //! `NULL` where the result only selects or returns rows, and an error where [`EvalCtx::strict`] is
 //! set: a value a writing statement stores or carries on, since `NULL` there would remove a
-//! property. A missing property, an unknown name or a `NULL` operand is `NULL` in both (a *float* div/mod-by-zero follows IEEE — `1.0/0.0` is
+//! property, and the sort keys of its `WITH`s. [`EvalCtx::strict_properties`] is that error for a
+//! property access alone: it is set in every sort key, and everywhere in a writing statement. A label
+//! test on anything but a node, relationship or `NULL` is an error in every context.
+//! A missing property, an unknown name or a `NULL` operand is `NULL` in all of them (a *float* div/mod-by-zero follows IEEE — `1.0/0.0` is
 //! `+Inf`, `1.0 % 0.0` is `NaN` — still total, and both propagate as a definite non-match in
 //! comparisons). The other `Err` this module surfaces is a genuine [`grax_storage`] read failure
 //! while hydrating a referenced entity (never conflated with not-found: a missing node ref is a
@@ -45,6 +48,8 @@ pub struct EvalCtx<'a, R: QueryReadProduct> {
     pub db: DatabaseId,
     /// A value that cannot be computed is an error rather than `NULL`.
     pub strict: bool,
+    /// A property taken from anything but a node, relationship, map or `NULL` is an error.
+    pub strict_properties: bool,
 }
 
 /// Evaluate `expr` against `frame`, producing an [`EvalCell`]. See the module doc for totality.
@@ -226,6 +231,7 @@ pub(crate) fn property_of<R: QueryReadProduct>(
     key: &str,
     view: &R,
     db: DatabaseId,
+    strict_properties: bool,
 ) -> Result<EvalCell, TraverseError> {
     let ctx = EvalCtx {
         view,
@@ -234,6 +240,7 @@ pub(crate) fn property_of<R: QueryReadProduct>(
         scope: &BTreeMap::new(),
         db,
         strict: false,
+        strict_properties,
     };
     read_property(base, key, &ctx)
 }
@@ -282,6 +289,9 @@ fn read_property<R: QueryReadProduct>(
             Ok(EvalCell::Value(m.get(key).cloned().unwrap_or(Value::Null)))
         }
         EvalCell::Map(m) => Ok(m.get(key).cloned().unwrap_or_else(null)),
+        other if ctx.strict_properties && !is_null_cell(other) => {
+            Err(TraverseError::OperandType("a property access"))
+        }
         other => wrong_type(other, "a property access", ctx),
     }
 }
@@ -343,7 +353,22 @@ fn eval_label_test<R: QueryReadProduct>(
             }
             Ok(bool_cell(true))
         }
-        _ => Ok(bool_cell(false)),
+        EvalCell::EdgeRef(id) => {
+            let snap = ctx
+                .view
+                .edge(*id, ctx.db)?
+                .ok_or(TraverseError::Dangling("edge"))?;
+            for name in labels {
+                if ctx.catalog.reltype_id(name)? != Some(snap.ty) {
+                    return Ok(bool_cell(false));
+                }
+            }
+            Ok(bool_cell(true))
+        }
+        EvalCell::Empty => Ok(bool_cell(false)),
+        EvalCell::Value(_) | EvalCell::List(_) | EvalCell::Map(_) | EvalCell::PathRef { .. } => {
+            Err(TraverseError::OperandType("a label test"))
+        }
     }
 }
 

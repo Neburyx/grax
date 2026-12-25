@@ -215,10 +215,15 @@ compared with the full cache capacity) and the resident-memory ceiling are **sof
   sample after each step. Off Linux the resident reading is a fixed injected figure, so those runs do
   not measure resident memory. A run at the default budget with real resident readings has not been
   made; a probe for it exists and has not been run. No timing is recorded.
-- **The server consumes this state for readiness only.** Pressure, or a failure to read it, makes a
+- **The server acts on this state for readiness only.** Pressure, or a failure to read it, makes a
   service not ready. After pressure it stays so until the state has been seen clear for 10 s; a
-  state that could not be read starts no such hold. No endpoint, wire field or metric carries it
-  yet.
+  state that could not be read starts no such hold.
+- **Where the server shows it.** The health answer, over HTTP and gRPC, carries `memory_pressure`
+  and, among the readiness reasons and holds, `memory_pressure`; `GET /ready` carries the reason and
+  the hold. `GET /metrics` has the reason and the hold, `store_memory_pressure` (clear, pressured or
+  unknown) and `store_memory_pressure_raised`, which is 1 for each bound that is raised. The server
+  log's `readiness changed` lines name the reason and the hold, and the readiness line written at
+  start names the reason.
 
 ## 5. Workloads (goals measured per workload)
 

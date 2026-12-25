@@ -76,6 +76,13 @@ impl RocksDatabaseOwner {
         }
     }
 
+    /// Parks the calling backup if its plan armed a hold.
+    pub(crate) fn pause_backup_for_test(&self) {
+        if let Some(plan) = &self.faults {
+            plan.pause_backup();
+        }
+    }
+
     /// Runs the limit out right after a step of this kind passed its check, if the plan armed it.
     pub(super) fn expire_after_admission(&self, control: &mut RunControl, stage: RunStage) {
         let step = match stage {

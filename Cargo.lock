@@ -2855,7 +2855,9 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "grax-wire",
  "proc-macro2",
+ "prost",
  "serde",
  "serde_json",
  "syn 2.0.119",

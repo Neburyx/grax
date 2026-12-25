@@ -42,10 +42,10 @@ use grax_traverse::{
     map_write_error, AfterWrites, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn,
     ApplySeek, ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec,
     Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IntoTarget,
-    LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId, Operator,
+    ItemFn, LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId, Operator,
     Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec, ResultRow,
     ScopeMark, SetItemSpec, SetProp, SingleRow, Skip, Sort, SortColumn, Timed, TraverseError,
-    UnwindSource, VarLengthExpand, VarTarget, WriteClause,
+    UnwindExpr, UnwindSource, VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{Expr, ExprKind};
@@ -150,11 +150,18 @@ pub enum ExecError {
     /// A plan shape a later slice owns (see this module's top doc).
     #[error("unsupported in this slice: {0}")]
     Unsupported(&'static str),
-    /// A sort key takes a property, label or function result from a name that a computed item of
-    /// the same clause hides (`a.k AS a ... ORDER BY a.k + 1`), and is not written as an item.
+    /// A `MATCH` looks a node up by a value from `UNWIND` or `WITH`, and no online index serves it.
     #[error(
-        "ORDER BY reads '{0}', which this clause gives a computed value: write the sort key \
-         exactly as an item, or give that item another alias"
+        "MATCH on a value from UNWIND or WITH needs an online index on {0}: create it with \
+         CREATE INDEX ON and wait until it is online"
+    )]
+    MissingIndex(String),
+    /// A sort key is written as an item, reads a variable renamed onto a name, and takes a
+    /// property, label or function result from a name that a computed item of the same clause hides
+    /// (`b AS a, a.k AS b ... ORDER BY b.k + a.k`), so neither the old nor the new names fit it.
+    #[error(
+        "ORDER BY mixes old and new names and reads '{0}', which this clause gives a computed \
+         value: give that item another alias"
     )]
     HiddenSortName(String),
     /// `CREATE INDEX`/`DROP INDEX` was attempted through a `WriteTxn`-mediated entrypoint
@@ -182,9 +189,9 @@ impl ExecError {
         match self {
             ExecError::UnknownParameter(_) => grax_core::ErrorCode::UnknownParameter,
             ExecError::InvalidSkipLimit(_) => grax_core::ErrorCode::InvalidArgument,
-            ExecError::Unsupported(_) | ExecError::HiddenSortName(_) => {
-                grax_core::ErrorCode::UnsupportedStatement
-            }
+            ExecError::Unsupported(_)
+            | ExecError::MissingIndex(_)
+            | ExecError::HiddenSortName(_) => grax_core::ErrorCode::UnsupportedStatement,
             ExecError::DdlRequiresAutoCommit => grax_core::ErrorCode::DdlRequiresAutoCommit,
             ExecError::Traverse(source) => source.code(),
             ExecError::Storage(source) => source.code(),
@@ -242,6 +249,7 @@ fn correlated_value<R: QueryReadProduct>(
     frame: &Frame,
     view: &R,
     db: DatabaseId,
+    writing: bool,
 ) -> Result<Option<Value>, TraverseError> {
     let value = match source {
         BoundValueAnchorSource::OtherSlot(slot) => match frame.get(slot.0) {
@@ -249,7 +257,7 @@ fn correlated_value<R: QueryReadProduct>(
             _ => None,
         },
         BoundValueAnchorSource::OtherField { slot, field } => {
-            match property_of(frame.get(slot.0), field, view, db)? {
+            match property_of(frame.get(slot.0), field, view, db, writing)? {
                 grax_traverse::EvalCell::Value(value) => Some(value),
                 _ => None,
             }
@@ -266,7 +274,7 @@ fn correlated_value<R: QueryReadProduct>(
                         .ok_or(TraverseError::Dangling("node"))?;
                     snapshot.props.get(property).cloned()
                 }
-                BoundPropKey::Unknown(name) => match property_of(cell, name, view, db)? {
+                BoundPropKey::Unknown(name) => match property_of(cell, name, view, db, writing)? {
                     grax_traverse::EvalCell::Value(value) => Some(value),
                     _ => None,
                 },
@@ -281,10 +289,11 @@ fn correlated_equality_value<R: QueryReadProduct>(
     frame: &Frame,
     view: &R,
     db: DatabaseId,
+    writing: bool,
 ) -> Result<Option<Value>, TraverseError> {
     let mut equality = None;
     for source in sources {
-        let Some(value) = correlated_value(source, frame, view, db)? else {
+        let Some(value) = correlated_value(source, frame, view, db, writing)? else {
             return Ok(None);
         };
         match &equality {
@@ -2060,6 +2069,7 @@ where
         writing: query.segments.iter().any(plan_writes),
         cur_scope: &EMPTY_SCOPE,
         next_scope: None,
+        sorted_items: Vec::new(),
         terminal: false,
         outputs: Vec::new(),
         columns: Vec::new(),
@@ -2728,6 +2738,8 @@ where
     writing: bool,
     cur_scope: &'t BTreeMap<String, Slot>,
     next_scope: Option<&'t BTreeMap<String, Slot>>,
+    /// The sort keys of the projection being compiled that sort by the item written as they are.
+    sorted_items: Vec<Expr>,
     terminal: bool,
     /// Set while compiling the terminal `RETURN` projection: the fresh output slots
     /// `MaterializeResults` hydrates, and their column names.
@@ -2844,6 +2856,7 @@ where
             }
             PhysicalPlan::OrderBy { input, items, .. } => {
                 let group = self.begin_node();
+                self.sorted_items = keys_sorting_by_an_item(input, items);
                 let child = self.compile_plan(input)?;
                 self.compile_order_by(group, child, input, items)
             }
@@ -2892,6 +2905,29 @@ where
                 Ok(self.write_clause(op))
             }
         }
+    }
+
+    /// `:Label(property)` for each pair, as `CREATE INDEX ON` takes it.
+    fn index_names(&self, pairs: &[(BoundLabel, BoundPropKey)]) -> Result<String, ExecError> {
+        let mut names = Vec::with_capacity(pairs.len());
+        for (label, property) in pairs {
+            let label = match label {
+                BoundLabel::Known(id) => self.catalog.label_name(*id)?,
+                BoundLabel::Unknown(name) => Some(name.clone()),
+            };
+            let property = match property {
+                BoundPropKey::Known(id) => self.catalog.propkey_name(*id)?,
+                BoundPropKey::Unknown(name) => Some(name.clone()),
+            };
+            let (Some(label), Some(property)) = (label, property) else {
+                return Err(TraverseError::Dangling("name").into());
+            };
+            let name = format!(":{label}({property})");
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Ok(names.join(" or "))
     }
 
     /// The one place a write clause enters the plan. Whatever is compiled above it, the
@@ -2969,7 +3005,13 @@ where
             // Admitted at bind time (Core-P6B ADR-082, axis A or axis B), but this slice owns
             // admission only — refuse before compiling any child or reaching mutation, exactly like
             // the existing DDL-via-non-DDL-entrypoint precedent (`ddl.rs`).
-            PhysicalOp::Unsupported { reason, .. } => Err(ExecError::Unsupported(reason)),
+            PhysicalOp::Unsupported {
+                reason, unindexed, ..
+            } => Err(if unindexed.is_empty() {
+                ExecError::Unsupported(reason)
+            } else {
+                ExecError::MissingIndex(self.index_names(unindexed)?)
+            }),
             // Core-P6B sub-slice 4b Pass 6 (R12): the admitted generator becomes executable.
             // `child` is `None` for a leading generator and `Some(Unit)` post-`WITH`, and `Unit`'s
             // own arm supplies the real carried stream out of `incoming` -- so the driving child is
@@ -2990,12 +3032,9 @@ where
                     Some(c) => Some(self.compile_op(c)?),
                     None => None,
                 };
-                let source = self.lower_unwind_source(source)?;
                 let id = self.fresh_id_for(group);
-                Ok(self.maybe_timed(
-                    id,
-                    Box::new(ApplyUnwind::new(id, child, source, self.params, slot.0)),
-                ))
+                let unwind = self.lower_unwind(id, child, source, slot.0)?;
+                Ok(self.maybe_timed(id, Box::new(unwind)))
             }
             PhysicalOp::ResidualFilter {
                 child,
@@ -3311,9 +3350,11 @@ where
                 if let Some(sources) = correlated_sources {
                     let status = selected_index_status(view, selected)?;
                     let db = self.db;
+                    let writing = self.writing;
                     let seek: AppliedSeekFn<'t, P> =
                         Box::new(move |frame, ctx: &ExecCtx<'_, P>| {
-                            let Some(value) = correlated_equality_value(&sources, frame, view, db)?
+                            let Some(value) =
+                                correlated_equality_value(&sources, frame, view, db, writing)?
                             else {
                                 return Ok(
                                     Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>
@@ -3647,37 +3688,73 @@ where
         self.maybe_timed(id, Box::new(Filter::new(id, op, keep)))
     }
 
-    /// Lower an ADR-083-admitted bound `UNWIND` source into `grax-traverse`'s own traversal-level
-    /// representation. Total over exactly the two shapes `crate::bind`'s own `bind_unwind_source`
-    /// admits: a bare `$name`, or `<var>.<key>` over a bare UNWIND-origin variable. The lowering
-    /// lives here, not in `grax-traverse`, because that crate sits below this one and cannot depend
-    /// on the AST -- it reimplements the shape destructuring, never calls into it.
+    /// The generator for an `UNWIND` of `source` into `slot`. A parameter, a variable and a
+    /// property of a map are read in place; anything else is computed, and fails as a value
+    /// carried on does.
     ///
-    /// The nested case resolves its base slot from [`Self::cur_scope`], the segment's own
-    /// post-`UNWIND`-augmented name scope, because [`UnwindSource::Property`] needs the slot at
-    /// *compile* time whereas `crate::eval` resolves variables per row at run time. Provenance is
-    /// already guaranteed upstream: the binder only admits a nested source whose base is one of its
-    /// own recorded UNWIND-origin slots.
-    ///
-    /// Both fallback arms are structurally unreachable -- every other shape was rejected at bind
-    /// time -- so they refuse rather than panic, matching [`Self::write_txn`]'s own
-    /// deflect-don't-panic discipline for a state the binder is supposed to make impossible.
-    fn lower_unwind_source(&self, source: &Expr) -> Result<UnwindSource, ExecError> {
-        let unresolved = || ExecError::Unsupported(crate::logical::APPLY_UNWIND_SOURCE_UNRESOLVED);
-        match &source.kind {
-            ExprKind::Parameter(name) => Ok(UnwindSource::Parameter(name.clone())),
+    /// A variable resolves to its slot through [`Self::cur_scope`] at compile time; a name the
+    /// binder admitted is always there, so the refusal is structurally unreachable.
+    fn lower_unwind(
+        &self,
+        id: OpId,
+        child: Option<BoxedOp<'t, P>>,
+        source: &Expr,
+        slot: usize,
+    ) -> Result<ApplyUnwind<'t, P>, ExecError> {
+        let slot_of = |name: &str| {
+            self.cur_scope
+                .get(name)
+                .map(|slot| slot.0)
+                .ok_or(ExecError::Unsupported(
+                    crate::logical::APPLY_UNWIND_SOURCE_UNRESOLVED,
+                ))
+        };
+        let read = |child, source| ApplyUnwind::new(id, child, source, self.params, slot);
+        let computed = |child, source| ApplyUnwind::computed(id, child, source, self.params, slot);
+        Ok(match &source.kind {
+            ExprKind::Parameter(name) => read(child, UnwindSource::Parameter(name.clone())),
+            ExprKind::Variable(name) => read(child, UnwindSource::Slot(slot_of(name)?)),
             ExprKind::PropertyAccess(base, key) => match &base.kind {
-                ExprKind::Variable(name) => match self.cur_scope.get(name) {
-                    Some(slot) => Ok(UnwindSource::Property {
-                        slot: slot.0,
+                ExprKind::Variable(name) => {
+                    let property = UnwindSource::Property {
+                        slot: slot_of(name)?,
                         key: key.clone(),
-                    }),
-                    None => Err(unresolved()),
-                },
-                _ => Err(unresolved()),
+                    };
+                    read(child, property).or_else(self.carried_fn(source.clone()))
+                }
+                _ => computed(child, UnwindExpr::Value(self.carried_fn(source.clone()))),
             },
-            _ => Err(unresolved()),
-        }
+            ExprKind::ListLiteral(items) => {
+                let list = UnwindExpr::List {
+                    len: items.len(),
+                    item: self.item_of(items.clone()),
+                };
+                computed(child, list)
+            }
+            _ => computed(child, UnwindExpr::Value(self.carried_fn(source.clone()))),
+        })
+    }
+
+    /// [`Compiler::carried_fn`] over the items of a written list.
+    fn item_of(&self, items: Vec<Expr>) -> ItemFn<'t> {
+        let view = self.view;
+        let catalog = self.catalog;
+        let params = self.params;
+        let scope = self.cur_scope;
+        let db = self.db;
+        let writing = self.writing;
+        Box::new(move |index, frame: &Frame| {
+            let ectx = EvalCtx {
+                view,
+                catalog,
+                params,
+                scope,
+                db,
+                strict: writing,
+                strict_properties: writing,
+            };
+            eval(&items[index], frame, &ectx)
+        })
     }
 
     /// A [`KeepFn`] closure evaluating all `checks` over the shared frame + the read snapshot.
@@ -3687,6 +3764,7 @@ where
         let params = self.params;
         let scope = self.cur_scope;
         let db = self.db;
+        let strict_properties = self.writing;
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -3695,6 +3773,7 @@ where
                 scope,
                 db,
                 strict: false,
+                strict_properties,
             };
             for c in &checks {
                 let ok = match c {
@@ -3735,6 +3814,7 @@ where
         let catalog = self.catalog;
         let params = self.params;
         let db = self.db;
+        let strict_properties = self.writing;
         Box::new(move |frame: &Frame| -> Result<bool, TraverseError> {
             let ectx = EvalCtx {
                 view,
@@ -3743,6 +3823,7 @@ where
                 scope,
                 db,
                 strict: false,
+                strict_properties,
             };
             Ok(eval_predicate(&predicate, frame, &ectx)? == Trilean::True)
         })
@@ -3754,6 +3835,7 @@ where
         child: BoxedOp<'t, P>,
         items: &[ReturnItem],
     ) -> Result<BoxedOp<'t, P>, ExecError> {
+        let sorted = std::mem::take(&mut self.sorted_items);
         if self.terminal {
             // Terminal `RETURN`: each item projects into a fresh output slot the terminal
             // `MaterializeResults` hydrates; record the slots and column names.
@@ -3764,7 +3846,7 @@ where
                 let slot = self.fresh_slot();
                 outputs.push(slot);
                 columns.push(column_name(item));
-                proj_items.push((slot, self.project_fn(item.expr.clone())));
+                proj_items.push((slot, self.item_fn(&item.expr, &sorted, false)));
             }
             self.outputs = outputs;
             self.columns = columns;
@@ -3787,7 +3869,7 @@ where
                         continue; // pass-through: same slot on both sides
                     }
                 }
-                proj_items.push((target, self.carried_fn(item.expr.clone())));
+                proj_items.push((target, self.item_fn(&item.expr, &sorted, true)));
             }
             if proj_items.is_empty() {
                 return Ok(child);
@@ -3807,12 +3889,25 @@ where
         self.eval_fn(expr, self.writing)
     }
 
+    /// The closure for a projected item: one that a sort key is written as fails as that key does,
+    /// and any other as a value `carried` on, or else returned.
+    fn item_fn(&self, expr: &Expr, sorted: &[Expr], carried: bool) -> ProjectFn<'t> {
+        if sorted.iter().any(|key| expr_struct_eq(key, expr)) {
+            self.project_fn_scoped(expr.clone(), self.cur_scope.clone())
+        } else if carried {
+            self.carried_fn(expr.clone())
+        } else {
+            self.project_fn(expr.clone())
+        }
+    }
+
     fn eval_fn(&self, expr: Expr, strict: bool) -> ProjectFn<'t> {
         let view = self.view;
         let catalog = self.catalog;
         let params = self.params;
         let scope = self.cur_scope;
         let db = self.db;
+        let strict_properties = self.writing;
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -3821,19 +3916,22 @@ where
                 scope,
                 db,
                 strict,
+                strict_properties,
             };
             eval(&expr, frame, &ectx)
         })
     }
 
-    /// A projection/eval closure over an explicit **owned** scope (used by `ORDER BY`, whose keys
-    /// resolve against the projection's *output* columns / next-segment scope, not the pattern
-    /// scope). Owning the scope sidesteps the lifetime of a synthesized augmented map.
+    /// The closure for a sort key, over an explicit **owned** scope: keys resolve against the
+    /// projection's *output* columns / next-segment scope, not the pattern scope. A property that
+    /// cannot be taken is an error; in a `WITH` of a writing statement so is any value that cannot
+    /// be computed, since the order decides which rows are carried on.
     fn project_fn_scoped(&self, expr: Expr, scope: BTreeMap<String, Slot>) -> ProjectFn<'t> {
         let view = self.view;
         let catalog = self.catalog;
         let params = self.params;
         let db = self.db;
+        let strict = self.writing && !self.terminal;
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -3841,7 +3939,8 @@ where
                 params,
                 scope: &scope,
                 db,
-                strict: false,
+                strict,
+                strict_properties: true,
             };
             eval(&expr, frame, &ectx)
         })
@@ -3901,6 +4000,7 @@ where
         let mut aggs: Vec<AggColumn<'t>> = Vec::new();
         let mut out_slots: Vec<usize> = Vec::with_capacity(items.len());
         let mut columns: Vec<String> = Vec::with_capacity(items.len());
+        let sorted = std::mem::take(&mut self.sorted_items);
         for item in items {
             let slot = match next {
                 None => self.fresh_slot(),
@@ -3911,18 +4011,14 @@ where
             out_slots.push(slot);
             columns.push(agg_column_name(item));
             if item.is_aggregate {
-                let (kind, arg) = self.parse_aggregate(&item.expr)?;
+                let (kind, arg) = self.parse_aggregate(&item.expr, &sorted)?;
                 aggs.push(AggColumn {
                     kind,
                     arg,
                     out_slot: slot,
                 });
             } else {
-                let key = if self.terminal {
-                    self.project_fn(item.expr.clone())
-                } else {
-                    self.carried_fn(item.expr.clone())
-                };
+                let key = self.item_fn(&item.expr, &sorted, !self.terminal);
                 groups.push(GroupColumn {
                     key,
                     out_slot: slot,
@@ -3945,7 +4041,11 @@ where
     /// (`count(*)`/`count(e)`/`sum(e)`/`avg(e)`/`min(e)`/`max(e)`/`collect(e)`). A compound
     /// expression around an aggregate (`sum(x)+1`) or a nested aggregate (`sum(count(x))`) is a
     /// documented v1 deferral, surfaced as [`ExecError::Unsupported`] rather than mis-evaluated.
-    fn parse_aggregate(&self, expr: &Expr) -> Result<(AggKind, Option<ProjectFn<'t>>), ExecError> {
+    fn parse_aggregate(
+        &self,
+        expr: &Expr,
+        sorted: &[Expr],
+    ) -> Result<(AggKind, Option<ProjectFn<'t>>), ExecError> {
         let ExprKind::FunctionCall { name, args } = &expr.kind else {
             return Err(ExecError::Unsupported(
                 "aggregate must be a top-level function call in v1",
@@ -3978,7 +4078,9 @@ where
         if crate::logical::expr_contains_aggregate(arg) {
             return Err(ExecError::Unsupported("nested aggregate"));
         }
-        let arg = if self.terminal {
+        let arg = if sorted.iter().any(|key| expr_struct_eq(key, expr)) {
+            self.project_fn_scoped(arg.clone(), self.cur_scope.clone())
+        } else if self.terminal {
             self.project_fn(arg.clone())
         } else {
             self.carried_fn(arg.clone())
@@ -4334,7 +4436,7 @@ where
     /// because the items are written in the old names. It, and a key matching no column, is
     /// evaluated against the output columns where they hold all its names. A key that fits neither
     /// is surfaced as [`ExecError::Unsupported`], never silently ordered by `NULL`; nor is a key
-    /// that reads a hidden name, which [`Self::refuse_hidden_sort_name`] rejects first.
+    /// that mixes old and new names, which [`Self::refuse_hidden_sort_name`] rejects first.
     fn compile_order_by(
         &mut self,
         group: usize,
@@ -4390,7 +4492,7 @@ where
                 })
                 .collect::<Result<_, ExecError>>()?
         } else {
-            let order_scope = self.projection_order_scope();
+            let order_scope = self.projection_order_scope(input);
             items
                 .iter()
                 .map(|it| {
@@ -4421,10 +4523,9 @@ where
         Ok(self.maybe_timed(id, Box::new(Sort::new(id, child, cols, self.db))))
     }
 
-    /// Refuse a sort key that takes a property, label or function result from a name a computed
-    /// item of this clause hides: the name holds the item's value there, and the read would be
-    /// `NULL`. A key written exactly as an item sorts by that item instead, unless it also reads a
-    /// name handed to another variable, which puts the whole key in the new names.
+    /// Refuse a sort key that has no clear meaning: written as an item, so in the old names, while
+    /// reading a name handed to another variable, so in the new ones, and taking a property, label
+    /// or function result from a name a computed item of this clause hides.
     fn refuse_hidden_sort_name(
         &self,
         input: &PhysicalPlan,
@@ -4443,9 +4544,9 @@ where
         };
         let moved = |name: &str| renames(names.iter().copied(), name);
         for key in keys {
-            let as_item = names.iter().any(|(_, e)| expr_struct_eq(e, &key.expr))
-                && !reads_name(&key.expr, &moved);
-            if as_item {
+            let mixed = names.iter().any(|(_, e)| expr_struct_eq(e, &key.expr))
+                && reads_name(&key.expr, &moved);
+            if !mixed {
                 continue;
             }
             let taken = names.iter().find_map(|&(alias, e)| {
@@ -4486,13 +4587,19 @@ where
 
     /// The scope a *projection's* `ORDER BY` keys resolve against: the live pattern variables
     /// (terminal `RETURN`) or the next-segment scope (intermediate `WITH`), plus the output aliases.
-    fn projection_order_scope(&self) -> BTreeMap<String, Slot> {
+    /// The display name of a column is not a name a key can read.
+    fn projection_order_scope(&self, input: &PhysicalPlan) -> BTreeMap<String, Slot> {
         if !self.terminal {
             return self.next_scope.cloned().unwrap_or_default();
         }
         let mut scope = self.cur_scope.clone();
-        for (name, slot) in self.columns.iter().zip(&self.outputs) {
-            scope.insert(name.clone(), Slot(*slot));
+        if let PhysicalPlan::Projection { items, .. } = input {
+            for (item, slot) in items.iter().zip(&self.outputs) {
+                // A bare variable is in scope already, and its alias elsewhere takes the name.
+                if let Some(name) = &item.alias {
+                    scope.insert(name.clone(), Slot(*slot));
+                }
+            }
         }
         scope
     }
@@ -4535,6 +4642,7 @@ where
             scope: &EMPTY_SCOPE,
             db: self.db,
             strict: false,
+            strict_properties: self.writing,
         };
         match eval(expr, &frame, &ectx)? {
             grax_traverse::EvalCell::Value(Value::Int(n)) if n >= 0 => Ok(n as u64),
@@ -4542,6 +4650,45 @@ where
             _ => Err(ExecError::InvalidSkipLimit(Value::Null)),
         }
     }
+}
+
+/// The sort keys that sort by the value of an item written as they are. A key that reads a name
+/// handed to another variable is read in the new names instead, unless the projection aggregates
+/// and does not project all the key's names.
+fn keys_sorting_by_an_item(input: &PhysicalPlan, keys: &[OrderItem]) -> Vec<Expr> {
+    let (names, aggregates): (Vec<(Option<&str>, &Expr)>, bool) = match input {
+        PhysicalPlan::Projection { items, .. } => (
+            items
+                .iter()
+                .map(|i| (i.alias.as_deref(), &i.expr))
+                .collect(),
+            false,
+        ),
+        PhysicalPlan::Aggregate { items, .. } => (
+            items
+                .iter()
+                .map(|i| (i.alias.as_deref(), &i.expr))
+                .collect(),
+            true,
+        ),
+        _ => return Vec::new(),
+    };
+    let moved = |name: &str| renames(names.iter().copied(), name);
+    let projected = |name: &str| {
+        names.iter().any(|&(alias, e)| match (alias, &e.kind) {
+            (Some(out), _) => out == name,
+            (None, ExprKind::Variable(out)) => out == name,
+            _ => false,
+        })
+    };
+    keys.iter()
+        .filter(|key| {
+            let new_names = reads_name(&key.expr, &moved)
+                && !(aggregates && reads_name(&key.expr, &|name| !projected(name)));
+            !new_names && names.iter().any(|(_, e)| expr_struct_eq(e, &key.expr))
+        })
+        .map(|key| key.expr.clone())
+        .collect()
 }
 
 /// Whether `plan` has a write clause.

@@ -1,5 +1,5 @@
-//! `UNWIND`: one row per item of a value read from a statement parameter or from a map in a slot,
-//! evaluated once for a leading generator and once per row of its driving child.
+//! `UNWIND`: one row per item of a list, evaluated once for a leading generator and once per row of
+//! its driving child.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -9,7 +9,8 @@ use grax_core::{MemoryOwner, Reservation, Value};
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
 use crate::exec::{ExecCtx, OpId, Operator};
-use crate::frame::Frame;
+use crate::frame::{cell_bytes, Frame};
+use crate::pipe::ProjectFn;
 use crate::profile::ProfileSink;
 
 /// Where `UNWIND` reads the value it expands.
@@ -20,39 +21,79 @@ pub enum UnwindSource {
     /// Entry `key` of the map value held in `slot`; an absent key, or a slot holding anything but
     /// a map value, reads as `Null`.
     Property { slot: usize, key: String },
+    /// The value held in `slot`.
+    Slot(usize),
+}
+
+/// The item of a written list at an index, over the current row.
+pub type ItemFn<'t> = Box<dyn FnMut(usize, &Frame) -> Result<EvalCell, TraverseError> + 't>;
+
+/// A source that `UNWIND` computes rather than reads in place.
+pub enum UnwindExpr<'t> {
+    /// A written list of `len` items, computed one at a time.
+    List { len: usize, item: ItemFn<'t> },
+    /// Any other expression, computed once per evaluation.
+    Value(ProjectFn<'t>),
+}
+
+enum Source<'t> {
+    Read(UnwindSource),
+    Computed(UnwindExpr<'t>),
+}
+
+/// The items of the current evaluation that are still to be emitted.
+enum Items {
+    Values(std::vec::IntoIter<Value>),
+    Cells(std::vec::IntoIter<EvalCell>),
+}
+
+impl Iterator for Items {
+    type Item = EvalCell;
+
+    fn next(&mut self) -> Option<EvalCell> {
+        match self {
+            Items::Values(values) => values.next().map(EvalCell::Value),
+            Items::Cells(cells) => cells.next(),
+        }
+    }
 }
 
 static NULL: Value = Value::Null;
 
-/// Expands its source into one row per item, binding each item into `slot` as a value.
+/// Expands its source into one row per item, binding each item into `slot`.
 ///
 /// With no child the source is evaluated once; with a child, once per child row, in child order,
 /// the child's slots left in place. `Null` yields no row, a list one row per item in stored order,
 /// and any other value one row holding it unchanged.
 ///
-/// Each evaluation runs in stage order: resolve the value (a borrow); refuse an item count (`Null`
-/// 0, a list its length, else 1) above `max_unwind_list_len` with `Cap("max_unwind_list_len")`;
-/// charge the value's bytes to `MemoryOwner::Unwind`; and only then clone the value, once. The
-/// charge is `max(2 × (size_of::<Value>() + heap), size_of::<u64>())`, saturating, where `heap` is
-/// a string's or byte string's length, a list's `len × size_of::<Value>()` plus its items' heaps, a
-/// map's `len × size_of::<Value>()` plus each key's length and its value's heap, and 0 otherwise.
-/// It is held while the evaluation's rows are emitted, and released, with `slot` cleared, at the
-/// pull that finds them exhausted, before the child is pulled again. One row counter spans every
-/// evaluation: the row after `max_rows` raises `Cap("max_rows")` unbound. Any error releases the
-/// child, the items and the charge, and every later `next` returns `Ok(false)`.
+/// A source read in place runs in stage order: resolve the value (a borrow); refuse an item count
+/// (`Null` 0, a list its length, else 1) above `max_unwind_list_len` with
+/// `Cap("max_unwind_list_len")`; charge the value's bytes to `MemoryOwner::Unwind`; and only then
+/// clone the value, once. A computed value is capped and charged the same way once it exists. A
+/// written list is capped by its length first, and each item is charged as it is computed, all
+/// before the first row. The charge for a value is `max(2 × (size_of::<Value>() + heap),
+/// size_of::<u64>())`, saturating, where `heap` is a string's or byte string's length, a list's
+/// `len × size_of::<Value>()` plus its items' heaps, a map's `len × size_of::<Value>()` plus each
+/// key's length and its value's heap, and 0 otherwise. It is held while the evaluation's rows are
+/// emitted, and released, with `slot` cleared, at the pull that finds them exhausted, before the
+/// child is pulled again. One row counter spans every evaluation: the row after `max_rows` raises
+/// `Cap("max_rows")` unbound. Any error releases the child, the items and the charge, and every
+/// later `next` returns `Ok(false)`.
 ///
-/// Cancel and the deadline are checked before every child pull, before the leading evaluation and
-/// before every item, so a cancel between two items of one evaluation stops the next one. A fused
-/// or finished generator checks nothing. The check before every item is a checkpoint, where the
-/// test-only mutation hook runs first.
+/// Cancel and the deadline are checked before every child pull, before the leading evaluation,
+/// before every item of a written list is computed and before every item is emitted, so a cancel
+/// between two items of one evaluation stops the next one. A fused or finished generator checks
+/// nothing. The check before every emitted item is a checkpoint, where the test-only mutation hook
+/// runs first.
 pub struct ApplyUnwind<'t, P> {
     id: OpId,
     child: Option<Box<dyn Operator<P> + 't>>,
     leading: bool,
-    source: UnwindSource,
+    source: Source<'t>,
+    otherwise: Option<ProjectFn<'t>>,
     params: &'t HashMap<String, Value>,
     slot: usize,
-    items: Option<std::vec::IntoIter<Value>>,
+    items: Option<Items>,
     reservation: Option<Reservation>,
     emitted: u64,
 }
@@ -66,17 +107,46 @@ impl<'t, P> ApplyUnwind<'t, P> {
         params: &'t HashMap<String, Value>,
         slot: usize,
     ) -> Self {
+        Self::build(id, child, Source::Read(source), params, slot)
+    }
+
+    /// As [`Self::new`], over a source that is computed.
+    pub fn computed(
+        id: OpId,
+        child: Option<Box<dyn Operator<P> + 't>>,
+        source: UnwindExpr<'t>,
+        params: &'t HashMap<String, Value>,
+        slot: usize,
+    ) -> Self {
+        Self::build(id, child, Source::Computed(source), params, slot)
+    }
+
+    fn build(
+        id: OpId,
+        child: Option<Box<dyn Operator<P> + 't>>,
+        source: Source<'t>,
+        params: &'t HashMap<String, Value>,
+        slot: usize,
+    ) -> Self {
         Self {
             id,
             leading: child.is_none(),
             child,
             source,
+            otherwise: None,
             params,
             slot,
             items: None,
             reservation: None,
             emitted: 0,
         }
+    }
+
+    /// Computes a [`UnwindSource::Property`] with `otherwise` in a row whose slot holds neither a
+    /// map value nor `Null`, rather than reading it as `Null`.
+    pub fn or_else(mut self, otherwise: ProjectFn<'t>) -> Self {
+        self.otherwise = Some(otherwise);
+        self
     }
 
     /// Drops the child, the items and the charge; every later pull ends.
@@ -100,6 +170,47 @@ fn resolve<'a>(
             EvalCell::Value(Value::Map(map)) => map.get(key),
             _ => None,
         },
+        UnwindSource::Slot(slot) => match frame.get(*slot) {
+            EvalCell::Value(value) => Some(value),
+            _ => None,
+        },
+    }
+}
+
+fn cell_count(cell: &EvalCell) -> u64 {
+    match cell {
+        EvalCell::Empty => 0,
+        EvalCell::Value(value) => item_count(value),
+        EvalCell::List(items) => items.len() as u64,
+        _ => 1,
+    }
+}
+
+/// [`unwind_bytes`] for a cell; one that is no plain value is counted as its cell and its heap.
+fn cell_charge(cell: &EvalCell) -> Result<usize, TraverseError> {
+    Ok(match cell {
+        EvalCell::Empty => unwind_bytes(&NULL),
+        EvalCell::Value(value) => unwind_bytes(value),
+        other => size_of::<EvalCell>()
+            .saturating_add(cell_bytes(other, 0)?)
+            .saturating_mul(2),
+    })
+}
+
+fn value_items(value: Value) -> Items {
+    Items::Values(match value {
+        Value::Null => Vec::new().into_iter(),
+        Value::List(items) => items.into_iter(),
+        other => vec![other].into_iter(),
+    })
+}
+
+fn cell_items(cell: EvalCell) -> Items {
+    match cell {
+        EvalCell::Empty => Items::Cells(Vec::new().into_iter()),
+        EvalCell::Value(value) => value_items(value),
+        EvalCell::List(items) => Items::Cells(items.into_iter()),
+        other => Items::Cells(vec![other].into_iter()),
     }
 }
 
@@ -137,26 +248,75 @@ fn heap(value: &Value) -> usize {
 }
 
 impl<P: ProfileSink> ApplyUnwind<'_, P> {
+    /// Caps, then charges, an evaluation of `count` items that takes `bytes`.
+    fn charge(
+        reservation: &mut Option<Reservation>,
+        ctx: &ExecCtx<'_, P>,
+        count: u64,
+        bytes: usize,
+    ) -> Result<(), TraverseError> {
+        if count > ctx.caps().max_unwind_list_len {
+            return Err(TraverseError::Cap("max_unwind_list_len"));
+        }
+        let held = match reservation.take() {
+            Some(held) => held,
+            None => ctx.governor.try_reserve(MemoryOwner::Unwind, 0)?,
+        };
+        reservation.insert(held).try_grow(bytes)?;
+        Ok(())
+    }
+
     /// Resolves, caps, charges and clones one evaluation, in that order: nothing is charged before
     /// the cap passes, and nothing is cloned before the charge is held.
     fn evaluate(&mut self, frame: &Frame, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError> {
-        let value = resolve(&self.source, self.params, frame).unwrap_or(&NULL);
-        if item_count(value) > ctx.caps().max_unwind_list_len {
-            return Err(TraverseError::Cap("max_unwind_list_len"));
-        }
-        let reservation = match self.reservation.take() {
-            Some(reservation) => reservation,
-            None => ctx.governor.try_reserve(MemoryOwner::Unwind, 0)?,
+        let reservation = &mut self.reservation;
+        let computed = match &mut self.source {
+            Source::Read(source) => {
+                let in_place = match source {
+                    UnwindSource::Property { slot, .. } => matches!(
+                        frame.get(*slot),
+                        EvalCell::Value(Value::Map(_) | Value::Null)
+                    ),
+                    _ => true,
+                };
+                match (&mut self.otherwise, source) {
+                    (Some(otherwise), _) if !in_place => otherwise(frame)?,
+                    (_, UnwindSource::Slot(slot))
+                        if !matches!(frame.get(*slot), EvalCell::Value(_)) =>
+                    {
+                        let cell = frame.get(*slot);
+                        Self::charge(reservation, ctx, cell_count(cell), cell_charge(cell)?)?;
+                        self.items = Some(cell_items(cell.clone()));
+                        return Ok(());
+                    }
+                    (_, source) => {
+                        let value = resolve(source, self.params, frame).unwrap_or(&NULL);
+                        Self::charge(reservation, ctx, item_count(value), unwind_bytes(value))?;
+                        self.items = Some(value_items(value.clone()));
+                        return Ok(());
+                    }
+                }
+            }
+            Source::Computed(UnwindExpr::Value(value)) => value(frame)?,
+            Source::Computed(UnwindExpr::List { len, item }) => {
+                Self::charge(reservation, ctx, *len as u64, 2 * size_of::<Value>())?;
+                let mut cells = Vec::new();
+                for index in 0..*len {
+                    ctx.check_control()?;
+                    let cell = item(index, frame)?;
+                    let bytes = size_of::<EvalCell>()
+                        .saturating_add(cell_bytes(&cell, 0)?)
+                        .saturating_mul(2);
+                    Self::charge(reservation, ctx, *len as u64, bytes)?;
+                    cells.push(cell);
+                }
+                self.items = Some(Items::Cells(cells.into_iter()));
+                return Ok(());
+            }
         };
-        self.reservation
-            .insert(reservation)
-            .try_grow(unwind_bytes(value))?;
-        let items = match value.clone() {
-            Value::Null => Vec::new(),
-            Value::List(items) => items,
-            other => vec![other],
-        };
-        self.items = Some(items.into_iter());
+        let count = cell_count(&computed);
+        Self::charge(reservation, ctx, count, cell_charge(&computed)?)?;
+        self.items = Some(cell_items(computed));
         Ok(())
     }
 
@@ -176,7 +336,7 @@ impl<P: ProfileSink> ApplyUnwind<'_, P> {
                 if self.emitted >= ctx.caps().max_rows {
                     return Err(TraverseError::Cap("max_rows"));
                 }
-                frame.set_slot(self.slot, EvalCell::Value(item));
+                frame.set_slot(self.slot, item);
                 self.emitted += 1;
                 ctx.profile().record_row(self.id);
                 return Ok(true);
@@ -221,7 +381,7 @@ mod tests {
 
     use grax_core::{CancellationToken, Deadline, MemoryGovernor, MemoryOwner, NodeId, Value};
 
-    use super::{ApplyUnwind, UnwindSource};
+    use super::{ApplyUnwind, UnwindExpr, UnwindSource};
     use crate::cell::EvalCell;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
@@ -753,5 +913,107 @@ mod tests {
         let unwound = catch_unwind(AssertUnwindSafe(move || op.next(&mut frame, &ctx)));
         assert_panicked_with(unwound, "the sink panics on row 2");
         assert_eq!(gov.in_use(), BASE, "released by the unwind");
+    }
+
+    /// A written list of `len` strings of `width` bytes, running `before` ahead of each item.
+    fn written<'t>(len: usize, width: usize, before: impl FnMut(usize) + 't) -> UnwindExpr<'t> {
+        let mut before = before;
+        UnwindExpr::List {
+            len,
+            item: Box::new(move |index, _: &Frame| {
+                before(index);
+                Ok(EvalCell::Value(Value::Str("x".repeat(width))))
+            }),
+        }
+    }
+
+    #[test]
+    fn a_written_list_is_capped_by_its_length_and_charged_as_it_is_computed() {
+        let profile = CollectProfile::new(2);
+        let none = params(&[]);
+        let mut frame = Frame::new(2, 0);
+
+        let gov = MemoryGovernor::new(1 << 20);
+        let ctx = ExecCtx::new(&profile, &gov, caps(u64::MAX, 2));
+        let source = written(3, 1, |_| panic!("no item is computed past the cap"));
+        let mut op = ApplyUnwind::computed(UNWIND, None, source, &none, SLOT);
+        assert_err(
+            &op.next(&mut frame, &ctx),
+            &TraverseError::Cap("max_unwind_list_len"),
+        );
+        assert_eq!(gov.in_use(), 0);
+
+        let computed = Cell::new(0);
+        let gov = MemoryGovernor::new(3_000);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let source = written(10, 1_000, |_| computed.set(computed.get() + 1));
+        let mut op = ApplyUnwind::computed(UNWIND, None, source, &none, SLOT);
+        let refused = op.next(&mut frame, &ctx);
+        assert!(
+            matches!(refused, Err(TraverseError::Resource(_))),
+            "{refused:?}"
+        );
+        assert_eq!(computed.get(), 2, "the second item does not fit");
+        assert!(matches!(frame.get(SLOT), EvalCell::Empty), "no row");
+        assert_eq!(gov.in_use(), 0);
+    }
+
+    #[test]
+    fn a_cancel_or_deadline_stops_a_written_list_being_computed() {
+        let profile = CollectProfile::new(2);
+        let gov = MemoryGovernor::new(1 << 20);
+        let none = params(&[]);
+        let token = CancellationToken::new();
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token.clone());
+        let computed = Cell::new(0);
+        let source = written(100, 1, |index| {
+            computed.set(computed.get() + 1);
+            if index == 4 {
+                token.cancel();
+            }
+        });
+        let mut op = ApplyUnwind::computed(UNWIND, None, source, &none, SLOT);
+        let mut frame = Frame::new(2, 0);
+        assert_err(&op.next(&mut frame, &ctx), &TraverseError::Cancelled);
+        assert_eq!(computed.get(), 5);
+        assert_eq!(gov.in_use(), 0);
+
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default())
+            .with_deadline(Deadline::after(Duration::ZERO));
+        let source = written(100, 1, |_| panic!("the deadline has passed"));
+        let mut op = ApplyUnwind::computed(UNWIND, None, source, &none, SLOT);
+        assert_err(&op.next(&mut frame, &ctx), &TraverseError::DeadlineExceeded);
+    }
+
+    #[test]
+    fn a_list_in_a_slot_is_charged_and_copied() {
+        let profile = CollectProfile::new(2);
+        let none = params(&[]);
+        let cells = EvalCell::List((0..100).map(|k| EvalCell::NodeRef(NodeId(k))).collect());
+        for (held, items) in [(cells, 100), (EvalCell::Value(ints(&[1, 2])), 2)] {
+            let gov = MemoryGovernor::new(1 << 20);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (child, _) = Probe::new(vec![vec![held.clone()]], Trip::Never);
+            let source = UnwindSource::Slot(0);
+            let mut op = ApplyUnwind::new(UNWIND, Some(Box::new(child)), source, &none, SLOT);
+            let mut frame = Frame::new(2, 0);
+            let mut rows = 0;
+            while op.next(&mut frame, &ctx).expect("row") {
+                assert!(gov.in_use_by(MemoryOwner::Unwind) > 0);
+                rows += 1;
+            }
+            assert_eq!((rows, gov.in_use()), (items, 0));
+
+            let gov = MemoryGovernor::new(64);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let (child, _) = Probe::new(vec![vec![held]], Trip::Never);
+            let source = UnwindSource::Slot(0);
+            let mut op = ApplyUnwind::new(UNWIND, Some(Box::new(child)), source, &none, SLOT);
+            let refused = op.next(&mut frame, &ctx);
+            assert!(
+                matches!(refused, Err(TraverseError::Resource(_))),
+                "{refused:?}"
+            );
+        }
     }
 }

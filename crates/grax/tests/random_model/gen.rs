@@ -103,6 +103,9 @@ impl Gen<'_> {
     pub fn cond(&mut self, depth: usize) -> Cond {
         let var = self.rng.pick(&self.bound);
         let key = self.rng.pick(&["k", "j"]);
+        if !self.names.is_empty() && self.rng.chance(20) {
+            return Cond::HasType(self.rng.pick(&self.names), self.rng.pick(&TYPES));
+        }
         match self.rng.below(if depth == 0 { 4 } else { 7 }) {
             0 | 1 => {
                 let op = self.rng.pick(&["=", "=", "<>"]);

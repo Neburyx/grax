@@ -10,7 +10,9 @@ on macOS that sync does not flush the drive's own cache.
 
 `main` is a pre-release line. Grax is not yet production-qualified. A closed database can be copied on Apple,
 Linux and Android platforms, and an open one can be backed up (`Database::backup`); writers wait while the checkpoint is made and inspected, and resume before publication.
-These are library calls: the `grax-server` binary has no request for either.
+The `grax-server` binary takes an online backup for `POST /admin/backup` and compacts its database for
+`POST /admin/compaction`, both over HTTP, on a loopback listener only and with no authentication; it has no
+request for a copy.
 
 ## Key properties
 
@@ -138,7 +140,7 @@ Defined in [`spec/query-language.md`](spec/query-language.md). Supported, per th
 | Area | Supported |
 |---|---|
 | Reading | `MATCH` with `WHERE` (5.2). The parser accepts comma-separated patterns. The binder requires connected patterns and rejects general disjoint ones. It admits specific correlated and uncorrelated cases, for example two independently matched nodes that a following `CREATE` connects with a relationship |
-| Generators | `UNWIND $list AS x`, or `UNWIND r.key AS x` where `r` comes from an earlier `UNWIND`; only as the first clause or directly after `WITH` (5.3) |
+| Generators | `UNWIND [1, 2, 3] AS x`, `UNWIND $list AS x`, or any list expression without an aggregate; only as the first clause or directly after `WITH` (5.3) |
 | Projection | `WITH` and `RETURN` with `DISTINCT`, `AS`, `ORDER BY`, `SKIP`, `LIMIT` (5.4) |
 | Writing | `CREATE`, `SET` (property, labels, `=` and `+=` maps), `REMOVE`, `DELETE`, `DETACH DELETE` (5.5) |
 | Indexes | `CREATE INDEX ON :Label(property)` and `DROP INDEX ON :Label(property)` (5.7) |
@@ -147,8 +149,9 @@ Defined in [`spec/query-language.md`](spec/query-language.md). Supported, per th
 | Not supported | `MERGE`, `CALL`, `OPTIONAL MATCH` (rejected as unsupported, 6.1.1); comments; backtick-quoted names (2.1, 2.3); among others, `UNION`, `CASE`, `RETURN *`, `count(DISTINCT x)`, `[:A\|B]`, `-->`, named paths, map literals as values, `x[0]` and a `;` ending the query text sent to the server or the library (3.2, 4, 9) |
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` needs an online index on that
-label and property; without one the statement is refused. Create the index first and wait until it is
-online.
+label and property; without one the statement is refused. The library and the REPL name the label and
+property in the error; over HTTP and gRPC the answer is the fixed text of the code. Create the index
+first and wait until it is online.
 
 Value, result and aggregate semantics are pinned in
 [`value-semantics.md`](spec/value-semantics.md), [`resultcell-semantics.md`](spec/resultcell-semantics.md)
@@ -158,7 +161,7 @@ and [`aggregate-semantics.md`](spec/aggregate-semantics.md).
 
 | What | Where |
 |---|---|
-| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /ready`, `GET /metrics`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) |
+| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /ready`, `GET /metrics`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`, `POST /admin/compaction`, `POST /admin/backup`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) |
 | JSON and protobuf contract, value encoding, errors | [`spec/wire-format.md`](spec/wire-format.md) |
 | gRPC service `Grax` (exactly four RPCs: `Run`, `Schema`, `Health`, `Cancel`) | [`crates/grax-server/proto/grax.proto`](crates/grax-server/proto/grax.proto) |
 | In-process Rust API (`Database`, `Session`, `ReadTxn`, `WriteTxn`) | [`crates/grax/README.md`](crates/grax/README.md) |
@@ -175,10 +178,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask gate all                   # full gate
 ```
 
-The gate requires [`cargo-nextest`](https://nexte.st). The gate runs the Python tests with `python3`,
+The gate requires [`cargo-nextest`](https://nexte.st) and `curl` with HTTP/2. The gate runs the Python tests with `python3`,
 which must be Python 3.9 or later; they need no packages. `cargo xtask ci` runs the same stages and adds
 a locked release build. `cargo xtask` also provides `feature-policy`, `wire-contract`, `production-binary`
-and `coverage` stages ([`xtask/src/main.rs`](xtask/src/main.rs)).
+and `coverage` stages ([`xtask/src/main.rs`](xtask/src/main.rs)). The `production-binary` stage also starts
+the release `grax-server` and `grax`.
 
 ## Benchmarks
 

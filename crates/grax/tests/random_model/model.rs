@@ -52,6 +52,7 @@ impl Graph {
                 (l != V::Null && r != V::Null).then(|| (l == r) == (*op == "="))
             }
             Cond::HasLabel(v, label) => Some(node(*v)?.labels.contains(label)),
+            Cond::HasType(r, ty) => Some(self.rels[*row.rels.get(r)?].as_ref()?.ty == *ty),
             Cond::NotNull(v, key) => Some(node(*v)?.props.contains_key(key)),
             Cond::Not(c) => self.holds(row, c).map(|b| !b),
             Cond::Either(a, b) => match (self.holds(row, a), self.holds(row, b)) {

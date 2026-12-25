@@ -1046,7 +1046,7 @@ mod phase5_error {
         WithItemNeedsAlias,
         VariableAlreadyBound,
         VarLengthNotAllowedInCreate,
-        UnsupportedUnwindSource,
+        LabelTestOnNonEntity,
         Storage,
     }
 
@@ -1065,7 +1065,7 @@ mod phase5_error {
             BindError::VarLengthNotAllowedInCreate { .. } => {
                 BindVariantTag::VarLengthNotAllowedInCreate
             }
-            BindError::UnsupportedUnwindSource { .. } => BindVariantTag::UnsupportedUnwindSource,
+            BindError::LabelTestOnNonEntity { .. } => BindVariantTag::LabelTestOnNonEntity,
             BindError::Storage(_) => BindVariantTag::Storage,
         }
     }
@@ -1087,7 +1087,7 @@ mod phase5_error {
 
     const BIND_VLC_SPAN: Span = Span::new(861, 868);
 
-    const BIND_UUS_SPAN: Span = Span::new(871, 878);
+    const BIND_LTN_SPAN: Span = Span::new(901, 908);
 
     const BIND_ANA_SPAN: Span = Span::new(881, 889);
 
@@ -1142,8 +1142,8 @@ mod phase5_error {
         let var_length_not_allowed = BindError::VarLengthNotAllowedInCreate {
             span: BIND_VLC_SPAN,
         };
-        let unsupported_unwind_source = BindError::UnsupportedUnwindSource {
-            span: BIND_UUS_SPAN,
+        let label_test_on_non_entity = BindError::LabelTestOnNonEntity {
+            span: BIND_LTN_SPAN,
         };
         let storage_delegate: BindError = StorageError::Busy {
             reason: BIND_STORAGE_BUSY_SECRET.to_string(),
@@ -1228,11 +1228,11 @@ mod phase5_error {
                 vec![BIND_VLC_SPAN.to_string()],
             ),
             (
-                "UnsupportedUnwindSource",
-                &unsupported_unwind_source,
-                BindVariantTag::UnsupportedUnwindSource,
-                ErrorCode::UnsupportedStatement,
-                vec![BIND_UUS_SPAN.to_string()],
+                "LabelTestOnNonEntity",
+                &label_test_on_non_entity,
+                BindVariantTag::LabelTestOnNonEntity,
+                ErrorCode::TypeError,
+                vec![BIND_LTN_SPAN.to_string()],
             ),
             (
                 "Storage",
@@ -1287,7 +1287,7 @@ mod phase5_error {
             ("WithItemNeedsAlias", &with_item_needs_alias),
             ("VariableAlreadyBound", &variable_already_bound),
             ("VarLengthNotAllowedInCreate", &var_length_not_allowed),
-            ("UnsupportedUnwindSource", &unsupported_unwind_source),
+            ("LabelTestOnNonEntity", &label_test_on_non_entity),
         ] {
             assert!(
                 Error::source(err).is_none(),
@@ -1296,11 +1296,11 @@ mod phase5_error {
         }
 
         // Requirement 4: the deliberate distribution -- one UndefinedVariable, one UnknownFunction,
-        // six InvalidQuery, two UnsupportedStatement, and the chosen delegated storage code once.
+        // six InvalidQuery, one UnsupportedStatement, and the chosen delegated storage code once.
         assert_eq!(
             code_counts.len(),
-            5,
-            "exactly five distinct code kinds must appear across the eleven BindError variants"
+            6,
+            "exactly six distinct code kinds must appear across the eleven BindError variants"
         );
         assert_eq!(
             code_counts.get(&ErrorCode::UndefinedVariable).copied(),
@@ -1320,9 +1320,13 @@ mod phase5_error {
         );
         assert_eq!(
             code_counts.get(&ErrorCode::UnsupportedStatement).copied(),
-            Some(2),
-            "PatternNotConnected and UnsupportedUnwindSource must be the only two \
-         UnsupportedStatement cases"
+            Some(1),
+            "PatternNotConnected must be the sole UnsupportedStatement case"
+        );
+        assert_eq!(
+            code_counts.get(&ErrorCode::TypeError).copied(),
+            Some(1),
+            "LabelTestOnNonEntity must remain the sole TypeError case"
         );
         assert_eq!(
             code_counts.get(&ErrorCode::Busy).copied(),
@@ -2353,7 +2357,9 @@ mod phase5_error {
         match err {
             ExecError::UnknownParameter(_) => ExecVariantTag::UnknownParameter,
             ExecError::InvalidSkipLimit(_) => ExecVariantTag::InvalidSkipLimit,
-            ExecError::Unsupported(_) | ExecError::HiddenSortName(_) => ExecVariantTag::Unsupported,
+            ExecError::Unsupported(_)
+            | ExecError::MissingIndex(_)
+            | ExecError::HiddenSortName(_) => ExecVariantTag::Unsupported,
             ExecError::DdlRequiresAutoCommit => ExecVariantTag::DdlRequiresAutoCommit,
             ExecError::Traverse(_) => ExecVariantTag::Traverse,
             ExecError::Storage(_) => ExecVariantTag::Storage,

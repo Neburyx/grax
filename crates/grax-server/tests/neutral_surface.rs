@@ -4,7 +4,11 @@
 //! Left out: `GRAX_HOST_SELECTOR` and `GRAX_HOST_HOLD_DIR`, which only a build with the test seam
 //! `host-selectors` reads.
 
+use std::path::{Path, PathBuf};
+
 use grax_wire::fixtures::{all_cases, FixtureEncoding};
+use prost::Message as _;
+use prost_types::{DescriptorProto, EnumDescriptorProto, FileDescriptorSet};
 use serde_json::{json, Value};
 
 const BRANDS: [&str; 5] = ["rocks", "rocksdb", "redb", "leveldb", "lmdb"];
@@ -13,10 +17,18 @@ const WHOLE_WORD_BRAND: &str = "sled";
 /// The one member whose value may name the engine.
 const ENGINE_MEMBER: &str = "storage_engine";
 
+/// The old cache key, which only old evidence files still spell.
+const LEGACY_KEY: &str = "redb_cache_bytes";
+const LEGACY_KEY_FILES: [&str; 2] = [
+    "crates/grax-server/benches/phase5_protocol/metadata.rs",
+    "xtask/src/perf_gate/evidence.rs",
+];
+
 type Source = (&'static str, fn() -> Vec<String>);
 
 /// Each source read from the real artifact.
-const SOURCES: [Source; 5] = [
+const SOURCES: [Source; 6] = [
+    ("proto", || proto_names(&descriptor())),
     ("accepted members", || {
         accepted_member_names(&grax_wire::accepted_members())
     }),
@@ -82,12 +94,65 @@ fn offenders(names: &[String]) -> Vec<String> {
 
 // ---- the sources --------------------------------------------------------------------------------
 
+fn descriptor() -> FileDescriptorSet {
+    FileDescriptorSet::decode(grax_server::GRPC_FILE_DESCRIPTOR_SET).expect("the descriptor set")
+}
+
+fn message_names(message: &DescriptorProto, out: &mut Vec<String>) {
+    out.extend(message.name.clone());
+    for field in &message.field {
+        out.extend(field.name.clone());
+        out.extend(field.json_name.clone());
+    }
+    out.extend(message.oneof_decl.iter().filter_map(|one| one.name.clone()));
+    message
+        .nested_type
+        .iter()
+        .for_each(|nested| message_names(nested, out));
+    message
+        .enum_type
+        .iter()
+        .for_each(|nested| enum_names(nested, out));
+}
+
+fn enum_names(enumeration: &EnumDescriptorProto, out: &mut Vec<String>) {
+    out.extend(enumeration.name.clone());
+    out.extend(
+        enumeration
+            .value
+            .iter()
+            .filter_map(|value| value.name.clone()),
+    );
+}
+
+fn proto_names(set: &FileDescriptorSet) -> Vec<String> {
+    let mut out = Vec::new();
+    for file in &set.file {
+        out.extend(file.package.clone());
+        file.message_type
+            .iter()
+            .for_each(|message| message_names(message, &mut out));
+        file.enum_type
+            .iter()
+            .for_each(|enumeration| enum_names(enumeration, &mut out));
+        for service in &file.service {
+            out.extend(service.name.clone());
+            out.extend(
+                service
+                    .method
+                    .iter()
+                    .filter_map(|method| method.name.clone()),
+            );
+        }
+    }
+    out
+}
+
 fn accepted_member_names(members: &[&str]) -> Vec<String> {
     members.iter().map(|member| (*member).to_owned()).collect()
 }
 
-/// Every JSON document the fixtures hold, one for each line of a stream. A case made to be over a
-/// bound is nested too deep for the generic parser and repeats the case it was made from.
+/// Every JSON document the fixtures hold, one for each line of a stream.
 fn documents() -> Vec<Value> {
     let mut documents = Vec::new();
     for case in all_cases() {
@@ -95,13 +160,14 @@ fn documents() -> Vec<Value> {
             continue;
         }
         let text = std::str::from_utf8(&case.bytes).expect("a JSON case is text");
-        if case.path.ends_with(".ndjson") {
-            documents.extend(
-                text.lines()
-                    .filter_map(|line| serde_json::from_str(line).ok()),
-            );
+        let lines: Vec<&str> = if case.path.ends_with(".ndjson") {
+            text.lines().collect()
         } else {
-            documents.extend(serde_json::from_str::<Value>(text).ok());
+            vec![text]
+        };
+        for line in lines {
+            let document = serde_json::from_str(line);
+            documents.push(document.unwrap_or_else(|error| panic!("{}: {error}", case.id)));
         }
     }
     documents
@@ -156,6 +222,56 @@ fn route_names(source: &str) -> Vec<String> {
         .collect()
 }
 
+// ---- the legacy key -----------------------------------------------------------------------------
+
+/// The production sources under `dir`: every `.rs` file outside test folders and test modules.
+fn sources(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(dir).expect("read a source folder") {
+        let path: PathBuf = entry.expect("a folder entry").path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("a source name is text");
+        if path.is_dir() {
+            if name != "tests" && name != "target" {
+                sources(root, &path, out);
+            }
+        } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+            let relative = path.strip_prefix(root).expect("under the root");
+            let text = std::fs::read_to_string(&path).expect("read a source");
+            out.push((relative.to_string_lossy().replace('\\', "/"), text));
+        }
+    }
+}
+
+fn workspace_sources() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut out = Vec::new();
+    for folder in ["crates", "xtask"] {
+        sources(&root, &root.join(folder), &mut out);
+    }
+    out
+}
+
+/// What is wrong with where the old key is spelled: a file which should not hold it, or one which
+/// no longer does.
+fn legacy_key_findings(files: &[(String, String)]) -> Vec<String> {
+    let holding: Vec<&str> = files
+        .iter()
+        .filter(|(_, text)| text.contains(LEGACY_KEY))
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let extra = holding
+        .iter()
+        .filter(|path| !LEGACY_KEY_FILES.contains(path))
+        .map(|path| format!("{path} spells the old key"));
+    let gone = LEGACY_KEY_FILES
+        .iter()
+        .filter(|path| !holding.contains(path))
+        .map(|path| format!("{path} no longer spells the old key"));
+    extra.chain(gone).collect()
+}
+
 // ---- the tests ----------------------------------------------------------------------------------
 
 #[test]
@@ -165,6 +281,38 @@ fn the_real_surface_names_no_engine() {
         assert!(!names.is_empty(), "{source}: nothing was read");
         assert_eq!(offenders(&names), Vec::<String>::new(), "{source}");
     }
+}
+
+/// The check above reads the operator's surface.
+#[test]
+fn the_sources_hold_the_operator_names() {
+    for (source, name) in [
+        ("routes", "/admin/compaction"),
+        ("routes", "/admin/backup"),
+        ("configuration", "storage.backup_root"),
+        ("emitted documents", "maintenance"),
+        ("metric names", "store_operator_started_total"),
+        ("metric names", "store_operator_requests_total"),
+        ("metric names", "store_operator_last_duration_seconds"),
+        ("metric names", "store_operator_in_progress"),
+    ] {
+        let (_, names) = SOURCES
+            .iter()
+            .find(|(found, _)| *found == source)
+            .expect("a source");
+        assert!(
+            names().iter().any(|found| found == name),
+            "{source}: {name}"
+        );
+    }
+}
+
+#[test]
+fn the_old_key_is_spelled_only_where_old_evidence_needs_it() {
+    assert_eq!(
+        legacy_key_findings(&workspace_sources()),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -195,6 +343,57 @@ fn a_neutral_name_is_not_reported() {
     ] {
         assert!(!offends(name), "{name}");
     }
+}
+
+/// One name of each kind the real descriptor holds. It has no nested type, so the planted test
+/// below holds that walk.
+#[test]
+fn the_proto_names_hold_each_kind() {
+    let names = proto_names(&descriptor());
+    for name in ["ERROR_CODE_SYNTAX_ERROR", "kind", "Cancel"] {
+        assert!(names.iter().any(|found| found == name), "{name}");
+    }
+}
+
+#[test]
+fn a_planted_nested_type_is_reported() {
+    let mut set = descriptor();
+    let message = set
+        .file
+        .iter_mut()
+        .find_map(|file| file.message_type.first_mut())
+        .expect("a message");
+    message.nested_type.push(DescriptorProto {
+        name: Some("RocksStats".to_owned()),
+        ..Default::default()
+    });
+    message.enum_type.push(EnumDescriptorProto {
+        name: Some("RedbState".to_owned()),
+        value: vec![prost_types::EnumValueDescriptorProto {
+            name: Some("LMDB_STATE".to_owned()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert_eq!(
+        offenders(&proto_names(&set)),
+        ["RocksStats", "RedbState", "LMDB_STATE"]
+    );
+}
+
+#[test]
+fn a_planted_proto_field_is_reported() {
+    let mut set = descriptor();
+    let message = set
+        .file
+        .iter_mut()
+        .find_map(|file| file.message_type.first_mut())
+        .expect("a message");
+    message.field.push(prost_types::FieldDescriptorProto {
+        name: Some("rocksdb_bytes".to_owned()),
+        ..Default::default()
+    });
+    assert_eq!(offenders(&proto_names(&set)), ["rocksdb_bytes"]);
 }
 
 #[test]
@@ -239,8 +438,27 @@ fn a_planted_route_is_reported() {
 }
 
 #[test]
+fn a_third_source_of_the_old_key_is_reported() {
+    let mut files = workspace_sources();
+    files.push(("crates/grax/src/new.rs".to_owned(), LEGACY_KEY.to_owned()));
+    assert_eq!(
+        legacy_key_findings(&files),
+        ["crates/grax/src/new.rs spells the old key"]
+    );
+    files.retain(|(path, _)| path != LEGACY_KEY_FILES[0]);
+    assert!(legacy_key_findings(&files).contains(&format!(
+        "{} no longer spells the old key",
+        LEGACY_KEY_FILES[0]
+    )));
+}
+
+#[test]
 fn a_planted_metric_name_is_reported() {
     let mut names = grax_server::scrape_metric_names();
+    assert!(
+        names.contains(&"store_scheduler_state"),
+        "a scheduler family"
+    );
     names.push("store_rocksdb_wal_bytes");
     assert_eq!(
         offenders(&metric_names(&names)),

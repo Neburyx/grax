@@ -163,18 +163,11 @@ pub enum ServerWriteError {
     /// Query-control registration failed before lifecycle or writer-lane admission. Carries an
     /// existing core classification (`Busy` or `ResourceLimit`); no writer-queue capacity is implied.
     Control(ErrorCode),
-    /// This request's own statement executed cleanly, but the writer lane opportunistically
-    /// coalesced it with other independent callers' writes into one physical commit
-    /// (write coalescing), and that shared commit was
-    /// aborted because of a DIFFERENT member of the same batch — a sibling's own statement failed
-    /// after mutating the shared transaction, panicked, or had its cancellation/deadline fire (or
-    /// lost a query-level cancellation race) between admission and the shared commit. This
-    /// request's own write never landed; resubmitting the identical statement is safe and likely to
-    /// succeed (it will not repeat whatever caused the sibling's failure). Never conflated with
-    /// [`ServerWriteError::Cancelled`]/[`ServerWriteError::Panicked`] — those mean THIS request's
-    /// own write was cancelled/panicked, not a sibling's — so a client can programmatically tell
-    /// "my write failed" from "an unrelated batch-mate's write failed and took mine down with it."
-    /// Never a solo-write outcome: it exists only when `>= 2` `PlainWrite` jobs shared one commit.
+    /// The writer lane had joined this request with other callers' writes in one physical commit
+    /// (write coalescing), and a panic stopped that commit before it was entered. This request's
+    /// own write never landed, so resubmitting it is safe. A group that is rolled back for any
+    /// other reason runs its members again one at a time and answers each with its own result, so
+    /// no other failure of a neighbour reaches a caller. Never a solo-write outcome.
     BatchAborted,
 }
 
@@ -268,8 +261,8 @@ impl std::fmt::Display for ServerWriteError {
             }
             ServerWriteError::BatchAborted => write!(
                 f,
-                "this write's own statement succeeded, but the coalesced batch it shared a commit \
-                 with was aborted by a different member; retrying is safe"
+                "the coalesced batch this write shared a commit with was aborted before its commit; \
+                 retrying is safe"
             ),
         }
     }
@@ -2403,7 +2396,7 @@ fn process_job(
 ) {
     // Construct the F-R2 aggregate owner immediately. active_writes +1 happens inside from_dequeued
     // before any hook or pipeline work.
-    let mut owner = WriterUnwindOwner::from_dequeued(
+    let owner = WriterUnwindOwner::from_dequeued(
         job,
         db,
         active,
@@ -2415,6 +2408,21 @@ fn process_job(
     #[cfg(test)]
     hook.on_entry(&owner.src);
 
+    run_owner(
+        db,
+        owner,
+        #[cfg(test)]
+        hook,
+    );
+}
+
+/// Run one owned, still-`Dequeued` job with its own transaction and publish its terminal. Used by
+/// [`process_job`], and by [`process_batch`] for the members of a group that was rolled back.
+fn run_owner<'db>(
+    db: &'db Database,
+    mut owner: WriterUnwindOwner<'db>,
+    #[cfg(test)] hook: &mut WriterHook,
+) {
     // Compute the terminal for every path, then seal it into the Q16b publisher via the owner.
     // Classification is kind-first (Q18): both kinds won Q16a `Dequeued` in writer_loop, which only
     // transfers ownership. `PlainWrite` has an authoritative post-dequeue control boundary at commit
@@ -2831,36 +2839,32 @@ fn finish_batch_member_committed(
 /// function is never called with fewer than 2 jobs (`writer_loop` routes a batch of 1 to
 /// `process_job` unchanged).
 ///
+/// A group that is rolled back with certainly nothing committed runs its unanswered members again,
+/// in order, each through [`run_owner`] with its own transaction and limits ([`run_again`]). A
+/// commit that failed or may have happened is never repeated.
+///
 /// **Phase 1** (this function's own loop, below): run each member's statement, in arrival order,
 /// against ONE shared, uncommitted `grax_storage::WriteTxn`, classifying each outcome via
 /// [`grax_storage::WriteTxn::mutation_progress`] deltas together with
 /// [`grax_storage::WriteTxn::is_poisoned`]: a failure with zero delta on an unpoisoned transaction
-/// is safely isolated (population (b), resolved immediately, independent of every other member); a
-/// failure with nonzero delta or a poisoned transaction, or a caught panic, is population (c) — the
-/// whole shared
-/// transaction is unsafe to keep, so it is rolled back immediately and every OTHER member already in
-/// the batch (earlier successes and any not-yet-attempted later member alike) resolves as
-/// `BatchAborted`. Each member's own statement drive is wrapped in its OWN `catch_unwind` (not one
-/// wrap around the whole loop), matching `process_job`'s own per-job panic isolation, generalized.
+/// is set aside, and answered once the group commits (an earlier member's uncommitted write may be
+/// why it failed); a failure with nonzero delta or a poisoned transaction, or a caught panic, makes
+/// the whole shared transaction unsafe to keep, so it is rolled back and the group ends as above. A
+/// panicking member is answered `Panicked` and not run again. Each member's own statement drive is
+/// wrapped in its OWN `catch_unwind`, matching `process_job`'s own per-job panic isolation.
 ///
-/// **Phase 2** (`write.commit_with_fallible_entry`, called once, only if Phase 1 found zero
-/// poisoning failures): a read-only cancel/deadline scan, then `query.close_control()` for every
-/// survivor BEFORE any Q16a edge-4 CAS is attempted — the design this function follows:
-/// closing every survivor's query-level terminal
-/// control authority before contending for commit-entry is what prevents a cancellation cause from
-/// winning after this callback's own read-only scan reported clean but before the physical commit
-/// (`crate::query_registry::QueryTerminalAuthority::close_control`, wired identically to the solo
-/// path's own commit-entry callback, `writer.rs:2131-2141`). ANY single stale token/deadline or
-/// failed `close_control()` aborts the WHOLE batch (every survivor resolves via edge 5, `BatchAborted`
-/// for every one except the specific member whose own token/deadline/control caused the abort) —
-/// per-member exclusion at this late stage is impossible: every survivor has ALREADY executed its
-/// statement into the shared, uncommitted transaction, so there is no legal Q16a recovery edge that
-/// takes one member back out of the batch once the others may be contending for commit entry.
-/// Only once every survivor's `close_control()` succeeds does the callback
-/// perform ALL of the batch's edge-4 CASes, storing each won token into a pre-allocated slot via an
-/// infallible move — a hard mechanical invariant: no fallible operation of any kind
-/// (allocation, candidate construction, logging, a hook, an assertion, an `Err` path) may follow the
-/// FIRST edge-4 win.
+/// **Phase 2** (`write.commit_with_fallible_entry`, called once): a read-only cancel/deadline scan,
+/// then `query.close_control()` for every survivor BEFORE any Q16a edge-4 CAS is attempted, so no
+/// cancellation cause can win after the scan reported clean but before the physical commit
+/// (`crate::query_registry::QueryTerminalAuthority::close_control`). Any stale token/deadline or
+/// failed `close_control()` stops the commit: the members that caused it are answered with their
+/// own reason, and control is reopened for the others before they run again, where a cause that
+/// arrived while it was closed takes effect. Only once every survivor's `close_control()` succeeds
+/// does the callback perform ALL of the batch's edge-4 CASes, storing each won token into a
+/// pre-allocated slot via an infallible move — a hard mechanical invariant: no fallible operation
+/// of any kind (allocation, candidate construction, logging, a hook, an assertion, an `Err` path)
+/// may follow the FIRST edge-4 win. A panic caught in Phase 2 before the first win answers the
+/// survivors `BatchAborted`.
 fn process_batch(
     db: &Database,
     jobs: Vec<DequeuedWriteJob>,
@@ -2966,7 +2970,7 @@ fn process_batch(
 
     // ---- Phase 1: run every member's statement into the shared, uncommitted transaction ----------
     // `resolved[i]` becomes `true` the instant owner `i` is sealed via edge 5 -- Phase 1's own
-    // isolated failures, or (after a poison) every sibling swept into `BatchAborted`. Never
+    // cancelled or expired members, and a panicking one. Never
     // consulted for a Phase-2 survivor (those are tracked by `survivors`/`staged` below).
     let mut resolved = vec![false; owners.len()];
     // Population (a) survivors' own successful result, staged here (not on `WriterUnwindOwner`
@@ -2975,7 +2979,10 @@ fn process_batch(
     let mut staged: Vec<Option<ResolvedStatementOutcome>> =
         (0..owners.len()).map(|_| None).collect();
     let mut survivors: Vec<usize> = Vec::with_capacity(owners.len());
-    let mut poisoned_at: Option<usize> = None;
+    // Members that failed without staging anything. They are answered only once the group commits:
+    // a refusal can rest on an earlier member's uncommitted write.
+    let mut refused: Vec<Option<ServerWriteError>> = (0..owners.len()).map(|_| None).collect();
+    let mut poisoned = false;
     for i in 0..owners.len() {
         // Cancel-first/deadline-second admission check (mirrors `process_job`'s own pre-pipeline
         // check), exactly as `process_job` does: a member whose control already fired never
@@ -3055,18 +3062,12 @@ fn process_batch(
                 // proof of "safe to isolate" -- `charge`'s `WriteTooLarge` path poisons the shared
                 // txn WITHOUT moving `mutation_count`/`byte_count` at all. Checking `is_poisoned()`
                 // directly closes that gap; see that accessor's own doc for the exact mechanism.
-                let is_poison = after != before || write.is_poisoned();
-                finish_batch_member_edge5(
-                    &mut owners[i],
-                    #[cfg(test)]
-                    hook,
-                    Err(server_err),
-                );
-                resolved[i] = true;
-                if is_poison {
-                    poisoned_at = Some(i);
+                // A poisoning member is left unanswered, to be run again with the others.
+                if after != before || write.is_poisoned() {
+                    poisoned = true;
                     break;
                 }
+                refused[i] = Some(server_err);
                 #[cfg(test)]
                 if let Some(latch) = &hook.between_phase1_members_latch {
                     latch.enter();
@@ -3087,29 +3088,20 @@ fn process_batch(
                     Err(ServerWriteError::Panicked),
                 );
                 resolved[i] = true;
-                poisoned_at = Some(i);
+                poisoned = true;
                 break;
             }
         }
     }
 
-    if poisoned_at.is_some() {
+    if poisoned {
         write.rollback();
-        // Every member not yet resolved (earlier successes in `survivors`, and any not-yet-attempted
-        // later member) gets `BatchAborted` -- the poisoning member itself was already resolved with
-        // its own real cause, above.
-        for i in 0..owners.len() {
-            if !resolved[i] {
-                finish_batch_member_edge5(
-                    &mut owners[i],
-                    #[cfg(test)]
-                    hook,
-                    Err(ServerWriteError::BatchAborted),
-                );
-            }
-        }
-        finish_batch_tail(
+        // The staged results and their reservations go before anyone runs again.
+        drop(staged);
+        run_again(
+            db,
             owners,
+            resolved,
             #[cfg(test)]
             hook,
         );
@@ -3123,6 +3115,13 @@ fn process_batch(
     // even though no job ever won edge 4.
     if survivors.is_empty() {
         write.rollback();
+        // Nothing was staged, so every refusal rests on stored data alone.
+        answer_refused(
+            &mut owners,
+            &mut refused,
+            #[cfg(test)]
+            hook,
+        );
         finish_batch_tail(
             owners,
             #[cfg(test)]
@@ -3156,12 +3155,12 @@ fn process_batch(
         .collect();
     // Both scans below run over EVERY survivor unconditionally (no
     // early break/return) and collect the FULL set of culprits, not just the first. The original
-    // short-circuited version could leave a second stale survivor mis-resolved as `BatchAborted`
-    // instead of its own `Cancelled`/`DeadlineExceeded`, and -- more seriously -- could leave later
+    // short-circuited version could leave a second stale survivor to be run again
+    // instead of answered with its own `Cancelled`/`DeadlineExceeded`, and -- more seriously -- could leave later
     // survivors' `close_control()` never called at all, letting a cancellation cause win for one of
     // them after this callback returns but before its own edge-5 terminal is sealed (the exact race
-    // this scan-then-close ordering exists to close). `close_control()` is one-way/absorbing
-    // (`query_registry.rs:375-386`), so calling it on an already-stale survivor too is harmless.
+    // this scan-then-close ordering exists to close). Calling `close_control()` on an
+    // already-stale survivor too is harmless.
     let stale: std::cell::RefCell<Vec<(usize, bool)>> = std::cell::RefCell::new(Vec::new());
     let control_failed: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
     // Distinguishes "panic before the edge-4 loop ever ran" (every slot
@@ -3172,6 +3171,8 @@ fn process_batch(
     let entered_edge4_loop = std::cell::Cell::new(false);
     #[cfg(test)]
     let panic_after_first_win = Arc::clone(&hook.panic_after_first_win);
+    #[cfg(test)]
+    let refused_commit_latch = hook.refused_commit_latch.clone();
     // Survivors only: a member left out of the commit keeps its mark down.
     let watching = watch_commits(
         survivors
@@ -3211,6 +3212,10 @@ fn process_batch(
             }
 
             if !stale.borrow().is_empty() || !control_failed.borrow().is_empty() {
+                #[cfg(test)]
+                if let Some(latch) = &refused_commit_latch {
+                    latch.enter();
+                }
                 return Err(StorageError::Cancelled);
             }
 
@@ -3244,6 +3249,19 @@ fn process_batch(
     }));
 
     drop(watching);
+
+    // Unless the commit-entry callback refused the group, the refusals stand: the group committed,
+    // or whether it did is unknown and nobody may run again.
+    let refused_by_callback =
+        matches!(commit_seq_result, Ok(Err(_))) && entry_slots.iter().all(|s| s.borrow().is_none());
+    if !refused_by_callback {
+        answer_refused(
+            &mut owners,
+            &mut refused,
+            #[cfg(test)]
+            hook,
+        );
+    }
 
     match commit_seq_result {
         Err(payload) => {
@@ -3348,11 +3366,11 @@ fn process_batch(
                 hook.before_seal();
             }
         }
-        Ok(Err(_)) if entry_slots.iter().all(|s| s.borrow().is_none()) => {
-            // The callback itself aborted (one or more stale tokens/deadlines, and/or one or more
-            // failed `close_control`s) -- every culprit resolves with its own real cause; every
-            // other survivor resolves with `BatchAborted`. Generalized to N culprits:
-            // stale takes precedence over a close-control failure if a survivor is (rarely) both.
+        Ok(Err(_)) if refused_by_callback => {
+            // The callback itself stopped the commit (one or more stale tokens/deadlines, and/or one
+            // or more failed `close_control`s), so nothing was committed. Every culprit resolves with
+            // its own real cause; every other member runs again. Stale takes precedence over a
+            // close-control failure if a survivor is (rarely) both.
             let stale = stale.into_inner();
             let control_failed = control_failed.into_inner();
             debug_assert!(
@@ -3371,7 +3389,11 @@ fn process_batch(
                 } else if control_failed.contains(&idx) {
                     ServerWriteError::Cancelled
                 } else {
-                    ServerWriteError::BatchAborted
+                    // Before anyone is answered or run, so that it can be cancelled again.
+                    if let Some(query) = owners[idx].registration.query_registration() {
+                        query.reopen_control(&owners[idx].cancel);
+                    }
+                    continue;
                 };
                 finish_batch_member_edge5(
                     &mut owners[idx],
@@ -3379,7 +3401,17 @@ fn process_batch(
                     hook,
                     Err(candidate),
                 );
+                resolved[idx] = true;
             }
+            drop(staged);
+            run_again(
+                db,
+                owners,
+                resolved,
+                #[cfg(test)]
+                hook,
+            );
+            return;
         }
         Ok(Err(storage_err)) => {
             // Every survivor won edge 4 (their slots are populated), but the PHYSICAL commit itself
@@ -3410,6 +3442,57 @@ fn process_batch(
         #[cfg(test)]
         hook,
     );
+}
+
+/// Answer the members that failed without staging anything with their own errors.
+fn answer_refused(
+    owners: &mut [WriterUnwindOwner<'static>],
+    refused: &mut [Option<ServerWriteError>],
+    #[cfg(test)] hook: &mut WriterHook,
+) {
+    for (owner, error) in owners.iter_mut().zip(refused) {
+        if let Some(error) = error.take() {
+            finish_batch_member_edge5(
+                owner,
+                #[cfg(test)]
+                hook,
+                Err(error),
+            );
+        }
+    }
+}
+
+/// End a group that was rolled back with nothing committed: publish the members already answered,
+/// then run each of the others, in order, with its own transaction and limits.
+fn run_again(
+    db: &Database,
+    owners: Vec<WriterUnwindOwner<'static>>,
+    resolved: Vec<bool>,
+    #[cfg(test)] hook: &mut WriterHook,
+) {
+    let (mut answered, mut unanswered) = (Vec::new(), Vec::new());
+    for (owner, resolved) in owners.into_iter().zip(resolved) {
+        if resolved {
+            answered.push(owner);
+        } else {
+            unanswered.push(owner);
+        }
+    }
+    if !answered.is_empty() {
+        finish_batch_tail(
+            answered,
+            #[cfg(test)]
+            hook,
+        );
+    }
+    for owner in unanswered {
+        run_owner(
+            db,
+            owner,
+            #[cfg(test)]
+            hook,
+        );
+    }
 }
 
 /// The shared per-batch tail: after every member has been sealed (either path above), release each
@@ -3841,6 +3924,8 @@ pub(crate) struct WriterHook {
     /// Blocks `process_batch` immediately after populating `pre_phase2_handles`, before Phase 2
     /// begins. Paired with it; see that field's doc.
     pub(crate) pre_phase2_latch: Option<Arc<Latch>>,
+    /// Parks Phase 2 where it has closed every survivor's control and is about to refuse the commit.
+    pub(crate) refused_commit_latch: Option<Arc<Latch>>,
     /// If set, `process_batch`'s Phase 1 loop parks here after EVERY member's own turn (success or
     /// an ordinary zero-delta failure; never after a poisoning break, which halts the loop
     /// immediately) -- BEFORE the next member's own admission check/drive begins. Every member
@@ -3893,6 +3978,7 @@ impl Default for WriterHook {
             after_publisher_drop_latch: None,
             pre_phase2_handles: None,
             pre_phase2_latch: None,
+            refused_commit_latch: None,
             between_phase1_members_latch: None,
             all_member_handles: None,
         }
@@ -5404,6 +5490,60 @@ mod write_record_tests {
         report.writes_at_shutdown().expect("the record was on")
     }
 
+    /// A commit that returns an error may or may not be durable, so none of its members runs
+    /// again. A member that failed alone before it keeps its own error.
+    #[test]
+    fn a_shared_commit_that_fails_is_never_run_again() {
+        bounded(|| {
+            let (_scratch, db, plan) = Scratch::create("failed-shared-commit");
+            let first = Hold::new();
+            let hook = WriterHook {
+                entry_latch: first.share(),
+                mute_events: true,
+                ..WriterHook::default()
+            };
+            let service = ExecutionService::start_hosted_with_writer_hook(db, config(4, 4), hook)
+                .expect("start");
+            let _open_first = first.opener();
+
+            let s = write(&service, "s");
+            first.wait();
+            let a = write(&service, "a");
+            let caller = Arc::clone(&service);
+            let mut refused: Write = Box::pin(async move {
+                let mut lane = None;
+                caller
+                    .execute_query(
+                        QueryMode::Write,
+                        "CREATE (c:L) WITH c MATCH (c:L) RETURN c LIMIT $missing".to_owned(),
+                        HashMap::new(),
+                        Some("refused"),
+                        &mut lane,
+                    )
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.code())
+            });
+            assert!(poll_once(&mut refused).is_pending());
+            let b = write(&service, "b");
+            // The first commit is the held writer's own; the second is the group's.
+            plan.arm_blocked_commit();
+            first.open();
+            plan.wait_until_blocked_commit_arrived();
+            plan.arm_next_commit_failure_with_status(
+                grax_storage::FaultStatusKind::Io,
+                "IO error: injected".to_owned(),
+            );
+            plan.release_blocked_commit();
+
+            assert_eq!(finish(s), Ok(()));
+            assert_eq!(finish(a), Err(ErrorCode::IoError));
+            assert_eq!(finish(refused), Err(ErrorCode::UnknownParameter));
+            assert_eq!(finish(b), Err(ErrorCode::IoError));
+            assert_eq!(service.active_writes(), 0);
+        });
+    }
+
     #[test]
     fn writes_whose_shared_commit_applied_and_failed_are_each_told_the_outcome_is_unknown() {
         bounded(|| {
@@ -5608,6 +5748,72 @@ mod write_record_tests {
                     outcome_events(&capture, "b"),
                     ["failed Some(Cancelled) false"]
                 );
+            }
+        });
+    }
+
+    /// A group whose commit is refused at its entry runs its other members again, each judged by
+    /// its own commit.
+    #[test]
+    fn a_member_run_again_is_judged_by_its_own_commit() {
+        bounded(|| {
+            for (after, stops, code, event) in [
+                (true, false, ErrorCode::OutcomeUnknown, UNKNOWN_SENT),
+                (false, false, ErrorCode::InternalError, PANICKED_SENT),
+                (true, true, ErrorCode::OutcomeUnknown, UNKNOWN_LOST),
+            ] {
+                let capture = begin_session();
+                let (_scratch, db, plan) = Scratch::create("run-again");
+                let first = Hold::new();
+                let before_commit = Hold::new();
+                let hook = WriterHook {
+                    entry_latch: first.share(),
+                    pre_phase2_latch: before_commit.share(),
+                    ..WriterHook::default()
+                };
+                let panic_before_seal = Arc::clone(&hook.panic_before_seal);
+                let service =
+                    ExecutionService::start_hosted_with_writer_hook(db, config(4, 4), hook)
+                        .expect("start");
+                let _open_first = first.opener();
+                let _open_before_commit = before_commit.opener();
+
+                let alone = write(&service, "alone");
+                first.wait();
+                let (a, b, c) = (
+                    write(&service, "a"),
+                    write(&service, "b"),
+                    write(&service, "c"),
+                );
+                first.open();
+                assert_eq!(finish(alone), Ok(()));
+                before_commit.wait();
+                // Cancels `b` after its statement, so the group's commit is refused.
+                drop(b);
+                if stops {
+                    panic_before_seal.store(true, Ordering::SeqCst);
+                } else {
+                    panic_at_commit(&plan, after);
+                }
+                before_commit.open();
+
+                assert_eq!(finish(a), Err(code), "after: {after}, stops: {stops}");
+                let (next, next_events) = if stops {
+                    (Err(ErrorCode::InternalError), Vec::new())
+                } else {
+                    (Ok(()), vec!["committed None true".to_owned()])
+                };
+                assert_eq!(finish(c), next, "after: {after}, stops: {stops}");
+                wait_for_writers(&service, 0);
+                assert_eq!(outcome_events(&capture, "a"), [event]);
+                assert_eq!(outcome_events(&capture, "c"), next_events);
+                assert_eq!(
+                    outcome_events(&capture, "b"),
+                    ["failed Some(Cancelled) false"]
+                );
+                if !stops {
+                    assert_eq!(stored(&service), 2 + usize::from(after));
+                }
             }
         });
     }

@@ -245,12 +245,16 @@ reported open and refuses nothing; only backup's space preflight enforces.
   disables coalescing. The drain never waits for a timer and never includes dispatch/DDL jobs.
 - Each request keeps its own terminal result, cancellation/deadline token, registration, and
   bounded response. No success is published before the shared physical commit returns.
-- Failure isolation is intentionally physical-batch scoped once a member mutates: a poisoning or
-  mutation-bearing statement failure, panic, or late control failure rolls back the transaction;
-  the causal member receives its own error and otherwise-successful siblings receive
-  `BatchAborted`. A pre-execution cancellation/deadline or an ordinary zero-mutation,
-  non-poisoning error is isolated. This is a documented trade-off, not independent storage
-  transactions disguised as grouping.
+- A write never fails because of a neighbour's limits or errors. A poisoning or mutation-bearing
+  statement failure (a crossed write limit or a memory refusal included), a panic, or a late
+  cancellation, deadline or control failure rolls back the shared transaction. Since nothing was
+  committed, the unanswered members then run again one at a time, in order, each with its own
+  transaction and limits, and are answered with their own result. A panicking member is answered
+  and not run again; a cancelled or expired member is not run again. A commit that failed or may
+  have happened is never repeated. A panic caught between the statements and commit entry answers
+  the members `BatchAborted`. A pre-execution cancellation/deadline or an ordinary zero-mutation,
+  non-poisoning error does not end the group; the latter is answered once the group commits. A
+  statement that ran twice appears twice in the query log.
 - A shared commit advances the physical `commit_seq` once and emits one combined effects record.
   The exact throughput, p99, fairness, recovery, shutdown, and observability gates remain open;
   grouped throughput is not evidence that HF-4's one-small-commit floor passed.
@@ -359,10 +363,10 @@ reported open and refuses nothing; only backup's space preflight enforces.
   creating or deleting a node or relationship, detach-delete, changing a label or a property) that
   fails or panics after it has staged its first row makes the transaction rollback-only: `commit`
   and reads on the transaction refuse, so no row of that write is stored. They give the original
-  error; a panic is reported as `CounterOverflow`. An index encoding failure and a refused pending
-  charge keep their own behaviour above, reads included. A write refused before it stages anything
-  can be retried: a missing node, relationship or endpoint, a plain delete of a node that has
-  relationships, a detach-delete over its limit, and edge-id overflow in an explicit `WriteTxn`
+  error; a panic is reported as `CounterOverflow`. A refused pending charge keeps its own
+  behaviour above, reads included. A write refused before it stages anything can be retried: a
+  missing node, relationship or endpoint, a value an `ONLINE` index cannot encode, a plain delete
+  of a node that has relationships, a detach-delete over its limit, and edge-id overflow in an explicit `WriteTxn`
   (in a bulk `ingest` the overflow is rollback-only). The rule covers one write, not a series: a
   caller that commits after a later write was refused keeps the earlier ones. The error that first
   makes a transaction rollback-only is the one kept: a bulk `ingest` whose counter flush then

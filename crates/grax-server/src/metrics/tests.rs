@@ -177,6 +177,16 @@ fn distinct(signal: Signal) -> u64 {
         Signal::MemtableActive => 446,
         Signal::MemtableUnflushed => 447,
         Signal::MemtableRetained => 448,
+        Signal::ResidentBytes => 500,
+        Signal::PeakResidentBytes => 501,
+        Signal::OpenReads => 502,
+        Signal::OpenReadsMax => 503,
+        Signal::OldestReadAge => 504,
+        Signal::OldestSnapshotAge => 505,
+        Signal::RecoveryOpenTime => 506,
+        Signal::RecoveryLogBytes => 507,
+        Signal::HealthState(state) => 510 + state as u64,
+        Signal::BackgroundErrors => 508,
     }
 }
 
@@ -229,6 +239,7 @@ fn a_fresh_registry_gives_no_value_and_says_every_series_is_not_sampled() {
         "exact_engine_memory_peak",
         "replayed_log_volume",
         "recovery_flush_count",
+        #[cfg(not(target_os = "linux"))]
         "process_resident_memory",
     ];
     assert_eq!(gaps, wanted);
@@ -337,6 +348,20 @@ fn every_series_shows_the_value_published_for_it() {
         "store_memtable_active_bytes 446",
         "store_memtable_unflushed_bytes 447",
         "store_memtable_retained_bytes 448",
+        "store_process_resident_bytes 500",
+        "store_process_resident_peak_bytes 501",
+        "store_open_reads 502",
+        "store_open_reads_max 503",
+        "store_oldest_read_age_seconds 504",
+        "store_oldest_snapshot_age_seconds 505",
+        "store_recovery_open_seconds 506",
+        "store_recovery_log_bytes_before_open 507",
+        "store_health_state{state=\"healthy\"} 510",
+        "store_health_state{state=\"stalled\"} 511",
+        "store_health_state{state=\"unknown\"} 512",
+        "store_health_state{state=\"write_unavailable\"} 513",
+        "store_health_state{state=\"failed\"} 514",
+        "store_background_errors 508",
     ]
     .into_iter()
     .map(str::to_owned)

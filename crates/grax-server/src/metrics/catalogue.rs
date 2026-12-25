@@ -3,13 +3,13 @@
 //! A help text says what a figure leaves out, so that an estimate or a count with a gap is never
 //! read as exact.
 
+use grax::StorageHealthState;
 use grax_storage::{IndexState, JobKind, JobStatus, MemoryClassName};
 
 /// The label value naming the engine. It is the one place the engine is named.
 pub(super) const ENGINE: &str = "rocksdb";
 
-/// The metrics that are not published: the engine or the platform has no figure for them, or, for
-/// resident memory, nothing reads it here yet.
+/// The metrics that are not published: the engine or the platform has no figure for them.
 pub(super) const UNIMPLEMENTED: &[&str] = &[
     "compaction_work_memory",
     "read_reservation_bytes",
@@ -18,6 +18,7 @@ pub(super) const UNIMPLEMENTED: &[&str] = &[
     "exact_engine_memory_peak",
     "replayed_log_volume",
     "recovery_flush_count",
+    #[cfg(not(target_os = "linux"))]
     "process_resident_memory",
 ];
 
@@ -30,16 +31,32 @@ pub(super) enum Group {
     Files,
     /// What the index catalog and the job records say.
     Index,
+    /// Figures of the process and of the open reads, which call no engine.
+    Process,
+    /// What the host's open of the store reported.
+    Recovery,
+    /// What the service's own polls of the store found.
+    Health,
 }
 
 impl Group {
-    pub(super) const ALL: [Self; 3] = [Self::Engine, Self::Files, Self::Index];
+    pub(super) const ALL: [Self; 6] = [
+        Self::Engine,
+        Self::Files,
+        Self::Index,
+        Self::Process,
+        Self::Recovery,
+        Self::Health,
+    ];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Engine => "engine",
             Self::Files => "files",
             Self::Index => "index",
+            Self::Process => "process",
+            Self::Recovery => "recovery",
+            Self::Health => "health",
         }
     }
 }
@@ -90,6 +107,17 @@ pub(super) enum Signal {
     MemtableActive,
     MemtableUnflushed,
     MemtableRetained,
+    ResidentBytes,
+    PeakResidentBytes,
+    OpenReads,
+    OpenReadsMax,
+    OldestReadAge,
+    OldestSnapshotAge,
+    RecoveryOpenTime,
+    RecoveryLogBytes,
+    /// One while the store's health is this one.
+    HealthState(StorageHealthState),
+    BackgroundErrors,
 }
 
 impl Signal {
@@ -243,6 +271,32 @@ macro_rules! unreadable {
             signal: Signal::$signal,
         }
     };
+}
+
+macro_rules! health {
+    ($text:literal, $state:ident) => {
+        Series {
+            labels: &[("state", $text)],
+            signal: Signal::HealthState(StorageHealthState::$state),
+        }
+    };
+}
+
+const fn gauge(
+    group: Group,
+    name: &'static str,
+    unit: Unit,
+    series: &'static [Series],
+    help: &'static str,
+) -> Metric {
+    Metric {
+        name,
+        unit,
+        kind: Kind::Gauge,
+        help,
+        group,
+        series,
+    }
 }
 
 const fn indexes(name: &'static str, series: &'static [Series], help: &'static str) -> Metric {
@@ -604,5 +658,86 @@ pub(super) const METRICS: &[Metric] = &[
         Kind::Gauge,
         single!(MemtableRetained),
         "Bytes in all memtables, flushed ones kept for conflict checking included, as the engine estimates.",
+    ),
+    gauge(
+        Group::Process,
+        "store_process_resident_bytes",
+        Unit::Bytes,
+        single!(ResidentBytes),
+        "Resident memory of the whole process, not of the store alone.",
+    ),
+    gauge(
+        Group::Process,
+        "store_process_resident_peak_bytes",
+        Unit::Bytes,
+        single!(PeakResidentBytes),
+        "Largest resident memory the process has had. It is the process's peak, not the store's.",
+    ),
+    gauge(
+        Group::Process,
+        "store_open_reads",
+        Unit::Count,
+        single!(OpenReads),
+        "Reads open now.",
+    ),
+    gauge(
+        Group::Process,
+        "store_open_reads_max",
+        Unit::Count,
+        single!(OpenReadsMax),
+        "The configured limit on open reads.",
+    ),
+    gauge(
+        Group::Process,
+        "store_oldest_read_age_seconds",
+        Unit::Seconds,
+        single!(OldestReadAge),
+        "Age of the oldest read open. 0 means none is open: see store_open_reads.",
+    ),
+    engine(
+        "store_oldest_snapshot_age_seconds",
+        Unit::Seconds,
+        Kind::Gauge,
+        single!(OldestSnapshotAge),
+        "Age in whole seconds of the oldest engine snapshot held, derived from the wall clock. 0 \
+         means none is held, or one under a second old: see store_snapshots.",
+    ),
+    gauge(
+        Group::Recovery,
+        "store_recovery_open_seconds",
+        Unit::Seconds,
+        single!(RecoveryOpenTime),
+        "How long the engine's open of the store took, replay of the log included. The group's age \
+         is the time since it was reported and grows for as long as the service runs.",
+    ),
+    gauge(
+        Group::Recovery,
+        "store_recovery_log_bytes_before_open",
+        Unit::Bytes,
+        single!(RecoveryLogBytes),
+        "Bytes of write-ahead-log files just before the host's open: a proxy for what replay may \
+         have had to read, not what was replayed.",
+    ),
+    gauge(
+        Group::Health,
+        "store_health_state",
+        Unit::Count,
+        &[
+            health!("healthy", Healthy),
+            health!("stalled", Stalled),
+            health!("unknown", Unknown),
+            health!("write_unavailable", WriteUnavailable),
+            health!("failed", Failed),
+        ],
+        "1 for the store's health, 0 for every other state. When the polls stop it turns unknown, \
+         unless a failure is on record. The group's age is that of the last poll.",
+    ),
+    gauge(
+        Group::Health,
+        "store_background_errors",
+        Unit::Count,
+        single!(BackgroundErrors),
+        "The engine's count of background errors since open, on the default keyspace only. It is \
+         not a health state. It keeps its last value when the polls stop: see the group's age.",
     ),
 ];

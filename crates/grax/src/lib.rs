@@ -290,7 +290,7 @@ pub enum Error {
     #[error(transparent)]
     Scheduler(#[from] grax_storage::SchedulerJoinError),
     /// A DDL statement (`CREATE INDEX`/`DROP INDEX`) dispatched and executed through the shared
-    /// `grax_query::dispatch_parsed_statement`/`execute_dispatched_statement` pipeline
+    /// `grax_query::dispatch_parsed_statement_controlled`/`execute_dispatched_statement` pipeline
     /// (`Session::run_statement_controlled`, Phase 6 Slice 4d Story 3) failed.
     /// `grax_core::StatementFailure` is a core-owned, classification-only shape (Phase 5 Slice
     /// 05f3) that *can* carry a real partial plan (`StatementFailure::with_partial_plan`) when a

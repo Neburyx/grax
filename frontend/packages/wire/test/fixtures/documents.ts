@@ -10,6 +10,7 @@ import {
   decodeIndexJob,
   decodeIndexList,
   decodeQueryHandle,
+  decodeReadiness,
   decodeRequest,
   decodeRequestedDeadline,
   decodeSchema,
@@ -133,6 +134,21 @@ export const DOCUMENT_DECODERS = [
       'health.capability_populated': stale,
     },
     refused: unsupported('health_response'),
+  },
+  {
+    decode: decodeReadiness,
+    expected: {
+      'health.readiness_populated': {
+        readiness: 'not_ready',
+        reasons: ['maintenance', 'stalled', 'memory_pressure'],
+        holds: [
+          { reason: 'stalled', conditionObserved: 'absent', remainingMs: 9007199254740993n },
+          { reason: 'memory_pressure', conditionObserved: 'unknown', remainingMs: 4000n },
+        ],
+        generation: 9007199254740993n,
+      },
+    },
+    refused: unsupported('readiness_response'),
   },
   {
     decode: decodeCapabilities,

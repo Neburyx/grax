@@ -1651,6 +1651,11 @@ impl ExecutionService {
         self.poller.snapshot()
     }
 
+    #[cfg(test)]
+    pub(crate) fn snapshots_asked(&self) -> u64 {
+        self.poller.snapshots_asked()
+    }
+
     /// The service's one shutdown coordinator (Phase 5 Slice 20.2-S3a). Tests use it directly to
     /// inspect barriers/state on the exact coordinator the service holds. In the normal (non-test)
     /// library target it also has a real production caller: `crate::runtime_bridge::shutdown`
@@ -1910,6 +1915,19 @@ impl ExecutionService {
     /// `db.governor()` is reflected here, since it is the one shared budget.
     pub fn reserved_bytes(&self) -> usize {
         self.governor.in_use()
+    }
+
+    /// How long a connection may take nothing of what the server has for it.
+    pub(crate) fn slow_client_timeout(&self) -> std::time::Duration {
+        self.config.slow_client_timeout
+    }
+
+    /// How long a shutdown waits for the listeners to stop.
+    pub(crate) fn transport_join_limit(&self) -> std::time::Duration {
+        self.hosted_options()
+            .unwrap_or_default()
+            .deadlines
+            .transport_join
     }
 
     /// The inclusive per-NDJSON-record byte cap used by the HTTP streaming body (Slice 15a).

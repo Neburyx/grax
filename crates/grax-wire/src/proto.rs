@@ -1249,7 +1249,7 @@ pub fn proto_health_to_wire(health: &HealthResponse) -> Result<WireHealthRespons
             .collect::<Result<_, _>>()?,
     };
     check_health_identity(&health)?;
-    check_readiness(&health)?;
+    check_readiness(health.readiness, &health.reasons, &health.holds)?;
     Ok(health)
 }
 

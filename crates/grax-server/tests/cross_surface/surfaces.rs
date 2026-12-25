@@ -1,0 +1,456 @@
+//! Every surface that says whether the server should be given work, each read and held equal to one
+//! expected answer at one generation.
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use serde_json::{json, Value};
+use tower::ServiceExt as _;
+
+use grax::{PressureState, StorageHealthState};
+use grax_server::readiness::{ObservedCondition, Readiness, ReadinessSnapshot, Reason};
+use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServiceState};
+use grax_wire::{proto, WIRE_VERSION};
+
+use crate::support;
+
+/// The greatest age of a reading that still counts, as the server has it.
+const FRESHNESS: Duration = Duration::from_secs(5);
+
+/// The answer every surface must give, written out by the test.
+#[derive(Clone, Copy, Debug)]
+pub struct Expected {
+    pub readiness: Readiness,
+    /// Most severe first.
+    pub reasons: &'static [Reason],
+    pub held: &'static [(Reason, ObservedCondition)],
+    /// The health that is evaluated, and what the last poll found.
+    pub health: StorageHealthState,
+    pub observed: StorageHealthState,
+    pub pressure: Option<PressureState>,
+}
+
+const READINESS: [(Readiness, &str); 3] = [
+    (Readiness::Ready, "ready"),
+    (Readiness::Degraded, "degraded"),
+    (Readiness::NotReady, "not_ready"),
+];
+
+const REASONS: [Reason; 15] = [
+    Reason::LifecycleFailed,
+    Reason::Stopped,
+    Reason::Stopping,
+    Reason::Draining,
+    Reason::StorageFailed,
+    Reason::WriteUnavailable,
+    Reason::WriteCheckFailing,
+    Reason::ReadCheckFailing,
+    Reason::StorageUnknown,
+    Reason::Maintenance,
+    Reason::WriterStopped,
+    Reason::SchedulerStopped,
+    Reason::Stalled,
+    Reason::MemoryPressure,
+    Reason::SchedulerFailing,
+];
+
+const HEALTH: [(StorageHealthState, &str); 5] = [
+    (StorageHealthState::Healthy, "healthy"),
+    (StorageHealthState::Stalled, "stalled"),
+    (StorageHealthState::Unknown, "unknown"),
+    (StorageHealthState::WriteUnavailable, "write_unavailable"),
+    (StorageHealthState::Failed, "failed"),
+];
+
+fn readiness_name(readiness: Readiness) -> &'static str {
+    let found = READINESS.iter().find(|(value, _)| *value == readiness);
+    found.expect("a readiness").1
+}
+
+fn health_name(health: StorageHealthState) -> &'static str {
+    let found = HEALTH.iter().find(|(value, _)| *value == health);
+    found.expect("a health state").1
+}
+
+fn pressure_name(pressure: Option<PressureState>) -> &'static str {
+    match pressure {
+        Some(PressureState::Normal) => "clear",
+        Some(PressureState::Pressure) => "pressured",
+        None => "unknown",
+    }
+}
+
+fn observed_name(observed: ObservedCondition) -> &'static str {
+    match observed {
+        ObservedCondition::Absent => "absent",
+        ObservedCondition::Unknown => "unknown",
+    }
+}
+
+fn names(reasons: impl Iterator<Item = Reason>) -> Vec<&'static str> {
+    reasons.map(Reason::as_str).collect()
+}
+
+/// The process's log. The service writes its lines on a thread of its own.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Takes the process's log. One test of a binary may call this.
+    pub fn take() -> Self {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        log
+    }
+
+    pub fn changes(&self) -> Vec<String> {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .filter(|line| line.contains("readiness changed"))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// The value of `name` in a line of the log, without the quotes of a string.
+pub fn field<'a>(line: &'a str, name: &str) -> &'a str {
+    let (_, rest) = line.split_once(&format!(" {name}=")).expect(name);
+    rest.split(' ').next().unwrap_or_default().trim_matches('"')
+}
+
+async fn get(service: &Arc<ExecutionService>, path: &str) -> (StatusCode, String) {
+    let request = Request::get(path)
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(service.clone(), 1_000_000)
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// The body of a path that must answer with success.
+async fn ok(service: &Arc<ExecutionService>, path: &str) -> String {
+    let (status, body) = get(service, path).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    body
+}
+
+async fn grpc_health(service: &Arc<ExecutionService>) -> Value {
+    let adapter = GrpcAdapter::new(service.clone(), GrpcConfig::default());
+    let admin = proto::AdminRequest {
+        format_version: WIRE_VERSION.0,
+    };
+    let outcome = support::grpc::call_message(adapter, "Health", &admin).await;
+    assert_eq!(outcome.status, tonic::Code::Ok);
+    let health = proto::proto_health_to_wire(&outcome.decode_one::<proto::HealthResponse>())
+        .expect("decode the gRPC health message");
+    serde_json::to_value(health).unwrap()
+}
+
+/// Whether the snapshot is the expected answer. It gives the generation and the times left.
+fn is_expected(snapshot: &ReadinessSnapshot, expected: &Expected) -> bool {
+    let assessment = &snapshot.evaluation.assessment;
+    let held = snapshot.evaluation.held.iter();
+    snapshot.lifecycle == ServiceState::Running
+        && assessment.readiness == expected.readiness
+        && assessment.reasons == expected.reasons
+        && assessment.health == expected.health
+        && held
+            .map(|held| (held.reason, held.observed))
+            .eq(expected.held.iter().copied())
+        && snapshot.last_reading.map(|last| last.health) == Some(expected.observed)
+        && snapshot.published_pressure() == expected.pressure
+}
+
+fn remaining_ms(snapshot: &ReadinessSnapshot) -> Vec<u64> {
+    let held = snapshot.evaluation.held.iter();
+    held.map(|held| u64::try_from(held.remaining.as_nanos().div_ceil(1_000_000)).unwrap())
+        .collect()
+}
+
+/// The holds as a health answer and the readiness document write them.
+fn holds(expected: &Expected, snapshot: &ReadinessSnapshot) -> Value {
+    expected
+        .held
+        .iter()
+        .zip(remaining_ms(snapshot))
+        .map(|((reason, observed), remaining)| {
+            json!({
+                "reason": reason.as_str(),
+                "condition_observed": observed_name(*observed),
+                "remaining_ms": remaining,
+            })
+        })
+        .collect()
+}
+
+/// Holds `GET /ready` equal to the expected answer: its status and every member.
+fn check_ready(status: StatusCode, body: &str, expected: &Expected, snapshot: &ReadinessSnapshot) {
+    let wanted = if expected.readiness == Readiness::NotReady {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    assert_eq!(status, wanted, "{body}");
+    let document: Value = serde_json::from_str(body).unwrap();
+    let whole = json!({
+        "format_version": WIRE_VERSION.0,
+        "readiness": readiness_name(expected.readiness),
+        "reasons": names(expected.reasons.iter().copied()),
+        "holds": holds(expected, snapshot),
+        "generation": snapshot.generation,
+    });
+    assert_eq!(document, whole);
+}
+
+/// Holds a health answer, from either transport, equal to the expected one.
+fn check_health(
+    transport: &str,
+    health: &Value,
+    expected: &Expected,
+    snapshot: &ReadinessSnapshot,
+    background_errors: u64,
+) {
+    assert_eq!(health["generation"], snapshot.generation, "{transport}");
+    let members = [
+        ("state", json!("running")),
+        ("readiness", json!(readiness_name(expected.readiness))),
+        ("reasons", json!(names(expected.reasons.iter().copied()))),
+        ("holds", holds(expected, snapshot)),
+        ("memory_pressure", json!(pressure_name(expected.pressure))),
+    ];
+    for (member, wanted) in members {
+        assert_eq!(health[member], wanted, "{transport} {member}: {health}");
+    }
+    let storage = &health["storage_health"];
+    assert_eq!(
+        storage["state"],
+        health_name(expected.health),
+        "{transport}"
+    );
+    let observed = health_name(expected.observed);
+    assert_eq!(storage["observed_state"], observed, "{transport}");
+    let errors = &storage["background_errors"];
+    assert_eq!(*errors, background_errors, "{transport}");
+    let age = storage["observed_age_ms"].as_u64().expect("an age");
+    assert!(u128::from(age) < FRESHNESS.as_millis(), "{transport} {age}");
+}
+
+/// The families of `GET /metrics` that are read from the readiness answer.
+const FROM_THE_ANSWER: [&str; 9] = [
+    "store_readiness",
+    "store_service_state",
+    "store_memory_pressure{",
+    "store_observed_storage_health",
+    "store_health_state",
+    "store_background_errors",
+    "store_scheduler_state",
+    "store_scheduler_consecutive_failures",
+    "store_scheduler_backoff_at_ceiling",
+];
+
+/// Every sample those families must have, for a scheduler that runs and has not failed.
+fn samples(
+    expected: &Expected,
+    snapshot: &ReadinessSnapshot,
+    background_errors: u64,
+) -> BTreeSet<String> {
+    let mut wanted = BTreeSet::new();
+    let mut flag = |series: String, set: bool| {
+        wanted.insert(format!("{series} {}", u8::from(set)));
+    };
+    for (value, name) in READINESS {
+        let set = value == expected.readiness;
+        flag(format!("store_readiness{{state=\"{name}\"}}"), set);
+    }
+    for reason in REASONS {
+        let series = format!("store_readiness_reason{{reason=\"{}\"}}", reason.as_str());
+        flag(series, expected.reasons.contains(&reason));
+    }
+    for state in ["running", "draining", "stopping", "stopped", "failed"] {
+        let series = format!("store_service_state{{state=\"{state}\"}}");
+        flag(series, state == "running");
+    }
+    for state in ["clear", "pressured", "unknown"] {
+        let series = format!("store_memory_pressure{{state=\"{state}\"}}");
+        flag(series, state == pressure_name(expected.pressure));
+    }
+    for (value, name) in HEALTH {
+        let series = format!("store_observed_storage_health{{state=\"{name}\"}}");
+        flag(series, value == expected.observed);
+        let series = format!("store_health_state{{state=\"{name}\"}}");
+        flag(series, value == expected.health);
+    }
+    for state in ["running", "shutdown_requested", "stopped", "panicked"] {
+        let series = format!("store_scheduler_state{{state=\"{state}\"}}");
+        flag(series, state == "running");
+    }
+    for (reason, observed) in expected.held {
+        for of in ["absent", "unknown"] {
+            let series = format!(
+                "store_readiness_hold_condition_observed{{condition=\"{}\",observed=\"{of}\"}}",
+                reason.as_str()
+            );
+            flag(series, of == observed_name(*observed));
+        }
+    }
+    for ((reason, _), remaining) in expected.held.iter().zip(remaining_ms(snapshot)) {
+        wanted.insert(format!(
+            "store_readiness_hold_remaining_seconds{{condition=\"{}\"}} {}.{:03}",
+            reason.as_str(),
+            remaining / 1000,
+            remaining % 1000
+        ));
+    }
+    wanted.insert(format!(
+        "store_readiness_generation {}",
+        snapshot.generation
+    ));
+    wanted.insert(format!("store_background_errors {background_errors}"));
+    wanted.insert("store_scheduler_consecutive_failures 0".to_owned());
+    wanted.insert("store_scheduler_backoff_at_ceiling 0".to_owned());
+    wanted
+}
+
+fn check_metrics(
+    metrics: &str,
+    expected: &Expected,
+    snapshot: &ReadinessSnapshot,
+    background_errors: u64,
+) {
+    let generation = format!("store_readiness_generation {}", snapshot.generation);
+    assert!(metrics.lines().any(|line| line == generation), "{metrics}");
+    let shown: BTreeSet<String> = metrics
+        .lines()
+        .filter(|line| FROM_THE_ANSWER.iter().any(|name| line.starts_with(name)))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(shown, samples(expected, snapshot, background_errors));
+    let age = metrics
+        .lines()
+        .find_map(|line| line.strip_prefix("store_sample_age_seconds{group=\"health\"} "))
+        .expect("an age of the health figures");
+    assert!(
+        age.parse::<f64>().unwrap() < FRESHNESS.as_secs_f64(),
+        "{age}"
+    );
+}
+
+/// Whether the last logged change says what is expected. The generation is not part of this: it also
+/// rises with no line.
+fn is_told(line: &str, expected: &Expected) -> bool {
+    let reasons = names(expected.reasons.iter().copied()).join(",");
+    let held = names(expected.held.iter().map(|held| held.0)).join(",");
+    field(line, "readiness") == readiness_name(expected.readiness)
+        && field(line, "health") == health_name(expected.health)
+        && field(line, "reasons") == reasons
+        && field(line, "held") == held
+}
+
+/// What the generation of the logged change is held to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    /// The change is all one poll brought and nothing is held, so nothing has moved since.
+    AtTheAnswer,
+    /// The answer has risen since without a line, as a hold counts down or a later poll reads more.
+    NotAbove,
+}
+
+/// One service and its log, walked from condition to condition.
+pub struct Walk<'a> {
+    service: &'a Arc<ExecutionService>,
+    log: &'a Log,
+    /// The generation at which the condition before was compared.
+    last: u64,
+}
+
+impl<'a> Walk<'a> {
+    pub fn new(service: &'a Arc<ExecutionService>, log: &'a Log) -> Self {
+        Walk {
+            service,
+            log,
+            last: 0,
+        }
+    }
+
+    /// Holds every surface to `expected`, the logged change at the generation of the others.
+    pub async fn same(&mut self, expected: Expected) {
+        self.all_say(expected, Line::AtTheAnswer).await;
+    }
+
+    /// Holds every surface to `expected`, the logged change at a generation no higher than the
+    /// others'.
+    pub async fn not_above(&mut self, expected: Expected) {
+        self.all_say(expected, Line::NotAbove).await;
+    }
+
+    /// Waits for one round in which the service gives `expected`, the last logged change says so
+    /// and the generation is the same before and after every surface was asked; then holds each
+    /// surface to it. A round that a change cut through compares nothing and is taken again. The
+    /// logged change is always a later one than the condition before was compared at.
+    async fn all_say(&mut self, expected: Expected, at: Line) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let before = self.service.readiness();
+            let line = self.log.changes().pop();
+            if let Some(line) = line.filter(|line| is_told(line, &expected)) {
+                let told: u64 = field(&line, "generation").parse().unwrap();
+                if told > self.last && is_expected(&before, &expected) {
+                    let health = ok(self.service, "/health").await;
+                    let http: Value = serde_json::from_str(&health).unwrap();
+                    let grpc = grpc_health(self.service).await;
+                    let metrics = ok(self.service, "/metrics").await;
+                    let (status, ready) = get(self.service, "/ready").await;
+                    if self.service.readiness().generation == before.generation {
+                        let errors = before
+                            .last_reading
+                            .and_then(|last| last.background_errors)
+                            .expect("a count of background errors");
+                        check_health("HTTP", &http, &expected, &before, errors);
+                        check_health("gRPC", &grpc, &expected, &before, errors);
+                        check_metrics(&metrics, &expected, &before, errors);
+                        check_ready(status, &ready, &expected, &before);
+                        assert_eq!(field(&line, "engine_identity"), "rocksdb");
+                        match at {
+                            Line::AtTheAnswer => assert_eq!(told, before.generation, "{line}"),
+                            Line::NotAbove => assert!(told <= before.generation, "{line}"),
+                        }
+                        self.last = before.generation;
+                        return;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "after {}: {expected:?}\n{before:?}\n{:?}",
+                self.last,
+                self.log.changes().last()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}

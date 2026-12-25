@@ -43,6 +43,10 @@ session-pinned transaction (v1; a deferred enhancement).
 deadline. `run` and `run_controlled` return rows only. `run_statement_controlled`, on both, takes the
 same arguments and is how to run `EXPLAIN` and `PROFILE` in process.
 
+`Session::run_statement_controlled` also runs `CREATE INDEX` and `DROP INDEX`. They wait for the
+write lane, as writes do, also while the database is being compacted. The token or the deadline can
+refuse them until their commit begins, and nothing is then stored.
+
 ## Explicit read transactions
 
 `Database::begin_read()` opens one point-in-time snapshot. Every `ReadTxn::run` against it reuses

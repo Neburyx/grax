@@ -25,7 +25,9 @@ export {
   type Capability,
   decodeCapabilities,
   decodeHealth,
+  decodeReadiness,
   type Health,
+  type Readiness,
 } from './health.ts';
 export type { Plan, PlanNode, PlanProfile } from './plan.ts';
 export {

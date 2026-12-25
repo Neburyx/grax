@@ -94,7 +94,6 @@ impl StateBuilder {
         }
     }
 
-    #[cfg(test)]
     pub fn with_gaps(nodes: u64) -> Self {
         StateBuilder {
             gaps: true,

@@ -6,12 +6,10 @@ use grax_core::{EdgeId, NodeId, RelTypeId, Value};
 use grax_storage::Database;
 
 use super::{
+    drive::PROPERTY_KEYS,
     second::{mix::mix, Edge, Property, State, StateBuilder, MAX_EDGES, RELATION_TYPES},
     Outcome,
 };
-
-/// The names behind the property key ids, in the order the driver interns them.
-const PROPERTY_KEYS: [&str; 4] = ["weight", "category", "ordering", "characters"];
 
 /// Which of the stream's first [`Selection::end`] positions are deleted.
 pub(super) struct Selection {
@@ -21,6 +19,7 @@ pub(super) struct Selection {
 impl Selection {
     /// Half of the positions `0..end`, rounded down. Each in turn is taken with the chance that
     /// leaves exactly that many, so every set of this size is about equally likely.
+    #[cfg_attr(not(test), allow(dead_code))] // The driver itself deletes nothing.
     pub(super) fn half(seed: u64, end: u64) -> Outcome<Self> {
         if end > MAX_EDGES {
             return Err("a selection longer than the longest stream".into());
@@ -37,6 +36,13 @@ impl Selection {
             })
             .collect();
         Ok(Selection { deleted })
+    }
+
+    /// Nothing deleted from the positions `0..end`.
+    pub(super) fn none(end: u64) -> Outcome<Self> {
+        Ok(Selection {
+            deleted: vec![false; usize::try_from(end)?],
+        })
     }
 
     pub(super) fn end(&self) -> u64 {
@@ -163,7 +169,7 @@ mod tests {
 
     fn loaded(scratch: &Scratch) -> PathBuf {
         let path = scratch.0.join("store");
-        drive::load(&path, &settings(), &full()).unwrap();
+        drive::load(&path, &settings(), &full().into()).unwrap();
         path
     }
 
@@ -228,12 +234,10 @@ mod tests {
         let scratch = Scratch::new("chain-gapless");
         let path = loaded(&scratch);
         // The driver's own reading passes on this store against the stream's state.
-        let expected = drive::expect(&full(), &[]).unwrap();
+        let expected = drive::expect(&full().into(), &[]).unwrap();
         drive::verify(&path, &settings(), &expected).unwrap();
         let database = arm::open(&path, &settings()).unwrap();
-        let none = Selection {
-            deleted: vec![false; EDGES as usize],
-        };
+        let none = Selection::none(EDGES).unwrap();
         assert_eq!(
             observe(&database, stream().nodes(), &none).unwrap(),
             expected_state(&stream(), EDGES).unwrap()

@@ -1,14 +1,69 @@
-//! The deletion of the selected edges, and the store that is built from the survivors alone: the
-//! same nodes, names and payloads, every edge under the id it had, written in the order of the
-//! stream.
+//! The stores of the space measurement, all written through ingest: a base, the interval written on
+//! it, the deletion of the selected edges from that store, and the control, built from the survivors
+//! alone with the same nodes, names and payloads, every edge under the id it had.
 
-use grax_core::EdgeId;
+use std::{ops::Range, path::Path};
+
+use grax_core::{EdgeId, NodeId, PropMap};
 use grax_storage::Database;
 
-use super::{chain_input::Selection, Outcome};
+use super::{
+    chain_input::Selection,
+    drive::{self, Input, WritePath},
+    settings::Requested,
+    Outcome,
+};
+use crate::arm;
 
-/// Deletions in one commit, and stream positions in one commit of the control.
+/// Deletions in one commit.
 const PER_COMMIT: usize = 10_000;
+
+/// Makes at `path`, which must not exist, the names, `input`'s nodes and its first `loaded` edges,
+/// and returns the store open.
+fn base(path: &Path, settings: &Requested, input: &Input) -> Outcome<Database> {
+    let stream = input.stream()?;
+    // Refuses a grouping of nothing and a base longer than the stream before a store is made.
+    input.loaded(&stream)?;
+    let database = arm::create(path, settings)?;
+    drive::intern_names(&database)?;
+    for ids in drive::runs(0..stream.nodes(), input.nodes_per_commit) {
+        let write = database.begin_write()?;
+        let made = write.ingest(|batch| {
+            for id in ids {
+                if batch.create_node(Vec::new(), PropMap::new())? != NodeId(id) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        if !made {
+            return Err("a new store gave a node another id".into());
+        }
+        write.commit()?;
+    }
+    interval(&database, input, 0..input.loaded)?;
+    Ok(database)
+}
+
+/// Writes the stream's edges `positions`, which the store must number so.
+fn interval(database: &Database, input: &Input, positions: Range<u64>) -> Outcome<()> {
+    let stream = input.stream()?;
+    if positions.end > stream.edges() {
+        return Err("an interval past the stream".into());
+    }
+    // The control's commits are counted from the first position.
+    if positions.start.checked_rem(input.edges_per_commit) != Some(0) {
+        return Err("an interval that does not start where a commit does".into());
+    }
+    for ids in drive::runs(positions, input.edges_per_commit) {
+        let rows = drive::rows(&stream, ids.clone())?;
+        let made = drive::commit(database, rows, WritePath::Ingest, None)?;
+        if (made.first, made.count) != (ids.start, ids.end - ids.start) {
+            return Err("the store gave an edge another id".into());
+        }
+    }
+    Ok(())
+}
 
 /// Deletes the selected edges in the order of the stream. `committed` runs after each commit, and
 /// its error stops the deletion there.
@@ -18,6 +73,9 @@ fn delete(
     per_commit: usize,
     mut committed: impl FnMut() -> Outcome<()>,
 ) -> Outcome<()> {
+    if database.edge_count()? != selection.end() {
+        return Err("the selection does not end where the store's edges do".into());
+    }
     let deleted: Vec<_> = selection.deleted().collect();
     for ids in deleted.chunks(per_commit) {
         let write = database.begin_write()?;
@@ -32,69 +90,39 @@ fn delete(
 
 #[cfg(feature = "edge-id-skip")]
 mod control {
-    use std::path::Path;
-
-    use grax_core::{NodeId, PropMap, RelTypeId, Value};
-
     use super::*;
-    use crate::arm;
-    use crate::paired::{
-        drive::{self, Input},
-        second::{Property, Stream, HOLDOUT, TUNING},
-        settings::Requested,
-    };
 
     /// Makes at `path`, which must not exist, a store of `input`'s nodes and of the edges that
-    /// survive `selection`, and closes it. One commit holds the survivors of `per_commit` stream
+    /// survive `selection`, and closes it. `input.loaded` is how many edges the other store held
+    /// before its delete. One commit holds the survivors of `input.edges_per_commit` stream
     /// positions and leaves the next edge id at the end of them, deleted or not.
     pub(super) fn control(
         path: &Path,
         settings: &Requested,
         input: &Input,
         selection: &Selection,
-        per_commit: usize,
     ) -> Outcome<()> {
-        let profile = [TUNING, HOLDOUT]
-            .into_iter()
-            .find(|profile| profile.name == input.profile)
-            .ok_or("an unknown profile")?;
-        let stream = Stream::new(profile, input.edges, input.payload)?;
+        let stream = input.stream()?;
+        input.loaded(&stream)?;
         let end = selection.end();
-        if end > stream.edges() {
-            return Err("a selection longer than the stream".into());
+        if end != input.loaded {
+            return Err("the selection does not end where the loaded edges do".into());
         }
         let nodes_only = Input {
             loaded: 0,
             ..input.clone()
         };
-        drive::load(path, settings, &nodes_only)?;
-        let database = arm::open(path, settings)?;
-        for start in (0..end).step_by(per_commit) {
-            let group_end = end.min(start.saturating_add(per_commit as u64));
+        let database = base(path, settings, &nodes_only)?;
+        for group in drive::runs(0..end, input.edges_per_commit) {
+            let rows = drive::rows(&stream, group.clone())?;
             let write = database.begin_write()?;
-            let mut edges = Vec::new();
-            for id in (start..group_end).filter(|&id| !selection.is_deleted(id)) {
-                let edge = stream.edge(id).ok_or("an edge the stream does not have")?;
-                let properties = edge
-                    .properties
-                    .into_iter()
-                    .map(|(name, value)| {
-                        let value = match value {
-                            Property::Int(value) => Value::Int(value),
-                            Property::Text(value) => Value::Str(value),
-                        };
-                        // The store already has the name: this only looks its id up.
-                        Ok((write.intern_propkey(name)?, value))
-                    })
-                    .collect::<Outcome<PropMap>>()?;
-                let relation = RelTypeId(edge.relation.try_into()?);
-                let ends = (NodeId(edge.src), NodeId(edge.dst));
-                edges.push((id, ends, relation, properties));
-            }
             let moved = write.ingest(|batch| {
                 // The id the next edge gets unless it is moved.
-                let mut next = start;
-                for (id, (source, destination), relation, properties) in edges {
+                let mut next = group.start;
+                for (id, (source, destination, relation, properties)) in group.clone().zip(rows) {
+                    if selection.is_deleted(id) {
+                        continue;
+                    }
                     if id != next {
                         batch.skip_edge_ids_to(id)?;
                     }
@@ -104,8 +132,8 @@ mod control {
                     }
                     next = id + 1;
                 }
-                if next != group_end {
-                    batch.skip_edge_ids_to(group_end)?;
+                if next != group.end {
+                    batch.skip_edge_ids_to(group.end)?;
                 }
                 Ok(None)
             })?;
@@ -120,15 +148,11 @@ mod control {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
-    use crate::arm;
     use crate::paired::{
         chain_input::observe,
-        drive::{self, tests::input, Input},
+        drive::tests::input,
         second::{State, Stream, TUNING},
-        settings::Requested,
         tests::Scratch,
     };
 
@@ -155,9 +179,16 @@ mod tests {
         State::surviving(&stream(), EDGES, |id| selection.is_deleted(id)).unwrap()
     }
 
+    /// Every edge of the stream, `edges_per_commit` to a commit.
+    fn grouped_by(edges_per_commit: u64) -> Input {
+        Input {
+            edges_per_commit,
+            ..full()
+        }
+    }
+
     fn deleted_store(path: &Path, selection: &Selection, per_commit: usize) -> (Database, u64) {
-        drive::load(path, &settings(), &full()).unwrap();
-        let database = arm::open(path, &settings()).unwrap();
+        let database = base(path, &settings(), &grouped_by(per_commit as u64)).unwrap();
         let before = database.commit_seq().unwrap();
         delete(&database, selection, per_commit, || Ok(())).unwrap();
         let commits = database.commit_seq().unwrap() - before;
@@ -185,8 +216,7 @@ mod tests {
         let selection = Selection::half(SEED, EDGES).unwrap();
         let scratch = Scratch::new("delete-stopped");
         let path = scratch.0.join("store");
-        drive::load(&path, &settings(), &full()).unwrap();
-        let database = arm::open(&path, &settings()).unwrap();
+        let database = base(&path, &settings(), &full()).unwrap();
         let stopped = delete(&database, &selection, 6, || Err("stop".into()));
         assert_eq!(stopped.unwrap_err().to_string(), "stop");
         let gone: Vec<_> = (0..EDGES)
@@ -194,6 +224,62 @@ mod tests {
             .collect();
         let first: Vec<_> = selection.deleted().take(6).collect();
         assert_eq!(gone, first);
+    }
+
+    /// The driver's own reading, against what follows from the stream alone.
+    #[test]
+    fn a_base_and_an_interval_hold_what_the_driver_expects_of_a_load() {
+        let scratch = Scratch::new("chain-interval");
+        let path = scratch.0.join("store");
+        let input = grouped_by(6);
+        let first = Input {
+            loaded: 12,
+            ..input.clone()
+        };
+        let database = base(&path, &settings(), &first).unwrap();
+        interval(&database, &input, 12..EDGES).unwrap();
+        drop(database);
+        let expected = drive::expect(&input.into(), &[]).unwrap();
+        drive::verify(&path, &settings(), &expected).unwrap();
+    }
+
+    #[test]
+    fn an_interval_off_a_commit_boundary_or_out_of_place_is_refused() {
+        let scratch = Scratch::new("chain-boundary");
+        let first = Input {
+            loaded: 12,
+            ..grouped_by(6)
+        };
+        let database = base(&scratch.0.join("store"), &settings(), &first).unwrap();
+        let refused = |input: &Input, positions| {
+            interval(&database, input, positions)
+                .unwrap_err()
+                .to_string()
+        };
+        let boundary = "an interval that does not start where a commit does";
+        assert_eq!(refused(&grouped_by(5), 12..EDGES), boundary);
+        assert_eq!(refused(&grouped_by(0), 12..EDGES), boundary);
+        assert_eq!(
+            refused(&grouped_by(6), 12..EDGES + 1),
+            "an interval past the stream"
+        );
+        assert_eq!(database.edge_count().unwrap(), 12);
+        // Positions the store has already filled get other ids.
+        assert_eq!(
+            refused(&grouped_by(6), 6..12),
+            "the store gave an edge another id"
+        );
+    }
+
+    #[test]
+    fn a_selection_that_does_not_end_at_the_loaded_edges_is_not_deleted() {
+        let scratch = Scratch::new("delete-other-end");
+        let database = base(&scratch.0.join("store"), &settings(), &full()).unwrap();
+        for end in [EDGES - 1, EDGES + 1] {
+            let selection = Selection::half(SEED, end).unwrap();
+            assert!(delete(&database, &selection, PER_COMMIT, || Ok(())).is_err());
+        }
+        assert_eq!(database.edge_count().unwrap(), EDGES);
     }
 
     #[cfg(feature = "edge-id-skip")]
@@ -220,8 +306,8 @@ mod tests {
                 loaded: 0,
                 ..input.clone()
             };
-            drive::load(path, &settings(), &nodes_only).unwrap();
-            arm::open(path, &settings()).unwrap().commit_seq().unwrap()
+            let database = base(path, &settings(), &nodes_only).unwrap();
+            database.commit_seq().unwrap()
         }
 
         #[test]
@@ -237,7 +323,8 @@ mod tests {
                 let (deleted, _) =
                     deleted_store(&scratch.0.join("deleted"), &selection, per_commit);
                 let path = scratch.0.join("control");
-                control(&path, &settings(), &full(), &selection, per_commit).unwrap();
+                let input = grouped_by(per_commit as u64);
+                control(&path, &settings(), &input, &selection).unwrap();
                 let built = arm::open(&path, &settings()).unwrap();
 
                 let base = node_commits(&scratch.0.join("nodes"), &full());
@@ -255,12 +342,12 @@ mod tests {
         fn the_one_property_payload_is_built_too() {
             let input = Input {
                 payload: Payload::OneProperty,
-                ..full()
+                ..grouped_by(6)
             };
             let selection = Selection::half(SEED, EDGES).unwrap();
             let scratch = Scratch::new("control-one");
             let path = scratch.0.join("store");
-            control(&path, &settings(), &input, &selection, 6).unwrap();
+            control(&path, &settings(), &input, &selection).unwrap();
             let database = arm::open(&path, &settings()).unwrap();
             let stream = Stream::new(TUNING, EDGES, input.payload).unwrap();
             let expected = State::surviving(&stream, EDGES, |id| selection.is_deleted(id)).unwrap();
@@ -269,15 +356,17 @@ mod tests {
         }
 
         #[test]
-        fn a_selection_past_the_stream_or_an_existing_store_is_refused() {
+        fn another_end_than_the_loaded_edges_or_an_existing_store_is_refused() {
             let scratch = Scratch::new("control-refused");
             let path = scratch.0.join("store");
-            let longer = Selection::half(SEED, EDGES + 1).unwrap();
-            assert!(control(&path, &settings(), &full(), &longer, 6).is_err());
+            for end in [EDGES - 1, EDGES + 1] {
+                let other = Selection::half(SEED, end).unwrap();
+                assert!(control(&path, &settings(), &full(), &other).is_err());
+            }
             assert!(!path.exists());
             let selection = Selection::half(SEED, EDGES).unwrap();
-            control(&path, &settings(), &full(), &selection, 6).unwrap();
-            assert!(control(&path, &settings(), &full(), &selection, 6).is_err());
+            control(&path, &settings(), &full(), &selection).unwrap();
+            assert!(control(&path, &settings(), &full(), &selection).is_err());
         }
     }
 }

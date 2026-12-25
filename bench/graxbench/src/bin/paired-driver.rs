@@ -14,6 +14,12 @@
 //!   checks what a reopen finds.
 //! - `paired-driver pair <report> <report>` refuses halves of a pair from another machine, boot or
 //!   session.
+//! - `paired-driver reopened-clean <store> <old-logs>` refuses a store that does not keep that many
+//!   logs of earlier opens, or whose last open flushed its write-ahead log, by the engine's log of
+//!   that open. It opens nothing, and only an engine with such a log has it.
+//! - `paired-driver parity <run.json> <redb-base> <rocksdb-base> <redb-end> <rocksdb-end>
+//!   <redb-record> <rocksdb-record>` holds the rows read back from both arms' closed stores, and
+//!   both records, to what the run's input must leave.
 //!
 //! `check` and `measure` close the store, print the line `ended` and wait for the line `continue` on
 //! standard input before they reopen it; then they publish the run's record, whole or not at all, at
@@ -57,6 +63,10 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
             &fs::read_to_string(first)?,
             &fs::read_to_string(second)?,
         )?),
+        (Some("reopened-clean"), [old_logs]) => {
+            let old_logs = old_logs.to_str().ok_or("usage")?.parse()?;
+            Ok(paired::reopened_clean(store, old_logs)?)
+        }
         (Some("load"), [run]) => {
             let run: paired::Run = read_json(run)?;
             paired::load(store, &run.cell.settings, &run.cell.input)
@@ -71,6 +81,21 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         }
         (Some("measure"), [run, expected, go_ahead, proofs]) => {
             drive(store, run, expected, Some((go_ahead, Some(proofs))))
+        }
+        (
+            Some("parity"),
+            [redb_base, rocks_base, redb_end, rocks_end, redb_record, rocks_record],
+        ) => {
+            let run: paired::Run = read_json(first)?;
+            let text = |path: &OsString| fs::read_to_string(path);
+            let dumps = [redb_base, rocks_base, redb_end, rocks_end];
+            let [redb_base, rocks_base, redb_end, rocks_end] = dumps.map(text);
+            let files = paired::Files {
+                base: [&redb_base?, &rocks_base?],
+                end: [&redb_end?, &rocks_end?],
+                records: [&text(redb_record)?, &text(rocks_record)?],
+            };
+            print(&paired::parity(&run, &files)?)
         }
         (Some("exercise"), numbers) => exercise(store, numbers),
         _ => Err("usage".into()),
@@ -130,6 +155,7 @@ fn drive(
     let sources = paired::Sources {
         clock: &mut || start.elapsed(),
         read: &|path| fs::read_to_string(path),
+        pause: &mut std::thread::sleep,
     };
     let ended =
         &mut || paired::exchange(&mut std::io::stdout().lock(), &mut std::io::stdin().lock());

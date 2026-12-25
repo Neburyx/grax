@@ -25,8 +25,47 @@ const MAX_SAMPLE: u64 = 1_000_000;
 pub enum Observation {
     /// After the last write, with nothing between.
     PostBurst,
-    /// After `maintain`. That the engine is then quiet is not shown here.
+    /// After the engine was seen quiet, with no `maintain` since the last write.
+    NaturallyQuiescent,
+    /// After `maintain` and then after the engine was seen quiet.
     AfterCompaction,
+}
+
+/// What has been done to a store, as far as an observation asks. A run's phases are told to it in
+/// order, when its expectations are made and again when its record is checked.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Since {
+    burst: bool,
+    compacted: bool,
+    quiet: bool,
+}
+
+impl Since {
+    pub fn apply(&mut self, wrote: bool) {
+        self.burst = wrote;
+        if wrote {
+            (self.compacted, self.quiet) = (false, false);
+        }
+    }
+
+    pub fn maintain(&mut self) {
+        (self.burst, self.compacted, self.quiet) = (false, true, false);
+    }
+
+    pub fn quiesce(&mut self) {
+        (self.burst, self.quiet) = (false, true);
+    }
+
+    /// Whether the phases so far make `observation`. A lookup ends the burst.
+    pub fn lookup(&mut self, observation: Observation) -> bool {
+        let made = match observation {
+            Observation::PostBurst => self.burst,
+            Observation::NaturallyQuiescent => self.quiet && !self.compacted,
+            Observation::AfterCompaction => self.quiet && self.compacted,
+        };
+        self.burst = false;
+        made
+    }
 }
 
 /// What the lookups of one sample returned: how many edges, and a digest of each answer in turn.

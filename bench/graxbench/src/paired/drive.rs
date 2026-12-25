@@ -16,19 +16,20 @@ use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    disk, engine_log,
+    disk, engine_log, engine_records,
     gate::{Mode, Run},
     identity::Host,
     latency::Histogram,
-    lookup::{check_sample, expected_answers, read_sample, Answers, Observation},
+    lookup::{check_sample, expected_answers, read_sample, Answers, Observation, Since},
     memory,
     observe::{open_observed, Sources},
+    quiesce::{self, RULE},
     record::publishable,
     record::CLOCK_FIGURES,
     record::{
         measured_identity, require_figures, ApplyDetails, Build, Environment, Figure, Figures,
-        Filter, MaintainDetails, PhaseRecord, Record, RunMode, SkippedLookup, TakenLookup,
-        LOOKUP_FIGURE, RUN_FIGURES,
+        Filter, MaintainDetails, PhaseRecord, QuiesceDetails, Record, RunMode, SkippedLookup,
+        TakenLookup, LOOKUP_FIGURE, RUN_FIGURES,
     },
     second::{
         Base, Edge, Grouping, Interval, Loaded, Payload, Property, State, StateBuilder, Stream,
@@ -40,7 +41,7 @@ use super::{
 use crate::arm;
 
 /// The commits a store holds beyond the stream's own: the one that interns the names.
-const DRIVER_COMMITS: u64 = 1;
+pub(super) const DRIVER_COMMITS: u64 = 1;
 /// Interned in this order, so that a key's id is its place here.
 const PROPERTY_KEYS: [&str; 4] = ["weight", "category", "ordering", "characters"];
 
@@ -60,7 +61,7 @@ pub struct Input {
 }
 
 impl Input {
-    fn stream(&self) -> Outcome<Stream> {
+    pub(super) fn stream(&self) -> Outcome<Stream> {
         let profile = [TUNING, HOLDOUT]
             .into_iter()
             .find(|profile| profile.name == self.profile)
@@ -98,6 +99,8 @@ pub enum Phase {
     },
     /// The engine's full `maintain`.
     Maintain {},
+    /// A wait until the engine's background work has ended.
+    Quiesce {},
     /// A fixed sample of one-hop adjacency lookups, which changes nothing.
     Lookup {
         observation: Observation,
@@ -121,9 +124,9 @@ pub struct Point {
 pub struct Expected {
     input: Input,
     phases: Vec<Phase>,
-    base: Base,
+    pub(super) base: Base,
     /// One per `apply` phase.
-    after: Vec<Point>,
+    pub(super) after: Vec<Point>,
     /// One per lookup phase.
     answers: Vec<Answers>,
 }
@@ -144,9 +147,7 @@ pub fn expect(input: &Input, phases: &[Phase]) -> Outcome<Expected> {
     let base = Interval::new(&stream, loaded, 1, input.loaded)?.base;
     let mut after = Vec::new();
     let mut answers = Vec::new();
-    // What a lookup follows: whether the phase just before it wrote edges, and whether the last
-    // phase that was not a lookup was `maintain`.
-    let (mut burst, mut compacted) = (false, false);
+    let mut since = Since::default();
     let mut seeds = BTreeSet::new();
     let mut held = input.loaded;
     for &phase in phases {
@@ -166,22 +167,17 @@ pub fn expect(input: &Input, phases: &[Phase]) -> Outcome<Expected> {
                 });
                 loaded = interval.after();
                 // A phase that writes nothing is no burst.
-                burst = end > held;
-                compacted &= !burst;
+                since.apply(end > held);
                 held = end;
             }
-            Phase::Maintain {} => (burst, compacted) = (false, true),
+            Phase::Maintain {} => since.maintain(),
+            Phase::Quiesce {} => since.quiesce(),
             Phase::Lookup {
                 observation,
                 seed,
                 count,
             } => {
-                let made = match observation {
-                    Observation::PostBurst => burst,
-                    Observation::AfterCompaction => compacted,
-                };
-                burst = false;
-                if !made {
+                if !since.lookup(observation) {
                     return Err("a lookup names an observation the phases do not make".into());
                 }
                 check_sample(seed, count)?;
@@ -335,13 +331,15 @@ fn judge_wall(figures: &mut Figures, wall: Option<Duration>, monotonic: Duration
 
 /// The run's clocks. `stopped` is read after the last phase, `closing` just before the close and
 /// `closed` just after it. The end-to-end span runs unbroken from the first commit to `closed`, so
-/// it holds the samples taken between `stopped` and `closing`, whose time is a figure of its own.
+/// it holds what lies between `stopped` and `closing`: the samples, whose time is a figure of its
+/// own, and the wait for a quiet engine, which `waited` takes out of that figure.
 fn clocks(
     commits: Option<(Duration, Duration)>,
     [stopped, closing, closed]: [Duration; 3],
+    waited: Duration,
 ) -> Outcome<Figures> {
     let close = since(closing, closed)?;
-    let sampling = since(stopped, closing)?;
+    let sampling = since(waited, since(stopped, closing)?)?;
     let spans = match commits {
         Some((first, last)) => [Some(since(first, last)?), Some(since(first, closed)?)],
         None => [None, None],
@@ -516,13 +514,23 @@ const BYTE_NOTES: &str = "process_wchar_bytes is what the process passed to writ
      the drive, and is for write amplification only. Between the two samples the process writes \
      the store's own files and nothing else. A figure named close_ is the close's share of the one \
      without that prefix: the close is in every other figure but the commit latencies, \
-     foreground_nanos and end_sampling_nanos. A figure less its close_ figure is not the run \
+     foreground_nanos, end_sampling_nanos, quiescence_wait_nanos and quiescence_window_nanos. A \
+     wait for a quiet engine holds the engine's own work and then the window of readings that \
+     showed it quiet, at least ten seconds on an engine with background work. To compare the \
+     engines' own time only those windows may be taken out, and the rest of each wait stays: from \
+     end_to_end_nanos the window at the run's end and that of every quiesce phase after the first \
+     commit, and from foreground_nanos that of every quiesce phase between the first commit and \
+     the last. A figure less its close_ figure is not the run \
      without the close in two cases. A table the close finished may have been partly written \
      before it, which splits that table wrongly. Grown and shrunk are each no less than nothing \
      over their own span, so take shrunk from grown in both spans before subtracting. The sample \
      just before the close is of an open store: its allocated size is approximate while a \
      compaction runs, and so is the close's growth";
 
+/// Said of a warmed lookup of a store seen quiet without `maintain`.
+const WARMED_BEFORE_QUIESCENCE: &str =
+    "writes and background work can rewrite files after the warm-up, so warmed and unwarmed may \
+     differ little";
 /// Said of a warmed lookup after `maintain`.
 const WARMED_AFTER_COMPACTION: &str =
     "maintenance rewrites files after the warm-up, so warmed and unwarmed may differ little";
@@ -587,9 +595,15 @@ pub fn drive(
     if let Some(to) = &run.supplied.record {
         publishable(path, Path::new(to))?;
     }
+    // To tell that the log read after the run is that of this open alone.
+    let logs_before = match &kept {
+        Some(_) => Some(engine_log::files(path)?),
+        None => None,
+    };
     let opening = Sources {
         clock: &mut *sources.clock,
         read: sources.read,
+        pause: &mut *sources.pause,
     };
     let mut opened = open_observed(path, &cell.settings, mode, opening)?;
     // Only the count: reading the rows here would fill the caches the run is about to use.
@@ -630,6 +644,7 @@ pub fn drive(
                 if edges_per_commit == 0 || end < from || end > stream.edges() {
                     return Err("not a phase of this stream".into());
                 }
+                quiesce::step("apply");
                 let mut grouping = 0;
                 let mut latencies = match mode {
                     Mode::Check => None,
@@ -673,15 +688,32 @@ pub fn drive(
                 phases.push(phase);
             }
             Phase::Maintain {} => {
+                quiesce::step("maintain");
                 arm::maintain(&mut database)?;
                 let none = MaintainDetails {};
                 phases.push(PhaseRecord::new("maintain", &none, Figures::new())?);
+            }
+            Phase::Quiesce {} => {
+                quiesce::step("quiesce");
+                let found = quiesce::await_quiescence(
+                    &database,
+                    &RULE,
+                    &mut *sources.clock,
+                    &mut *sources.pause,
+                )?;
+                let figures = match mode {
+                    Mode::Check => Figures::new(),
+                    Mode::Measure(_) => found.figures(),
+                };
+                let details = QuiesceDetails::new(&RULE, found.verdict)?;
+                phases.push(PhaseRecord::new("quiesce", &details, figures)?);
             }
             Phase::Lookup {
                 observation,
                 seed,
                 count,
             } => {
+                quiesce::step("lookup");
                 let wanted = *answers.next().ok_or("a lookup with no expected answers")?;
                 // A warm-up leaves no cache state a post-burst read could be compared by.
                 if cell.warm && observation == Observation::PostBurst {
@@ -710,8 +742,13 @@ pub fn drive(
                     distribution: "uniform-nodes".into(),
                     edges: found.edges,
                     digest: format!("{:016x}", found.digest),
-                    limit: (cell.warm && observation == Observation::AfterCompaction)
-                        .then(|| WARMED_AFTER_COMPACTION.into()),
+                    limit: match observation {
+                        Observation::PostBurst => None,
+                        Observation::NaturallyQuiescent => Some(WARMED_BEFORE_QUIESCENCE),
+                        Observation::AfterCompaction => Some(WARMED_AFTER_COMPACTION),
+                    }
+                    .filter(|_| cell.warm)
+                    .map(str::to_owned),
                 };
                 let figures = p99
                     .map(|p99| {
@@ -733,16 +770,29 @@ pub fn drive(
         figures.extend(end);
         figures.extend(at_start);
         pressure = Some(read);
+        quiesce::step("memory");
+    }
+    // At the end of a measuring run, on both arms: what is committed is durable, the engine is then
+    // seen quiet, and only then is the store sampled and closed.
+    let mut waited = Duration::ZERO;
+    if run_mode == RunMode::Measure {
+        quiesce::step("end quiesce");
+        let found =
+            quiesce::await_quiescence(&database, &RULE, &mut *sources.clock, &mut *sources.pause)?;
+        figures.extend(found.figures());
+        waited = found.waited;
     }
     // The close, on both arms at this point, with its own samples on either side.
     let closing = match (&started, stopped) {
         (Some(_), Some(stopped)) => {
+            quiesce::step("sample open");
             let before = disk::sample_open(path, sources.read)?;
             let mark = SystemTime::now();
             Some((before, mark, stopped, (sources.clock)()))
         }
         _ => None,
     };
+    quiesce::step("close");
     arm::close(database, arm::CLOSE_LIMIT)?;
     // The end of the run's bytes: closed, and not yet reopened.
     if let (Some(started), Some((before, mark, stopped, closing))) = (started, closing) {
@@ -759,10 +809,18 @@ pub fn drive(
         if !cell.disk_waits {
             disk::leave_device_to_runner(&mut figures);
         }
-        figures.extend(clocks(written, [stopped, closing, closed])?);
+        figures.extend(clocks(written, [stopped, closing, closed], waited)?);
     }
     ended()?;
+    if let Some(before) = &logs_before {
+        engine_log::one_open(path, before)?;
+    }
+    // The log is kept before it is read, so that a refused run leaves it to be looked at.
     let engine_log = kept.map(|file| engine_log::keep(path, file)).transpose()?;
+    let engine_records = match &logs_before {
+        Some(_) => Some(engine_records::read(path)?),
+        None => None,
+    };
 
     let database = arm::open(path, &cell.settings)?;
     let found = observed(&database, stream.nodes())?;
@@ -813,6 +871,7 @@ pub fn drive(
         byte_notes: (run_mode == RunMode::Measure).then(|| BYTE_NOTES.into()),
         quiescence: (run_mode == RunMode::Measure).then(|| arm::QUIESCENCE.into()),
         engine_log_sha256: engine_log,
+        engine_records,
         phases,
     };
     record.check()?;
@@ -831,6 +890,7 @@ pub(in crate::paired) mod tests {
 
     use super::{
         super::engine_log::{self, Origin},
+        super::engine_records::Cause,
         super::{
             gate::{Cell, Supplied},
             latency::COMMIT_FIGURES,
@@ -908,9 +968,15 @@ pub(in crate::paired) mod tests {
         if arm::ARM == "redb" { "a" } else { "b" }.repeat(40)
     }
 
+    /// For a wait for a quiet engine: readings a millisecond apart, not a second.
+    fn pause(_: Duration) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
     fn check(path: &Path, cell: &Cell, expected: &Expected) -> Outcome<Record> {
         let sources = Sources {
             clock: &mut || Duration::ZERO,
+            pause: &mut pause,
             read: &|_| Err(io::ErrorKind::NotFound.into()),
         };
         let asked = asked(cell);
@@ -942,7 +1008,11 @@ pub(in crate::paired) mod tests {
         expected: &Expected,
         clock: &mut dyn FnMut() -> Duration,
     ) -> Outcome<Record> {
-        let sources = Sources { clock, read: &proc };
+        let sources = Sources {
+            clock,
+            read: &proc,
+            pause: &mut pause,
+        };
         let commit = ours();
         let context = Context {
             commit: Some(&commit),
@@ -1069,6 +1139,15 @@ pub(in crate::paired) mod tests {
         assert_eq!((record.end.state.nodes, record.end.state.edges), (5, 100));
     }
 
+    /// The literal is from a separate implementation: after the base's 5 commits, numbers 6 and 7,
+    /// six edges each from edge 11.
+    #[test]
+    fn a_grouping_digest_of_two_commits_is_the_literal_one() {
+        let made = expect(&input(), &[apply(WritePath::Ordinary, 6, 23)]).unwrap();
+        assert_eq!(made.base.commits, 5);
+        assert_eq!(made.after[0].grouping, 0x196c_e833_1095_7d2d);
+    }
+
     #[test]
     fn another_grouping_has_another_digest_and_is_refused() {
         let cell = cell(false);
@@ -1130,6 +1209,7 @@ pub(in crate::paired) mod tests {
             apply(WritePath::Ingest, 6, 40),
             lookup(Observation::PostBurst, 8),
             Phase::Maintain {},
+            Phase::Quiesce {},
             lookup(Observation::AfterCompaction, 9),
             lookup(Observation::AfterCompaction, 10),
         ];
@@ -1165,6 +1245,81 @@ pub(in crate::paired) mod tests {
     }
 
     #[test]
+    fn a_measuring_run_waits_for_a_quiet_engine_where_asked_and_before_it_closes() {
+        let scratch = Scratch::new("quiet");
+        let mut cell = cell(false);
+        cell.phases = vec![
+            apply(WritePath::Ordinary, 4, 23),
+            lookup(Observation::PostBurst, 7),
+            Phase::Quiesce {},
+            lookup(Observation::NaturallyQuiescent, 8),
+            Phase::Maintain {},
+            Phase::Quiesce {},
+            lookup(Observation::AfterCompaction, 9),
+        ];
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        quiesce::steps();
+        let mut clock = || Duration::ZERO;
+        let record = measure(&path, &cell, &expected, &mut clock).unwrap();
+        assert_eq!(
+            quiesce::steps(),
+            [
+                "apply",
+                "lookup",
+                "quiesce",
+                "lookup",
+                "maintain",
+                "quiesce",
+                "lookup",
+                "memory",
+                "end quiesce",
+                "sample open",
+                "close",
+            ]
+        );
+        let outcome = match arm::ARM {
+            "redb" => "no_background_work",
+            _ => "quiet",
+        };
+        for phase in record.phases.iter().filter(|phase| phase.kind == "quiesce") {
+            assert_eq!(
+                phase.details,
+                serde_json::json!({"interval_ms": 1000, "window_ms": 10_000,
+                    "limit_ms": 1_800_000, "outcome": outcome})
+            );
+            assert!(quiesce::FIGURES
+                .iter()
+                .all(|name| phase.figures.contains_key(*name)));
+        }
+        // Without the wait it rests on, the lookup is refused.
+        let mut unseen = record.clone();
+        unseen.cell["phases"].as_array_mut().unwrap().remove(2);
+        unseen.phases.remove(2);
+        let refused = unseen.check().unwrap_err();
+        assert!(refused.contains("do not make"), "{refused}");
+    }
+
+    #[test]
+    fn a_warmed_lookup_of_a_store_seen_quiet_states_its_limit() {
+        let scratch = Scratch::new("warmed-quiet");
+        let mut cell = cell(true);
+        cell.phases = vec![
+            apply(WritePath::Ordinary, 4, 23),
+            Phase::Quiesce {},
+            lookup(Observation::NaturallyQuiescent, 7),
+        ];
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        let record = check(&path, &cell, &expected).unwrap();
+        let limit = record.phases[2].details["limit"].as_str();
+        assert_eq!(limit, Some(WARMED_BEFORE_QUIESCENCE));
+        let mut unsaid = record.clone();
+        unsaid.phases[2].details["limit"] = serde_json::Value::Null;
+        assert!(unsaid.check().unwrap_err().contains("states its limit"));
+    }
+
+    #[test]
     fn measuring_times_each_lookup_and_reports_the_p99() {
         let scratch = Scratch::new("timed");
         let mut cell = cell(false);
@@ -1182,18 +1337,31 @@ pub(in crate::paired) mod tests {
             Duration::from_nanos(reading)
         };
         let record = measure(&path, &cell, &expected, &mut clock).unwrap();
-        // The open, then three commits of 4 edges, then the lookups.
         // The open, then three commits of 4 edges, then the lookups, then the end: after the last
-        // phase, just before the close and just after it.
-        assert_eq!(calls, 2 + 2 * 3 + 2 * 12 + 3);
+        // phase, around the wait for a quiet engine, just before the close and just after it.
+        // A reading of a real engine that differs from the one before begins the window again, and
+        // the wait then reads the clock once more.
+        let again: u64 = calls - (2 + 2 * 3 + 2 * 12 + 2 + 3);
+        assert!(again <= 5, "{again}");
         // The n-th reading is at n(n+1)/2: the first commit began at the third, the last returned
-        // at the eighth, the last phase ended at the 33rd and the close took the 35th's step.
+        // at the eighth, the last phase ended at the 33rd, the wait ran from the 34th to the 35th
+        // and the close took the 37th's step, each later by one for each window begun again. The
+        // wait is in the end-to-end span and not in the sampling.
+        let at = |n: u64| n * (n + 1) / 2;
+        let (waited, closing, closed) = (at(35 + again) - at(34), at(36 + again), at(37 + again));
         let clocks = CLOCK_FIGURES.map(|name| record.figures[name].clone());
         let measured = |value| Figure::Measured { value };
         assert_eq!(
             clocks,
-            [36 - 6, 630 - 6, 630 - 595, 595 - 561].map(measured)
+            [
+                36 - 6,
+                closed - 6,
+                closed - closing,
+                closing - at(33) - waited
+            ]
+            .map(measured)
         );
+        assert_eq!(record.figures[quiesce::FIGURES[0]], measured(waited));
         if arm::HAS_ENGINE_LOG {
             let kept = fs::read(path.with_extension("engine-log")).unwrap();
             assert!(!kept.is_empty());
@@ -1254,6 +1422,150 @@ pub(in crate::paired) mod tests {
         }
         assert!(value("engine_flushed_bytes") > Some(0));
         assert!(disk::adds_up(&record.figures));
+    }
+
+    #[test]
+    fn a_store_its_last_open_had_to_recover_is_not_clean() {
+        // redb has no log to replay.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let cell = cell(false);
+        let scratch = Scratch::new("reopened-clean");
+        let path = loaded(&scratch, &cell);
+        verify(&path, &cell.settings, &expected(&cell)).unwrap();
+        engine_log::reopened_clean(&path, 1).unwrap();
+        // The log read must be of the open in question, neither an earlier nor a later one.
+        for old_logs in [0, 2] {
+            let refused = engine_log::reopened_clean(&path, old_logs).unwrap_err();
+            assert!(refused.contains("not opened again"), "{refused}");
+        }
+
+        // Dropped where `load` closes. The limit of this check: until the store is opened again
+        // its log tells of no recovery, and only the count shows that there was no such open.
+        let path = scratch.0.join("dropped");
+        drop(fill(&path, &cell.settings, &cell.input).unwrap());
+        engine_log::reopened_clean(&path, 0).unwrap();
+        assert!(engine_log::reopened_clean(&path, 1).is_err());
+        // The next open has the log to replay.
+        verify(&path, &cell.settings, &expected(&cell)).unwrap();
+        let refused = engine_log::reopened_clean(&path, 1).unwrap_err();
+        assert!(refused.contains("not closed"), "{refused}");
+
+        // A log that is cut, or not there, tells nothing.
+        let log = path.join("LOG");
+        let whole = fs::read_to_string(&log).unwrap();
+        fs::write(&log, &whole[..whole.len() / 2]).unwrap();
+        let refused = engine_log::reopened_clean(&path, 1).unwrap_err();
+        assert!(refused.contains("not whole"), "{refused}");
+        fs::remove_file(&log).unwrap();
+        assert!(engine_log::reopened_clean(&path, 1).is_err());
+    }
+
+    /// Twelve edges applied to a loaded base: the engine's records hold those twelve, as `maintain`
+    /// flushed them or, without it, as the close did. `maintain` flushes `meta` by itself first,
+    /// as the open flushes its record.
+    #[test]
+    fn a_run_records_what_each_flush_held_and_how_every_family_was_set() {
+        // What the close flushed of `meta` in the run without `maintain`, which comes first.
+        let mut meta_rows = 0;
+        for maintain in [false, true] {
+            let mut cell = cell(false);
+            cell.phases = vec![apply(WritePath::Ordinary, 4, 23)];
+            if maintain {
+                cell.phases.push(Phase::Maintain {});
+            }
+            let expected = expected(&cell);
+            let scratch = Scratch::new(if maintain { "maintained" } else { "closed" });
+            let path = loaded(&scratch, &cell);
+            let mut clock = || Duration::ZERO;
+            let record = measure(&path, &cell, &expected, &mut clock).unwrap();
+            // redb keeps no log.
+            if arm::ARM == "redb" {
+                assert_eq!(record.engine_records, None);
+                return;
+            }
+            let engine = record.engine_records.unwrap();
+            let of = |family: &str, cause| {
+                let found: Vec<_> = (engine.flushed.iter())
+                    .filter(|flushed| flushed.family == family && flushed.cause == cause)
+                    .map(|flushed| (&flushed.reason[..], flushed.tables, flushed.entries))
+                    .collect();
+                found
+            };
+            let edges = engine.flushed.iter().filter(|f| f.family == "edges");
+            let edges: Vec<_> = edges.collect();
+            let [held] = edges[..] else {
+                panic!("{edges:?}");
+            };
+            // A key is an edge's 8 bytes and the engine's own 8.
+            assert_eq!(held.raw_key_bytes, 12 * 16);
+            assert!(held.raw_value_bytes > 0);
+            if maintain {
+                assert_eq!(
+                    of("edges", Cause::Requested),
+                    [("Manual Compaction", 1, 12)]
+                );
+                // The open's one row and then everything the run wrote to `meta`.
+                assert_eq!(
+                    of("meta", Cause::Requested),
+                    [("Manual Flush", 2, 1 + meta_rows)]
+                );
+                assert_eq!(of("meta", Cause::Close), []);
+            } else {
+                assert_eq!(of("edges", Cause::Close), [("Manual Flush", 1, 12)]);
+                assert_eq!(of("meta", Cause::Requested), [("Manual Flush", 1, 1)]);
+                let [("Manual Flush", 1, rows)] = of("meta", Cause::Close)[..] else {
+                    panic!("{:?}", of("meta", Cause::Close));
+                };
+                assert!(rows > 1);
+                meta_rows = rows;
+                assert_eq!(engine.flush_jobs[&Cause::Close], 1);
+            }
+            assert_eq!(engine.families.len(), 26);
+            for family in &engine.families {
+                assert_eq!(family.compaction_style, "kCompactionStyleLevel");
+                assert_eq!(family.prefix_extractor, "nullptr");
+                assert_eq!(family.compression, "kLZ4Compression");
+            }
+            let edges = engine.families.iter().find(|family| family.name == "edges");
+            let edges = edges.unwrap();
+            assert_eq!(edges.bottommost_compression, "kZSTD");
+            assert!(!edges.table_compressions.is_empty());
+            assert_eq!(engine.max_background_jobs, 2);
+        }
+    }
+
+    /// The log read is that of the run's one open: another open before it is read is refused.
+    #[test]
+    fn a_store_opened_again_before_its_log_is_read_is_refused() {
+        // redb keeps no log.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let cell = cell(false);
+        let scratch = Scratch::new("opened-again");
+        let path = loaded(&scratch, &cell);
+        let sources = Sources {
+            clock: &mut || Duration::ZERO,
+            pause: &mut pause,
+            read: &|_| Err(io::ErrorKind::NotFound.into()),
+        };
+        let asked = asked_at(&path, &cell);
+        let refused = drive(
+            &path,
+            &asked,
+            &expected(&cell),
+            &Mode::Check,
+            Context::default(),
+            sources,
+            &mut || {
+                drop(arm::open(&path, &cell.settings)?);
+                Ok(())
+            },
+        );
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("rotated"), "{refused}");
     }
 
     #[test]
@@ -1333,6 +1645,7 @@ pub(in crate::paired) mod tests {
         };
         let sources = Sources {
             clock: &mut || Duration::ZERO,
+            pause: &mut pause,
             read: &read,
         };
         let commit = ours();
@@ -1391,6 +1704,7 @@ pub(in crate::paired) mod tests {
         };
         let sources = Sources {
             clock: &mut || Duration::ZERO,
+            pause: &mut pause,
             read: &read,
         };
         let commit = ours();
@@ -1473,6 +1787,7 @@ pub(in crate::paired) mod tests {
         let mode = authorised(&cell, &filter, Some(&proofs.to_string()));
         let sources = Sources {
             clock: &mut || Duration::ZERO,
+            pause: &mut pause,
             read: &proc,
         };
         let commit = ours();
@@ -1536,6 +1851,7 @@ pub(in crate::paired) mod tests {
         };
         let sources = Sources {
             clock: &mut || Duration::ZERO,
+            pause: &mut pause,
             read: &still,
         };
         let commit = ours();
@@ -1611,6 +1927,7 @@ pub(in crate::paired) mod tests {
         for (commit, read, reason) in cases {
             let sources = Sources {
                 clock: &mut || Duration::ZERO,
+                pause: &mut pause,
                 read,
             };
             let context = Context {
@@ -1665,6 +1982,7 @@ pub(in crate::paired) mod tests {
             }
             let sources = Sources {
                 clock: &mut || Duration::ZERO,
+                pause: &mut pause,
                 read: &proc,
             };
             let context = Context {
@@ -1702,6 +2020,7 @@ pub(in crate::paired) mod tests {
         let read_under = std::cell::Cell::new(0);
         let sources = Sources {
             clock: &mut || Duration::ZERO,
+            pause: &mut pause,
             read: &|source| {
                 if source.ends_with("memory.peak") {
                     read_under.set(set_aside());
@@ -1756,8 +2075,12 @@ pub(in crate::paired) mod tests {
         let limited = (None, Some(WARMED_AFTER_COMPACTION), 1);
         assert_eq!(lookups, [skipped, skipped, limited, limited]);
         // Two readings around the open, two for each of the six commits and two for each lookup
-        // after compaction: none for the lookups that were not taken.
-        assert_eq!(calls, 2 + 2 * 6 + 2 * 2 * 12 + 3);
+        // after compaction: none for the lookups that were not taken. Two around each of the two
+        // waits for a quiet engine.
+        // A window begun again in either wait reads the clock once more: far fewer readings than
+        // one lookup sample that should not have been taken.
+        let again = calls - (2 + 2 * 6 + 2 * 2 * 12 + 2 * 2 + 3);
+        assert!(again <= 10, "{again}");
     }
 
     #[test]
@@ -1773,6 +2096,8 @@ pub(in crate::paired) mod tests {
         let ingest = apply(WritePath::Ingest, 6, 40);
         let post = |seed| lookup(Observation::PostBurst, seed);
         let after = |seed| lookup(Observation::AfterCompaction, seed);
+        let natural = |seed| lookup(Observation::NaturallyQuiescent, seed);
+        let (maintain, quiet) = (Phase::Maintain {}, Phase::Quiesce {});
         // The base already holds 11 edges: this writes nothing.
         let empty = apply(WritePath::Ingest, 6, 11);
         for phases in [
@@ -1780,8 +2105,17 @@ pub(in crate::paired) mod tests {
             vec![after(1)],
             vec![empty, post(1)],
             vec![ingest, after(1)],
-            vec![Phase::Maintain {}, post(1)],
-            vec![Phase::Maintain {}, ingest, after(1)],
+            vec![maintain, post(1)],
+            vec![maintain, quiet, ingest, after(1)],
+            // `maintain` alone does not show a quiet engine, nor does a wait before it.
+            vec![maintain, after(1)],
+            vec![quiet, maintain, after(1)],
+            vec![quiet, after(1)],
+            vec![natural(1)],
+            vec![ingest, natural(1)],
+            vec![quiet, ingest, natural(1)],
+            vec![maintain, quiet, natural(1)],
+            vec![ingest, quiet, post(1)],
             // Not directly after the write: another lookup, or an empty phase, is between.
             vec![ingest, post(1), post(2)],
             vec![ingest, apply(WritePath::Ingest, 6, 40), post(1)],
@@ -1790,14 +2124,20 @@ pub(in crate::paired) mod tests {
             assert!(refused.contains("observation"), "{phases:?}: {refused}");
         }
         for phases in [
-            vec![ingest, post(1), Phase::Maintain {}, after(1)],
-            vec![Phase::Maintain {}, after(1), after(1)],
+            vec![ingest, post(1), maintain, quiet, after(1)],
+            vec![maintain, quiet, after(1), after(1)],
         ] {
             let refused = expect(&cell.input, &phases).unwrap_err().to_string();
             assert!(refused.contains("one seed"), "{phases:?}: {refused}");
         }
-        // What writes nothing leaves a compacted store compacted.
-        assert!(expect(&cell.input, &[Phase::Maintain {}, empty, after(1)]).is_ok());
+        // What writes nothing leaves a store compacted and quiet.
+        for phases in [
+            vec![maintain, quiet, empty, after(1)],
+            vec![ingest, quiet, natural(1)],
+            vec![quiet, natural(1)],
+        ] {
+            assert!(expect(&cell.input, &phases).is_ok(), "{phases:?}");
+        }
     }
 
     #[test]

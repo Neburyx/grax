@@ -11,6 +11,7 @@ use crate::arm;
 mod disk;
 mod drive;
 mod engine_log;
+mod engine_records;
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]
@@ -23,6 +24,8 @@ pub mod memory;
 #[cfg(test)]
 mod memory_series;
 mod observe;
+mod parity;
+pub mod quiesce;
 #[cfg(test)]
 mod reads;
 pub mod record;
@@ -30,11 +33,13 @@ mod second;
 pub mod settings;
 
 pub use drive::{drive, exchange, expect, load, verify, Context, Expected};
+pub use engine_log::reopened_clean;
 #[cfg(test)]
 use gate::Cell;
 pub use gate::{authorise, covered, filter_state, Mode, Run};
 pub use identity::{identify, pair};
 pub use observe::Sources;
+pub use parity::{parity, Files};
 pub use record::publish;
 #[cfg(test)]
 pub use record::{Reached, Record};

@@ -205,7 +205,8 @@ pub struct ApplyDetails {
     pub write_path: WritePath,
     pub edges_per_commit: u64,
     pub end: u64,
-    /// The stream's commits once the phase ended.
+    /// The commits once the phase ended: the stream's, or all of a fixture's store, its base's
+    /// included.
     pub commits: u64,
     pub grouping: String,
 }
@@ -306,6 +307,9 @@ pub struct Record {
     pub base_proof: Option<Proof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<Restore>,
+    /// The memory cap was lifted once the run had ended: no memory figure is of a later time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cap_lifted: bool,
     pub figures: Figures,
     /// What a commit's time spans, when measuring.
     pub commit_interval: Option<String>,

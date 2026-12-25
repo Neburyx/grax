@@ -83,10 +83,23 @@ pub struct Base<'a> {
     pub fixture: &'a Fixture,
     /// Where its proof is put.
     pub proof: &'a Path,
+    /// Which base: the complete one is maintained, the burst's is only loaded, so that a burst
+    /// meets the engine as a load leaves it.
+    pub order: Order,
 }
 
-/// Makes the compacted base and puts its proof in place. The store is not to be opened again: every
-/// run reads a copy of it.
+impl Kind {
+    /// What a base of `order` is prepared as.
+    pub fn of(order: Order) -> Self {
+        match order {
+            Order::Complete => Kind::Compacted,
+            Order::Burst => Kind::Loaded,
+        }
+    }
+}
+
+/// Makes the base and puts its proof in place. The store is not to be opened again: every run reads
+/// or writes a copy of it.
 pub fn prepare(
     base: Base,
     per_commit: u64,
@@ -107,8 +120,11 @@ fn prepare_with(
     let mut database = arm::create(base.store, base.requested)?;
     // Before the work, which a place that cannot be written would waste.
     publishable(base.store, base.proof)?;
-    fixture_store::load(&database, base.fixture, Order::Complete, per_commit)?;
-    let maintained = maintain(&mut database)?;
+    fixture_store::load(&database, base.fixture, base.order, per_commit)?;
+    let maintained = match Kind::of(base.order) {
+        Kind::Compacted => maintain(&mut database)?,
+        Kind::Loaded => Vec::new(),
+    };
     let quiet = quiesce::await_quiescence(&database, &RULE, clock, pause)?;
     arm::close(database, arm::CLOSE_LIMIT)?;
     seal(base, maintained, quiet.verdict)
@@ -135,31 +151,39 @@ fn until_fixed(call: &mut dyn FnMut() -> Outcome<Maintained>) -> Outcome<Vec<Mai
     Err(format!("maintain reached no fixed point in {CALLS} calls").into())
 }
 
-/// Refuses what does not show a store maintained to a fixed point.
-fn settled(engine: &str, maintained: &[Maintained], quiescence: &Verdict) -> Outcome<()> {
-    if maintained.last() != Some(&Maintained::AlreadyAtFixedPoint) {
-        return Err("the store was not maintained to a fixed point".into());
+/// Refuses what does not show a store left as its kind says: maintained to a fixed point, or not
+/// maintained at all.
+fn settled(
+    engine: &str,
+    kind: Kind,
+    maintained: &[Maintained],
+    quiescence: &Verdict,
+) -> Outcome<()> {
+    match kind {
+        Kind::Compacted if maintained.last() != Some(&Maintained::AlreadyAtFixedPoint) => {
+            Err("the store was not maintained to a fixed point".into())
+        }
+        Kind::Loaded if !maintained.is_empty() => Err("a loaded store was maintained".into()),
+        _ => witness(engine, kind, quiescence),
     }
-    witness(engine, quiescence)
 }
 
-/// Refuses what the wait after `maintain` saw of a store that is not a compacted one of `engine`.
+/// Refuses what the wait before the close saw, where it is not of a store of `engine` and `kind`.
 /// Both builds judge both engines' proofs, so this goes by the proof's engine and not the build's.
-fn witness(engine: &str, quiescence: &Verdict) -> Outcome<()> {
-    let compacted = match (engine, quiescence) {
-        // No file left at the first level, and some below it.
+fn witness(engine: &str, kind: Kind, quiescence: &Verdict) -> Outcome<()> {
+    let shown = match (engine, quiescence) {
+        // Compacted: no file left at the first level, and some below it.
         ("rocksdb", Verdict::Quiet { last, .. }) => {
-            last.level_files[0] == 0 && last.level_files.iter().any(|&files| files > 0)
+            kind == Kind::Loaded
+                || last.level_files[0] == 0 && last.level_files.iter().any(|&files| files > 0)
         }
         // redb has no levels to look at: the outcomes of `maintain` are all there is.
         ("redb", Verdict::NoBackgroundWork) => true,
         _ => false,
     };
-    match compacted {
+    match shown {
         true => Ok(()),
-        false => {
-            Err(format!("not the levels of a compacted {engine} store: {quiescence:?}").into())
-        }
+        false => Err(format!("not the levels of a {kind:?} {engine} store: {quiescence:?}").into()),
     }
 }
 
@@ -170,18 +194,20 @@ fn seal(base: Base, maintained: Vec<Maintained>, quiescence: Verdict) -> Outcome
         requested,
         fixture,
         proof,
+        order,
     } = base;
-    settled(arm::ARM, &maintained, &quiescence)?;
+    let kind = Kind::of(order);
+    settled(arm::ARM, kind, &maintained, &quiescence)?;
     // The check opens the store, which changes its files, so they are listed after it.
     let database = arm::open(store, requested)?;
-    let edges = fixture.edges(Order::Complete);
-    fixture_store::check(&database, fixture, Order::Complete, edges)?;
+    let edges = fixture.base_edges(order);
+    fixture_store::check(&database, fixture, order, edges)?;
     let commits = database.commit_seq()?;
     arm::close(database, arm::CLOSE_LIMIT)?;
 
     let made = Proof {
         engine: arm::ARM.into(),
-        kind: Kind::Compacted,
+        kind,
         commits,
         edges,
         maintained,
@@ -196,7 +222,7 @@ fn seal(base: Base, maintained: Vec<Maintained>, quiescence: Verdict) -> Outcome
 impl Proof {
     pub fn read(at: &Path) -> Outcome<Self> {
         let proof: Self = serde_json::from_str(&fs::read_to_string(at)?)?;
-        settled(&proof.engine, &proof.maintained, &proof.quiescence)?;
+        proof.settled()?;
         Ok(proof)
     }
 
@@ -208,7 +234,11 @@ impl Proof {
         if self.kind != kind {
             return Err("a proof of another kind of base".into());
         }
-        settled(&self.engine, &self.maintained, &self.quiescence)
+        self.settled()
+    }
+
+    fn settled(&self) -> Outcome<()> {
+        settled(&self.engine, self.kind, &self.maintained, &self.quiescence)
     }
 
     /// Refuses a count of copied bytes that is not the size of a redb store's one file. A RocksDB
@@ -237,7 +267,7 @@ impl Proof {
         if self.engine != arm::ARM {
             return Err(format!("a proof of a {} store", self.engine).into());
         }
-        settled(&self.engine, &self.maintained, &self.quiescence)?;
+        self.settled()?;
         let found = prepared_arm::files(copy)?;
         if found != self.files {
             return Err("the store's files are not those of the proof".into());
@@ -336,7 +366,14 @@ pub(super) mod tests {
             },
             window: Duration::ZERO,
         };
-        let held = |engine, wait: &Verdict| witness(engine, wait).is_ok();
+        let held = |engine, wait: &Verdict| witness(engine, Kind::Compacted, wait).is_ok();
+        // A loaded store may have files at any level, and was waited for all the same.
+        let loaded = |wait: &Verdict| settled("rocksdb", Kind::Loaded, &[], wait).is_ok();
+        assert!(loaded(&quiet([1, 0, 0, 0, 0, 0, 0])));
+        assert!(!loaded(&Verdict::NoBackgroundWork));
+        let maintained = [Maintained::AlreadyAtFixedPoint];
+        let wait = quiet([0, 1, 0, 0, 0, 0, 0]);
+        assert!(settled("rocksdb", Kind::Loaded, &maintained, &wait).is_err());
         assert!(held("rocksdb", &quiet([0, 0, 0, 0, 0, 0, 1])));
         assert!(held("rocksdb", &quiet([0, 1, 0, 0, 0, 0, 0])));
         assert!(!held("rocksdb", &quiet([1, 0, 0, 0, 0, 0, 1])));
@@ -360,6 +397,7 @@ pub(super) mod tests {
             requested: &requested,
             fixture,
             proof: &proof,
+            order: Order::Complete,
         };
         let made = prepare(base, 16, &mut || Duration::ZERO, &mut pause).unwrap();
         assert_eq!(Proof::read(&proof).unwrap(), made);
@@ -491,6 +529,7 @@ pub(super) mod tests {
             requested: &settings(),
             fixture,
             proof: &scratch.0.join("proof"),
+            order: Order::Complete,
         };
         let said = prepare_with(base, 16, step, &mut || Duration::ZERO, &mut pause).unwrap_err();
         let left: Vec<_> = fs::read_dir(&scratch.0)
@@ -540,6 +579,7 @@ pub(super) mod tests {
             requested: &requested,
             fixture: &fixture,
             proof: &proof,
+            order: Order::Complete,
         };
         // What the good preparation saw, so that only the rows differ.
         assert!(seal(base, good.maintained, good.quiescence).is_err());

@@ -143,6 +143,24 @@ fn finished(status: JobStatus) -> Outcome<()> {
     }
 }
 
+/// The edges `ids` of an order, as they are handed to the store.
+pub(super) fn rows(
+    fixture: &Fixture,
+    order: Order,
+    ids: Range<u64>,
+) -> Outcome<Vec<(NodeId, NodeId, RelTypeId, PropMap)>> {
+    ids.map(|id| {
+        let edge = fixture.edge(order, id).ok_or("an edge past the order")?;
+        Ok((
+            NodeId(edge.src),
+            NodeId(edge.dst),
+            relation_type(edge.relation)?,
+            edge_properties(&edge)?,
+        ))
+    })
+    .collect()
+}
+
 /// Writes the edges `ids` of an order, which the store must number so.
 pub fn append(
     database: &Database,
@@ -153,18 +171,7 @@ pub fn append(
     write_path: WritePath,
 ) -> Outcome<()> {
     for ids in parts(ids, per_commit)? {
-        let edges = ids
-            .clone()
-            .map(|id| {
-                let edge = fixture.edge(order, id).ok_or("an edge past the order")?;
-                Ok((
-                    NodeId(edge.src),
-                    NodeId(edge.dst),
-                    relation_type(edge.relation)?,
-                    edge_properties(&edge)?,
-                ))
-            })
-            .collect::<Outcome<Vec<_>>>()?;
+        let edges = rows(fixture, order, ids.clone())?;
         let write = database.begin_write()?;
         let mut given = Vec::with_capacity(edges.len());
         match write_path {

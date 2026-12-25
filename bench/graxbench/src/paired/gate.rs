@@ -70,6 +70,8 @@ pub struct Supplied {
     pub base_proof: Option<String>,
     /// What copying that store took.
     pub restore: Option<Restore>,
+    /// Whether the runner lifts the memory cap once the run has said it ended.
+    pub cap_lifted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

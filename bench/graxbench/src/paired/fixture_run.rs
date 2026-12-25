@@ -7,7 +7,7 @@ use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    drive::{expect, Expected, Phase, Source},
+    drive::{expect_from, grouped, runs, Expected, Phase, Source, WritePath},
     fixture::{Fixture, Order, Shape, SEED},
     fixture_store,
     gate::{Cell, Mode, Run},
@@ -16,12 +16,24 @@ use super::{
     prepared::{self, Base, Kind, Proof},
     read_phase::{self, Done, Observation, Planned},
     reads,
-    record::{Figure, Figures, PhaseRecord, Record, RunMode},
+    record::{ApplyDetails, Figure, Figures, PhaseRecord, Record, RunMode, GAP_FIGURE},
     Outcome,
 };
 
 /// What each read phase of a measuring run must have.
 pub const READ_FIGURE: &str = "read_p99_nanos";
+
+/// A measuring burst is written this way, so many edges to a commit.
+const BURST: (WritePath, u64) = (WritePath::Ingest, 10_000);
+const OTHER_BURST: &str = "a measuring burst is ingest, 10000 edges to a commit";
+
+const WHOLE_BURST: &str = "a measuring run on the burst base writes the whole burst, in one phase";
+
+/// Whether a measuring run's applies, by where each ends, are the ones its base takes: a part of
+/// the burst, or the burst in parts, would be read and judged as the whole.
+fn whole_burst(fixture: &Fixture, base: Order, ends: &[u64]) -> bool {
+    base != Order::Burst || ends == [fixture.edges(Order::Burst)]
+}
 
 /// The fixtures a run can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,15 +81,26 @@ fn of_base(observation: Observation, base: Order) -> Result<(), &'static str> {
     match (observation, base) {
         (Observation::CompactedBase, Order::Complete) => Ok(()),
         (Observation::CompactedBase, Order::Burst) => Err("the compacted base is the complete one"),
-        (Observation::PostBurst, _) => Err("no burst is written yet"),
+        (Observation::PostBurst, Order::Burst) => Ok(()),
+        (Observation::PostBurst, Order::Complete) => Err("a burst is written to the burst base"),
     }
 }
 
-/// What each read phase must find, in order. Opens no store.
-pub fn plan(input: &FixtureInput, phases: &[Phase]) -> Outcome<Vec<Planned>> {
+/// What a run must find: of each read phase its answers, and of each burst its grouping. A burst's
+/// commits are numbered from the base's, which only the base's proof holds.
+type Plan = (Vec<Planned>, Vec<u64>);
+
+/// Opens no store.
+pub fn plan(
+    input: &FixtureInput,
+    phases: &[Phase],
+    mut base_commits: Option<u64>,
+) -> Outcome<Plan> {
     let fixture = input.fixture()?;
     let mut done = Done::default();
     let mut planned = Vec::new();
+    let mut bursts = Vec::new();
+    let mut held = input.loaded;
     for phase in phases {
         match phase {
             Phase::Read {
@@ -90,38 +113,77 @@ pub fn plan(input: &FixtureInput, phases: &[Phase]) -> Outcome<Vec<Planned>> {
                 let mut cell = cell_named(&fixture, cell)?;
                 cell.count = *count;
                 done.read(cell.read, *observation)?;
-                planned.push(read_phase::plan(
-                    &fixture,
-                    input.base,
-                    input.loaded,
-                    &cell,
-                    *seed,
-                )?);
+                planned.push(read_phase::plan(&fixture, input.base, held, &cell, *seed)?);
             }
             Phase::Quiesce {} => done.quiesce(),
-            Phase::Apply { .. } | Phase::Maintain {} => {
-                return Err("a fixture run writes nothing yet".into())
+            Phase::Apply {
+                edges_per_commit,
+                end,
+                ..
+            } => {
+                if input.base != Order::Burst {
+                    return Err("a burst is written to the burst base".into());
+                }
+                let past = *end > fixture.edges(Order::Burst);
+                if *edges_per_commit == 0 || *end < held || past {
+                    return Err("not a burst of this fixture".into());
+                }
+                let commits = base_commits.as_mut();
+                let commits = commits.ok_or("a burst is expected from its base's proof")?;
+                let grouping = runs(held..*end, *edges_per_commit).fold(0, |digest, ids| {
+                    *commits += 1;
+                    grouped(digest, *commits, ids.start, ids.end - ids.start)
+                });
+                bursts.push(grouping);
+                done.apply(*end > held);
+                held = *end;
             }
+            Phase::Maintain {} => return Err("a fixture run does not maintain".into()),
             Phase::Lookup { .. } => return Err("a lookup is of a stream".into()),
         }
     }
-    Ok(planned)
+    Ok((planned, bursts))
 }
 
 const WARMED_FIRST: &str = "the first read after an open has no warmed form";
 const ONE_COMPACTED: &str = "a measuring run reads one cell of a compacted base";
 
-fn warmed_first(cell: &Cell) -> bool {
-    let first = |phase: &Phase| matches!(phase, Phase::Read { cell, .. } if cell == "first-read");
-    cell.warm && cell.phases.iter().any(first)
+const WARMED_BURST: &str = "a read right after a burst has no warmed form";
+
+/// Why a warmed run cannot hold the cell's reads, where it cannot.
+fn not_warmed(cell: &Cell) -> Option<&'static str> {
+    cell.phases.iter().find_map(|phase| match phase {
+        Phase::Read { cell: name, .. } if cell.warm && name == "first-read" => Some(WARMED_FIRST),
+        Phase::Read { observation, .. } if cell.warm && *observation == Observation::PostBurst => {
+            Some(WARMED_BURST)
+        }
+        _ => None,
+    })
 }
 
-/// The expectations of a run's cell, refused also for what only the cell shows.
-pub fn expect_cell(cell: &Cell) -> Outcome<Expected> {
-    if warmed_first(cell) {
-        return Err(WARMED_FIRST.into());
+/// The expectations of a run, refused also for what only its cell shows. A burst's are counted
+/// from the proof the run names.
+pub fn expect_cell(run: &Run) -> Outcome<Expected> {
+    let cell = &run.cell;
+    if let Some(why) = not_warmed(cell) {
+        return Err(why.into());
     }
-    expect(&cell.input, &cell.phases)
+    let writes = |phase: &Phase| matches!(phase, Phase::Apply { .. });
+    let commits = match &cell.input {
+        Source::Fixture(input) if cell.phases.iter().any(writes) => {
+            Some(proof_of(run, input)?.commits)
+        }
+        _ => None,
+    };
+    expect_from(&cell.input, &cell.phases, commits)
+}
+
+/// The proof the run names, of a base of the input's size and kind.
+fn proof_of(run: &Run, input: &FixtureInput) -> Outcome<Proof> {
+    let at = run.supplied.base_proof.as_deref();
+    let proof = Proof::read(Path::new(at.ok_or("no proof of the store's base")?))?;
+    proof.is_of(input.loaded, Kind::of(input.base))?;
+    Ok(proof)
 }
 
 /// Makes the prepared store a run file's input names, at `store`, and puts its proof at `proof`.
@@ -135,15 +197,13 @@ pub fn prepare(
     let Source::Fixture(input) = &run.cell.input else {
         return Err("only a fixture has a prepared store".into());
     };
-    if input.base != Order::Complete {
-        return Err("only the complete base is prepared yet".into());
-    }
     let fixture = input.fixture()?;
     let base = Base {
         store,
         requested: &run.cell.settings,
         fixture: &fixture,
         proof,
+        order: input.base,
     };
     prepared::prepare(base, input.edges_per_commit, clock, pause)?;
     Ok(())
@@ -222,18 +282,35 @@ pub struct Admitted {
 /// Everything that can refuse the run before its store is opened.
 pub fn admit(path: &Path, run: &Run, input: &FixtureInput, mode: &Mode) -> Outcome<Admitted> {
     let fixture = input.fixture()?;
-    let at = run.supplied.base_proof.as_deref();
-    let proof = Proof::read(Path::new(at.ok_or("no proof of the store's base")?))?;
-    proof.is_of(input.loaded, Kind::Compacted)?;
-    if warmed_first(&run.cell) {
-        return Err(WARMED_FIRST.into());
+    let proof = proof_of(run, input)?;
+    if let Some(why) = not_warmed(&run.cell) {
+        return Err(why.into());
     }
     let measuring = matches!(mode, Mode::Measure(_));
     let reads = |phase: &&Phase| matches!(phase, Phase::Read { .. });
-    if measuring && run.cell.phases.iter().filter(reads).count() > 1 {
+    let read_once = run.cell.phases.iter().filter(reads).count() == 1;
+    if measuring && input.base == Order::Complete && !read_once {
         return Err(ONE_COMPACTED.into());
     }
+    let ends = run.cell.phases.iter().filter_map(|phase| match phase {
+        Phase::Apply { end, .. } => Some(*end),
+        _ => None,
+    });
+    let ends: Vec<u64> = ends.collect();
+    if measuring && !whole_burst(&fixture, input.base, &ends) {
+        return Err(WHOLE_BURST.into());
+    }
     for phase in &run.cell.phases {
+        if let Phase::Apply {
+            write_path,
+            edges_per_commit,
+            ..
+        } = phase
+        {
+            if measuring && (*write_path, *edges_per_commit) != BURST {
+                return Err(OTHER_BURST.into());
+            }
+        }
         if let Phase::Read { cell, count, .. } = phase {
             if measuring && cell_named(&fixture, cell)?.count != *count {
                 return Err("a measuring run reads as many as the table says".into());
@@ -308,17 +385,28 @@ impl Admitted {
         Ok(PhaseRecord::new("read", &details, figures)?)
     }
 
-    /// Holds the reopened store to the proof, and checking also every row to the fixture.
-    pub(super) fn end(&self, database: &Database, mode: RunMode) -> Outcome<FixtureEnd> {
-        self.proof.compare_counts(database)?;
+    /// Holds the reopened store to the proof and to what the run wrote, and checking also every
+    /// row to the fixture.
+    pub(super) fn end(
+        &self,
+        database: &Database,
+        mode: RunMode,
+        held: u64,
+        commits: u64,
+    ) -> Outcome<FixtureEnd> {
+        let wanted = Proof {
+            edges: held,
+            commits,
+            ..self.proof.clone()
+        };
+        wanted.compare_counts(database)?;
         let nodes = database.node_count()?;
         if nodes != self.fixture.nodes() {
             return Err("the store does not hold the fixture's nodes".into());
         }
         let checked = match mode {
             RunMode::Check => {
-                let (order, held) = (self.input.base, self.input.loaded);
-                fixture_store::check(database, &self.fixture, order, held)?;
+                fixture_store::check(database, &self.fixture, self.input.base, held)?;
                 Checked::Rows
             }
             RunMode::Measure => Checked::Counts,
@@ -336,8 +424,10 @@ impl Admitted {
 pub fn check_record(record: &Record) -> Result<(), String> {
     let input = &record.cell["input"];
     if input.get("fixture").is_none() {
-        let of_a_fixture =
-            record.fixture_end.is_some() || record.base_proof.is_some() || record.restore.is_some();
+        let of_a_fixture = record.fixture_end.is_some()
+            || record.base_proof.is_some()
+            || record.restore.is_some()
+            || record.cap_lifted;
         return match record.end.is_some() && !of_a_fixture {
             true => Ok(()),
             false => Err("a stream's record ends in the stream's state".into()),
@@ -350,7 +440,7 @@ pub fn check_record(record: &Record) -> Result<(), String> {
         return Err("a fixture's record ends in the fixture's counts and holds the proof".into());
     };
     proof
-        .is_of(input.loaded, Kind::Compacted)
+        .is_of(input.loaded, Kind::of(input.base))
         .map_err(|error| error.to_string())?;
     if proof.engine != record.build.engine {
         return Err("a proof of another engine's store".into());
@@ -360,10 +450,33 @@ pub fn check_record(record: &Record) -> Result<(), String> {
         true => Checked::Counts,
         false => Checked::Rows,
     };
-    if (end.edges, end.commits, end.nodes) != (proof.edges, proof.commits, fixture.nodes())
+    // The base's edges and commits and each burst's.
+    let (mut edges, mut commits) = (proof.edges, proof.commits);
+    let ends = record.phases.iter().filter(|phase| phase.kind == "apply");
+    let ends: Vec<u64> = ends
+        .filter_map(|phase| phase.details["end"].as_u64())
+        .collect();
+    if measuring && !whole_burst(&fixture, input.base, &ends) {
+        return Err(WHOLE_BURST.into());
+    }
+    for phase in record.phases.iter().filter(|phase| phase.kind == "apply") {
+        let done = ApplyDetails::deserialize(&phase.details).map_err(|e| e.to_string())?;
+        if input.base != Order::Burst || done.end < edges || done.edges_per_commit == 0 {
+            return Err("not a burst of this base".into());
+        }
+        if measuring && (done.write_path, done.edges_per_commit) != BURST {
+            return Err(OTHER_BURST.into());
+        }
+        commits += (done.end - edges).div_ceil(done.edges_per_commit);
+        edges = done.end;
+        if done.commits != commits {
+            return Err("a burst of another number of commits than its edges make".into());
+        }
+    }
+    if (end.edges, end.commits, end.nodes) != (edges, commits, fixture.nodes())
         || record.base_commits != proof.commits
     {
-        return Err("the store did not end as its base".into());
+        return Err("the store did not end as its base and bursts".into());
     }
     if end.checked != checked {
         return Err("another comparison of the rows than the mode's".into());
@@ -397,13 +510,18 @@ pub fn check_reads(record: &Record) -> Result<(), String> {
     let warm = record.cell["warm"].as_bool() == Some(true);
     let measuring = record.mode == RunMode::Measure;
     let reading = record.phases.iter().filter(|phase| phase.kind == "read");
-    if measuring && reading.count() > 1 {
+    if measuring && input.base == Order::Complete && reading.count() != 1 {
         return Err(ONE_COMPACTED.into());
     }
     let mut done = Done::default();
+    let mut held = input.loaded;
     for phase in &record.phases {
         match phase.kind.as_str() {
-            "apply" => done.apply(true),
+            "apply" => {
+                let end = phase.details["end"].as_u64().unwrap_or(held);
+                done.apply(end > held);
+                held = end;
+            }
             "maintain" => done.maintain(),
             "quiesce" => done.quiesce(),
             "read" if phase.version == 1 => {
@@ -420,6 +538,19 @@ pub fn check_reads(record: &Record) -> Result<(), String> {
                     seed: super::observe::WARM_UP_SEED,
                     count: details.count,
                 });
+                let after_write = details.observation == Observation::PostBurst;
+                if warm && after_write {
+                    return Err(WARMED_BURST.into());
+                }
+                let gap = match phase.figures.get(GAP_FIGURE) {
+                    Some(figure) => after_write && matches!(figure, Figure::Measured { .. }),
+                    None => !(after_write && measuring),
+                };
+                if !gap {
+                    return Err(
+                        "a measured gap goes with a read after a burst, and no other".into(),
+                    );
+                }
                 if details.warm_up != wanted {
                     return Err("other warm-up reads than the cell has".into());
                 }
@@ -460,6 +591,7 @@ mod tests {
             memory::tests::host_answers,
             parity::{parity, Files},
             prepared::tests::misplace_edge,
+            prepared::Maintained,
             quiesce::{EngineWork, Verdict},
             record::tests::as_engine,
             settings::Requested,
@@ -520,9 +652,14 @@ mod tests {
 
     impl Prepared {
         fn new(name: &str) -> Self {
+            Self::of(name, cell(false, Vec::new()))
+        }
+
+        /// The base the cell's input names.
+        fn of(name: &str, cell: Cell) -> Self {
             let scratch = Scratch::new(name);
             let (store, proof) = (scratch.0.join("base"), scratch.0.join("proof"));
-            let run = asked(&cell(false, Vec::new()), &proof);
+            let run = asked(&cell, &proof);
             prepare(&store, &run, &proof, &mut || Duration::ZERO, &mut pause).unwrap();
             Prepared {
                 scratch,
@@ -545,7 +682,7 @@ mod tests {
     }
 
     fn check(store: &Path, run: &Run, ended: &mut dyn FnMut() -> Outcome<()>) -> Outcome<Record> {
-        let expected = expect_cell(&run.cell)?;
+        let expected = expect_cell(run)?;
         // As the process that runs is handed it.
         let expected = serde_json::from_str(&serde_json::to_string(&expected)?)?;
         check_run(store, run, &expected, ended)
@@ -578,7 +715,7 @@ mod tests {
             now += Duration::from_nanos(1);
             now
         };
-        let expected = expect_cell(&run.cell)?;
+        let expected = expect_cell(&run)?;
         measure_run(store, &run, &expected, &mut clock, &host_answers, ended)
     }
 
@@ -706,7 +843,7 @@ mod tests {
         assert_eq!(Record::read(&record.write().unwrap()).unwrap(), record);
 
         type Break = fn(&mut Record);
-        let breaks: [Break; 15] = [
+        let breaks: [Break; 16] = [
             |r| r.fixture_end = None,
             |r| r.base_proof = None,
             |r| r.restore = None,
@@ -730,6 +867,11 @@ mod tests {
                 });
                 let cell = r.cell["phases"][0].clone();
                 r.cell["phases"].as_array_mut().unwrap().push(cell);
+            },
+            // A gap on a read that no burst came before.
+            |r| {
+                let gap = r.phases[0].figures[READ_FIGURE].clone();
+                r.phases[0].figures.insert(GAP_FIGURE.into(), gap);
             },
             // Fewer than the table says, in the cell and in what was done.
             |r| {
@@ -792,6 +934,11 @@ mod tests {
             "fewer",
             &|run| run.cell.phases = vec![read("label-scan", 2)],
             "a measuring run reads as many as the table says",
+        );
+        refused(
+            "none",
+            &|run| run.cell.phases.clear(),
+            "a measuring run reads one cell of a compacted base",
         );
         refused(
             "two",
@@ -861,6 +1008,7 @@ mod tests {
         assert_eq!(with("edges", edges), "a proof of another base");
         let loaded = Proof {
             kind: Kind::Loaded,
+            maintained: Vec::new(),
             ..proof.clone()
         };
         assert_eq!(with("loaded", loaded), "a proof of another kind of base");
@@ -925,7 +1073,7 @@ mod tests {
     #[test]
     fn a_phase_list_a_fixture_run_cannot_hold_is_refused_before_any_store() {
         let planned = |phases: Vec<Phase>| {
-            let refused = plan(&fixture_input(), &phases).unwrap_err();
+            let refused = plan(&fixture_input(), &phases, None).unwrap_err();
             refused.to_string()
         };
         assert_eq!(
@@ -941,9 +1089,11 @@ mod tests {
             edges_per_commit: 10_000,
             end: 90,
         };
-        for writes in [apply, Phase::Maintain {}] {
-            assert_eq!(planned(vec![writes]), "a fixture run writes nothing yet");
-        }
+        assert_eq!(planned(vec![apply]), "a burst is written to the burst base");
+        assert_eq!(
+            planned(vec![Phase::Maintain {}]),
+            "a fixture run does not maintain"
+        );
         let lookup = Phase::Lookup {
             observation: super::super::lookup::Observation::PostBurst,
             seed: 1,
@@ -954,17 +1104,20 @@ mod tests {
         if let Phase::Read { observation, .. } = &mut after {
             *observation = Observation::PostBurst;
         }
-        assert_eq!(planned(vec![after]), "no burst is written yet");
+        assert_eq!(planned(vec![after]), "a burst is written to the burst base");
         assert!(plan(
             &fixture_input(),
-            &[Phase::Quiesce {}, read("first-read", 1)]
+            &[Phase::Quiesce {}, read("first-read", 1)],
+            None
         )
         .is_ok());
 
         let of = |change: fn(&mut FixtureInput)| {
             let mut input = fixture_input();
             change(&mut input);
-            plan(&input, &[read("out-1", 1)]).unwrap_err().to_string()
+            plan(&input, &[read("out-1", 1)], None)
+                .unwrap_err()
+                .to_string()
         };
         assert_eq!(
             of(|input| input.loaded = 89),
@@ -981,19 +1134,23 @@ mod tests {
             ..fixture_input()
         };
         assert_eq!(
-            plan(&input, &[read("out-1", 1)]).unwrap_err().to_string(),
+            plan(&input, &[read("out-1", 1)], None)
+                .unwrap_err()
+                .to_string(),
             "the compacted base is the complete one"
         );
 
         let warmed = cell(true, vec![read("first-read", 1)]);
         assert_eq!(
-            expect_cell(&warmed).unwrap_err().to_string(),
+            expect_cell(&asked(&warmed, Path::new("none")))
+                .unwrap_err()
+                .to_string(),
             "the first read after an open has no warmed form"
         );
         // And by the run, with expectations made of the unwarmed cell.
         let base = Prepared::new("run-warmed-first");
         let mut run = asked(&cell(false, vec![read("first-read", 1)]), &base.proof);
-        let expected = expect_cell(&run.cell).unwrap();
+        let expected = expect_cell(&run).unwrap();
         run.cell.warm = true;
         let ended = &mut || panic!("the run was not refused at its start");
         let said = check_run(&base.copy("copy"), &run, &expected, ended);
@@ -1004,7 +1161,9 @@ mod tests {
         let mut stream = cell(false, vec![read("out-1", 1)]);
         stream.input = Source::Stream(stream_input());
         assert_eq!(
-            expect_cell(&stream).unwrap_err().to_string(),
+            expect_cell(&asked(&stream, Path::new("none")))
+                .unwrap_err()
+                .to_string(),
             "a read is of a fixture"
         );
     }
@@ -1034,14 +1193,6 @@ mod tests {
             prepare_of(Source::Stream(stream_input())),
             "only a fixture has a prepared store"
         );
-        let burst = FixtureInput {
-            base: Order::Burst,
-            ..fixture_input()
-        };
-        assert_eq!(
-            prepare_of(Source::Fixture(burst)),
-            "only the complete base is prepared yet"
-        );
         assert!(!store.exists() && !proof.exists());
 
         // Nor is it loaded, checked or compared as a stream's store is.
@@ -1059,6 +1210,257 @@ mod tests {
         let said = parity(&asked(&cell, &proof), &files).unwrap_err();
         assert_eq!(said.to_string(), "a fixture run is not compared by rows");
         assert!(!store.exists());
+    }
+
+    fn burst_input() -> FixtureInput {
+        FixtureInput {
+            base: Order::Burst,
+            loaded: 63,
+            ..fixture_input()
+        }
+    }
+
+    fn burst(phases: Vec<Phase>) -> Cell {
+        Cell {
+            input: Source::Fixture(burst_input()),
+            ..cell(false, phases)
+        }
+    }
+
+    fn apply(write_path: WritePath, edges_per_commit: u64, end: u64) -> Phase {
+        Phase::Apply {
+            write_path,
+            edges_per_commit,
+            end,
+        }
+    }
+
+    fn after(cell: &str, count: u64) -> Phase {
+        Phase::Read {
+            cell: cell.into(),
+            observation: Observation::PostBurst,
+            seed: 7,
+            count,
+        }
+    }
+
+    #[test]
+    fn a_burst_is_written_to_a_copy_of_the_loaded_base_and_read_after() {
+        let base = Prepared::of("burst", burst(Vec::new()));
+        let proof = Proof::read(&base.proof).unwrap();
+        assert_eq!((proof.kind, proof.edges), (Kind::Loaded, 63));
+        assert!(proof.maintained.is_empty());
+        let phases = vec![
+            apply(WritePath::Ordinary, 8, 83),
+            apply(WritePath::Ingest, 10_000, 103),
+            after("out-1", 12),
+            after("label-scan", 1),
+            after("full-scan", 1),
+        ];
+        let mut run = asked(&burst(phases), &base.proof);
+        run.supplied.cap_lifted = true;
+        let record = check_ok(&base.copy("run"), &run);
+        let end = record.fixture_end.as_ref().unwrap();
+        assert_eq!((end.edges, end.commits), (103, proof.commits + 4));
+        assert_eq!(end.checked, Checked::Rows);
+        assert!(record.cap_lifted);
+        assert_eq!(Record::read(&record.write().unwrap()).unwrap(), record);
+
+        type Break = fn(&mut Record);
+        let breaks: [Break; 5] = [
+            |r| r.fixture_end.as_mut().unwrap().edges -= 1,
+            |r| r.fixture_end.as_mut().unwrap().commits -= 1,
+            |r| r.phases[0].details["commits"] = json!(1),
+            |r| r.base_proof.as_mut().unwrap().kind = Kind::Compacted,
+            |r| {
+                let proof = r.base_proof.as_mut().unwrap();
+                proof.maintained.push(Maintained::AlreadyAtFixedPoint);
+            },
+        ];
+        for (at, break_it) in breaks.iter().enumerate() {
+            let mut broken = record.clone();
+            break_it(&mut broken);
+            assert!(broken.check().is_err(), "{at}");
+        }
+        let mut stream = recorded(false, false);
+        stream.cap_lifted = true;
+        assert!(stream.check().is_err());
+        let mut lifted = asked_of(&cell(false, Vec::new()));
+        lifted.cell.input = Source::Stream(stream_input());
+        lifted.cell.phases.clear();
+        lifted.supplied.cap_lifted = true;
+        let expected = expect_cell(&lifted).unwrap();
+        let said = check_run(&base.copy("lifted"), &lifted, &expected, &mut || Ok(()));
+        assert_eq!(
+            said.unwrap_err().to_string(),
+            "only a fixture run has the memory cap lifted"
+        );
+        let mut warmed = record.clone();
+        warmed.cell["warm"] = json!(true);
+        warmed.warm_up = recorded(true, false).warm_up;
+        assert_eq!(warmed.check().unwrap_err(), WARMED_BURST);
+
+        // One edge of the burst gone before the reopen.
+        let store = base.copy("changed");
+        let said = check(&store, &run, &mut || {
+            let database = arm::open(&store, &run.cell.settings)?;
+            database.delete_edge(grax_core::EdgeId(102))?;
+            arm::close(database, arm::CLOSE_LIMIT)?;
+            Ok(())
+        });
+        assert_eq!(
+            said.unwrap_err().to_string(),
+            "the store does not hold what the proof says"
+        );
+
+        // A base whose next edge would not have the id the fixture gives it.
+        let store = base.copy("renumbered");
+        let database = arm::open(&store, &run.cell.settings).unwrap();
+        misplace_edge(&database, &burst_input().fixture().unwrap());
+        arm::close(database, arm::CLOSE_LIMIT).unwrap();
+        let at = base.scratch.0.join("renumbered.proof");
+        let proof = proof.remade(&store).unwrap();
+        fs::write(&at, serde_json::to_string(&proof).unwrap()).unwrap();
+        run.supplied.base_proof = Some(at.to_str().unwrap().into());
+        let copy = base.scratch.0.join("renumbered-copy");
+        restore(&store, &copy, &mut || Duration::ZERO).unwrap();
+        assert_eq!(refused(&copy, &run), "the store gave an edge another id");
+    }
+
+    #[test]
+    fn a_measuring_burst_is_ingest_and_its_reads_say_how_long_after_it_they_began() {
+        let base = Prepared::of("burst-measured", burst(Vec::new()));
+        let fixture = burst_input().fixture().unwrap();
+        let tabled = |name: &str| after(name, cell_named(&fixture, name).unwrap().count);
+        let written = apply(WritePath::Ingest, 10_000, 103);
+        let phases = vec![written, tabled("out-1"), tabled("label-scan")];
+        let mut run = asked(&burst(phases), &base.proof);
+        measuring(&mut run);
+        let record = measure(&base.copy("good"), &run, &mut || Ok(())).unwrap();
+        assert_eq!(
+            record.fixture_end.as_ref().unwrap().checked,
+            Checked::Counts
+        );
+        for phase in &record.phases[1..] {
+            assert!(phase.figures.contains_key(GAP_FIGURE));
+        }
+        assert_eq!(Record::read(&record.write().unwrap()).unwrap(), record);
+        let mut ungapped = record.clone();
+        ungapped.phases[2].figures.remove(GAP_FIGURE);
+        assert!(ungapped.check().is_err());
+        let mut ordinary = record.clone();
+        for of in [
+            &mut ordinary.phases[0].details,
+            &mut ordinary.cell["phases"][0],
+        ] {
+            of["write_path"] = json!("ordinary");
+        }
+        assert_eq!(ordinary.check().unwrap_err(), OTHER_BURST);
+
+        // A part of the burst, and the burst in two parts.
+        let to = |record: &mut Record, at: usize, end: u64| {
+            record.phases[at].details["end"] = json!(end);
+            record.cell["phases"][at]["end"] = json!(end);
+        };
+        let mut part = record.clone();
+        to(&mut part, 0, 93);
+        assert_eq!(part.check().unwrap_err(), WHOLE_BURST);
+        let mut split = record.clone();
+        let mut first = PhaseRecord::new("apply", &json!({}), Figures::new()).unwrap();
+        first.details = record.phases[0].details.clone();
+        split.phases.insert(0, first);
+        let asked = record.cell["phases"][0].clone();
+        split.cell["phases"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, asked);
+        to(&mut split, 0, 93);
+        assert_eq!(split.check().unwrap_err(), WHOLE_BURST);
+
+        let parts = |phases: Vec<Phase>| {
+            let mut run = run.clone();
+            run.cell.phases = phases;
+            run
+        };
+        for (name, run) in [
+            (
+                "part",
+                parts(vec![
+                    apply(WritePath::Ingest, 10_000, 93),
+                    tabled("label-scan"),
+                ]),
+            ),
+            (
+                "split",
+                parts(vec![
+                    apply(WritePath::Ingest, 10_000, 93),
+                    Phase::Quiesce {},
+                    apply(WritePath::Ingest, 10_000, 103),
+                    tabled("out-1"),
+                ]),
+            ),
+            ("none", parts(Vec::new())),
+        ] {
+            let ended = &mut || panic!("{name}: the run was not refused at its start");
+            let said = measure(&base.copy(name), &run, ended).unwrap_err();
+            assert_eq!(said.to_string(), WHOLE_BURST, "{name}");
+        }
+
+        for (name, other) in [
+            ("ordinary", apply(WritePath::Ordinary, 10_000, 103)),
+            ("small", apply(WritePath::Ingest, 8, 103)),
+        ] {
+            let mut run = run.clone();
+            run.cell.phases[0] = other;
+            let ended = &mut || panic!("{name}: the run was not refused at its start");
+            let said = measure(&base.copy(name), &run, ended).unwrap_err();
+            assert_eq!(said.to_string(), OTHER_BURST);
+        }
+    }
+
+    #[test]
+    fn a_burst_that_the_base_or_the_fixture_cannot_take_is_refused() {
+        let input = burst_input();
+        let planned = |phases: &[Phase], commits| {
+            let refused = plan(&input, phases, commits).unwrap_err();
+            refused.to_string()
+        };
+        let written = |per, end| apply(WritePath::Ingest, per, end);
+        for phases in [
+            vec![written(10_000, 104)],
+            vec![written(10_000, 62)],
+            vec![written(0, 103)],
+            vec![written(8, 83), written(8, 82)],
+        ] {
+            assert_eq!(
+                planned(&phases, Some(1)),
+                "not a burst of this fixture",
+                "{phases:?}"
+            );
+        }
+        assert_eq!(
+            planned(&[written(8, 83)], None),
+            "a burst is expected from its base's proof"
+        );
+        assert_eq!(
+            planned(&[after("out-1", 1)], Some(1)),
+            "no burst to read after"
+        );
+        assert_eq!(
+            planned(&[written(8, 63), after("out-1", 1)], Some(1)),
+            "no burst to read after"
+        );
+        assert_eq!(
+            planned(&[read("out-1", 1)], Some(1)),
+            "the compacted base is the complete one"
+        );
+        // The planted nodes have their degrees only once the whole burst is written.
+        let early = planned(&[written(8, 83), after("out-1", 1)], Some(1));
+        assert!(early.contains("edges here"), "{early}");
+        let mut warmed = burst(vec![written(8, 83), after("label-scan", 1)]);
+        warmed.warm = true;
+        let said = expect_cell(&asked(&warmed, Path::new("none"))).unwrap_err();
+        assert_eq!(said.to_string(), WARMED_BURST);
     }
 
     #[test]

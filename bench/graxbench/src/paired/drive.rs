@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     disk, engine_log, engine_records,
     fixture_run::{self, Admitted, FixtureInput},
+    fixture_store,
     gate::{Mode, Run},
     identity::Host,
     latency::Histogram,
@@ -173,6 +174,9 @@ pub struct Expected {
     answers: Vec<Answers>,
     /// One per read phase.
     reads: Vec<Planned>,
+    /// The grouping of each burst of a fixture run.
+    #[serde(default)]
+    bursts: Vec<u64>,
 }
 
 impl Expected {
@@ -182,7 +186,7 @@ impl Expected {
 }
 
 /// Adds one commit to a grouping digest: its number, the first edge it created and how many.
-fn grouped(digest: u64, commit: u64, first: u64, count: u64) -> u64 {
+pub(super) fn grouped(digest: u64, commit: u64, first: u64, count: u64) -> u64 {
     [commit, first, count]
         .into_iter()
         .fold(digest, |digest, word| {
@@ -192,17 +196,28 @@ fn grouped(digest: u64, commit: u64, first: u64, count: u64) -> u64 {
 
 /// Opens no store.
 pub fn expect(source: &Source, phases: &[Phase]) -> Outcome<Expected> {
+    expect_from(source, phases, None)
+}
+
+/// With the commit number of a fixture's base, which a burst's commits are counted from.
+pub(super) fn expect_from(
+    source: &Source,
+    phases: &[Phase],
+    base_commits: Option<u64>,
+) -> Outcome<Expected> {
     let input = match source {
         Source::Stream(input) => input,
         Source::Fixture(input) => {
+            let (reads, bursts) = fixture_run::plan(input, phases, base_commits)?;
             return Ok(Expected {
                 input: source.clone(),
                 phases: phases.to_vec(),
                 base: None,
                 after: Vec::new(),
                 answers: Vec::new(),
-                reads: fixture_run::plan(input, phases)?,
-            })
+                reads,
+                bursts,
+            });
         }
     };
     let stream = input.stream()?;
@@ -259,6 +274,7 @@ pub fn expect(source: &Source, phases: &[Phase]) -> Outcome<Expected> {
         after,
         answers,
         reads: Vec::new(),
+        bursts: Vec::new(),
     })
 }
 
@@ -297,19 +313,9 @@ fn properties(edge: &Edge) -> Outcome<PropMap> {
         .collect()
 }
 
-/// Creates the edges of `ids` in one commit and returns its sequence number, the id of the first
-/// edge the store created and how many it created. With a clock, the commit's time goes into the
-/// histogram: from before the write transaction begins to the return of its commit, the edges
-/// prepared before it. The engines do their work at different points within that.
-fn commit(
-    database: &Database,
-    stream: &Stream,
-    ids: Range<u64>,
-    write_path: WritePath,
-    mut timed: Option<(&mut dyn FnMut() -> Duration, &mut Histogram)>,
-) -> Outcome<Committed> {
-    let edges = ids
-        .filter_map(|id| stream.edge(id))
+/// The edges of `ids` of the stream, as they are handed to the store.
+fn rows(stream: &Stream, ids: Range<u64>) -> Outcome<Vec<(NodeId, NodeId, RelTypeId, PropMap)>> {
+    ids.filter_map(|id| stream.edge(id))
         .map(|edge| {
             Ok((
                 NodeId(edge.src),
@@ -318,7 +324,19 @@ fn commit(
                 properties(&edge)?,
             ))
         })
-        .collect::<Outcome<Vec<_>>>()?;
+        .collect()
+}
+
+/// Creates the edges of `ids` in one commit and returns its sequence number, the id of the first
+/// edge the store created and how many it created. With a clock, the commit's time goes into the
+/// histogram: from before the write transaction begins to the return of its commit, the edges
+/// prepared before it. The engines do their work at different points within that.
+fn commit(
+    database: &Database,
+    edges: Vec<(NodeId, NodeId, RelTypeId, PropMap)>,
+    write_path: WritePath,
+    mut timed: Option<(&mut dyn FnMut() -> Duration, &mut Histogram)>,
+) -> Outcome<Committed> {
     let count = edges.len() as u64;
     let start = timed.as_mut().map(|(clock, _)| clock());
     let write = database.begin_write()?;
@@ -429,7 +447,7 @@ fn clocks(
 }
 
 /// The parts of `range` in runs of `size`.
-fn runs(range: Range<u64>, size: u64) -> impl Iterator<Item = Range<u64>> {
+pub(super) fn runs(range: Range<u64>, size: u64) -> impl Iterator<Item = Range<u64>> {
     let end = range.end;
     std::iter::successors(Some(range.start), move |from| from.checked_add(size))
         .take_while(move |from| *from < end)
@@ -459,7 +477,7 @@ fn fill(path: &Path, settings: &Requested, input: &Input) -> Outcome<Database> {
         write.commit()?;
     }
     for ids in runs(0..input.loaded, input.edges_per_commit) {
-        commit(&database, &stream, ids, WritePath::Ordinary, None)?;
+        commit(&database, rows(&stream, ids)?, WritePath::Ordinary, None)?;
     }
     Ok(database)
 }
@@ -608,6 +626,43 @@ enum Held {
     Fixture(Box<Admitted>),
 }
 
+impl Held {
+    /// How many edges the order that is written to has.
+    fn edges(&self) -> u64 {
+        match self {
+            Held::Stream(stream) => stream.edges(),
+            Held::Fixture(admitted) => admitted.fixture.edges(admitted.input.base),
+        }
+    }
+
+    fn rows(&self, ids: Range<u64>) -> Outcome<Vec<(NodeId, NodeId, RelTypeId, PropMap)>> {
+        match self {
+            Held::Stream(stream) => rows(stream, ids),
+            Held::Fixture(admitted) => {
+                fixture_store::rows(&admitted.fixture, admitted.input.base, ids)
+            }
+        }
+    }
+}
+
+/// The time since the last commit returned, for a read right after a write. No commit is timed
+/// when checking, so there is none to take.
+fn gap_since(
+    written: Option<(Duration, Duration)>,
+    after_write: bool,
+    clock: &mut dyn FnMut() -> Duration,
+) -> Outcome<Option<Duration>> {
+    match written {
+        Some((_, last)) if after_write => Ok(Some(since(last, clock())?)),
+        _ => Ok(None),
+    }
+}
+
+fn nanos(span: Duration) -> Figure {
+    let read = u64::try_from(span.as_nanos());
+    Figure::from(read.map_err(|_| "longer than 64 bits of nanoseconds".to_owned()))
+}
+
 /// Runs the run's phases on a freshly opened base store, checks what a reopen then finds and
 /// returns the record, which is refused when a required part of it is missing.
 pub fn drive(
@@ -659,6 +714,9 @@ pub fn drive(
         }
     };
     let held = match &cell.input {
+        Source::Stream(_) if run.supplied.cap_lifted => {
+            return Err("only a fixture run has the memory cap lifted".into())
+        }
         Source::Stream(input) => Held::Stream(input.stream()?),
         Source::Fixture(input) => {
             let admitted = fixture_run::admit(path, run, input, mode)?;
@@ -737,11 +795,8 @@ pub fn drive(
                 edges_per_commit,
                 end,
             } => {
-                let Held::Stream(stream) = &held else {
-                    return Err("a fixture run writes nothing yet".into());
-                };
-                if edges_per_commit == 0 || end < from || end > stream.edges() {
-                    return Err("not a phase of this stream".into());
+                if edges_per_commit == 0 || end < from || end > held.edges() {
+                    return Err("not a phase of this input".into());
                 }
                 quiesce::step("apply");
                 let mut grouping = 0;
@@ -757,11 +812,18 @@ pub fn drive(
                         }
                         None => None,
                     };
-                    let made = commit(&database, stream, ids, write_path, timed)?;
+                    let first = ids.start;
+                    let made = commit(&database, held.rows(ids)?, write_path, timed)?;
+                    if made.first != first {
+                        return Err("the store gave an edge another id".into());
+                    }
                     if let Some((start, end)) = made.span {
                         written = Some((written.map_or(start, |span| span.0), end));
                     }
-                    commits = made.sequence - DRIVER_COMMITS;
+                    commits = match &held {
+                        Held::Stream(_) => made.sequence - DRIVER_COMMITS,
+                        Held::Fixture(_) => made.sequence,
+                    };
                     grouping = grouped(grouping, commits, made.first, made.count);
                 }
                 groupings.push(grouping);
@@ -832,13 +894,11 @@ pub fn drive(
                     phases.push(PhaseRecord::new("lookup", &skipped, Figures::new())?);
                     continue;
                 }
-                // No commit is timed when checking, so there is no gap to take.
-                let gap = match written {
-                    Some((_, last)) if observation == Observation::PostBurst => {
-                        Some(since(last, (sources.clock)())?)
-                    }
-                    _ => None,
-                };
+                let gap = gap_since(
+                    written,
+                    observation == Observation::PostBurst,
+                    &mut *sources.clock,
+                )?;
                 let clock: Option<&mut dyn FnMut() -> Duration> = match mode {
                     Mode::Check => None,
                     Mode::Measure(_) => Some(&mut *sources.clock),
@@ -865,25 +925,27 @@ pub fn drive(
                 };
                 let figures = [(LOOKUP_FIGURE, p99), (GAP_FIGURE, gap)]
                     .into_iter()
-                    .filter_map(|(name, span)| {
-                        let read = u64::try_from(span?.as_nanos())
-                            .map_err(|_| "longer than 64 bits of nanoseconds".to_owned());
-                        Some((name.to_owned(), Figure::from(read)))
-                    })
+                    .filter_map(|(name, span)| Some((name.to_owned(), nanos(span?))))
                     .collect();
                 phases.push(PhaseRecord::new("lookup", &taken, figures)?);
             }
-            Phase::Read { .. } => {
+            Phase::Read { observation, .. } => {
                 quiesce::step("read");
                 let Held::Fixture(admitted) = &held else {
                     return Err("a read is of a fixture".into());
                 };
                 let planned = reads.next().ok_or("a read with no expected answers")?;
+                let burst = observation == read_phase::Observation::PostBurst;
+                let gap = gap_since(written, burst, &mut *sources.clock)?;
                 let clock: Option<&mut dyn FnMut() -> Duration> = match mode {
                     Mode::Check => None,
                     Mode::Measure(_) => Some(&mut *sources.clock),
                 };
-                phases.push(admitted.read(&database, phase, planned, cell.warm, clock)?);
+                let mut record = admitted.read(&database, phase, planned, cell.warm, clock)?;
+                if let Some(gap) = gap {
+                    record.figures.insert(GAP_FIGURE.into(), nanos(gap));
+                }
+                phases.push(record);
             }
         }
     }
@@ -956,12 +1018,13 @@ pub fn drive(
             last.check(found)?;
             (Some(found), None)
         }
-        Held::Fixture(admitted) => (None, Some(admitted.end(&database, run_mode)?)),
+        Held::Fixture(admitted) => {
+            let found = admitted.end(&database, run_mode, from, commits)?;
+            (None, Some(found))
+        }
     };
-    if !groupings
-        .iter()
-        .eq(expected.after.iter().map(|point| &point.grouping))
-    {
+    let grouped = expected.after.iter().map(|point| &point.grouping);
+    if !groupings.iter().eq(grouped.chain(&expected.bursts)) {
         return Err("the commits were not grouped as expected".into());
     }
     let record = Record {
@@ -1001,6 +1064,7 @@ pub fn drive(
             Held::Stream(_) => None,
             Held::Fixture(_) => run.supplied.restore,
         },
+        cap_lifted: run.supplied.cap_lifted,
         figures,
         commit_interval: (run_mode == RunMode::Measure).then(|| COMMIT_INTERVAL.into()),
         end_memory_at: (run_mode == RunMode::Measure).then(|| END_MEMORY_AT.into()),

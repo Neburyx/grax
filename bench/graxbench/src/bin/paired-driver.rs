@@ -9,7 +9,7 @@
 //! - `paired-driver expect <run.json>` prints what the store must hold, and opens none.
 //! - `paired-driver verify <store> <run.json> <expected.json>` checks a base store row by row.
 //! - `paired-driver prepare <new-store> <run.json> <proof.json>` makes the prepared store that a
-//!   fixture run reads copies of, and its proof.
+//!   fixture run reads or writes copies of, and its proof.
 //! - `paired-driver restore <prepared> <copy>` copies it and prints the bytes and the time.
 //! - `paired-driver check <store> <run.json> <expected.json>` or
 //!   `paired-driver measure <store> <run.json> <expected.json> <go-ahead.json> [<filter-proofs.json>]`
@@ -59,7 +59,7 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     match (command.to_str(), rest) {
         (Some("expect"), []) => {
             let run: paired::Run = read_json(first)?;
-            let expected = paired::expect_cell(&run.cell)?;
+            let expected = paired::expect_cell(&run)?;
             print(&(serde_json::to_string(&expected)? + "\n"))
         }
         (Some("pair"), [second]) => Ok(paired::pair(

@@ -77,6 +77,8 @@ pub enum Action {
     Coverage,
     FeaturePolicy,
     WireContract,
+    /// The release server holds none of the listed seam texts.
+    ProductionBinary,
     /// The committed wire corpus has no tracked, untracked or ignored change.
     WireCorpusClean,
 }
@@ -131,6 +133,10 @@ pub fn stages(release: bool) -> Vec<Stage> {
         Stage {
             name: "wire-corpus-clean",
             action: Action::WireCorpusClean,
+        },
+        Stage {
+            name: "production-binary",
+            action: Action::ProductionBinary,
         },
         // The compile-fail test builds its own dependency graph, including the storage engine,
         // under its own flags. Run on a cold build folder inside the workspace leg, that build
@@ -273,7 +279,7 @@ fn command(program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
     command
 }
 
-fn cargo() -> Command {
+pub(crate) fn cargo() -> Command {
     let mut cargo = command(
         std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
         &workspace_root(),
@@ -540,6 +546,7 @@ impl Runner for SystemRunner {
             },
             Action::FeaturePolicy => crate::feature_policy::run(),
             Action::WireContract => crate::wire_contract::run(),
+            Action::ProductionBinary => crate::production_binary::run(),
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
             Action::Runtime(leg) => runtime_leg(*leg),
             Action::Doctests => reported(doctests()),
@@ -668,6 +675,7 @@ mod tests {
                 "feature-policy",
                 "wire-contract",
                 "wire-corpus-clean",
+                "production-binary",
                 "trybuild-warm",
                 "runtime-workspace",
                 "runtime-bench",

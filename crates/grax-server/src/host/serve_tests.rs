@@ -237,6 +237,7 @@ fn the_wait_says_so_at_intervals_and_closes_once_the_work_is_done() {
             required: None,
             engine: "rocksdb",
             health: None,
+            watchdog: super::watchdog::Watchdog::default(),
         };
         let (status, waited) = serve::run(1, Duration::from_secs(10), async {
             let report = shutdown_hosted(service, None, None)

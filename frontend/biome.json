@@ -22,7 +22,7 @@
   },
   "overrides": [
     {
-      "includes": ["packages/wire/**", "test-page/**"],
+      "includes": ["packages/**", "!packages/client/**", "apps/**", "test-page/**"],
       "linter": {
         "rules": {
           "style": {

@@ -102,9 +102,11 @@ the run, or the signal thread panicked, a failure of the
 start or of serving having been said before it; and last `event=exit`, with the exit class, `result`
 for the shutdown itself and `release` for the database. A run that started no service gets no
 `event=exit`. These lines can be lost when a log did not close in time or how it closed is not
-known. A standard error that is blocked otherwise holds the exit. If the thread that reads the
-signals panics, the server shuts down as for a stop and exits with `6`, writing `event=failed ...
-detail=signals`. That stop waits for the panic's own line, so a blocked standard error delays it
+known. A standard error that is blocked otherwise holds the exit until the limit described below
+ends the process. If the thread that reads the signals panics, the server shuts down as for a stop
+and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure, such as a
+listener that panicked, the class is already decided and no `detail=signals` line is added. That
+stop waits for the panic's own line, so a blocked standard error delays it
 too. A database that cannot be opened or created exits with `3`, or with `4` when the refusal is a
 resource limit or the memory settings. The line of a refusal names what was detected where that is
 known: the engine, the layout finding, and in `detected_schema` the schema number the store holds. A
@@ -158,6 +160,16 @@ gave up on a stuck disk operation returns with the database still held: dropping
 returned, or an ordinary process exit, can then wait without limit, which the binary avoids as
 described above. While a call into the storage engine has not returned at all, neither the exit
 number nor a limit on how long the exit takes is guaranteed.
+
+The server does not wait for ever to end. Once the database close has returned or will not
+run, or where no database was opened, and no accepted write or late close is left, it has
+`shutdown.runtime_teardown_ms` and 5 seconds more to finish. If something still blocks, such as a
+standard error that nothing reads, the process is ended at once: nothing more is written, and the
+exit number is that of the failure already decided, or `7`. Such an end cannot be told from an
+ordinary `7`. Before that point nothing is ended by force. An output that blocks while a line of the
+start, a failure said ahead of the shutdown or a notice of a wait is written still holds the server,
+and so does a close that never returns. A second signal does nothing then, and only `kill -9` ends
+it, which loses no acknowledged commit.
 
 ## Constructing a service
 
@@ -219,6 +231,12 @@ convenience `router` wrapper) build the complete route surface:
 | `DELETE` | `/indexes` | Drop an index (committing) |
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
+
+A request with a method other than `GET` or `HEAD` needs exactly one `Content-Type`, of media type
+`application/json` (parameters such as `charset` are allowed), else the answer is `415` with code
+`INVALID_ARGUMENT` and the body is not read. Every answer to a request that could be parsed
+carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
+`Cross-Origin-Resource-Policy: same-origin`, and no CORS header.
 
 `serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — these
 functions start no runtime. `HttpConfig` controls binding:

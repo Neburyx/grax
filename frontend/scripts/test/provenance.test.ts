@@ -5,11 +5,12 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  existsSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { build } from 'vite';
+import { build, createServer } from 'vite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { licenceProblems } from '../policy.ts';
 import {
@@ -85,6 +86,8 @@ console.log(inlined, common(), await import('./later.js'));`,
   write('test-page/later.js', "import './later.css'; export const later = 1;");
   write('test-page/later.css', 'u { color: red }');
   const { main, worker } = provenance(folder);
+  // As a run of the build stage leaves it.
+  write('out/build-id', 'before');
   await build({
     configFile: false,
     logLevel: 'silent',
@@ -106,6 +109,27 @@ afterAll(() => {
   if (folder) rmSync(folder, { recursive: true, force: true });
 });
 
+it('takes the build id away when a build begins, and only then', async () => {
+  expect(existsSync(join(folder, 'out/build-id'))).toBe(false);
+  write('out/build-id', 'written');
+  const server = await createServer({
+    configFile: false,
+    logLevel: 'silent',
+    root: join(folder, 'test-page'),
+    cacheDir: join(folder, '.vite'),
+    optimizeDeps: { noDiscovery: true },
+    plugins: [provenance(folder).main],
+    build: { outDir: join(folder, 'out/dist') },
+    server: { port: 0 },
+  });
+  try {
+    await server.listen();
+  } finally {
+    await server.close();
+  }
+  expect(existsSync(join(folder, 'out/build-id'))).toBe(true);
+});
+
 describe('a real build', () => {
   const names = () => shippedPackages(folder, record.modules).packages.map(({ name }) => name);
 
@@ -124,6 +148,7 @@ describe('a real build', () => {
     const files = emitted.filter((path) => path !== 'assets');
     expect(files.filter((path) => path.endsWith('.css')).length).toBeGreaterThan(1);
     expect(recordProblems(folder, record, files)).toEqual([]);
+    expect(record.emitted).toEqual(files.toSorted());
     expect(record.files.filter((path) => path.includes('worker'))).toHaveLength(1);
     expect(record.modules).toContain(`${store}/weak@1.0.0/node_modules/weak/a b.css`);
   });
@@ -149,8 +174,53 @@ describe('the record', () => {
     'packages/wire/test/corpus.ts',
     'vite.config.ts',
     '../crates/a.js',
+    'apps/x/test/a.ts',
+    'apps/x/vite.config.ts',
+    'apps/x/other.ts',
+    'apps/x/index.html.ts',
+    'apps/index.html',
   ])('refuses %s', (module) => {
     expect(shippedPackages(folder, [module]).refused).toHaveLength(1);
+  });
+
+  it('holds an application to its sources and what it declares', () => {
+    const manifest = (path: string, name: string, dependencies: Record<string, string>) =>
+      write(`${path}/package.json`, JSON.stringify({ name, dependencies }));
+    manifest('apps/x', 'x', { a: 'workspace:*', esm: '1.0.0' });
+    manifest('packages/a', 'a', { common: '1.0.0' });
+    manifest('packages/b', 'b', {});
+    const lock = readFileSync(join(folder, 'pnpm-lock.yaml'), 'utf8');
+    write(
+      'pnpm-lock.yaml',
+      `${lock}\n  common@1.0.0:\n    dependencies:\n      weak: 1.0.0\n\n  esm@1.0.0: {}\n\n  weak@1.0.0: {}\n`,
+    );
+    const taken = [
+      'apps/x/index.html',
+      'apps/x/src/deep/a.css',
+      'packages/a/src/index.ts',
+      'node_modules/esm/index.js',
+      'node_modules/weak/more.css',
+      'virtual:vite/preload.js',
+    ];
+    const refused = [
+      'test-page/plain.ts',
+      'packages/b/src/index.ts',
+      'node_modules/threaded/index.js',
+    ];
+    expect(shippedPackages(folder, taken, 'apps/x').refused).toEqual([]);
+    expect(shippedPackages(folder, refused, 'apps/x').refused).toHaveLength(3);
+    // One version resolved twice: neither is known to be the one that ships.
+    const esm = 'esm@1.0.0(weak@1.0.0): {}\n\n  esm@1.0.0(weak@2.0.0): {}';
+    write(
+      'pnpm-lock.yaml',
+      readFileSync(join(folder, 'pnpm-lock.yaml'), 'utf8').replace('esm@1.0.0: {}', esm),
+    );
+    expect(shippedPackages(folder, ['node_modules/esm/index.js'], 'apps/x').refused).toEqual([
+      'two peer resolutions in the lock: esm@1.0.0',
+    ]);
+    // The test page is not an application's.
+    expect(shippedPackages(folder, ['apps/x/src/main.tsx']).refused).toHaveLength(1);
+    write('pnpm-lock.yaml', lock);
   });
 
   it('refuses a package that only sits in a node_modules folder, or is not locked', () => {

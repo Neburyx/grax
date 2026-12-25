@@ -165,6 +165,10 @@ pub(super) fn serve(
         }
         // The stop is decided. What panics from here on is the shutdown's own.
         panicked = reported_panics() != panics_before;
+        // Told now: the watchdog can start its limit before the run has its class.
+        if panicked && matches!(failed, None | Some(ExitClass::ShutdownStepFailed)) {
+            diagnostics.watchdog.class(ExitClass::TaskPanicked);
+        }
         #[cfg(test)]
         if let Some(probe) = probes.stopping.take() {
             probe();
@@ -414,6 +418,8 @@ async fn stop(
     } else {
         None
     };
+    // The close has returned or will not run, and no durable work or late close is left.
+    diagnostics.watchdog.arm();
     Some((report, late))
 }
 
@@ -454,6 +460,10 @@ impl Stopped {
             log: logs.is_some_and(|logs| logs.host == LogOutcome::Panicked),
             threads: panicked,
         };
+        // Told before the shutdown's lines, which may block.
+        if panics.replaces(failed.unwrap_or(ExitClass::Clean)) {
+            diagnostics.watchdog.class(ExitClass::TaskPanicked);
+        }
         // The shutdown stopped before the step that closes the database.
         let not_run = late.is_none()
             && report

@@ -28,7 +28,7 @@ pub use rocks_impl::{
 };
 #[cfg(test)]
 pub(crate) use rocks_impl::{
-    damage_nodes_tables_for_test, deleted_entries_skipped, plant_rows_for_test,
+    damage_nodes_tables_for_test, deleted_entries_skipped, plant_rows_for_test, remove_row_for_test,
 };
 #[cfg(any(test, feature = "fault-injection"))]
 pub(crate) use rocks_impl::{

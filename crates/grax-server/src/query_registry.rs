@@ -124,10 +124,17 @@ impl QueryRegistration {
         QueryRegistry { inner }.retire_identity(&self.lease.handle, self.lease.generation)
     }
 
-    /// Record that this query runs on a path that cannot write. Without this call it is assumed
-    /// that it could, and its handle is kept longer when the retained tier is full.
-    pub(crate) fn mark_read_only(&self) {
-        self.lease.terminal.mark_read_only();
+    /// Record that this query's job is about to be offered to the writer queue, so from here on it
+    /// may have written and its handle is kept longer when the retained tier is full. Without this
+    /// call it is known not to have written. Call it before the job can start, never after.
+    pub(crate) fn mark_may_have_written(&self) {
+        self.lease.terminal.set_may_have_written(true);
+    }
+
+    /// Take the mark back. Only for a job the writer queue refused and handed back, which can
+    /// never run.
+    pub(crate) fn mark_job_refused(&self) {
+        self.lease.terminal.set_may_have_written(false);
     }
 
     /// Claim this query's one terminal. See [`QueryTerminalAuthority`] for the claim-before-signal
@@ -328,8 +335,9 @@ struct QueryTerminalState {
     /// `AdmissionClosed`-class registration failure (pre-registration) both surface through the same
     /// outer `ServerQueryError::Write` wrapper.
     admitted: bool,
-    /// Set once the query is known to run on a path that cannot write.
-    read_only: bool,
+    /// Set just before the query's job is offered to the writer queue, and kept unless the queue
+    /// refuses it.
+    may_have_written: bool,
     /// The query's already-computed deadline policy, snapshotted at the same admission instant as
     /// `admitted` (S3a-c Story 15's first production reader of `NormalizedQueryDeadline`).
     effective_deadline: Option<NormalizedQueryDeadline>,
@@ -342,7 +350,7 @@ impl QueryTerminalAuthority {
                 winner: None,
                 control_closed: false,
                 admitted: false,
-                read_only: false,
+                may_have_written: false,
                 effective_deadline: None,
             })),
             cause_claimed: Arc::new(Notify::new()),
@@ -419,19 +427,18 @@ impl QueryTerminalAuthority {
         state.effective_deadline = effective_deadline;
     }
 
-    fn mark_read_only(&self) {
+    fn set_may_have_written(&self, value: bool) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .read_only = true;
+            .may_have_written = value;
     }
 
-    fn may_write(&self) -> bool {
-        !self
-            .state
+    fn may_have_written(&self) -> bool {
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .read_only
+            .may_have_written
     }
 
     fn was_admitted(&self) -> bool {
@@ -516,9 +523,10 @@ struct RegistryState {
     /// lock) so `ensure_capacity` is `O(1)` rather than an `O(n)` scan-and-count on every registration.
     active_count: usize,
     retained_count: usize,
-    /// `(may_write, retire_seq) -> handle`. The smallest key is the next eviction candidate under
-    /// retained-capacity pressure: every query that could not have written (`false`) sorts before
-    /// every one that could, oldest first within each. `O(log n)` peek and remove, never a scan.
+    /// `(may_have_written, retire_seq) -> handle`. The smallest key is the next eviction candidate
+    /// under retained-capacity pressure: every query that could not have written (`false`) sorts
+    /// before every one that could, oldest first within each. `O(log n)` peek and remove, never a
+    /// scan.
     capacity_order: BTreeMap<(bool, u64), WireQueryHandle>,
     /// `(evict_at, retire_seq) -> handle` for entries with a real TTL (`evict_at: Some`) — ordered by
     /// actual deadline, NOT by retirement order, so a test/administrative early-expiry that jumps one
@@ -692,14 +700,14 @@ impl QueryRegistry {
     fn retire_identity(&self, handle: &WireQueryHandle, generation: u64) -> RetireQueryResult {
         let mut state = self.lock_state();
         let now = self.inner.clock.now();
-        let may_write = {
+        let may_have_written = {
             let Some(entry) = state.entries.get(handle) else {
                 return RetireQueryResult::Stale;
             };
             if entry.generation != generation || !matches!(entry.state, EntryState::Active { .. }) {
                 return RetireQueryResult::Stale;
             }
-            entry.terminal.may_write()
+            entry.terminal.may_have_written()
         };
         let evict_at = now.checked_add(self.inner.retention);
         let retire_seq = state.next_retire_seq;
@@ -716,7 +724,7 @@ impl QueryRegistry {
         state.retained_count += 1;
         state
             .capacity_order
-            .insert((may_write, retire_seq), handle.clone());
+            .insert((may_have_written, retire_seq), handle.clone());
         if let Some(deadline) = evict_at {
             state
                 .ttl_order
@@ -1923,8 +1931,8 @@ mod tests {
                     CancellationToken::new(),
                 )
                 .unwrap();
-            if read_only {
-                registration.mark_read_only();
+            if !read_only {
+                registration.mark_may_have_written();
             }
             assert_eq!(registry.retire(&registration), RetireQueryResult::Retired);
         };
@@ -1979,11 +1987,11 @@ mod tests {
             )
         };
         let write = register(1).unwrap();
+        write.mark_may_have_written();
         assert_eq!(registry.retire(&write), RetireQueryResult::Retired);
 
         clock.advance(Duration::from_secs(359));
         let read = register(2).unwrap();
-        read.mark_read_only();
         clock.advance(Duration::from_secs(2));
         assert_eq!(registry.retire(&read), RetireQueryResult::Retired);
 

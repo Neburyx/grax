@@ -92,9 +92,6 @@ export function Params() {
     <>
       <button
         type="button"
-        // The name stays as it is; the number says that there are some, also while they are shut.
-        aria-label="Parameters"
-        aria-describedby={rows.length > 0 ? 'params-count' : undefined}
         aria-expanded={open}
         aria-controls={open ? 'params' : undefined}
         // Neither the second click of a pair nor a held key shuts what was just opened.
@@ -105,13 +102,9 @@ export function Params() {
           if (event.repeat && event.key === 'Enter') event.preventDefault();
         }}
       >
+        {/* The number says that there are some, also while they are shut. */}
         Parameters{rows.length > 0 && ` ${rows.length}`}
       </button>
-      {rows.length > 0 && (
-        <span id="params-count" hidden>
-          {rows.length === 1 ? '1 parameter' : `${rows.length} parameters`}
-        </span>
-      )}
       {open && (
         <section id="params" className="params" aria-label="Statement parameters">
           {rows.length > 0 && (

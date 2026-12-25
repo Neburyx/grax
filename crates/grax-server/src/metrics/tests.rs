@@ -186,7 +186,7 @@ fn a_fresh_registry_gives_no_value_and_says_every_series_is_not_sampled() {
         .iter()
         .map(|sample| sample.labels["signal"].as_str())
         .collect();
-    let mut wanted = vec![
+    let wanted = vec![
         "compaction_work_memory",
         "read_reservation_bytes",
         "pinned_bytes_outside_shared_cache",
@@ -194,10 +194,8 @@ fn a_fresh_registry_gives_no_value_and_says_every_series_is_not_sampled() {
         "exact_engine_memory_peak",
         "replayed_log_volume",
         "recovery_flush_count",
+        "process_resident_memory",
     ];
-    if !cfg!(target_os = "linux") {
-        wanted.push("process_resident_memory");
-    }
     assert_eq!(gaps, wanted);
 }
 

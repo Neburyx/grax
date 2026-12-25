@@ -39,13 +39,13 @@ use grax_storage::{
 };
 use grax_topology::{StoreProductTopology, Topology};
 use grax_traverse::{
-    map_write_error, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn, ApplySeek,
-    ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec, Delete,
-    Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IntoTarget,
+    map_write_error, AfterWrites, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn,
+    ApplySeek, ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec,
+    Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IntoTarget,
     LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId, Operator,
     Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec, ResultRow,
     ScopeMark, SetItemSpec, SetProp, SingleRow, Skip, Sort, SortColumn, Timed, TraverseError,
-    UnwindSource, VarLengthExpand, VarTarget,
+    UnwindSource, VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{Expr, ExprKind};
@@ -2043,6 +2043,7 @@ where
         next_slot: base_slots,
         rel_count: 0,
         incoming: None,
+        writes: Vec::new(),
         cur_scope: &EMPTY_SCOPE,
         next_scope: None,
         terminal: false,
@@ -2061,7 +2062,10 @@ where
         cx.terminal = i + 1 == n;
         prev = Some(cx.compile_plan(seg)?);
     }
-    let root = prev.expect("a query has at least one segment");
+    let mut root = prev.expect("a query has at least one segment");
+    if !cx.writes.is_empty() {
+        root = Box::new(AfterWrites::new(std::mem::take(&mut cx.writes), root));
+    }
 
     let total_slots = cx.next_slot;
     let max_path_edges = cx.caps.max_path_len.saturating_add(cx.rel_count);
@@ -2704,6 +2708,8 @@ where
     rel_count: usize,
     /// The previous segment's output stream, plugged into this segment's pattern base (`Unit` leaf).
     incoming: Option<BoxedOp<'t, P>>,
+    /// Every write clause compiled so far, in clause order. See [`Compiler::write_clause`].
+    writes: Vec<WriteClause<'t, P>>,
     cur_scope: &'t BTreeMap<String, Slot>,
     next_scope: Option<&'t BTreeMap<String, Slot>>,
     terminal: bool,
@@ -2848,24 +2854,47 @@ where
                 let already_frozen =
                     matches!(&**input, PhysicalPlan::Scan(PhysicalOp::ApplySeek { .. }));
                 let child = self.compile_plan(input)?;
-                self.compile_create(group, child, clause, already_frozen)
+                let op = self.compile_create(group, child, clause, already_frozen)?;
+                Ok(self.write_clause(op))
             }
             PhysicalPlan::SetProp { input, clause, .. } => {
                 let group = self.begin_node();
                 let child = self.compile_plan(input)?;
-                self.compile_set(group, child, clause)
+                let op = self.compile_set(group, child, clause)?;
+                Ok(self.write_clause(op))
             }
             PhysicalPlan::Remove { input, clause, .. } => {
                 let group = self.begin_node();
                 let child = self.compile_plan(input)?;
-                self.compile_remove(group, child, clause)
+                let op = self.compile_remove(group, child, clause)?;
+                Ok(self.write_clause(op))
             }
             PhysicalPlan::Delete { input, clause, .. } => {
                 let group = self.begin_node();
                 let child = self.compile_plan(input)?;
-                self.compile_delete(group, child, clause)
+                let op = self.compile_delete(group, child, clause)?;
+                Ok(self.write_clause(op))
             }
         }
+    }
+
+    /// The one place a write clause enters the plan. Whatever is compiled above it, the
+    /// statement's root runs it first ([`AfterWrites`]), so it runs exactly once and every later
+    /// part reads what it wrote. `op` must run its whole write on its first pull.
+    fn write_clause(&mut self, op: BoxedOp<'t, P>) -> BoxedOp<'t, P> {
+        let write = WriteClause::new(op);
+        self.writes.push(write.clone());
+        Box::new(write)
+    }
+
+    /// A seek whose candidates are collected during compilation reads the store before any write
+    /// has run. The planner puts none after a write clause; a plan that has one is refused.
+    fn refuse_seek_after_write(&self) -> Result<(), ExecError> {
+        if self.writes.is_empty() {
+            return Ok(());
+        }
+        debug_assert!(false, "seek compiled after a write");
+        Err(TraverseError::Dangling("seek compiled after a write").into())
     }
 
     fn compile_op(&mut self, op: &PhysicalOp) -> Result<BoxedOp<'t, P>, ExecError> {
@@ -3386,6 +3415,7 @@ where
         slot: usize,
     ) -> Result<BoxedOp<'t, P>, ExecError> {
         debug_assert_eq!(key, selected.key);
+        self.refuse_seek_after_write()?;
         match resolve_selected_seek_source(
             seek,
             self.params,
@@ -3445,6 +3475,7 @@ where
             control = control.with_deadline(deadline);
         }
         control.check_control()?;
+        self.refuse_seek_after_write()?;
 
         let candidates: Box<dyn Iterator<Item = Result<NodeId, TraverseError>> + '_> =
             match resolve_selected_seek_source(
@@ -4061,10 +4092,12 @@ where
             }
         }
 
+        // The write's own id is allocated last: a plan node reports its last operator's rows, and
+        // the write counts every row whatever the output side is asked for.
+        let out_id = self.fresh_id_for(group);
         let id = self.fresh_id_for(group);
         let create: BoxedOp<'t, P> =
             self.maybe_timed(id, Box::new(Create::new(id, eager, nodes, edges, write)));
-        let out_id = self.fresh_id_for(group);
         Ok(self.maybe_timed(out_id, Box::new(Eager::new(out_id, create))))
     }
 
@@ -4117,12 +4150,14 @@ where
             .map(|item| self.compile_set_item(item))
             .collect::<Result<Vec<_>, _>>()?;
 
+        // The write's own id is allocated last: a plan node reports its last operator's rows, and
+        // the write counts every row whatever the output side is asked for.
+        let out_id = self.fresh_id_for(group);
         let id = self.fresh_id_for(group);
         let set: BoxedOp<'t, P> = self.maybe_timed(
             id,
             Box::new(SetProp::new(id, eager, items, write, local_read, db)),
         );
-        let out_id = self.fresh_id_for(group);
         Ok(self.maybe_timed(out_id, Box::new(Eager::new(out_id, set))))
     }
 
@@ -4190,10 +4225,12 @@ where
             });
         }
 
+        // The write's own id is allocated last: a plan node reports its last operator's rows, and
+        // the write counts every row whatever the output side is asked for.
+        let out_id = self.fresh_id_for(group);
         let id = self.fresh_id_for(group);
         let remove: BoxedOp<'t, P> =
             self.maybe_timed(id, Box::new(Remove::new(id, eager, items, write)));
-        let out_id = self.fresh_id_for(group);
         Ok(self.maybe_timed(out_id, Box::new(Eager::new(out_id, remove))))
     }
 

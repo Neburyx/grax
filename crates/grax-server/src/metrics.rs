@@ -22,6 +22,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, MethodRouter};
 
 use crate::http::{finalize_with_correlation, AppState};
+#[cfg(test)]
+pub(crate) use sampler::plant_sample_hook;
 pub(crate) use sampler::Sampler;
 
 /// The text exposition format version the body is written in.

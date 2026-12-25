@@ -16,6 +16,35 @@ import type { Node } from './reader.ts';
 
 export const SERVICE_STATES = ['running', 'draining', 'stopping', 'stopped', 'failed'] as const;
 
+export const STORAGE_HEALTH_STATES = [
+  'healthy',
+  'stalled',
+  'unknown',
+  'write_unavailable',
+  'failed',
+] as const;
+export const MEMORY_PRESSURES = ['clear', 'pressured', 'unknown'] as const;
+
+export const READINESS_STATES = ['ready', 'degraded', 'not_ready'] as const;
+/** Most severe first: a list of reasons is in this order. */
+export const READINESS_REASONS = [
+  'lifecycle_failed',
+  'stopped',
+  'stopping',
+  'draining',
+  'storage_failed',
+  'write_unavailable',
+  'write_check_failing',
+  'read_check_failing',
+  'storage_unknown',
+  'maintenance',
+  'writer_stopped',
+  'scheduler_stopped',
+  'stalled',
+  'memory_pressure',
+  'scheduler_failing',
+] as const;
+
 const LIMITS = {
   entries: 64,
   idBytes: 128,
@@ -26,6 +55,18 @@ const LIMITS = {
 };
 
 export type Capability = { id: string; metadata: Map<string, string> };
+
+export type StorageHealthState = (typeof STORAGE_HEALTH_STATES)[number];
+
+/** `state` is what the server acts on; the rest is what its last poll read, if one has ended. */
+export type StorageHealth = {
+  state: StorageHealthState;
+  observedState?: StorageHealthState;
+  observedAgeMs?: bigint;
+  backgroundErrors?: bigint;
+};
+
+export type ReadinessReason = (typeof READINESS_REASONS)[number];
 
 export type Health = {
   state: (typeof SERVICE_STATES)[number];
@@ -39,6 +80,12 @@ export type Health = {
   storageEngine: string;
   schemaVersion: bigint;
   buildVersion: string;
+  storageHealth: StorageHealth;
+  memoryPressure: (typeof MEMORY_PRESSURES)[number];
+  readiness: (typeof READINESS_STATES)[number];
+  reasons: ReadinessReason[];
+  /** Within one run of the server, answers of one generation say the same; a restart starts again. */
+  generation: bigint;
 };
 
 const refuse = () => new WireError('invalid-metadata');
@@ -97,6 +144,40 @@ function nestedCapabilities(text: string, node: Node): Capability[] {
   return entriesOf(text, member(members, 'entries'));
 }
 
+function storageHealthOf(text: string, node: Node): StorageHealth {
+  const members = only(
+    objectOf(text, node),
+    'state',
+    'observed_state',
+    'observed_age_ms',
+    'background_errors',
+  );
+  const stateOf = (each: Node) => known(text, each, STORAGE_HEALTH_STATES);
+  const u64 = (each: Node) => unsigned(text, each, U64_MAX);
+  const health: StorageHealth = { state: stateOf(member(members, 'state')) };
+  const observed = members.get('observed_state');
+  const age = members.get('observed_age_ms');
+  const errors = members.get('background_errors');
+  if (observed) health.observedState = stateOf(observed);
+  if (age) health.observedAgeMs = u64(age);
+  if (errors) health.backgroundErrors = u64(errors);
+  // The state and its age come together, and the count only with them.
+  if (!observed !== !age || (errors && !observed)) throw refuse();
+  return health;
+}
+
+/** The answer and its reasons; the reasons are in order, none twice, and give the answer. */
+function verdictOf(text: string, answer: Node, list: Node) {
+  const readiness = known(text, answer, READINESS_STATES);
+  const reasons = itemsOf(list).map((each) => known(text, each, READINESS_REASONS));
+  const ranks = reasons.map((reason) => READINESS_REASONS.indexOf(reason));
+  if (ranks.some((rank, at) => at > 0 && rank <= (ranks[at - 1] ?? -1))) throw refuse();
+  const degraded = reasons.length === 1 && reasons[0] === 'scheduler_failing';
+  const given = reasons.length === 0 ? 'ready' : degraded ? 'degraded' : 'not_ready';
+  if (readiness !== given) throw refuse();
+  return { readiness, reasons };
+}
+
 export function decodeHealth(text: string): Health {
   const members = versioned(
     text,
@@ -111,6 +192,11 @@ export function decodeHealth(text: string): Health {
     'storage_engine',
     'schema_version',
     'build_version',
+    'storage_health',
+    'memory_pressure',
+    'readiness',
+    'reasons',
+    'generation',
   );
   const u64 = (name: string) => unsigned(text, member(members, name), U64_MAX);
   // Before the health fields, so that a newer advertisement is reported as such whatever they hold.
@@ -140,5 +226,9 @@ export function decodeHealth(text: string): Health {
     storageEngine: identity('storage_engine'),
     schemaVersion: schemaVersion(),
     buildVersion: identity('build_version'),
+    storageHealth: storageHealthOf(text, member(members, 'storage_health')),
+    memoryPressure: known(text, member(members, 'memory_pressure'), MEMORY_PRESSURES),
+    ...verdictOf(text, member(members, 'readiness'), member(members, 'reasons')),
+    generation: u64('generation'),
   };
 }

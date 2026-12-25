@@ -68,12 +68,12 @@ test('each value reaches the server as typed, with its type, also from a shut pa
   for (const [at, [name, type, typed]] of VALUES.entries()) {
     await parameter(page, at + 1, name, type, typed);
   }
-  await button(page, 'Parameters').click();
+  const counted = button(page, `Parameters ${VALUES.length}`);
+  await counted.click();
   await expect(field(page, 'Name', 1)).toHaveCount(0);
-  await expect(button(page, 'Parameters')).toHaveText(`Parameters ${VALUES.length}`);
-  await expect(button(page, 'Parameters')).toHaveAccessibleDescription(
-    `${VALUES.length} parameters`,
-  );
+  // The number is in the name, and said nowhere else.
+  await expect(counted).toHaveText(`Parameters ${VALUES.length}`);
+  await expect(counted).toHaveAccessibleDescription('');
   await write(page, `RETURN ${VALUES.map(([name]) => `$${name} AS ${name}`).join(', ')}`);
   await button(page, 'Run').click();
   await expect(cells(page)).toHaveCount(VALUES.length);

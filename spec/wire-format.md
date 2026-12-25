@@ -273,6 +273,59 @@ A missing, `null`, wrong-type or out-of-bounds member refuses the whole document
 empty string or a zero from an absent field, so both forms refuse them. An open store is always of the
 build's engine and schema version, since both are checked at open.
 
+### Storage health
+
+After the identity members come `storage_health` (field 13) and `memory_pressure` (field 14), both
+required. Both are of one reading of the store, which the server takes about once a second.
+
+`storage_health` is an object (`StorageHealth` in protobuf):
+
+| Member | JSON | Protobuf | Value |
+|---|---|---|---|
+| `state` | string | enum, 1 | `healthy`, `stalled`, `unknown`, `write_unavailable` or `failed`; required |
+| `observed_state` | string | `optional` enum, 2 | the same values: what the last reading found |
+| `observed_age_ms` | integer | `optional uint64`, 3 | milliseconds before this answer that the reading began |
+| `background_errors` | integer | `optional uint64`, 4 | the storage engine's count of failed background work |
+
+`state` is what the server acts on: the last reading, raised by its write and read checks and by a
+failure the store has recorded, and `unknown` once the reading is too old unless such a failure stands.
+`observed_state` and `observed_age_ms` come together or not at all, and `background_errors` only with
+them. All three are absent until a first reading ends; the count also when it could not be read, so that
+an unread count is never a zero. The two integers are 64-bit: a reader keeps them exact.
+
+`memory_pressure` is `clear`, `pressured` or `unknown`. `unknown` claims neither: the pressure was not
+read, or a clear reading is too old to stand.
+
+A `null`, wrong-type or unknown member, or an unknown value, refuses the whole document, and so does a
+broken pairing. In protobuf an unspecified or unknown enum number refuses it, and so does an absent
+`storage_health`. While a reading is current and no further failure is recorded, answers from it are equal
+in every member of the two but `observed_age_ms`, which is computed for each answer. `observed_state` and
+`background_errors` never change for one reading.
+
+### Readiness
+
+After the storage members come `readiness` (field 15), `reasons` (field 16) and `generation` (field 17),
+all required.
+
+| Member | JSON | Protobuf | Value |
+|---|---|---|---|
+| `readiness` | string | enum `Readiness` | `ready`, `degraded` or `not_ready` |
+| `reasons` | array of strings | repeated enum `ReadinessReason` | every condition that holds, most severe first |
+| `generation` | integer | `uint64` | a 64-bit number; a reader keeps it exact |
+
+The reasons, most severe first: `lifecycle_failed`, `stopped`, `stopping`, `draining`, `storage_failed`,
+`write_unavailable`, `write_check_failing`, `read_check_failing`, `storage_unknown`, `maintenance`,
+`writer_stopped`, `scheduler_stopped`, `stalled`, `memory_pressure`, `scheduler_failing`. `maintenance` holds
+while a compaction refuses new reads; nothing produces `writer_stopped` yet. In protobuf `maintenance` is
+number 15: the numbers of the enum do not give the order. The list is in this order with none twice, and it
+gives the answer: an empty list is `ready`, `scheduler_failing` alone is `degraded` (the server still takes
+work), and anything else is `not_ready`. A list out of order, a repeat or an answer the list does not give
+refuses the whole document, as does an unknown value or, in protobuf, an unspecified one.
+
+`state`, the two storage members and these three are read from one snapshot. Answers of one `generation`
+are equal in all of them except `observed_age_ms`. The counters of the answer are not part of it. This
+holds within one run of the server: the generation starts again after a restart.
+
 ### Capability advertisement
 
 The `GET /health` response (and its gRPC `HealthResponse` mirror) carries a `capabilities` field: a
@@ -296,7 +349,7 @@ operator inventories.
 
 Entry count and per-entry metadata size are bounded by `grax-wire`'s `MAX_CAPABILITY_*` constants.
 `grax-server` additionally caps the canonical JSON and protobuf advertisement encodings at 32 KiB,
-and caps the complete health encoding at that advertisement ceiling plus 1 KiB of fixed-envelope
+and caps the complete health encoding at that advertisement ceiling plus 2 KiB of fixed-envelope
 allowance. Malformed, duplicate, conflicting, or oversized snapshots fail health with a sanitized
 stable error rather than emitting an ambiguous or oversized success. HTTP `/health` remains exempt
 from the unrelated `HttpConfig::max_response_bytes`; gRPC retains its configured whole-message cap

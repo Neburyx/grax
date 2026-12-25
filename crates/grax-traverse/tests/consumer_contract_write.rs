@@ -45,13 +45,32 @@ use grax_storage::{Database, LocalRead, LocalTraversalReadProduct, WriteLimits, 
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::StoreProductTopology;
 use grax_traverse::{
-    map_write_error, ApplyUnwind, Caps, CollectProfile, Create, CreateNodeSpec, Delete, Eager,
-    EvalCell, ExecCtx, Expand, Frame, Limit, NoProfile, NodesByIds, OpId, Operator, ProfileSink,
-    ProjectFn, Remove, RemoveItemSpec, SetItemSpec, SetProp, SingleRow, Skip, Timed, TraverseError,
-    UnwindSource,
+    map_write_error, AfterWrites, ApplyUnwind, Caps, CollectProfile, Create, CreateNodeSpec,
+    Delete, Eager, EvalCell, ExecCtx, Expand, Frame, Limit, NoProfile, NodesByIds, OpId, Operator,
+    ProfileSink, ProjectFn, Remove, RemoveItemSpec, SetItemSpec, SetProp, SingleRow, Skip, Timed,
+    TraverseError, UnwindSource, WriteClause,
 };
 
 type BoxedOp<'t, P> = Box<dyn Operator<P> + 't>;
+
+/// `Compiler::write_clause` and the root of `compile_query_product`.
+fn compile_after_writes<'t, P: ProfileSink + 't>(
+    writes: &mut Vec<WriteClause<'t, P>>,
+    op: BoxedOp<'t, P>,
+) -> BoxedOp<'t, P> {
+    let write = WriteClause::new(op);
+    writes.push(write.clone());
+    let root: BoxedOp<'t, P> = Box::new(write);
+    Box::new(AfterWrites::new(std::mem::take(writes), root))
+}
+
+#[test]
+fn after_writes_value_position() {
+    let mut writes = Vec::new();
+    let _root: BoxedOp<'_, NoProfile> =
+        compile_after_writes(&mut writes, Box::new(SingleRow::new(OpId(0))));
+    assert!(writes.is_empty());
+}
 
 fn int<'t>(i: i64) -> ProjectFn<'t> {
     Box::new(move |_| Ok(EvalCell::Value(Value::Int(i))))

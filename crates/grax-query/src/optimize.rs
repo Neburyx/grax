@@ -294,7 +294,13 @@ fn select_seed_and_order_query(
         .segments
         .into_iter()
         .zip(carried)
-        .map(|(plan, c)| select_seed_and_order_plan(plan, c, stats, catalog, index))
+        .scan(false, |after_write, (plan, c)| {
+            let after = *after_write;
+            *after_write |= plan.writes();
+            Some(select_seed_and_order_plan(
+                plan, c, after, stats, catalog, index,
+            ))
+        })
         .collect::<Result<_, _>>()?;
     Ok(LogicalQuery {
         segments,
@@ -305,13 +311,14 @@ fn select_seed_and_order_query(
 fn select_seed_and_order_plan(
     plan: LogicalPlan,
     carried: &BTreeSet<Slot>,
+    after_write: bool,
     stats: &impl GraphStats,
     catalog: &impl Catalog,
     index: &impl Index,
 ) -> Result<LogicalPlan, StorageError> {
     Ok(match plan {
         LogicalPlan::PatternScan(mut graph) => {
-            compute_order(&mut graph, carried, stats, catalog, index)?;
+            compute_order(&mut graph, carried, after_write, stats, catalog, index)?;
             LogicalPlan::PatternScan(graph)
         }
         // Bind time already decided this part needs no seed/order computation at all — running
@@ -343,6 +350,7 @@ fn select_seed_and_order_plan(
                     &mut graph,
                     &value_anchors,
                     carried,
+                    after_write,
                     stats,
                     catalog,
                     index,
@@ -369,7 +377,12 @@ fn select_seed_and_order_plan(
             span,
         } => LogicalPlan::Selection {
             input: Box::new(select_seed_and_order_plan(
-                *input, carried, stats, catalog, index,
+                *input,
+                carried,
+                after_write,
+                stats,
+                catalog,
+                index,
             )?),
             predicate,
             span,
@@ -381,7 +394,12 @@ fn select_seed_and_order_plan(
             span,
         } => LogicalPlan::Projection {
             input: Box::new(select_seed_and_order_plan(
-                *input, carried, stats, catalog, index,
+                *input,
+                carried,
+                after_write,
+                stats,
+                catalog,
+                index,
             )?),
             items,
             distinct,
@@ -394,7 +412,12 @@ fn select_seed_and_order_plan(
             span,
         } => LogicalPlan::Aggregate {
             input: Box::new(select_seed_and_order_plan(
-                *input, carried, stats, catalog, index,
+                *input,
+                carried,
+                after_write,
+                stats,
+                catalog,
+                index,
             )?),
             items,
             distinct,
@@ -402,52 +425,90 @@ fn select_seed_and_order_plan(
         },
         LogicalPlan::OrderBy { input, items, span } => LogicalPlan::OrderBy {
             input: Box::new(select_seed_and_order_plan(
-                *input, carried, stats, catalog, index,
+                *input,
+                carried,
+                after_write,
+                stats,
+                catalog,
+                index,
             )?),
             items,
             span,
         },
         LogicalPlan::Skip { input, expr, span } => LogicalPlan::Skip {
             input: Box::new(select_seed_and_order_plan(
-                *input, carried, stats, catalog, index,
+                *input,
+                carried,
+                after_write,
+                stats,
+                catalog,
+                index,
             )?),
             expr,
             span,
         },
         LogicalPlan::Limit { input, expr, span } => LogicalPlan::Limit {
             input: Box::new(select_seed_and_order_plan(
-                *input, carried, stats, catalog, index,
+                *input,
+                carried,
+                after_write,
+                stats,
+                catalog,
+                index,
             )?),
             expr,
             span,
         },
         LogicalPlan::Create { input, clause } => LogicalPlan::Create {
             input: Box::new(select_seed_and_order_plan(
-                *input, carried, stats, catalog, index,
+                *input,
+                carried,
+                after_write,
+                stats,
+                catalog,
+                index,
             )?),
             clause,
         },
         LogicalPlan::SetProp { input, clause } => LogicalPlan::SetProp {
             input: Box::new(select_seed_and_order_plan(
-                *input, carried, stats, catalog, index,
+                *input,
+                carried,
+                after_write,
+                stats,
+                catalog,
+                index,
             )?),
             clause,
         },
         LogicalPlan::Remove { input, clause } => LogicalPlan::Remove {
             input: Box::new(select_seed_and_order_plan(
-                *input, carried, stats, catalog, index,
+                *input,
+                carried,
+                after_write,
+                stats,
+                catalog,
+                index,
             )?),
             clause,
         },
         LogicalPlan::Delete { input, clause } => LogicalPlan::Delete {
             input: Box::new(select_seed_and_order_plan(
-                *input, carried, stats, catalog, index,
+                *input,
+                carried,
+                after_write,
+                stats,
+                catalog,
+                index,
             )?),
             clause,
         },
     })
 }
 
+/// `after_write` says that an earlier part of the statement writes. Such a part gets no
+/// `Build`/`Probe` pair: a build set is read while the statement compiles, before any write has run.
+///
 /// Computes the seed(s) + walk order for one segment's whole pattern graph, one connected
 /// component at a time (a component that touches no carried variable and isn't reachable from one
 /// that does is only possible when the whole graph is disconnected from the carried scope, which
@@ -461,6 +522,7 @@ fn select_seed_and_order_plan(
 fn compute_order(
     graph: &mut PatternGraphPlan,
     carried: &BTreeSet<Slot>,
+    after_write: bool,
     stats: &impl GraphStats,
     catalog: &impl Catalog,
     index: &impl Index,
@@ -544,7 +606,7 @@ fn compute_order(
                 }
                 ranked.push((rank, s));
             }
-            match select_multi_anchor_pair(&ranked) {
+            match select_multi_anchor_pair(&ranked).filter(|_| !after_write) {
                 Some((build, probe)) => {
                     steps.push(PlanStep::Seed {
                         slot: build,
@@ -673,6 +735,7 @@ fn populate_value_anchor_selection(
     graph: &mut PatternGraphPlan,
     anchors: &[BoundValueAnchor],
     carried: &BTreeSet<Slot>,
+    after_write: bool,
     stats: &impl GraphStats,
     catalog: &impl Catalog,
     index: &impl Index,
@@ -751,7 +814,7 @@ fn populate_value_anchor_selection(
                 }
                 ranked.push((rank, slot));
             }
-            match select_multi_anchor_pair(&ranked) {
+            match select_multi_anchor_pair(&ranked).filter(|_| !after_write) {
                 Some((build, probe)) => {
                     steps.push(PlanStep::Seed {
                         slot: build,

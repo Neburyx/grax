@@ -36,8 +36,8 @@ use grax_testkit::{
 };
 use grax_wire::{
     decode_health_response, from_json, proto, to_json, WireCell, WireErrorCode, WireErrorResponse,
-    WireExecutionMode, WireFramingPreference, WireQueryHandle, WireRequest, WireResponse,
-    WireTerminalBody, WireTerminalEnvelope, MIN_RESPONSE_BYTES, WIRE_VERSION,
+    WireExecutionMode, WireFramingPreference, WireHealthResponse, WireQueryHandle, WireRequest,
+    WireResponse, WireTerminalBody, WireTerminalEnvelope, MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 use prost::Message as _;
 use tokio_stream::StreamExt as _;
@@ -200,6 +200,16 @@ async fn live_capability_health_is_shared_ordered_v2_and_http_generic_cap_exempt
         .into_inner();
     assert!(proto::message_encoded_len(&grpc_health) <= MAX_HEALTH_RESPONSE_ENCODED_BYTES);
     let grpc_health = proto::proto_health_to_wire(&grpc_health).expect("decode gRPC health");
+    // The store is polled beside this, and each answer computes its own age of the reading, so what
+    // comes from the readiness snapshot is not compared here.
+    let grpc_health = WireHealthResponse {
+        storage_health: http_health.storage_health,
+        memory_pressure: http_health.memory_pressure,
+        readiness: http_health.readiness,
+        reasons: http_health.reasons.clone(),
+        generation: http_health.generation,
+        ..grpc_health
+    };
     assert_eq!(http_health, grpc_health);
     assert_eq!(http_health.capabilities.format_version, WIRE_VERSION);
     assert_eq!(
@@ -7941,6 +7951,95 @@ async fn write_coalescing_batch_members_each_get_their_own_correct_result() {
         ],
         "FIFO arrival order preserved across the coalesced batch"
     );
+}
+
+/// Coalesced writes whose tails return nothing still store every write, and a later part reads
+/// what an earlier part of the same statement wrote.
+#[tokio::test]
+async fn write_coalescing_batch_members_with_tails_that_return_nothing_store_their_writes() {
+    let path = tmp_path("coalesce-empty-tail");
+    let _g = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+
+    let (atx, arx) = std::sync::mpsc::channel::<()>();
+    let entry = Arc::new(Latch::new(atx));
+    let hook = WriterHook {
+        entry_latch: Some(Arc::clone(&entry)),
+        ..WriterHook::default()
+    };
+    let lane =
+        WriterLane::new_with_hook(db.clone(), &cfg(64), claim(&db), hook).expect("build lane");
+
+    let submit = |src: &str| {
+        Box::pin(lane.execute_write(src.into(), no_params(), CancellationToken::new(), None))
+    };
+    let mut sentinel = submit("CREATE (:Sentinel)");
+    assert!(poll_once(&mut sentinel).is_pending());
+    arx.recv().expect("sentinel parked at the entry latch");
+    let turns_before = db.storage().write_gate_turns();
+
+    let mut members = [
+        "CREATE (b:B) RETURN b LIMIT 0",
+        "CREATE (c:C) WITH c MATCH (c)-[:NOSUCH]->(d) RETURN d",
+        "CREATE (d:D) WITH d MATCH (d)-[*3..2]->(e) RETURN e",
+    ]
+    .map(submit);
+    for member in &mut members {
+        assert!(poll_once(member).is_pending(), "enqueued");
+    }
+
+    entry.open();
+    sentinel.await.expect("sentinel terminal");
+    for member in members {
+        let outcome = member.await.expect("member terminal");
+        assert!(
+            matches!(outcome, StatementOutcome::Write { .. }),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(
+        db.storage().write_gate_turns().foreground,
+        turns_before.foreground + 2,
+        "the three members share one commit"
+    );
+    assert_eq!(node_count(&db), 4);
+}
+
+/// A member refused for an unbound parameter has changed nothing, so its siblings commit, even
+/// when its statement writes a name it then matches.
+#[tokio::test]
+async fn write_coalescing_member_with_an_unbound_parameter_does_not_affect_siblings() {
+    let path = tmp_path("coalesce-unbound-parameter");
+    let _g = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+
+    let (atx, arx) = std::sync::mpsc::channel::<()>();
+    let entry = Arc::new(Latch::new(atx));
+    let hook = WriterHook {
+        entry_latch: Some(Arc::clone(&entry)),
+        ..WriterHook::default()
+    };
+    let lane =
+        WriterLane::new_with_hook(db.clone(), &cfg(64), claim(&db), hook).expect("build lane");
+
+    let submit = |src: &str| {
+        Box::pin(lane.execute_write(src.into(), no_params(), CancellationToken::new(), None))
+    };
+    let mut sentinel = submit("CREATE (:Sentinel)");
+    assert!(poll_once(&mut sentinel).is_pending());
+    arx.recv().expect("sentinel parked at the entry latch");
+
+    let mut sibling = submit("CREATE (:B)");
+    let mut refused = submit("CREATE (c:Fresh) WITH c MATCH (c:Fresh) RETURN c LIMIT $missing");
+    assert!(poll_once(&mut sibling).is_pending(), "enqueued");
+    assert!(poll_once(&mut refused).is_pending(), "enqueued");
+
+    entry.open();
+    sentinel.await.expect("sentinel terminal");
+    sibling.await.expect("sibling commits");
+    let error = refused.await.expect_err("unbound parameter");
+    assert_eq!(error.code(), ErrorCode::UnknownParameter, "{error:?}");
+    assert_eq!(node_count(&db), 2);
 }
 
 /// One member's ordinary (zero-mutation-delta) failure inside a coalesced batch resolves in

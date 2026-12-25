@@ -56,6 +56,7 @@ mod test_ops;
 mod timed;
 mod unwind;
 mod varlen;
+mod writefirst;
 
 pub use aggregate::{aggregate_over, AggColumn, AggKind, Aggregate, GroupColumn};
 pub use applyseek::{AppliedSeekFn, ApplySeek};
@@ -82,6 +83,7 @@ pub use sort::{Sort, SortColumn};
 pub use timed::Timed;
 pub use unwind::{ApplyUnwind, UnwindSource};
 pub use varlen::{VarLengthExpand, VarTarget};
+pub use writefirst::{AfterWrites, WriteClause};
 
 /// The test-only live-cursor counter and sample point.
 #[cfg(any(test, feature = "control-test"))]

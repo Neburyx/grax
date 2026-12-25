@@ -138,6 +138,10 @@ served('every stop of the drawers is named and shows the focus', async ({ page, 
     ['.schema-pages button[aria-disabled="false"]', '--text'],
     ['.schema li button', '--text'],
   ]);
+  // The walk left the drawer scrolled, with names under its header, whose colours axe cannot judge.
+  await drawers(page).evaluate((drawer) => {
+    drawer.scrollTop = 0;
+  });
   await checked(page, 'the schema');
 
   await button(page, 'History').click();
@@ -167,7 +171,7 @@ served('every stop of the parameters and of a refusal is seen', async ({ page, a
   served.setTimeout(240_000);
   await button(page, 'Parameters').click();
   const types = ['null', 'boolean', 'integer', 'float', 'string', 'bytes', 'list', 'map'];
-  const stops = ['Parameters'];
+  const stops = [`Parameters ${types.length}`];
   for (const [at, type] of types.entries()) {
     const row = at + 1;
     await button(page, 'Add parameter').click();
@@ -178,7 +182,7 @@ served('every stop of the parameters and of a refusal is seen', async ({ page, a
     stops.push(`Remove parameter ${row}`);
   }
   stops.push('Add parameter');
-  await reached(page, stops, 'Parameters');
+  await reached(page, stops, stops[0]);
   await read(page, [
     ['.params thead th', '--text-2'],
     ['.params tbody th', '--text-2'],
@@ -245,9 +249,18 @@ served('a list of names that scrolls passes the checks', async ({ page, app: _ }
   }).toPass();
   const list = page.getByRole('listbox', { name: 'Completions' });
   expect(await list.evaluate((each) => each.scrollTop)).toBeGreaterThan(0);
-  await checked(page, 'completion', {
-    fromShadowDom: ['.top > div:first-child', '.cm-tooltip-autocomplete'],
-  });
+  // axe asks that a list that scrolls be reached by Tab, but for one that a combo box controls. This
+  // one is worked the same way from the editor, which is a text box: the focus stays there and
+  // points at the chosen name.
+  await expect(editor(page)).toBeFocused();
+  const chosen = await options(page).last().getAttribute('id');
+  await expect(editor(page)).toHaveAttribute('aria-activedescendant', chosen ?? 'no id');
+  await checked(
+    page,
+    'completion',
+    { fromShadowDom: ['.top > div:first-child', '.cm-tooltip-autocomplete'] },
+    ['scrollable-region-focusable'],
+  );
 });
 
 /** Whether the start of the focused line of the editor is what a pointer there would meet. */

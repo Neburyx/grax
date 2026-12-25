@@ -15,10 +15,11 @@ use grax_wire::proto;
 use grax_wire::{
     convert_wire_params, to_json, WireCancelRequest, WireCancelResponse,
     WireCapabilityAdvertisement, WireCell, WireControlMetadata, WireEffectiveDeadline, WireError,
-    WireErrorCode, WireExecutionMode, WireHealthResponse, WireIndexJobState, WirePlanDocument,
-    WirePlanNode, WireQueryHandle, WireResponseBody, WireSchemaResponse, WireServiceState,
-    WireStats, WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats,
-    WireVersion, WIRE_VERSION,
+    WireErrorCode, WireExecutionMode, WireHealthResponse, WireIndexJobState, WireMemoryPressure,
+    WirePlanDocument, WirePlanNode, WireQueryHandle, WireReadiness, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState,
+    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
+    WIRE_VERSION,
 };
 use prost::bytes::Bytes;
 use prost::Message;
@@ -445,6 +446,16 @@ fn health() -> WireHealthResponse {
         storage_engine: "e".to_owned(),
         schema_version: 1,
         build_version: "v".to_owned(),
+        storage_health: WireStorageHealth {
+            state: WireStorageHealthState::Healthy,
+            observed_state: None,
+            observed_age_ms: None,
+            background_errors: None,
+        },
+        memory_pressure: WireMemoryPressure::Clear,
+        readiness: WireReadiness::Ready,
+        reasons: Vec::new(),
+        generation: 1,
     }
 }
 

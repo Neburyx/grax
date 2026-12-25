@@ -366,6 +366,28 @@ pub enum LogicalPlan {
     },
 }
 
+impl LogicalPlan {
+    /// Whether this part of a statement has a write clause.
+    pub(crate) fn writes(&self) -> bool {
+        match self {
+            LogicalPlan::Create { .. }
+            | LogicalPlan::SetProp { .. }
+            | LogicalPlan::Remove { .. }
+            | LogicalPlan::Delete { .. } => true,
+            LogicalPlan::Selection { input, .. }
+            | LogicalPlan::Projection { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::OrderBy { input, .. }
+            | LogicalPlan::Skip { input, .. }
+            | LogicalPlan::Limit { input, .. } => input.writes(),
+            LogicalPlan::PatternScan(_)
+            | LogicalPlan::Unsupported { .. }
+            | LogicalPlan::ApplySeek { .. }
+            | LogicalPlan::ApplyUnwind { .. } => false,
+        }
+    }
+}
+
 /// One entry per [`BoundQuery`] segment (already flattened by the binder to include the terminal
 /// part — see [`BoundQuery`]'s own doc). **Not yet wired together**: how segment *N+1*'s pattern
 /// expands from segment *N*'s output rows (the "`WITH`-segment fold", ADR-066) is slice 9's job,

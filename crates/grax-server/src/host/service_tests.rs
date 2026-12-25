@@ -14,7 +14,7 @@ use super::open_tests::{in_module_child, input, Captured, Fixture};
 use super::{run_host, ExitClass, HostInput, HostRun};
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
-use crate::lifecycle::{DurableOp, FaultPoint};
+use crate::lifecycle::{DurableOp, FaultPoint, WorkClass};
 use crate::readiness::plant_poll_hook;
 use crate::{ExecutionService, ListenerOutcome, ShutdownStatus, ShutdownStep, StepOutcome};
 
@@ -94,6 +94,14 @@ async fn commit(service: &ExecutionService, writes: u64) {
             .execute_write("CREATE (:L)".to_owned(), HashMap::new())
             .await
             .expect("the write is acknowledged");
+    }
+    // A write is answered before its record is published and its registration dropped, and a stop
+    // that falls between counts it as one it waited for.
+    let lifecycle = service.shutdown_coordinator().lifecycle();
+    let until = Instant::now() + Duration::from_secs(30);
+    while lifecycle.registered_work_count(WorkClass::Writer) != 0 {
+        assert!(Instant::now() < until, "a writer stayed registered");
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 

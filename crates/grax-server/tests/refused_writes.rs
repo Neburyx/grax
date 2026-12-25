@@ -7,6 +7,7 @@ mod grpc;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
@@ -14,9 +15,9 @@ use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfi
 use grax_storage::{FaultPlan, FaultStatusKind};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    decode_error_response, decode_terminal_envelope, proto, to_json, WireErrorCode,
-    WireExecutionMode, WireFramingPreference, WireIndexDdlRequest, WireQueryHandle, WireRequest,
-    WireTerminalBody, WIRE_VERSION,
+    decode_error_response, decode_index_list, decode_terminal_envelope, proto, to_json,
+    WireErrorCode, WireExecutionMode, WireFramingPreference, WireIndexDdlRequest, WireIndexState,
+    WireQueryHandle, WireRequest, WireTerminalBody, WIRE_VERSION,
 };
 use prost::Message as _;
 use tower::ServiceExt as _;
@@ -66,7 +67,25 @@ impl Store {
             let (status, body) = store.query(statement, handle()).await;
             assert!(status.is_success(), "{statement}: {status} {body}");
         }
+        store.wait_for_index().await;
         store
+    }
+
+    /// Waits until the scheduler has built the index. The build commits on its own thread, and
+    /// one that came after a fault was armed would take it in place of the test's write.
+    async fn wait_for_index(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, body) = self.send("GET", "/indexes", String::new()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let list = decode_index_list(body.as_bytes()).unwrap();
+            let states: Vec<_> = list.indexes.iter().map(|index| index.state).collect();
+            if states.iter().all(|state| *state == WireIndexState::Online) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the index stayed {states:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Fails one commit for want of space, after which the store refuses every write. The write

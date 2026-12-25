@@ -441,7 +441,9 @@ and the argument expressions of `SKIP`, `LIMIT`, `WHERE`. A chain of the same le
 ## 7. Query-statement classes (informative)
 
 A statement is read-class (a query with no write clause, and `EXPLAIN` of anything), write-class (a query
-with a write clause, `PROFILE` of it) or DDL (index DDL). This is informative here and not a golden
+with a write clause, `PROFILE` of it) or DDL (index DDL). `EXPLAIN` adds no names to the store: where a later
+part matches a label, relationship type or property key that only an earlier part writes and the store does not
+yet hold, the plan it shows matches nothing there, while running the statement does. This is informative here and not a golden
 subject. (`statement.rs:36-37`, `statement.rs:82`)
 
 ## 8. Worked examples (for reader orientation, not goldens)

@@ -14,6 +14,8 @@ export async function checked(
   page: Page,
   state: string,
   part?: Parameters<AxeBuilder['include']>[0],
+  /** Rules that do not hold for the part, for the reason that the case gives. */
+  except: string[] = [],
 ) {
   for (const colorScheme of SCHEMES) {
     await page.emulateMedia({ colorScheme });
@@ -24,6 +26,8 @@ export async function checked(
       .setLegacyMode(true)
       .options({ preload: false })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      // After the options, which it adds to.
+      .disableRules(except)
       .analyze();
     const found = violations.map(({ id, nodes }) => [id, nodes.map(({ target }) => target)]);
     expect(found, `${state}, ${colorScheme}`).toEqual([]);

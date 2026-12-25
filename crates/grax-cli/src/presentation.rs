@@ -18,6 +18,7 @@
 //! contracts exactly.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use grax::{CollectedResultSet, ResultCell, Value};
@@ -314,10 +315,27 @@ fn wire_edge_table_text(edge: &WireEdge) -> Result<String, MachineRenderError> {
     Ok(out)
 }
 
+/// The widest a column is padded to. A longer cell is printed in full and leaves the other cells of
+/// its column alone, so a table's size grows with its contents and not with its longest cell times
+/// its row count.
+const MAX_PADDED_WIDTH: usize = 200;
+
 /// Render a [`TablePresentation`] as a left-aligned, `char`-count-padded plain-text table, followed
 /// by a blank line and a footer reporting the row count and, when `timing` is [`TimingSelection::
-/// On`], the elapsed duration. Pure over owned data -- no storage access.
+/// On`], the elapsed duration. A column is padded to at most 200 characters. Pure over owned data --
+/// no storage access.
 pub fn render_table_timed(presentation: &TablePresentation, timing: TimingSelection) -> String {
+    let mut out = String::new();
+    write_table(&mut out, presentation, timing).expect("writing to a String cannot fail");
+    out
+}
+
+/// [`render_table_timed`]'s text, written cell by cell.
+fn write_table<W: fmt::Write>(
+    out: &mut W,
+    presentation: &TablePresentation,
+    timing: TimingSelection,
+) -> fmt::Result {
     let mut widths: Vec<usize> = presentation
         .columns
         .iter()
@@ -328,23 +346,100 @@ pub fn render_table_timed(presentation: &TablePresentation, timing: TimingSelect
             widths[i] = widths[i].max(cell.text.chars().count());
         }
     }
+    for width in &mut widths {
+        *width = (*width).min(MAX_PADDED_WIDTH);
+    }
 
-    let mut out = String::new();
-    append_line(&mut out, &presentation.columns, &widths);
+    let header = presentation.columns.iter().map(String::as_str);
+    write_line(out, header, &widths)?;
     for row in &presentation.rows {
-        out.push('\n');
-        let texts: Vec<&str> = row.iter().map(|cell| cell.text.as_str()).collect();
-        append_line(&mut out, &texts, &widths);
+        out.write_char('\n')?;
+        write_line(out, row.iter().map(|cell| cell.text.as_str()), &widths)?;
     }
-    out.push_str("\n\n");
-    out.push_str("Rows: ");
-    out.push_str(&presentation.rows.len().to_string());
+    write!(out, "\n\nRows: {}", presentation.rows.len())?;
     if timing == TimingSelection::On {
-        out.push_str(" | Elapsed: ");
-        out.push_str(&format!("{:?}", presentation.elapsed));
+        write!(out, " | Elapsed: {:?}", presentation.elapsed)?;
+    }
+    Ok(())
+}
+
+/// A successful statement's text on its way to the output. A table is kept as its cells and
+/// formatted while it is written, so it is never held as one string.
+pub(crate) struct ResultText {
+    body: ResultBody,
+    #[cfg(test)]
+    whole: std::sync::OnceLock<String>,
+}
+
+enum ResultBody {
+    Text(String),
+    Table(TablePresentation, TimingSelection),
+}
+
+impl ResultText {
+    fn new(body: ResultBody) -> Self {
+        ResultText {
+            body,
+            #[cfg(test)]
+            whole: Default::default(),
+        }
     }
 
-    out
+    pub(crate) fn table(presentation: TablePresentation, timing: TimingSelection) -> Self {
+        Self::new(ResultBody::Table(presentation, timing))
+    }
+}
+
+impl From<String> for ResultText {
+    fn from(text: String) -> Self {
+        Self::new(ResultBody::Text(text))
+    }
+}
+
+impl From<&str> for ResultText {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_string())
+    }
+}
+
+impl fmt::Display for ResultText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.body {
+            ResultBody::Text(text) => f.write_str(text),
+            ResultBody::Table(presentation, timing) => write_table(f, presentation, *timing),
+        }
+    }
+}
+
+/// Tests read a result as one string. Production code has no such way to build it.
+#[cfg(test)]
+impl std::ops::Deref for ResultText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.whole.get_or_init(|| self.to_string())
+    }
+}
+
+#[cfg(test)]
+impl AsRef<str> for ResultText {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
+#[cfg(test)]
+impl<T: AsRef<str> + ?Sized> PartialEq<T> for ResultText {
+    fn eq(&self, other: &T) -> bool {
+        **self == *other.as_ref()
+    }
+}
+
+#[cfg(test)]
+impl fmt::Debug for ResultText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
 }
 
 /// Default-on compatibility wrapper over [`render_table_timed`]. Reproduces the exact contract
@@ -353,17 +448,20 @@ pub fn render_table(presentation: &TablePresentation) -> String {
     render_table_timed(presentation, TimingSelection::On)
 }
 
-fn append_line<S: AsRef<str>>(out: &mut String, cells: &[S], widths: &[usize]) {
+fn write_line<'a, W: fmt::Write>(
+    out: &mut W,
+    cells: impl ExactSizeIterator<Item = &'a str>,
+    widths: &[usize],
+) -> fmt::Result {
     let last = cells.len().saturating_sub(1);
-    for (i, cell) in cells.iter().enumerate() {
-        let text = cell.as_ref();
-        out.push_str(text);
+    for (i, text) in cells.enumerate() {
+        out.write_str(text)?;
         if i != last {
-            let pad = widths[i] - text.chars().count();
-            out.extend(std::iter::repeat_n(' ', pad));
-            out.push_str(SEPARATOR);
+            let pad = widths[i].saturating_sub(text.chars().count());
+            write!(out, "{:pad$}{SEPARATOR}", "")?;
         }
     }
+    Ok(())
 }
 
 /// Render already-resolved wire cells as a versioned JSON document through the canonical
@@ -637,4 +735,78 @@ pub fn render_plan_json(plan: &WirePlanDocument) -> Result<String, MachineRender
 /// established for their own no-rows shapes.
 pub fn render_plan_ndjson(plan: &WirePlanDocument) -> Result<String, MachineRenderError> {
     render_plan_json(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cell(text: String) -> PresentedCell {
+        PresentedCell {
+            text,
+            wire: WireCell::Null,
+        }
+    }
+
+    /// One long cell above many short rows.
+    fn lopsided(long: usize, rows: usize) -> TablePresentation {
+        let mut all = vec![vec![cell("x".repeat(long)), cell("1".to_string())]];
+        all.extend((1..rows).map(|_| vec![cell("y".to_string()), cell("2".to_string())]));
+        TablePresentation {
+            columns: vec!["a".to_string(), "b".to_string()],
+            rows: all,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn one_long_cell_does_not_pad_every_other_row_to_its_width() {
+        let text = render_table(&lopsided(100_000, 1_000));
+        assert!(text.len() < 100_000 + 1_000 * 210, "{} bytes", text.len());
+    }
+
+    /// Counts what reaches the output, and the largest single write of it.
+    #[derive(Default)]
+    struct Counted {
+        bytes: usize,
+        writes: usize,
+        largest: usize,
+    }
+
+    impl std::io::Write for Counted {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes += buf.len();
+            self.writes += 1;
+            self.largest = self.largest.max(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_table_is_written_in_pieces_and_its_size_follows_its_contents() {
+        use std::io::Write as _;
+
+        let (long, rows) = (1 << 20, 5_000);
+        let text = ResultText::table(lopsided(long, rows), TimingSelection::Off);
+        let mut out = Counted::default();
+        write!(out, "{text}").unwrap();
+
+        assert!(out.bytes < long + rows * 210, "{} bytes", out.bytes);
+        assert!(out.writes >= rows, "{} writes", out.writes);
+        assert_eq!(out.largest, long, "no write may hold more than one cell");
+    }
+
+    #[test]
+    fn a_column_is_padded_to_at_most_the_limit() {
+        for (long, width) in [(199, 199), (200, 200), (201, 200)] {
+            let text = render_table_timed(&lopsided(long, 2), TimingSelection::Off);
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines[1], format!("{} | 1", "x".repeat(long)));
+            assert_eq!(lines[2], format!("y{} | 2", " ".repeat(width - 1)));
+        }
+    }
 }

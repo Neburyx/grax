@@ -467,13 +467,16 @@ The HTTP and codec limits are:
 
 Limit and validation precedence is fixed:
 
-1. The whole-request byte cap is checked first. An over-cap request is `RequestTooLarge` / 413
+1. On HTTP the [request headers](#request-headers) are checked first, and a request they refuse is
+   answered without its body being read: `Host` and `Origin` (`NotPermitted` / 403), then, for a
+   method other than `GET` or `HEAD`, the content type (`InvalidArgument` / 415).
+2. The whole-request byte cap is checked next. An over-cap request is `RequestTooLarge` / 413
    without attempting JSON or version decoding.
-2. The wire version is checked next. An unsupported version is `UnsupportedVersion` / 400 before
+3. The wire version is checked next. An unsupported version is `UnsupportedVersion` / 400 before
    structural request decoding.
-3. Request nesting and single-cell raw-span limits are enforced during structural decode.
+4. Request nesting and single-cell raw-span limits are enforced during structural decode.
    `NestingTooDeep` and `ValueTooLarge` are both `InvalidArgument` / 400 at the server boundary.
-4. Response per-cell and per-record limits are enforced during encode. An oversized response cell
+5. Response per-cell and per-record limits are enforced during encode. An oversized response cell
    or record is `ResponseBufferOverflow` / 500.
 
 A statement past one of the limits of its own size (`query-language.md` 6.3: nesting, expression
@@ -501,6 +504,35 @@ Serialized-byte accounting is deliberately separate from queued result memory. C
 values waiting in the output channel retain their memory-governor charge. Encoded JSON uses
 the independent capped serialization buffers and the non-allocating cell counter described above.
 There is no additional cumulative counter joining these mechanisms.
+
+## Request headers
+
+What a client must send for the server to serve a request. The rules are checked in the order of
+the rows below, before the body is read or anything of the request runs, and there is no setting
+that turns them off. On gRPC they are the listener's, checked before the request-size preflight.
+
+| Rule | HTTP | gRPC |
+|---|---|---|
+| The server is named by an IP address or `localhost` | exactly one `Host` over HTTP/1.1; `:authority` or one `Host` over HTTP/2 | the same, over `:authority` or `Host` |
+| No `Origin` header, whatever its value | required | required |
+| `Content-Type` | a method other than `GET` or `HEAD` needs exactly one, of media type `application/json`; parameters are allowed | as gRPC itself requires |
+
+The name is a host with or without a port. The port is not compared. An IPv6 address is written in
+brackets. `localhost` may be in any case and may end in one dot. Any other name is refused, so a
+server on another machine is reached by its IP address. Where a request has both `:authority` (or a
+target that names a server) and `Host`, the two must agree.
+
+A server that is reached by a name, such as a container's or a machine's host name or
+`host.docker.internal`, must be called by its IP address or through `localhost`. The server's log
+names the rule that refused a request.
+
+A request that breaks one of the first two rules is refused with `NOT_PERMITTED`
+(see "Refused requests"): HTTP 403, or gRPC `PermissionDenied` as a trailers-only answer. A
+`Content-Type` that is not accepted is `INVALID_ARGUMENT` with HTTP 415.
+
+Every HTTP answer to a request that could be parsed carries `X-Content-Type-Options: nosniff` and
+`Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: no-store` unless the answer sets a
+`Cache-Control` of its own, and no CORS header.
 
 ## Plan documents
 
@@ -654,7 +686,7 @@ Governed-read failures map through storage's authoritative code: snapshot exhaus
 `CodecError` / 500, `Corruption` / 500, `IoError` / 500; governor exhaustion → `ResourceLimit` / 503;
 the admission channel-slot multiplication overflow → `ArithmeticOverflow` / 500; a caught admin-read
 panic → `InternalError` / 500. Admin ERROR envelopes are bounded by construction (`message` is only
-the allowlisted `code.public_message()`, `partial_plan` is always unset — `MAX_ADMIN_ERROR_BYTES`),
+the allowlisted `code.public_message()`, `partial_plan` is always unset),
 so they need no runtime cap.
 
 ## Admin enumeration endpoints
@@ -724,6 +756,40 @@ exhaustion (reserve-before-grow refusal) → `ResourceLimit` / 503; admission ov
 `ArithmeticOverflow` / 500; a caught panic → `InternalError` / 500. The enumeration is bounded only by
 the governor (`O(#current mappings)` + `O(#interned names)`), never by a wire constant, and never
 scans `prop_index`.
+
+## Operator documents
+
+The documents of the two operator operations, compaction and backup. No route serves them yet. They are
+JSON only, with no protobuf form. Each starts with `format_version` and is decoded strictly: the version
+first, then no member but the document's own. An absent member is omitted, never `null`. A 64-bit member
+is a JSON integer, read exactly.
+
+### Refusal
+
+The one answer of both operations when they give no report:
+
+```json
+{"format_version":3,"refusal":"busy_reads","writer_age":{"status":"absent"},"oldest_read_age":{"status":"present","age_ms":31000}}
+{"format_version":3,"refusal":"failed","code":"IO_ERROR"}
+```
+
+- `refusal` is one of `already_running`, `busy_scheduler`, `busy_writer`, `busy_reads`,
+  `write_queue_full`, `limit_reached`, `cancelled`, `shutting_down`, `not_configured`, `invalid_label`,
+  `destination_exists` and `failed`.
+- `writer_age` and `oldest_read_age` say how long the write lane had been held and the oldest read had
+  been open: `{"status":"absent"}`, `{"status":"present","age_ms":N}` or `{"status":"not_examined"}`.
+  Both are required with the three `busy_*` words and `write_queue_full`, and refused with the others.
+- `code` is one of the error codes below. It is required with `failed` and refused with the others.
+  There is no message.
+
+**`failed`, whatever its `code`, does not show that nothing was changed or left behind.** A compaction can
+fail after earlier steps have rewritten files. A backup that failed can leave a staging directory beside
+its destination, or the destination itself; one that failed with `INTERNAL_ERROR` can have left a
+complete destination. Look for the label under the backup root before asking again: what is there is
+removed by hand, and until then the same label answers `destination_exists`. A staging directory is a
+`.grax-copy-dir-*` beside the destination, and its name does not contain the label; delete one only after
+confirming that its attempt is abandoned (`durability.md`). `cancelled` for a backup says that no backup
+was made, and `shutting_down` that nothing was started.
 
 ## Error responses
 
@@ -1111,8 +1177,10 @@ defaults, logical cell/depth constraints, stable error semantics, and bounded be
 ### Request-size preflight and correlation
 
 The generated `GraxServer<GrpcAdapter>` is wrapped by one outer Tower service, `GrpcService`
-(`GrpcAdapter::into_service()`), which is the exact service both the in-process harness and the
-`serve_grpc` listener drive. Per request it does the following. Steps 1 and 2 run BEFORE any protobuf
+(`GrpcAdapter::into_service()`), which both the in-process harness and the `serve_grpc` listener
+drive. The listener puts the [request header](#request-headers) checks in front of it: a call they
+refuse does not reach it, and gets its own `x-request-id` and access event there. Per request that
+reaches it, `GrpcService` does the following. Steps 1 and 2 run BEFORE any protobuf
 decode; steps 3 and 4 act on the codec's response:
 
 1. mints one server-owned `x-request-id` (from the shared `ExecutionService`) and injects it into the
@@ -1174,9 +1242,8 @@ defaults to loopback (`GrpcConfig.bind_addr = 127.0.0.1:0`). A non-loopback bind
 per-connection protocol tasks with `tokio::spawn` and never constructs a runtime or thread pool, so the
 listener runs on a current-thread runtime with `rt-multi-thread` forbidden everywhere.
 
-This acknowledgement is a development/security-test escape hatch only. The release
-gate rejects the configuration; a permissive binary carries the release-disabled marker and its
-readiness encoder omits readiness.
+The `grax-server` binary listens on loopback addresses only and has no setting to change that.
+`allow_insecure_remote` exists only for programs that use the library.
 
 ## Logical JSON/protobuf parity
 

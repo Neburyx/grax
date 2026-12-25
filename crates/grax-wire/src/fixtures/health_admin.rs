@@ -167,7 +167,25 @@ fn admin_cases(cases: &mut Vec<FixtureCase>) {
         property_keys: vec!["name".to_owned(), "age".to_owned()],
     };
     cases.push(json_case(Admin, "schema", &schema));
+    operator_cases(cases);
     // The only Admin document a `grax.v1` message carries.
     let twin = proto::wire_schema_to_proto(&schema);
     cases.push(protobuf_case(Admin, "schema", &twin));
+}
+
+/// The documents of the operator operations: JSON only.
+fn operator_cases(cases: &mut Vec<FixtureCase>) {
+    use crate::{WireBusyAges, WireErrorCode, WireObservedAge, WireOperationRefusal};
+    use FixtureFamily::Admin;
+    let busy = WireOperationRefusal::BusyReads(WireBusyAges {
+        writer_age: WireObservedAge::Absent,
+        oldest_read_age: WireObservedAge::Present {
+            age_ms: 9_007_199_254_740_993,
+        },
+    });
+    cases.push(json_case(Admin, "operation_refusal_busy_reads", &busy));
+    let failed = WireOperationRefusal::Failed {
+        code: WireErrorCode::IoError,
+    };
+    cases.push(json_case(Admin, "operation_refusal_failed", &failed));
 }

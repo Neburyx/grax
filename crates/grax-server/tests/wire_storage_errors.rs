@@ -19,7 +19,7 @@ use axum::http::{header, Request, StatusCode};
 use grax::Database;
 use grax_core::{EdgeId, ErrorCode, LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfig};
-use grax_storage::{FaultPlan, FaultStatusKind};
+use grax_storage::{FaultPlan, FaultStatusKind, StorageError};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
     decode_error_response, decode_index_list, decode_terminal_envelope, from_json, proto, to_json,
@@ -167,18 +167,13 @@ impl Seeded {
 
     fn serve(self) -> Served {
         let plan = FaultPlan::new();
-        // The stopped service's threads may hold the store a moment longer.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let storage = loop {
-            match grax_storage::Database::open_with_fault_plan_for_test(&self.path, plan.clone()) {
-                Ok(storage) => break storage,
-                Err(error) => assert!(
-                    error.code() == ErrorCode::DatabaseBusy && Instant::now() < deadline,
-                    "open: {error:?}"
-                ),
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let storage = open_when_free(|| {
+            grax_storage::Database::open_with_fault_plan_for_test(&self.path, plan.clone())
+        });
+        self.served(storage, plan)
+    }
+
+    fn served(self, storage: grax_storage::Database, plan: FaultPlan) -> Served {
         let database = Database::from_storage_for_test(storage).unwrap();
         let service = ExecutionService::start(database.clone(), ServerConfig::default()).unwrap();
         let app = router(Arc::clone(&service), 1 << 20);
@@ -191,6 +186,23 @@ impl Seeded {
             ids: self.ids,
             _authority: self.authority,
         }
+    }
+}
+
+/// Opens a store once a stopped service's threads, which may hold it a moment longer, let go.
+fn open_when_free(
+    open: impl Fn() -> Result<grax_storage::Database, StorageError>,
+) -> grax_storage::Database {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match open() {
+            Ok(storage) => return storage,
+            Err(error) => assert!(
+                error.code() == ErrorCode::DatabaseBusy && Instant::now() < deadline,
+                "open: {error:?}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -521,39 +533,46 @@ async fn assert_writes_on_a_sound_store(statements: &[String]) {
     }
 }
 
-/// Flips a byte in each table file of `family`, which the open store has not read yet.
-fn damage(served: &Served, family: &str) {
-    let storage = served.database.storage();
-    let files = storage.live_table_files_for_test().unwrap();
-    let damaged: Vec<_> = files.iter().filter(|file| file.family == family).collect();
-    assert!(!damaged.is_empty(), "no table file of {family}");
-    for file in damaged {
-        let path = served.path.join(file.name.trim_start_matches('/'));
+/// The names of the live table files of `family`.
+fn table_files(storage: &grax_storage::Database, family: &str) -> Vec<String> {
+    let files = storage.live_table_files_for_test().unwrap().into_iter();
+    let files = files.filter(|file| file.family == family);
+    files.map(|file| file.name).collect()
+}
+
+/// A served store whose `family` table files had a byte flipped while it was closed.
+///
+/// Soon after an ordinary open the engine rewrites flushed tables on its own, which would replace a
+/// file under the test, or copy its blocks out before they are damaged. So no open from the flush on
+/// compacts, and the damage is done before anything can read the files.
+async fn damaged(label: &str, family: &str) -> Served {
+    let seeded = Seeded::new(label).await;
+    let open = || grax_storage::Database::open_uncompacted_for_test(&seeded.path, true);
+    let storage = open_when_free(open);
+    storage.flush_for_test().unwrap();
+    let files = table_files(&storage, family);
+    drop(storage);
+    assert!(!files.is_empty(), "no table file of {family}");
+    for name in &files {
+        let path = seeded.path.join(name.trim_start_matches('/'));
         let mut contents = std::fs::read(&path).unwrap();
         contents[10] ^= 0xFF;
         std::fs::write(&path, contents).unwrap();
     }
-}
-
-/// A served store whose pending data is all in table files.
-async fn flushed(label: &str) -> Served {
-    let seeded = Seeded::new(label).await;
-    let storage = grax_storage::Database::open(&seeded.path);
-    storage.unwrap().flush_for_test().unwrap();
-    seeded.serve()
+    let storage = open_when_free(open);
+    assert_eq!(table_files(&storage, family), files);
+    seeded.served(storage, FaultPlan::new())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_damaged_table_is_corruption() {
     // The label names, which a schema listing reads.
-    let served = flushed("fault-damaged-names").await;
-    damage(&served, "label_rev");
+    let served = damaged("fault-damaged-names", "label_rev").await;
     served.assert_schema(CORRUPTION).await;
     served.assert_still_serves().await;
 
     // The nodes, which a match reads after its column names are out.
-    let served = flushed("fault-damaged-nodes").await;
-    damage(&served, "nodes");
+    let served = damaged("fault-damaged-nodes", "nodes").await;
     let statement = format!("MATCH (n) WHERE '{MARKER}' <> '' RETURN n");
     served
         .assert_everywhere(&statement, Sent::Columns, CORRUPTION)

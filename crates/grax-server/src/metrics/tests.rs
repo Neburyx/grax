@@ -7,6 +7,7 @@ use grax_storage::MemoryClassName;
 
 use super::catalogue::{Group, Kind, Signal, Unit, METRICS};
 use super::registry::{header, sample, Reading, Reason, Registry};
+use crate::readiness::Reason as Served;
 
 /// One parsed sample: name, labels unescaped, value.
 #[derive(Debug, Clone)]
@@ -187,6 +188,18 @@ fn distinct(signal: Signal) -> u64 {
         Signal::RecoveryLogBytes => 507,
         Signal::HealthState(state) => 510 + state as u64,
         Signal::BackgroundErrors => 508,
+        Signal::ReadinessIs(readiness) => 600 + readiness as u64,
+        Signal::ReasonHolds(reason) => 610 + reason as u64,
+        Signal::ReadinessGeneration => 630,
+        Signal::ServiceStateIs(state) => 640 + state as u64,
+        Signal::PressureIs(None) => 650,
+        Signal::PressureIs(Some(pressure)) => 651 + pressure as u64,
+        Signal::ObservedHealth(state) => 660 + state as u64,
+        Signal::HoldObserved(reason, observed) => {
+            670 + 2 * u64::from(reason == Served::MemoryPressure) + observed as u64
+        }
+        Signal::HoldRemaining(reason) => 680 + u64::from(reason == Served::MemoryPressure),
+        Signal::ResidentOverCeiling => 690,
     }
 }
 
@@ -362,6 +375,45 @@ fn every_series_shows_the_value_published_for_it() {
         "store_health_state{state=\"write_unavailable\"} 513",
         "store_health_state{state=\"failed\"} 514",
         "store_background_errors 508",
+        "store_readiness{state=\"ready\"} 600",
+        "store_readiness{state=\"degraded\"} 601",
+        "store_readiness{state=\"not_ready\"} 602",
+        "store_readiness_reason{reason=\"lifecycle_failed\"} 610",
+        "store_readiness_reason{reason=\"stopped\"} 611",
+        "store_readiness_reason{reason=\"stopping\"} 612",
+        "store_readiness_reason{reason=\"draining\"} 613",
+        "store_readiness_reason{reason=\"storage_failed\"} 614",
+        "store_readiness_reason{reason=\"write_unavailable\"} 615",
+        "store_readiness_reason{reason=\"write_check_failing\"} 616",
+        "store_readiness_reason{reason=\"read_check_failing\"} 617",
+        "store_readiness_reason{reason=\"storage_unknown\"} 618",
+        "store_readiness_reason{reason=\"maintenance\"} 619",
+        "store_readiness_reason{reason=\"writer_stopped\"} 620",
+        "store_readiness_reason{reason=\"scheduler_stopped\"} 621",
+        "store_readiness_reason{reason=\"stalled\"} 622",
+        "store_readiness_reason{reason=\"memory_pressure\"} 623",
+        "store_readiness_reason{reason=\"scheduler_failing\"} 624",
+        "store_readiness_generation 630",
+        "store_service_state{state=\"running\"} 640",
+        "store_service_state{state=\"draining\"} 641",
+        "store_service_state{state=\"stopping\"} 642",
+        "store_service_state{state=\"stopped\"} 643",
+        "store_service_state{state=\"failed\"} 644",
+        "store_memory_pressure{state=\"clear\"} 651",
+        "store_memory_pressure{state=\"pressured\"} 652",
+        "store_memory_pressure{state=\"unknown\"} 650",
+        "store_observed_storage_health{state=\"healthy\"} 660",
+        "store_observed_storage_health{state=\"stalled\"} 661",
+        "store_observed_storage_health{state=\"unknown\"} 662",
+        "store_observed_storage_health{state=\"write_unavailable\"} 663",
+        "store_observed_storage_health{state=\"failed\"} 664",
+        "store_readiness_hold_condition_observed{condition=\"stalled\",observed=\"absent\"} 670",
+        "store_readiness_hold_condition_observed{condition=\"stalled\",observed=\"unknown\"} 671",
+        "store_readiness_hold_condition_observed{condition=\"memory_pressure\",observed=\"absent\"} 672",
+        "store_readiness_hold_condition_observed{condition=\"memory_pressure\",observed=\"unknown\"} 673",
+        "store_readiness_hold_remaining_seconds{condition=\"stalled\"} 680",
+        "store_readiness_hold_remaining_seconds{condition=\"memory_pressure\"} 681",
+        "store_resident_over_memory_ceiling 690",
     ]
     .into_iter()
     .map(str::to_owned)

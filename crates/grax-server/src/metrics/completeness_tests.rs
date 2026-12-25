@@ -504,7 +504,11 @@ async fn every_signal_wanted_of_the_store_has_a_value_or_is_a_listed_gap() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let shown = loop {
         let shown = scrape(&service).await;
-        let observed = Group::ALL.iter().all(|group| {
+        // The readiness answer is taken at the scrape, so its group has no age.
+        let mut aged = Group::ALL
+            .iter()
+            .filter(|group| **group != Group::Readiness);
+        let observed = aged.all(|group| {
             let age = format!("store_sample_age_seconds{{group=\"{}\"}}", group.label());
             shown.contains_key(&age)
         });

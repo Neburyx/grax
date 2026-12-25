@@ -12,6 +12,9 @@ mod completeness_tests;
 #[cfg(test)]
 mod index_tests;
 mod memory;
+mod readiness;
+#[cfg(test)]
+mod readiness_tests;
 mod registry;
 mod sampler;
 #[cfg(test)]

@@ -258,7 +258,7 @@ function fake() {
     worker,
     create: vi.fn(() => worker),
     say: (step: LayoutStep) => worker.onmessage?.({ data: step } as MessageEvent<LayoutStep>),
-    fail: () => worker.onerror?.(new Event('error') as ErrorEvent),
+    breakDown: () => worker.onerror?.(new Event('error') as ErrorEvent),
   };
 }
 const positions = (from: number) => [
@@ -314,7 +314,7 @@ describe('startLayout', () => {
     stop?.();
     expect(first.worker.terminate).toHaveBeenCalledTimes(1);
     first.say({ positions: positions(20), done: 100, final: true });
-    first.fail();
+    first.breakDown();
     expect(where(graph)).toEqual(positions(10));
     expect([kept.iterations, kept.settled]).toEqual([50, false]);
     expect(finished).not.toHaveBeenCalled();
@@ -405,12 +405,12 @@ describe('startLayout', () => {
   it('ends a worker that fails, leaving the drawing where it was', () => {
     const graph = drawing(['a', 'b']);
     const kept = arrangement();
-    const { worker, create, fail } = fake();
+    const { worker, create, breakDown } = fake();
     const finished = vi.fn();
     startLayout(graph, kept, finished, create);
     const before = where(graph);
-    fail();
-    fail();
+    breakDown();
+    breakDown();
     expect(worker.terminate).toHaveBeenCalledTimes(1);
     expect(finished.mock.calls).toEqual([[false]]);
     expect(where(graph)).toEqual(before);

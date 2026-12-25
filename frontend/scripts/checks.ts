@@ -195,6 +195,8 @@ export const REQUIRED_CASES: Record<string, number> = {
   'packages/client/test/slots.test.ts': 25,
   'packages/client/test/stop.test.ts': 111,
   'packages/client/test/worker.test.ts': 8,
+  'packages/graph-view/test/graph.test.ts': 9,
+  'packages/graph-view/test/layout.test.ts': 22,
   'packages/graph-view/test/limits.test.ts': 11,
   'packages/graph-view/test/model.test.ts': 21,
   'packages/language/test/complete.test.ts': 101,

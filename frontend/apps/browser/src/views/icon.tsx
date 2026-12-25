@@ -33,6 +33,7 @@ const ICONS = {
     </>
   ),
   moon: <path d="M13 9.5A5.5 5.5 0 1 1 6.5 3a4.5 4.5 0 0 0 6.5 6.5z" />,
+  refresh: <path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3" />,
   close: <path d="M4 4l8 8M12 4l-8 8" />,
   pin: <path d="M5.5 2.5h5M6.5 2.5v4L4.5 9h7l-2-2.5v-4M8 9v4.5" />,
   up: <path d="M4 10l4-4 4 4" />,

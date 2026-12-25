@@ -6,6 +6,7 @@ import { readSchema } from '@grax/client';
 import type { Schema } from '@grax/wire';
 import type { Mark } from '../format/words.ts';
 import type { Controller } from './controller.ts';
+import { feedLabels } from './label-colours.ts';
 import { profiles } from './profile.ts';
 
 export type Read =
@@ -82,6 +83,8 @@ export function reload(): Promise<Outcome> {
     }
     // The same object stays, so that nothing is drawn or told again.
     if (isCurrent(result.schema)) return 'same';
+    // Before it is told of, so that nothing drawn from it takes a colour out of this order.
+    feedLabels(result.schema.labels);
     publish({ state: 'read', ...result.schema });
     return 'changed';
   });

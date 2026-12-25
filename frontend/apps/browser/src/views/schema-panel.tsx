@@ -15,6 +15,7 @@ import { get, isStale, type Read, reload, subscribe } from '../state/schema.ts';
 import { Chip } from './chip.tsx';
 import { DbText } from './db-text.tsx';
 import { DrawerActions } from './drawer.tsx';
+import { IconButton } from './icon.tsx';
 
 /** A listed name draws no more than this. What a press inserts is the whole of it. */
 const DRAWN = 200;
@@ -140,12 +141,10 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
   }, []);
   const actions = useContext(DrawerActions);
   const again = (
-    <button
+    <IconButton
       ref={refresh}
-      type="button"
-      className="icon-button"
-      aria-label="Refresh"
-      title="Refresh"
+      icon="refresh"
+      label="Refresh"
       aria-disabled={stale}
       aria-describedby={stale ? 'stale' : undefined}
       // Once for a press: neither the second click of a pair nor a held key asks again.
@@ -155,11 +154,7 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
       onKeyDown={(event) => {
         if (event.repeat && event.key === 'Enter') event.preventDefault();
       }}
-    >
-      <svg className="i" viewBox="0 0 16 16" aria-hidden="true">
-        <path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3" />
-      </svg>
-    </button>
+    />
   );
   return (
     <div className="schema">

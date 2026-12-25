@@ -44,6 +44,11 @@
   gap: 2px 8px;
 }
 
+/* The end's name. */
+.history .end {
+  font-weight: 600;
+}
+
 .history time {
   color: var(--text-2);
 }

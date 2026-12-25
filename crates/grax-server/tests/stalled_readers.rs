@@ -1,0 +1,286 @@
+//! A client that stops taking a streamed read's response: the read's slot, memory and snapshot come
+//! back within a bound whether or not it ever reads again, and what it reads afterwards does not
+//! pass for a complete result. A client that reads slowly gets the whole result, however long its
+//! rows stay in the row channel.
+//!
+//! The clients are plain sockets against real listeners.
+
+#[path = "support/stalled_clients.rs"]
+mod clients;
+
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use grax::{Database, SchedulerConfig};
+use grax_server::{ExecutionService, HttpConfig, Listener, ServerConfig};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+use grax_wire::{WireFramingPreference, WireTerminalBody};
+
+use clients::*;
+
+/// The limit under test, and how long past it the test waits before calling the read held.
+const LIMIT: Duration = Duration::from_secs(1);
+const BOUND: Duration = Duration::from_secs(10);
+/// Long enough for the buffers to fill first, so that the deadline passes on a stalled stream.
+const DEADLINE: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy)]
+enum Limit {
+    SlowClient,
+    Deadline,
+}
+
+#[tokio::test]
+async fn http_stalled_reader_is_released_by_the_slow_client_limit() {
+    stalled_reader(Limit::SlowClient).await;
+}
+
+#[tokio::test]
+async fn http_stalled_reader_is_released_by_the_query_deadline() {
+    stalled_reader(Limit::Deadline).await;
+}
+
+/// A database of `rows` blobs, with no repeat scheduler ticks, so that a count of open read
+/// transactions above the one taken here is a read's own.
+struct Store {
+    database: OwnedTemporaryDatabase<Database>,
+    idle_reads: u64,
+}
+
+impl Store {
+    async fn seeded(rows: i64) -> Self {
+        let cleanup = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("stalled-reader").expect("reserve"),
+        );
+        let quiet = SchedulerConfig {
+            poll_interval: Duration::from_secs(3600),
+            ..SchedulerConfig::default()
+        };
+        let database = OwnedTemporaryDatabase::create(&cleanup, |path| {
+            Database::create_with_scheduler_config(path, quiet)
+        })
+        .expect("create database");
+        let db = database.handle();
+        assert!(wait_until(PATIENT, || db.scheduler_idle_waits() >= 1).await);
+        seed(db, rows);
+        let idle_reads = db.storage().open_read_txn_count();
+        Self {
+            database,
+            idle_reads,
+        }
+    }
+
+    fn db(&self) -> &Database {
+        self.database.handle()
+    }
+
+    fn close(self) {
+        self.database.close().expect("close database");
+    }
+}
+
+/// One read at a time, so a second shows whether the first still holds its place.
+fn one_read() -> ServerConfig {
+    ServerConfig {
+        max_read_concurrency: 1,
+        max_inflight_reads: 1,
+        ..ServerConfig::default()
+    }
+}
+
+async fn open(service: &Arc<ExecutionService>) -> (Listener, TcpStream) {
+    let listener = Listener::bind_http(service.clone(), HttpConfig::default())
+        .await
+        .expect("HTTP binds");
+    let client = send_http(listener.bound_addr(), WireFramingPreference::Ndjson);
+    (listener, client)
+}
+
+async fn next_read_is_admitted(service: &ExecutionService) -> bool {
+    let next = service
+        .execute_read(
+            "MATCH (p:Person) RETURN p.seq LIMIT 1".to_owned(),
+            Default::default(),
+        )
+        .await;
+    next.is_ok()
+}
+
+async fn finish(service: Arc<ExecutionService>, listener: Listener, store: Store) {
+    grax_server::shutdown(service).await.expect("shutdown");
+    let _ = listener.join_until(Instant::now() + PATIENT).await;
+    store.close();
+}
+
+async fn stalled_reader(limit: Limit) {
+    let store = Store::seeded(ROWS).await;
+    // One batch in the channel, so the producer is still reading the store when the client stops.
+    let mut config = ServerConfig {
+        batch_channel_capacity: 1,
+        slow_client_timeout: Duration::from_secs(600),
+        default_query_deadline: Duration::from_secs(300),
+        ..one_read()
+    };
+    match limit {
+        Limit::SlowClient => config.slow_client_timeout = LIMIT,
+        Limit::Deadline => config.default_query_deadline = DEADLINE,
+    }
+    let floor = config.min_per_query_budget;
+    let service = ExecutionService::start(store.db().clone(), config).expect("start");
+    let idle = service.reserved_bytes();
+
+    let (listener, mut client) = open(&service).await;
+
+    // The client reads nothing from here on.
+    let admitted = wait_until(PATIENT, || service.reserved_bytes() >= idle + floor).await;
+    assert!(admitted, "the read was never admitted");
+    let released = wait_until(DEADLINE + BOUND, || service.reserved_bytes() < idle + floor).await;
+    assert!(
+        released,
+        "the stalled read still holds {} bytes",
+        service.reserved_bytes() - idle
+    );
+    assert!(
+        next_read_is_admitted(&service).await,
+        "the only read slot is still taken"
+    );
+    let db = store.db().clone();
+    let idle_reads = store.idle_reads;
+    assert!(
+        wait_until(BOUND, || db.storage().open_read_txn_count() == idle_reads).await,
+        "the read's snapshot is still open"
+    );
+    drop(db);
+
+    // The client starts reading again.
+    tokio::task::spawn_blocking(move || assert_http_end(&mut client))
+        .await
+        .expect("the client's end");
+
+    finish(service, listener, store).await;
+}
+
+/// Slow for several times the limit, then as fast as it comes.
+const SLOW_LIMIT: Duration = Duration::from_secs(2);
+const SLOW: Pace = Some((256 * 1024, Duration::from_secs(12)));
+
+#[tokio::test]
+async fn a_slow_http_client_keeps_a_read_that_waits_on_it() {
+    slow_reader().await;
+}
+
+async fn slow_reader() {
+    let store = Store::seeded(ROWS).await;
+    // One batch in the channel, so the producer waits on this client for as long as it can.
+    let config = ServerConfig {
+        batch_channel_capacity: 1,
+        slow_client_timeout: SLOW_LIMIT,
+        ..one_read()
+    };
+    let service = ExecutionService::start(store.db().clone(), config).expect("start");
+    let (listener, mut client) = open(&service).await;
+
+    let rows = tokio::task::spawn_blocking(move || read_http_rows(&mut client, SLOW))
+        .await
+        .expect("the slow client");
+    assert_eq!(rows, Some(ROWS as u64), "the slow client was cut");
+
+    finish(service, listener, store).await;
+}
+
+/// One record far larger than the client takes in a limit's time.
+#[tokio::test]
+async fn a_slow_http2_client_gets_the_whole_of_a_large_row() {
+    const ROWS: i64 = 100;
+    // Each column is one value, under the cap on a value's size.
+    const COLUMNS: [&str; 5] = ["a", "b", "c", "d", "e"];
+    let store = Store::seeded(ROWS).await;
+    let config = ServerConfig {
+        max_batch_bytes: 8 << 20,
+        slow_client_timeout: SLOW_LIMIT,
+        ..one_read()
+    };
+    let service = ExecutionService::start(store.db().clone(), config).expect("start");
+    let listener = Listener::bind_http(service.clone(), HttpConfig::default())
+        .await
+        .expect("HTTP binds");
+    let address = listener.bound_addr();
+
+    let body = tokio::task::spawn_blocking(move || {
+        let columns = COLUMNS.map(|name| format!("collect(p.blob) AS {name}"));
+        let statement = format!("MATCH (p:Person) RETURN {}", columns.join(", "));
+        read_h2_body(&mut send_h2_stream(address, &statement), SLOW)
+    })
+    .await
+    .expect("the slow client")
+    .expect("the slow client was cut");
+    let records = std::str::from_utf8(&body).expect("UTF-8");
+    assert!(
+        records.len() > COLUMNS.len() * ROWS as usize * BLOB,
+        "the row is missing"
+    );
+    let last = records.lines().last().expect("a terminal record");
+    assert!(last.contains(r#""kind":"clean""#), "got {last}");
+
+    finish(service, listener, store).await;
+}
+
+#[tokio::test]
+async fn a_stalled_http2_stream_is_released_and_its_connection_kept() {
+    let store = Store::seeded(ROWS).await;
+    let config = ServerConfig {
+        batch_channel_capacity: 1,
+        slow_client_timeout: LIMIT,
+        ..one_read()
+    };
+    let floor = config.min_per_query_budget;
+    let service = ExecutionService::start(store.db().clone(), config).expect("start");
+    let idle = service.reserved_bytes();
+    let listener = Listener::bind_http(service.clone(), HttpConfig::default())
+        .await
+        .expect("HTTP binds");
+    let address = listener.bound_addr();
+
+    // It takes no more than the first window, while the server waits for another call's body.
+    let mut client = tokio::task::spawn_blocking(move || {
+        let mut client = send_h2_stream(address, SCAN);
+        send_unfinished_h2_request(&mut client);
+        read_to_h2_headers(&mut client);
+        client
+    })
+    .await
+    .expect("the client");
+
+    let released = wait_until(BOUND, || service.reserved_bytes() < idle + floor).await;
+    assert!(released, "the stalled stream still holds its memory");
+    assert!(
+        next_read_is_admitted(&service).await,
+        "the only read slot is still taken"
+    );
+
+    let body = tokio::task::spawn_blocking(move || {
+        grant(&mut client, 1 << 30);
+        read_h2_body(&mut client, None)
+    })
+    .await
+    .expect("the client's end")
+    .expect("the connection was closed");
+    let records = std::str::from_utf8(&body).expect("UTF-8");
+    let last = records.lines().last().expect("a terminal record");
+    assert!(
+        last.contains(r#""kind":"reason""#) && last.contains(r#""reason":"cancelled""#),
+        "got {last}"
+    );
+
+    finish(service, listener, store).await;
+}
+
+/// Either the body is cut short, or its last record says the result is not complete.
+fn assert_http_end(stream: &mut TcpStream) {
+    let end = read_http(stream, None);
+    assert!(
+        !matches!(end, Some(WireTerminalBody::Clean { .. })),
+        "a stalled read ended as a complete result"
+    );
+}

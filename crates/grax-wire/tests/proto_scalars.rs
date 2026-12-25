@@ -1,5 +1,5 @@
 //! The scalar, enum, handle and deadline conversions of `grax_wire::proto`. This file proves
-//! exhaustiveness and the 40-code `ErrorCode` round trip only; the declaration-order proof of
+//! exhaustiveness and the 41-code `ErrorCode` round trip only; the declaration-order proof of
 //! `grax_core`'s `ErrorCode` lives in `proto_tags.rs`.
 
 use std::collections::BTreeSet;
@@ -60,7 +60,7 @@ const CORE_CODES: [CoreCode; 41] = [
 const HANDLE: &str = "AAECAwQFBgcICQoLDA0ODw";
 
 #[test]
-fn error_codes_round_trip_all_40() {
+fn error_codes_round_trip_all_41() {
     let mut values = BTreeSet::new();
     for core in CORE_CODES {
         let wire = WireErrorCode::from(core);
@@ -85,7 +85,7 @@ fn error_code_unspecified_and_unknown_are_rejected() {
         Err(WireError::UnknownEnum)
     );
     assert_eq!(ErrorCode::try_from(0), Ok(ErrorCode::Unspecified));
-    for raw in [41, -1, i32::MIN, i32::MAX] {
+    for raw in [42, -1, i32::MIN, i32::MAX] {
         assert!(ErrorCode::try_from(raw).is_err(), "{raw}");
     }
 }

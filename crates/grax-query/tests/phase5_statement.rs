@@ -1311,14 +1311,14 @@ mod phase5_statement {
         ];
         assert_eq!(
             all_codes.len(),
-            40,
+            41,
             "the taxonomy must have exactly 41 codes"
         );
 
         let tags: HashSet<&'static str> = all_codes.iter().map(|c| error_code_tag(*c)).collect();
         assert_eq!(
         tags.len(),
-        40,
+        41,
         "all 41 tags must be pairwise unique -- a duplicate/missing entry would collapse this set"
     );
 

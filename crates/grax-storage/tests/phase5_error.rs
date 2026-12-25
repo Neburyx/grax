@@ -119,7 +119,7 @@ mod phase5_error {
         }
         assert_eq!(
             seen.len(),
-            40,
+            41,
             "all 41 ErrorCode variants must be exercised"
         );
 

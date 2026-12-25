@@ -5030,7 +5030,7 @@ mod phase5_gate {
         ];
         assert_eq!(
             all.len(),
-            40,
+            41,
             "the enumerated set must cover exactly 41 codes"
         );
 

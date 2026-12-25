@@ -6,7 +6,8 @@ const USAGE: &str =
     "usage: cargo xtask <gate [0c|6|all]|ci|feature-policy|wire-contract|production-binary|coverage --profile <a5|a6>|coverage-qualify|\
      coverage-produce|coverage-diff --input <export> --base <rev> --min-lines <0-100>|\
      perf-gate --baseline p5 --contract <path> --hard-floors <HF-1,...> --on-miss require-adr-amendment|\
-     perf-gate --r10 --before <dir> --after <dir>>";
+     perf-gate --r10 --before <dir> --after <dir>|\
+     test-counts update <gate log>>";
 
 fn exit_code(passed: bool) -> i32 {
     if passed {
@@ -58,6 +59,7 @@ fn main() {
         [stage, rest @ ..] if stage == "coverage-produce" => {
             xtask::coverage_qualifier::produce_command::run(rest)
         }
+        [stage, rest @ ..] if stage == "test-counts" => xtask::gate::counts::run(rest),
         [stage, rest @ ..] if stage == "perf-gate" => xtask::perf_gate::command::run(rest),
         _ => {
             eprintln!("{USAGE}");

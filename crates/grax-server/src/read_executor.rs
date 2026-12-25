@@ -2229,13 +2229,14 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
         }
     };
 
+    // Before the terminal, so that a consumer which observes it knows the charge is gone.
+    owner.params.release();
+
     // Release the execution permit only AFTER the terminal (incl. any panic reporting) is fully built,
     // and BEFORE publishing it (BINDING #3): a consumer that observes the terminal knows the snapshot
     // AND the execution permit are already reclaimed, and no post-permit step can block this thread.
     // Dropping the `ActivePermit` releases the permit AND decrements `active_reads` together, so the
     // active count reflects exactly the permit-held duration (review #1).
-    // Before the terminal, so that a consumer which observes it knows the charge is gone.
-    owner.params.release();
     owner.release_execution();
     #[cfg(test)]
     record_streaming_producer_drop_step(

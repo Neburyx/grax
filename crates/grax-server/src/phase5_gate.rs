@@ -9822,8 +9822,7 @@ async fn a_queued_index_change_or_profile_past_its_deadline_is_a_deadline_on_bot
     drop(svc);
 }
 
-/// Memory for one execution slot's holder is taken; the parameters of a read that waits behind it
-/// are charged until it ends, and one whose parameters do not fit is refused.
+/// A service with one execution slot, held by a first read, so that every further read waits.
 struct WaitingReadParameters {
     svc: Arc<ExecutionService>,
     occupier: crate::ServerReadHandle,

@@ -21,6 +21,7 @@ mod listener;
 mod listener_control;
 mod metrics;
 mod operator;
+mod operator_wire;
 mod panic_hook;
 mod query_registry;
 mod read_executor;
@@ -87,6 +88,7 @@ pub use hosted::{
 pub use backup::BackupError;
 pub use lifecycle::{FailureCause, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome};
 pub use operator::{CompactionError, OperationAtShutdown, OperationKind, OperationOutcome};
+pub use operator_wire::{backup_document, compaction_document};
 pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdownError};
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
 // HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, `GET /ready`,

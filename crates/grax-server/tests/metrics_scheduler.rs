@@ -36,8 +36,8 @@ async fn scrape(app: &axum::Router) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-/// Scrapes until the failure count is at least `count`.
-async fn after_failures(app: &axum::Router, count: u64) -> String {
+/// Scrapes until the failure count is at least `count`, and returns the answer and its count.
+async fn after_failures(app: &axum::Router, count: u64) -> (String, u64) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let text = scrape(app).await;
@@ -45,8 +45,8 @@ async fn after_failures(app: &axum::Router, count: u64) -> String {
             .lines()
             .find_map(|line| line.strip_prefix("store_scheduler_consecutive_failures "))
             .map(|value| value.parse::<u64>().unwrap());
-        if failures >= Some(count) {
-            return text;
+        if let Some(failures) = failures.filter(|failures| *failures >= count) {
+            return (text, failures);
         }
         assert!(Instant::now() < deadline, "{text}");
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -85,11 +85,12 @@ async fn a_refused_index_build_is_counted_and_named_once() {
     let service = ExecutionService::start(database, ServerConfig::default()).unwrap();
     let app = router(service.clone(), grax_wire::MIN_RESPONSE_BYTES);
 
-    let text = after_failures(&app, 1).await;
+    let (text, failures) = after_failures(&app, 1).await;
     let counted = "store_scheduler_failing_subjects{code=\"WRITE_TOO_LARGE\",kind=\"job\"} 1";
     assert!(text.lines().any(|line| line == counted), "{text}");
     let generation = service.readiness().generation;
-    after_failures(&app, 3).await;
+    // One more than was seen, so that it is a later reading.
+    after_failures(&app, failures + 1).await;
     // A later failure is another answer.
     assert!(service.readiness().generation > generation);
 

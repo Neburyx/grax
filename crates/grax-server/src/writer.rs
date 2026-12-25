@@ -3313,7 +3313,8 @@ fn process_batch(
             // work (real `w.commit()`, dict publish, effects, wake -- a panic after `CommitEntered`
             // is still possible there), which only runs after the
             // callback above already returned `Ok(())`, meaning the edge-4 loop already completed
-            // for EVERY survivor; every one finishes through edge 6 with `Panicked`.
+            // for EVERY survivor; every one finishes through edge 6, with `CommitUnknown` once the
+            // engine's commit had begun and `Panicked` before that.
             let panic_location = crate::panic_hook::take_stashed_location();
             for (slot, &idx) in entry_slots.iter().zip(survivors.iter()) {
                 log_query_panic(
@@ -5893,7 +5894,8 @@ mod write_record_tests {
                     unpublished: 1,
                 }
             );
-            assert_eq!(outcome_events(&capture, "a"), ["committed None true"]);
+            // Sealed, so published by its drop; only the tail, never reached, logs a member's outcome.
+            assert_eq!(outcome_events(&capture, "a"), [""; 0]);
             assert_eq!(outcome_events(&capture, "b"), [UNKNOWN_LOST]);
         });
     }

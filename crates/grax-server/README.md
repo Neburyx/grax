@@ -306,7 +306,8 @@ fsync begins, it is never interrupted:
 The mapping from any terminal candidate to a recorded status is total: `Ok(_) → Committed`, an error
 with the code `OUTCOME_UNKNOWN` → `Unknown`, and any other error → `Failed(error.code())`.
 **`OUTCOME_UNKNOWN`** (HTTP 500, gRPC `Unknown`) is answered when the storage engine's own commit
-returned an error that does not prove nothing was written: the change may or may not have been
+returned an error that does not prove nothing was written, or when the write's execution stopped
+unexpectedly after that commit had begun: the change may or may not have been
 stored, so read the data back before you repeat the request
 ([wire format, "Unknown outcomes"](../../spec/wire-format.md#unknown-outcomes)). A client that loses
 the connection before an answer arrives is in the same position (ADR-037).

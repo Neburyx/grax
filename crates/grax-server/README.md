@@ -227,7 +227,7 @@ convenience `router` wrapper) build the complete route surface:
 |---|---|---|
 | `POST` | `/query` | Execute a query (read, write, or DDL, per the request's mode) |
 | `GET` | `/health` | Service health/introspection |
-| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. One stuck read stops all sampling: the other group keeps its last values, and only `store_sample_age_seconds` shows it; not subject to `max_response_bytes` |
+| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. The index figures are read only from the first request on, so that one shows none; each read of them takes one of `max_open_read_txns` while it runs, so with `max_read_concurrency` as high as that limit a client read can be refused as busy meanwhile. One stuck read stops all sampling: the other groups keep their last values, and only `store_sample_age_seconds` shows it; not subject to `max_response_bytes` |
 | `GET` | `/indexes` | Enumerate indexes |
 | `POST` | `/indexes` | Create an index (committing) |
 | `DELETE` | `/indexes` | Drop an index (committing) |
@@ -375,7 +375,8 @@ involved.
 
 `ExecutionService::readiness()` says whether the service should be given work: `ready`, `degraded`
 (ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds. `Health`
-carries the answer and the reasons over HTTP and gRPC (`spec/wire-format.md`). The service looks about
+carries the answer, the reasons and, for a condition that is held, the time left over HTTP and gRPC
+(`spec/wire-format.md`). The service looks about
 once a second and logs a change it finds as `readiness changed`, so one that comes and goes between two
 looks, as a short compaction can, is not logged; in a shutdown the last such line is the one that says
 the service is draining.

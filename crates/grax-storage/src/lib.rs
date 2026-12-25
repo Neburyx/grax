@@ -35,6 +35,9 @@ pub use conformance::{
     EngineObservation, Finding, FindingKind, GovernorFigures, LifecycleOperation, Mismatch,
     ResidentSize, Row, RowOutcome, RowResult, SampleClasses, Verdict,
 };
+pub use db::index_summary::{
+    CleanupBacklog, GenerationCounts, IndexSummary, IndexSummaryUnavailable, JobCounts,
+};
 pub use db::{
     Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,
     RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
@@ -260,10 +263,11 @@ pub enum StorageError {
     #[error("invalid argument: {reason}")]
     InvalidArgument { reason: &'static str },
     /// An `Online` generation must remain exact (ADR-030): a `SET`/create that would make
-    /// `(label, prop)`'s indexed value unencodable fails the **entire** user transaction (the
-    /// `WriteTxn` is poisoned, mirroring [`StorageError::WriteTooLarge`]) rather than silently
-    /// skipping or staling the index entry. A `Building` generation's own encoding failure instead
-    /// records `Failed` in the same commit and does **not** produce this error — the write proceeds.
+    /// `(label, prop)`'s indexed value unencodable is refused, before it stages anything, rather
+    /// than silently skipping or staling the index entry. The transaction can go on and commit what
+    /// it had staged before. A refused create reserves no id: `node` is the one the next node takes.
+    /// A `Building` generation's own encoding failure instead records `Failed` in the same commit
+    /// and does **not** produce this error — the write proceeds.
     #[error("indexed property (label={label:?}, prop={prop:?}) on node {node} is not encodable: {reason}")]
     IndexEncodingError {
         label: LabelId,

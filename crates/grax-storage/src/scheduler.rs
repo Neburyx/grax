@@ -1025,8 +1025,9 @@ fn sweep(
             let in_hand = batch.jobs.get(at).copied();
             // The list is freed, then its reservation is released, before the next batch is built.
             drop(batch);
-            // Early exit: a stop, a pause or the wait they cancelled resumes at the job in hand. An error of the store's passes it, so that one job's failing reads do not keep the
-            // jobs behind it from running; it is met again when the sweep comes round.
+            // Early exit: a stop, a pause or the wait they cancelled resumes at the job in hand. An
+            // error of the store's passes it, so that one job's failing reads do not keep the jobs
+            // behind it from running; it is met again when the sweep comes round.
             // Finding it is best effort: the sweep has already ended, so a lookup that fails keeps
             // the batch's own start and leaves the first error to be returned.
             if !matches!(drove, Ok(Drove::Done | Drove::Squeezed)) {
@@ -2673,6 +2674,32 @@ mod phase5_tests {
         let second = run_tick(db, &shared, 4, &mut position).unwrap();
         assert!(second.swept && !second.unfinished);
         assert_eq!((online(db, &jobs).len(), position), (3, None));
+    }
+
+    /// A pause or a stop that cancels a job's wait for the write lane is no fault of the job's: the
+    /// next sweep begins at it.
+    #[test]
+    fn a_cancelled_wait_leaves_the_position_at_the_job_in_hand() {
+        let owned = open_store("sweep-cancelled-wait");
+        let db = owned.handle();
+        let job = pending(db, 1, 1);
+        pending(db, 2, 1);
+        let held = db.begin_write().unwrap();
+        let (shared, mut position) = (SchedulerShared::new(), None);
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_tick(db, &shared, 4, &mut position));
+            let queued = wait_until(|| db.write_gate_waiters().maintenance);
+            // Cancelled whether or not it was seen queued, so that the worker ends.
+            shared.token().cancel();
+            let result = worker.join().unwrap();
+            assert!(queued, "the segment never queued for the lane");
+            result
+        });
+        held.rollback();
+
+        // A cancelled wait ends the tick short and is no error of its own.
+        assert!(!result.unwrap().swept);
+        assert_eq!(position, Some(row_of(db, job)));
     }
 
     /// An error at the second job of a batch of several, after the first finished, leaves the

@@ -415,7 +415,7 @@ fn fails_over_a_node(tag: &str, missing: bool) {
 }
 
 #[test]
-fn a_node_the_label_index_names_but_nodes_lacks_is_one_jobs_error() {
+fn a_node_the_label_index_names_but_nodes_lacks_fails_that_jobs_build() {
     fails_over_a_node("dr-missing-node", true);
 }
 
@@ -473,7 +473,7 @@ fn unreadable_node(path: &Path, target: &Target) {
 }
 
 #[test]
-fn an_unreadable_node_record_is_one_jobs_error() {
+fn an_unreadable_node_record_fails_that_jobs_build() {
     fails_over_a_node("dr-node", false);
 }
 

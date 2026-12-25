@@ -16,12 +16,12 @@ use crate::kv::identity::{
     refuse_unresolved_target, CompatibilityMismatch, DetectedIdentity, IntendedIdentity,
     LayoutFinding, RecordedEngine,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::lifecycle::MaintenanceOutcome;
 use crate::kv::lifecycle::{
-    database_physical_bytes, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
+    database_physical_bytes, flush_parent, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
     MeasurementAvailability, SelectedDatabaseLifecycle,
 };
-#[cfg(any(test, feature = "fault-injection"))]
-use crate::kv::lifecycle::{flush_parent, MaintenanceOutcome};
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::owner::TableSettingsForTest;
 use crate::kv::owner::{
@@ -878,7 +878,8 @@ pub type StoreRows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
 impl Database {
     /// Create a new database, generating and persisting a fresh lineage UUID. It refuses a target
     /// that already exists, whatever its kind, with a typed refusal: it never replaces, truncates,
-    /// re-keys or adopts one.
+    /// re-keys or adopts one. If the folder that holds the new store cannot be flushed, the create
+    /// returns that error and leaves the store it made in place.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::create_with_limits(path, WriteLimits::default())
     }
@@ -6701,9 +6702,7 @@ pub(crate) fn is_job_error(error: &StorageError) -> bool {
     match error {
         // Every `Codec` a segment can meet comes from a row's bytes or the adapter's own checks:
         // the engine's statuses never become one.
-        StorageError::Codec(_)
-        | StorageError::MissingNode(_)
-        | StorageError::IndexJobNotFound { .. } => true,
+        StorageError::Codec(_) | StorageError::IndexJobNotFound { .. } => true,
         StorageError::Corrupt(text) => {
             text.starts_with(CATALOG_ROW_MISSING)
                 || text.starts_with(DAMAGED_VALUE_COUNT)

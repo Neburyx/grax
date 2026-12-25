@@ -272,3 +272,21 @@ fn an_unwound_value_without_an_index_names_the_missing_index() {
         }
     });
 }
+
+#[test]
+fn the_missing_index_error_names_only_what_an_index_would_serve() {
+    with_db(
+        &["CREATE (:A {k: 1}), (:B {k: 1}), (:P {name: 'a'})"],
+        |db| {
+            let two = "UNWIND [1] AS x MATCH (a:A {k: x}) MATCH (b:B {k: x}) CREATE (a)-[:R]->(b)";
+            let error = run(db, two, params! {}).expect_err(two);
+            assert!(
+                error.contains(":A(k)") && !error.contains(":B(k)"),
+                "one node at a time: {error}"
+            );
+            let other = "WITH 'a' AS k UNWIND [1] AS x MATCH (p:P {nokey: k}) RETURN p";
+            let error = run(db, other, params! {}).expect_err(other);
+            assert!(!error.contains("nokey"), "no index would serve it: {error}");
+        },
+    );
+}

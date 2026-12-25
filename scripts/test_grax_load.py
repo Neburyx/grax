@@ -90,6 +90,15 @@ class RefusedWrite(unittest.TestCase):
                 self.assertEqual(server.handles[0], server.handles[1], shape)
 
 
+class UnknownCommit(unittest.TestCase):
+    def test_is_sent_once_and_left_unknown_in_either_shape(self):
+        for shape in (turned_away, terminal):
+            with Server((500, shape("OUTCOME_UNKNOWN"))) as server:
+                with self.assertRaises(grax_load.UnknownOutcome):
+                    server.send()
+                self.assertEqual(len(server.handles), 1, shape)
+
+
 class OtherRefusal(unittest.TestCase):
     def test_a_busy_server_is_asked_again_under_a_new_handle(self):
         for shape in (turned_away, terminal):

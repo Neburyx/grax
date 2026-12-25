@@ -98,6 +98,8 @@ describe('forwarder', { timeout: 30_000 }, () => {
       response.writeHead(409, {
         'Content-Type': 'application/json',
         'X-Request-Id': '7',
+        'X-Content-Type-Options': 'nosniff',
+        'Cross-Origin-Resource-Policy': 'same-site',
         'Set-Cookie': 'a=b',
         'Access-Control-Allow-Origin': '*',
         'Keep-Alive': 'timeout=9',
@@ -115,6 +117,9 @@ describe('forwarder', { timeout: 30_000 }, () => {
     );
     expect(seen[0]?.headers.host).toBe(`127.0.0.1:${upstream}`);
     expect(response.headers['x-request-id']).toBe('7');
+    // The upstream's own value, not one the guard would give a refusal.
+    expect(response.headers['x-content-type-options']).toBe('nosniff');
+    expect(response.headers['cross-origin-resource-policy']).toBe('same-site');
     for (const name of ['set-cookie', 'access-control-allow-origin', 'proxy-authenticate']) {
       expect(response.headers[name]).toBeUndefined();
     }
@@ -354,6 +359,28 @@ describe('forwarder', { timeout: 30_000 }, () => {
     expect(await sending(port, `Origin: http://127.0.0.1:${port}`)).toMatch(/^HTTP\/1\.1 403 /);
     expect(seen).toHaveLength(0);
   });
+
+  it.each([
+    [403, { Origin: 'http://evil.example' }, 'POST', '/query'],
+    [405, {}, 'DELETE', '/query'],
+    [415, { 'Content-Type': 'text/plain' }, 'POST', '/query'],
+    [502, {}, 'POST', '/query'],
+  ])(
+    'says of its own %i what the server says of every answer',
+    async (status, more, method, path) => {
+      const { port } = await guarded((incoming) => incoming.socket.destroy());
+      const headers = { ...sent(port), ...more };
+      const outgoing = request({ port, host: '127.0.0.1', method, path, headers, agent: false });
+      outgoing.end('{}');
+      const response = await answerTo(outgoing);
+      expect([
+        response.statusCode,
+        response.headers['x-content-type-options'],
+        response.headers['cross-origin-resource-policy'],
+      ]).toEqual([status, 'nosniff', 'same-origin']);
+      response.resume();
+    },
+  );
 
   it('serves the rest itself', async () => {
     const { port, seen } = await guarded(ok);

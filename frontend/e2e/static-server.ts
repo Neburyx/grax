@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { extname, join, relative } from 'node:path';
 import { INERT } from '../scripts/content.ts';
 import { guard, judge } from '../scripts/guard.ts';
+import { SCHEMA_PATH } from '../scripts/load.ts';
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -22,6 +23,14 @@ const NOT_A_FILE = {
   'x-content-type-options': 'nosniff',
   'cross-origin-resource-policy': 'same-origin',
 };
+
+/**
+ * What a server with no database behind it answers a read of the schema with: one with no name.
+ * Written out, as the gate reads this file before anything is installed.
+ */
+const NO_SCHEMA = Buffer.from(
+  '{"format_version":3,"labels":[],"relationship_types":[],"property_keys":[]}',
+);
 
 /** Of a policy report no more than this many bytes are kept. */
 const REPORT_LIMIT = 1 << 16;
@@ -49,6 +58,8 @@ export interface Served {
   status: number;
   /** The connection ended before the answer did. */
   cut?: true;
+  /** This server answered it itself, in place of a database server's schema. */
+  stub?: true;
   /** What a request let through to `/query` or to cancel one asked for. Its statement is never kept. */
   sent?: Sent;
 }
@@ -192,6 +203,17 @@ export async function staticServer(folder: string, upstream?: string, port = 0) 
   });
   const file = (entry: Served, answer: ServerResponse) => {
     const { method, path: url } = entry;
+    if (!judged && method === 'GET' && url === SCHEMA_PATH) {
+      entry.status = 200;
+      entry.stub = true;
+      answer.writeHead(200, {
+        ...NOT_A_FILE,
+        'Content-Type': 'application/json',
+        'Content-Length': NO_SCHEMA.length,
+      });
+      answer.end(NO_SCHEMA);
+      return;
+    }
     const readable = method === 'GET' || method === 'HEAD';
     const body = readable ? files.get(url) : undefined;
     entry.status = body ? 200 : 404;

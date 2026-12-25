@@ -896,6 +896,18 @@
   {
     "encoding": "json",
     "family": "error",
+    "id": "error.outcome_unknown",
+    "path": "error/outcome_unknown.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.outcome_unknown.protobuf",
+    "path": "error/outcome_unknown.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
     "id": "error.request_too_large",
     "path": "error/request_too_large.json"
   },

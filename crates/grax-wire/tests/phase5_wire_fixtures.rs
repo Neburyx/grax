@@ -150,8 +150,8 @@ fn valid_json_cases_round_trip_through_their_canonical_decoders() {
         );
         count += 1;
     }
-    // 106 valid JSON cases, 8 of them streams, which this loop skips.
-    assert_eq!(count, 98);
+    // 107 valid JSON cases, 8 of them streams, which this loop skips.
+    assert_eq!(count, 99);
 }
 
 /// One record per newline-terminated line.
@@ -376,8 +376,8 @@ fn valid_protobuf_cases_round_trip_through_their_converters() {
         );
         count += 1;
     }
-    // 92 valid protobuf cases.
-    assert_eq!(count, 92);
+    // 93 valid protobuf cases.
+    assert_eq!(count, 93);
 }
 
 // ---- 1c: invalid cases are rejections ----------------------------------------------------------
@@ -583,11 +583,11 @@ fn every_case_is_classified_exactly_once() {
         }
         *counts.entry(format!("{:?}", class(case))).or_insert(0) += 1;
     }
-    // 106 + 92 + 38 = 236.
-    let expected = [("Invalid", 38), ("ValidJson", 106), ("ValidProtobuf", 92)];
+    // 107 + 93 + 38 = 238.
+    let expected = [("Invalid", 38), ("ValidJson", 107), ("ValidProtobuf", 93)];
     let expected = expected.map(|(class, count)| (class.to_owned(), count));
     assert_eq!(counts, BTreeMap::from(expected));
-    assert_eq!(cases.len(), 236);
+    assert_eq!(cases.len(), 238);
 }
 
 // ---- 1c: the versioned-class guard -------------------------------------------------------------
@@ -1190,12 +1190,12 @@ fn every_protobuf_case_has_its_json_twin_except_three() {
         };
         *counts.entry(key).or_insert(0) += 1;
     }
-    // 91 valid pairs and 6 unsupported-version pairs.
+    // 92 valid pairs and 6 unsupported-version pairs.
     let expected = BTreeMap::from([
         ("admin", 1),
         ("cell", 12),
         ("control", 13),
-        ("error", 41),
+        ("error", 42),
         ("health", 2),
         ("ndjson", 3),
         ("request", 6),
@@ -1213,7 +1213,7 @@ fn json_and_protobuf_twins_fold_equal() {
     for (json, pb) in &pairs {
         assert_eq!(twins_fold(json, &pb.bytes), Ok(true), "{}", pb.id);
     }
-    assert_eq!(pairs.len(), 97);
+    assert_eq!(pairs.len(), 98);
 
     // D3: within a group, a JSON case folded against the next pair's twin is not equal.
     let mut groups: BTreeMap<&str, Vec<_>> = BTreeMap::new();
@@ -1243,6 +1243,6 @@ fn json_and_protobuf_twins_fold_equal() {
             rotated += 1;
         }
     }
-    // 91 valid pairs less 4 control documents, 1 admin.
-    assert_eq!(rotated, 86);
+    // 92 valid pairs less 4 control documents, 1 admin.
+    assert_eq!(rotated, 87);
 }

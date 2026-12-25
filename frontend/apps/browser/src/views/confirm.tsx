@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { PRODUCT } from '../name.ts';
+import { holdFocus } from './dialog.tsx';
 
 interface Props {
   /** The statement that waits for an answer: a new object at each press. */
@@ -25,6 +26,7 @@ export function ConfirmProfile({ asked, answer }: Props) {
       ref={dialog}
       aria-labelledby="confirm-title"
       aria-describedby="confirm-said"
+      onMouseDown={holdFocus}
       // `Esc`, after which the element closes itself.
       onCancel={() => answer(undefined)}
     >

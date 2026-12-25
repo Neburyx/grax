@@ -8676,10 +8676,15 @@ mod phase5_gate {
             ("listener.rs", include_str!("../src/listener.rs")),
             ("grpc.rs", include_str!("../src/grpc.rs")),
         ] {
-            assert!(
-                !src.contains("ExecutionService::start("),
-                "{name} must not call ExecutionService::start — a listener takes an existing Arc"
-            );
+            for start in [
+                "ExecutionService::start(",
+                "ExecutionService::start_hosted(",
+            ] {
+                assert!(
+                    !src.contains(start),
+                    "{name} must not call {start}..) — a listener takes an existing Arc"
+                );
+            }
         }
     }
 

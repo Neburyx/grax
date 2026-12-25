@@ -299,6 +299,8 @@ fn stress_index_seek_at_scale() {
         t_scan.as_secs_f64() / t_eq.as_secs_f64().max(1e-9),
     );
     assert_eq!(n_eq, 1);
+    // `val-1…` with N = 30,000: 1 + 10 + 100 + 1,000 + 10,000.
+    assert_eq!(n_range, 11_111);
     assert_eq!(
         n_range, n_prefix,
         "Range val-1* and Prefix val-1 select the same set"
@@ -320,6 +322,8 @@ fn stress_index_concurrent_seeks_during_backfill() {
     const N: u64 = 20_000;
     const SEGMENT: u64 = 250;
     const READERS: usize = 3;
+    // The values `val-1…-0` with N = 20,000: 1 + 10 + 100 + 1,000 + 10,000.
+    const MATCHES: usize = 11_111;
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("concurrent-seek").unwrap(),
     );
@@ -365,15 +369,24 @@ fn stress_index_concurrent_seeks_during_backfill() {
                     }
                     Some(seek) => {
                         saw_online = true;
-                        for item in seek {
-                            item.unwrap();
-                        }
+                        let found = seek.map(Result::unwrap).count();
+                        assert_eq!(found, MATCHES, "an offered index answers in full");
                         seeks_online.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
         }));
     }
+
+    // The first segment waits for a reader that has met the building index.
+    let met_by = Instant::now() + Duration::from_secs(30);
+    while seeks_offline.load(Ordering::Relaxed) == 0 && Instant::now() < met_by {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        seeks_offline.load(Ordering::Relaxed) > 0,
+        "no reader met the building index"
+    );
 
     let t = Instant::now();
     loop {
@@ -793,6 +806,35 @@ fn stress_index_concurrent_ddl_races() {
         "unexpected DDL errors under concurrency: {unexpected:?}"
     );
     drop(unexpected);
+
+    // Every transition has one winner: the successful creates and drops differ by exactly the
+    // definition that is left, and the threads did meet each other.
+    assert!(already.load(Ordering::Relaxed) > 0, "no create lost a race");
+    assert!(notfound.load(Ordering::Relaxed) > 0, "no drop lost a race");
+    let view = db.snapshot_read().unwrap();
+    let left = view.index_definition(0, 0).unwrap().and_then(|(id, gen)| {
+        let row = view.index_catalog(id.get(), gen.get()).unwrap().unwrap();
+        (row.state != IndexState::Dropping).then_some(row.state)
+    });
+    assert_eq!(
+        ok_create.load(Ordering::Relaxed) as i64 - ok_drop.load(Ordering::Relaxed) as i64,
+        i64::from(left.is_some()),
+        "creates minus drops must match the definition left behind ({left:?})"
+    );
+    db.verify_consistency_for_test().unwrap();
+    if left == Some(IndexState::Online) {
+        let key = IndexKey {
+            label: LabelId(0),
+            prop: PropKeyId(0),
+        };
+        let all = Predicate::Range {
+            lo: Bound::Unbounded,
+            hi: Bound::Unbounded,
+        };
+        let seek = prop_seek(&view, key, &all, None).unwrap().expect("Online");
+        assert_eq!(seek.map(Result::unwrap).count(), 2_000);
+    }
+    drop(view);
 
     // settle to a known terminal state, then confirm the race left no dangling mapping/leak.
     match db.drop_index(LabelId(0), PropKeyId(0)) {

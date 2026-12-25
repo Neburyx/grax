@@ -3276,6 +3276,31 @@ async fn grpc_slow_consumer_applies_bounded_backpressure() {
         "the slow-consumer timeout reclaims the producer's permit + snapshot"
     );
 
+    // A read that ran to its end also frees both. The rest of the stream tells them apart: it
+    // stops short and ends with the cancelled terminal.
+    let mut rows = 0;
+    let terminal = loop {
+        match next_ok(&mut stream).await.body {
+            Some(proto::row_batch::Body::Rows(batch)) => rows += batch.rows.len() as u64,
+            Some(proto::row_batch::Body::Terminal(terminal)) => break terminal,
+            other => panic!("expected rows or a terminal, got {other:?}"),
+        }
+    };
+    assert!(rows < N, "the stalled read delivered all {rows} rows");
+    let envelope =
+        proto::proto_to_terminal_envelope(&terminal).expect("decode the projected terminal");
+    assert!(
+        matches!(
+            envelope.body,
+            WireTerminalBody::Error {
+                code: WireErrorCode::Cancelled,
+                ..
+            }
+        ),
+        "a stalled read ends cancelled, got {:?}",
+        envelope.body
+    );
+
     drop(stream);
     drop(svc);
 }

@@ -296,7 +296,10 @@ fn scheduler_close_leaves_no_leaked_gate_and_a_subsequent_write_still_works() {
     db.create_index(label, prop).unwrap();
 
     let scheduler = IndexScheduler::spawn_with_config(db.clone(), fast_config()).unwrap();
-    std::thread::sleep(Duration::from_millis(30)); // let it start working
+    assert!(wait_until(
+        || scheduler.segments_started() >= 1,
+        Duration::from_secs(10)
+    ));
     scheduler.close();
 
     assert!(
@@ -918,6 +921,18 @@ fn coalesced_wakes_stay_healthy_no_hot_loop() {
     // The worker re-scans and re-parks; with no jobs it runs no segments and records no failures,
     // regardless of how many wakes were coalesced.
     assert!(wait_until(|| s.idle_waits() >= 2, Duration::from_secs(10)));
+    // A spinning worker passes the line above fastest; a parked one stops counting.
+    assert!(
+        wait_until(
+            || {
+                let before = s.idle_waits();
+                std::thread::sleep(Duration::from_millis(200));
+                s.idle_waits() == before
+            },
+            Duration::from_secs(10)
+        ),
+        "the worker never came to rest after the wakes"
+    );
     assert_eq!(
         s.segments_started(),
         0,

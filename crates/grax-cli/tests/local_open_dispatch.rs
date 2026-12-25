@@ -3355,7 +3355,7 @@ fn every_remote_failure_taxonomy_case_returns_continue_and_a_later_read_still_su
         ScriptedResponse::RespondWithDeclaredLength {
             status_line: "HTTP/1.1 200 OK",
             actual_body: Vec::new(),
-            declared_len: 2 * 1024 * 1024, // exceeds MAX_RESPONSE_BYTES (1 MiB)
+            declared_len: 11 * 1024 * 1024, // exceeds MAX_RESPONSE_BYTES (10 MiB)
         }, // cap overflow
         ScriptedResponse::Respond("HTTP/1.1 200 OK", success_response(2)), // final recovery success
     ];

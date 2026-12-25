@@ -39,6 +39,10 @@ impl OutputSink for ProcessOutput {
         stdout.flush()
     }
 
+    fn write_result(&mut self, result: &dyn std::fmt::Display) -> std::io::Result<()> {
+        write_result_to(std::io::stdout(), result)
+    }
+
     fn write_line_err(&mut self, text: &str) {
         eprintln!("{text}");
     }
@@ -46,6 +50,13 @@ impl OutputSink for ProcessOutput {
     fn write_err_raw(&mut self, text: &str) {
         eprint!("{text}");
     }
+}
+
+/// Write `result` and a newline to `w` as it formats itself, then flush.
+fn write_result_to(w: impl std::io::Write, result: &dyn std::fmt::Display) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(w);
+    writeln!(out, "{result}")?;
+    out.flush()
 }
 
 fn main() -> ExitCode {
@@ -319,6 +330,61 @@ fn install_sigint_router(closure: Arc<dyn Fn() + Send + Sync>) -> Result<(), ctr
 
 #[cfg(test)]
 mod tests {
+    /// A result of many pieces, as a table is.
+    struct Rows(usize);
+
+    impl std::fmt::Display for Rows {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            for _ in 0..self.0 {
+                f.write_str(&"x".repeat(100))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Output {
+        bytes: usize,
+        writes: usize,
+        largest: usize,
+        flush_fails: bool,
+    }
+
+    impl std::io::Write for Output {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes += buf.len();
+            self.writes += 1;
+            self.largest = self.largest.max(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.flush_fails {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_result_is_written_while_it_is_formatted() {
+        let mut out = Output::default();
+        super::write_result_to(&mut out, &Rows(10_000)).unwrap();
+        assert_eq!(out.bytes, 1_000_001);
+        assert!(out.writes > 1, "{} writes", out.writes);
+        assert!(out.largest < 100_000, "{} bytes in one write", out.largest);
+    }
+
+    #[test]
+    fn a_failed_flush_is_reported() {
+        let mut out = Output {
+            flush_fails: true,
+            ..Output::default()
+        };
+        let error = super::write_result_to(&mut out, &Rows(1)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
     use super::*;
 
     #[test]

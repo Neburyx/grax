@@ -36,18 +36,23 @@ use grax_wire::{WireIndexJob, WireIndexList, WireSchemaResponse};
 
 use crate::backend::{Backend, BackendError, RenderedStatement};
 use crate::embedded_backend::WorkerOutcome;
+use crate::presentation::ResultText;
 use crate::statement_control::{CancelAction, ControlRegistry, Generation};
 use crate::{
     FormatSelection, PresentationOptions, RemoteMutationFailure, StatementDiagnostic,
     StatementFailure,
 };
 
-/// Bounds one response body -- a `POST /query` result or an administration `GET` (`:schema`/
-/// `:indexes`/`:index-job`, Cluster 6) alike -- before it can grow unboundedly. Mirrors
-/// `grax-server`'s own `HttpConfig::max_batch_bytes` default (1 MiB) -- not a shared constant
-/// (`grax-wire` exports none for a client to reuse), an independently chosen, equally-reasonable
-/// client-side cap.
-const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+/// The largest response body the client reads, for `POST /query` and the administration `GET`s
+/// alike: the default of `grax-server`'s `HttpConfig::max_response_bytes`, which bounds the whole
+/// body, envelope included. A server configured above its default can send more; such a body is
+/// refused from its declared length.
+const MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
+/// How much of a refused write answer is still read: enough for the envelope's opening, up to the
+/// body's kind.
+const REFUSED_BODY_PREFIX_BYTES: usize = 256;
+/// How long that reading may take in all.
+const REFUSED_BODY_PREFIX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const QUERY_HANDLE_BYTES: usize = 16;
 
 #[cfg(test)]
@@ -307,8 +312,28 @@ fn connect_candidates_within(
     }))
 }
 
+/// How long one administration `GET` may take after it has connected.
+const ADMIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+thread_local! {
+    static ADMIN_TIMEOUT_OVERRIDE_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`ADMIN_TIMEOUT`], or the override a test armed on this thread.
+fn admin_timeout_bound() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(overridden) = ADMIN_TIMEOUT_OVERRIDE_FOR_TEST.with(std::cell::Cell::get) {
+        return overridden;
+    }
+    ADMIN_TIMEOUT
+}
+
 pub(crate) struct RemoteBackend {
     url: String,
+    /// The shell's cancel registry, so that Ctrl-C reaches an administration request.
+    control: std::sync::OnceLock<ControlRegistry>,
 }
 
 impl RemoteBackend {
@@ -320,7 +345,39 @@ impl RemoteBackend {
     /// otherwise creates remote request state.
     pub(crate) fn new(url: String) -> Result<Self, String> {
         authority(&url)?;
-        Ok(Self { url })
+        Ok(Self {
+            url,
+            control: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// One administration `GET`, registered in the cancel registry like a statement while it is in
+    /// flight. All of them only read, so a failed one has changed nothing.
+    fn admin_get(&self, path: &str) -> Result<(u16, Vec<u8>), BackendError> {
+        let owner = std::sync::Arc::new(RemoteRequestOwner::new(RequestAttempt::new()));
+        let Some(control) = self.control.get() else {
+            return run_get(&self.url, path, &owner);
+        };
+        let interrupted = || {
+            BackendError::Remote(format!(
+                "interrupted before {} answered; nothing was changed",
+                self.url
+            ))
+        };
+        let (generation, _) = control.publish_pending();
+        let action = std::sync::Arc::clone(&owner) as std::sync::Arc<dyn CancelAction>;
+        let Ok(displaced) = control.begin_running_with_replacement(generation, action) else {
+            control.clear(generation);
+            return Err(interrupted());
+        };
+        drop(displaced);
+        let response = run_get(&self.url, path, &owner);
+        let cancelled = !control.publish_terminal(generation);
+        control.clear(generation);
+        match response {
+            Err(_) if cancelled => Err(interrupted()),
+            response => response,
+        }
     }
 
     /// One `BackendError::Unsupported` value naming both the operation and this connection's own
@@ -408,9 +465,16 @@ enum ReceiptError {
     /// with zero bytes where more was expected, or `read_exact`'s own `UnexpectedEof`).
     Transport(std::io::Error),
     /// A complete read whose content does not parse as valid HTTP/1.1 response framing (including a
-    /// line whose bytes are not valid UTF-8, since those bytes WERE fully received), or a
-    /// validly-parsed declared body size exceeding the cap.
+    /// line whose bytes are not valid UTF-8, since those bytes WERE fully received).
     Protocol(String),
+    /// A validly-parsed declared body size exceeding the cap. `prefix` holds at most
+    /// [`REFUSED_BODY_PREFIX_BYTES`] of the body of a 2xx response whose opening was asked for,
+    /// fewer if the connection ended or the time ran out first; otherwise it is empty.
+    TooLarge {
+        declared: u64,
+        cap: u64,
+        prefix: Vec<u8>,
+    },
 }
 
 impl std::fmt::Display for ReceiptError {
@@ -418,6 +482,10 @@ impl std::fmt::Display for ReceiptError {
         match self {
             ReceiptError::Transport(error) => write!(f, "{error}"),
             ReceiptError::Protocol(message) => write!(f, "{message}"),
+            ReceiptError::TooLarge { declared, cap, .. } => write!(
+                f,
+                "response declares {declared} bytes, exceeding the {cap} byte cap"
+            ),
         }
     }
 }
@@ -461,15 +529,57 @@ fn read_complete_line(reader: &mut impl std::io::BufRead) -> Result<String, Rece
     })
 }
 
+/// Up to [`REFUSED_BODY_PREFIX_BYTES`] of a body, within [`REFUSED_BODY_PREFIX_TIMEOUT`]. A failed
+/// or late read leaves it short, which proves nothing about the answer.
+fn read_opening(
+    reader: &mut std::io::BufReader<&mut std::net::TcpStream>,
+    content_length: u64,
+) -> Vec<u8> {
+    use std::io::BufRead as _;
+
+    let wanted = usize::try_from(content_length).map_or(REFUSED_BODY_PREFIX_BYTES, |length| {
+        length.min(REFUSED_BODY_PREFIX_BYTES)
+    });
+    let deadline = std::time::Instant::now() + REFUSED_BODY_PREFIX_TIMEOUT;
+    let mut opening = Vec::with_capacity(wanted);
+    while opening.len() < wanted {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        // A zero timeout is refused, which also ends the reading at the deadline.
+        if reader.get_ref().set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        let taken = match reader.fill_buf() {
+            Ok(bytes) if !bytes.is_empty() => {
+                let taken = bytes.len().min(wanted - opening.len());
+                opening.extend_from_slice(&bytes[..taken]);
+                taken
+            }
+            _ => break,
+        };
+        reader.consume(taken);
+    }
+    opening
+}
+
 /// Read one HTTP/1.1 response's status code and `Content-Length`-framed body, rejecting a response
-/// before reading its body at all if the declared length exceeds `cap` -- bounding the response
-/// "before growth", not after an unbounded read. A response with no (or an unparseable)
+/// whose declared length exceeds `cap` without reading its body --
+/// bounding the response "before growth", not after an unbounded read. A response with no (or an unparseable)
 /// `Content-Length` header is rejected outright rather than read until the peer closes the
 /// connection, which would be an unbounded read for a misbehaving or malicious server despite
 /// `Connection: close` being requested.
 fn read_response(
     stream: &mut std::net::TcpStream,
     cap: u64,
+) -> Result<(u16, Vec<u8>), ReceiptError> {
+    read_response_keeping_opening(stream, cap, false)
+}
+
+/// [`read_response`], which with `keep_opening` also reads the start of the body of a 2xx response
+/// refused for its size.
+fn read_response_keeping_opening(
+    stream: &mut std::net::TcpStream,
+    cap: u64,
+    keep_opening: bool,
 ) -> Result<(u16, Vec<u8>), ReceiptError> {
     use std::io::Read as _;
 
@@ -498,9 +608,16 @@ fn read_response(
         ReceiptError::Protocol("response has no Content-Length header".to_string())
     })?;
     if content_length > cap {
-        return Err(ReceiptError::Protocol(format!(
-            "response declares {content_length} bytes, exceeding the {cap} byte cap"
-        )));
+        let prefix = if keep_opening && (200..300).contains(&status) {
+            read_opening(&mut reader, content_length)
+        } else {
+            Vec::new()
+        };
+        return Err(ReceiptError::TooLarge {
+            declared: content_length,
+            cap,
+            prefix,
+        });
     }
 
     // Phase 6 Slice 5, sub-slice 5e, Story 3 (round-3 review finding): the body read is split into
@@ -1418,7 +1535,11 @@ fn run_statement_with_owner(
     }
     #[cfg(test)]
     fire_before_read_response_hook_for_test();
-    let read_result = read_response(&mut stream, MAX_RESPONSE_BYTES);
+    let read_result = read_response_keeping_opening(
+        &mut stream,
+        MAX_RESPONSE_BYTES,
+        request.mode == grax_wire::WireExecutionMode::Write,
+    );
     let elapsed = started.elapsed();
     // Every outcome except a transport-interrupted body is a complete receipt. It reconciles any
     // post-dispatch abandonment before classification, so a server/protocol terminal never becomes
@@ -1434,9 +1555,8 @@ fn run_statement_with_owner(
     let outcome: Result<DecodedOutcome, StatementFailure> = match read_result {
         // `ReceiptError` (Story 3) already distinguishes an interrupted receipt from a complete-but-
         // invalid one -- `Transport` is a genuine incomplete read (post-dispatch transport loss);
-        // `Protocol` is a fully-received response whose framing is invalid (a bad status line, a
-        // missing `Content-Length`, or a declared length exceeding the cap), which is a definitive
-        // definitive PROTOCOL diagnosis -- but note that says nothing about the mutation's own
+        // `Protocol` is a fully-received response whose framing is invalid (a bad status line or a
+        // missing `Content-Length`), which is a definitive PROTOCOL diagnosis -- but note that says nothing about the mutation's own
         // application state: the request was already dispatched, so the commit status is genuinely
         // unknown, which is why `ProtocolOrConsumer` contributes `RecoverableFailure::OutcomeUnknown`
         // (sub-slice 5e holistic review; an earlier version of this comment said "never uncertain",
@@ -1453,6 +1573,43 @@ fn run_statement_with_owner(
             request.mode,
             format!("response from {url} could not be interpreted: {reason}"),
         )),
+        Err(ReceiptError::TooLarge {
+            declared,
+            cap,
+            prefix,
+        }) => {
+            let size = format!(
+                "the answer from {url} is too large: {declared} bytes, and this client accepts at \
+                 most {cap} bytes"
+            );
+            if request.mode != grax_wire::WireExecutionMode::Write {
+                Err(StatementFailure::Remote(format!(
+                    "{size}; return fewer rows with LIMIT"
+                )))
+            } else if is_answer_to(
+                &prefix,
+                &request.query_handle,
+                // The kinds that the arms below admit for this statement.
+                match (profile_write, profile_ddl) {
+                    (_, true) => &[],
+                    (true, false) => &["plan", "committed"],
+                    (false, false) => &["write", "ddl", "committed"],
+                },
+            ) {
+                // Such a success body is sent only once the write has been applied.
+                Err(StatementFailure::RemoteMutation(
+                    RemoteMutationFailure::CommittedNotShown(format!(
+                        "{size}; do not run the write again. To see values, read them with a \
+                         query that uses LIMIT"
+                    )),
+                ))
+            } else {
+                Err(complete_but_invalid_response(
+                    request.mode,
+                    format!("{size}; check what was written with a read that uses LIMIT"),
+                ))
+            }
+        }
         Ok((status, response_body)) => {
             match classify_response(status, &response_body) {
                 ResponseClassification::Success(outcome) => match outcome {
@@ -1599,8 +1756,14 @@ fn run_statement_with_owner(
                             elapsed,
                         })
                     } else {
+                        let advice = match failure.code {
+                            grax_wire::WireErrorCode::ResponseBufferOverflow => {
+                                "; return fewer rows with LIMIT, or smaller values"
+                            }
+                            _ => "",
+                        };
                         Err(StatementFailure::Remote(format!(
-                            "request to {url} failed: {} ({:?})",
+                            "request to {url} failed: {} ({:?}){advice}",
                             failure.message, failure.code
                         )))
                     }
@@ -1651,6 +1814,35 @@ fn run_statement_with_owner(
         request.mode,
         format!("request to {url} was abandoned after dispatch"),
     ))
+}
+
+/// Whether `prefix` opens a success envelope that carries this request's own query handle and a
+/// body of one of `kinds`, which shows that a body too large to read is the server's result for this
+/// request. A failure's terminal envelope opens with the same members up to the body's kind.
+fn is_answer_to(prefix: &[u8], handle: &grax_wire::WireQueryHandle, kinds: &[&str]) -> bool {
+    let (Ok(version), Ok(handle)) = (
+        grax_wire::to_json(&grax_wire::WireVersion::CURRENT),
+        grax_wire::to_json(handle),
+    ) else {
+        return false;
+    };
+    let head =
+        format!("{{\"format_version\":{version},\"handle\":{handle},\"effective_deadline\":");
+    let Some(rest) = prefix.strip_prefix(head.as_bytes()) else {
+        return false;
+    };
+    // The deadline is `null` or an object with no object inside it.
+    let body = rest.strip_prefix(b"null").or_else(|| {
+        let end = rest.iter().position(|&byte| byte == b'}')?;
+        rest.starts_with(b"{").then(|| &rest[end + 1..])
+    });
+    let Some(kind) = body.and_then(|body| body.strip_prefix(b",\"body\":{\"kind\":\"")) else {
+        return false;
+    };
+    kinds.iter().any(|wanted| {
+        kind.strip_prefix(wanted.as_bytes())
+            .is_some_and(|after| after.starts_with(b"\""))
+    })
 }
 
 fn consumer_outcome_kind(outcome: &grax_wire::ConsumerOutcome) -> &'static str {
@@ -1893,19 +2085,59 @@ fn classify_response(status: u16, body: &[u8]) -> ResponseClassification {
 /// body instead of `POST /query`, and returns the raw `(status, body)` pair for
 /// `classify_admin_response` to interpret, rather than decoding here -- the three admin methods each
 /// decode into a different success DTO, so decoding does not belong in this shared plumbing.
-fn run_get(url: &str, path: &str) -> Result<(u16, Vec<u8>), BackendError> {
+fn run_get(
+    url: &str,
+    path: &str,
+    owner: &RemoteRequestOwner,
+) -> Result<(u16, Vec<u8>), BackendError> {
     let host = authority(url).map_err(BackendError::Remote)?;
     let mut stream = connect_with_bounded_timeout(host)
         .map_err(|error| BackendError::Remote(format!("failed to connect to {url}: {error}")))?;
-    write_get_request(&mut stream, host, path).map_err(|error| {
-        BackendError::Remote(format!(
-            "failed to send the request to {url}{path}: {error}"
-        ))
-    })?;
-    read_response(&mut stream, MAX_RESPONSE_BYTES).map_err(|error| {
-        BackendError::Remote(format!(
-            "failed to read the response from {url}{path}: {error}"
-        ))
+    let cannot_prepare = |error: std::io::Error| {
+        BackendError::Remote(format!("failed to prepare the request to {url}: {error}"))
+    };
+    if owner
+        .attach(stream.try_clone().map_err(cannot_prepare)?)
+        .is_err()
+    {
+        return Err(BackendError::Remote(format!(
+            "the request to {url} was cancelled; nothing was changed"
+        )));
+    }
+    // One deadline for the whole exchange: a socket timeout would restart with every byte received.
+    // The watchdog ends a blocked call the way Ctrl-C does, by shutting the socket down.
+    let watched = stream.try_clone().map_err(cannot_prepare)?;
+    let bound = admin_timeout_bound();
+    let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done, waiting) = std::sync::mpsc::channel::<()>();
+    let fired = std::sync::Arc::clone(&expired);
+    let watchdog = std::thread::Builder::new()
+        .name("grax-admin-deadline".into())
+        .spawn(move || {
+            if waiting.recv_timeout(bound) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = watched.shutdown(std::net::Shutdown::Both);
+            }
+        })
+        .map_err(cannot_prepare)?;
+    let response = write_get_request(&mut stream, host, path)
+        .map_err(|error| format!("failed to send the request to {url}{path}: {error}"))
+        .and_then(|()| {
+            read_response(&mut stream, MAX_RESPONSE_BYTES)
+                .map_err(|error| format!("failed to read the response from {url}{path}: {error}"))
+        });
+    drop(done);
+    // The watchdog only waits and shuts down a socket, so it has no panic to pass on.
+    let _ = watchdog.join();
+    response.map_err(|error| {
+        BackendError::Remote(if expired.load(std::sync::atomic::Ordering::SeqCst) {
+            format!(
+                "no complete answer from {url} within {} s; nothing was changed",
+                bound.as_secs()
+            )
+        } else {
+            error
+        })
     })
 }
 
@@ -1963,7 +2195,7 @@ fn render_wire_table(
     rows: Vec<Vec<grax_wire::WireCell>>,
     elapsed: std::time::Duration,
     timing: grax_cli::TimingSelection,
-) -> Result<String, StatementFailure> {
+) -> Result<ResultText, StatementFailure> {
     let mut presented_rows = Vec::with_capacity(rows.len());
     for row in rows {
         let mut presented_row = Vec::with_capacity(row.len());
@@ -1974,8 +2206,8 @@ fn render_wire_table(
         }
         presented_rows.push(presented_row);
     }
-    Ok(grax_cli::render_table_timed(
-        &grax_cli::TablePresentation {
+    Ok(ResultText::table(
+        grax_cli::TablePresentation {
             columns,
             rows: presented_rows,
             elapsed,
@@ -2000,7 +2232,7 @@ fn render_decoded_outcome(
     decoded: DecodedOutcome,
     presentation: PresentationOptions,
     tap: &crate::ObservationTap,
-) -> Result<String, StatementFailure> {
+) -> Result<ResultText, StatementFailure> {
     let PresentationOptions { format, timing } = presentation;
     match decoded {
         DecodedOutcome::Rows((columns, rows, elapsed)) => {
@@ -2008,40 +2240,52 @@ fn render_decoded_outcome(
             match format {
                 FormatSelection::Table => render_wire_table(columns, rows, elapsed, timing),
                 FormatSelection::Json => grax_cli::render_json(&columns, &rows)
+                    .map(ResultText::from)
                     .map_err(|error| StatementFailure::Rendering(error.into())),
                 FormatSelection::Ndjson => grax_cli::render_ndjson(&columns, &rows)
+                    .map(ResultText::from)
                     .map_err(|error| StatementFailure::Rendering(error.into())),
             }
         }
         DecodedOutcome::Ddl(presentation) => match format {
-            FormatSelection::Table => Ok(grax_cli::render_ddl_table(&presentation)),
+            FormatSelection::Table => Ok(grax_cli::render_ddl_table(&presentation).into()),
             FormatSelection::Json => grax_cli::render_ddl_json(&presentation)
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
             FormatSelection::Ndjson => grax_cli::render_ddl_ndjson(&presentation)
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
         },
         DecodedOutcome::Committed => match format {
-            FormatSelection::Table => Ok(grax_cli::render_committed_table()),
+            FormatSelection::Table => Ok(grax_cli::render_committed_table().into()),
             FormatSelection::Json => grax_cli::render_committed_json()
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
             FormatSelection::Ndjson => grax_cli::render_committed_ndjson()
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
         },
         DecodedOutcome::Plan((plan, elapsed, kind)) => match format {
             FormatSelection::Table => {
                 let summary = (timing == grax_cli::TimingSelection::On)
                     .then_some(grax_cli::PlanSummary { kind, elapsed });
-                Ok(grax_cli::render_plan_table_timed(&plan, summary))
+                Ok(grax_cli::render_plan_table_timed(&plan, summary).into())
             }
             FormatSelection::Json => grax_cli::render_plan_json(&plan)
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
             FormatSelection::Ndjson => grax_cli::render_plan_ndjson(&plan)
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
         },
     }
 }
 
 impl Backend for RemoteBackend {
+    fn interrupt_admin_through(&self, control: &ControlRegistry) {
+        self.control.get_or_init(|| control.clone());
+    }
+
     fn execute_idle_statement(
         &self,
         executable: String,
@@ -2199,7 +2443,7 @@ impl Backend for RemoteBackend {
     }
 
     fn schema(&self) -> Result<WireSchemaResponse, BackendError> {
-        let (status, body) = run_get(&self.url, "/schema")?;
+        let (status, body) = self.admin_get("/schema")?;
         match classify_admin_response(status, &body, grax_wire::decode_schema_response) {
             AdminClassification::Success(schema) => Ok(schema),
             AdminClassification::ServerFailure(failure) => Err(BackendError::Remote(format!(
@@ -2214,7 +2458,7 @@ impl Backend for RemoteBackend {
     }
 
     fn indexes(&self) -> Result<WireIndexList, BackendError> {
-        let (status, body) = run_get(&self.url, "/indexes")?;
+        let (status, body) = self.admin_get("/indexes")?;
         match classify_admin_response(status, &body, grax_wire::decode_index_list) {
             AdminClassification::Success(indexes) => Ok(indexes),
             AdminClassification::ServerFailure(failure) => Err(BackendError::Remote(format!(
@@ -2229,7 +2473,7 @@ impl Backend for RemoteBackend {
     }
 
     fn index_job(&self, job_id: u32) -> Result<Option<WireIndexJob>, BackendError> {
-        let (status, body) = run_get(&self.url, &format!("/index-jobs/{job_id}"))?;
+        let (status, body) = self.admin_get(&format!("/index-jobs/{job_id}"))?;
         match classify_admin_response(status, &body, grax_wire::decode_index_job) {
             AdminClassification::Success(job) => Ok(Some(job)),
             // Only a definitive, well-formed `IndexJobNotFound` failure maps to `Ok(None)` --
@@ -5517,6 +5761,68 @@ mod tests {
         );
     }
 
+    /// Run `:schema`'s request under a one-second bound against a peer that reads the request and
+    /// then does `answer`, and return the failure.
+    fn bounded_schema_failure(answer: fn(std::net::TcpStream)) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("loopback address")
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the request");
+            read_http_request(&mut stream);
+            answer(stream);
+        });
+        let (done, result) = std::sync::mpsc::channel();
+        let target = url.clone();
+        std::thread::spawn(move || {
+            super::ADMIN_TIMEOUT_OVERRIDE_FOR_TEST
+                .with(|cell| cell.set(Some(std::time::Duration::from_secs(1))));
+            let _ = done.send(RemoteBackend::new(target).unwrap().schema());
+        });
+        let failure = result
+            .recv_timeout(std::time::Duration::from_secs(8))
+            .expect("the request must end at its bound")
+            .expect_err("no complete answer was sent");
+        failure.to_string().replace(&url, "URL")
+    }
+
+    /// The bound covers the whole exchange: a peer that keeps every single read alive does not
+    /// extend it.
+    #[test]
+    fn administration_request_ends_at_its_bound_when_the_answer_trickles() {
+        let failure = bounded_schema_failure(|mut stream| {
+            use std::io::Write as _;
+            for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
+                .iter()
+                .chain([b' '; 100].iter())
+            {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        assert_eq!(
+            failure,
+            "no complete answer from URL within 1 s; nothing was changed"
+        );
+    }
+
+    /// An invalid answer is reported as what it is, not as a timeout.
+    #[test]
+    fn administration_request_reports_an_invalid_answer_as_itself() {
+        let failure = bounded_schema_failure(|mut stream| {
+            use std::io::Write as _;
+            let _ = stream.write_all(b"not an HTTP status line\r\n\r\n");
+        });
+        assert!(
+            failure.starts_with("failed to read the response from URL/schema: "),
+            "got {failure:?}"
+        );
+    }
+
     /// An administration `GET` goes through the same bounded connect as a statement. The override is
     /// armed at zero, so the budget is spent before the first attempt: a bounded connect fails without
     /// dialing, on every host and instantly, while an unbounded one would reach the listener.
@@ -5539,7 +5845,8 @@ mod tests {
         let silent = LoopbackServer::start_as_trap();
         let accepted = silent.accepted_connections_handle();
         let started = std::time::Instant::now();
-        let result = run_get(&silent.url, "/schema");
+        let owner = RemoteRequestOwner::new(RequestAttempt::new());
+        let result = run_get(&silent.url, "/schema", &owner);
         let elapsed = started.elapsed();
 
         let Err(BackendError::Remote(message)) = result else {
@@ -6144,10 +6451,10 @@ mod tests {
     /// response could not be interpreted leaves the commit status genuinely unknown.
     #[test]
     fn run_statement_maps_complete_malformed_responses_to_protocol_or_consumer_for_a_write() {
-        // `ReceiptError::Protocol`: the status/header framing is fully received and well-formed; only
-        // the declared body size is invalid (exceeds `MAX_RESPONSE_BYTES`), rejected before any body
-        // byte is even read -- mirroring Story 3's own established
-        // `a_content_length_exceeding_the_cap_is_a_protocol_failure_rejected_before_reading_the_body`
+        // `ReceiptError::TooLarge`: the status/header framing is fully received and well-formed; only
+        // the declared body size is invalid (exceeds `MAX_RESPONSE_BYTES`), and no body follows to
+        // show what it answers -- mirroring Story 3's own established
+        // `a_content_length_exceeding_the_cap_is_refused_from_the_declared_length`
         // fixture shape.
         {
             let raw: &'static [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n";
@@ -6163,9 +6470,8 @@ mod tests {
                 "expected an over-cap declared Content-Length to be ProtocolOrConsumer"
             );
             // Sub-slice 5e holistic review: the load-bearing half. The classification alone says
-            // nothing about what a caller is told, and this is the ONE case where a real, complete
-            // server response is rejected having read only the headers -- `read_response` returns
-            // `ReceiptError::Protocol` before the body read -- so this mutation may well have
+            // nothing about what a caller is told, and this server response is rejected without its
+            // body showing that it is the result of this request, so this mutation may well have
             // committed. Asserting the exit contribution HERE, on a failure produced by the real
             // production path rather than a hand-built variant, is what ties "over-cap response" to
             // "the run reports uncertainty (exit 2)" instead of a definitive failure (exit 1).
@@ -9599,11 +9905,10 @@ mod tests {
     }
 
     /// Phase 6 Slice 5, sub-slice 5c, Story 3 (AC9): a declared `Content-Length` exceeding the cap is
-    /// a `Protocol` diagnosis, rejected before the body is read at all -- this is a value-level
-    /// rejection of a header the client DID fully receive, not a transport interruption. Preserves
-    /// the exact pre-existing message text.
+    /// refused from the header, without waiting for the body -- this is a value-level
+    /// rejection of a header the client DID fully receive, not a transport interruption.
     #[test]
-    fn a_content_length_exceeding_the_cap_is_a_protocol_failure_rejected_before_reading_the_body() {
+    fn a_content_length_exceeding_the_cap_is_refused_from_the_declared_length() {
         let server = LoopbackServer::start_with_raw_response(
             b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n",
         );
@@ -9613,15 +9918,13 @@ mod tests {
 
         let result = read_response(&mut stream, 10);
         match result {
-            Err(ReceiptError::Protocol(message)) => {
+            Err(error @ ReceiptError::TooLarge { .. }) => {
                 assert_eq!(
-                    message,
+                    error.to_string(),
                     "response declares 999 bytes, exceeding the 10 byte cap"
                 );
             }
-            other => {
-                panic!("expected a Protocol failure with the exact existing message, got {other:?}")
-            }
+            other => panic!("expected a TooLarge failure, got {other:?}"),
         }
 
         drop(server);

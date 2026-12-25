@@ -70,9 +70,9 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
 ```
 
 - **Scope**: the governor is owned **per opened `Database`** (not a process-global static). "Per-
-  `Database`" = engine-wide across one database's subsystems. It is **process-wide only** when a host
-  **injects** one governor across several databases; otherwise `N` un-injected databases each hold
-  their own ceiling and **true process RSS scales with `N`** (a deployment must budget for that).
+  `Database`" = engine-wide across one database's subsystems. Each opened database has its own
+  ceiling, so memory use **grows with the number of open databases** (a deployment must budget for
+  that).
 - **Fixed vs elastic classes** (one RAII API, `MemoryGovernor::try_reserve` → `Reservation`):
   - **Fixed** (reserved at startup, not reclaimable by Grax): the configured **store cache maximum
     plus measured overhead**, minimum dictionary/log buffers, server channel floors. An **impossible
@@ -81,7 +81,7 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
     channels, cache-build allocations, write-txn dictionary overlays, effect sets, eager-write
     frontier buffers, bounded detach/job staging, and a foreground write transaction's pending
     batch (accounted as its logical byte charge).
-- **Engine-owned only**: a result already handed to an embedding host is **host-owned** and outside
+- **Engine-owned only**: a result already handed to the calling program is **its own** and outside
   the ceiling; queued/server `RowBatch` memory remains **engine-owned and charged until
   serialization/drop**. Because the engine owns its block cache, Grax **reserves the configured store
   cache maximum** rather than pretending it can evict individual pages. The engine adapter accepts

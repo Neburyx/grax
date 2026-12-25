@@ -280,6 +280,7 @@ pub struct FaultPlan {
 struct FaultState {
     commit_failure: Mutex<Option<CommitFailure>>,
     after_commit_failure: std::sync::atomic::AtomicBool,
+    after_commit_panic: std::sync::atomic::AtomicBool,
     create_step: Mutex<Option<(CreateStep, CreateAction)>>,
     open_record: Mutex<Option<(OpenRecordStep, OpenRecordAction)>>,
     no_space_remaining_bytes: Mutex<Option<u64>>,
@@ -445,6 +446,20 @@ impl FaultPlan {
         self.state
             .after_commit_failure
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Arm exactly one future write-session commit to panic **after** the engine applied it, so the
+    /// writes are durable and no result is returned. One-shot.
+    pub fn arm_after_commit_panic(&self) {
+        self.state
+            .after_commit_panic
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn take_after_commit_panic(&self) -> bool {
+        self.state
+            .after_commit_panic
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     pub(crate) fn take_after_commit_failure(&self) -> bool {

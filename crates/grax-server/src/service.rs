@@ -1608,6 +1608,15 @@ impl ExecutionService {
         &self.sampler
     }
 
+    /// Takes in what the open of the store reported, for `GET /metrics`.
+    pub(crate) fn record_recovery(
+        &self,
+        elapsed: std::time::Duration,
+        log_bytes: grax_storage::MeasurementAvailability<u64>,
+    ) {
+        self.sampler.record_recovery(elapsed, log_bytes);
+    }
+
     #[cfg(test)]
     pub(crate) fn operator(&self) -> &Operator {
         &self.operator

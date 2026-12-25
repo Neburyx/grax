@@ -2353,7 +2353,7 @@ mod phase5_error {
         match err {
             ExecError::UnknownParameter(_) => ExecVariantTag::UnknownParameter,
             ExecError::InvalidSkipLimit(_) => ExecVariantTag::InvalidSkipLimit,
-            ExecError::Unsupported(_) => ExecVariantTag::Unsupported,
+            ExecError::Unsupported(_) | ExecError::HiddenSortName(_) => ExecVariantTag::Unsupported,
             ExecError::DdlRequiresAutoCommit => ExecVariantTag::DdlRequiresAutoCommit,
             ExecError::Traverse(_) => ExecVariantTag::Traverse,
             ExecError::Storage(_) => ExecVariantTag::Storage,

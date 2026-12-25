@@ -1968,7 +1968,7 @@ where
 
             // (4) Correlate the response; a handler-reached request already logged its own event.
             let response = correlate_response(response, &request_id, rpc, start);
-            Ok(response.map(|body| tonic::body::Body::new(InCall { body, _call: call })))
+            Ok(response.map(|body| tonic::body::Body::new(InCall::new(body, call))))
         })
     }
 }
@@ -2143,20 +2143,18 @@ fn build_grpc_graceful(
     let svc = GrpcAdapter::new(service, cfg).into_service();
     let svc = crate::request_checks::grpc_service(&checks, svc);
     let limit = checks.slow_client_timeout();
-    // Well inside the time the shutdown waits for this listener.
-    let quiet_limit = limit.min(checks.transport_join_limit() / 4);
+    let stopping_limit = checks.stopping_limit();
 
     async move {
         tonic::transport::Server::builder()
             .serve_with_incoming_shutdown(
                 svc,
                 TcpListenerStream::new(listener).map(move |stream| {
-                    let mut stopping = checks.listener_control().subscribe();
+                    let stopping = crate::write_limit::stop(checks.listener_control());
                     stream.map(|stream| {
-                        WriteLimited::new(stream, limit).closing_on(
-                            Box::pin(async move { stopping.wait_for_stop().await }),
-                            quiet_limit,
-                        )
+                        WriteLimited::new(stream, limit)
+                            .closing_on(stopping, stopping_limit)
+                            .counting_calls()
                     })
                 }),
                 async move { receiver.wait_for_stop().await }, // async move OWNS receiver (Send+'static)

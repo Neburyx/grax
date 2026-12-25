@@ -89,7 +89,7 @@ const REASON_FRACTIONAL_QUERY_DEADLINE: &str =
     "query deadline policy must use exact whole milliseconds";
 const REASON_QUERY_DEADLINE_TOO_LARGE: &str =
     "query deadline policy exceeds the u64 millisecond maximum";
-const REASON_INVERTED_QUERY_DEADLINE: &str =
+pub(crate) const REASON_INVERTED_QUERY_DEADLINE: &str =
     "default_query_deadline must not exceed max_query_deadline";
 
 /// The transport-neutral server tuning surface (Phase 5 Slice 09b). Constructed by a host embedding

@@ -9,5 +9,6 @@ pub mod feature_policy;
 pub mod gate;
 pub mod perf_gate;
 pub mod production_binary;
+mod shipped_programs;
 pub mod thread_policy;
 pub mod wire_contract;

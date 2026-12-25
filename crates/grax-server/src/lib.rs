@@ -21,6 +21,7 @@ mod listener;
 mod listener_control;
 mod metrics;
 mod operator;
+mod operator_routes;
 mod operator_wire;
 mod panic_hook;
 mod param_bytes;
@@ -77,6 +78,13 @@ pub fn scrape_metric_names() -> Vec<&'static str> {
     metrics::names()
 }
 
+/// What `params` is charged to the memory ceiling, for the test that holds it against what an
+/// allocator counts.
+#[doc(hidden)]
+pub fn param_bytes_estimate(params: &std::collections::HashMap<String, grax_core::Value>) -> usize {
+    param_bytes::param_bytes(params)
+}
+
 /// Every name of the configuration, the environment and the command line, for the check of the
 /// public surface.
 #[doc(hidden)]
@@ -108,7 +116,8 @@ pub use operator_wire::{backup_document, compaction_document};
 pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdownError};
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
 // HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, `GET /ready`,
-// `GET /metrics`, and the Slice 18 admin routes (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`); handlers, uniform
+// `GET /metrics`, the Slice 18 admin routes (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`)
+// and `POST /admin/compaction` and `/admin/backup`, which this router refuses; handlers, uniform
 // error enum, and app state stay crate-private. Slice 14a adds the exhaustive `http_status_for`
 // mapping, re-exported so the external `tests/phase5_gate.rs` integration-test crate can exercise it
 // directly. Slice 19.3 adds `HttpAdapter` — the production builder (with a read-only

@@ -353,8 +353,19 @@ fn eval_label_test<R: QueryReadProduct>(
             }
             Ok(bool_cell(true))
         }
-        // A relationship has no labels.
-        EvalCell::EdgeRef(_) | EvalCell::Empty => Ok(bool_cell(false)),
+        EvalCell::EdgeRef(id) => {
+            let snap = ctx
+                .view
+                .edge(*id, ctx.db)?
+                .ok_or(TraverseError::Dangling("edge"))?;
+            for name in labels {
+                if ctx.catalog.reltype_id(name)? != Some(snap.ty) {
+                    return Ok(bool_cell(false));
+                }
+            }
+            Ok(bool_cell(true))
+        }
+        EvalCell::Empty => Ok(bool_cell(false)),
         EvalCell::Value(_) | EvalCell::List(_) | EvalCell::Map(_) | EvalCell::PathRef { .. } => {
             Err(TraverseError::OperandType("a label test"))
         }

@@ -805,8 +805,9 @@ impl<'db> Session<'db> {
     /// (Phase 6 Slice 4d Story 3) still dispatches and executes through the shared
     /// `grax_query::dispatch_parsed_statement`/`execute_dispatched_statement` pipeline --
     /// `grax-server`'s own writer lane's DDL path -- checking cancellation/deadline once immediately
-    /// before dispatch (no controlled DDL dispatch/execution variant exists to check mid-drive),
-    /// mirroring [`grax_storage::WriteTxn::commit`]'s own pre-commit cancel-then-deadline boundary.
+    /// before dispatch (this path does not use the controlled DDL dispatch, so nothing checks
+    /// mid-drive), mirroring [`grax_storage::WriteTxn::commit`]'s own pre-commit
+    /// cancel-then-deadline boundary.
     ///
     /// `EXPLAIN`/`PROFILE` (Phase 6 Slice 6a Story 2) are handled per-class rather than as a single
     /// blanket pre-check, because [`grax_query::ParsedStatement::class`] forces `Read` for **every**
@@ -950,11 +951,11 @@ impl<'db> Session<'db> {
             },
             StatementClass::Ddl => match parsed.modifier {
                 None => {
-                    // No controlled DDL dispatch/execution variant exists to call into (this
-                    // method's own doc comment above), so this checks cancellation then deadline
-                    // once, immediately before dispatch, mirroring `WriteTxn::commit`/
-                    // `commit_with_entry`'s own pre-commit boundary idiom and reusing its
-                    // `StorageError` vocabulary rather than inventing a DDL-specific one.
+                    // This path does not call the controlled DDL dispatch (this method's own doc
+                    // comment above), so it checks cancellation then deadline once, immediately
+                    // before dispatch, mirroring `WriteTxn::commit`/`commit_with_entry`'s own
+                    // pre-commit boundary idiom and reusing its `StorageError` vocabulary rather
+                    // than inventing a DDL-specific one.
                     if cancel.is_cancelled() {
                         return Err(Error::Storage(StorageError::Cancelled));
                     }

@@ -25,12 +25,13 @@
 //! wait) and into the drive (cooperative per-row observance, Slice 11a).
 //! [`grax_storage::WriteTxn::commit`] re-checks them **exactly once**, immediately before the durable
 //! commit; once fsync begins it is never interrupted (a durable success is never turned into a
-//! timeout/cancellation). For a `Dispatch` job (index DDL or a write-`PROFILE`), the token is only
-//! cancellable through Q17's queued-control callback: the engine exposes no controlled precommit
-//! boundary (Q18), so once it is entered it drains to its real result. Winning Q16a `Dequeued`
-//! transfers OWNERSHIP to this thread but is not yet that point — S3a-c Story 9 closes terminal
-//! control immediately before engine entry, and a cause that won before that closure (including one
-//! racing in after `Dequeued`) refuses the drain outright rather than being overwritten by it.
+//! timeout/cancellation). For a `Dispatch` job (index DDL or a write-`PROFILE`), a queued job is
+//! cancelled through Q17's queued-control callback. Winning Q16a `Dequeued` transfers OWNERSHIP to
+//! this thread; S3a-c Story 9 then closes terminal control immediately before engine entry, and a
+//! cause that won before that closure (including one racing in after `Dequeued`) refuses the drain
+//! outright rather than being overwritten by it. Once the engine is entered, index DDL is still
+//! refused by its token or deadline until its commit begins, and a write-`PROFILE`, for which the
+//! engine exposes no controlled precommit boundary (Q18), drains to its real result.
 //!
 //! **Per-job panic isolation (ADR-019).** The complete controlled pipeline — `begin_write_controlled` +
 //! the shared assemble/drive/commit recipe — runs inside [`std::panic::catch_unwind`]; the caught body
@@ -60,9 +61,9 @@ use grax_core::{
     Reservation, ResourceLimit, StatementFailure, StatementOutcome, Value,
 };
 use grax_query::{
-    dispatch_parsed_statement, execute_dispatched_statement, log_query_panic, parse_statement,
-    result_set_into_write_outcome, DispatchError, ExecError, ParseError, ParsedStatement,
-    QueryLogCtx, StatementClass,
+    dispatch_parsed_statement_controlled, execute_dispatched_statement, log_query_panic,
+    parse_statement, result_set_into_write_outcome, DispatchError, ExecError, ParseError,
+    ParsedStatement, QueryLogCtx, StatementClass,
 };
 use grax_storage::{watch_commits, CommitMark, StorageError, WriteTxn};
 use grax_wire::WireTerminalReason;
@@ -110,15 +111,18 @@ pub enum ServerWriteError {
     /// preserving the origin. For [`WriterJobKind::Dispatch`] (Phase 5 Slice 20.3-Q18): Q17's
     /// queue-control race while genuinely `Queued`, or — since S3a-c Story 9 — a terminal cause that
     /// already won when the job closes terminal control immediately before engine entry, which
-    /// refuses the drain. Once the engine IS entered it always drains to its real result.
+    /// refuses the drain. Index DDL cancelled after that reports it nested, as
+    /// [`ServerWriteError::Dispatch`] or [`ServerWriteError::Statement`]; a write-`PROFILE` drains.
     Cancelled,
     /// The request's deadline expired before the durable commit boundary (same [`WriterJobKind::PlainWrite`]
     /// stages as [`ServerWriteError::Cancelled`], never after commit). A **flat** variant marks a
     /// **gate/commit-origin** timeout; a **drive-origin** one arrives nested as
     /// `Query(Exec(Traverse(TraverseError::DeadlineExceeded)))` (still `code() == DeadlineExceeded`). A
-    /// dequeued [`WriterJobKind::Dispatch`] job (Phase 5 Slice 20.3-Q18) never produces this variant: it
-    /// has no post-dequeue deadline observer, and S3a-c Story 9's pre-engine refusal reports the flat
-    /// [`ServerWriteError::Cancelled`] regardless of which cause won.
+    /// dequeued [`WriterJobKind::Dispatch`] job (Phase 5 Slice 20.3-Q18) never produces this
+    /// variant: S3a-c Story 9's pre-engine refusal reports the flat [`ServerWriteError::Cancelled`]
+    /// regardless of which cause won, and index DDL that expires later reports `code() ==
+    /// DeadlineExceeded` nested, as [`ServerWriteError::Dispatch`] or
+    /// [`ServerWriteError::Statement`].
     DeadlineExceeded,
     /// The shared write lane's waiter capacity is full: `begin_write_controlled` returned the public
     /// [`StorageError::Busy`]. `code()` = `Busy`, but a distinct TYPED cause from
@@ -346,10 +350,9 @@ fn map_drive_error(e: GraxError) -> ServerWriteError {
 /// full `src`/`parsed`/`params`/`cancel`/`deadline`/`respond` set, so `cancel-on-drop` and Q17's
 /// pre-dequeue Q16a queue-control race apply identically to both. Only the POST-dequeue classification
 /// differs (Phase 5 Slice 20.3-Q18): `PlainWrite` still observes `cancel`/`deadline` immediately before
-/// its controlled pipeline, while `Dispatch` — audited to expose no authoritative precommit API
-/// — has exactly one post-dequeue boundary, S3a-c Story 9's terminal-control closure immediately
-/// before engine entry, and once the engine is entered it drains unconditionally and reports its
-/// actual engine result.
+/// its controlled pipeline, while `Dispatch` closes terminal control, S3a-c Story 9's boundary,
+/// immediately before engine entry, and reports the engine's actual result. Index DDL hands the
+/// engine `cancel`/`deadline`; a write-`PROFILE` drains unconditionally once entered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WriterJobKind {
     /// A `StatementClass::Write` auto-commit query: run the controlled `begin_write_controlled` →
@@ -360,14 +363,13 @@ enum WriterJobKind {
     /// class runs on the writer lane (ADR-029). Runs the shared `grax_query::dispatch` engine
     /// (`dispatch_parsed_statement` → `execute_dispatched_statement`), yielding the engine's own
     /// [`StatementOutcome`] directly (a DDL registration `Ddl`, an EXPLAIN/PROFILE `Plan`, or a write
-    /// `Write`) — no `result_set_into_write_outcome` conversion. The dispatch call itself does not
-    /// consult `cancel`/`deadline` (an accepted engine limitation, signed off by the Q16a/Q18
-    /// dispatch audit): a dispatch job is cancellable only while genuinely `Queued`, through Q17's queue
-    /// control. Winning `Dequeued` (Phase 5 Slice 20.3-Q18) transfers OWNERSHIP to the writer thread; the
-    /// uncancellable linearization point is S3a-c Story 9's successful terminal-control closure
-    /// immediately before engine entry. A cause that won before that closure refuses the drain outright;
-    /// once the engine IS entered it always drains to its real result. Both branches win Q16a's
-    /// `FinishDequeued` edge.
+    /// `Write`) — no `result_set_into_write_outcome` conversion. A queued job is cancelled through
+    /// Q17's queue control. Winning `Dequeued` (Phase 5 Slice 20.3-Q18) transfers OWNERSHIP to the
+    /// writer thread, and a cause that won before S3a-c Story 9's terminal-control closure refuses
+    /// the drain outright. Once the engine is entered, no query control reaches the job, and a
+    /// write-`PROFILE` drains to its real result. Index DDL still ends, storing nothing, if its
+    /// token is cancelled or its deadline passes while it waits for the write lane or before it
+    /// commits. Both branches win Q16a's `FinishDequeued` edge.
     Dispatch,
 }
 
@@ -561,8 +563,8 @@ impl WriterJobArbitration {
     }
 
     /// Edge 3: `Dequeued -> PrecommitControlWon`. `WriterJobKind::Dispatch` is structurally
-    /// `NotApplicable` before any CAS — the signed-off dispatch audit found no authoritative
-    /// controlled DDL/write-`PROFILE` precommit API.
+    /// `NotApplicable` before any CAS: a write-`PROFILE` has no controlled precommit API, and index
+    /// DDL checks its token and deadline inside storage, outside this graph.
     // Phase 5 Slice 20.3-Q19: production-live for the plain-write pre-pipeline cancel/deadline check.
     fn try_win_precommit_control(&self) -> WriterJobArbitrationAttempt {
         if self.0.kind != WriterJobKind::PlainWrite {
@@ -2448,8 +2450,8 @@ fn group_deadline_margin(elapsed: Duration) -> Duration {
 /// declaration order is the every-exit release authority (Q20/F-R2): write transaction/gate →
 /// active count → Q16b publisher → claim/payload → registration. Terminal construction is
 /// kind-first (Q18/Q19): `PlainWrite` re-checks cancel/deadline before its controlled pipeline;
-/// `Dispatch` closes terminal control and then, unless a cause already won, drains unconditionally
-/// through the shared engine (Q18 + S3a-c Story 9). Every terminal-winning path
+/// `Dispatch` closes terminal control and then, unless a cause already won, drains through the
+/// shared engine (Q18 + S3a-c Story 9). Every terminal-winning path
 /// goes through [`WriterTerminalPublisher::from_winner`] (Q16b); no direct `respond.send` remains.
 /// The normal tail is active release → publish → trace → owner drop (registration last) →
 /// completion hook. Any unwind after `seal_terminal` settles all resources in field-drop order via
@@ -2727,22 +2729,22 @@ fn run_owner<'db>(
                 }
             }
         }
-        // Index DDL / `PROFILE`-of-a-write (Q18): the shared dispatch engine. The engine exposes no
-        // controlled precommit boundary, so terminal control closes immediately before entering it
-        // (S3a-c Story 9) — that closure, not `Dequeued`, is the uncancellable linearization point.
-        // Both the refused and the drained branch win Q16a edge 5 the same way.
+        // Index DDL / `PROFILE`-of-a-write (Q18): the shared dispatch engine. Terminal control
+        // closes immediately before entering it (S3a-c Story 9), so no query control reaches the
+        // job after that; the token and deadline still refuse index DDL until it commits. Both the
+        // refused and the drained branch win Q16a edge 5 the same way.
         WriterJobKind::Dispatch => {
             if owner.deadline.is_some_and(|deadline| deadline.is_expired()) {
                 if let Some(query) = owner.registration.query_registration() {
                     query.claim_cause(QueryTerminalOutcome::Reason(WireTerminalReason::Deadline));
                 }
             }
-            // S3a-c Story 9: a dispatch job has no controlled pre-commit boundary, so THIS closure —
-            // not the `Dequeued` win, which only transferred ownership — is its uncancellable
-            // linearization point. Close terminal control before the drain so no cause can win once
-            // the opaque engine is running, and
-            // refuse to drain at all if one already has: the engine is never entered, so no index-DDL
-            // registration or PROFILE execution occurs, and the existing winner stays the truth.
+            // S3a-c Story 9: THIS closure — not the `Dequeued` win, which only transferred
+            // ownership — is the last point at which a query control can win. Close terminal
+            // control before the drain so no cause can win once the opaque engine is running, and
+            // refuse to drain at all if one already has: the engine is never entered, so no
+            // index-DDL registration or PROFILE execution occurs, and the existing winner stays the
+            // truth.
             let control_refused = owner
                 .registration
                 .query_registration()
@@ -2758,20 +2760,25 @@ fn run_owner<'db>(
                         let _panic_guard = crate::panic_hook::ExecutionUnitPanicGuard::new();
                         // Clone parsed here — dispatch_parsed_statement takes ownership.
                         let parsed_for_dispatch = owner.parsed.clone();
-                        dispatch_parsed_statement(db.storage(), parsed_for_dispatch)
-                            .map_err(ServerWriteError::Dispatch)
-                            .and_then(|dispatched| {
-                                let caps = dispatched.default_caps();
-                                execute_dispatched_statement(
-                                    &owner.src,
-                                    dispatched,
-                                    &owner.params,
-                                    db.governor(),
-                                    caps,
-                                    QueryLogCtx::with_request_id(owner.request_id.as_deref()),
-                                )
-                                .map_err(ServerWriteError::Statement)
-                            })
+                        dispatch_parsed_statement_controlled(
+                            db.storage(),
+                            parsed_for_dispatch,
+                            &owner.cancel,
+                            owner.deadline,
+                        )
+                        .map_err(ServerWriteError::Dispatch)
+                        .and_then(|dispatched| {
+                            let caps = dispatched.default_caps();
+                            execute_dispatched_statement(
+                                &owner.src,
+                                dispatched,
+                                &owner.params,
+                                db.governor(),
+                                caps,
+                                QueryLogCtx::with_request_id(owner.request_id.as_deref()),
+                            )
+                            .map_err(ServerWriteError::Statement)
+                        })
                     }))
                 };
             let candidate: WriterTerminalCandidate = match caught {
@@ -6182,10 +6189,11 @@ mod write_record_tests {
             assert_eq!(
                 writes(&report),
                 &WritesAtShutdown {
+                    // The newest was cancelled first.
                     entries: vec![
-                        cancelled("d", true),
-                        cancelled("e", true),
                         cancelled("f", true),
+                        cancelled("e", true),
+                        cancelled("d", true),
                         entry("a", None, true),
                         entry("b", None, true),
                         entry("c", None, false),

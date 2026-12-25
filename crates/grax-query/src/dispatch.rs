@@ -41,12 +41,14 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use grax_core::{MemoryGovernor, StatementFailure, StatementOutcome, Value};
-use grax_storage::{Database, RefCatalog, SnapshotRead, StorageError, WriteTxn};
+use grax_core::{CancellationToken, Deadline, MemoryGovernor, StatementFailure};
+use grax_core::{StatementOutcome, Value};
+use grax_storage::{Database, IndexStatement, RefCatalog, SnapshotRead};
+use grax_storage::{StorageError, WriteTxn};
 use grax_topology::TopologyImpl;
 use grax_traverse::Caps;
 
-use crate::ddl::execute_ddl;
+use crate::ddl::{execute_ddl, execute_ddl_in};
 use crate::execute::{
     execute_logged_product, execute_profile_and_commit_logged, execute_profile_logged_read_product,
     execute_write_and_commit_logged, ExecError, DDL_VIA_NON_DDL_ENTRYPOINT,
@@ -87,10 +89,14 @@ enum DispatchedInner<'db> {
         txn: WriteTxn<'db>,
         prepared: PreparedStatement,
     },
-    /// `CREATE`/`DROP INDEX` (or a DDL `PROFILE`): prepared through a temporary counted read snapshot
-    /// that is released before returning. It holds **no** `WriteTxn` — DDL stays on storage's atomic
-    /// auto-commit path (`execute_ddl`, ADR-029); 05f runs it from the retained `db`, not from here.
-    Ddl { prepared: PreparedStatement },
+    /// `CREATE`/`DROP INDEX` (or a DDL `PROFILE`). Without a control it is prepared through a
+    /// temporary counted read snapshot, released before returning, and 05f runs it on storage's
+    /// atomic auto-commit path from the retained `db` (`execute_ddl`, ADR-029). Under a control it
+    /// holds the write lane in `statement`, which 05f commits.
+    Ddl {
+        prepared: PreparedStatement,
+        statement: Option<IndexStatement<'db>>,
+    },
 }
 
 /// The routed, prepared value dispatch produces. Opaque on purpose (review correction, see this
@@ -126,7 +132,7 @@ impl<'db> DispatchedStatement<'db> {
         match &self.inner {
             DispatchedInner::Read { prepared, .. } => &prepared.diagnostics,
             DispatchedInner::Write { prepared, .. } => &prepared.diagnostics,
-            DispatchedInner::Ddl { prepared } => &prepared.diagnostics,
+            DispatchedInner::Ddl { prepared, .. } => &prepared.diagnostics,
         }
     }
 
@@ -144,7 +150,7 @@ impl<'db> DispatchedStatement<'db> {
         let physical = match &self.inner {
             DispatchedInner::Read { prepared, .. } => &prepared.physical,
             DispatchedInner::Write { prepared, .. } => &prepared.physical,
-            DispatchedInner::Ddl { prepared } => &prepared.physical,
+            DispatchedInner::Ddl { prepared, .. } => &prepared.physical,
         };
         crate::physical::default_caps_for(physical)
     }
@@ -203,6 +209,29 @@ pub fn dispatch_parsed_statement<'db>(
     db: &'db Database,
     parsed: ParsedStatement,
 ) -> Result<DispatchedStatement<'db>, DispatchError> {
+    dispatch(db, parsed, None)
+}
+
+/// [`dispatch_parsed_statement`] for a caller that shares the database with others: `CREATE INDEX`
+/// and `DROP INDEX` wait for the write lane, as writes do, instead of reading before it, which a
+/// run of maintenance refuses. They hold it from here until [`execute_dispatched_statement`] has
+/// committed them. `cancel` or `deadline` can refuse them until that commit begins, and nothing is
+/// then stored. Other statements are dispatched as [`dispatch_parsed_statement`] does, under no
+/// control.
+pub fn dispatch_parsed_statement_controlled<'db>(
+    db: &'db Database,
+    parsed: ParsedStatement,
+    cancel: &CancellationToken,
+    deadline: Option<Deadline>,
+) -> Result<DispatchedStatement<'db>, DispatchError> {
+    dispatch(db, parsed, Some((cancel, deadline)))
+}
+
+fn dispatch<'db>(
+    db: &'db Database,
+    parsed: ParsedStatement,
+    control: Option<(&CancellationToken, Option<Deadline>)>,
+) -> Result<DispatchedStatement<'db>, DispatchError> {
     // Classify before touching storage; route exhaustively with no fallback/wildcard.
     match parsed.class() {
         StatementClass::Read => {
@@ -226,19 +255,33 @@ pub fn dispatch_parsed_statement<'db>(
             })
         }
         StatementClass::Ddl => {
-            // DDL plans over a temporary counted read snapshot and returns with no WriteTxn; the
-            // snapshot is released before returning. Execution stays on the atomic auto-commit path.
-            // A store that refuses writes answers first: its snapshot could fail with another error.
+            // A store that refuses writes answers first: a read could fail with another error.
             if let (None, Some(refusal)) = (parsed.modifier, db.write_refusal()) {
                 return Err(DispatchError::Storage(refusal));
             }
-            let snapshot = db.snapshot_read().map_err(DispatchError::Storage)?;
-            let prepared = prepare_statement_with_product(&parsed, &snapshot)
-                .map_err(DispatchError::Prepare)?;
-            drop(snapshot);
+            let statement = match (control, parsed.modifier) {
+                // Planned and committed in one hold of the write lane.
+                (Some((cancel, deadline)), None) => Some(
+                    db.begin_index_statement(cancel, deadline)
+                        .map_err(DispatchError::Storage)?,
+                ),
+                // DDL plans over a temporary counted read snapshot, released before returning.
+                _ => None,
+            };
+            let prepared = match &statement {
+                Some(statement) => prepare_statement_with_product(&parsed, &statement.view()),
+                None => {
+                    let snapshot = db.snapshot_read().map_err(DispatchError::Storage)?;
+                    prepare_statement_with_product(&parsed, &snapshot)
+                }
+            }
+            .map_err(DispatchError::Prepare)?;
             Ok(DispatchedStatement {
                 db,
-                inner: DispatchedInner::Ddl { prepared },
+                inner: DispatchedInner::Ddl {
+                    prepared,
+                    statement,
+                },
             })
         }
     }
@@ -405,10 +448,16 @@ pub fn execute_dispatched_statement<'db>(
                 profile_outcome_into_result(outcome)
             }
         },
-        DispatchedInner::Ddl { prepared } => match prepared.physical.modifier {
+        DispatchedInner::Ddl {
+            prepared,
+            statement,
+        } => match prepared.physical.modifier {
             None => {
                 let start = Instant::now();
-                let result = execute_ddl(&prepared.physical, db);
+                let result = match statement {
+                    Some(statement) => execute_ddl_in(&prepared.physical, statement),
+                    None => execute_ddl(&prepared.physical, db),
+                };
                 let for_log: Result<u64, &ExecError> = result.as_ref().map(|_| 0u64);
                 log_query(
                     src,
@@ -537,6 +586,65 @@ mod phase5_tests {
         count.load(Ordering::Acquire)
     }
 
+    #[test]
+    fn a_dispatched_index_statement_stores_nothing_once_cancelled_or_expired() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("ddl-control").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let governor = MemoryGovernor::new(1 << 20);
+        let params = HashMap::new();
+        db.create_index_named("L", "kept")
+            .expect("an index to drop");
+        for src in ["CREATE INDEX ON :L(name)", "DROP INDEX ON :L(kept)"] {
+            let cancel = CancellationToken::new();
+            let expired = Some(Deadline::after(std::time::Duration::ZERO));
+            let refused = dispatch_parsed_statement_controlled(
+                db,
+                parse_statement(src).expect("parse"),
+                &cancel,
+                expired,
+            );
+            assert!(
+                matches!(
+                    refused,
+                    Err(DispatchError::Storage(StorageError::DeadlineExceeded))
+                ),
+                "{src}"
+            );
+
+            let dispatched = dispatch_parsed_statement_controlled(
+                db,
+                parse_statement(src).expect("parse"),
+                &cancel,
+                None,
+            )
+            .expect("dispatched");
+            assert!(
+                db.write_txn_active(),
+                "{src}: the lane is held until it commits"
+            );
+            let before = db.commit_seq().expect("commit seq");
+            cancel.cancel();
+            let failure = execute_dispatched_statement(
+                src,
+                dispatched,
+                &params,
+                &governor,
+                Caps::default(),
+                QueryLogCtx::default(),
+            )
+            .expect_err("cancelled");
+            assert_eq!(failure.code, grax_core::ErrorCode::Cancelled, "{src}");
+            assert_eq!(db.commit_seq().expect("commit seq"), before, "{src}");
+        }
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+
     /// Run `forced` through the adapter under the event counter and hand back fully owned results —
     /// an explicit function boundary with no `'db` in its return type, so the borrow `forced` holds
     /// on its embedded `Database` provably ends when this call returns.
@@ -639,7 +747,7 @@ mod phase5_tests {
         let parsed = parse_statement(src).unwrap();
         let mut dispatched = dispatch_parsed_statement(db, parsed).unwrap();
         match &mut dispatched.inner {
-            DispatchedInner::Ddl { prepared } => {
+            DispatchedInner::Ddl { prepared, .. } => {
                 prepared.physical.modifier = Some(StatementModifier::Explain);
             }
             _ => panic!("a plain CREATE INDEX must dispatch to the Ddl lane"),

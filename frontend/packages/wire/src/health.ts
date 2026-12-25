@@ -84,7 +84,7 @@ export type Health = {
   memoryPressure: (typeof MEMORY_PRESSURES)[number];
   readiness: (typeof READINESS_STATES)[number];
   reasons: ReadinessReason[];
-  /** Answers of one generation say the same. */
+  /** Within one run of the server, answers of one generation say the same; a restart starts again. */
   generation: bigint;
 };
 

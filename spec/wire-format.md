@@ -316,14 +316,15 @@ all required.
 The reasons, most severe first: `lifecycle_failed`, `stopped`, `stopping`, `draining`, `storage_failed`,
 `write_unavailable`, `write_check_failing`, `read_check_failing`, `storage_unknown`, `maintenance`,
 `writer_stopped`, `scheduler_stopped`, `stalled`, `memory_pressure`, `scheduler_failing`. `maintenance` holds
-while a compaction refuses new reads; nothing produces `writer_stopped` yet. In protobuf `maintenance` is number 15: the numbers of
-the enum do not give the order. The list is in this order with none twice, and it gives the answer: an empty list is `ready`,
-`scheduler_failing` alone is `degraded` (the server still takes work), and anything else is `not_ready`.
-A list out of order, a repeat or an answer the list does not give refuses the whole document, as does an
-unknown value or, in protobuf, an unspecified one.
+while a compaction refuses new reads; nothing produces `writer_stopped` yet. In protobuf `maintenance` is
+number 15: the numbers of the enum do not give the order. The list is in this order with none twice, and it
+gives the answer: an empty list is `ready`, `scheduler_failing` alone is `degraded` (the server still takes
+work), and anything else is `not_ready`. A list out of order, a repeat or an answer the list does not give
+refuses the whole document, as does an unknown value or, in protobuf, an unspecified one.
 
 `state`, the two storage members and these three are read from one snapshot. Answers of one `generation`
-are equal in all of them except `observed_age_ms`. The counters of the answer are not part of it.
+are equal in all of them except `observed_age_ms`. The counters of the answer are not part of it. This
+holds within one run of the server: the generation starts again after a restart.
 
 ### Capability advertisement
 

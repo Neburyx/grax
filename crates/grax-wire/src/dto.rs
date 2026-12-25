@@ -791,6 +791,7 @@ pub struct WireHealthResponse {
     pub readiness: WireReadiness,
     /// Every condition that holds, most severe first.
     pub reasons: Vec<WireReadinessReason>,
-    /// Answers of one generation say the same.
+    /// Within one run of the server, answers of one generation say the same. It starts again after
+    /// a restart.
     pub generation: u64,
 }

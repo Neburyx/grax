@@ -366,7 +366,8 @@ message HealthResponse {
   StorageHealth storage_health = 13;
   MemoryPressure memory_pressure = 14;
   // Whether to give the server work, every condition against it (most severe first, none twice),
-  // and a number that is equal only for equal answers.
+  // and a number that, within one run of the server, is equal only for equal answers. It starts
+  // again after a restart.
   Readiness readiness = 15;
   repeated ReadinessReason reasons = 16;
   uint64 generation = 17;

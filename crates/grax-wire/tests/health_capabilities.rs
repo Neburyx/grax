@@ -864,6 +864,10 @@ fn health_readiness_members_are_strict() {
         (r#""ready""#, "null"),
         (r#""ready""#, r#""stalled""#),
         (r#""not_ready""#, "[null]"),
+        (
+            r#""not_ready""#,
+            r#"[{"storage_unknown":null},"memory_pressure"]"#,
+        ),
         (r#""not_ready""#, r#"["compacting"]"#),
     ] {
         assert!(

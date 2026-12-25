@@ -186,6 +186,7 @@ describe('health', () => {
       ['"Ready"', '[]', 'invalid-member'],
       ['"not_ready"', '["compacting"]', 'invalid-member'],
       ['"not_ready"', '[null]', 'invalid-member'],
+      ['"not_ready"', '[{"storage_unknown":null},"memory_pressure"]', 'invalid-member'],
       ['"ready"', 'null', 'invalid-member'],
     ];
     for (const [readiness, reasons, kind] of cases) {

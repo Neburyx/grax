@@ -626,7 +626,7 @@ pub fn decode_health_response(bytes: &[u8]) -> Result<WireHealthResponse, WireEr
         storage_health: storage_health_member(member(&members, "storage_health")?.get())?,
         memory_pressure: enum_member(&members, "memory_pressure")?,
         readiness: enum_member(&members, "readiness")?,
-        reasons: serde_json::from_str(member(&members, "reasons")?.get()).map_err(wire_error)?,
+        reasons: reasons_member(&members)?,
         generation: u64_member(&members, "generation")?,
     };
     check_health_identity(&health)?;
@@ -804,6 +804,19 @@ fn string_array(
             _ => Err(WireError::Codec(format!(
                 "member `{name}` must hold strings"
             ))),
+        })
+        .collect()
+}
+
+/// Each item is read as a string first: serde alone would also take the map form of a variant.
+fn reasons_member(
+    members: &BTreeMap<String, &RawValue>,
+) -> Result<Vec<WireReadinessReason>, WireError> {
+    array_level(member(members, "reasons")?.get(), "reasons")?
+        .into_iter()
+        .map(|item| match parse_level(item.get())? {
+            RawJson::Str(_) => serde_json::from_str(item.get()).map_err(wire_error),
+            _ => Err(not_a_string("reasons")),
         })
         .collect()
 }

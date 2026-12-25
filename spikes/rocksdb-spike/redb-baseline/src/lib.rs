@@ -411,8 +411,8 @@ fn validate_new_database_path(path: &Path) -> Result<(), String> {
         .ok_or_else(|| "database target has no parent".to_string())?
         .canonicalize()
         .map_err(|error| format!("database parent cannot be resolved: {error}"))?;
-    if !parent.starts_with("/ins") {
-        return Err("database target must be on the frozen /ins filesystem".into());
+    if !parent.starts_with("/bench") {
+        return Err("database target must be on the frozen /bench filesystem".into());
     }
     Ok(())
 }

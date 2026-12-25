@@ -5,24 +5,35 @@
 fn main() {
     #[cfg(unix)]
     {
-        let input = grax_server::HostInput::new(
-            std::env::args_os().skip(1).collect(),
-            std::env::vars_os().collect(),
-            std::env::current_dir().ok(),
-            Box::new(std::io::stdout()),
-            Box::new(std::io::stderr()),
-        )
-        .with_signals()
-        .with_exit_watchdog();
-        let run = grax_server::run_host(input);
-        // `run` is still held, so what it retained is not closed by a drop on the way out.
-        let code = i32::from(run.exit_class().code());
-        if holds_database(run.close_status()) {
-            // An ordinary exit runs the exit handlers, and the storage engine's waits for its
-            // threads, one of which may be stuck. Every line that will be written is written.
-            signal_hook::low_level::exit(code);
-        }
-        std::process::exit(code);
+        // The host parses statements on the thread that calls it, so that thread is one of our
+        // own with a known stack.
+        let host = std::thread::Builder::new()
+            .name("grax-main".to_owned())
+            .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
+            .spawn(|| {
+                let input = grax_server::HostInput::new(
+                    std::env::args_os().skip(1).collect(),
+                    std::env::vars_os().collect(),
+                    std::env::current_dir().ok(),
+                    Box::new(std::io::stdout()),
+                    Box::new(std::io::stderr()),
+                )
+                .with_signals()
+                .with_exit_watchdog();
+                let run = grax_server::run_host(input);
+                // `run` is still held, so what it retained is not closed by a drop on the way out.
+                let code = i32::from(run.exit_class().code());
+                if holds_database(run.close_status()) {
+                    // An ordinary exit runs the exit handlers, and the storage engine's waits for its
+                    // threads, one of which may be stuck. Every line that will be written is written.
+                    signal_hook::low_level::exit(code);
+                }
+                std::process::exit(code);
+            })
+            .expect("spawn the host's thread");
+        // Reached only by a panic that got past the host, as one out of `main` would.
+        let Err(panic) = host.join();
+        std::panic::resume_unwind(panic);
     }
     #[cfg(not(unix))]
     {

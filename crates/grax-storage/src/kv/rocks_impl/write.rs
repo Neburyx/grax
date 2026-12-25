@@ -17,7 +17,7 @@ use super::{
     codec_error,
     definitions::NativeTxn,
     read::{read_guard, RocksLocalRead, RocksValueGuard},
-    status::Site,
+    status::{refused_in_validation, Site},
     traversal::LiveReads,
     RocksDatabaseOwner,
 };
@@ -158,11 +158,15 @@ impl WriteSession for RocksWriteSession<'_> {
             .map_err(|error| latch.engine_status(&error, Site::Write))?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.owner.before_commit(&self.txn)?;
-        // Every error of the engine's own commit leaves the outcome unknown: one status covers both
-        // the validation, which writes nothing, and the write after it.
+        // An error of the engine's own commit leaves the outcome unknown, save one it is known to
+        // report from validation, which writes nothing.
         self.txn.commit().map_err(|error| CommitError {
+            outcome: if refused_in_validation(&error.kind(), error.as_ref()) {
+                CommitOutcome::Definite
+            } else {
+                CommitOutcome::Unknown
+            },
             error: latch.engine_status(&error, Site::Commit),
-            outcome: CommitOutcome::Unknown,
         })?;
         latch.commit_succeeded();
         #[cfg(any(test, feature = "fault-injection"))]
@@ -233,6 +237,8 @@ mod tests {
         prop_index::{CatalogRow, JobRecord},
         record::{self, EdgeRecord, NodeRecord},
     };
+
+    use rocksdb::{ErrorKind, OptimisticTransactionDB, Options};
 
     use super::super::{
         definitions::default_family_is_empty,
@@ -577,7 +583,7 @@ mod tests {
                 LogicalValue::Bytes(b"row"),
             )
             .unwrap();
-        let error = expect_err(session.commit());
+        let error = expect_err(session.commit().map_err(|failure| failure.error));
         assert!(!crate::db::is_job_error(&error));
         assert!(matches!(
             error,
@@ -613,7 +619,7 @@ mod tests {
                 LogicalValue::Bytes(b"row"),
             )
             .unwrap();
-        let error = expect_err(session.commit());
+        let error = expect_err(session.commit().map_err(|failure| failure.error));
         assert!(matches!(error, StorageError::CommitSequenceExhausted));
         assert_eq!(error.code(), grax_core::ErrorCode::CapacityError);
         assert!(matches!(
@@ -642,7 +648,7 @@ mod tests {
             .unwrap();
         raw_put(&owner.inner, CfId::Nodes, &1u64.to_be_bytes(), b"theirs");
         let failure = session.commit().unwrap_err();
-        assert_eq!(failure.outcome, CommitOutcome::Unknown);
+        assert_eq!(failure.outcome, CommitOutcome::Definite);
         assert_eq!(
             raw_get(&owner.inner, CfId::Nodes, &1u64.to_be_bytes()).as_deref(),
             Some(&b"theirs"[..])
@@ -650,12 +656,40 @@ mod tests {
         let error = failure.error;
         assert!(
             matches!(&error, StorageError::Busy { reason }
-                if reason == "write conflict at commit"
-                    || reason == "write conflict at commit: not enough history to validate"),
+                if reason == "write conflict at commit"),
             "{error:?}"
         );
         assert_eq!(error.code(), grax_core::ErrorCode::Busy);
         assert!(!error.to_string().contains("Resource busy"), "{error}");
+    }
+
+    /// The engine's other refusal from validation: memtable history too short to check the write.
+    #[test]
+    fn a_commit_without_enough_history_to_validate_writes_nothing() {
+        let dir = ScratchDir::new();
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        options.set_max_write_buffer_size_to_maintain(1);
+        let db: OptimisticTransactionDB =
+            OptimisticTransactionDB::open(&options, dir.store()).unwrap();
+        let txn = db.transaction();
+        txn.put(b"mine", b"1").unwrap();
+        for round in [b"a", b"b"] {
+            db.put(round, b"2").unwrap();
+            db.flush().unwrap();
+        }
+        let error = txn.commit().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TryAgain, "{error}");
+        assert!(
+            refused_in_validation(&error.kind(), error.as_ref()),
+            "{error}"
+        );
+        assert!(matches!(
+            crate::kv::rocks_impl::status::engine_status(&error, Site::Commit),
+            StorageError::Busy { reason }
+                if reason == "write conflict at commit: not enough history to validate"
+        ));
+        assert_eq!(db.get(b"mine").unwrap(), None);
     }
 
     #[test]

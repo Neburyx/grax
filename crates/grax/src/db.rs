@@ -57,8 +57,8 @@ use grax_query::{
 };
 use grax_storage::{
     CloseError, CloseLimits, CloseReport, Database as StorageDatabase, IndexJobId, IndexScheduler,
-    RefCatalog, SchedulerConfig, SchedulerState, SnapshotRead, StorageError, StoreGraphStats,
-    WriteGateTurns, WriteGateWaiters, WriteLimits,
+    IndexSummary, IndexSummaryUnavailable, RefCatalog, SchedulerConfig, SchedulerState,
+    SnapshotRead, StorageError, StoreGraphStats, WriteGateTurns, WriteGateWaiters, WriteLimits,
 };
 use grax_topology::TopologyImpl;
 
@@ -492,6 +492,16 @@ impl Database {
         let mut reservation = self.governor().try_reserve(MemoryOwner::Query, 0)?;
         let value = project(&snapshot, &mut reservation)?;
         Ok(AdminRead::new(value, reservation))
+    }
+
+    /// Index generations by state, index jobs by kind and status, and the cleanup backlog, all
+    /// at one commit. See [`grax_storage::Database::index_summary`]; an async caller must run it
+    /// on a blocking thread.
+    pub fn index_summary(
+        &self,
+        row_budget: u64,
+    ) -> std::result::Result<IndexSummary, IndexSummaryUnavailable> {
+        self.inner.storage.index_summary(row_budget)
     }
 
     /// This database's stable lineage id (ADR-043/045).
@@ -1590,8 +1600,8 @@ pub fn drive_write_autocommit_with_fallible_entry<R>(
 /// *caller* exactly once, immediately around itself (`grax-server`'s `process_job`/`process_batch`
 /// own the `ExecutionUnitPanicGuard`/`catch_unwind` machinery — private to that crate). For a batch
 /// specifically, the caller must be the one to catch each member's own call, because only the
-/// caller knows whether other members already share the same `write` and must be told
-/// `BatchAborted` rather than have their own panic guard/log emitted redundantly.
+/// caller knows whether other members already share the same `write` and must be rolled back
+/// rather than have their own panic guard/log emitted redundantly.
 #[allow(clippy::too_many_arguments)]
 pub fn drive_write_batch_member(
     db: &Database,

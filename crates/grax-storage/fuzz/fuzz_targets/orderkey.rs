@@ -5,11 +5,8 @@
 //! `String` byte sequences) far longer and with a persisted corpus, versus proptest's bounded case
 //! count per `cargo test` run.
 //!
-//! **Not verified in the authoring environment** — this repo's Cargo registry mirror only proxies
-//! index metadata for brand-new crates; the actual `.crate` download for `libfuzzer-sys`/`arbitrary`
-//! resolves to `static.crates.io` directly, which the corporate network blocks (confirmed via a
-//! direct fetch test, not just `cargo install`). `#![forbid(unsafe_code)]` is intentionally absent
-//! here because `libfuzzer-sys`'s own macro-generated `main` requires `unsafe` at its FFI boundary —
+//! **Not verified in the authoring environment**, which could not download `libfuzzer-sys` or
+//! `arbitrary`. `#![forbid(unsafe_code)]` is intentionally absent here because `libfuzzer-sys`'s own macro-generated `main` requires `unsafe` at its FFI boundary —
 //! consistent with every other crate in this workspace never touching `unsafe` themselves.
 
 #![no_main]

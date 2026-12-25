@@ -369,7 +369,10 @@ served('a double click that opens a dialog leaves the focus in it', async ({ pag
 
 test('the second click of a pair turns neither switch nor theme back', async ({ page, app: _ }) => {
   const readOnly = page.getByRole('switch', { name: 'Read-only' });
-  await readOnly.dblclick();
+  await readOnly.click();
+  await expect(readOnly).toHaveAttribute('aria-checked', 'true');
+  // The switch moves down as its sentence appears, so the second click of the pair is sent to it.
+  await readOnly.dispatchEvent('click', { detail: 2 });
   await expect(readOnly).toHaveAttribute('aria-checked', 'true');
   await page.emulateMedia({ colorScheme: 'light' });
   await expect(themed(page)).toHaveAccessibleName('Use dark theme');

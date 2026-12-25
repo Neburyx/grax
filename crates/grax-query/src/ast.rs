@@ -18,6 +18,7 @@
 
 use crate::span::Span;
 use grax_core::Value;
+use std::fmt;
 
 /// One parsed expression: its shape plus the source span it came from.
 ///
@@ -33,7 +34,7 @@ pub struct Expr {
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum ExprKind {
     /// A literal value — reuses `grax_core::Value` directly rather than a parallel literal type.
     /// Note this is never `Value::List`/`Value::Map`/`Value::Bytes`: the lexer has no bytes/map
@@ -90,6 +91,97 @@ pub enum ExprKind {
     },
 }
 
+/// Writes what a derived `Debug` would, except that a chain of three or more `AND`s or `OR`s is
+/// written as one flat list, in the order written, and not as the tree that holds it.
+impl fmt::Debug for ExprKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Literal(value) => f.debug_tuple("Literal").field(value).finish(),
+            Self::Parameter(name) => f.debug_tuple("Parameter").field(name).finish(),
+            Self::Variable(name) => f.debug_tuple("Variable").field(name).finish(),
+            Self::PropertyAccess(base, key) => f
+                .debug_tuple("PropertyAccess")
+                .field(base)
+                .field(key)
+                .finish(),
+            Self::LabelTest(base, labels) => f
+                .debug_tuple("LabelTest")
+                .field(base)
+                .field(labels)
+                .finish(),
+            Self::ListLiteral(items) => f.debug_tuple("ListLiteral").field(items).finish(),
+            Self::FunctionCall { name, args } => f
+                .debug_struct("FunctionCall")
+                .field("name", name)
+                .field("args", args)
+                .finish(),
+            Self::Wildcard => f.write_str("Wildcard"),
+            Self::Unary { op, expr } => f
+                .debug_struct("Unary")
+                .field("op", op)
+                .field("expr", expr)
+                .finish(),
+            Self::Binary { op, lhs, rhs } => {
+                let mut out = f.debug_struct("Binary");
+                out.field("op", op);
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let mut operands = Vec::new();
+                    chain_operands(*op, lhs, &mut operands);
+                    chain_operands(*op, rhs, &mut operands);
+                    if operands.len() > 2 {
+                        return out.field("operands", &operands).finish();
+                    }
+                }
+                out.field("lhs", lhs).field("rhs", rhs).finish()
+            }
+            Self::IsNull { expr, negated } => f
+                .debug_struct("IsNull")
+                .field("expr", expr)
+                .field("negated", negated)
+                .finish(),
+            Self::InList { expr, list } => f
+                .debug_struct("InList")
+                .field("expr", expr)
+                .field("list", list)
+                .finish(),
+        }
+    }
+}
+
+fn chain_operands<'a>(chain: BinaryOp, expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match &expr.kind {
+        ExprKind::Binary { op, lhs, rhs } if *op == chain => {
+            chain_operands(chain, lhs, out);
+            chain_operands(chain, rhs, out);
+        }
+        _ => out.push(expr),
+    }
+}
+
+/// Joins `operands`, each with its height, by `op` (`AND` or `OR`) into a balanced tree, and
+/// returns the tree with its height. The operands keep their order, so evaluation reaches them,
+/// and stops, as it would in a left-deep tree. Up to three operands the two trees are the same.
+///
+/// `operands` must not be empty.
+pub(crate) fn balanced_chain(op: BinaryOp, mut operands: Vec<(Expr, usize)>) -> (Expr, usize) {
+    if operands.len() == 1 {
+        return operands.remove(0);
+    }
+    let right = operands.split_off(operands.len().div_ceil(2));
+    let (lhs, left_height) = balanced_chain(op, operands);
+    let (rhs, right_height) = balanced_chain(op, right);
+    let span = Span::new(
+        lhs.span.start.min(rhs.span.start),
+        lhs.span.end.max(rhs.span.end),
+    );
+    let kind = ExprKind::Binary {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    };
+    (Expr { kind, span }, left_height.max(right_height) + 1)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
     /// Numeric negation, `-expr`.
@@ -116,4 +208,168 @@ pub enum BinaryOp {
     StartsWith,
     EndsWith,
     Contains,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use grax_storage::{Database, RefCatalog};
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+    use grax_traverse::Frame;
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::eval::{eval, EvalCtx};
+
+    /// An operand as written, and the tree of one `AND` or `OR` chain over others.
+    #[derive(Clone, Debug)]
+    enum Shape {
+        True,
+        False,
+        Null,
+        NotABoolean,
+        /// Fails with the value nesting cap.
+        TooDeep,
+        Not(Box<Shape>),
+        Chain(BinaryOp, Vec<Shape>),
+    }
+
+    fn expr(kind: ExprKind) -> Expr {
+        Expr {
+            kind,
+            span: Span::new(0, 0),
+        }
+    }
+
+    fn build(shape: &Shape, balanced: bool) -> Expr {
+        match shape {
+            Shape::True => expr(ExprKind::Literal(Value::Bool(true))),
+            Shape::False => expr(ExprKind::Literal(Value::Bool(false))),
+            Shape::Null => expr(ExprKind::Literal(Value::Null)),
+            Shape::NotABoolean => expr(ExprKind::Literal(Value::Int(1))),
+            Shape::TooDeep => (0..66).fold(expr(ExprKind::Literal(Value::Int(1))), |inner, _| {
+                expr(ExprKind::ListLiteral(vec![inner]))
+            }),
+            Shape::Not(inner) => expr(ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(build(inner, balanced)),
+            }),
+            Shape::Chain(op, operands) => {
+                let mut built = operands.iter().map(|operand| build(operand, balanced));
+                if balanced {
+                    balanced_chain(*op, built.map(|e| (e, 1)).collect()).0
+                } else {
+                    let first = built.next().expect("an operand");
+                    built.fold(first, |lhs, rhs| {
+                        expr(ExprKind::Binary {
+                            op: *op,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        })
+                    })
+                }
+            }
+        }
+    }
+
+    fn shapes() -> impl Strategy<Value = Shape> {
+        let leaf = prop_oneof![
+            4 => Just(Shape::True),
+            4 => Just(Shape::False),
+            3 => Just(Shape::Null),
+            1 => Just(Shape::NotABoolean),
+            2 => Just(Shape::TooDeep),
+        ];
+        leaf.prop_recursive(3, 60, 12, |inner| {
+            prop_oneof![
+                inner.clone().prop_map(|s| Shape::Not(Box::new(s))),
+                (
+                    prop_oneof![Just(BinaryOp::And), Just(BinaryOp::Or)],
+                    proptest::collection::vec(inner, 2..12),
+                )
+                    .prop_map(|(op, operands)| Shape::Chain(op, operands)),
+            ]
+        })
+    }
+
+    /// Evaluates `exprs`, which read no row.
+    fn evaluate(exprs: &[Expr]) -> Vec<String> {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("chain-eval").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+        let view = db.snapshot_read().unwrap();
+        let catalog = RefCatalog::new(&view);
+        let params = HashMap::new();
+        let scope = BTreeMap::new();
+        let ctx = EvalCtx {
+            view: &view,
+            catalog: &catalog,
+            params: &params,
+            scope: &scope,
+            db: db.database_id(),
+        };
+        let frame = Frame::new(0, 0);
+        exprs
+            .iter()
+            .map(|expr| format!("{:?}", eval(expr, &frame, &ctx)))
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        /// A balanced chain gives the value, or the error, that the left-deep chain of the same
+        /// operands gives.
+        #[test]
+        fn a_balanced_chain_evaluates_as_a_left_deep_one(
+            shapes in proptest::collection::vec(shapes(), 32),
+        ) {
+            let balanced: Vec<_> = shapes.iter().map(|s| build(s, true)).collect();
+            let left_deep: Vec<_> = shapes.iter().map(|s| build(s, false)).collect();
+            prop_assert_eq!(evaluate(&balanced), evaluate(&left_deep));
+        }
+    }
+
+    /// An operand after the one that decides a chain is not evaluated: it would fail.
+    #[test]
+    fn a_decided_chain_leaves_the_rest_unevaluated() {
+        for (op, neutral, deciding) in [
+            (BinaryOp::And, Shape::True, Shape::False),
+            (BinaryOp::Or, Shape::False, Shape::True),
+        ] {
+            for length in 2..20 {
+                for at in 0..length - 1 {
+                    let mut operands = vec![neutral.clone(); at];
+                    operands.push(deciding.clone());
+                    operands.resize(length, Shape::TooDeep);
+                    let got = evaluate(&[build(&Shape::Chain(op, operands), true)]);
+                    assert!(got[0].starts_with("Ok"), "{op:?} {length} {at}: {}", got[0]);
+                }
+            }
+        }
+        // The failure is reached when nothing before it decides the chain.
+        let reached = Shape::Chain(
+            BinaryOp::And,
+            vec![Shape::True, Shape::Null, Shape::TooDeep],
+        );
+        assert!(evaluate(&[build(&reached, true)])[0].starts_with("Err"));
+    }
+
+    #[test]
+    fn a_chain_is_written_flat_in_the_order_written() {
+        let written = format!("{:?}", crate::parse("a OR b OR c OR d OR e").unwrap());
+        assert_eq!(written.matches("op: Or").count(), 1, "{written}");
+        assert!(written.contains("operands: ["), "{written}");
+        let positions: Vec<_> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|name| written.find(&format!("Variable(\"{name}\")")).unwrap())
+            .collect();
+        assert!(positions.is_sorted(), "{written}");
+    }
 }

@@ -16,7 +16,7 @@ fn dir() -> PathBuf {
         .unwrap()
         .as_nanos();
     let path = PathBuf::from(format!(
-        "/ins/redb-publication-test-{}-{nonce}",
+        "/bench/redb-publication-test-{}-{nonce}",
         std::process::id()
     ));
     std::fs::create_dir(&path).unwrap();
@@ -99,7 +99,7 @@ fn summaries(output: &std::path::Path) -> Vec<PathBuf> {
     let runner = seal_runner(RunnerIdentity {
         producing_revision: "b".repeat(40),
         tracked_dirty: false,
-        repository_path: "/ins/hellp".into(),
+        repository_path: "/bench/grax".into(),
         package: "rocksdb-spike-redb-baseline".into(),
         binary_sha256: "c".repeat(64),
         source_sha256: "d".repeat(64),

@@ -64,6 +64,7 @@ pub(super) fn cases() -> Vec<FixtureCase> {
         SchedulerStopped,
         StorageUnavailable,
         NotPermitted,
+        OutcomeUnknown,
     );
     let mut cases = Vec::new();
     for code in codes {

@@ -538,7 +538,7 @@ fn ingest_same_value_entries_share_one_pending_distinct_value() {
 }
 
 #[test]
-fn ingest_online_unencodable_value_poisons_like_unbatched() {
+fn ingest_online_unencodable_value_is_refused_like_unbatched() {
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("ingest-poison").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
@@ -577,15 +577,10 @@ fn ingest_online_unencodable_value_poisons_like_unbatched() {
         Err(grax_storage::StorageError::IndexEncodingError { .. })
     ));
 
-    // fail-fast across the ingest/single-op boundary too
-    assert!(matches!(
-        w.create_node(vec![], Props::new()),
-        Err(grax_storage::StorageError::IndexEncodingError { .. })
-    ));
-    assert!(matches!(
-        w.commit(),
-        Err(grax_storage::StorageError::IndexEncodingError { .. })
-    ));
+    // the refused create staged nothing, so the transaction goes on past the ingest
+    w.create_node(vec![], Props::new()).unwrap();
+    w.commit().unwrap();
+    assert_eq!(db.snapshot_read().unwrap().node_count().unwrap(), 2);
 
     owned.close().unwrap();
 }

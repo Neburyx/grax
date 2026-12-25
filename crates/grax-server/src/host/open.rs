@@ -186,6 +186,7 @@ fn refused_storage(error: &StorageError) -> Failure {
         | StorageError::BackgroundFailure(_)
         | StorageError::WriteStopped
         | StorageError::CommitSequenceExhausted
+        | StorageError::CommitUnknown { .. }
         // Whatever the earlier failure was, the line claims nothing of it.
         | StorageError::WriteRefused { .. } => (ExitClass::StorageRefused, "io"),
     };

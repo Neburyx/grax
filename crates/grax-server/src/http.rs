@@ -130,6 +130,7 @@ pub fn http_status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::ArithmeticOverflow
         | ErrorCode::CapacityError
         | ErrorCode::SchedulerPanicked
+        | ErrorCode::OutcomeUnknown
         | ErrorCode::InvalidConfiguration
         | ErrorCode::UnsupportedFile
         | ErrorCode::IoError
@@ -768,6 +769,7 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         readiness,
         reasons,
         generation: snapshot.generation,
+        holds: crate::admin::health_holds_to_wire(&snapshot),
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;

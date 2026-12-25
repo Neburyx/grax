@@ -56,6 +56,10 @@ pub use grax_storage::IndexState;
 /// Whether a durable index job is a `CREATE INDEX` build or a `DROP INDEX` cleanup (Phase 6 Slice
 /// 4b). Re-exported for the same reason as `IndexState`/`IndexJobState`.
 pub use grax_storage::JobKind;
+/// What [`Database::index_summary`] returns, and [`JobStatus`], which [`JobCounts`] is read by.
+pub use grax_storage::{
+    CleanupBacklog, GenerationCounts, IndexSummary, IndexSummaryUnavailable, JobCounts, JobStatus,
+};
 /// The limits, the report and the storage refusal of [`Database::close_with`].
 pub use grax_storage::{CloseError, CloseLimits, CloseReport};
 pub use grax_storage::{

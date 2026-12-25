@@ -4821,17 +4821,17 @@ mod phase5_gate {
     //    Committed commit-truthfulness fallback, and the router() response-cap floor.
     // -------------------------------------------------------------------------------------------------
 
-    /// The exact `ErrorCode` -> HTTP status table (Design Decision D2), proven exhaustively over all 41
-    /// variants via a literal `[(ErrorCode, StatusCode); 41]` array (the same convention as
+    /// The exact `ErrorCode` -> HTTP status table (Design Decision D2), proven exhaustively over all 42
+    /// variants via a literal `[(ErrorCode, StatusCode); 42]` array (the same convention as
     /// `grax-query`'s `error_code_variants_are_exhaustive_and_stable`), PLUS the "different semantics
     /// must not collapse" property: codes with genuinely different meanings land on distinct statuses,
     /// so a parity test can never silently accept two equally-wrong mappings. The array order mirrors
     /// the `ErrorCode` enum declaration order.
-    /// The INDEPENDENT HTTP expectation helper (Slice 14a). Its `[(ErrorCode, StatusCode); 41]` table is
+    /// The INDEPENDENT HTTP expectation helper (Slice 14a). Its `[(ErrorCode, StatusCode); 42]` table is
     /// authored here directly and is NEVER derived from `grpc_code_for` (nor vice versa). The standalone
     /// `#[test]` wrapper below and the canonical `error_mapping` alias both invoke it.
     fn assert_http_error_mapping_independent() {
-        let table: [(ErrorCode, StatusCode); 41] = [
+        let table: [(ErrorCode, StatusCode); 42] = [
             (ErrorCode::SyntaxError, StatusCode::BAD_REQUEST),
             (ErrorCode::UnsupportedStatement, StatusCode::BAD_REQUEST),
             (ErrorCode::UnsupportedVersion, StatusCode::BAD_REQUEST),
@@ -4894,8 +4894,9 @@ mod phase5_gate {
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
             (ErrorCode::NotPermitted, StatusCode::FORBIDDEN),
+            (ErrorCode::OutcomeUnknown, StatusCode::INTERNAL_SERVER_ERROR),
         ];
-        assert_eq!(table.len(), 41, "the mapping must cover exactly 41 codes");
+        assert_eq!(table.len(), 42, "the mapping must cover exactly 42 codes");
 
         for (code, expected) in table {
             assert_eq!(
@@ -4995,6 +4996,7 @@ mod phase5_gate {
             ErrorCode::SchedulerStopped => Code::FailedPrecondition,
             ErrorCode::StorageUnavailable => Code::Unavailable,
             ErrorCode::NotPermitted => Code::PermissionDenied,
+            ErrorCode::OutcomeUnknown => Code::Unknown,
         }
     }
 
@@ -5008,7 +5010,7 @@ mod phase5_gate {
         // The independently enumerated set of every variant (declaration order). Completeness is
         // enforced by `expected_grpc_code`'s wildcard-free match: a new variant that is missing here
         // would also fail to compile that match, so this list can never silently under-cover.
-        let all: [ErrorCode; 41] = [
+        let all: [ErrorCode; 42] = [
             ErrorCode::SyntaxError,
             ErrorCode::UnsupportedStatement,
             ErrorCode::UnsupportedVersion,
@@ -5050,11 +5052,12 @@ mod phase5_gate {
             ErrorCode::SchedulerStopped,
             ErrorCode::StorageUnavailable,
             ErrorCode::NotPermitted,
+            ErrorCode::OutcomeUnknown,
         ];
         assert_eq!(
             all.len(),
-            41,
-            "the enumerated set must cover exactly 41 codes"
+            42,
+            "the enumerated set must cover exactly 42 codes"
         );
 
         for code in all {
@@ -5108,7 +5111,7 @@ mod phase5_gate {
         );
     }
 
-    /// All 41 core `ErrorCode` variants have the settled independent gRPC mapping, with the
+    /// All 42 core `ErrorCode` variants have the settled independent gRPC mapping, with the
     /// semantic distinctions preserved.
     #[test]
     fn grpc_error_mapping_is_exhaustive_and_distinguishes_semantics() {
@@ -5267,6 +5270,7 @@ mod phase5_gate {
                 "SchemaResponse",
                 "HealthResponse",
                 "StorageHealth",
+                "ReadinessHold",
                 "ErrorDetail",
                 "QueryHandle",
                 "ControlMetadata",
@@ -5584,9 +5588,20 @@ mod phase5_gate {
                 ("readiness", 15, Type::Enum, None),
                 ("reasons", 16, Type::Enum, None),
                 ("generation", 17, Type::Uint64, None),
+                ("holds", 18, Type::Message, None),
             ],
         );
         assert_field_type_name("HealthResponse", "storage_health", ".grax.v1.StorageHealth");
+        assert_field_type_name("HealthResponse", "holds", ".grax.v1.ReadinessHold");
+        assert_message(
+            "ReadinessHold",
+            &[],
+            &[
+                ("reason", 1, Type::Enum, None),
+                ("condition_observed", 2, Type::Enum, None),
+                ("remaining_ms", 3, Type::Uint64, None),
+            ],
+        );
         // Each `optional` member has the one-member oneof protobuf gives it.
         assert_message(
             "StorageHealth",
@@ -5640,6 +5655,7 @@ mod phase5_gate {
                 "MemoryPressure",
                 "Readiness",
                 "ReadinessReason",
+                "ConditionObserved",
                 "ErrorCode",
                 "TerminalReason"
             ]),
@@ -5728,6 +5744,14 @@ mod phase5_gate {
             ],
         );
         assert_enum(
+            "ConditionObserved",
+            &[
+                ("CONDITION_OBSERVED_UNSPECIFIED", 0),
+                ("CONDITION_OBSERVED_ABSENT", 1),
+                ("CONDITION_OBSERVED_UNKNOWN", 2),
+            ],
+        );
+        assert_enum(
             "ServiceState",
             &[
                 ("SERVICE_STATE_UNSPECIFIED", 0),
@@ -5783,6 +5807,7 @@ mod phase5_gate {
                 ("ERROR_CODE_SCHEDULER_STOPPED", 39),
                 ("ERROR_CODE_STORAGE_UNAVAILABLE", 40),
                 ("ERROR_CODE_NOT_PERMITTED", 41),
+                ("ERROR_CODE_OUTCOME_UNKNOWN", 42),
             ],
         );
     }

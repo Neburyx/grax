@@ -128,8 +128,8 @@ pub struct LocalRead<'txn> {
     /// "which poison reason, if any." Only the counter-related reasons
     /// (`CounterFlushFailed`/`CounterResourceFailed`) and `PartialWrite` (a write that failed
     /// after staging a row, or incomplete bulk-ingest counters) block reads here.
-    /// `WriteTooLarge`/`IndexEncoding` poisoning does not, unless a failed or skipped counter
-    /// flush has since recorded its error as `PartialWrite`.
+    /// `WriteTooLarge` poisoning does not, unless a failed or skipped counter flush has since
+    /// recorded its error as `PartialWrite`.
     poisoned: &'txn std::cell::RefCell<Option<PoisonReason>>,
     _not_send_or_sync: PhantomData<Rc<()>>,
 }

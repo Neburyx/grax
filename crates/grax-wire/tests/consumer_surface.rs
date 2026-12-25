@@ -46,18 +46,18 @@ use grax_wire::{
     ConsumerFailure, ConsumerOutcome, ConsumerTerminal, EntityNameResolver, ReadOutcome,
     ReadStreamViolation, TerminalFoldOutcome, WireCancelRequest, WireCancelResponse,
     WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata,
-    WireCell, WireControlMetadata, WireEdge, WireEffectiveDeadline, WireError, WireErrorCode,
-    WireErrorResponse, WireExecutionMode, WireFramingPreference, WireHealthResponse,
-    WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState, WireIndexList,
-    WireIndexState, WireJobKind, WireMemoryPressure, WireNdjsonHeader, WireNdjsonRecord,
-    WireNdjsonRow, WireNode, WirePath, WirePlanArg, WirePlanDocument, WirePlanNode,
-    WirePlanProfile, WireQueryHandle, WireReadiness, WireReadinessReason, WireRequest,
-    WireRequestedDeadline, WireResponse, WireResponseBody, WireSchemaResponse, WireServiceState,
-    WireStats, WireStorageHealth, WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope,
-    WireTerminalReason, WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES,
-    MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
-    MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, MIN_RESPONSE_BYTES,
-    WIRE_VERSION,
+    WireCell, WireConditionObserved, WireControlMetadata, WireEdge, WireEffectiveDeadline,
+    WireError, WireErrorCode, WireErrorResponse, WireExecutionMode, WireFramingPreference,
+    WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState,
+    WireIndexList, WireIndexState, WireJobKind, WireMemoryPressure, WireNdjsonHeader,
+    WireNdjsonRecord, WireNdjsonRow, WireNode, WirePath, WirePlanArg, WirePlanDocument,
+    WirePlanNode, WirePlanProfile, WireQueryHandle, WireReadiness, WireReadinessHold,
+    WireReadinessReason, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState,
+    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
+    MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
+    MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH,
+    MAX_VALUE_BYTES, MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 
 /// Every imported name used: types through `PhantomData`,
@@ -87,6 +87,7 @@ const _: () = {
         WireStorageHealthState,
     )>;
     let _ = PhantomData::<(WireReadiness, WireReadinessReason)>;
+    let _ = PhantomData::<(WireReadinessHold, WireConditionObserved)>;
     let _ = PhantomData::<(WireTerminalEnvelope, WireTerminalReason)>;
     let _ = PhantomData::<(WireTerminalStats, WireError, WireErrorCode)>;
     let _ = PhantomData::<(BufferedRowsWriter, WirePlanArg)>;
@@ -207,7 +208,8 @@ const INVENTORY_MEMBERS: &str = "
 392 field WireHealthResponse config_fingerprint capabilities
 392 field WireHealthResponse storage_engine schema_version build_version
 392 field WireHealthResponse storage_health memory_pressure
-392 field WireHealthResponse readiness reasons generation
+392 field WireHealthResponse readiness reasons generation holds
+392 field WireReadinessHold reason condition_observed remaining_ms
 392 field WireStorageHealth state observed_state observed_age_ms background_errors
 397 assoc WireCapabilityAdvertisement new
 398 method WireCapabilityAdvertisement entries
@@ -947,8 +949,8 @@ fn inventory_members_are_candidates() {
         }
     }
     assert_eq!(
-        count, 128,
-        "inventory §1 names 128 methods, functions and fields"
+        count, 132,
+        "inventory §1 names 132 methods, functions and fields"
     );
     for row in rows(EXCLUDED_TRAIT_IMPLS) {
         let [line, ty, items @ ..] = &row[..] else {

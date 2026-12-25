@@ -6,7 +6,7 @@
 //!   checked against the spec's arm table, and the RPC types against tonic's bounds.
 //! - **Encode leg:** every message is encoded by prost with sentinel fields, exhaustively and one
 //!   field at a time, and the raw `(field number, wire type)` keys must be the descriptor's.
-//! - **`ErrorCode` order:** values 1..=41 follow `grax_core::ErrorCode`'s declaration order.
+//! - **`ErrorCode` order:** values 1..=42 follow `grax_core::ErrorCode`'s declaration order.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -20,8 +20,9 @@ const PROTO: &str = include_str!("../../grax-server/proto/grax.proto");
 const SPEC: &str = include_str!("../../../spec/wire-format.md");
 
 /// Criterion 1-ii's completeness counts: enum values per enum and arms per oneof.
-const ENUM_VALUES: [(&str, usize); 9] = [
-    ("ErrorCode", 42),
+const ENUM_VALUES: [(&str, usize); 10] = [
+    ("ConditionObserved", 3),
+    ("ErrorCode", 43),
     ("ExecutionMode", 4),
     ("IndexJobState", 7),
     ("MemoryPressure", 4),
@@ -746,9 +747,9 @@ fn proto_tag_numbers_match_descriptor_contract() {
     let rust = rust_table();
 
     for (side, descriptor) in [("grax.proto", &proto), ("Rust", &rust)] {
-        assert_eq!(descriptor.messages.len(), 42, "{side}: messages");
+        assert_eq!(descriptor.messages.len(), 43, "{side}: messages");
         let fields: usize = descriptor.messages.values().map(Vec::len).sum();
-        assert_eq!(fields, 126, "{side}: fields");
+        assert_eq!(fields, 130, "{side}: fields");
         let enums: Vec<(&str, usize)> = descriptor
             .enums
             .iter()
@@ -1328,6 +1329,16 @@ fn exhaustive_instances() -> Vec<(&'static str, Vec<u8>)> {
                 readiness: 1,
                 reasons: vec![1],
                 generation: 7,
+                holds: vec![d()],
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "ReadinessHold",
+            ReadinessHold {
+                reason: 1,
+                condition_observed: 1,
+                remaining_ms: 7,
             }
             .encode_to_vec(),
         ),
@@ -1535,6 +1546,10 @@ fn per_field_instances() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         field!(HealthResponse, readiness, 1),
         field!(HealthResponse, reasons, vec![1]),
         field!(HealthResponse, generation, 7),
+        field!(HealthResponse, holds, vec![d()]),
+        field!(ReadinessHold, reason, 1),
+        field!(ReadinessHold, condition_observed, 1),
+        field!(ReadinessHold, remaining_ms, 7),
         field!(StorageHealth, state, 1),
         field!(StorageHealth, observed_state, Some(1)),
         field!(StorageHealth, observed_age_ms, Some(7)),
@@ -1560,8 +1575,8 @@ fn encode_leg_exhaustive_mode_matches_the_descriptor() {
     let instances = exhaustive_instances();
     assert_eq!(
         instances.len(),
-        60,
-        "39 messages plus 21 oneof-arm instances"
+        61,
+        "40 messages plus 21 oneof-arm instances"
     );
     let covered: BTreeSet<&str> = instances.iter().map(|(name, _)| *name).collect();
     let parsed: BTreeSet<&str> = proto.messages.keys().map(String::as_str).collect();
@@ -1598,8 +1613,8 @@ fn encode_leg_per_field_mode_sets_exactly_one_key() {
         .iter()
         .flat_map(|(m, fields)| fields.iter().map(move |f| (m.as_str(), f.name.as_str())))
         .collect();
-    assert_eq!(parsed.len(), 126);
-    assert_eq!(instances.len(), 126, "one row per field");
+    assert_eq!(parsed.len(), 130);
+    assert_eq!(instances.len(), 130, "one row per field");
     assert_eq!(
         covered, parsed,
         "the setters cover exactly the parsed fields"
@@ -1680,7 +1695,7 @@ fn encode_leg_comparator_rejects_wrong_keys() {
 // `ErrorCode` order
 // ---------------------------------------------------------------------------------------------
 
-const CORE_CODES: [grax_core::ErrorCode; 41] = {
+const CORE_CODES: [grax_core::ErrorCode; 42] = {
     use grax_core::ErrorCode::*;
     [
         SyntaxError,
@@ -1724,6 +1739,7 @@ const CORE_CODES: [grax_core::ErrorCode; 41] = {
         SchedulerStopped,
         StorageUnavailable,
         NotPermitted,
+        OutcomeUnknown,
     ]
 };
 
@@ -1749,7 +1765,7 @@ fn core_error_code_order() -> Vec<String> {
 #[test]
 fn error_code_order_is_grax_core_declaration_order() {
     let order = core_error_code_order();
-    assert_eq!(order.len(), 41);
+    assert_eq!(order.len(), 42);
     let runtime: Vec<String> = CORE_CODES.iter().map(|code| format!("{code:?}")).collect();
     assert_eq!(runtime, order, "the runtime list is the declaration order");
 
@@ -1758,7 +1774,7 @@ fn error_code_order_is_grax_core_declaration_order() {
         .iter()
         .map(|(name, number)| (name.as_str(), *number))
         .collect();
-    assert_eq!(parsed.len(), 42);
+    assert_eq!(parsed.len(), 43);
     assert_eq!(parsed.get("Unspecified"), Some(&0));
     for (position, (name, core)) in order.iter().zip(CORE_CODES).enumerate() {
         let number = i32::try_from(position + 1).expect("small");

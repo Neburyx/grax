@@ -33,6 +33,7 @@ const FAILED: ErrorCode[] = [
 ];
 const UNKNOWN: ErrorCode[] = [
   'INVALID_ARGUMENT',
+  'OUTCOME_UNKNOWN',
   'BUSY',
   'IO_ERROR',
   'CORRUPTION',
@@ -84,7 +85,7 @@ describe('the outcome table', () => {
   it('is expected to name every code and reason of the wire, each once', () => {
     expect(CODES.map(([code]) => code).sort()).toEqual([...ERROR_CODES].sort());
     expect(REASONS.map(([reason]) => reason).sort()).toEqual([...TERMINAL_REASONS].sort());
-    expect([FAILED.length, UNKNOWN.length, CODES.length, REASONS.length]).toEqual([21, 18, 41, 5]);
+    expect([FAILED.length, UNKNOWN.length, CODES.length, REASONS.length]).toEqual([21, 19, 42, 5]);
   });
 
   it.each(CODES)('has %s as %s when reading, else %s', (code, read, other) => {
@@ -127,6 +128,15 @@ describe('the outcome table', () => {
   it('has a request refused as not permitted as failed, not unknown, in every mode', () => {
     for (const mode of MODES) {
       expect(classify(mode, refused('NOT_PERMITTED'))).toStrictEqual({ state: 'failed' });
+    }
+  });
+
+  it('has a change whose outcome is unknown as unknown, however it arrives outside read mode', () => {
+    const body: Body = { kind: 'error', code: 'OUTCOME_UNKNOWN' };
+    for (const mode of ['write', 'auto'] as const) {
+      for (const end of [refused('OUTCOME_UNKNOWN'), lone(body)]) {
+        expect(classify(mode, end)).toStrictEqual({ state: 'unknown' });
+      }
     }
   });
 

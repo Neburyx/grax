@@ -57,6 +57,7 @@ fn storage_variant(e: &StorageError) -> &'static str {
         StorageError::WriteStopped => "WriteStopped",
         StorageError::CommitSequenceExhausted => "CommitSequenceExhausted",
         StorageError::WriteRefused { .. } => "WriteRefused",
+        StorageError::CommitUnknown { .. } => "CommitUnknown",
     }
 }
 
@@ -116,6 +117,9 @@ fn every_storage_error() -> Vec<StorageError> {
         StorageError::WriteStopped,
         StorageError::CommitSequenceExhausted,
         StorageError::WriteRefused {
+            cause: Box::new(StorageError::NoSpace),
+        },
+        StorageError::CommitUnknown {
             cause: Box::new(StorageError::NoSpace),
         },
     ]
@@ -482,7 +486,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
     let names: BTreeSet<_> = all.iter().map(storage_variant).collect();
     assert_eq!(
         names.len(),
-        31,
+        32,
         "every StorageError variant is constructed once"
     );
 
@@ -502,7 +506,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
         }
         wrapped += 1;
     }
-    assert_eq!(wrapped, 30);
+    assert_eq!(wrapped, 31);
 }
 
 #[test]

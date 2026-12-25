@@ -156,6 +156,21 @@ impl<'a> Site<'a> {
     }
 }
 
+/// Whether the engine refused a transaction's commit while validating it, before it wrote anything.
+/// RocksDB 11.8.1 validates an optimistic transaction and returns ahead of `DBImpl::Write`
+/// (`CommitWithParallelValidate`, `utilities/transactions/optimistic_transaction.cc`): a conflict is
+/// a `Busy` with no message, and too short a memtable history a `TryAgain` that says so
+/// (`utilities/transactions/transaction_util.cc`). Either kind with another message can come from
+/// the write itself, as `key+seq exists` does once the batch is logged (`db/memtable.cc`).
+pub(super) fn refused_in_validation(kind: &ErrorKind, message: &str) -> bool {
+    match kind {
+        ErrorKind::Busy => message == "Resource busy: ",
+        ErrorKind::TryAgain => message
+            .starts_with("Operation failed. Try again.: Transaction could not check for conflicts"),
+        _ => false,
+    }
+}
+
 pub(super) fn engine_status(error: &rocksdb::Error, site: Site) -> StorageError {
     classify(&error.kind(), error.as_ref(), site)
 }
@@ -889,5 +904,32 @@ mod tests {
         let latch = WriteLatch::default();
         latch.classify(&ErrorKind::Corruption, "Corruption: x", Site::Checkpoint);
         assert!(latch.admit_write().is_err());
+    }
+
+    #[test]
+    fn only_a_status_from_validation_says_that_nothing_was_written() {
+        const HISTORY: &str = "Operation failed. Try again.: Transaction could not check for \
+                               conflicts for operation at SequenceNumber 7";
+        assert!(refused_in_validation(&ErrorKind::Busy, "Resource busy: "));
+        assert!(refused_in_validation(&ErrorKind::TryAgain, HISTORY));
+        for (kind, message) in [
+            (
+                ErrorKind::Busy,
+                "Resource busy: Recovery already in progress",
+            ),
+            (ErrorKind::TryAgain, "Operation failed. Try again.: "),
+            (
+                ErrorKind::TryAgain,
+                "Operation failed. Try again.: key+seq exists",
+            ),
+            (ErrorKind::IOError, "IO error: x"),
+            (ErrorKind::Corruption, "Corruption: x"),
+            (ErrorKind::Incomplete, "Result incomplete: Write stall"),
+            (ErrorKind::TimedOut, "Operation timed out: "),
+            (ErrorKind::Aborted, "Operation aborted: "),
+            (ErrorKind::ShutdownInProgress, "Shutdown in progress: "),
+        ] {
+            assert!(!refused_in_validation(&kind, message), "{message}");
+        }
     }
 }

@@ -44,6 +44,7 @@ const PUBLIC = [
   ],
   ['STORAGE_UNAVAILABLE', 'The store cannot accept writes. This request was not applied.'],
   ['NOT_PERMITTED', 'This request is not permitted.'],
+  ['OUTCOME_UNKNOWN', 'The outcome of the change is unknown. Check before repeating it.'],
 ] as const;
 
 export type ErrorCode = (typeof PUBLIC)[number][0];

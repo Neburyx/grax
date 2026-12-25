@@ -160,6 +160,20 @@ pub fn stages(release: bool) -> Vec<Stage> {
             name: "runtime-control-test",
             action: Action::Runtime(RuntimeLeg::ControlTest),
         },
+        // A release build is held to a smaller stack than a debug build, so these run in both.
+        Stage {
+            name: "release-statement-height",
+            action: Action::Cargo(vec![
+                "nextest",
+                "run",
+                "--locked",
+                "--release",
+                "-p",
+                "grax-query",
+                "--test",
+                "statement_height",
+            ]),
+        },
         Stage {
             name: "doctests",
             action: Action::Doctests,
@@ -629,6 +643,7 @@ mod tests {
                 "runtime-bench",
                 "runtime-query",
                 "runtime-control-test",
+                "release-statement-height",
                 "doctests",
                 "coverage"
             ]

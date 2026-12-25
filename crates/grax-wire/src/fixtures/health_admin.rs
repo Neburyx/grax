@@ -9,10 +9,10 @@ use super::{FixtureCase, FixtureFamily};
 use crate::proto;
 use crate::{
     WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata,
-    WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState,
-    WireIndexList, WireIndexState, WireJobKind, WireMemoryPressure, WireReadiness,
-    WireReadinessReason as Reason, WireSchemaResponse, WireServiceState, WireStorageHealth,
-    WireStorageHealthState, WireVersion,
+    WireConditionObserved, WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor,
+    WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind,
+    WireMemoryPressure, WireReadiness, WireReadinessHold, WireReadinessReason as Reason,
+    WireSchemaResponse, WireServiceState, WireStorageHealth, WireStorageHealthState, WireVersion,
 };
 
 pub(super) fn cases() -> Vec<FixtureCase> {
@@ -45,8 +45,8 @@ pub(super) fn advertisement(entries: &[(&str, &[(&str, &str)])]) -> WireCapabili
 /// Both documents carry the counters of the tier-3 `capability_populated` file. `default` has no
 /// advertisement and no reading of the store yet.
 fn health_cases(cases: &mut Vec<FixtureCase>) {
-    let health =
-        |capabilities, storage_health, memory_pressure, reasons, generation| WireHealthResponse {
+    let health = |capabilities, storage_health, memory_pressure, reasons, generation, holds| {
+        WireHealthResponse {
             format_version: WireVersion::CURRENT,
             state: WireServiceState::Running,
             active_reads: 1,
@@ -64,7 +64,9 @@ fn health_cases(cases: &mut Vec<FixtureCase>) {
             readiness: WireReadiness::NotReady,
             reasons,
             generation,
-        };
+            holds,
+        }
+    };
     // Before the first poll ends.
     let unread = WireStorageHealth {
         state: WireStorageHealthState::Unknown,
@@ -75,7 +77,7 @@ fn health_cases(cases: &mut Vec<FixtureCase>) {
     // A reading too old to act on; both numbers are above 2^53, which a double cannot hold.
     let stale = WireStorageHealth {
         state: WireStorageHealthState::Unknown,
-        observed_state: Some(WireStorageHealthState::Stalled),
+        observed_state: Some(WireStorageHealthState::Healthy),
         observed_age_ms: Some(9_007_199_254_740_993),
         background_errors: Some(9_007_199_254_740_993),
     };
@@ -87,6 +89,7 @@ fn health_cases(cases: &mut Vec<FixtureCase>) {
             WireMemoryPressure::Unknown,
             vec![Reason::StorageUnknown, Reason::MemoryPressure],
             1,
+            Vec::new(),
         ),
         (
             "capability_populated",
@@ -100,15 +103,23 @@ fn health_cases(cases: &mut Vec<FixtureCase>) {
                 Reason::MemoryPressure,
             ],
             9_007_199_254_740_993,
+            vec![WireReadinessHold {
+                reason: Reason::Stalled,
+                condition_observed: WireConditionObserved::Unknown,
+                remaining_ms: 9_007_199_254_740_993,
+            }],
         ),
     ];
-    for (name, capabilities, storage_health, memory_pressure, reasons, generation) in documents {
+    for (name, capabilities, storage_health, memory_pressure, reasons, generation, holds) in
+        documents
+    {
         let health = health(
             capabilities,
             storage_health,
             memory_pressure,
             reasons,
             generation,
+            holds,
         );
         cases.push(json_case(FixtureFamily::Health, name, &health));
         let twin = proto::wire_health_to_proto(&health);

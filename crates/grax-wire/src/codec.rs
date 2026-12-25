@@ -13,9 +13,9 @@ use crate::{
     WireCancelRequest, WireCapabilityAdvertisement, WireCapabilityEntry, WireControlMetadata,
     WireEffectiveDeadline, WireError, WireErrorResponse, WireHealthResponse, WireIndexDdlRequest,
     WireIndexDescriptor, WireIndexJob, WireIndexList, WireNdjsonHeader, WireNdjsonRecord,
-    WireNdjsonRow, WireQueryHandle, WireReadiness, WireReadinessReason, WireRequest,
-    WireRequestedDeadline, WireResponse, WireResponseBody, WireSchemaResponse, WireStats,
-    WireStorageHealth, WireTerminalEnvelope, WireVersion, MAX_CAPABILITY_ENTRIES,
+    WireNdjsonRow, WireQueryHandle, WireReadiness, WireReadinessHold, WireReadinessReason,
+    WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody, WireSchemaResponse,
+    WireStats, WireStorageHealth, WireTerminalEnvelope, WireVersion, MAX_CAPABILITY_ENTRIES,
 };
 
 /// The marker for a value outside the native value model.
@@ -132,7 +132,9 @@ const STORAGE_HEALTH_MEMBERS: [&str; 4] = [
     "background_errors",
 ];
 
-const HEALTH_MEMBERS: [&str; 17] = [
+const HOLD_MEMBERS: [&str; 3] = ["reason", "condition_observed", "remaining_ms"];
+
+const HEALTH_MEMBERS: [&str; 18] = [
     "format_version",
     "state",
     "active_reads",
@@ -150,6 +152,7 @@ const HEALTH_MEMBERS: [&str; 17] = [
     "readiness",
     "reasons",
     "generation",
+    "holds",
 ];
 
 /// Encodes `value` as canonical JSON.
@@ -628,6 +631,7 @@ pub fn decode_health_response(bytes: &[u8]) -> Result<WireHealthResponse, WireEr
         readiness: enum_member(&members, "readiness")?,
         reasons: reasons_member(&members)?,
         generation: u64_member(&members, "generation")?,
+        holds: holds_member(&members)?,
     };
     check_health_identity(&health)?;
     check_readiness(&health)?;
@@ -658,7 +662,25 @@ fn storage_health_member(text: &str) -> Result<WireStorageHealth, WireError> {
     Ok(health)
 }
 
-/// The reasons are in order, none twice, and they give the readiness answer.
+fn holds_member(
+    members: &BTreeMap<String, &RawValue>,
+) -> Result<Vec<WireReadinessHold>, WireError> {
+    array_level(member(members, "holds")?.get(), "holds")?
+        .into_iter()
+        .map(|item| {
+            let hold = object_level(item.get(), "a hold must be a JSON object")?;
+            only_members(&hold, &HOLD_MEMBERS, "unknown hold member")?;
+            Ok(WireReadinessHold {
+                reason: enum_member(&hold, "reason")?,
+                condition_observed: enum_member(&hold, "condition_observed")?,
+                remaining_ms: u64_member(&hold, "remaining_ms")?,
+            })
+        })
+        .collect()
+}
+
+/// The reasons are in order, none twice, and they give the readiness answer. A hold is of a listed
+/// reason that can be held, with time left, and the holds are in the same order.
 pub(crate) fn check_readiness(health: &WireHealthResponse) -> Result<(), WireError> {
     let given = match health.reasons.as_slice() {
         [] => WireReadiness::Ready,
@@ -666,7 +688,16 @@ pub(crate) fn check_readiness(health: &WireHealthResponse) -> Result<(), WireErr
         _ => WireReadiness::NotReady,
     };
     let ordered = health.reasons.windows(2).all(|pair| pair[0] < pair[1]);
-    if ordered && health.readiness == given {
+    let timed = health.holds.iter().all(|hold| hold.remaining_ms > 0);
+    let held = health.holds.iter().map(|hold| hold.reason);
+    let holds_fit = held.clone().all(|reason| {
+        matches!(
+            reason,
+            WireReadinessReason::Stalled | WireReadinessReason::MemoryPressure
+        ) && health.reasons.contains(&reason)
+    }) && timed
+        && held.clone().zip(held.skip(1)).all(|(one, next)| one < next);
+    if ordered && holds_fit && health.readiness == given {
         Ok(())
     } else {
         Err(WireError::InvalidMetadata)

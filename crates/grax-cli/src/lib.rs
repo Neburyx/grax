@@ -348,3 +348,18 @@ pub fn execute_terminal(
 ) -> std::process::ExitCode {
     application::execute_terminal(target, terminal, out, tap)
 }
+
+/// Starts a thread that runs a statement, with the stack one needs.
+///
+/// # Panics
+///
+/// If the thread cannot be started, as `std::thread::spawn` does.
+pub(crate) fn spawn_statement_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new()
+        .name("grax-statement".to_owned())
+        .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
+        .spawn(work)
+        .expect("spawn a statement thread")
+}

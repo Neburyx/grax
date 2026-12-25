@@ -341,6 +341,7 @@ fn encoded_len_helpers_equal_prost() {
         readiness: WireReadiness::Ready,
         reasons: Vec::new(),
         generation: 1,
+        holds: Vec::new(),
     });
     let advertisement =
         proto::wire_capability_advertisement_to_proto(&WireCapabilityAdvertisement::default());

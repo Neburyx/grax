@@ -149,7 +149,10 @@ v1 property indexes cover **scalar** types only: `Int`, `Float` (unified numeric
   unencodable. Because DDL population is asynchronous (ADR-060), an unencodable value is handled by the
   **catalog-state rule** (ADR-030): existing unencodable data makes the build job `FAILED`; a later
   write against a `BUILDING` generation fails the job but permits the write, while against an `ONLINE`
-  generation it aborts the user transaction (`IndexEncodingError`).
+  generation it is refused (`IndexEncodingError`) before it stages anything. A storage
+  transaction can go on and commit what it had staged before. An explicit `grax::WriteTxn` becomes
+  rollback-only, as for any failed statement. In the server the statement fails alone unless it
+  had already stored something.
 
 The total-order regime (§5 of `resultcell-semantics.md`, and the tag order below) is still defined for
 *non-indexable* values so that `ORDER BY`/`min`/`max` over `Bytes`/`List`/`Map` columns are

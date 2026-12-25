@@ -33,7 +33,10 @@ impl Write for Log {
 }
 
 async fn scrape(app: axum::Router) -> (Response<()>, String) {
-    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let request = Request::get("/metrics")
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
     let (parts, body) = app.oneshot(request).await.unwrap().into_parts();
     let bytes = body.collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
@@ -78,8 +81,12 @@ async fn a_scrape_answers_while_serving_and_after_the_service_has_shut_down() {
     assert!(response.headers().contains_key("x-request-id"));
     assert!(text.len() > grax_wire::MIN_RESPONSE_BYTES, "{}", text.len());
     assert!(text.contains("store_engine_info{engine=\"rocksdb\"} 1\n"));
-    // The sampler reads each group when the service starts.
-    sampled_scrape(&app).await;
+    // The index group is read only once the route has been scraped.
+    let text = sampled_scrape(&app).await;
+    assert!(
+        text.contains("\nstore_index_cleanup_backlog_entries 0\n"),
+        "{text}"
+    );
 
     grax_server::shutdown(service).await.unwrap();
     // Nothing of the service holds the database now.
@@ -92,14 +99,14 @@ async fn a_scrape_answers_while_serving_and_after_the_service_has_shut_down() {
     assert!(after.contains("\nstore_wal_bytes "), "{after}");
 }
 
-/// Whether both groups have been sampled.
+/// Whether every group has been sampled.
 fn sampled(text: &str) -> bool {
-    ["engine", "files"]
+    ["engine", "files", "index"]
         .iter()
         .all(|group| text.contains(&format!("store_sample_age_seconds{{group=\"{group}\"}}")))
 }
 
-/// Scrapes until both groups have been sampled.
+/// Scrapes until every group has been sampled.
 async fn sampled_scrape(app: &axum::Router) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

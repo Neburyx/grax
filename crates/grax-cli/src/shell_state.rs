@@ -53,6 +53,12 @@ use crate::embedded_backend;
 use crate::statement_control;
 use crate::{PresentationOptions, RecoverableFailure};
 
+/// `text` without the byte order mark some editors put at the start of a file, which would otherwise
+/// hide a command on the first line.
+pub(crate) fn without_byte_order_mark(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// One active `:source`d file's own traversal state (Phase 6 Slice 5, sub-slice 5d, Story 2b):
 /// its path, remaining lines, and accumulated `RecoverableFailure`, owned outside any single Rust
 /// stack frame so a target switch (Story 4) can unwind through however many nested
@@ -83,7 +89,10 @@ impl SourceFrame {
     fn new(path: String, content: &str) -> Self {
         Self {
             path,
-            lines: content.lines().map(str::to_string).collect(),
+            lines: without_byte_order_mark(content)
+                .lines()
+                .map(str::to_string)
+                .collect(),
             next_line: 0,
             failure: RecoverableFailure::None,
         }
@@ -103,6 +112,13 @@ impl SourceFrame {
         let line = self.lines.get(self.next_line)?.clone();
         self.next_line += 1;
         Some(line)
+    }
+
+    /// Whether any line not yet dispatched holds anything.
+    pub(crate) fn has_lines_left(&self) -> bool {
+        self.lines[self.next_line..]
+            .iter()
+            .any(|line| !line.trim().is_empty())
     }
 
     pub(crate) fn add_failure(&mut self, status: RecoverableFailure) {
@@ -127,6 +143,15 @@ pub(crate) struct PersistentShellState {
     source_frames: Vec<SourceFrame>,
     /// Whether a database given up during the session could not be closed.
     pub(crate) close_failed: bool,
+    /// Set for piped input and `-c`, where nobody reads a refusal before the next statement runs:
+    /// a `:begin` that starts no transaction then ends the run.
+    pub(crate) stop_on_refused_begin: bool,
+    /// Set when a script sourced in a terminal has to stop, and cleared once its files are closed.
+    pub(crate) stop_script: bool,
+    /// Whether a script being stopped had anything left to run.
+    pub(crate) script_left_unrun: bool,
+    /// Whether any line of piped input has been read.
+    pub(crate) input_started: bool,
 }
 
 impl PersistentShellState {
@@ -137,6 +162,10 @@ impl PersistentShellState {
             input_frames: vec![grax_cli::StatementAccumulator::new()],
             source_frames: Vec::new(),
             close_failed: false,
+            stop_on_refused_begin: false,
+            stop_script: false,
+            script_left_unrun: false,
+            input_started: false,
         }
     }
 

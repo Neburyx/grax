@@ -456,6 +456,7 @@ fn health() -> WireHealthResponse {
         readiness: WireReadiness::Ready,
         reasons: Vec::new(),
         generation: 1,
+        holds: Vec::new(),
     }
 }
 

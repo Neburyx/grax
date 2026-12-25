@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use grax_core::MemoryGovernor;
+use grax_core::{LabelId, MemoryGovernor, PropKeyId};
 use grax_index::PropIndex;
 use grax_query::{
     bind_statement, ddl_job_status, execute, execute_ddl, execute_write, lower_physical,
@@ -569,4 +569,62 @@ fn create_index_uses_atomic_registration_without_follow_up_read() {
     run_leg("atomic-noread-unknown", false);
     // Leg 2: both names already interned -> bind as Known.
     run_leg("atomic-noread-known", true);
+}
+
+/// An index made by id can sit over names nothing has stored, and dropping it by name then stores
+/// those names. A drop that fails must store neither, at whatever point the write limit stops it.
+#[test]
+fn a_drop_index_that_fails_stores_no_name() {
+    let mut refused = 0;
+    for max_write_bytes in (0..2_000).step_by(4) {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("drop-unnamed").unwrap(),
+        );
+        let limits = WriteLimits {
+            max_write_bytes,
+            ..WriteLimits::default()
+        };
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let db = Database::create(path)?;
+            db.create_index(LabelId(0), PropKeyId(0))?;
+            drop(db);
+            Database::open_with_limits(path, limits)
+        })
+        .unwrap();
+        let borrowed = owned.borrow();
+        let db = borrowed.handle();
+
+        let plan = plan_ddl(db, "DROP INDEX ON :L(p)");
+        let before = db.commit_seq().unwrap();
+        let outcome = execute_ddl(&plan, db);
+
+        let catalog = db.catalog().unwrap();
+        let names = (
+            catalog.label_id("L").unwrap(),
+            catalog.propkey_id("p").unwrap(),
+        );
+        drop(catalog);
+        match outcome {
+            Ok(outcome) => {
+                assert_eq!(outcome.job.kind, JobKind::Drop);
+                assert_eq!(db.commit_seq().unwrap(), before + 1, "one transaction");
+                assert_eq!(names, (Some(LabelId(0)), Some(PropKeyId(0))));
+                drop(borrowed);
+                owned.close().unwrap();
+                assert!(refused > 0, "no limit refused the drop");
+                return;
+            }
+            Err(err) => {
+                assert!(
+                    matches!(err, ExecError::Storage(StorageError::WriteTooLarge { .. })),
+                    "{err:?}"
+                );
+                assert_eq!(names, (None, None), "under {max_write_bytes} bytes");
+                refused += 1;
+            }
+        }
+        drop(borrowed);
+        owned.close().unwrap();
+    }
+    panic!("no limit admitted the drop");
 }

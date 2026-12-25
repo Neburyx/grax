@@ -87,7 +87,11 @@ pub fn eval<R: QueryReadProduct>(
             for it in items {
                 cells.push(eval(it, frame, ctx)?);
             }
-            Ok(EvalCell::List(cells))
+            let list = EvalCell::List(cells);
+            // Each statement part may wrap the last one's value again, and `clone`, comparison
+            // and `Drop` recurse over it.
+            within_depth(&list, 0)?;
+            Ok(list)
         }
         ExprKind::FunctionCall { name, args } => eval_function(name, args, frame, ctx),
         // A bare `*` is only ever `count(*)`'s argument (binder-enforced); reaching the evaluator
@@ -113,6 +117,43 @@ pub fn eval_predicate<R: QueryReadProduct>(
     ctx: &EvalCtx<'_, R>,
 ) -> Result<Trilean, TraverseError> {
     Ok(as_trilean(&eval(expr, frame, ctx)?))
+}
+
+/// The deepest value an expression may build, counted as a result's nesting is: the outermost
+/// cell is depth 0.
+const MAX_VALUE_NESTING: usize = 64;
+
+fn within_depth(cell: &EvalCell, depth: usize) -> Result<(), TraverseError> {
+    match cell {
+        EvalCell::List(items) => items
+            .iter()
+            .try_for_each(|item| within_depth(item, deeper(depth)?)),
+        EvalCell::Map(map) => map
+            .values()
+            .try_for_each(|item| within_depth(item, deeper(depth)?)),
+        EvalCell::Value(value) => value_within_depth(value, depth),
+        _ => Ok(()),
+    }
+}
+
+fn value_within_depth(value: &Value, depth: usize) -> Result<(), TraverseError> {
+    match value {
+        Value::List(items) => items
+            .iter()
+            .try_for_each(|item| value_within_depth(item, deeper(depth)?)),
+        Value::Map(map) => map
+            .values()
+            .try_for_each(|item| value_within_depth(item, deeper(depth)?)),
+        _ => Ok(()),
+    }
+}
+
+fn deeper(depth: usize) -> Result<usize, TraverseError> {
+    if depth < MAX_VALUE_NESTING {
+        Ok(depth + 1)
+    } else {
+        Err(TraverseError::Cap("max_result_nesting_depth"))
+    }
 }
 
 // --------------------------------------------------------------------------------------------

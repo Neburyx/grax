@@ -303,6 +303,8 @@ fn attempt_switch(
 /// `DefinitelyNotApplied` and `DefinitiveServer` are each something the client can assert **with
 /// certainty** about a mutation that did NOT durably commit: the request was provably never dispatched,
 /// or the server itself decoded, decided, and reported a failure under its own pre-commit contract.
+/// The exception is a `DefinitiveServer` failure with the code `OUTCOME_UNKNOWN`, by which the server
+/// says that it cannot tell; [`recoverable_failure_for`] treats it as undetermined.
 ///
 /// `ProtocolOrConsumer` is **NOT** such an assertion, and an earlier version of this doc comment
 /// wrongly said it was (found by sub-slice 5e's holistic review). It means only that the client could
@@ -347,6 +349,8 @@ pub(crate) enum RemoteMutationFailure {
 pub(crate) enum StatementFailure {
     Execution(grax::Error),
     Rendering(grax_cli::RenderError),
+    /// A statement that commits on its own did so, and its result then failed to render.
+    CommittedNotShown(grax_cli::RenderError),
     /// Phase 6 Slice 5, sub-slice 5b, Story 6: a remote connection's own transport/protocol/
     /// classification failure -- deliberately a bare `String`, not a `grax::Error` (nothing over a
     /// remote connection ever produced one) and not `RenderError` (nothing failed to render;
@@ -398,6 +402,9 @@ pub(crate) enum StatementFailure {
     OutcomeUnknown,
 }
 
+/// The start of the diagnostic for a write that was saved and cannot be shown.
+const COMMITTED_NOT_SHOWN: &str = "the change was committed, but its result could not be shown";
+
 /// The bare diagnostic text for a [`StatementFailure`], independent of its own source statement
 /// text. Used by every test that needs a `StatementFailure`-shaped diagnostic message (collapsing
 /// what were 18 independently duplicated inline matches, plus 2 more `WorkerOutcome`-shaped ones,
@@ -409,6 +416,9 @@ pub(crate) fn diagnostic_message(failure: &StatementFailure) -> String {
     match failure {
         StatementFailure::Execution(error) => error.to_string(),
         StatementFailure::Rendering(error) => format!("failed to render result: {error}"),
+        StatementFailure::CommittedNotShown(error) => {
+            format!("{COMMITTED_NOT_SHOWN}: failed to render result: {error}")
+        }
         StatementFailure::Remote(message) => message.clone(),
         StatementFailure::RemotePartialProfile { message, .. } => message.clone(),
         StatementFailure::RemoteMutation(RemoteMutationFailure::DefinitelyNotApplied(reason)) => {
@@ -451,6 +461,7 @@ fn remote_partial_plan(
         )) => failure.partial_plan.as_ref().map(|plan| (plan, *elapsed)),
         StatementFailure::Execution(_)
         | StatementFailure::Rendering(_)
+        | StatementFailure::CommittedNotShown(_)
         | StatementFailure::Remote(_)
         | StatementFailure::RemoteMutation(
             RemoteMutationFailure::DefinitelyNotApplied(_)
@@ -589,6 +600,20 @@ fn explain_or_profile_sugar_argument(command: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Whether `text` is query text that only its `;` is missing from. Text that does not lex, such as
+/// an open string, is left to be reported as it stands.
+fn lacks_terminator(text: &str) -> bool {
+    !text.trim_start().starts_with(':')
+        && grax_query::lex(text).is_ok_and(|tokens| {
+            tokens
+                .iter()
+                .any(|token| token.kind != grax_query::TokenKind::Eof)
+                && tokens
+                    .iter()
+                    .all(|token| token.kind != grax_query::TokenKind::Semicolon)
+        })
 }
 
 // ================================================================================================
@@ -777,6 +802,15 @@ fn run_command(
         }
     }
 
+    // The end of the argument ends the statement, so its `;` is optional.
+    let terminated;
+    let command = if probe_text.is_some_and(lacks_terminator) {
+        terminated = format!("{command};");
+        terminated.as_str()
+    } else {
+        command
+    };
+
     let control = statement_control::ControlRegistry::new();
     let mut state = shell_state::PersistentShellState::new();
     // Phase 6 Slice 5, sub-slice 5d, Story 4: the real outer target-switching loop. `command` is
@@ -790,6 +824,7 @@ fn run_command(
     // that happened to be the one carrying it out of that call. Neither `resume_open_sources` (scoped
     // to one residence's own call) nor a discarded per-residence local can carry it across the loop
     // boundary on its own.
+    state.stop_on_refused_begin = true;
     let mut command = Some(command);
     let mut overall_failure = RecoverableFailure::None;
     let code = run_switching_loop(target, out, |backend, out| {
@@ -1048,6 +1083,7 @@ fn run_plain_shell(
     // function's own doc comment above).
     let control = statement_control::ControlRegistry::new();
     let mut state = shell_state::PersistentShellState::new();
+    state.stop_on_refused_begin = true;
     let mut overall_failure = RecoverableFailure::None;
 
     // Phase 6 Slice 5, sub-slice 5d, Story 4: the real outer target-switching loop, reusing the same
@@ -1119,7 +1155,12 @@ fn run_plain_target(
             outcome
         } else {
             let line = match read_one_line(reader) {
-                Ok(Some(line)) => line,
+                Ok(Some(mut line)) => {
+                    if !std::mem::replace(&mut session.state.input_started, true) {
+                        line = shell_state::without_byte_order_mark(&line).to_string();
+                    }
+                    line
+                }
                 Ok(None) => {
                     return TargetResult::Exit(match session.state.current_frame().finalize() {
                         grax_cli::Finalization::Clean => {
@@ -1237,12 +1278,18 @@ pub(crate) enum LineOutcome {
 /// (`OutcomeUnknown`, Phase 6 Slice 5, sub-slice 5c, Story 16). Sub-slice 3d, Story 2: a
 /// non-interactive run's final exit status must reflect every such failure, no matter how many
 /// statements later succeed or whether the stream reaches a clean EOF or `:quit`. `or` is a
-/// monotonic three-way precedence lattice, `OutcomeUnknown > Occurred > None`, and nothing in this
+/// monotonic precedence lattice, `OutcomeUnknown > CommittedNotShown > Occurred > None`, and nothing in this
 /// story ever resets it to a lower precedence within the same accumulation scope.
+///
+/// The exit codes of a run that is not interactive: 0 success, 1 failure, 2 the outcome of a write
+/// is unknown, 3 a write was committed but its result could not be shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RecoverableFailure {
     None,
     Occurred,
+    /// A write was saved and its result could not be shown: exit code 3, so that a script does not
+    /// read it as a write to repeat. Outranks `Occurred` for that reason.
+    CommittedNotShown,
     /// A classified remote mutation whose actual application state cannot be determined (AC6). Two
     /// production sources feed it via `recoverable_failure_for`: `StatementFailure::OutcomeUnknown`
     /// and `RemoteMutation(ProtocolOrConsumer(..))`. Outranks `Occurred`: an uncertain outcome is a
@@ -1251,11 +1298,12 @@ pub(crate) enum RecoverableFailure {
 }
 
 impl RecoverableFailure {
-    /// Monotonic three-way precedence OR: `OutcomeUnknown > Occurred > None`.
+    /// Monotonic precedence OR: `OutcomeUnknown > CommittedNotShown > Occurred > None`.
     pub(crate) fn or(self, other: Self) -> Self {
         use RecoverableFailure::*;
         match (self, other) {
             (OutcomeUnknown, _) | (_, OutcomeUnknown) => OutcomeUnknown,
+            (CommittedNotShown, _) | (_, CommittedNotShown) => CommittedNotShown,
             (Occurred, _) | (_, Occurred) => Occurred,
             (None, None) => None,
         }
@@ -1280,10 +1328,13 @@ impl RecoverableFailure {
         match self {
             Self::None => code,
             Self::Occurred => ExitCode::FAILURE,
+            Self::CommittedNotShown => ExitCode::from(EXIT_COMMITTED_NOT_SHOWN),
             Self::OutcomeUnknown => ExitCode::from(2),
         }
     }
 }
+
+const EXIT_COMMITTED_NOT_SHOWN: u8 = 3;
 
 /// Maps a statement's failure to its contribution to a run's accumulated [`RecoverableFailure`]
 /// (Phase 6 Slice 5, sub-slice 5c, Story 16, AC6).
@@ -1295,14 +1346,28 @@ impl RecoverableFailure {
 /// definitely failed -- even though it means only that the client could not interpret the response to a
 /// request it had already dispatched. See [`RemoteMutationFailure`]'s own doc comment.
 ///
+/// So does the code `OUTCOME_UNKNOWN`, from an embedded commit or in a server's answer: the store
+/// could not say whether the change was written.
+///
 /// Every other variant is a genuinely definitive failure and contributes `Occurred`: execution,
 /// rendering, and plain `Remote`/`RemotePartialProfile` are read-path or local failures with no
 /// commit to be uncertain about (Phase 6 Slice 6b, Story 9: a partial profiled plan changes what
 /// renders, never the read's own certainty), `DefinitelyNotApplied` proves the request was never
-/// dispatched, and `DefinitiveServer` is the server's own decoded decision under its pre-commit
-/// contract.
+/// dispatched, and `DefinitiveServer` with any code but `OUTCOME_UNKNOWN` is the server's own
+/// decoded decision under its pre-commit contract.
 pub(crate) fn recoverable_failure_for(failure: &StatementFailure) -> RecoverableFailure {
     match failure {
+        StatementFailure::CommittedNotShown(_) => RecoverableFailure::CommittedNotShown,
+        StatementFailure::Execution(error)
+            if error.code() == grax_core::ErrorCode::OutcomeUnknown =>
+        {
+            RecoverableFailure::OutcomeUnknown
+        }
+        StatementFailure::RemoteMutation(RemoteMutationFailure::DefinitiveServer(failure, _))
+            if failure.code == grax_wire::WireErrorCode::OutcomeUnknown =>
+        {
+            RecoverableFailure::OutcomeUnknown
+        }
         StatementFailure::Execution(_)
         | StatementFailure::Rendering(_)
         | StatementFailure::Remote(_)
@@ -1327,6 +1392,116 @@ fn transaction_capability_diagnostic(capable: bool) -> Option<&'static str> {
     } else {
         Some("transactions require embedded mode (`grax open`)")
     }
+}
+
+/// The command `line` names, if it is one that takes no argument. These also accept white space
+/// around them and one closing `;`: read as anything else, a mistyped `:begin` would leave the
+/// statements after it committing one by one.
+fn bare_command(line: &str) -> Option<&'static str> {
+    let name = line.trim_start().strip_prefix(':')?.trim_end();
+    let name = name.strip_suffix(';').unwrap_or(name).trim_end();
+    ["quit", "begin", "commit", "rollback"]
+        .into_iter()
+        .find(|command| *command == name)
+}
+
+/// The transaction command `line` starts like, whether or not it is one the shell accepts: `:BEGIN`,
+/// `:rollback;;` and `:begin; CREATE ..` all name one.
+fn transaction_word(line: &str) -> Option<&'static str> {
+    let rest = line.trim_start().strip_prefix(':')?;
+    let word = rest
+        .split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or_default();
+    ["begin", "commit", "rollback"]
+        .into_iter()
+        .find(|command| command.eq_ignore_ascii_case(word))
+}
+
+/// Whether the statements being dispatched run with nobody reading what the shell says before the
+/// next one: piped input, `-c`, and a sourced file.
+fn is_script(session: &shell_state::ShellSession, source: SourceContext) -> bool {
+    session.state.stop_on_refused_begin || source.path.is_some()
+}
+
+/// What follows a transaction command that was not carried out. A line typed in a terminal leaves
+/// the session as it was, since its user reads the error. A script stops: what follows was written
+/// to be inside, or after, that transaction, and would commit statement by statement. A sourced file
+/// in a terminal returns to the prompt; any other run ends.
+fn stop_script(
+    session: &mut shell_state::ShellSession,
+    source: SourceContext,
+    command: &str,
+) -> LineOutcome {
+    if !is_script(session, source) {
+        return LineOutcome::Continue(RecoverableFailure::Occurred);
+    }
+    let failed = if command == "begin" {
+        "did not start a transaction"
+    } else {
+        "was not carried out"
+    };
+    let not_run = match source.path {
+        Some(path) if session.state.stop_on_refused_begin => {
+            format!("the rest of :source {path:?} and of the input was not run")
+        }
+        Some(path) => format!("the rest of :source {path:?} was not run"),
+        None => "the rest of the input was not run".to_string(),
+    };
+    // Only a terminal keeps the transaction: every other run ends here and discards it.
+    let open = if session.state.stop_on_refused_begin {
+        ""
+    } else {
+        still_open(session)
+    };
+    session.out.write_line_err(&format!(
+        "error: stopped because `:{command}` {failed}: {not_run}{open}"
+    ));
+    if !session.state.stop_on_refused_begin {
+        session.state.stop_script = true;
+        return LineOutcome::Continue(RecoverableFailure::Occurred);
+    }
+    let code = shutdown_and_exit(
+        session.control,
+        &mut session.state.slot,
+        session.backend,
+        session.out,
+    );
+    LineOutcome::Leave(LeaveReason::Other, code, RecoverableFailure::Occurred)
+}
+
+/// What a stopped script that returns to the prompt adds about a transaction it left open.
+fn still_open(session: &shell_state::ShellSession) -> &'static str {
+    if session.backend.transaction_is_active() {
+        "; the transaction is still open"
+    } else {
+        ""
+    }
+}
+
+/// `outcome`, with the failures of the statements run before it on the same line.
+fn after_earlier(outcome: LineOutcome, earlier: RecoverableFailure) -> LineOutcome {
+    match outcome {
+        LineOutcome::Continue(failure) => LineOutcome::Continue(earlier.or(failure)),
+        LineOutcome::Leave(reason, code, failure) => {
+            LineOutcome::Leave(reason, code, earlier.or(failure))
+        }
+    }
+}
+
+/// [`stop_script`] for a transaction command that arrived while `pending` text was still waiting for
+/// its `;`, or right after a statement on the same line: the command was taken as query text.
+fn stop_at_misplaced_command(
+    session: &mut shell_state::ShellSession,
+    source: SourceContext,
+    command: &str,
+    pending: Option<&str>,
+) -> LineOutcome {
+    if let Some(pending) = pending {
+        source.announce_before_diagnostic(session.out);
+        report_incomplete_statement(pending, session.out);
+    }
+    stop_script(session, source, command)
 }
 
 /// Handle one already-read (or, for `run_command`, one command-supplied) line identically for every
@@ -1372,8 +1547,16 @@ pub(crate) fn dispatch_line(
     // many places; released before the shell reads again, so a press at an idle prompt stays inert.
     // See `ControlRegistry::begin_line_dispatch` for the full rationale.
     let _line_dispatch = session.control.begin_line_dispatch();
+    // A press belongs to what was started by the last line that did not come from a file.
+    if source.depth == 0 {
+        session.control.clear_cancel_request();
+    }
     if session.state.current_frame().state() == grax_cli::AccumulatorState::Fresh {
-        match line.strip_prefix(':') {
+        // A mistyped transaction command is taken as a command even when indented.
+        let command = bare_command(line)
+            .or_else(|| line.strip_prefix(':'))
+            .or_else(|| transaction_word(line).and_then(|_| line.trim_start().strip_prefix(':')));
+        match command {
             Some("help") => {
                 return match write_help(session.out) {
                     Ok(()) => LineOutcome::Continue(RecoverableFailure::None),
@@ -1402,27 +1585,20 @@ pub(crate) fn dispatch_line(
                 )
             }
             Some("begin") => {
-                if let Some(message) =
+                let refusal = if let Some(message) =
                     transaction_capability_diagnostic(session.backend.transaction_capable())
                 {
-                    session.out.write_line_err(&format!("error: {message}"));
-                    return LineOutcome::Continue(RecoverableFailure::Occurred);
-                }
-                if session.backend.transaction_is_active() {
-                    session
-                        .out
-                        .write_line_err("error: :begin: a transaction is already active");
-                    return LineOutcome::Continue(RecoverableFailure::Occurred);
-                }
-                return match session.backend.begin_transaction() {
-                    Ok(()) => LineOutcome::Continue(RecoverableFailure::None),
-                    Err(error) => {
-                        session
-                            .out
-                            .write_line_err(&format!("error: :begin failed: {error}"));
-                        LineOutcome::Continue(RecoverableFailure::Occurred)
+                    message.to_string()
+                } else if session.backend.transaction_is_active() {
+                    ":begin: a transaction is already active".to_string()
+                } else {
+                    match session.backend.begin_transaction() {
+                        Ok(()) => return LineOutcome::Continue(RecoverableFailure::None),
+                        Err(error) => format!(":begin failed: {error}"),
                     }
                 };
+                session.out.write_line_err(&format!("error: {refusal}"));
+                return stop_script(session, source, "begin");
             }
             Some("commit") => {
                 if let Some(message) =
@@ -1443,7 +1619,14 @@ pub(crate) fn dispatch_line(
                         session
                             .out
                             .write_line_err(&format!("error: :commit failed: {error}"));
-                        LineOutcome::Continue(RecoverableFailure::Occurred)
+                        LineOutcome::Continue(match &error {
+                            backend::BackendError::Embedded(error)
+                                if error.code() == grax_core::ErrorCode::OutcomeUnknown =>
+                            {
+                                RecoverableFailure::OutcomeUnknown
+                            }
+                            _ => RecoverableFailure::Occurred,
+                        })
                     }
                 };
             }
@@ -1845,16 +2028,31 @@ pub(crate) fn dispatch_line(
                     session.out,
                 ) {
                     Ok(failure) => LineOutcome::Continue(failure),
-                    Err(code) => {
-                        LineOutcome::Leave(LeaveReason::Other, code, RecoverableFailure::Occurred)
-                    }
+                    Err((code, failure)) => LineOutcome::Leave(LeaveReason::Other, code, failure),
                 };
             }
             Some(_) => {
                 report_unknown_meta_command(line, session.out);
-                return LineOutcome::Continue(RecoverableFailure::Occurred);
+                return match transaction_word(line) {
+                    Some(command) => stop_script(session, source, command),
+                    None => LineOutcome::Continue(RecoverableFailure::Occurred),
+                };
             }
             None => {}
+        }
+    }
+
+    // A transaction command after a line that lacks its `;` would become part of that statement,
+    // and every statement after the parse error would commit on its own. Only the exact spelling is
+    // taken here: `:Commit {..})` may be a label that continues the line before.
+    if let Some(command) = bare_command(line).filter(|&command| command != "quit") {
+        if is_script(session, source) {
+            if let grax_cli::Finalization::Incomplete { source: pending } =
+                session.state.current_frame().finalize()
+            {
+                session.state.reset_current_frame();
+                return stop_at_misplaced_command(session, source, command, Some(&pending));
+            }
         }
     }
 
@@ -2034,8 +2232,23 @@ fn dispatch_pending_statements(
 ) -> LineOutcome {
     let mut line_failure = RecoverableFailure::None;
     loop {
+        // Ctrl-C stops a script, so the rest of a sourced line is not run either.
+        if source.path.is_some()
+            && (session.control.cancel_requested() || session.state.stop_script)
+        {
+            return LineOutcome::Continue(line_failure);
+        }
         match session.state.current_frame_mut().next_statement() {
             grax_cli::NextStatement::Complete(executable) => {
+                // `CREATE ..; :begin;` on one line: the command is framed as a statement.
+                if let Some(command) = transaction_word(&executable) {
+                    if is_script(session, source) {
+                        session.state.reset_current_frame();
+                        let stopped =
+                            stop_at_misplaced_command(session, source, command, Some(&executable));
+                        return after_earlier(stopped, line_failure);
+                    }
+                }
                 if let Err(message) = session.backend.admit_statement(&executable) {
                     source.announce_before_diagnostic(session.out);
                     session.out.write_line_err(&format!("error: {message}"));
@@ -2144,13 +2357,29 @@ fn dispatch_pending_statements(
                         session.out,
                     ) {
                         Ok(failure) => line_failure = line_failure.or(failure),
-                        Err(code) => {
-                            return LineOutcome::Leave(LeaveReason::Other, code, line_failure);
+                        Err((code, failure)) => {
+                            let failure = line_failure.or(failure);
+                            return LineOutcome::Leave(LeaveReason::Other, code, failure);
                         }
                     }
                 }
             }
-            grax_cli::NextStatement::Pending => return LineOutcome::Continue(line_failure),
+            grax_cli::NextStatement::Pending => {
+                // `CREATE ..; :begin` on one line: the command is left waiting for a `;`.
+                if let grax_cli::Finalization::Incomplete { source: pending } =
+                    session.state.current_frame().finalize()
+                {
+                    if let Some(command) = transaction_word(&pending) {
+                        if is_script(session, source) {
+                            session.state.reset_current_frame();
+                            let stopped =
+                                stop_at_misplaced_command(session, source, command, Some(&pending));
+                            return after_earlier(stopped, line_failure);
+                        }
+                    }
+                }
+                return LineOutcome::Continue(line_failure);
+            }
             grax_cli::NextStatement::Fault {
                 source: fault_source,
                 error,
@@ -2255,7 +2484,16 @@ fn drive_source_frame(session: &mut shell_state::ShellSession, my_frame: usize) 
         path: Some(&frame_path),
     };
 
-    while let Some(line) = session.state.source_frame_mut_at(my_frame).next_line() {
+    let mut stopped = false;
+    loop {
+        // Looked at before each line, so an enclosing file stops too once a nested one returns.
+        if session.control.cancel_requested() || session.state.stop_script {
+            stopped = true;
+            break;
+        }
+        let Some(line) = session.state.source_frame_mut_at(my_frame).next_line() else {
+            break;
+        };
         match dispatch_line(session, source, &line, |_| {}) {
             LineOutcome::Continue(status) => session
                 .state
@@ -2271,7 +2509,25 @@ fn drive_source_frame(session: &mut shell_state::ShellSession, my_frame: usize) 
     let accumulator = session.state.pop_frame();
     let popped_source = session.state.pop_source_frame();
     let mut file_failure = popped_source.failure();
-    if let grax_cli::Finalization::Incomplete {
+    if stopped {
+        session.state.script_left_unrun |= popped_source.has_lines_left()
+            || accumulator.finalize() != grax_cli::Finalization::Clean;
+        // Said once, by the outermost file. A refused command has said what was not run already.
+        if my_frame == 0 {
+            let unrun = std::mem::take(&mut session.state.script_left_unrun);
+            let open = still_open(session);
+            if !std::mem::take(&mut session.state.stop_script) {
+                session.out.write_line_err(&if unrun {
+                    format!(
+                        "cancelled: the rest of :source {:?} was not run{open}",
+                        popped_source.path()
+                    )
+                } else {
+                    format!("cancelled{open}")
+                });
+            }
+        }
+    } else if let grax_cli::Finalization::Incomplete {
         source: incomplete_source,
     } = accumulator.finalize()
     {
@@ -2303,6 +2559,8 @@ fn resume_open_sources(session: &mut shell_state::ShellSession) -> Option<LineOu
     if session.state.source_frame_count() == 0 {
         return None;
     }
+    // Held across every file resumed here, so Ctrl-C between two of them stops the rest.
+    let _resumed_dispatch = session.control.begin_line_dispatch();
     let mut combined_failure = RecoverableFailure::None;
     while let Some(my_frame) = session.state.source_frame_count().checked_sub(1) {
         match drive_source_frame(session, my_frame) {
@@ -2548,7 +2806,7 @@ fn finalize_idle_statement(
     source: SourceContext<'_>,
     timing: grax_cli::TimingSelection,
     out: &mut dyn OutputSink,
-) -> Result<RecoverableFailure, ExitCode> {
+) -> Result<RecoverableFailure, (ExitCode, RecoverableFailure)> {
     // Store in the caller-owned slot, then immediately take and join. The slot is always empty
     // here (serial dispatch, no previous handle escapes this call), so store never displaces an
     // existing handle. The take_and_join call is always Some: we just stored.
@@ -2565,8 +2823,20 @@ fn finalize_idle_statement(
             diagnostics,
         })) => {
             if let Err(io_error) = write_rendered_table(out, &rendered) {
-                out.write_line_err(&format!("error: failed to write result: {io_error}"));
-                return Err(ExitCode::FAILURE);
+                // The statement succeeded, so anything but a read has committed.
+                let wrote = grax_query::parse_statement(executable)
+                    .is_ok_and(|parsed| parsed.class() != grax_query::StatementClass::Read);
+                let message = format!("failed to write result: {io_error}");
+                return Err(if wrote {
+                    out.write_line_err(&format!("error: {COMMITTED_NOT_SHOWN}: {message}"));
+                    (
+                        ExitCode::from(EXIT_COMMITTED_NOT_SHOWN),
+                        RecoverableFailure::CommittedNotShown,
+                    )
+                } else {
+                    out.write_line_err(&format!("error: {message}"));
+                    (ExitCode::FAILURE, RecoverableFailure::Occurred)
+                });
             }
             report_success_diagnostics(&diagnostics, executable, source, out);
             Ok(RecoverableFailure::None)
@@ -2588,7 +2858,7 @@ fn finalize_idle_statement(
                 "error: execution worker panicked: {}",
                 panic_message(panic)
             ));
-            Err(ExitCode::FAILURE)
+            Err((ExitCode::FAILURE, RecoverableFailure::Occurred))
         }
     }
 }
@@ -4151,6 +4421,25 @@ mod tests {
             StatementFailure::OutcomeUnknown,
             StatementFailure::RemoteMutation(RemoteMutationFailure::ProtocolOrConsumer(
                 "malformed envelope".to_string(),
+            )),
+            // A commit that failed without proving nothing was written, embedded or remote.
+            StatementFailure::Execution(grax::Error::Storage(
+                grax_storage::StorageError::CommitUnknown {
+                    cause: Box::new(grax_storage::StorageError::NoSpace),
+                },
+            )),
+            StatementFailure::Execution(grax::Error::DdlFailed(
+                grax_core::ErrorCode::OutcomeUnknown,
+            )),
+            StatementFailure::RemoteMutation(RemoteMutationFailure::DefinitiveServer(
+                grax_wire::ConsumerFailure {
+                    code: grax_wire::WireErrorCode::OutcomeUnknown,
+                    message: grax_core::ErrorCode::OutcomeUnknown
+                        .public_message()
+                        .to_string(),
+                    partial_plan: None,
+                },
+                std::time::Duration::ZERO,
             )),
         ];
         for failure in &undetermined {

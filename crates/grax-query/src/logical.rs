@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{BinaryOp, Expr, ExprKind};
+use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
 use crate::bind::{
     BoundCreateClause, BoundCreateIndexStatement, BoundDeleteClause, BoundDropIndexStatement,
     BoundLabel, BoundNode, BoundParsedStatement, BoundPatternGraph, BoundProjection, BoundPropKey,
@@ -1041,23 +1041,13 @@ fn pattern_components(nodes: impl Iterator<Item = Slot>, edges: &[(Slot, Slot)])
 /// the naive, pre-pushdown shape; `crate::optimize::push_down_filters` is what splits this back
 /// apart and relocates what it can.
 fn combine_match_where(seg: &BoundSegment) -> Option<Expr> {
-    seg.matches
+    let wheres: Vec<_> = seg
+        .matches
         .iter()
         .filter_map(|m| m.where_clause.clone())
-        .reduce(|acc, e| {
-            let span = Span::new(
-                acc.span.start.min(e.span.start),
-                acc.span.end.max(e.span.end),
-            );
-            Expr {
-                kind: ExprKind::Binary {
-                    op: BinaryOp::And,
-                    lhs: Box::new(acc),
-                    rhs: Box::new(e),
-                },
-                span,
-            }
-        })
+        .map(|e| (e, 1))
+        .collect();
+    (!wheres.is_empty()).then(|| balanced_chain(BinaryOp::And, wheres).0)
 }
 
 fn wrap_write(input: LogicalPlan, write: &BoundWriteClause) -> LogicalPlan {

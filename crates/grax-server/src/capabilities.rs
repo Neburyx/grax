@@ -270,9 +270,9 @@ mod tests {
     #[test]
     fn the_longest_answer_beside_the_advertisement_fits_its_allowance() {
         use grax_wire::{
-            proto, to_json, WireHealthResponse, WireMemoryPressure, WireReadiness,
-            WireReadinessReason as Reason, WireServiceState, WireStorageHealth,
-            WireStorageHealthState as State, WIRE_VERSION,
+            proto, to_json, WireConditionObserved, WireHealthResponse, WireMemoryPressure,
+            WireReadiness, WireReadinessHold, WireReadinessReason as Reason, WireServiceState,
+            WireStorageHealth, WireStorageHealthState as State, WIRE_VERSION,
         };
         let state = State::WriteUnavailable;
         let health = WireHealthResponse {
@@ -314,6 +314,13 @@ mod tests {
                 Reason::SchedulerFailing,
             ],
             generation: u64::MAX,
+            holds: [Reason::Stalled, Reason::MemoryPressure]
+                .map(|reason| WireReadinessHold {
+                    reason,
+                    condition_observed: WireConditionObserved::Unknown,
+                    remaining_ms: u64::MAX,
+                })
+                .to_vec(),
         };
         let allowance =
             super::MAX_HEALTH_RESPONSE_ENCODED_BYTES - super::MAX_HEALTH_CAPABILITY_ENCODED_BYTES;

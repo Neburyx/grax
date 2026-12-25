@@ -63,8 +63,8 @@ impl CoreError {
 /// belongs on this type; see [`ErrorCode::public_message`] for the separate sanitized-text seam.
 ///
 /// This is the complete enum for the errors reachable as of Phase 5 Slice 20.2. Codes with no
-/// distinct typed source yet (`DiskFull`, an execution panic, transport cancellation,
-/// `OutcomeUnknown`) are intentionally absent — later owning slices add them when a real typed
+/// distinct typed source yet (`DiskFull`, an execution panic, transport cancellation) are
+/// intentionally absent — later owning slices add them when a real typed
 /// source exists, rather than speculating them in now. `ResponseBufferOverflow` (Phase 5 Slice 12a)
 /// is present for bounded response encoding; `UnsupportedVersion` and `RequestTooLarge` are present
 /// for Slice 17b's validated wire-version and bounded-request paths; `SchedulerStopped` (Phase 5
@@ -125,6 +125,8 @@ pub enum ErrorCode {
     StorageUnavailable,
     /// The server refused the request for who sent it or how it was addressed. Nothing ran.
     NotPermitted,
+    /// A change may or may not have been stored: check before repeating it.
+    OutcomeUnknown,
 }
 
 impl ErrorCode {
@@ -179,6 +181,9 @@ impl ErrorCode {
                 "The store cannot accept writes. This request was not applied."
             }
             ErrorCode::NotPermitted => "This request is not permitted.",
+            ErrorCode::OutcomeUnknown => {
+                "The outcome of the change is unknown. Check before repeating it."
+            }
         }
     }
 }

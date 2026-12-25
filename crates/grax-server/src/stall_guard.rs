@@ -7,7 +7,7 @@
 //! few bytes that say so, and drops the read with its slot, memory and producer.
 //!
 //! An HTTP/1 connection carries one response at a time, so bytes its socket takes are that
-//! response's.
+//! response's. An HTTP/2 one carries many, so each call says what has been sent of its own.
 //!
 //! The lock on the read is held for one synchronous poll or one release, never across an await.
 //! The waker a poll leaves behind takes only the small locks of [`Progress`], so a wake from inside
@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 use crate::config::NormalizedQueryDeadline;
 use crate::query_registry::QueryTerminalOutcome;
-use crate::write_limit::ConnectionHandle;
+use crate::write_limit::{CallTurn, ConnectionHandle};
 use crate::ServerReadHandle;
 
 /// How long a piece may wait once the read has already ended for another reason: its deadline, a
@@ -60,12 +60,18 @@ pub(crate) struct Progress {
     transport: Mutex<Option<Waker>>,
     /// HTTP/1: the connection whose writes are this response's.
     written: Option<ConnectionHandle>,
+    /// HTTP/2: the call whose pieces the client takes.
+    taken: Option<Arc<CallTurn>>,
 }
 
 impl Progress {
-    pub(crate) fn http(connection: Option<ConnectionHandle>) -> Arc<Self> {
+    pub(crate) fn http(
+        connection: Option<ConnectionHandle>,
+        call: Option<Arc<CallTurn>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             written: connection,
+            taken: call,
             ..Self::default()
         })
     }
@@ -202,7 +208,8 @@ fn release_if_stalled<R: StreamedRead>(
     let written = progress
         .written
         .as_ref()
-        .and_then(ConnectionHandle::last_write);
+        .and_then(ConnectionHandle::last_write)
+        .max(progress.taken.as_deref().and_then(CallTurn::last_taken));
     let outcome = match ended {
         Some(outcome) if since.elapsed() >= limit.min(ENDED_GRACE) => outcome,
         // A result read to the end stays recorded as clean, but the client, which did not get all

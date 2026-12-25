@@ -189,6 +189,35 @@ async fn slow_reader() {
     finish(service, listener, store).await;
 }
 
+/// One record far larger than the client takes in a limit's time.
+#[tokio::test]
+async fn a_slow_http2_client_gets_the_whole_of_a_large_row() {
+    let store = Store::seeded(512).await;
+    let config = ServerConfig {
+        slow_client_timeout: SLOW_LIMIT,
+        ..one_read()
+    };
+    let service = ExecutionService::start(store.db().clone(), config).expect("start");
+    let listener = Listener::bind_http(service.clone(), HttpConfig::default())
+        .await
+        .expect("HTTP binds");
+    let address = listener.bound_addr();
+
+    let body = tokio::task::spawn_blocking(move || {
+        let statement = "MATCH (p:Person) RETURN collect(p.blob) AS blobs";
+        read_h2_body(&mut send_h2_stream(address, statement), SLOW)
+    })
+    .await
+    .expect("the slow client")
+    .expect("the slow client was cut");
+    let records = std::str::from_utf8(&body).expect("UTF-8");
+    assert!(records.len() > 512 * BLOB, "the row is missing");
+    let last = records.lines().last().expect("a terminal record");
+    assert!(last.contains(r#""kind":"clean""#), "got {last}");
+
+    finish(service, listener, store).await;
+}
+
 /// Either the body is cut short, or its last record says the result is not complete.
 fn assert_http_end(stream: &mut TcpStream) {
     let end = read_http(stream, None);

@@ -76,11 +76,11 @@ pub fn read_some(stream: &mut TcpStream, into: &mut [u8]) -> usize {
 
 // ---- HTTP -------------------------------------------------------------------------------------
 
-fn query_body(framing: WireFramingPreference) -> String {
+fn query_body(statement: &str, framing: WireFramingPreference) -> String {
     to_json(&WireRequest {
         query_handle: handle(),
         requested_deadline: None,
-        statement: SCAN.to_owned(),
+        statement: statement.to_owned(),
         params: Default::default(),
         mode: WireExecutionMode::Read,
         framing,
@@ -90,7 +90,7 @@ fn query_body(framing: WireFramingPreference) -> String {
 }
 
 pub fn send_http(address: SocketAddr, framing: WireFramingPreference) -> TcpStream {
-    let body = query_body(framing);
+    let body = query_body(SCAN, framing);
     let mut stream = connect(address);
     write!(
         stream,
@@ -246,7 +246,22 @@ pub fn send_h2_query(
     window: Option<u32>,
     held: usize,
 ) -> (TcpStream, Vec<u8>) {
-    let body = query_body(WireFramingPreference::Json).into_bytes();
+    let body = query_body(SCAN, WireFramingPreference::Json);
+    send_h2_body(address, window, body.as_bytes(), held)
+}
+
+/// A streamed `/query` read of `statement` over HTTP/2.
+pub fn send_h2_stream(address: SocketAddr, statement: &str) -> TcpStream {
+    let body = query_body(statement, WireFramingPreference::Ndjson);
+    send_h2_body(address, None, body.as_bytes(), 0).0
+}
+
+fn send_h2_body(
+    address: SocketAddr,
+    window: Option<u32>,
+    body: &[u8],
+    held: usize,
+) -> (TcpStream, Vec<u8>) {
     let (sent, rest) = body.split_at(body.len() - held);
     let mut bytes = preface();
     if let Some(window) = window {
@@ -266,15 +281,15 @@ pub fn read_to_h2_headers(stream: &mut TcpStream) {
     while !matches!(read_frame(stream).expect("a response"), (HEADERS, _, 1, _)) {}
 }
 
-/// The length of the call's response body, or nothing if it was reset or cut short.
-pub fn read_h2_body(stream: &mut TcpStream, pace: Pace) -> Option<usize> {
-    let mut read = 0;
+/// The call's response body, or nothing if it was reset or cut short.
+pub fn read_h2_body(stream: &mut TcpStream, pace: Pace) -> Option<Vec<u8>> {
+    let mut read = Vec::new();
     let began = Instant::now();
     loop {
         match read_frame(stream) {
             None | Some((RST_STREAM, _, 1, _)) => return None,
             Some((DATA, flags, 1, body)) => {
-                read += body.len();
+                read.extend_from_slice(&body);
                 keep_pace(pace, began, body.len());
                 grant(stream, u32::try_from(body.len()).unwrap());
                 if flags & END_STREAM != 0 {

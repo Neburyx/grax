@@ -11,7 +11,14 @@ export type DrawnNode = GraphNode & { caption: string };
 /** A path carries no direction, so a placeholder edge has no arrow. */
 export type DrawnEdge = GraphEdge & { caption: string; arrow: boolean };
 
+/** How many of a label or type are drawn, and how many the result holds. */
+export type Tally = { drawn: number; all: number };
+
 export type Drawn = {
+  /** By a node's first label, `undefined` for none. Nodes known by id alone are not among them. */
+  labels: Map<string | undefined, Tally>;
+  /** By a relationship's type. Those known by id alone are not among them. */
+  types: Map<string, Tally>;
   nodes: DrawnNode[];
   edges: DrawnEdge[];
   /** Counts of ids. A note is due when either is above zero. */
@@ -21,27 +28,45 @@ export type Drawn = {
   pathsOnly: boolean;
 };
 
+function tally<K>(counts: Map<K, Tally>, key: K, drawn: boolean): void {
+  let count = counts.get(key);
+  if (!count) {
+    count = { drawn: 0, all: 0 };
+    counts.set(key, count);
+  }
+  count.all++;
+  if (drawn) count.drawn++;
+}
+
 export function drawnGraph(graph: Graph, caption: Caption): Drawn {
   const captioned = ({ id, entity }: GraphNode | GraphEdge) => (entity ? caption(entity) : id);
 
   const nodes: DrawnNode[] = [];
   const kept = new Set<string>();
   let full = false;
+  const labels: Drawn['labels'] = new Map();
   for (const node of graph.nodes.values()) {
-    if (node.entity) full = true;
+    if (node.entity) {
+      full = true;
+      tally(labels, node.entity.labels[0], nodes.length < MAX_NODES);
+    }
     if (nodes.length >= MAX_NODES) continue;
     kept.add(node.id);
     nodes.push({ ...node, caption: captioned(node) });
   }
 
   const edges: DrawnEdge[] = [];
+  const types: Drawn['types'] = new Map();
   for (const edge of graph.edges.values()) {
-    if (edges.length >= MAX_EDGES) break;
-    if (!kept.has(edge.source) || !kept.has(edge.target)) continue;
+    const drawn = edges.length < MAX_EDGES && kept.has(edge.source) && kept.has(edge.target);
+    if (edge.entity) tally(types, edge.entity.relationshipType, drawn);
+    if (!drawn) continue;
     edges.push({ ...edge, caption: captioned(edge), arrow: edge.entity !== null });
   }
 
   return {
+    labels,
+    types,
     nodes,
     edges,
     leftOutNodes: graph.nodes.size - nodes.length,

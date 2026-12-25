@@ -241,6 +241,8 @@ const drawing = (ids: string[], kept?: Arrangement['positions']): Drawing => {
     leftOutNodes: 0,
     leftOutEdges: 0,
     pathsOnly: false,
+    labels: new Map(),
+    types: new Map(),
   };
   return mapGraph(drawn, colours, kept);
 };

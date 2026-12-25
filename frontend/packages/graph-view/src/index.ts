@@ -1,6 +1,6 @@
 /** What a graph of a result holds and what of it is drawn. No drawing library is loaded by this. */
 
-export type { CameraState, Paint, View } from './draw.ts';
+export type { CameraState, Marked, Paint, View } from './draw.ts';
 export type { Colours, Drawing, Position } from './graph.ts';
 export {
   type Caption,
@@ -10,6 +10,7 @@ export {
   drawnGraph,
   MAX_EDGES,
   MAX_NODES,
+  type Tally,
 } from './limits.ts';
 export {
   buildGraph,

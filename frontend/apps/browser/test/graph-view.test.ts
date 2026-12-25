@@ -3,9 +3,12 @@ import { describe, expect, it } from 'vitest';
 import type { Table } from '../src/format/json.ts';
 import {
   colours,
+  countsNote,
   drawnText,
   graphInSlices,
   graphOf,
+  idOnlyNote,
+  legendOf,
   named,
   offersGraph,
 } from '../src/views/graph-view.tsx';
@@ -115,5 +118,73 @@ describe('a model built in slices', () => {
     const stopped = new AbortController();
     setTimeout(() => stopped.abort(), 0);
     expect(await graphInSlices(many, 1_000, stopped.signal, hurried())).toBeUndefined();
+  });
+});
+
+const labelled = (id: string, labels: string[]): Cell =>
+  ({ ...(node(id) as object), labels }) as Cell;
+
+describe('what is said of a drawing', () => {
+  it('counts what is drawn against all, where anything is left out', () => {
+    const drawn = graphOf(table(node('1'), node('2')), 2);
+    expect(countsNote(drawn)).toBeUndefined();
+    expect(countsNote({ ...drawn, leftOutNodes: 1_204 })).toBe(
+      'Drawn: 2 of 1,206 nodes and 0 of 0 relationships. The Table view holds all of them.',
+    );
+    expect(countsNote({ ...drawn, leftOutEdges: 1 })).toBe(
+      'Drawn: 2 of 2 nodes and 0 of 1 relationship. The Table view holds all of them.',
+    );
+  });
+
+  it('gives each label a sign of its own for its nodes, and counts by label', () => {
+    const cells = [
+      labelled('1', ['Person', 'Pet']),
+      labelled('2', ['Pet']),
+      labelled('3', ['Peak']),
+      labelled('4', []),
+      labelled('5', ['Person']),
+    ];
+    const drawn = graphOf(table(...cells), 5);
+    expect(drawn.nodes.map(({ caption, sign, slot }) => [caption, sign, slot])).toEqual([
+      ['1', 'Pe', 1],
+      ['2', 'P2', 2],
+      ['3', 'P3', 3],
+      ['4', '', 0],
+      ['5', 'Pe', 1],
+    ]);
+    const { entries, idOnly } = legendOf(drawn);
+    expect(entries.map(({ sign, slot, count }) => [sign, slot, count])).toEqual([
+      ['Pe', 1, 2],
+      ['P2', 2, 1],
+      ['P3', 3, 1],
+      ['', 0, 1],
+    ]);
+    expect(idOnly).toBe(0);
+  });
+
+  it('makes a sign with no control in it', () => {
+    const [only] = graphOf(table(labelled('1', ['\u202eab'])), 1).nodes;
+    expect(only?.sign).toBe('\\u202Ea');
+  });
+
+  it('says why nodes are bare, where some are', () => {
+    expect([idOnlyNote(0), idOnlyNote(1), idOnlyNote(2)]).toEqual([
+      undefined,
+      '1 node is drawn by id only, because the statement does not return it.',
+      '2 nodes are drawn by id only, because the statement does not return them.',
+    ]);
+  });
+
+  it('shows the type of a relationship along it', () => {
+    const edge: Cell = {
+      type: 'edge',
+      db: 'd',
+      id: '9',
+      relationshipType: 'WORKS\u202eAT',
+      src: '1',
+      dst: '2',
+      props: new Map([['name', 'not this']]),
+    };
+    expect(graphOf(table(edge), 1).edges.map((each) => each.caption)).toEqual(['WORKS\\u202EAT']);
   });
 });

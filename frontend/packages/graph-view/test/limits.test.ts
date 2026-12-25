@@ -118,4 +118,20 @@ describe('drawnGraph', () => {
     );
     expect(counts(paths)).toEqual([1000, 750, 399_000, 299_250]);
   });
+
+  it('counts by first label and by type, drawn and all', () => {
+    const labelled = (id: number, label: string) => ({ ...node(id), labels: [label, 'Other'] });
+    const drawn = draw([
+      ...range(MAX_NODES, (at) => labelled(at, 'A')),
+      labelled(5000, 'B'),
+      edge(1, 0, 1),
+      edge(2, 0, 5000),
+      edge(3, 0, 9000),
+    ]);
+    expect([...drawn.labels]).toEqual([
+      ['A', { drawn: 1000, all: 1000 }],
+      ['B', { drawn: 0, all: 1 }],
+    ]);
+    expect([...drawn.types]).toEqual([['R', { drawn: 1, all: 3 }]]);
+  });
 });

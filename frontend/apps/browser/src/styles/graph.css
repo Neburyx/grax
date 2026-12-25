@@ -7,16 +7,27 @@
   background: var(--graph-canvas);
 }
 
+.graph-frame {
+  position: relative;
+}
+
 .graph-stage {
-  height: 420px;
+  height: 430px;
   overflow: hidden;
+  /* A finger moves the drawing; two scroll the page, by `draw.ts`. */
+  touch-action: none;
+}
+
+.graph-stage:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 
 /* Over the drawing, so that nothing moves when it goes. */
 .graph-says {
   position: absolute;
-  top: 8px;
-  left: 10px;
+  top: 10px;
+  right: 10px;
   margin: 0;
   color: var(--text-2);
   font-size: 12px;
@@ -25,9 +36,10 @@
 /* In place of a drawing that is not there, at the top of the room kept for it. */
 .graph-rest {
   position: absolute;
-  top: 8px;
+  top: 45%;
   left: 10px;
   right: 10px;
+  text-align: center;
   color: var(--text-2);
 }
 
@@ -39,4 +51,146 @@
   margin: 0;
   padding: 8px 10px;
   color: var(--text-2);
+}
+
+.graph-marks {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.graph-hint {
+  margin: 0;
+  padding: 6px 10px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.graph-legend {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: calc(100% - 20px);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  pointer-events: none;
+}
+
+.graph-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.graph-mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  overflow: hidden;
+  border-radius: 50%;
+  font: 700 8px var(--font);
+  fill: none;
+  stroke: currentcolor;
+  stroke-dasharray: 3 2;
+}
+
+.graph-note {
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  max-width: min(460px, calc(100% - 64px));
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.graph-note p {
+  margin: 0;
+}
+
+.graph-zoom {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.graph-zoom button {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+}
+
+.graph-zoom button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.graph-zoom svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.graph-n0 {
+  color: var(--graph-i0);
+  background: var(--graph-n0);
+}
+
+.graph-n1 {
+  color: var(--graph-i1);
+  background: var(--graph-n1);
+}
+
+.graph-n2 {
+  color: var(--graph-i2);
+  background: var(--graph-n2);
+}
+
+.graph-n3 {
+  color: var(--graph-i3);
+  background: var(--graph-n3);
+}
+
+.graph-n4 {
+  color: var(--graph-i4);
+  background: var(--graph-n4);
+}
+
+.graph-n5 {
+  color: var(--graph-i5);
+  background: var(--graph-n5);
+}
+
+.graph-n6 {
+  color: var(--graph-i6);
+  background: var(--graph-n6);
 }

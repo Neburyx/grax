@@ -194,6 +194,8 @@ function across(a: Point, b: Point, share: number, reach: number): Point[] {
     return { x: a.x + (b.x - a.x) * share - uy * off, y: a.y + (b.y - a.y) * share + ux * off };
   });
 }
+/** Where along a line it is read across: clear of the type in its middle. */
+const AT = 0.2;
 /** A thin line is blurred over two pixels: more than a third of it counts, well off the canvas. */
 const BLUR = 70;
 const runs = (shot: Shot, points: Point[], colour: Colour) => {
@@ -241,7 +243,7 @@ app('two nodes are arranged, fitted and joined by an arrow', async ({ page, brow
   // Fitted after the layout has moved them apart: each in the drawing, and well away.
   expect(Math.hypot(second.x - first.x, second.y - first.y)).toBeGreaterThan(200);
   const line = await token(page, '--graph-edge');
-  expect(runs(shot, across(first, second, 0.5, 30), line), 'edge').toBe(1);
+  expect(runs(shot, across(first, second, AT, 30), line), 'edge').toBe(1);
   expect(widest(shot, first, second, line), 'head at the target').toBeGreaterThan(8);
   expect(widest(shot, second, first, line), 'none at the source').toBeLessThan(8);
   // Where the layout had got to is kept: drawn again, it is not arranged again.
@@ -285,7 +287,7 @@ app('a path alone gives hollow placeholders and no head', async ({ page, browser
   const leftToRight = Array.from({ length: 29 }, (_, at) => ({ x: a.x - 14 + at, y: a.y }));
   expect(runs(shot, leftToRight, grey), 'ring on both sides').toBeGreaterThanOrEqual(1);
   const line = await token(page, '--graph-edge');
-  expect(runs(shot, across(a, b, 0.5, 20), line), 'edge').toBe(1);
+  expect(runs(shot, across(a, b, AT, 20), line), 'edge').toBe(1);
   expect(widest(shot, a, b, line), 'no head').toBeLessThan(8);
   expect(widest(shot, b, a, line), 'no head').toBeLessThan(8);
 });
@@ -296,7 +298,7 @@ app('parallel relationships and a loop are each drawn', async ({ page, browser, 
   const [a, b] = patches(shot, await token(page, '--graph-n1'));
   if (!a || !b) throw new Error('two nodes are not drawn');
   const line = await token(page, '--graph-edge');
-  expect(runs(shot, across(a, b, 0.5, 80), line), 'the pair').toBe(2);
+  expect(runs(shot, across(a, b, AT, 80), line), 'the pair').toBe(2);
   // Around each node, away from where the pair leaves it and from its label: only the loop's.
   const [loose = 0, looped = 0] = [a, b]
     .map((at, node) => {
@@ -318,40 +320,79 @@ app('parallel relationships and a loop are each drawn', async ({ page, browser, 
   expect(loose, 'none at the other node').toBe(0);
 });
 
-app('a plain wheel scrolls the page, Ctrl or ⌘ with it zooms', async ({ page, app: _ }) => {
-  await page.setViewportSize({ width: 900, height: 500 });
-  await drawnOf(page, 'two');
-  await stage(page).scrollIntoViewIfNeeded();
-  await run(page, 'scalar');
-  await run(page, 'scalar');
-  await run(page, 'scalar');
-  const card = page.getByRole('article').nth(3);
-  const drawing = card.locator('.graph-stage');
-  await drawing.evaluate((element) => element.scrollIntoView({ block: 'center' }));
-  const scrolled = () =>
-    drawing.evaluate((element) => Math.round(element.getBoundingClientRect().top));
-  const image = () => drawing.screenshot();
-  const box = await drawing.boundingBox();
-  if (!box) throw new Error('no drawing');
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+app(
+  'a plain wheel zooms and leaves the page, a scroll from outside goes on',
+  async ({ page, app: _ }) => {
+    await page.setViewportSize({ width: 900, height: 500 });
+    await drawnOf(page, 'two');
+    await run(page, 'scalar');
+    await run(page, 'scalar');
+    await run(page, 'scalar');
+    const card = page.getByRole('article').nth(3);
+    const drawing = card.locator('.graph-stage');
+    await drawing.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    await expect(card.getByRole('img', { name: /^Graph of/ })).toBeVisible();
+    const scrolled = () =>
+      drawing.evaluate((element) => Math.round(element.getBoundingClientRect().top));
+    const image = () => drawing.screenshot();
+    const box = await drawing.boundingBox();
+    const heading = await card.getByRole('heading').boundingBox();
+    if (!box || !heading) throw new Error('no drawing');
+    const inside = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    const outside = { x: heading.x + 2, y: heading.y + 2 };
+    const session = await page.context().newCDPSession(page);
+    /** A wheel at a place and at a time of its own, in seconds. */
+    const wheel = (at: { x: number; y: number }, deltaY: number, timestamp: number, deltaX = 0) =>
+      session.send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel',
+        ...at,
+        deltaX,
+        deltaY,
+        timestamp,
+      });
+    let time = Date.now() / 1000;
+    const later = (by = 1) => {
+      time += by;
+      return time;
+    };
 
-  const [top, before] = [await scrolled(), await image()];
-  for (const key of ['Control', 'Meta']) {
-    const was = await image();
-    await page.keyboard.down(key);
-    await page.mouse.wheel(0, -60);
-    await page.keyboard.up(key);
-    await expect.poll(async () => (await image()).equals(was), key).toBe(false);
-    expect(await scrolled(), `${key} leaves the page`).toBe(top);
-  }
-  const zoomed = await image();
-  expect(zoomed.equals(before)).toBe(false);
-  await page.mouse.wheel(0, 40);
-  await expect.poll(scrolled).toBe(top - 40);
-  await page.mouse.wheel(0, -40);
-  await expect.poll(scrolled).toBe(top);
-  await expect.poll(async () => (await image()).equals(zoomed), 'the drawing is left').toBe(true);
-});
+    const top = await scrolled();
+    // In, out, and far past the limit: the page stays.
+    for (const turns of [[-60], [60], Array(30).fill(100)]) {
+      const was = await image();
+      for (const by of turns) await wheel(inside, by, later());
+      await expect.poll(async () => (await image()).equals(was)).toBe(false);
+      expect(await scrolled()).toBe(top);
+    }
+    await wheel(inside, 100, later());
+    const left = await image();
+    expect(await scrolled()).toBe(top);
+    await wheel(inside, 0, later(), 80);
+    expect((await image()).equals(left), 'sideways').toBe(true);
+
+    // A scroll that began outside goes on over the drawing, until the wheel has rested.
+    await wheel(outside, 10, later());
+    await expect.poll(scrolled).toBe(top - 10);
+    await wheel(inside, 10, later(0.1));
+    await expect.poll(scrolled).toBe(top - 20);
+    await wheel(inside, -10, later(0.1));
+    await expect.poll(scrolled).toBe(top - 10);
+    expect((await image()).equals(left), 'the drawing is left').toBe(true);
+    await wheel(inside, -60, later());
+    await expect.poll(async () => (await image()).equals(left)).toBe(false);
+    expect(await scrolled()).toBe(top - 10);
+
+    // With no drawing there, the page scrolls.
+    await card.getByRole('tab', { name: 'Table' }).click();
+    const before = await card.evaluate((element) =>
+      Math.round(element.getBoundingClientRect().top),
+    );
+    await wheel(outside, 20, later());
+    await expect
+      .poll(() => card.evaluate((element) => Math.round(element.getBoundingClientRect().top)))
+      .toBe(before - 20);
+  },
+);
 
 /** How many pixels about `at`, between these distances from it, are of the colour. */
 function about(shot: Shot, at: Point, from: number, to: number, colour: Colour, within: number) {
@@ -378,7 +419,10 @@ app('a change of theme draws again in its colours', async ({ page, browser, app:
     const canvas = await token(page, '--graph-canvas');
     const [full] = patches(shot, await token(page, '--graph-n1'));
     const grey = await token(page, '--graph-n0');
-    const hollow = patches(shot, grey, 20, 48).find((one) => is(shot, one, canvas, 8));
+    // A ring about an empty middle: a letter of the type has an empty middle too.
+    const hollow = patches(shot, grey, 20, 48).find(
+      (one) => is(shot, one, canvas, 8) && about(shot, one, 5, 10, grey, 10) > 4,
+    );
     if (!full || !hollow) return { full: !!full, hollow: !!hollow };
     const line = await token(page, '--graph-edge');
     const text = await token(page, '--text');
@@ -389,7 +433,7 @@ app('a change of theme draws again in its colours', async ({ page, browser, app:
       full: true,
       hollow: true,
       ring: about(shot, hollow, 5, 10, grey, 10) > 4,
-      edge: runs(shot, across(full, hollow, 0.5, 20), line) === 1,
+      edge: runs(shot, across(full, hollow, AT, 20), line) === 1,
       caption: about(shot, words, 0, 10, text, 40) > 4,
     };
   };
@@ -403,42 +447,37 @@ app('a change of theme draws again in its colours', async ({ page, browser, app:
   expect(await token(page, '--graph-n1')).toEqual(light);
 });
 
-app(
-  'Ctrl with the wheel zooms about the pointer, in and out',
-  async ({ page, browser, app: _ }) => {
-    await drawnOf(page, 'two');
-    await stage(page).scrollIntoViewIfNeeded();
-    const box = await stage(page).boundingBox();
-    if (!box) throw new Error('no drawing');
-    /** The two nodes, the one of the first label first. */
-    const nodes = async () => {
-      const shot = await screenshot(browser, page);
-      const [one] = patches(shot, await token(page, '--graph-n1'));
-      const [two] = patches(shot, await token(page, '--graph-n2'));
-      if (!one || !two) throw new Error('two nodes are not drawn');
-      return { one, two, apart: Math.hypot(two.x - one.x, two.y - one.y) };
-    };
-    const before = await nodes();
-    // Well off the middle: on a node.
-    await page.mouse.move(box.x + before.one.x, box.y + before.one.y);
-    const turn = async (by: number) => {
-      await page.keyboard.down('Control');
-      await page.mouse.wheel(0, by);
-      await page.keyboard.up('Control');
-    };
-    const stays = ({ one }: { one: Point }) =>
-      expect(Math.hypot(one.x - before.one.x, one.y - before.one.y)).toBeLessThan(4);
+app('the wheel zooms about the pointer, in and out', async ({ page, browser, app: _ }) => {
+  await drawnOf(page, 'two');
+  await stage(page).scrollIntoViewIfNeeded();
+  const box = await stage(page).boundingBox();
+  if (!box) throw new Error('no drawing');
+  /** The two nodes, the one of the first label first. */
+  const nodes = async () => {
+    const shot = await screenshot(browser, page);
+    const [one] = patches(shot, await token(page, '--graph-n1'));
+    const [two] = patches(shot, await token(page, '--graph-n2'));
+    if (!one || !two) throw new Error('two nodes are not drawn');
+    return { one, two, apart: Math.hypot(two.x - one.x, two.y - one.y) };
+  };
+  const before = await nodes();
+  // Well off the middle: on a node.
+  await page.mouse.move(box.x + before.one.x, box.y + before.one.y);
+  const turn = async (by: number) => {
+    await page.mouse.wheel(0, by);
+  };
+  const stays = ({ one }: { one: Point }) =>
+    expect(Math.hypot(one.x - before.one.x, one.y - before.one.y)).toBeLessThan(4);
 
-    await turn(60);
-    await expect.poll(async () => (await nodes()).apart / before.apart, 'out').toBeLessThan(0.85);
-    stays(await nodes());
-    await turn(-60);
-    await expect
-      .poll(async () => Math.abs((await nodes()).apart / before.apart - 1), 'and in again')
-      .toBeLessThan(0.03);
-    stays(await nodes());
-  },
-);
+  await turn(60);
+  await expect.poll(async () => (await nodes()).apart / before.apart, 'out').toBeLessThan(0.85);
+  stays(await nodes());
+  await turn(-60);
+  await expect
+    .poll(async () => Math.abs((await nodes()).apart / before.apart - 1), 'and in again')
+    .toBeLessThan(0.03);
+  stays(await nodes());
+});
 
 app('a drawing follows its box when a drawer narrows it', async ({ page, browser, app: _ }) => {
   await page.setViewportSize({ width: 1050, height: 800 });
@@ -471,7 +510,7 @@ app('relationships that run both ways are both drawn', async ({ page, browser, a
   const [a, b] = patches(shot, await token(page, '--graph-n1'));
   if (!a || !b) throw new Error('two nodes are not drawn');
   const line = await token(page, '--graph-edge');
-  expect(runs(shot, across(a, b, 0.5, 80), line), 'two lines').toBe(2);
+  expect(runs(shot, across(a, b, AT, 80), line), 'two lines').toBe(2);
 });
 
 app('the library is asked for only by a drawing', async ({ page, app: { server } }) => {

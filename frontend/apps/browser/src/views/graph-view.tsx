@@ -12,12 +12,22 @@ import {
   hasEntity,
   loadDrawing,
   loadLayout,
+  type Marked,
   type View,
 } from '@grax/graph-view';
-import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  type KeyboardEvent,
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { Table } from '../format/json.ts';
 import { bounded, pieces } from '../format/text.ts';
 import { subscribe } from '../state/theme.ts';
+import { GraphLegend, type LegendEntry } from './graph-legend.tsx';
 import { join, type Seat, type State } from './graph-live.ts';
 import '../styles/graph.css';
 
@@ -34,6 +44,38 @@ export const LOST =
 export const UNARRANGED = 'The drawing could not be arranged.';
 export const WAITING = 'Not drawn: only 3 drawings are kept at once.';
 export const STOPPED = 'Not drawn: a new run stopped the drawing.';
+export const PATHS_ONLY =
+  'This result has paths but none of their nodes. Return the nodes too, to see their labels and names.';
+
+/** How much one press zooms, and how much of the drawing it moves over. */
+const ZOOM = 1.5;
+const PAN = 0.2;
+
+/** The box of buttons on a drawing, each with its picture and the keys that do the same. */
+const CONTROLS: { name: string; keys: string[]; icon: string; act: (view: View) => void }[] = [
+  {
+    name: 'Zoom in',
+    keys: ['+', '='],
+    icon: 'M8 3.5v9M3.5 8h9',
+    act: (view) => view.zoom(1 / ZOOM),
+  },
+  { name: 'Zoom out', keys: ['-'], icon: 'M3.5 8h9', act: (view) => view.zoom(ZOOM) },
+  {
+    name: 'Fit to view',
+    keys: ['0'],
+    icon: 'M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3',
+    act: (view) => view.fit(),
+  },
+];
+
+/** What a key does on the focused drawing: the buttons' keys, and the arrows move it. */
+const KEYS = new Map<string, (view: View) => void>([
+  ...CONTROLS.flatMap(({ keys, act }) => keys.map((key) => [key, act] as const)),
+  ['ArrowLeft', (view) => view.pan(-PAN, 0)],
+  ['ArrowRight', (view) => view.pan(PAN, 0)],
+  ['ArrowUp', (view) => view.pan(0, -PAN)],
+  ['ArrowDown', (view) => view.pan(0, PAN)],
+]);
 
 /** How long the model of a very large result is built before the page has its turn. */
 const SLICE = 50;
@@ -49,20 +91,61 @@ export function drawnText(text: string): string {
   return `${bounded(escaped, CAPTION - 1).shown}…`;
 }
 
-export const caption: Caption = ({ id, props }) => {
-  const name = props.get('name');
-  return drawnText(typeof name === 'string' && name.trim() !== '' ? name : id);
+/** A node's name, else its id; a relationship's type. */
+export const caption: Caption = (entity) => {
+  if (entity.type === 'edge') return drawnText(entity.relationshipType);
+  const name = entity.props.get('name');
+  return drawnText(typeof name === 'string' && name.trim() !== '' ? name : entity.id);
 };
 
+/** The first two letters of a label, else its first and a number: no two labels share one. */
+function signOf(label: string, taken: Set<string>): string {
+  const [first = '', second = ''] = label;
+  let sign = drawnText(first + second);
+  for (let at = 2; taken.has(sign); at++) sign = `${drawnText(first)}${at}`;
+  taken.add(sign);
+  return sign;
+}
+
+/** By a node's first label, in the order the labels first appear, as the colours are given. */
+export function legendOf({ nodes }: Pick<Drawn, 'nodes'>) {
+  const entries = new Map<string | undefined, LegendEntry>();
+  const taken = new Set<string>();
+  let coloured = 0;
+  let idOnly = 0;
+  for (const { entity } of nodes) {
+    if (entity?.type !== 'node') {
+      idOnly++;
+      continue;
+    }
+    const label = entity.labels[0];
+    let entry = entries.get(label);
+    if (!entry) {
+      const has = label !== undefined;
+      const sign = has ? signOf(label, taken) : '';
+      const slot = has && coloured < COLOURS ? ++coloured : 0;
+      entry = { label, sign, slot, count: 0 };
+      entries.set(label, entry);
+    }
+    entry.count++;
+  }
+  return { entries: [...entries.values()], idOnly };
+}
+
 /** A placeholder's caption, a node's or an edge's, is its id: the database's text like any other. */
-function captioned(graph: Graph): Drawn {
+function captioned(graph: Graph): Marked {
   const drawn = drawnGraph(graph, caption);
   const escaped = <T extends { id: string; entity: unknown; caption: string }>(each: T): T =>
     each.entity ? each : { ...each, caption: drawnText(each.id) };
-  return { ...drawn, nodes: drawn.nodes.map(escaped), edges: drawn.edges.map(escaped) };
+  const marks = new Map(legendOf(drawn).entries.map((entry) => [entry.label, entry]));
+  const marked = (node: Drawn['nodes'][number]) => {
+    const mark = node.entity?.type === 'node' ? marks.get(node.entity.labels[0]) : undefined;
+    return { ...escaped(node), sign: mark?.sign ?? '', slot: mark?.slot ?? 0 };
+  };
+  return { ...drawn, nodes: drawn.nodes.map(marked), edges: drawn.edges.map(escaped) };
 }
 
-export const graphOf = ({ rows }: Table, count: number): Drawn =>
+export const graphOf = ({ rows }: Table, count: number): Marked =>
   captioned(buildGraph(rows, count));
 
 /**
@@ -74,7 +157,7 @@ export async function graphInSlices(
   count: number,
   stopped: AbortSignal,
   now = () => performance.now(),
-): Promise<Drawn | undefined> {
+): Promise<Marked | undefined> {
   let began = now();
   const steps = graphSteps(rows, count, () => now() - began >= SLICE);
   while (!stopped.aborted) {
@@ -107,12 +190,28 @@ export function colours(token: (name: string) => string): Colours {
 const counted = (count: number, one: string) =>
   `${count.toLocaleString('en-US')} ${count === 1 ? one : `${one}s`}`;
 
+/** Drawn against all, where anything is left out. */
+export function countsNote(drawn: Drawn): string | undefined {
+  const { nodes, edges, leftOutNodes, leftOutEdges } = drawn;
+  if (leftOutNodes === 0 && leftOutEdges === 0) return;
+  const of = (shown: number, out: number, one: string) =>
+    `${shown.toLocaleString('en-US')} of ${counted(shown + out, one)}`;
+  return `Drawn: ${of(nodes.length, leftOutNodes, 'node')} and ${of(edges.length, leftOutEdges, 'relationship')}. The Table view holds all of them.`;
+}
+
+/** Why some nodes are bare: only where there are such nodes. */
+export function idOnlyNote(count: number): string | undefined {
+  if (count === 0) return;
+  const [are, them] = count === 1 ? ['node is', 'it'] : ['nodes are', 'them'];
+  return `${count.toLocaleString('en-US')} ${are} drawn by id only, because the statement does not return ${them}.`;
+}
+
 export const named = ({ nodes, edges }: Drawn) =>
   `Graph of ${counted(nodes.length, 'node')} and ${counted(edges.length, 'relationship')}. The Table view holds the same information.`;
 
 /** Each is looked for or made once for a finished result, and lasts as long as its table. */
 const found = new WeakMap<Table, boolean>();
-const graphs = new WeakMap<Table, Drawn>();
+const graphs = new WeakMap<Table, Marked>();
 const arrangements = new WeakMap<Table, Arrangement>();
 const cameras = new WeakMap<Table, CameraState>();
 /** Of each drawing that is being prepared or arranged, what stops that. */
@@ -185,6 +284,11 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
   const [broken, setBroken] = useState<string>();
   const [arranging, setArranging] = useState(false);
   const [unarranged, setUnarranged] = useState(false);
+  /** Kept while the drawing is let go, so that what is said of it stays. */
+  const [drawn, setDrawn] = useState(() => graphs.get(table));
+  const legend = useMemo(() => drawn && legendOf(drawn), [drawn]);
+  /** The drawing there is now, for the buttons and keys. */
+  const shown = useRef<View>(undefined);
 
   useEffect(() => {
     const section = box.current;
@@ -211,6 +315,7 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
         if (view) {
           cameras.set(table, view.camera());
           view.kill();
+          shown.current = undefined;
         }
         setName(undefined);
         setArranging(false);
@@ -230,6 +335,7 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
         const container = stage.current;
         if (!drawn || stopped.signal.aborted || !container) return;
         graphs.set(table, drawn);
+        setDrawn(drawn);
         const arrangement = arrangements.get(table) ?? {
           positions: new Map(),
           iterations: 0,
@@ -243,6 +349,10 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
             colours: colours(token),
             canvas: token('--graph-canvas'),
             text: token('--text'),
+            muted: token('--text-2'),
+            control: token('--control'),
+            font: token('--font'),
+            ink: (slot: number) => token(`--graph-i${slot}`),
           };
         };
         view = draw(
@@ -253,14 +363,31 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
           () => mine.lost(),
           cameras.get(table),
         );
+        shown.current = view;
         unsubscribe = subscribe(view.repaint);
         setName(named(drawn));
         setUnarranged(false);
-        halt = startLayout(view.drawing, arrangement, (ok) => {
-          running.delete(onRun);
-          setArranging(false);
-          setUnarranged(!ok);
-        });
+        // What the chips, the note's box and the zoom box take of each side, with half a circle
+        // and, below, a name.
+        const note = countsNote(drawn) || drawn.nodes.some((node) => !node.entity);
+        const insets = { top: 60, right: 76, bottom: note ? 84 : 48, left: 52 };
+        const settled = view;
+        if (arrangement.settled) settled.frame(insets);
+        halt = startLayout(
+          view.drawing,
+          arrangement,
+          (ok) => {
+            running.delete(onRun);
+            setArranging(false);
+            setUnarranged(!ok);
+            if (ok) settled.frame(insets);
+          },
+          undefined,
+          {
+            width: container.clientWidth - insets.left - insets.right,
+            height: container.clientHeight - insets.top - insets.bottom,
+          },
+        );
         if (halt) setArranging(true);
         else running.delete(onRun);
       };
@@ -285,6 +412,17 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
     };
   }, [table, count]);
 
+  const press = (event: KeyboardEvent) => {
+    // With these held a key is the page's or the browser's.
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const act = KEYS.get(event.key);
+    if (!act || !shown.current) return;
+    event.preventDefault();
+    act(shown.current);
+  };
+  const note = drawn && countsNote(drawn);
+  // Not where the hint already says that there are no nodes.
+  const byId = drawn && !drawn.pathsOnly ? idOnlyNote(legend?.idOnly ?? 0) : undefined;
   const says = !name
     ? 'Preparing the drawing.'
     : arranging
@@ -296,15 +434,49 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
         <p className="graph-broken">{broken}</p>
       ) : (
         <>
-          <div
-            ref={stage}
-            className="graph-stage"
-            {...(name && { role: 'img', 'aria-label': name })}
-          />
-          {state === 'live' && says && <p className="graph-says">{says}</p>}
-          {state !== 'live' && state !== 'off' && (
-            <Rest id={id} state={state} box={box} onDraw={() => seat.current?.press()} />
-          )}
+          {drawn?.pathsOnly && <p className="graph-hint">{PATHS_ONLY}</p>}
+          <div className="graph-frame">
+            {/* biome-ignore lint/a11y/noStaticElementInteractions: it is an image, with keys, once drawn. */}
+            <div
+              ref={stage}
+              className="graph-stage"
+              onKeyDown={press}
+              {...(name && {
+                role: 'img',
+                'aria-label': name,
+                'aria-keyshortcuts': [...KEYS.keys()].join(' '),
+                tabIndex: 0,
+              })}
+            />
+            {legend && <GraphLegend id={id} {...legend} />}
+            {state === 'live' && says && <p className="graph-says">{says}</p>}
+            {state !== 'live' && state !== 'off' && (
+              <Rest id={id} state={state} box={box} onDraw={() => seat.current?.press()} />
+            )}
+            {(note || byId) && (
+              <div className="graph-note">
+                {note && <p>{note}</p>}
+                {byId && <p>{byId}</p>}
+              </div>
+            )}
+            {/* There while the drawing is not, so that nothing comes and goes. */}
+            <div className="graph-zoom">
+              {CONTROLS.map(({ name: does, keys, icon, act }) => (
+                <button
+                  key={does}
+                  type="button"
+                  aria-label={`${does}: result ${id}`}
+                  title={`${does} (${keys[0]} on the drawing)`}
+                  aria-disabled={!name}
+                  onClick={() => shown.current && act(shown.current)}
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d={icon} />
+                  </svg>
+                </button>
+              ))}
+            </div>
+          </div>
         </>
       )}
     </section>

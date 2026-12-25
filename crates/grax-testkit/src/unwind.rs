@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn coverage_inventory_reaches_every_axis_variant() {
         let cases = UnwindCase::coverage_cases();
-        assert_eq!(cases.len(), 3_168);
+        assert_eq!(cases.len(), 3_648);
         assert_eq!(cases.iter().collect::<BTreeSet<_>>().len(), cases.len());
         assert!(cases.iter().all(UnwindCase::is_legal));
         let mut expected = BTreeSet::new();

@@ -14,9 +14,16 @@ tree=${1:?usage: tag-copy.sh TREE|--main-hash}
 shared=(graxbench/src/bin/paired-driver.rs
     graxbench/src/paired/chain.rs
     graxbench/src/paired/chain_input.rs
-    graxbench/src/paired/{mod,disk,drive,engine_log,gate,identity,latency,lookup,memory,mix,observe,record,settings}.rs
+    graxbench/src/paired/{mod,disk,drive,engine_log,engine_records,gate,identity,latency,lookup,memory,mix,observe,parity,quiesce,record,settings}.rs
+    graxbench/src/paired/second/{mod,expected,interval}.rs
     graxbench/src/paired/space.rs
-    graxbench/src/paired/second/{mod,expected,interval}.rs)
+    graxbench/src/paired/fixture.rs
+    graxbench/src/paired/fixture_store.rs
+    graxbench/src/paired/reads.rs
+    graxbench/src/paired/memory_series.rs
+    graxbench/src/paired/read_phase.rs
+    graxbench/src/paired/prepared.rs
+    graxbench/src/paired/fixture_run.rs)
 
 if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi
 driver_source() {
@@ -46,5 +53,7 @@ cp "$arms/survivor_arm.rs" "$tree/bench/paired-arms/survivor_arm.rs"
 change=$arms/survivor_tag.patch
 patch -d "$tree" -p1 -R -f -s --dry-run <"$change" >/dev/null 2>&1 || patch -d "$tree" -p1 -f -s <"$change"
 echo "tag-patch $("${hash[@]}" <"$change" | cut -d' ' -f1)"
+cp "$arms/series_arm_tag.rs" "$tree/bench/paired-arms/series_arm.rs"
+cp "$arms/prepared_arm_tag.rs" "$tree/bench/paired-arms/prepared_arm.rs"
 
 driver_source "$tree/bench"

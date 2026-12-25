@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# parity.sh WORK REDB_READBACK_TREE
+# parity.sh locks ROOT_LOCK OTHER_LOCK
+#
+# Runs the generated workload on this tree's build and on a copy of the redb-final tree, on tiny
+# inputs in check mode, and holds both stores to the rows the input must leave. No figure is taken.
+# WORK is a new folder for the tag copy, the stores, their dumps and the records. The two builds go
+# into PARITY_TARGETS, or into WORK. REDB_READBACK_TREE is a checkout of the local branch
+# redb-final-measure at the commit named below, which holds bench/redb-readback; no other branch or
+# remote has that program, so this script needs the local branch. It also needs the tag redb-final.
+# `locks` only compares two lock files.
+set -euo pipefail
+
+usage="usage: parity.sh WORK REDB_READBACK_TREE"
+# The one commit of redb-final-measure whose program's rows this comparison is written for.
+redb_readback_commit=fe3a63f8bf1ce04959c0116db1780f678b35e020
+
+# Every package two lock files both hold must be at a version the first one holds.
+locks_agree() {
+    # The observer's own hasher asks for this one; the root builds a later line of it.
+    awk -v allowed="cpufeatures 0.2.17" '
+        FNR == 1 { file++; name = "" }
+        $1 == "[[package]]" { name = "" }
+        $1 == "name" { name = $3; gsub(/"/, "", name) }
+        $1 == "version" && name != "" {
+            version = $3
+            gsub(/"/, "", version)
+            if (file == 1) { held[name] = 1; root[name " " version] = 1 }
+            else if (held[name]) {
+                shared++
+                if (!root[name " " version] && name " " version != allowed) {
+                    print "parity.sh: the root lock holds no " name " " version
+                    differs = 1
+                }
+            }
+            name = ""
+        }
+        END {
+            if (!shared) print "parity.sh: the two locks share no package"
+            exit differs || !shared
+        }' "$1" "$2"
+}
+
+if [[ ${1:-} == locks ]]; then
+    locks_agree "${2:?$usage}" "${3:?$usage}"
+    exit
+fi
+
+arms=$(cd "$(dirname "$0")" && pwd)
+bench=$(dirname "$arms")
+root=$(dirname "$bench")
+redb_tree=${2:?$usage}
+if [[ ! -d $redb_tree/bench/redb-readback ]]; then
+    echo "parity.sh: no tree with bench/redb-readback at $redb_tree" >&2
+    exit 1
+fi
+redb_tree=$(cd "$redb_tree" && pwd)
+mkdir "${1:?$usage}"
+work=$(cd "$1" && pwd)
+targets=${PARITY_TARGETS:-$work/targets}
+
+CARGO_TARGET_DIR=$targets/rocksdb-readback "$bench/readback-rocks/test.sh"
+locks_agree "$root/Cargo.lock" "$bench/readback-rocks/Cargo.lock"
+
+redb_commit=$(git -C "$redb_tree" rev-parse HEAD)
+if [[ $redb_commit != "$redb_readback_commit" ]]; then
+    echo "parity.sh: the redb read-back tree is at $redb_commit, not $redb_readback_commit" >&2
+    exit 1
+fi
+redb_changes=$(git -C "$redb_tree" status --porcelain -- bench/redb-readback)
+if [[ -n $redb_changes ]]; then
+    echo "parity.sh: the redb read-back program has uncommitted changes" >&2
+    exit 1
+fi
+echo "redb-read-back $redb_commit"
+
+trap 'git -C "$root" worktree remove --force "$work/tag-tree" 2>/dev/null || true' EXIT
+tag_source=$("$arms/tag-copy.sh" "$work/tag-tree" | tail -n 1)
+main_source=$("$arms/tag-copy.sh" --main-hash)
+if [[ $tag_source != "$main_source" ]]; then
+    echo "parity.sh: the two builds are not of one driver source" >&2
+    exit 1
+fi
+echo "$main_source"
+
+build() { # target folder, manifest, arguments
+    local target=$1 manifest=$2
+    shift 2
+    CARGO_TARGET_DIR=$targets/$target cargo build -q --locked --manifest-path "$manifest" "$@"
+}
+build main "$root/Cargo.toml" -p graxbench --bin paired-driver
+build tag "$work/tag-tree/Cargo.toml" -p graxbench --bin paired-driver
+build rocksdb-readback "$bench/readback-rocks/Cargo.toml"
+build redb-readback "$redb_tree/bench/redb-readback/Cargo.toml"
+
+driver() { # arm, arguments
+    local folder=main
+    [[ $1 == redb ]] && folder=tag
+    shift
+    "$targets/$folder/debug/paired-driver" "$@"
+}
+
+old_logs() { # store
+    find "$1" -maxdepth 1 -name 'LOG.old.*' | wc -l | tr -d ' '
+}
+
+# Run after a store was closed and opened again, and before anything else opens it: the store must
+# keep the old logs those opens leave, and the last open must have had nothing to replay.
+reopened_clean() { # arm, store, old logs
+    # redb keeps no log.
+    [[ $1 == redb ]] || driver "$1" reopened-clean "$2" "$3"
+}
+
+read_back() { # arm, store, output
+    local program=rocks-readback
+    [[ $1 == redb ]] && program=redb-readback
+    "$targets/$1-readback/debug/$program" "$2" "$3"
+}
+
+arm_run() { # arm
+    local arm=$1 store=$cell/$1-store before
+    cat >"$cell/run-$arm.json" <<END
+{$run,
+ "supplied":{"record":"$cell/$arm-record","engine_log":"$cell/$arm-run-log"}}
+END
+    driver "$arm" load "$store" "$cell/run-$arm.json"
+    # Dumps are of a copy, so that the run's base is not opened by anything but the driver. redb's
+    # is taken before the driver opens the store again: its read-back program refuses a store that
+    # was not closed, and an open by the driver would repair one unseen.
+    [[ $arm != redb ]] || cp -R "$store" "$cell/$arm-base-store"
+    before=$(old_logs "$store")
+    driver "$arm" verify "$store" "$cell/run-$arm.json" "$cell/$arm-expected.json"
+    reopened_clean "$arm" "$store" $((before + 1))
+    [[ $arm == redb ]] || cp -R "$store" "$cell/$arm-base-store"
+    read_back "$arm" "$cell/$arm-base-store" "$cell/$arm-base"
+    # The run ends with the store closed and opened again, two opens in all. On RocksDB a close
+    # that fails ends the script. redb closes by a drop, whose result nothing checks, and the
+    # driver has opened the store again before the dump: that close is not checked here.
+    before=$(old_logs "$store")
+    echo continue |
+        driver "$arm" check "$store" "$cell/run-$arm.json" "$cell/$arm-expected.json" >"$cell/$arm-out"
+    reopened_clean "$arm" "$store" $((before + 2))
+    # The dump opens the store, which begins a new log.
+    [[ $arm == redb ]] || cp "$store/LOG" "$cell/$arm-reopen-log"
+    read_back "$arm" "$store" "$cell/$arm-end"
+}
+
+apply() { # write path, edges per commit, end
+    echo "{\"kind\":\"apply\",\"write_path\":\"$1\",\"edges_per_commit\":$2,\"end\":$3}"
+}
+
+for profile in tuning holdout; do
+    for payload in one_property three_property; do
+        cell=$work/$profile-$payload
+        mkdir "$cell"
+        # Long enough for both ways of writing, and for several nodes and types.
+        edges=400
+        [[ $profile == holdout ]] && edges=600
+        phases="$(apply ordinary 7 $((edges * 2 / 3))),$(apply ingest 30 $edges),{\"kind\":\"maintain\"}"
+        run="\"scope\":\"parity\",\"repetition\":0,\"session\":\"parity\",
+ \"binary_sha256\":\"$(printf '0%.0s' {1..64})\",
+ \"cell\":{\"name\":\"$profile-$payload\",\"warm\":false,\"disk_waits\":true,
+  \"settings\":{\"store_cache_bytes\":16777216,\"total_ceiling_bytes\":1073741824,
+   \"write_buffer_percent\":25,\"log_flush_trigger_bytes\":536870912},
+  \"input\":{\"profile\":\"$profile\",\"payload\":\"$payload\",\"edges\":$edges,
+   \"nodes_per_commit\":10,\"edges_per_commit\":20,\"loaded\":$((edges / 3))},
+  \"phases\":[$phases]}"
+        echo "== $profile $payload"
+        printf '{%s,\n "supplied":{}}\n' "$run" >"$cell/run.json"
+        for arm in redb rocksdb; do
+            driver "$arm" expect "$cell/run.json" >"$cell/$arm-expected.json"
+        done
+        if ! cmp "$cell/redb-expected.json" "$cell/rocksdb-expected.json"; then
+            echo "parity.sh: the two builds expect different things of one input" >&2
+            exit 1
+        fi
+        arm_run redb
+        arm_run rocksdb
+        driver rocksdb parity "$cell/run.json" \
+            "$cell/redb-base" "$cell/rocksdb-base" "$cell/redb-end" "$cell/rocksdb-end" \
+            "$cell/redb-record" "$cell/rocksdb-record"
+    done
+done
+echo "parity passed"

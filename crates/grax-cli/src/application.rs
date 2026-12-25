@@ -1295,7 +1295,7 @@ pub(crate) enum RecoverableFailure {
     /// A write was saved and its result could not be shown: exit code 3, so that a script does not
     /// read it as a write to repeat. Outranks `Occurred` for that reason.
     CommittedNotShown,
-    /// A classified mutation whose actual application state cannot be determined (AC6). Fed via
+    /// A classified mutation whose actual application state cannot be determined. Fed via
     /// `recoverable_failure_for`, which says which failures these are. Outranks `Occurred`: an
     /// uncertain outcome is a strictly worse signal to lose than a known, definitive failure.
     OutcomeUnknown,

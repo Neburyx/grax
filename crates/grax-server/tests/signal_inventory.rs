@@ -233,7 +233,6 @@ const NEEDS: &[(&str, &[&str])] = &[
             "store_readiness_reason{reason=\"storage_failed\"}",
             "store_readiness_reason{reason=\"write_unavailable\"}",
             "store_readiness_reason{reason=\"scheduler_stopped\"}",
-            "store_readiness_reason{reason=\"writer_stopped\"}",
             "health:storage_health.state",
         ],
     ),
@@ -295,6 +294,11 @@ const NEEDS: &[(&str, &[&str])] = &[
             "health:reserved_bytes",
             "gap:read_reservation_bytes",
             "gap:native_memory_beyond_table_readers",
+            // What stands in for the exact peak of the engine's classes.
+            "store_memory_sampled_high_water_bytes{class=\"shared_cache\"}",
+            "store_memory_sampled_high_water_bytes{class=\"write_buffers\"}",
+            "store_memory_sampled_high_water_bytes{class=\"pinned_cache_pressure\"}",
+            "store_memory_sampled_high_water_bytes{class=\"native_overhead\"}",
             "gap:exact_engine_memory_peak",
         ],
     ),
@@ -333,7 +337,16 @@ const NEEDS: &[(&str, &[&str])] = &[
             "store_operator_in_progress{operation=\"backup\"}",
             "store_operator_started_total{operation=\"compaction\"}",
             "store_operator_started_total{operation=\"backup\"}",
-            "family:store_operator_requests_total",
+            "store_operator_requests_total{operation=\"compaction\",outcome=\"succeeded\"}",
+            "store_operator_requests_total{operation=\"compaction\",outcome=\"busy\"}",
+            "store_operator_requests_total{operation=\"compaction\",outcome=\"cancelled\"}",
+            "store_operator_requests_total{operation=\"compaction\",outcome=\"failed\"}",
+            "store_operator_requests_total{operation=\"compaction\",outcome=\"refused\"}",
+            "store_operator_requests_total{operation=\"backup\",outcome=\"succeeded\"}",
+            "store_operator_requests_total{operation=\"backup\",outcome=\"busy\"}",
+            "store_operator_requests_total{operation=\"backup\",outcome=\"cancelled\"}",
+            "store_operator_requests_total{operation=\"backup\",outcome=\"failed\"}",
+            "store_operator_requests_total{operation=\"backup\",outcome=\"refused\"}",
             "family:store_operator_last_duration_seconds",
         ],
     ),
@@ -345,6 +358,7 @@ const CLOSED: &[&str] = &[
     "store_memory_pressure",
     "store_memory_pressure_raised",
     "store_observed_storage_health",
+    "store_operator_requests_total",
     "store_readiness",
     "store_readiness_reason",
     "store_scheduler_state",
@@ -352,12 +366,30 @@ const CLOSED: &[&str] = &[
     "store_write_stalls_total",
 ];
 
+/// Series of the closed families which are reserved: the server writes them and nothing raises
+/// them yet, so they carry no need.
+const RESERVED: &[&str] = &["store_readiness_reason{reason=\"writer_stopped\"}"];
+
+/// The series a scrape of this test's service may list as having no value, each with the only
+/// reason accepted: it created its database, so no open was reported.
+const NO_VALUE: &[(&str, &str)] = &[
+    ("store_recovery_open_seconds", "not_sampled"),
+    ("store_recovery_log_bytes_before_open", "not_sampled"),
+    // No resident size is read off Linux.
+    #[cfg(not(target_os = "linux"))]
+    ("store_process_resident_bytes", "unsupported_platform"),
+    #[cfg(not(target_os = "linux"))]
+    ("store_process_resident_peak_bytes", "unsupported_platform"),
+    #[cfg(not(target_os = "linux"))]
+    ("store_resident_over_memory_ceiling", "unsupported_platform"),
+];
+
 /// What the server really shows.
 #[derive(Clone)]
 struct Surface {
     /// `name type`.
     metrics: BTreeSet<String>,
-    /// Each series with a value, or listed as having none.
+    /// Each series with a value, and those of [`NO_VALUE`].
     series: BTreeSet<String>,
     health: BTreeSet<String>,
     log_fields: BTreeSet<String>,
@@ -380,17 +412,14 @@ fn series(exposition: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for line in exposition.lines().filter(|line| !line.starts_with('#')) {
         let (series, _) = line.rsplit_once(' ').expect("a sample");
-        if series.starts_with("store_metric_unavailable") {
-            let metric = label(line, "metric").expect("a metric");
-            match label(line, "series").expect("a series") {
-                "" => out.insert(metric.to_owned()),
-                labels => {
-                    let (name, value) = labels.split_once('=').expect("a label");
-                    out.insert(format!("{metric}{{{name}=\"{value}\"}}"))
-                }
-            };
-        } else {
+        if !series.starts_with("store_metric_unavailable") {
             out.insert(series.to_owned());
+            continue;
+        }
+        let metric = label(line, "metric").expect("a metric");
+        let reason = label(line, "reason").expect("a reason");
+        if NO_VALUE.contains(&(metric, reason)) {
+            out.insert(metric.to_owned());
         }
     }
     out
@@ -499,7 +528,7 @@ async fn get(service: &std::sync::Arc<ExecutionService>, path: &str) -> String {
     String::from_utf8(to_bytes(body, usize::MAX).await.unwrap().to_vec()).unwrap()
 }
 
-/// A scrape, once the scheduler has been read, and a `/health` answer of a started service.
+/// A scrape, once the sampled groups and the scheduler have been read, and a `/health` answer of a started service.
 async fn answers() -> (String, Value) {
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("signal-inventory").unwrap(),
@@ -509,7 +538,11 @@ async fn answers() -> (String, Value) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let exposition = loop {
         let text = get(&service, "/metrics").await;
-        if text.contains("\nstore_scheduler_state{")
+        let sampled = ["engine", "files", "process"].iter().all(|group| {
+            text.contains(&format!("\nstore_sample_age_seconds{{group=\"{group}\"}} "))
+        });
+        if sampled
+            && text.contains("\nstore_scheduler_state{")
             && text.contains("\nstore_scheduler_segments_started_total ")
         {
             break text;
@@ -522,9 +555,9 @@ async fn answers() -> (String, Value) {
     (exposition, health)
 }
 
-/// The surface, read once for the tests of this file.
-fn surface() -> &'static (Surface, Value) {
-    static SURFACE: OnceLock<(Surface, Value)> = OnceLock::new();
+/// The surface, the scrape and the health answer, read once for the tests of this file.
+fn surface() -> &'static (Surface, String, Value) {
+    static SURFACE: OnceLock<(Surface, String, Value)> = OnceLock::new();
     SURFACE.get_or_init(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -539,7 +572,7 @@ fn surface() -> &'static (Surface, Value) {
             log_fields: log_fields(),
             gaps: gaps(&exposition),
         };
-        (surface, health)
+        (surface, exposition, health)
     })
 }
 
@@ -609,6 +642,7 @@ fn findings(real: &Surface) -> Vec<String> {
         }
     }
     out.extend(differences("gap", &gaps, &real.gaps));
+    named.extend(RESERVED.iter().map(|series| (*series).to_owned()));
 
     let closed = |all: &BTreeSet<String>| {
         all.iter()
@@ -635,7 +669,7 @@ fn what_the_server_shows_is_what_is_recorded() {
 /// The members of the JSON answer are those of the protobuf one, with the matching JSON types.
 #[test]
 fn the_http_health_answer_has_the_recorded_members() {
-    let health = &surface().1;
+    let health = &surface().2;
     let mut wanted = BTreeSet::new();
     for row in HEALTH {
         let (path, kind) = row.split_once(' ').unwrap();
@@ -729,6 +763,21 @@ fn a_planted_change_is_reported() {
     assert_eq!(
         findings(&planted),
         ["series: store_readiness_reason{reason=\"new\"} is there and not recorded"]
+    );
+
+    // A series which the scrape only lists as having no value.
+    let mut planted = real.clone();
+    let exposition = &surface().1;
+    let valued = exposition
+        .lines()
+        .filter(|line| !line.starts_with("store_wal_bytes "));
+    let lost = "store_metric_unavailable{metric=\"store_wal_bytes\",series=\"\",\
+                reason=\"read_failed\"} 1";
+    let text = valued.chain([lost]).collect::<Vec<_>>().join("\n");
+    planted.series = series(&text);
+    assert_eq!(
+        findings(&planted),
+        ["log growth and disk headroom: nothing carries it as store_wal_bytes"]
     );
 
     let mut planted = real.clone();

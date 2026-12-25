@@ -426,6 +426,7 @@ fn the_sources_hold_the_operator_names() {
         ("metric names", "store_operator_last_duration_seconds"),
         ("metric names", "store_operator_in_progress"),
         ("live answers", "cap.v2.wire_format"),
+        ("live answers", "cap.a4.capability_matrix"),
     ] {
         let names = SOURCES
             .iter()

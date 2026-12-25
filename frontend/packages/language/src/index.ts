@@ -1,4 +1,4 @@
-export { complete } from './complete.ts';
+export { complete, writable } from './complete.ts';
 export { completion } from './completion.ts';
 export { CONTROLS, controls, highlight } from './highlight.ts';
 export { theme } from './theme.ts';

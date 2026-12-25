@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { complete, type Names } from '../src/complete.ts';
+import { complete, type Names, writable } from '../src/complete.ts';
 import { LIMIT, tokens } from '../src/tokens.ts';
 
 // The tokenizer as it is, its calls counted.
@@ -164,6 +164,12 @@ describe('completion', () => {
     expect(ask(marked, { ...NAMES, [kind]: all })?.options).toEqual(written);
     expect(ask(marked, { ...NAMES, [kind]: unwritable })).toBeNull();
     expect(ask(marked, { ...NAMES, [kind]: [] })).toBeNull();
+  });
+
+  it('says which names can be written', () => {
+    expect(all.filter(writable)).toEqual(written);
+    // A keyword in any case.
+    expect(['return', 'Return', 'RETURN', 'Returns'].filter(writable)).toEqual(['Returns']);
   });
 
   /** A statement of `length` units that ends in `tail`. */

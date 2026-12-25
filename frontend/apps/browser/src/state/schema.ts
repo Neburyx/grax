@@ -10,6 +10,9 @@ import type { Controller } from './controller.ts';
 export type Read =
   { readonly state: 'unread' | 'failed' } | ({ readonly state: 'read' } & Readonly<Schema>);
 
+/** How a read ended, for who asked for it; `none` is one that has nothing to say. */
+export type Outcome = 'changed' | 'same' | 'failed' | 'none';
+
 const UNREAD: Read = Object.freeze({ state: 'unread' });
 const FAILED: Read = Object.freeze({ state: 'failed' });
 /**
@@ -29,6 +32,7 @@ function tell(): void {
 }
 
 function publish(next: Read): void {
+  if (next === current) return;
   current = next;
   tell();
 }
@@ -47,18 +51,37 @@ export function subscribe(listener: () => void): () => void {
   };
 }
 
+const sameList = (one: readonly string[], other: readonly string[]) =>
+  one.length === other.length && one.every((name, at) => name === other[at]);
+
+/** Whether this is what there is already. */
+const isCurrent = (schema: Schema) =>
+  current.state === 'read' &&
+  sameList(current.labels, schema.labels) &&
+  sameList(current.relationshipTypes, schema.relationshipTypes) &&
+  sameList(current.propertyKeys, schema.propertyKeys);
+
 /** Asks for it again. What there is stays until the answer is there. */
-export function reload(): void {
-  if (isStale()) return;
+export function reload(): Promise<Outcome> {
+  if (isStale()) return Promise.resolve('none');
   asked?.abort();
   const mine = new AbortController();
   asked = mine;
-  void readSchema(mine.signal).then((result) => {
+  return readSchema(mine.signal).then((result) => {
     // Given up for a newer one, whose answer is the one that counts.
-    if (mine.signal.aborted) return;
-    if (result.kind === 'read') publish({ state: 'read', ...result.schema });
-    else if (result.kind === 'version-mismatch') runs?.outdate();
-    else publish(FAILED);
+    if (mine.signal.aborted) return 'none';
+    if (result.kind === 'version-mismatch') {
+      runs?.outdate();
+      return 'none';
+    }
+    if (result.kind !== 'read') {
+      publish(FAILED);
+      return 'failed';
+    }
+    // The same object stays, so that nothing is drawn or told again.
+    if (isCurrent(result.schema)) return 'same';
+    publish({ state: 'read', ...result.schema });
+    return 'changed';
   });
 }
 

@@ -170,6 +170,51 @@ test('draws a hostile name as text, and a long one cut but written whole', async
   await expect.poll(() => lines(page)).toBe(long);
 });
 
+test('draws a reserved word as a name that cannot be written', async ({ page, app: _ }) => {
+  await shown(page, document({ labels: ['RETURN', 'null', 'Person'] }));
+  const no = 'cannot be written in a statement';
+  await expect(list(page, 'Labels').getByRole('listitem')).toHaveText([
+    `RETURN ${no}`,
+    `null ${no}`,
+    'Person',
+  ]);
+  await expect(named(page, 'Labels')).toHaveText(['Person']);
+});
+
+test('says of a Refresh that finds nothing new, or that fails again', async ({ page, app: _ }) => {
+  // What each read from now on is answered with, `undefined` being a refusal.
+  let body: string | undefined = document({ labels: ['Refreshed'] });
+  await page.route('**/schema', (route) =>
+    route.fulfill({
+      status: body === undefined ? 503 : 200,
+      contentType: 'application/json',
+      body: body ?? '{}',
+    }),
+  );
+  const state = drawer(page).locator('.schema-state');
+  const same = 'Nothing new since the last read.';
+  await opener(page).click();
+  // The first press finds other names than the page's own read did.
+  await refresh(page).click();
+  await expect(named(page, 'Labels')).toHaveText(['Refreshed']);
+  await expect(state).toHaveText('');
+  await refresh(page).click();
+  await expect(state).toHaveText(same);
+  body = document({ labels: ['Movie'] });
+  await refresh(page).click();
+  await expect(named(page, 'Labels')).toHaveText(['Movie']);
+  await expect(state).toHaveText('');
+  body = undefined;
+  await refresh(page).click();
+  await expect(state).toHaveText('The schema could not be loaded.');
+  await refresh(page).click();
+  await expect(state).toHaveText('The schema still could not be loaded.');
+  body = document({ labels: ['Movie'] });
+  await refresh(page).click();
+  await expect(named(page, 'Labels')).toHaveText(['Movie']);
+  await expect(state).toHaveText('');
+});
+
 test('draws a page of 50,000 names, and reaches the others', async ({ page, app: _ }) => {
   const labels = Array.from({ length: 50_000 }, (_, at) => `n${at}`);
   await shown(page, document({ labels }), document({ labels: ['only'] }));
@@ -233,6 +278,45 @@ test('reads nothing more once the page is stale', async ({ page, app: _ }) => {
   await opener(page).click();
   await opener(page).click();
   await expect(refresh(page)).toHaveAttribute('aria-disabled', 'true');
+});
+
+test('says nothing while Refresh asks again, and then says it again', async ({ page, app: _ }) => {
+  let body: string | undefined;
+  /** While set, an answer waits for the case. */
+  let hold = false;
+  const held: (() => void)[] = [];
+  await page.route('**/schema', async (route) => {
+    if (hold) {
+      await new Promise<void>((done) => held.push(done));
+    }
+    await route.fulfill({
+      status: body === undefined ? 503 : 200,
+      contentType: 'application/json',
+      body: body ?? '{}',
+    });
+  });
+  const state = drawer(page).locator('.schema-state');
+  /** Presses Refresh for what has been said already: nothing until the answer, then it again. */
+  const again = async (said: string) => {
+    await expect(state).toHaveText(said);
+    hold = true;
+    await refresh(page).click();
+    await expect.poll(() => held.length).toBe(1);
+    await expect(state).toHaveText('');
+    hold = false;
+    held.pop()?.();
+    await expect(state).toHaveText(said);
+  };
+  await opener(page).click();
+  await refresh(page).click();
+  await expect(state).toHaveText('The schema could not be loaded.');
+  await refresh(page).click();
+  await again('The schema still could not be loaded.');
+  body = document({ labels: ['Refreshed'] });
+  await refresh(page).click();
+  await expect(named(page, 'Labels')).toHaveText(['Refreshed']);
+  await refresh(page).click();
+  await again('Nothing new since the last read.');
 });
 
 /** Names enough for two pages, and no more. */

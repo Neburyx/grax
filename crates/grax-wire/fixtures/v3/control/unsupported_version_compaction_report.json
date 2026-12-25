@@ -1,0 +1,1 @@
+{"cancellation":"before_each_step","disk_headroom_bytes":{"status":"failed"},"duration_ms":9007199254740993,"end":"completed","format_version":2,"pending_compaction_bytes":{"status":"unavailable"},"reclaimable_estimate_bytes":{"bytes":4096,"status":"available"},"waited_ms":12,"work":"performed"}

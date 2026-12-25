@@ -893,7 +893,10 @@ fn reasons_member(
 }
 
 /// Fixed text: serde's integer error would echo the number.
-fn u32_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<u32, WireError> {
+pub(crate) fn u32_member(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<u32, WireError> {
     serde_json::from_str(member(members, name)?.get())
         .map_err(|_| WireError::Codec(format!("member `{name}` must be a u32")))
 }

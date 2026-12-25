@@ -2,6 +2,18 @@
   {
     "encoding": "json",
     "family": "admin",
+    "id": "admin.backup_report",
+    "path": "admin/backup_report.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.backup_request",
+    "path": "admin/backup_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
     "id": "admin.compaction_report_completed",
     "path": "admin/compaction_report_completed.json"
   },
@@ -508,6 +520,18 @@
     "family": "control",
     "id": "control.terminal_reason_disconnect.protobuf",
     "path": "control/terminal_reason_disconnect.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_backup_report",
+    "path": "control/unsupported_version_backup_report.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_backup_request",
+    "path": "control/unsupported_version_backup_request.json"
   },
   {
     "encoding": "json",

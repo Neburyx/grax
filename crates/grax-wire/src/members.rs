@@ -41,6 +41,8 @@ pub fn accepted_members() -> Vec<&'static str> {
         &operator::FIGURE_MEMBERS,
         &operator::COMPACTION_REQUEST_MEMBERS,
         &operator::COMPACTION_REPORT_MEMBERS,
+        &operator::BACKUP_REQUEST_MEMBERS,
+        &operator::BACKUP_REPORT_MEMBERS,
     ]
     .concat()
 }

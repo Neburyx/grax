@@ -2,11 +2,13 @@
 
 use std::fmt::Debug;
 
+use grax_core::DatabaseId;
 use grax_wire::{
-    decode_compaction_report, decode_compaction_request, decode_operation_refusal, to_json,
-    WireBusyAges, WireCompactionEnd, WireCompactionReport, WireCompactionRequest,
-    WireCompactionWork, WireError, WireErrorCode, WireFigure, WireFilesChanged, WireObservedAge,
-    WireOperationRefusal,
+    decode_backup_report, decode_backup_request, decode_compaction_report,
+    decode_compaction_request, decode_operation_refusal, to_json, WireBackupReport,
+    WireBackupRequest, WireBusyAges, WireCompactionEnd, WireCompactionReport,
+    WireCompactionRequest, WireCompactionWork, WireError, WireErrorCode, WireFigure,
+    WireFilesChanged, WireObservedAge, WireOperationRefusal,
 };
 use serde::Serialize;
 
@@ -264,4 +266,100 @@ fn compaction_documents_are_decoded_strictly() {
     refuses_inexact(decode, COMPLETED, "waited_ms", 12);
     refuses_inexact(decode, COMPLETED, "duration_ms", WIDE);
     refuses_inexact(decode, COMPLETED, "bytes", 4096);
+}
+
+// ---- backup -------------------------------------------------------------------------------------
+
+const BACKUP_REQUEST: &str = r#"{"format_version":3,"label":"nightly-1"}"#;
+const BACKUP: &str = concat!(
+    r#"{"format_version":3,"database_id":"00000000000000000000000000001234","#,
+    r#""commit_seq":9007199254740993,"schema_version":5,"size_bytes":1048576,"#,
+    r#""method":"online","shares_files":true,"files_linked":7,"files_copied":2,"#,
+    r#""new_table_file_observed":false,"elapsed_ms":40,"lane_held_ms":3}"#
+);
+
+fn backup() -> WireBackupReport {
+    WireBackupReport {
+        database_id: DatabaseId(0x1234),
+        commit_seq: WIDE,
+        store_schema: 5,
+        size_bytes: 1_048_576,
+        files_linked: 7,
+        files_copied: 2,
+        new_table_file_observed: false,
+        elapsed_ms: 40,
+        lane_held_ms: 3,
+    }
+}
+
+#[test]
+fn backup_documents_round_trip() {
+    let request = WireBackupRequest {
+        label: "nightly-1".to_owned(),
+    };
+    round_trips(request, BACKUP_REQUEST, decode_backup_request);
+    round_trips(backup(), BACKUP, decode_backup_report);
+    let copied = WireBackupReport {
+        files_linked: 0,
+        new_table_file_observed: true,
+        ..backup()
+    };
+    let text = BACKUP
+        .replace(r#""shares_files":true"#, r#""shares_files":false"#)
+        .replace(r#""files_linked":7"#, r#""files_linked":0"#)
+        .replace(
+            r#""new_table_file_observed":false"#,
+            r#""new_table_file_observed":true"#,
+        );
+    round_trips(copied, &text, decode_backup_report);
+}
+
+#[test]
+fn backup_documents_are_decoded_strictly() {
+    refuses_what_every_document_does(decode_backup_request, BACKUP_REQUEST);
+    refused(decode_backup_request, BACKUP_REQUEST, r#""nightly-1""#, "1");
+    refused(
+        decode_backup_request,
+        BACKUP_REQUEST,
+        r#","label":"nightly-1""#,
+        "",
+    );
+
+    let decode = decode_backup_report;
+    refuses_what_every_document_does(decode, BACKUP);
+    refused(decode, BACKUP, "online", "offline");
+    refused(decode, BACKUP, "true", "false");
+    refused(decode, BACKUP, "true", "1");
+    refused(decode, BACKUP, "false", "null");
+    refused(
+        decode,
+        BACKUP,
+        r#""lane_held_ms":3"#,
+        r#""lane_held_ms":null"#,
+    );
+    refused(decode, BACKUP, r#","lane_held_ms":3"#, "");
+    refused(
+        decode,
+        BACKUP,
+        r#""schema_version":5"#,
+        r#""schema_version":4294967296"#,
+    );
+    for bad in ["1234", "0000000000000000000000000000ABCD"] {
+        let edited = BACKUP.replace("00000000000000000000000000001234", bad);
+        let result = decode(edited.as_bytes());
+        assert!(
+            matches!(result, Err(WireError::InvalidEntity)),
+            "{result:?}"
+        );
+    }
+    for (name, value) in [
+        ("commit_seq", WIDE),
+        ("size_bytes", 1_048_576),
+        ("files_linked", 7),
+        ("files_copied", 2),
+        ("elapsed_ms", 40),
+        ("lane_held_ms", 3),
+    ] {
+        refuses_inexact(decode, BACKUP, name, value);
+    }
 }

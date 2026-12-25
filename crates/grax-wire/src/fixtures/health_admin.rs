@@ -214,9 +214,9 @@ fn admin_cases(cases: &mut Vec<FixtureCase>) {
 /// The documents of the operator operations: JSON only.
 fn operator_cases(cases: &mut Vec<FixtureCase>) {
     use crate::{
-        WireBusyAges, WireCompactionEnd, WireCompactionReport, WireCompactionRequest,
-        WireCompactionWork, WireErrorCode, WireFigure, WireFilesChanged, WireObservedAge,
-        WireOperationRefusal,
+        WireBackupReport, WireBackupRequest, WireBusyAges, WireCompactionEnd, WireCompactionReport,
+        WireCompactionRequest, WireCompactionWork, WireErrorCode, WireFigure, WireFilesChanged,
+        WireObservedAge, WireOperationRefusal,
     };
     use FixtureFamily::Admin;
     cases.push(json_case(
@@ -242,6 +242,22 @@ fn operator_cases(cases: &mut Vec<FixtureCase>) {
         ..completed
     };
     cases.push(json_case(Admin, "compaction_report_stopped", &stopped));
+    let request = WireBackupRequest {
+        label: "nightly-1".to_owned(),
+    };
+    cases.push(json_case(Admin, "backup_request", &request));
+    let report = WireBackupReport {
+        database_id: grax_core::DatabaseId(0x1234),
+        commit_seq: 9_007_199_254_740_993,
+        store_schema: 5,
+        size_bytes: 1_048_576,
+        files_linked: 7,
+        files_copied: 2,
+        new_table_file_observed: false,
+        elapsed_ms: 40,
+        lane_held_ms: 3,
+    };
+    cases.push(json_case(Admin, "backup_report", &report));
     let busy = WireOperationRefusal::BusyReads(WireBusyAges {
         writer_age: WireObservedAge::Absent,
         oldest_read_age: WireObservedAge::Present {

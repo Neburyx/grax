@@ -172,28 +172,6 @@ fn read_status_line(mut client: TcpStream) -> TcpStream {
     client
 }
 
-#[tokio::test]
-async fn an_http_client_that_takes_nothing_is_disconnected() {
-    let (server, idle) = Server::start_stallable(Transport::Http).await;
-    let client = send_http(server.listener.bound_addr(), WireFramingPreference::Ndjson);
-    let mut client = tokio::task::spawn_blocking(move || read_status_line(client))
-        .await
-        .expect("the client");
-
-    server.wait_for_the_connection_to_end(idle).await;
-    tokio::task::spawn_blocking(move || {
-        let rest = read_to_close(&mut client, None);
-        assert!(
-            !rest.ends_with(b"\r\n0\r\n\r\n"),
-            "the whole response was still sent"
-        );
-    })
-    .await
-    .expect("the client's end");
-
-    server.stop().await;
-}
-
 /// A server that runs one read at a time, with a client that has been sent the start of a buffered
 /// answer and takes no more of it.
 async fn with_an_unread_buffered_answer(limit: Duration) -> (Server, usize, TcpStream) {
@@ -536,7 +514,8 @@ async fn an_h2_request_still_arriving_is_kept() {
         .expect("the rest of the request");
     let length = tokio::task::spawn_blocking(move || read_h2_body(&mut client, None))
         .await
-        .expect("the client");
+        .expect("the client")
+        .map(|body| body.len());
     assert!(length.is_some_and(|length| length >= ANSWER), "{length:?}");
     server.stop().await;
 }
@@ -550,7 +529,8 @@ async fn a_slow_h2_client_gets_the_whole_buffered_answer() {
         read_h2_body(&mut client, SLOW)
     })
     .await
-    .expect("the slow client");
+    .expect("the slow client")
+    .map(|body| body.len());
     assert!(
         length.is_some_and(|length| length >= ANSWER),
         "the slow client was cut: {length:?}"

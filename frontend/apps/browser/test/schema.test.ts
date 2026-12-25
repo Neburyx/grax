@@ -33,12 +33,20 @@ afterEach(() => vi.unstubAllGlobals());
 async function store() {
   const schema = await import('../src/state/schema.ts');
   let entries: Entry[] = [];
+  let stale = false;
   const listeners = new Set<() => void>();
-  const outdate = vi.fn();
+  const publish = () => {
+    for (const listener of listeners) listener();
+  };
+  const outdate = vi.fn(() => {
+    stale = true;
+    publish();
+  });
   const heard = vi.fn();
   schema.subscribe(heard);
   const controller = {
-    get: () => ({ entries }) as unknown as ReturnType<Parameters<typeof schema.watch>[0]['get']>,
+    get: () =>
+      ({ entries, stale }) as unknown as ReturnType<Parameters<typeof schema.watch>[0]['get']>,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => void listeners.delete(listener);
@@ -52,7 +60,7 @@ async function store() {
       statement: '',
       ...(mark && { end: { mark, said: [] } }),
     }));
-    for (const listener of listeners) listener();
+    publish();
   };
   return { schema, controller, runs, outdate, heard };
 }
@@ -177,5 +185,32 @@ describe('schema', () => {
     stop();
     runs([1, 'Saved']);
     expect(reads.map(({ signal }) => signal.aborted)).toEqual([true]);
+  });
+
+  it('tells its listeners once that the page is stale', async () => {
+    const { schema, controller, runs, heard } = await store();
+    schema.watch(controller);
+    expect(schema.isStale()).toBe(false);
+    answer(0, document(['Person'], 4));
+    await vi.waitFor(() => expect(schema.isStale()).toBe(true));
+    // Published again, stale as before.
+    runs([1]);
+    expect(heard).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks nothing when told to once the page is stale', async () => {
+    const { schema, controller } = await store();
+    schema.watch(controller);
+    controller.outdate();
+    schema.reload();
+    expect(reads.map(({ signal }) => signal.aborted)).toEqual([false]);
+  });
+
+  it('asks nothing after a run that ends Saved on a stale page', async () => {
+    const { schema, controller, runs } = await store();
+    schema.watch(controller);
+    controller.outdate();
+    runs([1, 'Saved']);
+    expect(reads).toHaveLength(1);
   });
 });

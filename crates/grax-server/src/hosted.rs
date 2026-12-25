@@ -793,6 +793,7 @@ mod tests {
     use crate::read_executor::phase5_tests::quiesced_scheduler_config;
     use crate::read_executor::TestHook;
     use crate::readiness::{plant_poll_hook, Reason};
+    use crate::service::ExecutionControl;
     use crate::writer::{Latch, WriterHook};
     use crate::{BackupError, CompactionError, ExecutionService, QueryMode, ServerConfig};
     use crate::{HostLog, HostLogWriter, LogCloser};
@@ -803,7 +804,7 @@ mod tests {
     use grax::StorageHealthState;
     use grax::{Database, MaintenanceCause, MaintenanceEnd, MaintenanceError};
     use grax::{MaintenanceLimits, MaintenanceReport};
-    use grax_core::{ActiveServiceClaim, CancellationToken, MemoryGovernor, MemoryOwner};
+    use grax_core::{ActiveServiceClaim, CancellationToken, Deadline, MemoryGovernor, MemoryOwner};
     use grax_storage::{path_is_claimed_for_test, CloseFaultPoint, IndexScheduler, StorageError};
     use grax_storage::{MaintenancePause, MaintenancePoint};
     use grax_storage::{StoreReadCheck, StoreWriteCheck};
@@ -2056,7 +2057,8 @@ mod tests {
     #[test]
     fn writes_queued_behind_a_compaction_are_cancelled_and_do_not_hold_shutdown() {
         bounded(|| {
-            let run = Run::new("queued-behind");
+            let mut run = Run::new("queued-behind");
+            let commits = run.hold(DurableOp::Commits, false);
             let (pause, running) = held_compaction(&run);
             let write = run.write();
             let service = Arc::clone(&run.service);
@@ -2086,10 +2088,125 @@ mod tests {
             );
             let index = runtime().block_on(index).expect_err("cancelled");
             assert!(index.contains("Cancelled"), "{index}");
+            // The run's own cancellation is the last made; the step after it shows it was.
+            commits.wait_until_arrived();
             pause.release();
+            commits.open();
 
             assert_stopped(running);
             assert_shut_down(shutdown, &[]);
+        });
+    }
+
+    type Statement = Pin<Box<dyn Future<Output = Result<(), String>>>>;
+
+    /// `src` sent through the service, under `deadline` if there is one.
+    fn statement(
+        service: &Arc<ExecutionService>,
+        src: &str,
+        deadline: Option<Duration>,
+    ) -> Statement {
+        let service = Arc::clone(service);
+        let src = src.to_owned();
+        Box::pin(async move {
+            let deadline = deadline.map(Deadline::after);
+            let control = ExecutionControl::new(CancellationToken::new(), deadline);
+            let mut lane = None;
+            service
+                .execute_query_controlled(
+                    QueryMode::Write,
+                    src,
+                    HashMap::new(),
+                    None,
+                    &mut lane,
+                    control,
+                )
+                .await
+                .map(drop)
+                .map_err(|error| format!("{error:?}"))
+        })
+    }
+
+    /// The indexed properties.
+    fn indexed(run: &Run) -> Vec<String> {
+        let db = run.service.db_cell().clone_db();
+        let indexes = db.indexes().expect("the indexes");
+        indexes.value().iter().map(|i| i.property.clone()).collect()
+    }
+
+    #[test]
+    fn index_statements_and_profiled_writes_wait_for_a_compaction() {
+        bounded(|| {
+            let run = Run::new("statements-wait");
+            run.commit(&runtime());
+            for (src, after) in [
+                ("CREATE INDEX ON :L(name)", &["name"][..]),
+                ("DROP INDEX ON :L(name)", &[]),
+                ("PROFILE CREATE (:L)", &[]),
+            ] {
+                let (pause, running) = held_compaction(&run);
+                let mut sent = statement(&run.service, src, None);
+                assert!(poll_once(&mut sent).is_pending(), "{src}");
+                // Not refused: it reaches the queue for the lane, which the run holds.
+                wait_for_the_lane(&run);
+                assert!(poll_once(&mut sent).is_pending(), "{src}");
+
+                pause.release();
+                runtime().block_on(running).expect("a report");
+                runtime().block_on(sent).expect(src);
+                assert_eq!(indexed(&run), after, "{src}");
+            }
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn an_index_statement_that_expires_behind_a_compaction_stores_nothing() {
+        bounded(|| {
+            let run = Run::new("statements-expire");
+            run.commit(&runtime());
+            let kept = statement(&run.service, "CREATE INDEX ON :L(kept)", None);
+            runtime().block_on(kept).expect("an index to drop");
+            let (pause, running) = held_compaction(&run);
+            // Long enough for the writer to take the job up before it expires.
+            let deadline = Duration::from_secs(2);
+            for src in ["CREATE INDEX ON :L(name)", "DROP INDEX ON :L(kept)"] {
+                let sent = statement(&run.service, src, Some(deadline));
+                let refused = runtime().block_on(sent).expect_err(src);
+                assert!(refused.contains("DeadlineExceeded"), "{src}: {refused}");
+            }
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            assert_eq!(indexed(&run), ["kept"]);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_shutdown_refuses_an_index_statement_waiting_for_the_lane() {
+        bounded(|| {
+            for src in ["CREATE INDEX ON :L(name)", "DROP INDEX ON :L(name)"] {
+                let mut run = Run::new("statements-shutdown");
+                let commits = run.hold(DurableOp::Commits, false);
+                run.commit(&runtime());
+                let (pause, running) = held_compaction(&run);
+                let mut sent = statement(&run.service, src, None);
+                assert!(poll_once(&mut sent).is_pending(), "{src}");
+                wait_for_the_lane(&run);
+
+                let shutdown = shut_down(&run.service);
+                // It ends while the run still holds the lane, so it cannot have stored anything.
+                let refused = runtime().block_on(sent).expect_err(src);
+                assert!(refused.contains("Cancelled"), "{src}: {refused}");
+                // The run's own cancellation is the last made.
+                commits.wait_until_arrived();
+                pause.release();
+                commits.open();
+                assert_stopped(running);
+                assert_shut_down(shutdown, &[]);
+            }
         });
     }
 

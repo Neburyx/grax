@@ -6,7 +6,7 @@
 #[path = "support/stalled_clients.rs"]
 mod clients;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -378,6 +378,162 @@ async fn a_shutdown_completes_with_a_silent_grpc_connection() {
         client
     })
     .await;
+}
+
+/// Answered after the connections opened before it have been accepted.
+fn another_is_answered(address: SocketAddr) {
+    let mut other = connect(address);
+    let request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    other.write_all(request.as_bytes()).expect("a request");
+    assert!(read_to_close(&mut other, None).starts_with(b"HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn a_shutdown_completes_with_a_silent_http_connection() {
+    assert_shutdown_completes(Transport::Http, |address| {
+        let client = connect(address);
+        another_is_answered(address);
+        client
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_shutdown_completes_with_part_of_an_http_request_head() {
+    assert_shutdown_completes(Transport::Http, |address| {
+        let mut client = connect(address);
+        client
+            .write_all(b"POST /query HTTP/1.1\r\nHost: localhost\r\n")
+            .expect("part of a head");
+        another_is_answered(address);
+        client
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_shutdown_completes_with_a_silent_http2_connection_on_the_http_port() {
+    assert_shutdown_completes(Transport::Http, |address| {
+        let mut client = send_grpc_preface(address);
+        // The server's settings: the connection is being served.
+        client.read_exact(&mut [0; 9]).expect("the settings");
+        client
+    })
+    .await;
+}
+
+/// Outlast the client limit: a buffered answer asked for now and never taken has been given back.
+async fn outlive_the_limit(server: &Server) {
+    let idle = server.service.reserved_bytes();
+    let address = server.listener.bound_addr();
+    let witness = tokio::task::spawn_blocking(move || {
+        let (mut client, _) = send_h2_query(address, Some(0), 0);
+        read_to_h2_headers(&mut client);
+        client
+    })
+    .await
+    .expect("the witness");
+    server.wait_for_the_reservation_to_return(idle).await;
+    drop(witness);
+}
+
+async fn an_untaken_h2_answer_is_given_back(window: Option<u32>) {
+    let config = ServerConfig {
+        max_read_concurrency: 1,
+        max_inflight_reads: 1,
+        ..ServerConfig::default()
+    };
+    let server = Server::start_with(Transport::Http, BUFFERED_ROWS, LIMIT, config).await;
+    let idle = server.service.reserved_bytes();
+    let address = server.listener.bound_addr();
+    let mut client = tokio::task::spawn_blocking(move || {
+        let (mut client, _) = send_h2_query(address, window, 0);
+        read_to_h2_headers(&mut client);
+        client
+    })
+    .await
+    .expect("the client");
+
+    server.wait_for_the_reservation_to_return(idle).await;
+    assert!(server.next_read_is_admitted().await);
+    tokio::task::spawn_blocking(move || while read_frame(&mut client).is_some() {})
+        .await
+        .expect("the connection's end");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_h2_client_that_grants_no_window_gives_its_answer_back() {
+    an_untaken_h2_answer_is_given_back(Some(0)).await;
+}
+
+#[tokio::test]
+async fn an_h2_client_that_stops_granting_gives_its_answer_back() {
+    an_untaken_h2_answer_is_given_back(None).await;
+}
+
+#[tokio::test]
+async fn an_h2_connection_with_no_call_is_kept() {
+    let server = Server::start(Transport::Http, BUFFERED_ROWS, LIMIT).await;
+    let address = server.listener.bound_addr();
+    let mut idle = tokio::task::spawn_blocking(move || {
+        let mut client = send_grpc_preface(address);
+        read_frame(&mut client).expect("the settings");
+        client
+    })
+    .await
+    .expect("the client");
+
+    outlive_the_limit(&server).await;
+
+    // A ping is answered: the connection is still there.
+    idle.write_all(&frame(PING, 0, 0, &[0; 8])).expect("a ping");
+    tokio::task::spawn_blocking(move || {
+        while !matches!(
+            read_frame(&mut idle).expect("the connection was closed"),
+            (PING, 1, 0, _)
+        ) {}
+    })
+    .await
+    .expect("the answer");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_h2_request_still_arriving_is_kept() {
+    let server = Server::start(Transport::Http, BUFFERED_ROWS, LIMIT).await;
+    let address = server.listener.bound_addr();
+    let (mut client, rest) = tokio::task::spawn_blocking(move || send_h2_query(address, None, 8))
+        .await
+        .expect("the client");
+
+    outlive_the_limit(&server).await;
+
+    client
+        .write_all(&frame(DATA, END_STREAM, 1, &rest))
+        .expect("the rest of the request");
+    let length = tokio::task::spawn_blocking(move || read_h2_body(&mut client, None))
+        .await
+        .expect("the client");
+    assert!(length.is_some_and(|length| length >= ANSWER), "{length:?}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_slow_h2_client_gets_the_whole_buffered_answer() {
+    let server = Server::start(Transport::Http, BUFFERED_ROWS, SLOW_LIMIT).await;
+    let address = server.listener.bound_addr();
+    let length = tokio::task::spawn_blocking(move || {
+        let (mut client, _) = send_h2_query(address, None, 0);
+        read_h2_body(&mut client, SLOW)
+    })
+    .await
+    .expect("the slow client");
+    assert!(
+        length.is_some_and(|length| length >= ANSWER),
+        "the slow client was cut: {length:?}"
+    );
+    server.stop().await;
 }
 
 #[tokio::test]

@@ -648,6 +648,11 @@ fn a_bad_file_or_resolved_value_is_refused_by_name() {
             "[logging]\nfilter = \"debug\"\n[query]\ndefault_deadline_ms = 0",
             "detail=deadline_policy error=DeadlinePolicy",
         ),
+        (
+            "[query]\ndefault_deadline_ms = 30\nmax_deadline_ms = 20",
+            "detail=deadline_policy error=DefaultDeadlineAboveMaximum \
+             key=query.default_deadline_ms maximum_key=query.max_deadline_ms",
+        ),
     ] {
         std::fs::write(
             fixture.root.join("grax.toml"),

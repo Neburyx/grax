@@ -54,3 +54,4 @@ edge graxbench -> grax-query
 edge graxbench -> grax-server
 edge graxbench -> grax-storage
 edge graxbench -> grax-traverse
+edge xtask -> grax-wire

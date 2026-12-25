@@ -10,20 +10,26 @@
 //!
 //! A stopping listener waits for its connections, so from then on a blocked write gets no longer than
 //! lets its shutdown see the connection end. An HTTP/2 connection also stays open until its client
-//! answers, and keeps a call whose client makes no room for it: where calls are counted, as on the
-//! gRPC listener, one with no call that the server is still working on, on which nothing moves, is
-//! failed.
+//! answers, and keeps a call whose client makes no room for it; an HTTP/1 connection with part of a
+//! request, or none, stays open too. Both listeners count calls, and fail a connection with no call
+//! that the server is still working on, on which nothing moves. An HTTP/2 connection on the HTTP
+//! listener is failed at any time when it has calls, all of them wait for its client, and none of
+//! them is taken from for the limit: it holds their answers, and the socket has nothing to write.
 
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use axum::extract::connect_info::Connected;
+use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::extract::Request;
+use axum::http::Version;
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::serve::IncomingStream;
 use bytes::Bytes;
 use http_body::{Frame, SizeHint};
@@ -48,10 +54,17 @@ pub(crate) struct ConnectionHandle(Arc<Connection>);
 
 #[derive(Default)]
 struct Connection {
+    /// Calls not yet over.
+    calls: AtomicUsize,
     /// Calls the server is working on, rather than waiting for the client to take.
     serving: AtomicUsize,
+    /// Set for an HTTP/2 connection on the HTTP listener, where a connection whose every call waits
+    /// for its client is failed whether or not the listener is stopping.
+    multiplexed: AtomicBool,
     last_served: Mutex<Option<Instant>>,
     last_write: Mutex<Option<Instant>>,
+    /// Set once the connection has seen its listener stopping: only then does it look at its calls.
+    stopping: AtomicBool,
     /// The task driving the connection.
     task: Mutex<Option<Waker>>,
 }
@@ -63,6 +76,7 @@ impl ConnectionHandle {
             connection: self.clone(),
             serving: Mutex::new(Some(false)),
         });
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
         turn.set_serving(true);
         Call(turn)
     }
@@ -116,7 +130,12 @@ impl CallTurn {
             return;
         }
         *lock(&connection.last_served) = Some(Instant::now());
-        if connection.serving.fetch_sub(1, Ordering::SeqCst) == 1 {
+        // The count first: a connection that sees the stop only after this still reads it. A
+        // connection that acts on its calls only then, or for HTTP/2, needs no wake otherwise.
+        if connection.serving.fetch_sub(1, Ordering::SeqCst) == 1
+            && (connection.stopping.load(Ordering::SeqCst)
+                || connection.multiplexed.load(Ordering::SeqCst))
+        {
             self.connection.wake();
         }
     }
@@ -134,6 +153,7 @@ impl Call {
 impl Drop for Call {
     fn drop(&mut self) {
         self.0.end();
+        self.0.connection.0.calls.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -186,6 +206,121 @@ impl http_body::Body for InCall {
     }
 }
 
+/// The most of an HTTP/2 answer handed over at once: the next piece is asked for only once the
+/// client has made room, which is how one that is taking the answer is seen to.
+const PIECE: usize = 16 * 1024;
+
+/// Counts a request as a call on its connection from its head until the response has been sent or
+/// dropped, the arrival of its body included.
+pub(crate) async fn count_call(request: Request, next: Next) -> Response {
+    let connection = request
+        .extensions()
+        .get::<ConnectInfo<ConnectionHandle>>()
+        .map(|info| info.0.clone());
+    let multiplexed = request.version() == Version::HTTP_2;
+    let Some(connection) = connection else {
+        return next.run(request).await;
+    };
+    if multiplexed {
+        connection.0.multiplexed.store(true, Ordering::SeqCst);
+    }
+    let call = Arc::new(connection.call());
+    let response = next.run(request).await;
+    let piece = if multiplexed { PIECE } else { usize::MAX };
+    response.map(|body| axum::body::Body::new(Answer::new(body, call, piece)))
+}
+
+/// An HTTP response that keeps its call for as long as anything of it is still to be sent: the
+/// transport holds what it was handed after it has finished with the body.
+struct Answer {
+    body: axum::body::Body,
+    rest: Bytes,
+    call: Arc<Call>,
+    piece: usize,
+}
+
+/// A piece of an answer, held by the transport with its call.
+struct Piece {
+    bytes: Bytes,
+    _call: Arc<Call>,
+}
+
+impl AsRef<[u8]> for Piece {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Answer {
+    fn new(body: axum::body::Body, call: Arc<Call>, piece: usize) -> Self {
+        // The response is now the client's to take: the body is polled once it makes room.
+        call.turn().set_serving(false);
+        Self {
+            body,
+            rest: Bytes::new(),
+            call,
+            piece,
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.call.turn().set_serving(false);
+    }
+}
+
+impl http_body::Body for Answer {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        this.call.turn().set_serving(true);
+        while this.rest.is_empty() {
+            let frame = match Pin::new(&mut this.body).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => frame,
+                Poll::Ready(end) => {
+                    this.call.turn().set_serving(false);
+                    return Poll::Ready(end);
+                }
+                Poll::Pending => return Poll::Pending,
+            };
+            match frame.into_data() {
+                Ok(data) => this.rest = data,
+                Err(trailers) => {
+                    this.call.turn().set_serving(false);
+                    return Poll::Ready(Some(Ok(trailers)));
+                }
+            }
+        }
+        let bytes = this.rest.split_to(this.rest.len().min(this.piece));
+        this.call.turn().set_serving(false);
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(Piece {
+            bytes,
+            _call: Arc::clone(&this.call),
+        })))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty() && self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let held = self.rest.len() as u64;
+        let body = self.body.size_hint();
+        let mut hint = SizeHint::new();
+        hint.set_lower(body.lower() + held);
+        if let Some(upper) = body.upper() {
+            hint.set_upper(upper + held);
+        }
+        hint
+    }
+}
+
 /// Resolves once the listener has been told to stop.
 pub(crate) type Stop = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -211,7 +346,8 @@ impl axum::serve::Listener for WriteLimitedListener {
         // axum's own accept, which waits out the errors that pass.
         let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
         let stream = WriteLimited::new(stream, self.limit)
-            .closing_on(stop(&self.listeners), self.stopping_limit);
+            .closing_on(stop(&self.listeners), self.stopping_limit)
+            .counting_calls();
         (stream, addr)
     }
 
@@ -300,6 +436,7 @@ impl WriteLimited {
             .is_some_and(|stop| stop.as_mut().poll(cx).is_ready());
         if stopped {
             self.stop = None;
+            self.connection.0.stopping.store(true, Ordering::SeqCst);
             let now = Instant::now();
             self.stopped_at = Some(now);
             self.last_moved = now;
@@ -310,24 +447,35 @@ impl WriteLimited {
     }
 
     fn check_quiet(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if !self.counts_calls || self.stopped_at.is_none() {
+        let stopping = self.stopped_at.is_some();
+        let multiplexed = self.connection.0.multiplexed.load(Ordering::SeqCst);
+        if !self.counts_calls || !(stopping || multiplexed) {
             return Ok(());
         }
-        let limit = self.stopping_limit;
-        let quiet = self
-            .quiet
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        let limit = self.current_limit();
         loop {
             // The task is noted before this count is read, so the last call cannot leave unseen.
             if self.connection.0.serving.load(Ordering::SeqCst) > 0 {
                 return Ok(());
             }
-            let moved = lock(&self.connection.0.last_served)
-                .map_or(self.last_moved, |served| served.max(self.last_moved));
+            let waiting = multiplexed && self.connection.0.calls.load(Ordering::SeqCst) > 0;
+            if !stopping && !waiting {
+                return Ok(());
+            }
+            let served = *lock(&self.connection.0.last_served);
+            // Calls that wait for their client are measured by what it takes of them: an HTTP/2
+            // connection also moves bytes for a client that takes none.
+            let moved = match served {
+                Some(served) if waiting => served,
+                _ => served.map_or(self.last_moved, |served| served.max(self.last_moved)),
+            };
             let due = moved + limit;
             if Instant::now() >= due {
                 return Err(io::ErrorKind::TimedOut.into());
             }
+            let quiet = self
+                .quiet
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(due)));
             quiet.as_mut().reset(due);
             if quiet.as_mut().poll(cx).is_pending() {
                 return Ok(());
@@ -437,6 +585,40 @@ impl AsyncWrite for WriteLimited {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt as _;
+
+    #[tokio::test]
+    async fn a_running_listener_fails_an_http2_connection_only_when_every_call_waits() {
+        const LIMIT: Duration = Duration::from_millis(50);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let _client = TcpStream::connect(address).await.expect("connect");
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut server = WriteLimited::new(stream, LIMIT).counting_calls();
+        server
+            .connection
+            .0
+            .multiplexed
+            .store(true, Ordering::SeqCst);
+        let mut byte = [0];
+
+        let idle = tokio::time::timeout(LIMIT * 4, server.read(&mut byte)).await;
+        assert!(idle.is_err(), "a connection with no call was failed");
+
+        let waiting = server.connection.call();
+        let served = server.connection.call();
+        waiting.turn().set_serving(false);
+        let kept = tokio::time::timeout(LIMIT * 4, server.read(&mut byte)).await;
+        assert!(
+            kept.is_err(),
+            "a connection with a call being served was failed"
+        );
+
+        served.turn().set_serving(false);
+        let failed = tokio::time::timeout(Duration::from_secs(10), server.read(&mut byte))
+            .await
+            .expect("the connection was kept");
+        assert_eq!(failed.expect_err("failed").kind(), io::ErrorKind::TimedOut);
+    }
 
     #[tokio::test]
     async fn a_stopping_listener_keeps_a_quiet_connection_only_while_a_call_is_being_served() {

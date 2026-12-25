@@ -77,6 +77,7 @@ use crate::admission::{AdmissionGate, AdmissionLease, AdmissionParts, QueuedGuar
 use crate::lifecycle::{HandoffError, SubmissionGuard, WorkHandoff, WorkRegistration};
 use crate::query_registry::{QueryRegistration, QueryTerminalClaimResult, QueryTerminalOutcome};
 use crate::resolver::{NameTableError, OwnedEntityNames, ResolvedStatementOutcome};
+use crate::writer::ChargedParams;
 use crate::ServerConfig;
 
 /// The per-chunk row cap handed to the canonical chunked drive (each delivered batch is `<=
@@ -1345,6 +1346,8 @@ impl ServerReadExecutor {
         //    out to no owner — it simply drops with this returning future. `admit` rolls back its own
         //    partial state on failure (RAII).
         let parts = self.gate.admit(self.batch_channel_capacity)?;
+        // Held while the read waits and runs.
+        let params = self.gate.charge_params(params)?;
 
         // 3-4. Mark this read queued, then acquire the execution permit through the one shared FIFO/
         // deadline-aware queued-to-active transition. A waiting read has opened no snapshot. Dropping
@@ -1641,6 +1644,7 @@ impl ServerReadExecutor {
         //    acceptable and, crucially, keeps the charge governed by `OutputChannel` here and by the
         //    execution permit's `Query` budget — NOT an ungoverned bypass.
         let parts = self.gate.admit(self.batch_channel_capacity)?;
+        let params = self.gate.charge_params(params)?;
 
         let mut disconnect_guard =
             CancelOnDrop::new(cancel.clone(), registration.query_registration());
@@ -2008,7 +2012,7 @@ struct StreamingReadUnwindOwner {
     // Remaining producer input/control payload, all physically before registration.
     src: String,
     parsed: ParsedStatement,
-    params: HashMap<String, Value>,
+    params: ChargedParams,
     cancel: CancellationToken,
     /// The maximum continuous-full duration before the output sink cancels this read.
     slow_client_timeout: Duration,
@@ -2230,6 +2234,8 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
     // AND the execution permit are already reclaimed, and no post-permit step can block this thread.
     // Dropping the `ActivePermit` releases the permit AND decrements `active_reads` together, so the
     // active count reflects exactly the permit-held duration (review #1).
+    // Before the terminal, so that a consumer which observes it knows the charge is gone.
+    owner.params.release();
     owner.release_execution();
     #[cfg(test)]
     record_streaming_producer_drop_step(
@@ -2311,7 +2317,7 @@ struct DispatchReadUnwindOwner {
     /// execution scope, after which it is an execution local that necessarily drops before the intact
     /// aggregate (including on panic) — not an observable early resource release.
     parsed: Option<ParsedStatement>,
-    params: HashMap<String, Value>,
+    params: ChargedParams,
     request_id: Option<Arc<str>>,
 
     /// MUST remain the physically last field: no production field may ever be added after it. Rust's
@@ -2469,6 +2475,7 @@ fn run_dispatch_read(mut owner: DispatchReadUnwindOwner, #[cfg(test)] hook: Test
         }
     };
 
+    owner.params.release();
     owner.release_execution();
     #[cfg(test)]
     record_dispatch_read_drop_step(&drop_steps, DispatchReadDropStep::ExecutionPermitDropped);

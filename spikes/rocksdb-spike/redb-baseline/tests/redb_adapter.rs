@@ -23,7 +23,7 @@ fn unique_path() -> PathBuf {
         .unwrap()
         .as_nanos();
     PathBuf::from(format!(
-        "/ins/rocksdb-redb-baseline-integration-{}-{nonce}.redb",
+        "/bench/rocksdb-redb-baseline-integration-{}-{nonce}.redb",
         std::process::id()
     ))
 }

@@ -2120,7 +2120,7 @@ impl Backend for RemoteBackend {
     ) -> std::thread::JoinHandle<WorkerOutcome> {
         let url = self.url.clone();
         let control = control.clone();
-        std::thread::spawn(move || {
+        crate::spawn_statement_thread(move || {
             // Phase 6 Slice 5, sub-slice 5e, Story 5: every statement class -- `Read`, `Write`, and
             // `Ddl` alike -- now registers a `RemoteRequestOwner` and flows through the same
             // cancellable path. Story 4b's own temporary reads-only branch (which routed `Write`/`Ddl`

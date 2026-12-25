@@ -70,6 +70,7 @@ use std::sync::{Arc, Mutex, Weak};
 mod backup;
 mod consistency;
 mod health;
+pub(crate) mod index_summary;
 mod resume;
 use consistency::consistency_in;
 use resume::{Resume, ResumePositions};

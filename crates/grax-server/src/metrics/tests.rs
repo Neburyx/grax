@@ -155,6 +155,13 @@ fn distinct(signal: Signal) -> u64 {
         Signal::PhysicalBytes => 119,
         Signal::LiveTableFiles => 120,
         Signal::DiskFreeBytes => u64::MAX,
+        Signal::IndexGenerations(state) => 300 + state as u64,
+        Signal::IndexJobs(kind, status) => 310 + 10 * kind as u64 + status as u64,
+        Signal::BacklogGenerations => 330,
+        Signal::BacklogEntries => 331,
+        Signal::UnreadableCatalogRows => 332,
+        Signal::UnreadableJobRows => 333,
+        Signal::UnreadableCountRows => 334,
     }
 }
 
@@ -251,6 +258,27 @@ fn every_series_shows_the_value_published_for_it() {
         "store_physical_bytes 119",
         "store_sst_count 120",
         "store_disk_free_bytes 18446744073709551615",
+        "store_index_generations{state=\"building\"} 300",
+        "store_index_generations{state=\"online\"} 301",
+        "store_index_generations{state=\"failed\"} 302",
+        "store_index_generations{state=\"dropping\"} 303",
+        "store_index_jobs{kind=\"create\",status=\"building\"} 310",
+        "store_index_jobs{kind=\"create\",status=\"online\"} 311",
+        "store_index_jobs{kind=\"create\",status=\"failed\"} 312",
+        "store_index_jobs{kind=\"create\",status=\"cancelled\"} 313",
+        "store_index_jobs{kind=\"create\",status=\"dropping\"} 314",
+        "store_index_jobs{kind=\"create\",status=\"removed\"} 315",
+        "store_index_jobs{kind=\"drop\",status=\"building\"} 320",
+        "store_index_jobs{kind=\"drop\",status=\"online\"} 321",
+        "store_index_jobs{kind=\"drop\",status=\"failed\"} 322",
+        "store_index_jobs{kind=\"drop\",status=\"cancelled\"} 323",
+        "store_index_jobs{kind=\"drop\",status=\"dropping\"} 324",
+        "store_index_jobs{kind=\"drop\",status=\"removed\"} 325",
+        "store_index_cleanup_backlog_generations 330",
+        "store_index_cleanup_backlog_entries 331",
+        "store_index_unreadable_rows{rows=\"catalog\"} 332",
+        "store_index_unreadable_rows{rows=\"count\"} 334",
+        "store_index_unreadable_rows{rows=\"job\"} 333",
     ]
     .into_iter()
     .map(str::to_owned)

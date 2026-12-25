@@ -70,6 +70,12 @@ pub use bootstrap::{
 };
 pub use config::ServerConfig;
 
+/// Every metric name `GET /metrics` can give, for a test that checks names.
+#[doc(hidden)]
+pub fn scrape_metric_names() -> Vec<&'static str> {
+    metrics::names()
+}
+
 /// Every name of the configuration, the environment and the command line, for the check of the
 /// public surface.
 #[doc(hidden)]

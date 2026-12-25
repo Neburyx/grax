@@ -13,6 +13,7 @@ use grax::{
 use tokio::sync::oneshot;
 
 use crate::lifecycle::{isolate, WorkRegistration};
+use crate::metrics::operator::{OperatorMetrics, RequestOutcome};
 use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 
@@ -98,8 +99,8 @@ pub enum OperationKind {
 }
 
 impl OperationKind {
-    /// As the log names it.
-    fn name(self) -> &'static str {
+    /// As the log and the metrics name it.
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Compaction => "compaction",
             Self::Backup => "backup",
@@ -133,14 +134,17 @@ type Probe = Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
 /// The one slot for an operation.
 ///
-/// Lock order: `slot` may be held while a database cell and its guard cell are locked. Nothing takes
-/// it under either, or under the lifecycle lock, and the lifecycle lock is not taken under it.
+/// Lock order: `slot` may be held while a database cell and its guard cell are locked, and while the
+/// lock of `metrics` is taken. Nothing takes it under any of those, or under the lifecycle lock, and
+/// the lifecycle lock is not taken under it.
 #[derive(Default)]
 pub(crate) struct Operator {
     slot: Mutex<Slot>,
     /// One joiner at a time, so that a second returns only once the thread has ended. Apart from
     /// `slot`, which the thread takes before it ends.
     joining: Mutex<()>,
+    /// A run is recorded here under `slot`, so that the next cannot be recorded before it.
+    pub(crate) metrics: OperatorMetrics,
     /// Runs in a request that has won its submission, before its thread is made.
     #[cfg(test)]
     pub(crate) before_spawn: Probe,
@@ -188,7 +192,8 @@ impl Operator {
                 },
                 Err(_) => OperationOutcome::Refused,
             };
-            (ran, outcome)
+            let counted = RequestOutcome::of_compaction(&ran);
+            (ran, outcome, counted)
         };
         self.start(
             OperationKind::Compaction,
@@ -200,7 +205,8 @@ impl Operator {
     }
 
     /// Run `operation` on a thread of its own, cancelled by the token of `registration`, unless an
-    /// operation is running. The receiver is sent what it gave, or `None` if it panicked.
+    /// operation is running. The receiver is sent what it gave, or `None` if it panicked. A run is
+    /// counted here; a request refused here is for the caller to count.
     ///
     /// The caller holds a won submission until this returns, so whoever sees admission sealed finds
     /// the thread here.
@@ -210,7 +216,9 @@ impl Operator {
         cell: &DatabaseCell,
         guard: &ActiveServiceGuardCell,
         registration: WorkRegistration,
-        operation: impl FnOnce(&Database, &CancellationToken) -> (T, OperationOutcome) + Send + 'static,
+        operation: impl FnOnce(&Database, &CancellationToken) -> (T, OperationOutcome, RequestOutcome)
+            + Send
+            + 'static,
     ) -> Result<oneshot::Receiver<Option<T>>, Unstarted> {
         #[cfg(test)]
         run_probe(&self.before_spawn);
@@ -223,6 +231,7 @@ impl Operator {
         }
         let (db, share) = cell.acquire(guard).ok_or(Unstarted::ShuttingDown)?;
         let operator = Arc::clone(self);
+        let taken = Instant::now();
         let thread = std::thread::Builder::new()
             .name("grax-operator".to_owned())
             .spawn(move || {
@@ -237,9 +246,9 @@ impl Operator {
                     let stop = registration.cancellation();
                     ran = Some(operation(&db, stop));
                 });
-                let (ran, outcome) = match ran {
-                    Some((ran, outcome)) => (Some(ran), outcome),
-                    None => (None, OperationOutcome::Panicked),
+                let (ran, outcome, counted) = match ran {
+                    Some((ran, outcome, counted)) => (Some(ran), outcome, counted),
+                    None => (None, OperationOutcome::Panicked, RequestOutcome::Failed),
                 };
                 // The close needs the only handle, so these go before anyone can see this ended.
                 // A panic in either is contained, so that the end is still recorded.
@@ -249,7 +258,7 @@ impl Operator {
                 let location = take_stashed_location();
                 // Free before the caller hears, so that its next request is admitted, and before
                 // the event, whose subscriber may be slow.
-                operator.end(outcome);
+                operator.end(kind, outcome, counted, taken);
                 if !(ran_clean && released) {
                     let error_kind = if ran_clean {
                         "release_panicked"
@@ -267,6 +276,8 @@ impl Operator {
         let started = thread.map(|thread| {
             slot.running = Some(kind);
             slot.thread = Some(thread);
+            // The thread cannot record its end before this: that takes `slot`.
+            self.metrics.started(kind);
         });
         drop(slot);
         drop(held);
@@ -274,10 +285,18 @@ impl Operator {
         Ok(result)
     }
 
-    /// Free the slot, and record the end of an operation that shutdown cancelled.
-    fn end(&self, outcome: OperationOutcome) {
+    /// Free the slot, count the run which took it at `taken`, and record the end of an operation
+    /// that shutdown cancelled.
+    fn end(
+        &self,
+        kind: OperationKind,
+        outcome: OperationOutcome,
+        counted: RequestOutcome,
+        taken: Instant,
+    ) {
         let mut slot = self.lock();
         slot.running = None;
+        self.metrics.ended(kind, counted, taken.elapsed());
         if let Some(cancelled) = &mut slot.cancelled {
             cancelled.ended = Some((Instant::now(), outcome));
         }

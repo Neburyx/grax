@@ -16,7 +16,7 @@ const ENGINE_MEMBER: &str = "storage_engine";
 type Source = (&'static str, fn() -> Vec<String>);
 
 /// Each source read from the real artifact.
-const SOURCES: [Source; 4] = [
+const SOURCES: [Source; 5] = [
     ("accepted members", || {
         accepted_member_names(&grax_wire::accepted_members())
     }),
@@ -25,6 +25,9 @@ const SOURCES: [Source; 4] = [
         configuration_names(&grax_server::configuration_surface_names())
     }),
     ("routes", || route_names(ROUTER_SOURCE)),
+    ("metric names", || {
+        metric_names(&grax_server::scrape_metric_names())
+    }),
 ];
 
 const ROUTER_SOURCE: &str = include_str!("../src/http.rs");
@@ -133,6 +136,10 @@ fn configuration_names(names: &[String]) -> Vec<String> {
     names.to_vec()
 }
 
+fn metric_names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
 /// The literal of each `.route(` of the router's source. `request_checks.rs` fails on a route
 /// registered any other way.
 fn route_names(source: &str) -> Vec<String> {
@@ -229,4 +236,14 @@ fn a_planted_configuration_key_is_reported() {
 fn a_planted_route_is_reported() {
     let planted = format!("{ROUTER_SOURCE}\n.route(\n    \"/rocksdb/stats\", get(stats))");
     assert_eq!(offenders(&route_names(&planted)), ["/rocksdb/stats"]);
+}
+
+#[test]
+fn a_planted_metric_name_is_reported() {
+    let mut names = grax_server::scrape_metric_names();
+    names.push("store_rocksdb_wal_bytes");
+    assert_eq!(
+        offenders(&metric_names(&names)),
+        ["store_rocksdb_wal_bytes"]
+    );
 }

@@ -119,6 +119,37 @@ async fn sampled_scrape(app: &axum::Router) -> String {
     }
 }
 
+#[tokio::test]
+async fn the_listed_metric_names_are_the_ones_a_scrape_shows() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("metrics-names").unwrap());
+    let database =
+        OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let service =
+        ExecutionService::start(database.handle().clone(), ServerConfig::default()).unwrap();
+    let app = router(service.clone(), grax_wire::MIN_RESPONSE_BYTES);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The scheduler's state is shown once the store has been polled.
+    let text = loop {
+        let text = scrape(app.clone()).await.1;
+        if text.contains("\n# TYPE store_scheduler_state ") {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let shown: BTreeSet<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+    let listed = grax_server::scrape_metric_names();
+    let distinct: BTreeSet<&str> = listed.iter().copied().collect();
+    assert_eq!(distinct.len(), listed.len(), "{listed:?}");
+    assert_eq!(shown, distinct);
+    grax_server::shutdown(service).await.unwrap();
+}
+
 fn value<T: Copy + Into<u64>>(figure: &Figure<T>) -> u64 {
     match figure {
         Ok(Availability::Available(value)) => (*value).into(),

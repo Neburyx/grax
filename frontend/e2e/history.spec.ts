@@ -137,6 +137,9 @@ test('bounds what it draws of a long statement, and gives all of it', async ({ p
   }));
   expect(box.height).toBeLessThanOrEqual(3 * box.line + 1);
   expect(box.whole).toBeGreaterThan(box.height);
+  // The line breaks take none of the three lines: the string is in sight, not a hundred lines down.
+  const string = await text.locator('bdi').evaluate((element) => element.getClientRects()[0]?.top);
+  expect(string).toBeLessThan(box.bottom - 1);
   await expect(more).toBeInViewport({ ratio: 1 });
   expect((await more.boundingBox())?.y).toBeGreaterThanOrEqual(box.bottom - 1);
   await listed(page).click();

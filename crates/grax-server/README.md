@@ -45,7 +45,7 @@ The command line overrides the environment, which overrides the file.
 | `query.max_deadline_ms` | 300000 |
 
 A maximum set below 30000 lowers the default deadline with it, unless the default is set as well; a
-default set above the maximum is refused.
+default set above the maximum is refused, and the refusal names both keys.
 
 `server.listen` and `server.grpc_listen` must be loopback addresses; the binary refuses any other.
 
@@ -424,7 +424,9 @@ The single writer lane is one dedicated `grax-writer` thread draining a bounded 
 queue (`max_write_queue_depth`) — never `spawn_blocking`, since a durable commit's fsync must
 never run on an async runtime worker. The estimated size of a queued write's parameters,
 and of a read's while it waits and runs, is charged to the memory ceiling; a request whose parameters
-do not fit is refused with `ResourceLimit`. Every read runs against its own MVCC snapshot.
+do not fit is refused with `ResourceLimit`. Parameters are charged at the memory they take, which for
+lists of small maps is many times their size on the wire, so several such requests at once can get
+`ResourceLimit`. Every read runs against its own MVCC snapshot.
 
 Read admission has two independent bounds: `max_inflight_reads` caps **total** in-flight reads —
 queued **plus** actively executing, together — while `max_read_concurrency` caps only **actively

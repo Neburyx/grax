@@ -6,9 +6,9 @@ use std::time::Duration;
 
 #[allow(dead_code)] // not every file that includes this one asks for health
 const HEALTH: &str = "/grax.v1.Grax/Health";
-/// An uncompressed message of two bytes: `format_version` 2, the wire version.
+/// An uncompressed message of two bytes: `format_version` 3, the wire version.
 #[allow(dead_code)]
-const MESSAGE: [u8; 7] = [0, 0, 0, 0, 2, 0x08, 0x02];
+const MESSAGE: [u8; 7] = [0, 0, 0, 0, 2, 0x08, 0x03];
 
 const DATA: u8 = 0;
 const HEADERS: u8 = 1;

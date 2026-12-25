@@ -15,7 +15,13 @@ fn main() {
         .with_signals();
         let run = grax_server::run_host(input);
         // `run` is still held, so what it retained is not closed by a drop on the way out.
-        std::process::exit(i32::from(run.exit_class().code()));
+        let code = i32::from(run.exit_class().code());
+        if holds_database(run.close_status()) {
+            // An ordinary exit runs the exit handlers, and the storage engine's waits for its
+            // threads, one of which may be stuck. Every line that will be written is written.
+            signal_hook::low_level::exit(code);
+        }
+        std::process::exit(code);
     }
     #[cfg(not(unix))]
     {
@@ -29,4 +35,25 @@ fn main() {
             grax_server::ExitClass::ConfigurationInvalid.code(),
         ));
     }
+}
+
+/// Whether the run ended with a database it did not release.
+#[cfg(unix)]
+fn holds_database(close: Option<grax_server::ReleaseStatus>) -> bool {
+    use grax_server::ReleaseStatus;
+    close.is_some_and(|status| !matches!(status, ReleaseStatus::Released { .. }))
+}
+
+// Not in a module: the thread policy scan wants a binary root that declares none.
+#[cfg(unix)]
+#[test]
+fn only_a_database_that_was_not_released_is_held() {
+    use grax_server::ReleaseStatus;
+
+    assert!(!holds_database(None));
+    for overran in [false, true] {
+        assert!(!holds_database(Some(ReleaseStatus::Released { overran })));
+    }
+    assert!(holds_database(Some(ReleaseStatus::Refused)));
+    assert!(holds_database(Some(ReleaseStatus::NotCompleted)));
 }

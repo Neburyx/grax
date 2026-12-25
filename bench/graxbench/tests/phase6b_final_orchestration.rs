@@ -371,7 +371,7 @@ elif mode=='cli':
     r15_handoff_path.write_text(json.dumps(handoff15))
     r16_handoff_path=pathlib.Path(directory,'r16_handoff.json')
     r16_handoff_path.write_text(json.dumps(handoff16))
-    health={'format_version':2,'capabilities':{'format_version':2,'entries':[
+    health={'format_version':3,'capabilities':{'format_version':3,'entries':[
       {'id':entry['id'],'metadata':{'reserved':dict((pair['key'],pair['value']) for pair in entry['metadata'])}}
       for entry in matrix]}}
     health_path=pathlib.Path(directory,'health.json'); health_path.write_text(json.dumps(health))
@@ -451,7 +451,7 @@ elif mode=='adjacency':
   finally:
     for key,value in originals.items(): rs.FAMILIES[key]=value
 elif mode=='projection':
-  health={'format_version':2,'capabilities':{'format_version':2,'entries':[
+  health={'format_version':3,'capabilities':{'format_version':3,'entries':[
     {'id':entry['id'],'metadata':{'reserved':dict((pair['key'],pair['value']) for pair in entry['metadata'])}}
     for entry in matrix]}}
   assert ar.capability_projection(health)==matrix

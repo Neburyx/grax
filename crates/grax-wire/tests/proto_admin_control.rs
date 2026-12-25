@@ -42,7 +42,7 @@ const BASELINE: [(&str, &[(&str, &str)]); 6] = [
         "cap.v2.streaming_terminal",
         &[("grammar", "header-rows-terminal")],
     ),
-    ("cap.v2.wire_format", &[("version", "2")]),
+    ("cap.v2.wire_format", &[("version", "3")]),
 ];
 
 const HANDLE: &str = "AAECAwQFBgcICQoLDA0ODw";
@@ -179,7 +179,7 @@ fn capability_baseline_round_trips_through_bytes_with_the_version_stamped() {
 #[test]
 fn capability_decode_checks_version_order_and_required_members() {
     let one = || vec![proto_entry("cap.a", &[])];
-    for version in [0, 1, 3, u32::MAX] {
+    for version in [0, 1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         let mut stale = advertisement(one());
         stale.format_version = version;
         assert_eq!(
@@ -373,7 +373,7 @@ fn health_requires_capabilities_and_checks_both_versions() {
         "grax.proto:156, U-47"
     );
 
-    for version in [1, 3] {
+    for version in [1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1] {
         let mut stale = valid.clone();
         stale.format_version = version;
         // The outer version wins over a missing advertisement and an unknown state.
@@ -538,12 +538,12 @@ fn cancel_request_round_trips_in_the_http_shape() {
 
     // The request version is held, not stamped: consumers send unsupported ones on purpose.
     let held = WireCancelRequest {
-        format_version: WireVersion(3),
+        format_version: WireVersion(WIRE_VERSION.0 + 1),
         handle,
         control: WireControlMetadata::default(),
     };
     let encoded = proto::wire_cancel_request_to_proto(&held);
-    assert_eq!(encoded.format_version, 3);
+    assert_eq!(encoded.format_version, WIRE_VERSION.0 + 1);
     assert_eq!(
         proto::proto_to_cancel_request(&encoded),
         Err(WireError::UnsupportedVersion)
@@ -552,9 +552,9 @@ fn cancel_request_round_trips_in_the_http_shape() {
 
 #[test]
 fn cancel_request_checks_version_first_and_requires_a_handle() {
-    // grpc.rs:2579-2601: a version CURRENT + 1 with no handle is UnsupportedVersion; with
-    // CURRENT it is InvalidArgument.
-    for version in [0, 1, WIRE_VERSION.0 + 1, u32::MAX] {
+    // grpc.rs:2579-2601: another version with no handle is UnsupportedVersion; with CURRENT it
+    // is InvalidArgument.
+    for version in [0, 1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         let request = proto::CancelRequest {
             format_version: version,
             handle: None,
@@ -671,7 +671,7 @@ fn cancel_response_is_stamped_and_checked() {
             format_version: WireVersion::CURRENT
         })
     );
-    for version in [0, 1, 3, u32::MAX] {
+    for version in [0, 1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         assert_eq!(
             proto::proto_to_cancel_response(&proto::CancelResponse {
                 format_version: version

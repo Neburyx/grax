@@ -1,1 +1,0 @@
-&The database configuration is invalid.

@@ -578,6 +578,7 @@ async fn the_whole_answer_of_the_route_parses_and_names_no_engine() {
     assert!(found.types.keys().all(|name| name.starts_with("store_")));
     assert_eq!(found.named("store_scheduler_failing_subjects").len(), 1);
     assert!(!found.named("store_readiness").is_empty());
+    assert!(!found.named("store_scheduler_state").is_empty());
     names_no_engine(&body);
     crate::shutdown(service).await.unwrap();
 }

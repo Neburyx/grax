@@ -466,13 +466,12 @@ involved.
 ## Readiness
 
 `ExecutionService::readiness()` says whether the service should be given work: `ready`, `degraded`
-(ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds. `Health`
-carries the answer, the reasons and, for a condition that is held, the time left over HTTP and gRPC
-(`spec/wire-format.md`). The service looks about
-once a second and logs a change it finds as `readiness changed`, with the generation of the answer
-it saw and the storage engine's name (`engine_identity`), so one that comes and goes between two
-looks, as a short compaction can, is not logged; in a shutdown the last such line is the one that says
-the service is draining.
+(ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds.
+`Health` carries the answer, the reasons and, for a condition that is held, the time left over HTTP
+and gRPC (`spec/wire-format.md`). The service looks about once a second and logs a change it finds
+as `readiness changed`, with the generation of the answer it saw and the storage engine's name
+(`engine_identity`). A change that comes and goes between two looks, as a short compaction can, is
+therefore not logged. In a shutdown the last such line is the one that says the service is draining.
 
 The service polls its store about once a second. One thread of its own makes the engine calls and
 a second publishes the answer, which itself calls no engine:

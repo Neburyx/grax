@@ -2607,7 +2607,7 @@ mod phase5_tests {
             assert!(response.headers().contains_key("x-request-id"));
             assert_eq!(
                 response_bytes(response).await,
-                Bytes::from_static(br#"{"format_version":2}"#)
+                Bytes::from_static(br#"{"format_version":3}"#)
             );
         }
 
@@ -3036,7 +3036,7 @@ mod phase5_tests {
             "params": {},
             "mode": "read",
             "framing": "json",
-            "format_version": 2
+            "format_version": 3
         })
         .to_string();
         let malformed_http = app
@@ -3077,7 +3077,7 @@ mod phase5_tests {
             "params": {},
             "mode": "read",
             "framing": "json",
-            "format_version": 2
+            "format_version": 3
         })
         .to_string();
         let noncanonical_http = app
@@ -3751,7 +3751,7 @@ mod phase5_tests {
             let handle = WireQueryHandle::from_bytes([index as u8 + 20; 16]);
             let before = service.query_registry_counts_for_test();
             let raw = format!(
-                r#"{{"query_handle":"{}","requested_deadline":{payload},"statement":"RETURN 1 AS n","params":{{}},"mode":"read","framing":"json","format_version":2}}"#,
+                r#"{{"query_handle":"{}","requested_deadline":{payload},"statement":"RETURN 1 AS n","params":{{}},"mode":"read","framing":"json","format_version":3}}"#,
                 handle.as_str()
             );
             let response = app

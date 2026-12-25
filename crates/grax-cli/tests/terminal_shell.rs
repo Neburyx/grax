@@ -2307,7 +2307,7 @@ fn terminal_invalid_format_selection_is_actionable_and_preserves_session_state()
     // --- The preserved format still renders JSON, exactly once, with the exact expected payload
     // for `RETURN 1` -- a wrong fallback to `Table` would silently produce table output instead
     // and this exact pattern would never match. ---
-    const JSON_RESULT_PAT: &str = r#"\{"format_version":2,"handle":null,"effective_deadline":null,"body":\{"kind":"rows","columns":\["expr"\],"rows":\[\[1\]\],"stats":\{"rows_returned":1\}\}\}"#;
+    const JSON_RESULT_PAT: &str = r#"\{"format_version":3,"handle":null,"effective_deadline":null,"body":\{"kind":"rows","columns":\["expr"\],"rows":\[\[1\]\],"stats":\{"rows_returned":1\}\}\}"#;
     settle_after_help_fence(&mut session);
     session
         .send_line("RETURN 1;")

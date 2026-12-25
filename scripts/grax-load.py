@@ -91,7 +91,7 @@ def send(host, port, statement, mode="auto", retries=6):
         return json.dumps({
             "query_handle": secrets.token_urlsafe(16),  # 16 random bytes, unpadded base64url
             "statement": statement, "params": {}, "mode": mode,
-            "framing": "json", "format_version": 2,
+            "framing": "json", "format_version": 3,
         })
 
     body = new_body()

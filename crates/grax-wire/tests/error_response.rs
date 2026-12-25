@@ -2,17 +2,18 @@
 //! encode (F1).
 
 use grax_core::ErrorCode;
+use grax_wire::WIRE_VERSION;
 use grax_wire::{
     decode_error_response, from_json, to_json, WireError, WireErrorCode, WireErrorResponse,
     WirePlanDocument, WirePlanNode, WirePlanProfile, WireVersion, MAX_NESTING_DEPTH,
 };
 
 /// spec :604.
-const SPEC_PARTIAL: &str = r#"{"format_version":2,"code":"RESOURCE_LIMIT","message":"The operation exceeded a configured resource limit.","partial_plan":{"segments":[{"id":0,"name":"Projection","args":[],"children":[],"profile":{"rows":2,"work":3,"time_coarse":"17000"}}]}}"#;
+const SPEC_PARTIAL: &str = r#"{"format_version":3,"code":"RESOURCE_LIMIT","message":"The operation exceeded a configured resource limit.","partial_plan":{"segments":[{"id":0,"name":"Projection","args":[],"children":[],"profile":{"rows":2,"work":3,"time_coarse":"17000"}}]}}"#;
 
 /// spec :610; http.rs:1610-1616.
 const LAST_RESORT: &str =
-    r#"{"format_version":2,"code":"INTERNAL_ERROR","message":"An internal error occurred."}"#;
+    r#"{"format_version":3,"code":"INTERNAL_ERROR","message":"An internal error occurred."}"#;
 
 fn spec() -> String {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/wire-format.md");
@@ -121,7 +122,7 @@ fn golden_failure_is_value_equal_and_omits_partial_plan() {
 
 #[test]
 fn held_version_is_serialized_and_rejected_on_decode() {
-    for version in [1, 3, u32::MAX] {
+    for version in [1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         let held = failure(WireVersion(version), ErrorCode::InvalidQuery);
         let json = to_json(&held).expect("encode held version");
         assert!(
@@ -150,42 +151,42 @@ fn held_version_is_serialized_and_rejected_on_decode() {
 #[test]
 fn decode_rejects_unknown_missing_and_malformed_members() {
     let codec_bodies = [
-        r#"{"format_version":2,"message":"m"}"#,
-        r#"{"format_version":2,"code":"BUSY"}"#,
-        r#"{"format_version":2,"code":"BUSY","message":"m","extra":1}"#,
-        r#"{"format_version":2,"code":"BUSY","message":"m","partial_plan":null}"#,
-        r#"{"format_version":2,"code":"BUSY","message":"m","partial_plan" : null }"#,
-        r#"{"format_version":2,"code":"NOT_A_CODE","message":"m"}"#,
-        r#"{"format_version":2,"code":"busy","message":"m"}"#,
-        r#"{"format_version":2,"code":{"BUSY":null},"message":"m"}"#,
-        r#"{"format_version":2,"code":5,"message":"m"}"#,
-        r#"{"format_version":2,"code":"BUSY","message":5}"#,
-        r#"{"format_version":2,"code":"BUSY","message":null}"#,
-        r#"[2,"BUSY","m"]"#,
-        r#"{"format_version":2,"code":"BUSY","message":"m""#,
+        r#"{"format_version":3,"message":"m"}"#,
+        r#"{"format_version":3,"code":"BUSY"}"#,
+        r#"{"format_version":3,"code":"BUSY","message":"m","extra":1}"#,
+        r#"{"format_version":3,"code":"BUSY","message":"m","partial_plan":null}"#,
+        r#"{"format_version":3,"code":"BUSY","message":"m","partial_plan" : null }"#,
+        r#"{"format_version":3,"code":"NOT_A_CODE","message":"m"}"#,
+        r#"{"format_version":3,"code":"busy","message":"m"}"#,
+        r#"{"format_version":3,"code":{"BUSY":null},"message":"m"}"#,
+        r#"{"format_version":3,"code":5,"message":"m"}"#,
+        r#"{"format_version":3,"code":"BUSY","message":5}"#,
+        r#"{"format_version":3,"code":"BUSY","message":null}"#,
+        r#"[3,"BUSY","m"]"#,
+        r#"{"format_version":3,"code":"BUSY","message":"m""#,
         r#"{"code":"BUSY","message":"m"}"#,
         // Plan faults inside `partial_plan`: serde's array form and an extra member.
-        r#"{"format_version":2,"code":"BUSY","message":"m","partial_plan":[[]]}"#,
-        r#"{"format_version":2,"code":"BUSY","message":"m","partial_plan":{"segments":[[0,"N",[],[]]]}}"#,
-        r#"{"format_version":2,"code":"BUSY","message":"m","partial_plan":{"segments":[],"extra":1}}"#,
+        r#"{"format_version":3,"code":"BUSY","message":"m","partial_plan":[[]]}"#,
+        r#"{"format_version":3,"code":"BUSY","message":"m","partial_plan":{"segments":[[0,"N",[],[]]]}}"#,
+        r#"{"format_version":3,"code":"BUSY","message":"m","partial_plan":{"segments":[],"extra":1}}"#,
     ];
     for body in codec_bodies {
         assert!(is_codec(&decode(body)), "{body}: {:?}", decode(body));
     }
     let duplicates = [
-        r#"{"format_version":2,"code":"BUSY","message":"m","message":"n"}"#,
-        r#"{"format_version":2,"code":"BUSY","message":"m","partial_plan":{"segments":[],"segments":[]}}"#,
+        r#"{"format_version":3,"code":"BUSY","message":"m","message":"n"}"#,
+        r#"{"format_version":3,"code":"BUSY","message":"m","partial_plan":{"segments":[],"segments":[]}}"#,
     ];
     for body in duplicates {
         assert_eq!(decode(body), Err(WireError::DuplicateKey), "{body}");
     }
     // An unknown member's name is never echoed.
-    let error = decode(r#"{"format_version":2,"code":"BUSY","message":"m","ECHO_SENTINEL":1}"#)
+    let error = decode(r#"{"format_version":3,"code":"BUSY","message":"m","ECHO_SENTINEL":1}"#)
         .expect_err("unknown member");
     assert!(!error.to_string().contains("ECHO_SENTINEL"), "{error}");
     // Members decode in any order and with whitespace.
     assert_eq!(
-        decode(r#" { "message" : "m" , "code" : "BUSY" , "format_version" : 2 } "#),
+        decode(r#" { "message" : "m" , "code" : "BUSY" , "format_version" : 3 } "#),
         Ok(WireErrorResponse {
             format_version: WireVersion::CURRENT,
             code: WireErrorCode::Busy,
@@ -209,17 +210,17 @@ fn success_and_terminal_envelopes_never_decode_as_errors() {
     ];
     for body in bodies {
         let envelope = format!(
-            r#"{{"format_version":2,"handle":"{handle}","effective_deadline":{deadline},"body":{body}}}"#
+            r#"{{"format_version":3,"handle":"{handle}","effective_deadline":{deadline},"body":{body}}}"#
         );
         assert!(is_codec(&decode(&envelope)), "{envelope}");
         let bare = format!(
-            r#"{{"format_version":2,"handle":null,"effective_deadline":null,"body":{body}}}"#
+            r#"{{"format_version":3,"handle":null,"effective_deadline":null,"body":{body}}}"#
         );
         assert!(is_codec(&decode(&bare)), "{bare}");
     }
     // An error body inside a terminal envelope carries `code` and `message`, but the envelope
     // members around it still refuse it.
-    let terminal_error = r#"{"format_version":2,"code":"BUSY","message":"m","body":{"kind":"error","code":"BUSY","message":"m"}}"#;
+    let terminal_error = r#"{"format_version":3,"code":"BUSY","message":"m","body":{"kind":"error","code":"BUSY","message":"m"}}"#;
     assert!(is_codec(&decode(terminal_error)));
 }
 
@@ -257,7 +258,7 @@ fn over_deep_plan_fails_to_encode_alone_and_as_partial_plan() {
     assert_eq!(to_json(&with_plan(two)), Err(WireError::NestingTooDeep));
 
     let over_json = format!(
-        r#"{{"format_version":2,"code":"RESOURCE_LIMIT","message":"m","partial_plan":{}}}"#,
+        r#"{{"format_version":3,"code":"RESOURCE_LIMIT","message":"m","partial_plan":{}}}"#,
         chain_json(MAX_NESTING_DEPTH + 1)
     );
     assert_eq!(decode(&over_json), Err(WireError::NestingTooDeep));

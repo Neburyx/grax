@@ -2,6 +2,7 @@
 //! decoders, the `MAX_CAPABILITY_*` bounds, the stored advertisement version (round-1 B1) and the
 //! health shapes' exclusivity across every strict decoder (W3 holistic N3).
 
+use grax_wire::WIRE_VERSION;
 use std::collections::BTreeMap;
 
 use grax_wire::{
@@ -40,25 +41,25 @@ const BASELINE: [(&str, &[(&str, &str)]); 6] = [
         "cap.v2.streaming_terminal",
         &[("grammar", "header-rows-terminal")],
     ),
-    ("cap.v2.wire_format", &[("version", "2")]),
+    ("cap.v2.wire_format", &[("version", "3")]),
 ];
 
 const BASELINE_JSON: &str = concat!(
-    r#"{"format_version":2,"entries":["#,
+    r#"{"format_version":3,"entries":["#,
     r#"{"id":"cap.v2.buffered_terminal","metadata":{"reserved":{"grammar":"terminal-envelope"}}},"#,
     r#"{"id":"cap.v2.deadline_policy","metadata":{"reserved":{"policy":"server-default-and-maximum"}}},"#,
     r#"{"id":"cap.v2.owner_cancel","metadata":{"reserved":{"semantics":"owner-effect-idempotent"}}},"#,
     r#"{"id":"cap.v2.query_handle","metadata":{"reserved":{"entropy":"128-bit-csprng","producer":"client","server_validation":"canonical-form-only"}}},"#,
     r#"{"id":"cap.v2.streaming_terminal","metadata":{"reserved":{"grammar":"header-rows-terminal"}}},"#,
-    r#"{"id":"cap.v2.wire_format","metadata":{"reserved":{"version":"2"}}}"#,
+    r#"{"id":"cap.v2.wire_format","metadata":{"reserved":{"version":"3"}}}"#,
     "]}"
 );
 
-/// Tier-3 fixture `crates/grax-wire/fixtures/v2/health/capability_populated.json`, as recorded in
+/// Tier-3 fixture `crates/grax-wire/fixtures/v3/health/capability_populated.json`, as recorded in
 /// `bench/claim-surface-inventory.json`.
-const HEALTH_FIXTURE: &str = r#"{"format_version":2,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":2,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]}}"#;
+const HEALTH_FIXTURE: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]}}"#;
 
-const EMPTY_ADVERTISEMENT: &str = r#"{"format_version":2,"entries":[]}"#;
+const EMPTY_ADVERTISEMENT: &str = r#"{"format_version":3,"entries":[]}"#;
 
 const SENTINEL: &str = "ECHOSENTINEL";
 
@@ -95,7 +96,7 @@ fn quoted(text: &str) -> String {
 
 fn advertisement_json(entries: &[String]) -> String {
     format!(
-        r#"{{"format_version":2,"entries":[{}]}}"#,
+        r#"{{"format_version":3,"entries":[{}]}}"#,
         entries.join(",")
     )
 }
@@ -134,8 +135,9 @@ fn health(
 /// `decode_health_response`), asserting they agree.
 fn decode_both(advertisement: &str) -> Result<WireCapabilityAdvertisement, WireError> {
     let direct = from_json::<WireCapabilityAdvertisement>(advertisement);
-    let embedded = decode_health_response(health_json(2, Some(advertisement)).as_bytes())
-        .map(|h| h.capabilities);
+    let embedded =
+        decode_health_response(health_json(WIRE_VERSION.0, Some(advertisement)).as_bytes())
+            .map(|h| h.capabilities);
     assert_eq!(direct, embedded, "{advertisement}");
     direct
 }
@@ -180,7 +182,7 @@ fn shape_matches_r15_evidence() {
     let keys: Vec<&str> = object.keys().map(String::as_str).collect();
     assert_eq!(keys.len(), 2);
     assert!(keys.contains(&"format_version") && keys.contains(&"entries"));
-    assert_eq!(object["format_version"], Value::from(2));
+    assert_eq!(object["format_version"], Value::from(3));
     let entries = object["entries"].as_array().expect("entries array");
     assert_eq!(entries.len(), BASELINE.len());
     let mut previous = String::new();
@@ -486,7 +488,7 @@ fn strict_levels() {
 
     echo_free(
         decode_both(&format!(
-            r#"{{"format_version":2,"entries":[],"{SENTINEL}":1}}"#
+            r#"{{"format_version":3,"entries":[],"{SENTINEL}":1}}"#
         )),
         "unknown advertisement member",
     );
@@ -496,7 +498,7 @@ fn strict_levels() {
         )])),
         "unknown entry member",
     );
-    echo_free(decode_both(r#"{"format_version":2}"#), "missing entries");
+    echo_free(decode_both(r#"{"format_version":3}"#), "missing entries");
     echo_free(
         decode_both(&advertisement_json(&[r#"{"id":"cap.a"}"#.to_owned()])),
         "missing metadata",
@@ -509,7 +511,7 @@ fn strict_levels() {
     );
     for entries in ["{}", "null", r#""x""#, "1"] {
         echo_free(
-            decode_both(&format!(r#"{{"format_version":2,"entries":{entries}}}"#)),
+            decode_both(&format!(r#"{{"format_version":3,"entries":{entries}}}"#)),
             entries,
         );
     }
@@ -533,7 +535,7 @@ fn strict_levels() {
     // Repeated members at the advertisement and entry levels.
     assert_eq!(
         decode_both(&format!(
-            r#"{{"format_version":2,"entries":[],"entries":[{good_entry}]}}"#
+            r#"{{"format_version":3,"entries":[],"entries":[{good_entry}]}}"#
         )),
         Err(WireError::DuplicateKey)
     );
@@ -583,7 +585,7 @@ fn health_fixture_and_states() {
         assert!(text.contains(&format!(r#""state":"{spelling}""#)), "{text}");
         assert_eq!(decode_health_response(text.as_bytes()), Ok(document));
     }
-    let running = health_json(2, None);
+    let running = health_json(WIRE_VERSION.0, None);
     for bad in [
         r#""Running""#,
         r#""unknown""#,
@@ -608,7 +610,7 @@ fn health_fixture_and_states() {
     stale.format_version = WireVersion(1);
     stale.config_fingerprint = u64::MAX;
     let text = to_json(&stale).expect("encode");
-    assert!(text.starts_with(r#"{"format_version":2,"#), "{text}");
+    assert!(text.starts_with(r#"{"format_version":3,"#), "{text}");
     assert!(
         text.contains(r#""config_fingerprint":18446744073709551615,"#),
         "{text}"
@@ -622,7 +624,7 @@ fn health_fixture_and_states() {
 fn decode_health_response_checks_versions() {
     let decode = |text: &str| decode_health_response(text.as_bytes());
 
-    for version in [1, u32::MAX] {
+    for version in [1, WIRE_VERSION.0 - 1, u32::MAX] {
         let malformed = format!(r#"{{"format_version":{version},"state":7,"extra":[]}}"#);
         assert_eq!(decode(&malformed), Err(WireError::UnsupportedVersion));
         assert_eq!(
@@ -632,24 +634,24 @@ fn decode_health_response_checks_versions() {
     }
 
     // The embedded advertisement's own version.
-    for version in [1, 3, u32::MAX] {
+    for version in [1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         let nested = format!(r#"{{"format_version":{version},"entries":7}}"#);
         assert_eq!(
-            decode(&health_json(2, Some(&nested))),
+            decode(&health_json(WIRE_VERSION.0, Some(&nested))),
             Err(WireError::UnsupportedVersion)
         );
         assert_eq!(
-            from_json::<WireHealthResponse>(&health_json(2, Some(&nested))),
+            from_json::<WireHealthResponse>(&health_json(WIRE_VERSION.0, Some(&nested))),
             Err(WireError::UnsupportedVersion)
         );
     }
     assert!(matches!(
-        decode(&health_json(2, Some(r#"{"entries":[]}"#))),
+        decode(&health_json(WIRE_VERSION.0, Some(r#"{"entries":[]}"#))),
         Err(WireError::Codec(_))
     ));
 
     // Absent → the empty current advertisement; `null` refused on both paths (N8).
-    let absent = decode(&health_json(2, None)).expect("absent capabilities");
+    let absent = decode(&health_json(WIRE_VERSION.0, None)).expect("absent capabilities");
     assert_eq!(absent.capabilities, WireCapabilityAdvertisement::default());
     assert_eq!(
         absent.capabilities,
@@ -660,14 +662,14 @@ fn decode_health_response_checks_versions() {
         EMPTY_ADVERTISEMENT
     );
     for result in [
-        decode(&health_json(2, Some("null"))),
-        from_json::<WireHealthResponse>(&health_json(2, Some("null"))),
+        decode(&health_json(WIRE_VERSION.0, Some("null"))),
+        from_json::<WireHealthResponse>(&health_json(WIRE_VERSION.0, Some("null"))),
     ] {
         assert!(matches!(result, Err(WireError::Codec(_))), "{result:?}");
     }
 
     // Members.
-    let full = health_json(2, Some(EMPTY_ADVERTISEMENT));
+    let full = health_json(WIRE_VERSION.0, Some(EMPTY_ADVERTISEMENT));
     let extra = full.replacen('{', &format!(r#"{{"{SENTINEL}":1,"#), 1);
     let error = decode(&extra).expect_err("unknown member");
     assert!(matches!(&error, WireError::Codec(m) if !m.contains(SENTINEL)));
@@ -712,17 +714,18 @@ fn decode_health_response_checks_versions() {
         );
     }
     let members_reversed = format!(
-        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":2}}"#
+        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":3}}"#
     );
     assert_eq!(decode(&members_reversed), Ok(absent));
 }
 
 #[test]
 fn lax_paths_keep_the_strict_advertisement() {
-    let absent = from_json::<WireHealthResponse>(&health_json(2, None)).expect("lax decode");
+    let absent =
+        from_json::<WireHealthResponse>(&health_json(WIRE_VERSION.0, None)).expect("lax decode");
     assert_eq!(absent.capabilities, WireCapabilityAdvertisement::default());
 
-    for version in ["1", "3", r#""2""#] {
+    for version in ["1", "2", "4", r#""3""#] {
         let text = format!(r#"{{"format_version":{version},"entries":[]}}"#);
         assert!(
             from_json::<WireCapabilityAdvertisement>(&text).is_err(),
@@ -790,51 +793,51 @@ const OTHER_DECODERS: [(&str, Probe, &str); 9] = [
     (
         "request",
         |b| decode_request(b).is_ok(),
-        r#"{"query_handle":"AAECAwQFBgcICQoLDA0ODw","requested_deadline":null,"statement":"RETURN $p","params":{},"mode":"read","framing":"json","format_version":2}"#,
+        r#"{"query_handle":"AAECAwQFBgcICQoLDA0ODw","requested_deadline":null,"statement":"RETURN $p","params":{},"mode":"read","framing":"json","format_version":3}"#,
     ),
     // terminal_shell.rs:2310.
     (
         "response",
         |b| decode_response(b).is_ok(),
-        r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"rows","columns":["expr"],"rows":[[1]],"stats":{"rows_returned":1}}}"#,
+        r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"rows","columns":["expr"],"rows":[[1]],"stats":{"rows_returned":1}}}"#,
     ),
     // spec :537.
     (
         "error",
         |b| decode_error_response(b).is_ok(),
-        r#"{"format_version":2,"code":"SYNTAX_ERROR","message":"The statement is not valid."}"#,
+        r#"{"format_version":3,"code":"SYNTAX_ERROR","message":"The statement is not valid."}"#,
     ),
     // embedded_backend.rs:1280-1281.
     (
         "terminal",
         |b| decode_terminal_envelope(b).is_ok(),
-        r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":1}}}"#,
+        r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":1}}}"#,
     ),
     (
         "cancel",
         |b| decode_cancel_request(b).is_ok(),
-        r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}"#,
+        r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}"#,
     ),
     // spec :425, :486, :517 (the rest of `tests/admin_documents.rs`'s goldens).
     (
         "index ddl request",
         |b| decode_index_ddl_request(b).is_ok(),
-        r#"{"label":"Person","property":"name","format_version":2}"#,
+        r#"{"label":"Person","property":"name","format_version":3}"#,
     ),
     (
         "index job",
         |b| decode_index_job(b).is_ok(),
-        r#"{"format_version":2,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}"#,
+        r#"{"format_version":3,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}"#,
     ),
     (
         "index list",
         |b| decode_index_list(b).is_ok(),
-        r#"{"format_version":2,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}"#,
+        r#"{"format_version":3,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}"#,
     ),
     (
         "schema",
         |b| decode_schema_response(b).is_ok(),
-        r#"{"format_version":2,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}"#,
+        r#"{"format_version":3,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}"#,
     ),
 ];
 

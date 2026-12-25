@@ -1,6 +1,7 @@
 //! The Control family's boundary and version cases: each versioned document class
-//! rewritten to `format_version` 1, in every encoding a strict in-crate decoder refuses it in; the
-//! non-canonical spellings; and the encoded-byte bounds, each at its limit and one over.
+//! rewritten to the version before the current one, in every encoding a strict in-crate decoder
+//! refuses it in; the non-canonical spellings; and the encoded-byte bounds, each at its limit and
+//! one over.
 
 use serde_json::json;
 
@@ -8,7 +9,12 @@ use super::build::{json_case, protobuf_bytes_case, protobuf_case};
 use super::health_admin::advertisement;
 use super::seed::checked;
 use super::{FixtureCase, FixtureEncoding, FixtureFamily};
-use crate::{proto, WireCell, MAX_CAPABILITY_ENTRIES, MAX_NESTING_DEPTH, MAX_VALUE_BYTES};
+use crate::{
+    proto, WireCell, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_NESTING_DEPTH, MAX_VALUE_BYTES,
+};
+
+/// The version of the refused cases: the one before the current one.
+const PRIOR: u32 = WireVersion::CURRENT.0 - 1;
 
 /// `(class, the valid case rewritten)`. `WireCancelResponse` has no strict JSON decoder (its derive
 /// accepts any version), so it has no JSON row.
@@ -37,35 +43,39 @@ type Rewrite = fn(&[u8]) -> Vec<u8>;
 /// by the server, and nothing in-crate decodes `SchemaResponse`, so none of them has a row.
 const PROTOBUF: [(&str, &str, Rewrite); 7] = [
     ("response", "response.committed.protobuf", |b| {
-        reversioned(b, |m: &mut proto::RowBatch| m.format_version = 1)
+        reversioned(b, |m: &mut proto::RowBatch| m.format_version = PRIOR)
     }),
     ("error_response", "error.invalid_argument.protobuf", |b| {
-        reversioned(b, |m: &mut proto::ErrorDetail| m.format_version = 1)
+        reversioned(b, |m: &mut proto::ErrorDetail| m.format_version = PRIOR)
     }),
     (
         "terminal_envelope",
         "control.terminal_clean.protobuf",
-        |b| reversioned(b, |m: &mut proto::TerminalEnvelope| m.format_version = 1),
+        |b| {
+            reversioned(b, |m: &mut proto::TerminalEnvelope| {
+                m.format_version = PRIOR
+            })
+        },
     ),
     ("cancel_request", "control.cancel_request.protobuf", |b| {
-        reversioned(b, |m: &mut proto::CancelRequest| m.format_version = 1)
+        reversioned(b, |m: &mut proto::CancelRequest| m.format_version = PRIOR)
     }),
     ("cancel_response", "control.cancel_response.protobuf", |b| {
-        reversioned(b, |m: &mut proto::CancelResponse| m.format_version = 1)
+        reversioned(b, |m: &mut proto::CancelResponse| m.format_version = PRIOR)
     }),
     (
         "capability_advertisement",
         "control.capability_advertisement.protobuf",
         |b| {
             reversioned(b, |m: &mut proto::CapabilityAdvertisement| {
-                m.format_version = 1
+                m.format_version = PRIOR
             })
         },
     ),
     (
         "health_response",
         "health.capability_populated.protobuf",
-        |b| reversioned(b, |m: &mut proto::HealthResponse| m.format_version = 1),
+        |b| reversioned(b, |m: &mut proto::HealthResponse| m.format_version = PRIOR),
     ),
 ];
 
@@ -138,7 +148,7 @@ fn capability_entry_cases(cases: &mut Vec<FixtureCase>) {
         .iter()
         .map(|id| json!({"id": id, "metadata": {"reserved": {}}}))
         .collect();
-    let one_over = json!({"entries": entries, "format_version": 2});
+    let one_over = json!({"entries": entries, "format_version": WireVersion::CURRENT.0});
     let bytes = serde_json::to_vec(&one_over).expect("the one-over document encodes");
     cases.push(raw_json_case("bound_capability_entries_one_over", bytes));
 }
@@ -201,7 +211,7 @@ fn raw_json_case(name: &str, bytes: Vec<u8>) -> FixtureCase {
 fn json_reversioned(bytes: &[u8]) -> Vec<u8> {
     let mut document: serde_json::Value =
         serde_json::from_slice(bytes).expect("a valid case is JSON");
-    document["format_version"] = serde_json::Value::from(1);
+    document["format_version"] = serde_json::Value::from(PRIOR);
     serde_json::to_vec(&document).expect("a reversioned document encodes")
 }
 

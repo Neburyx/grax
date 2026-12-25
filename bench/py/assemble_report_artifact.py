@@ -245,9 +245,9 @@ def _accepted_r16_rows(cells_path: Path, parity_path: Path, isolation_path: Path
 
 def capability_projection(health: object) -> list[dict[str, object]]:
     """Project only the four report-authoring matrix facts from the live health response."""
-    if not isinstance(health, dict) or health.get("format_version") != 2 \
+    if not isinstance(health, dict) or health.get("format_version") != 3 \
             or not isinstance(health.get("capabilities"), dict) \
-            or health["capabilities"].get("format_version") != 2 \
+            or health["capabilities"].get("format_version") != 3 \
             or not isinstance(health["capabilities"].get("entries"), list):
         raise AssemblyError("live capability advertisement is malformed")
     wanted = set(SUPPORTED_MATRIX_IDS)

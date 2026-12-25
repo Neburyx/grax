@@ -455,9 +455,9 @@ fn buffered_and_ndjson_encoder_shapes() {
     let rendered = render_ndjson(&[], &[vec![]]).unwrap();
     assert_eq!(
         rendered,
-        "{\"kind\":\"header\",\"format_version\":2,\"columns\":[]}\n\
+        "{\"kind\":\"header\",\"format_version\":3,\"columns\":[]}\n\
          {\"kind\":\"row\",\"values\":[]}\n\
-         {\"kind\":\"terminal\",\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\
+         {\"kind\":\"terminal\",\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\
          \"body\":{\"kind\":\"clean\",\"stats\":{\"rows_returned\":1}}}\n"
     );
     let MachineRenderError::Conversion(error) =
@@ -1409,7 +1409,7 @@ const S3A_FACTS: &[(&str, &[(&str, &str)])] = &[
         "cap.v2.streaming_terminal",
         &[("grammar", "header-rows-terminal")],
     ),
-    ("cap.v2.wire_format", &[("version", "2")]),
+    ("cap.v2.wire_format", &[("version", "3")]),
 ];
 
 /// `capabilities.rs:62-67`: one borrowed contribution.
@@ -1783,7 +1783,7 @@ fn capability_read_shapes() {
             .reserved()
             .get("version")
             .map(String::as_str),
-        Some("2")
+        Some("3")
     );
 
     // capabilities.rs:620-640: every metadata pair, by reference.

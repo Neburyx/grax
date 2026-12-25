@@ -158,8 +158,9 @@ not reach a panic hook your program installed earlier. Other threads are unaffec
 you build is yours. A process that replaces the hook afterwards loses the protection. A close that
 gave up on a stuck disk operation returns with the database still held: dropping what `run_host`
 returned, or an ordinary process exit, can then wait without limit, which the binary avoids as
-described above. While a call into the storage engine has not returned at all, neither the exit
-number nor a limit on how long the exit takes is guaranteed.
+described above. While a call into the storage engine is still running, such an exit can also crash
+with a segmentation fault (seen on Linux). While a call into the storage engine has not returned at
+all, neither the exit number nor a limit on how long the exit takes is guaranteed.
 
 The server does not wait for ever to end. Once the database close has returned or will not
 run, or where no database was opened, and no accepted write or late close is left, it has
@@ -226,6 +227,7 @@ convenience `router` wrapper) build the complete route surface:
 |---|---|---|
 | `POST` | `/query` | Execute a query (read, write, or DDL, per the request's mode) |
 | `GET` | `/health` | Service health/introspection |
+| `GET` | `/metrics` | Store metrics as plain text; not subject to `max_response_bytes` |
 | `GET` | `/indexes` | Enumerate indexes |
 | `POST` | `/indexes` | Create an index (committing) |
 | `DELETE` | `/indexes` | Drop an index (committing) |

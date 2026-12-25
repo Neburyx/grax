@@ -1,0 +1,271 @@
+//! The one thread that reads the store's figures into the registry, on a fixed schedule.
+//!
+//! Both reads can wait on the engine's mutex, so no scrape and no async worker makes them. The
+//! thread makes one read at a time, and holds the database only while it reads.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use grax_storage::{Availability, Database, Figure, StoreFileSignals, StoreSignals};
+
+use super::catalogue::{Group, Signal};
+use super::registry::{Reading, Reason, Registry};
+use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
+
+/// The time between the starts of two reads of each group, in the order of [`Group::ALL`]. A walk
+/// of the store directory costs more the more files there are, so it runs less often.
+const INTERVALS: [Duration; Group::ALL.len()] = [Duration::from_secs(10), Duration::from_secs(60)];
+
+/// How old a read may be for a dropped service to still wait it out.
+const DROP_GRACE: Duration = Duration::from_secs(1);
+
+/// What a test runs inside each read of the next service started on its thread.
+#[cfg(test)]
+type SampleHook = Box<dyn FnMut() + Send>;
+
+#[cfg(test)]
+thread_local! {
+    static PLANTED_HOOK: std::cell::Cell<Option<SampleHook>> = const { std::cell::Cell::new(None) };
+    static PLANTED_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `hook` inside each read, while it holds the database, and give the join `limit`.
+#[cfg(test)]
+pub(super) fn plant_sample_hook(hook: impl FnMut() + Send + 'static, limit: Duration) {
+    PLANTED_HOOK.set(Some(Box::new(hook)));
+    PLANTED_LIMIT.set(Some(limit));
+}
+
+struct Running {
+    stop: Sender<()>,
+    /// Closed once the thread has ended.
+    ended: Receiver<()>,
+    thread: JoinHandle<()>,
+}
+
+/// The registry of one service and the thread that fills it.
+pub(crate) struct Sampler {
+    registry: Arc<Registry>,
+    /// How long after the stop was asked for a join may wait.
+    join_limit: Duration,
+    stopped_at: OnceLock<Instant>,
+    /// A join has waited its limit: a drop does not wait again.
+    gave_up: AtomicBool,
+    running: Mutex<Option<Running>>,
+    /// When the read now under way began.
+    reading_since: Arc<Mutex<Option<Instant>>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Sampler {
+    /// A sampler that has not started: every series is not sampled.
+    pub(crate) fn new(join_limit: Duration) -> Arc<Self> {
+        #[cfg(test)]
+        let join_limit = PLANTED_LIMIT.take().unwrap_or(join_limit);
+        Arc::new(Sampler {
+            registry: Arc::new(Registry::new()),
+            join_limit,
+            stopped_at: OnceLock::new(),
+            gave_up: AtomicBool::new(false),
+            running: Mutex::new(None),
+            reading_since: Arc::default(),
+        })
+    }
+
+    /// Start sampling the database of a service.
+    pub(crate) fn watch(
+        &self,
+        database: DatabaseCell,
+        guard: ActiveServiceGuardCell,
+    ) -> std::io::Result<()> {
+        let registry = Arc::clone(&self.registry);
+        #[cfg(test)]
+        let mut hook = PLANTED_HOOK.take();
+        self.start(INTERVALS, move |group, began| {
+            // Held for this read only, and counted by the release like any reader.
+            let Some((db, _share)) = database.acquire(&guard) else {
+                return false;
+            };
+            #[cfg(test)]
+            if let Some(hook) = &mut hook {
+                hook();
+            }
+            sample(&registry, db.storage(), group, began);
+            true
+        })
+    }
+
+    /// Start the thread, which calls `read` for one group at a time until it returns false or the
+    /// sampler is stopped. A `read` that panics fails its group.
+    pub(super) fn start(
+        &self,
+        intervals: [Duration; Group::ALL.len()],
+        mut read: impl FnMut(Group, Instant) -> bool + Send + 'static,
+    ) -> std::io::Result<()> {
+        let (stop, stopped) = mpsc::channel();
+        let (alive, ended) = mpsc::channel::<()>();
+        let registry = Arc::clone(&self.registry);
+        let reading_since = Arc::clone(&self.reading_since);
+        let thread = std::thread::Builder::new()
+            .name("grax-metrics-sample".to_owned())
+            .spawn(move || {
+                let _alive = alive;
+                let mut due = [Instant::now(); Group::ALL.len()];
+                loop {
+                    let group = Group::ALL
+                        .into_iter()
+                        .min_by_key(|group| due[*group as usize])
+                        .unwrap_or(Group::Engine);
+                    let wait = due[group as usize].saturating_duration_since(Instant::now());
+                    // Also sees a stop when nothing is left to wait for.
+                    if stopped.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                    let began = Instant::now();
+                    due[group as usize] = began + intervals[group as usize];
+                    *locked(&reading_since) = Some(began);
+                    let outcome = catch_unwind(AssertUnwindSafe(|| read(group, began)));
+                    *locked(&reading_since) = None;
+                    match outcome {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(_) => registry.fail(group, Reason::ReadFailed),
+                    }
+                }
+            })?;
+        *locked(&self.running) = Some(Running {
+            stop,
+            ended,
+            thread,
+        });
+        Ok(())
+    }
+
+    /// The exposition of what has been sampled. Waits on no read.
+    pub(super) fn render(&self, now: Instant) -> String {
+        self.registry.render(now)
+    }
+
+    /// Ask the thread to end, without waiting for it. No read starts after it has seen this.
+    pub(crate) fn stop(&self) {
+        self.stopped_at.get_or_init(Instant::now);
+        // A join holds this lock only after a stop has been sent.
+        if let Ok(running) = self.running.try_lock() {
+            if let Some(running) = &*running {
+                let _ = running.stop.send(());
+            }
+        }
+    }
+
+    /// Stop and wait for the thread, until the limit after the stop was first asked for. A read
+    /// that is still in the engine then is left running, with its hold on the database. False if
+    /// the thread has not ended.
+    pub(crate) fn join(&self) -> bool {
+        self.stop();
+        let asked = *self.stopped_at.get_or_init(Instant::now);
+        let ended = self.collect(self.join_limit.saturating_sub(asked.elapsed()));
+        if !ended {
+            self.gave_up.store(true, Ordering::SeqCst);
+        }
+        ended
+    }
+
+    /// Wait at most `wait` for the thread to end.
+    fn collect(&self, wait: Duration) -> bool {
+        let mut running = locked(&self.running);
+        let Some(thread) = &*running else {
+            return true;
+        };
+        if thread.ended.recv_timeout(wait) != Err(RecvTimeoutError::Disconnected) {
+            return false;
+        }
+        if let Some(ended) = running.take() {
+            // Every read's panic is caught inside the thread.
+            let _ = ended.thread.join();
+        }
+        true
+    }
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        self.stop();
+        if self.gave_up.load(Ordering::SeqCst) {
+            return;
+        }
+        let under_way = *locked(&self.reading_since);
+        let age = under_way.map_or(Duration::ZERO, |since| since.elapsed());
+        self.collect(DROP_GRACE.saturating_sub(age));
+    }
+}
+
+/// Reads the figures of `group` from `store` and publishes them as observed at `began`.
+pub(super) fn sample(registry: &Registry, store: &Database, group: Group, began: Instant) {
+    match group {
+        Group::Engine => {
+            let signals = store.store_signals();
+            registry.publish(group, began, |signal| engine_reading(&signals, signal));
+        }
+        Group::Files => {
+            let signals = store.store_file_signals();
+            registry.publish(group, began, |signal| file_reading(&signals, signal));
+        }
+    }
+}
+
+fn reading<T: Copy + Into<u64>>(figure: &Figure<T>) -> Reading {
+    match figure {
+        Ok(Availability::Available(value)) => Reading::Value((*value).into()),
+        Ok(Availability::NotExposed(_)) => Reading::Unavailable(Reason::UnsupportedPlatform),
+        Err(_) => Reading::Unavailable(Reason::ReadFailed),
+    }
+}
+
+fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
+    match signal {
+        Signal::PendingCompactionBytes => reading(&signals.pending_compaction_bytes),
+        Signal::EstimatedEntries => reading(&signals.estimated_entries),
+        Signal::EstimatedLiveBytes => reading(&signals.estimated_live_bytes),
+        Signal::LiveTableBytes => reading(&signals.live_table_bytes),
+        Signal::HeldTableBytes => reading(&signals.total_table_bytes),
+        Signal::StoredBytes => reading(&signals.stored_bytes),
+        Signal::ReclaimableBytes => reading(&signals.reclaimable_estimate_bytes),
+        Signal::RunningCompactions => reading(&signals.running_compactions),
+        Signal::RunningFlushes => reading(&signals.running_flushes),
+        Signal::KeyspaceFlushes => reading(&signals.keyspace_flushes),
+        Signal::WriteStopped => reading(&signals.write_stopped),
+        Signal::DelayedWriteRate => reading(&signals.delayed_write_rate),
+        Signal::StallDelays => reading(&signals.stall_delays),
+        Signal::StallStops => reading(&signals.stall_stops),
+        Signal::LevelFiles(level) => signals
+            .level_files
+            .get(level)
+            .map_or(Reading::Unavailable(Reason::NotSampled), reading),
+        Signal::Level0FilesLargestKeyspace => reading(&signals.level0_files_largest_keyspace),
+        Signal::Snapshots => reading(&signals.snapshot_count),
+        Signal::OldestSnapshotTime => reading(&signals.oldest_snapshot_unix_seconds),
+        Signal::WalBytes
+        | Signal::PhysicalBytes
+        | Signal::LiveTableFiles
+        | Signal::DiskFreeBytes => Reading::Unavailable(Reason::NotSampled),
+    }
+}
+
+fn file_reading(signals: &StoreFileSignals, signal: Signal) -> Reading {
+    match signal {
+        Signal::WalBytes => reading(&signals.wal_bytes),
+        Signal::PhysicalBytes => reading(&signals.physical_bytes),
+        Signal::LiveTableFiles => reading(&signals.live_table_files),
+        Signal::DiskFreeBytes => reading(&signals.disk_free_bytes),
+        _ => Reading::Unavailable(Reason::NotSampled),
+    }
+}

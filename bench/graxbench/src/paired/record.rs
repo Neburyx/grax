@@ -18,8 +18,9 @@ use super::{
     engine_records::EngineRecords,
     identity::{is_sha256, Host},
     latency::COMMIT_FIGURES,
-    lookup::Observation,
+    lookup::{Observation, Since},
     memory::{self, Pressure, ENGINE_FIGURES},
+    quiesce,
     second::Base,
     settings::SettingRecord,
     Outcome,
@@ -27,7 +28,7 @@ use super::{
 
 const VERSION: u32 = 1;
 /// The phase kinds this reader knows, each with its one version.
-const KINDS: [(&str, u32); 3] = [("apply", 1), ("maintain", 1), ("lookup", 1)];
+const KINDS: [(&str, u32); 4] = [("apply", 1), ("maintain", 1), ("lookup", 1), ("quiesce", 1)];
 /// The figures a measuring run must have. What else a run acquires is added here with it.
 pub const RUN_FIGURES: [&str; 5] = [
     "open_nanos",
@@ -190,6 +191,39 @@ pub struct ApplyDetails {
 #[serde(deny_unknown_fields)]
 pub struct MaintainDetails {}
 
+/// How a wait for a quiet engine ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Settled {
+    Quiet,
+    NoBackgroundWork,
+}
+
+/// The rule a wait went by and how it ended.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuiesceDetails {
+    pub interval_ms: u64,
+    pub window_ms: u64,
+    pub limit_ms: u64,
+    pub outcome: Settled,
+}
+
+impl QuiesceDetails {
+    pub fn new(rule: &quiesce::Rule, verdict: quiesce::Verdict) -> Outcome<Self> {
+        let millis = |span: std::time::Duration| u64::try_from(span.as_millis());
+        Ok(QuiesceDetails {
+            interval_ms: millis(rule.interval)?,
+            window_ms: millis(rule.window)?,
+            limit_ms: millis(rule.limit)?,
+            outcome: match verdict {
+                quiesce::Verdict::Quiet { .. } => Settled::Quiet,
+                quiesce::Verdict::NoBackgroundWork => Settled::NoBackgroundWork,
+            },
+        })
+    }
+}
+
 /// A lookup phase that ran.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -310,6 +344,25 @@ fn read_whole(pressure: &Option<Pressure>) -> bool {
         Some(Pressure::Inapplicable(reason)) => !reason.is_empty(),
         None => false,
     }
+}
+
+/// The figures of a wait for a quiet engine. An engine with background work has every one, and
+/// those of its accepted window: nothing running, and the rule's readings.
+fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), String> {
+    require_figures(figures, &quiesce::FIGURES)?;
+    let measured = |name| matches!(figures.get(name), Some(Figure::Measured { .. }));
+    rules(&[(
+        engine != "rocksdb" || quiesce::FIGURES.into_iter().all(measured),
+        "a figure of the wait for a quiet engine is left out",
+    )])?;
+    let is = |name, value| figures.get(name) == Some(&Figure::Measured { value });
+    rules(&[(
+        engine != "rocksdb"
+            || (is("quiescence_running_flushes", 0)
+                && is("quiescence_running_compactions", 0)
+                && is("quiescence_samples", quiesce::RULE.samples())),
+        "the readings of a quiet engine are not the rule's",
+    )])
 }
 
 /// Refuses a named figure that is missing or failed, or partial where the whole is needed.
@@ -442,6 +495,7 @@ impl Record {
             require_figures(&self.figures, &memory::names().collect::<Vec<_>>())?;
             require_figures(&self.figures, &disk::names().collect::<Vec<_>>())?;
             require_figures(&self.figures, &CLOCK_FIGURES)?;
+            require_quiescence(&self.figures, &self.build.engine)?;
             let left = |name| matches!(self.figures.get(name), Some(Figure::Inapplicable { .. }));
             rules(&[
                 (
@@ -495,6 +549,7 @@ impl Record {
             measuring || (figures.count() == 0 && !pressures),
             "a check record with a figure",
         )])?;
+        self.check_order()?;
         for (phase, asked) in self.phases.iter().zip(listed).filter(|(p, _)| p.known()) {
             // What the cell asked of the phase is what the phase says it did.
             let asked = asked.as_object().ok_or("a phase that is no object")?;
@@ -517,7 +572,23 @@ impl Record {
                     }
                 }
                 "maintain" => phase.details::<MaintainDetails>().map(|_| ())?,
-                _ => {
+                "quiesce" => {
+                    let details: QuiesceDetails = phase.details()?;
+                    let rule = quiesce::RULE;
+                    let asked =
+                        [rule.interval, rule.window, rule.limit].map(|span| span.as_millis());
+                    let went = [details.interval_ms, details.window_ms, details.limit_ms];
+                    rules(&[(went.map(u128::from) == asked, "a wait by another rule")])?;
+                    let idle = details.outcome == Settled::NoBackgroundWork;
+                    rules(&[(
+                        idle == (self.build.engine == "redb"),
+                        "a wait that ended as the other engine's does",
+                    )])?;
+                    if measuring {
+                        require_quiescence(&phase.figures, &self.build.engine)?;
+                    }
+                }
+                "lookup" => {
                     if phase.details.get("skipped").is_some() {
                         let skipped: SkippedLookup = phase.details()?;
                         rules(&[(
@@ -526,16 +597,46 @@ impl Record {
                         )])?;
                     } else {
                         let taken: TakenLookup = phase.details()?;
-                        let limited = warm && taken.observation == Observation::AfterCompaction;
+                        let limited = warm && taken.observation != Observation::PostBurst;
                         rules(&[(
                             taken.limit.is_some() == limited,
-                            "a warmed lookup after maintenance states its limit, and no other",
+                            "a warmed lookup of a quiet engine states its limit, and no other",
                         )])?;
                         if measuring {
                             require_figures(&phase.figures, &[LOOKUP_FIGURE])?;
                         }
                     }
                 }
+                kind => return Err(format!("no rules for a {kind} phase")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a lookup that says it was taken of a quiet engine when the phases before it do not
+    /// make that so. A phase counts by its kind, whatever its version.
+    fn check_order(&self) -> Result<(), String> {
+        let mut since = Since::default();
+        let mut held = self.cell["input"]["loaded"].as_u64().unwrap_or(0);
+        for phase in &self.phases {
+            match phase.kind.as_str() {
+                "apply" => {
+                    let end = phase.details["end"].as_u64().unwrap_or(held);
+                    since.apply(end > held);
+                    held = end;
+                }
+                "maintain" => since.maintain(),
+                "quiesce" => since.quiesce(),
+                "lookup" => {
+                    let observed = Observation::deserialize(&phase.details["observation"]);
+                    let Ok(observed) = observed else { continue };
+                    let made = since.lookup(observed);
+                    rules(&[(
+                        made || !phase.known(),
+                        "a lookup of an observation that the phases before it do not make",
+                    )])?;
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -587,6 +688,21 @@ pub(in crate::paired) mod tests {
         recorded(false, false)
     }
 
+    /// Makes of `record` one that reads as `engine`'s: how a wait for a quiet engine ends is the
+    /// engine's own.
+    pub(in crate::paired) fn as_engine(record: &mut Record, engine: &str) {
+        record.build.engine = engine.into();
+        let ended = match engine {
+            "redb" => "no_background_work",
+            _ => "quiet",
+        };
+        for phase in &mut record.phases {
+            if phase.kind == "quiesce" {
+                phase.details["outcome"] = json!(ended);
+            }
+        }
+    }
+
     type Break = fn(&mut Record);
 
     #[test]
@@ -594,7 +710,9 @@ pub(in crate::paired) mod tests {
         for record in [measured(), checked(), recorded(true, true)] {
             let text = record.write().unwrap();
             assert_eq!(Record::read(&text).unwrap(), record);
-            assert!(record.require(&["apply", "maintain", "lookup"]).is_ok());
+            assert!(record
+                .require(&["apply", "maintain", "quiesce", "lookup"])
+                .is_ok());
         }
     }
 
@@ -626,7 +744,7 @@ pub(in crate::paired) mod tests {
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 38] = [
+        let breaks: [Break; 45] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -695,6 +813,34 @@ pub(in crate::paired) mod tests {
                     "skipped": "warmed"});
                 r.phases[1].details = details;
             },
+            |r| {
+                drop(
+                    r.phases[5]
+                        .details
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("outcome"),
+                )
+            },
+            |r| {
+                r.phases[5].details["outcome"] = json!(match arm::ARM {
+                    "redb" => "quiet",
+                    _ => "no_background_work",
+                });
+            },
+            |r| {
+                // No wait between `maintain` and the lookups that say there was one.
+                r.cell["phases"].as_array_mut().unwrap().remove(5);
+                r.phases.remove(5);
+            },
+            |r| r.phases[5].details["window_ms"] = json!(0),
+            |r| r.phases[5].details["interval_ms"] = json!(1),
+            |r| r.phases[5].details["limit_ms"] = json!(1),
+            |r| {
+                // A lookup after `maintain` that says nothing came between it and a write.
+                r.cell["phases"][6]["observation"] = json!("post_burst");
+                r.phases[6].details["observation"] = json!("post_burst");
+            },
         ];
         let record = measured();
         for (at, change) in breaks.iter().enumerate() {
@@ -720,7 +866,9 @@ pub(in crate::paired) mod tests {
         let places = run.map(|name| (None, name));
         let applied = COMMIT_FIGURES.into_iter().chain(ENGINE_FIGURES);
         let applied = applied.map(|name| (Some(0), name));
-        let phases = applied.chain([(Some(1), LOOKUP_FIGURE)]);
+        let waits = [None, Some(5)].into_iter();
+        let waits = waits.flat_map(|at| quiesce::FIGURES.map(|name| (at, name)));
+        let phases = applied.chain([(Some(1), LOOKUP_FIGURE)]).chain(waits);
         for (phase, name) in places.chain(phases) {
             let with = |figure: Option<Figure>| {
                 let mut changed = record.clone();
@@ -739,13 +887,15 @@ pub(in crate::paired) mod tests {
             assert!(with(Some(inapplicable(""))).is_err(), "{name}");
             // A part of the split cannot go missing from it, whatever the reason given.
             let split = arm::ARM == "rocksdb"
-                && (disk::ENGINE.contains(&name) || name == "process_wchar_bytes");
+                && (disk::ENGINE.contains(&name)
+                    || name == "process_wchar_bytes"
+                    || quiesce::FIGURES.contains(&name));
             assert_eq!(
                 with(Some(inapplicable("the engine has none"))).is_ok(),
                 !split,
                 "{name}"
             );
-            if split {
+            if split && !quiesce::FIGURES.contains(&name) {
                 let one_more = with(Some(Figure::Measured { value: u64::MAX }));
                 assert!(one_more.is_err(), "{name}");
             }
@@ -760,6 +910,32 @@ pub(in crate::paired) mod tests {
                 accounting
             );
             assert!(with(Some(partial(""))).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn readings_of_a_quiet_engine_that_are_not_the_rule_s_are_refused() {
+        // redb has no readings.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let record = measured();
+        for (name, value) in [
+            ("quiescence_samples", 1),
+            ("quiescence_samples", 12),
+            ("quiescence_running_flushes", 5),
+            ("quiescence_running_compactions", 5),
+        ] {
+            for phase in [None, Some(5)] {
+                let mut broken = record.clone();
+                let figures = match phase {
+                    Some(at) => &mut broken.phases[at].figures,
+                    None => &mut broken.figures,
+                };
+                figures.insert(name.into(), Figure::Measured { value });
+                let refused = broken.check().unwrap_err();
+                assert!(refused.contains("not the rule's"), "{name}: {refused}");
+            }
         }
     }
 
@@ -793,12 +969,13 @@ pub(in crate::paired) mod tests {
             figures: Figures::new(),
             pressure: None,
         });
+        // The phases that the lookups after it rest on count by kind.
         record.phases[4].version = 2;
         record.phases[4].details = json!({"other": true});
         let read = Record::read(&record.write().unwrap()).unwrap();
         assert_eq!(read, record);
         assert_eq!(read.unknown(), [("maintain", 2), ("scan", 1)]);
-        assert!(read.require(&["apply", "lookup"]).is_ok());
+        assert!(read.require(&["apply", "quiesce", "lookup"]).is_ok());
         for needed in ["scan", "maintain", "absent"] {
             assert!(read.require(&[needed]).is_err(), "{needed}");
         }

@@ -216,7 +216,7 @@ mod tests {
             } else {
                 "redb"
             };
-            record.build.engine = other.into();
+            crate::paired::record::tests::as_engine(&mut record, other);
             record.write().unwrap()
         };
         let line = |machine, boot, session| theirs(record(machine, boot, session));

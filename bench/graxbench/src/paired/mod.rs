@@ -19,6 +19,7 @@ mod lookup;
 pub mod memory;
 mod observe;
 mod parity;
+pub mod quiesce;
 pub mod record;
 mod second;
 pub mod settings;

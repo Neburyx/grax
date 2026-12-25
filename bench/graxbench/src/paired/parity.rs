@@ -725,9 +725,9 @@ mod tests {
         let end = [at_end("redb", 1), at_end("rocksdb", 2)];
         assert!(held_edges(input, phases) > input.loaded);
         let records = ARMS.map(|arm| {
-            let mut record = record.clone();
-            record["build"]["engine"] = json!(arm);
-            record.to_string()
+            let mut record: Record = serde_json::from_value(record.clone()).unwrap();
+            crate::paired::record::tests::as_engine(&mut record, arm);
+            serde_json::to_string(&record).unwrap()
         });
         let ends = |end: [&str; 2], base: [&str; 2]| {
             let [redb, rocksdb] = &records;

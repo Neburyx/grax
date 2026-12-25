@@ -11,6 +11,7 @@ use grax_storage::{CommitEffects, Database, EffectsSink, MemoryConfig, StorageEr
 
 use crate::paired::{
     memory::{Pressure, ENGINE_FIGURES},
+    quiesce::EngineWork,
     record::{Figure, Figures},
     settings::{confirm, write_limits, Reading, Requested, Setting},
 };
@@ -19,8 +20,8 @@ pub const ARM: &str = "redb";
 pub const HAS_ENGINE_LOG: bool = false;
 /// A drop has no limit; the value is the other arm's.
 pub const CLOSE_LIMIT: Duration = Duration::from_secs(1800);
-pub const QUIESCENCE: &str = "a drop: commits are durable when they return, and no background \
-     work is read";
+pub const QUIESCENCE: &str = "commits are durable when they return, and the build reports no \
+     background work of its engine; then a drop";
 
 pub fn close(database: Database, _: Duration) -> Result<(), String> {
     drop(database);
@@ -61,6 +62,11 @@ pub fn open(path: &Path, requested: &Requested) -> Result<Database, StorageError
 
 pub fn maintain(database: &mut Database) -> Result<(), StorageError> {
     database.maintain().map(drop)
+}
+
+/// The tag reports no background work.
+pub fn engine_work(_: &Database) -> Result<Option<EngineWork>, String> {
+    Ok(None)
 }
 
 /// redb reports no figure of its own memory and has no pressure state.

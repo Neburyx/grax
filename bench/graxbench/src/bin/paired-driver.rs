@@ -155,6 +155,7 @@ fn drive(
     let sources = paired::Sources {
         clock: &mut || start.elapsed(),
         read: &|path| fs::read_to_string(path),
+        pause: &mut std::thread::sleep,
     };
     let ended =
         &mut || paired::exchange(&mut std::io::stdout().lock(), &mut std::io::stdin().lock());

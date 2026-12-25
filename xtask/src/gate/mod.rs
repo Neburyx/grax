@@ -7,6 +7,7 @@ pub mod census;
 pub mod coverage;
 pub mod doctest;
 pub mod ignores;
+pub mod python;
 pub mod runtime;
 pub mod targets;
 
@@ -70,10 +71,14 @@ pub enum Action {
     Runtime(RuntimeLeg),
     /// `cargo test --doc`, one library package per invocation.
     Doctests,
+    /// The Python tests, one `python3` per file.
+    PythonTests,
     /// `coverage-produce` in process; both A6 and A5 must be `pass`.
     Coverage,
     FeaturePolicy,
     WireContract,
+    /// The release server holds none of the listed seam texts.
+    ProductionBinary,
     /// The committed wire corpus has no tracked, untracked or ignored change.
     WireCorpusClean,
 }
@@ -129,6 +134,10 @@ pub fn stages(release: bool) -> Vec<Stage> {
             name: "wire-corpus-clean",
             action: Action::WireCorpusClean,
         },
+        Stage {
+            name: "production-binary",
+            action: Action::ProductionBinary,
+        },
         // The compile-fail test builds its own dependency graph, including the storage engine,
         // under its own flags. Run on a cold build folder inside the workspace leg, that build
         // outlasts the nextest slow-test limit. Building it here, outside any limit, leaves the
@@ -177,6 +186,10 @@ pub fn stages(release: bool) -> Vec<Stage> {
         Stage {
             name: "doctests",
             action: Action::Doctests,
+        },
+        Stage {
+            name: "python-tests",
+            action: Action::PythonTests,
         },
         Stage {
             name: "coverage",
@@ -238,13 +251,35 @@ pub const CHILD_ENV: [(&str, &str); 4] = [
     ("LC_ALL", "C"),
 ];
 
+/// Of the variables named, those that carry a test-runner, build-profile or compiler-flag setting
+/// from outside the gate, such as `NEXTEST_RETRIES`, which passes a test that failed first. The
+/// binary removes them from its own environment, which every child inherits; the coverage stage
+/// sets its own `RUSTFLAGS`. Kept: the test thread count and the debug-info level, which the build
+/// machines set and which change no result. Only variables are covered, not what a personal
+/// `~/.cargo` configuration file sets.
+pub fn outside_settings(names: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    names
+        .into_iter()
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            let runner = name.starts_with("NEXTEST_") && name != "NEXTEST_TEST_THREADS";
+            let profile = name.starts_with("CARGO_PROFILE_") && !name.ends_with("_DEBUG");
+            let flags = matches!(
+                &*name,
+                "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
+            ) || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"));
+            runner || profile || flags
+        })
+        .collect()
+}
+
 fn command(program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
     let mut command = Command::new(program);
     command.current_dir(root).envs(CHILD_ENV);
     command
 }
 
-fn cargo() -> Command {
+pub(crate) fn cargo() -> Command {
     let mut cargo = command(
         std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
         &workspace_root(),
@@ -511,9 +546,11 @@ impl Runner for SystemRunner {
             },
             Action::FeaturePolicy => crate::feature_policy::run(),
             Action::WireContract => crate::wire_contract::run(),
+            Action::ProductionBinary => crate::production_binary::run(),
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
             Action::Runtime(leg) => runtime_leg(*leg),
             Action::Doctests => reported(doctests()),
+            Action::PythonTests => reported(python::run("python3", &workspace_root())),
             Action::Coverage => reported(coverage()),
         }
     }
@@ -638,6 +675,7 @@ mod tests {
                 "feature-policy",
                 "wire-contract",
                 "wire-corpus-clean",
+                "production-binary",
                 "trybuild-warm",
                 "runtime-workspace",
                 "runtime-bench",
@@ -645,6 +683,7 @@ mod tests {
                 "runtime-control-test",
                 "release-statement-height",
                 "doctests",
+                "python-tests",
                 "coverage"
             ]
         );

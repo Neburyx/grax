@@ -27,6 +27,11 @@ const REASON_ZERO_READ_CONCURRENCY: &str = "max_read_concurrency must be greater
 /// The reason when `batch_channel_capacity == 0` — a zero-capacity bounded `tokio::sync::mpsc`
 /// channel panics on construction (Slice 10a).
 const REASON_ZERO_BATCH_CAPACITY: &str = "batch_channel_capacity must be greater than zero";
+/// The reason when `max_batch_bytes == 0` — no row fits, so every read would be refused.
+const REASON_ZERO_BATCH_BYTES: &str = "max_batch_bytes must be greater than zero";
+/// The reason when `slow_client_timeout` is zero — a read would be cancelled the first time its row
+/// channel is full, however fast the client.
+const REASON_ZERO_SLOW_CLIENT_TIMEOUT: &str = "slow_client_timeout must be greater than zero";
 /// The reason when `max_inflight_reads == 0` — a zero-permit admission semaphore would reject every
 /// read (Slice 10b).
 const REASON_ZERO_INFLIGHT: &str = "max_inflight_reads must be greater than zero";
@@ -195,7 +200,8 @@ impl ServerConfig {
     ///    max_read_concurrency` is ALLOWED (the inflight cap just becomes the tighter bound);
     ///    `max_write_queue_depth` (Slice 11b) must be non-zero (a zero-capacity `sync_channel` is a
     ///    rendezvous channel, so bounded FIFO write submission would reject nearly every write) and
-    ///    within [`MAX_WRITE_QUEUE_DEPTH`]. Checked FIRST so a structurally-broken knob is a clean
+    ///    within [`MAX_WRITE_QUEUE_DEPTH`]; `max_batch_bytes` and `slow_client_timeout` must be non-zero
+    ///    (zero would refuse every row, or cancel a read at its first full channel). Checked FIRST so a structurally-broken knob is a clean
     ///    `InvalidServerConfig` regardless of capacity, never a later runtime panic.
     /// 1. **deadline policy** — default and maximum must be nonzero, exact whole milliseconds,
     ///    losslessly representable as `u64` milliseconds, and ordered default <= maximum.
@@ -264,6 +270,14 @@ impl ServerConfig {
         if self.max_write_batch_size > self.max_write_queue_depth {
             return Err(grax::Error::InvalidServerConfig(
                 REASON_WRITE_BATCH_EXCEEDS_QUEUE,
+            ));
+        }
+        if self.max_batch_bytes == 0 {
+            return Err(grax::Error::InvalidServerConfig(REASON_ZERO_BATCH_BYTES));
+        }
+        if self.slow_client_timeout.is_zero() {
+            return Err(grax::Error::InvalidServerConfig(
+                REASON_ZERO_SLOW_CLIENT_TIMEOUT,
             ));
         }
         self.validate_query_deadline_policy()?;

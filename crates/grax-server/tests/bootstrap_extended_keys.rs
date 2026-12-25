@@ -994,10 +994,12 @@ fn a_backup_root_inside_a_symlinked_database_is_refused() {
 fn the_database_directory_in_another_case_is_refused() {
     let fixture = Fixture::new();
     std::fs::create_dir_all(fixture.root.join("db/secret_inside")).unwrap();
-    if fixture.root.join("DB").is_dir() {
-        fixture.refuse_root("DB");
-        fixture.refuse_root("DB/secret_inside");
-    }
+    assert!(
+        fixture.root.join("DB").is_dir(),
+        "this test needs a volume that ignores case"
+    );
+    fixture.refuse_root("DB");
+    fixture.refuse_root("DB/secret_inside");
 }
 
 #[test]

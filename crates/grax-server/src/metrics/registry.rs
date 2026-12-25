@@ -24,6 +24,8 @@ pub(super) enum Reason {
     UnreadableRows,
     /// More rows than one read walks.
     RowBudget,
+    /// The store takes no new read now, as during a compaction.
+    Busy,
 }
 
 impl Reason {
@@ -35,6 +37,7 @@ impl Reason {
             Self::UnsupportedPlatform => "unsupported_platform",
             Self::UnreadableRows => "unreadable_rows",
             Self::RowBudget => "row_budget",
+            Self::Busy => "busy",
         }
     }
 }

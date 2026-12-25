@@ -2243,8 +2243,14 @@ pub fn claim_owned_directory(path: &Path) -> Result<OwnedDirectoryTarget, Storag
     Ok(ownership)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The paths whose parent this thread flushed.
+    pub(crate) static FLUSHED_PARENTS_OF: std::cell::RefCell<Vec<PathBuf>> = Default::default();
+}
+
 /// Flushes the directory holding `path`; only a directory is opened (never a file put there).
-fn flush_parent(path: &Path) -> Result<(), StorageError> {
+pub(crate) fn flush_parent(path: &Path) -> Result<(), StorageError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -2255,6 +2261,10 @@ fn flush_parent(path: &Path) -> Result<(), StorageError> {
             with_context(error, |error| {
                 format!("flush of {}: {error}", parent.display())
             })
+        })
+        .inspect(|()| {
+            #[cfg(test)]
+            FLUSHED_PARENTS_OF.with_borrow_mut(|paths| paths.push(path.to_path_buf()));
         })
 }
 

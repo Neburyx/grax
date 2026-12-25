@@ -262,9 +262,8 @@ fn sourced_statement_preserves_status_2_through_a_later_successful_top_level_sta
 /// This is the case the fix is about, and nothing here covered it before:
 /// `dash_c_reports_pairwise_distinct_statuses_for_success_failure_and_uncertainty` reaches exit 1 with a
 /// *definitive server failure* and exit 2 with a *transport loss*, so both of its paths were already
-/// correct and neither touched this one. The over-cap response is rejected by `read_response` after the
-/// status line and headers and BEFORE a single body byte, so the client cannot know whether the write
-/// committed -- reporting a definitive failure would tell a script the write did not happen.
+/// correct and neither touched this one. The over-cap response carries no body to show that it answers
+/// this request, so the client cannot know whether the write committed -- reporting a definitive failure would tell a script the write did not happen.
 ///
 /// The declared length is deliberately larger than `MAX_RESPONSE_BYTES` while the actual body sent is
 /// empty, which is exactly what makes it an over-cap *declaration* rather than a truncated read: the

@@ -7,8 +7,9 @@
 //! **Finding (decomposition of file/logical):** `= framing(stored/logical) × slack(file/stored)`.
 //! History, measured on redb, which this engine replaced: framing ≈ **1.06×** and slack ≈ **3.96×**,
 //! the slack being free space its compaction did not return to the OS. Those figures do not describe
-//! the current engine. The **layout gate** asserts on framing (≤3×); the file-size figure is reported
-//! and guarded only by a loose regression tripwire.
+//! the current engine. Framing is asserted (≤3×) for the engine's overhead; the layout is bounded in
+//! bytes per edge and per index entry. The file-size figure is reported and guarded only by a loose
+//! regression tripwire.
 #![cfg(unix)]
 
 use grax_core::{LabelId, PropKeyId};
@@ -59,19 +60,39 @@ fn print_report(tag: &str, r: &SpaceReport, stored: u64, file_len: u64) -> (f64,
     (framing, amp)
 }
 
-/// The layout space-amplification gate: the backend's stored footprint vs the schema's logical
-/// size. This is the metric that measures whether **B+E** blows up the data.
-/// The ≤3× perf-contract §2 figure applies here (comfortably met).
+/// The engine's own overhead: the backend's stored bytes against the schema's logical size, under
+/// the ≤3× perf-contract §2 figure. The logical size already counts every B and E row, so extra
+/// rows raise both sides; the per-edge and per-entry limits below bound the layout itself.
 const FRAMING_GATE: f64 = 3.0;
+/// The most adjacency, pair and degree-counter bytes one edge of a chain may take. The report
+/// counts these rows at fixed widths, so the limit catches extra rows, not wider ones.
+const CHAIN_BYTES_PER_EDGE: f64 = 140.0;
+/// The same for a supernode, whose leaves hold one degree counter each.
+const SUPERNODE_BYTES_PER_EDGE: f64 = 120.0;
+/// The most property-index bytes, value counts included, one indexed node may take.
+const INDEX_BYTES_PER_ENTRY: f64 = 70.0;
+
+fn assert_bytes_per_edge(tag: &str, r: &SpaceReport, edges: u64, limit: f64) {
+    let bytes = r.b_adjacency + r.e_pair_index + r.degree_counters;
+    let per_edge = bytes as f64 / edges as f64;
+    eprintln!("[space:{tag}] adjacency + pair + degree = {per_edge:.2} bytes/edge");
+    assert!(
+        per_edge <= limit,
+        "{tag}: {per_edge:.2} adjacency, pair and degree bytes per edge exceed {limit}"
+    );
+}
+
 /// Loose regression tripwire on the raw on-disk size (the engine's files, not the layout). Not a
 /// contract floor — just catches a gross regression.
 const FILE_TRIPWIRE: f64 = 6.0;
 
 #[test]
 fn space_amplification_narrow() {
+    let mut edges = 0;
     let (r, stored, file_len) = measure("narrow", |db| {
-        datasets::build_chain(db, 50_000).unwrap();
+        edges = datasets::build_chain(db, 50_000).unwrap().1;
     });
+    assert_bytes_per_edge("narrow", &r, edges, CHAIN_BYTES_PER_EDGE);
     let (framing, amp) = print_report("narrow", &r, stored, file_len);
     assert!(
         framing <= FRAMING_GATE,
@@ -101,9 +122,11 @@ fn space_amplification_wide_props() {
 
 #[test]
 fn space_amplification_supernode() {
+    let mut edges = 0;
     let (r, stored, file_len) = measure("supernode", |db| {
-        datasets::build_supernode(db, 100_000).unwrap();
+        edges = datasets::build_supernode(db, 100_000).unwrap().1.len() as u64;
     });
+    assert_bytes_per_edge("supernode", &r, edges, SUPERNODE_BYTES_PER_EDGE);
     let (framing, amp) = print_report("supernode", &r, stored, file_len);
     assert!(
         framing <= FRAMING_GATE,
@@ -136,6 +159,12 @@ fn space_amplification_property_index() {
         "the index must have actually indexed something, or this gate is vacuous"
     );
     let (framing, amp) = print_report("propindex", &r, stored, file_len);
+    let per_entry = r.prop_index as f64 / 50_000.0;
+    eprintln!("[space:propindex] property index = {per_entry:.2} bytes/entry");
+    assert!(
+        per_entry <= INDEX_BYTES_PER_ENTRY,
+        "{per_entry:.2} property-index bytes per entry exceed {INDEX_BYTES_PER_ENTRY}"
+    );
     assert!(
         framing <= FRAMING_GATE,
         "prop_index layout footprint {framing:.2}x exceeds the ≤3x contract"

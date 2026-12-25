@@ -52,7 +52,11 @@ pub use http::{
     encode_buffered_json, encode_buffered_json_value, encode_ndjson_record,
     encode_ndjson_record_capped, BufferedRowsWriter, MIN_RESPONSE_BYTES,
 };
-pub use operator::{decode_operation_refusal, WireBusyAges, WireObservedAge, WireOperationRefusal};
+pub use operator::{
+    decode_compaction_report, decode_compaction_request, decode_operation_refusal, WireBusyAges,
+    WireCompactionEnd, WireCompactionReport, WireCompactionRequest, WireCompactionWork, WireFigure,
+    WireFilesChanged, WireObservedAge, WireOperationRefusal,
+};
 pub use plan::{WirePlanArg, WirePlanDocument, WirePlanNode, WirePlanProfile};
 pub use value::WireValue;
 pub use version::{WireVersion, WIRE_VERSION};

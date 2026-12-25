@@ -308,6 +308,9 @@ pub(super) fn publish_index(
         Err(IndexSummaryUnavailable::RowBudget { .. }) => {
             registry.fail(Group::Index, Reason::RowBudget);
         }
+        Err(IndexSummaryUnavailable::Read(StorageError::Busy { .. })) => {
+            registry.fail(Group::Index, Reason::Busy);
+        }
         Err(IndexSummaryUnavailable::Read(_)) => registry.fail(Group::Index, Reason::ReadFailed),
     }
 }

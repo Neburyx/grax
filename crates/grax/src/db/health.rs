@@ -1,8 +1,8 @@
 //! What the open store and its scheduler say of their own condition.
 
 use grax_storage::{
-    MemoryPressure, SchedulerObservation, StorageError, StorageHealth, StoreReadCheck,
-    StoreWriteCheck,
+    MemoryPressure, SchedulerFailures, SchedulerObservation, StorageError, StorageHealth,
+    StoreReadCheck, StoreWriteCheck,
 };
 
 use super::Database;
@@ -67,6 +67,13 @@ impl Database {
     #[must_use]
     pub fn scheduler_consecutive_failures(&self) -> u64 {
         self.inner.scheduler.consecutive_failures()
+    }
+
+    /// The background work the scheduler has had to leave undone; see
+    /// [`grax_storage::IndexScheduler::failures`]. Never calls the engine.
+    #[must_use]
+    pub fn scheduler_failures(&self) -> SchedulerFailures {
+        self.inner.scheduler.failures()
     }
 
     /// The failure count and whether the scheduler's back-off is at its ceiling, read together.

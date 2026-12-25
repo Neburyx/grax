@@ -73,6 +73,7 @@ test('every control is reached by Tab, is named, and shows where the focus is', 
   await checked(page, 'empty');
   await run(page, PLAN);
   await expect(heading(page)).toHaveText('Complete');
+  await newest(page).getByRole('tab', { name: 'JSON' }).click();
   await run(page, `RETURN ${COLUMNS}`);
   await expect(heading(page)).toHaveText('Complete');
   await run(page, 'MATCH (');
@@ -104,6 +105,7 @@ test('every control is reached by Tab, is named, and shows where the focus is', 
       'Download result 2',
       'Pin result 2',
       'Statement of result 1',
+      'JSON',
       'Result 1 as JSON',
       'Whole line 2',
       'Fold result 1',
@@ -129,6 +131,7 @@ test('the keys work what Tab reaches, and a dialog gives the focus back', async 
   // The plan's cut line, whole and back.
   await run(page, PLAN);
   await expect(heading(page)).toHaveText('Complete');
+  await newest(page).getByRole('tab', { name: 'JSON' }).click();
   const whole = page.getByRole('button', { name: /^Whole line/ }).first();
   await whole.press('Enter');
   await expect(button(page, 'Close details')).toBeFocused();

@@ -1,74 +1,81 @@
-/** The two views of a result's rows, and the tabs that choose between them. */
-import type { KeyboardEvent } from 'react';
-import type { Lines, Table } from '../format/json.ts';
-import { JsonView } from './json-view.tsx';
-import type { Tone } from './mark.tsx';
-import { TableView } from './table-view.tsx';
+/** The views of a result, and the tabs that choose between them. */
+import type { KeyboardEvent, ReactNode } from 'react';
 
-export type View = 'table' | 'json';
+export type View = 'graph' | 'plan' | 'table' | 'json';
 
-const TABS: [View, string][] = [
-  ['table', 'Table'],
-  ['json', 'JSON'],
-];
+const LABELS: Record<View, string> = { graph: 'Graph', plan: 'Plan', table: 'Table', json: 'JSON' };
+
+export interface Tab {
+  view: View;
+  /** Called for the chosen tab alone. */
+  draw: () => ReactNode;
+}
+
+/** A view that was used counts as chosen: a tab that appears later does not take its place. */
+export const hold = (shown: View) => (chosen: View | undefined) => chosen ?? shown;
 
 interface Props {
   id: number;
-  table: Table;
-  count: number;
-  lines: Lines;
-  view: View;
+  /** In the order they are shown. */
+  tabs: [Tab, ...Tab[]];
+  /** The one that was chosen. With none, or one that is not among the tabs, the first is shown. */
+  view: View | undefined;
   onView: (view: View) => void;
-  /** The first column of the table's page. */
-  from: number;
-  onFrom: (from: number) => void;
-  /** The tone of the line under a table that is not the whole answer. */
-  short?: Tone;
+  /** The focus or a scroll has come to the tabs or to what is under them, with this view shown. */
+  onHold: (shown: View) => void;
 }
 
-export function Views(props: Props) {
-  const { id, table, count, lines, view, onView, from, onFrom, short } = props;
-  /** Either arrow goes to the other of the two, which is chosen at once. */
+export function Views({ id, tabs, view, onView, onHold }: Props) {
+  const at = Math.max(
+    0,
+    tabs.findIndex((tab) => tab.view === view),
+  );
+  const shown = tabs[at] ?? tabs[0];
+  /** An arrow goes to the tab beside this one, round from each end, which is chosen at once. */
   const turn = (event: KeyboardEvent<HTMLDivElement>) => {
     // With a key held that gives an arrow another meaning, it keeps it.
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     event.preventDefault();
-    const other = view === 'table' ? 'json' : 'table';
+    const step = event.key === 'ArrowLeft' ? tabs.length - 1 : 1;
+    const other = (tabs[(at + step) % tabs.length] ?? shown).view;
     onView(other);
     event.currentTarget.querySelector<HTMLElement>(`#tab-${id}-${other}`)?.focus();
   };
+  const used = () => onHold(shown.view);
   return (
     <>
-      <div className="tabs" role="tablist" aria-label={`View of result ${id}`} onKeyDown={turn}>
-        {TABS.map(([each, label]) => (
+      <div
+        className="tabs"
+        role="tablist"
+        aria-label={`View of result ${id}`}
+        onKeyDown={turn}
+        onFocus={used}
+      >
+        {tabs.map(({ view: each }) => (
           <button
             key={each}
             type="button"
             role="tab"
             id={`tab-${id}-${each}`}
-            aria-selected={view === each}
+            aria-selected={shown.view === each}
             aria-controls={`view-${id}`}
-            tabIndex={view === each ? 0 : -1}
+            tabIndex={shown.view === each ? 0 : -1}
             onClick={() => onView(each)}
           >
-            {label}
+            {LABELS[each]}
           </button>
         ))}
       </div>
-      <div role="tabpanel" id={`view-${id}`} aria-labelledby={`tab-${id}-${view}`}>
-        {view === 'table' ? (
-          <TableView
-            id={id}
-            table={table}
-            count={count}
-            from={from}
-            onFrom={onFrom}
-            short={short}
-          />
-        ) : (
-          <JsonView id={id} {...lines} />
-        )}
+      <div
+        role="tabpanel"
+        id={`view-${id}`}
+        aria-labelledby={`tab-${id}-${shown.view}`}
+        onFocus={used}
+        // A scroll does not bubble: it is heard on its way down, from whichever box it is.
+        onScrollCapture={used}
+      >
+        {shown.draw()}
       </div>
     </>
   );

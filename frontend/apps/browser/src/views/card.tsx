@@ -5,9 +5,12 @@ import type { Controller, Entry } from '../state/controller.ts';
 import { CardPin } from './card-pin.tsx';
 import { DbStatement, DbText } from './db-text.tsx';
 import { Download } from './download.tsx';
+import { GraphView, offersGraph } from './graph-view.tsx';
 import { JsonView } from './json-view.tsx';
 import { boxOf, EndMark } from './mark.tsx';
-import { type View, Views } from './views.tsx';
+import { PlanView } from './plan-view.tsx';
+import { TableView } from './table-view.tsx';
+import { hold, type Tab, type View, Views } from './views.tsx';
 
 /** A statement or a sentence draws no more than this. */
 const DRAWN = 1_000;
@@ -86,13 +89,19 @@ function useLines({ table, plan, count = 0, end }: Entry): Lines | undefined {
  */
 export const Card = memo(function Card(props: Props) {
   const { entry, offers, onReadOnly, onStop, onClose, onPut, controller } = props;
-  const { id, statement, readOnly, end, table, count, stopping = false } = entry;
+  const { id, statement, readOnly, end, table, plan, count, stopping = false } = entry;
   const lines = useLines(entry);
   const [folded, setFolded] = useState(false);
-  /** Kept while the result is folded. */
-  const [view, setView] = useState<View>('table');
+  /** The tab that was chosen or used, if one was: kept while the result is folded. */
+  const [view, setView] = useState<View>();
   const [column, setColumn] = useState(0);
   const card = useRef<HTMLElement>(null);
+  const ended = end !== undefined;
+  // A running result is not drawn: what it holds is still changing.
+  const graph = useMemo(
+    () => ended && table !== undefined && offersGraph(table, count ?? 0),
+    [ended, table, count],
+  );
   // Let go to keep within a bound, it may hold the focus, which would be lost with it.
   useLayoutEffect(() => {
     const element = card.current;
@@ -106,6 +115,30 @@ export const Card = memo(function Card(props: Props) {
   };
   const mark = end?.mark ?? 'Running';
   const box = end && boxOf(end.mark, end.partial);
+  /** The views of what the result holds: none where it holds nothing. */
+  const tabs = (lines: Lines): [Tab, ...Tab[]] => {
+    const json: Tab = { view: 'json', draw: () => <JsonView id={id} {...lines} /> };
+    if (!table) {
+      return plan ? [{ view: 'plan', draw: () => <PlanView id={id} plan={plan} /> }, json] : [json];
+    }
+    const rows: Tab = {
+      view: 'table',
+      draw: () => (
+        <TableView
+          id={id}
+          table={table}
+          count={count ?? 0}
+          from={column}
+          onFrom={setColumn}
+          // A box of a tone other than a finished answer's: there are rows that are not here.
+          short={box === 'ok' ? undefined : box}
+        />
+      ),
+    };
+    if (!graph) return [rows, json];
+    const draw = () => <GraphView id={id} table={table} count={count ?? 0} />;
+    return [{ view: 'graph', draw }, rows, json];
+  };
   return (
     <article ref={card} className="card" tabIndex={-1} aria-label={`Result ${id}, ${mark}`}>
       <pre>
@@ -133,24 +166,15 @@ export const Card = memo(function Card(props: Props) {
           {count.toLocaleString('en-US')} {count === 1 ? 'row' : 'rows'}
         </div>
       )}
-      {lines &&
-        !folded &&
-        (table ? (
-          <Views
-            id={id}
-            table={table}
-            count={count ?? 0}
-            lines={lines}
-            view={view}
-            onView={setView}
-            from={column}
-            onFrom={setColumn}
-            // A box of a tone other than a finished answer's: there are rows that are not here.
-            short={box === 'ok' ? undefined : box}
-          />
-        ) : (
-          <JsonView id={id} {...lines} />
-        ))}
+      {lines && !folded && (
+        <Views
+          id={id}
+          tabs={tabs(lines)}
+          view={view}
+          onView={setView}
+          onHold={(shown) => setView(hold(shown))}
+        />
+      )}
       {!end && <Stop id={id} stopping={stopping} onStop={onStop} card={card} />}
       {end && (
         <div className="tools">

@@ -56,7 +56,8 @@ async function write(page: Page, statement: string) {
 async function ended(page: Page, mark: string, ...said: string[]) {
   const card = cards(page).first();
   await expect(card.getByRole('heading')).toHaveText(mark);
-  await expect(card.locator('p')).toHaveText(said);
+  // Its own sentences, and none of what a view draws.
+  await expect(card.locator('div[role="status"] p')).toHaveText(said);
 }
 
 /**
@@ -519,6 +520,7 @@ test('each kind of value has its cell in the table, which the tabs exchange for 
   );
   await run(page).click();
   await ended(page, 'Saved');
+  await tab(page, 2, 'Table').click();
   const cells = rows(page, 2).locator('td .cell');
   await expect(cells).toHaveText([
     new RegExp(`^\\(\\d+:${name} \\{v: 9223372036854775807\\}\\)$`),
@@ -746,6 +748,7 @@ test('a plan line that is cut is read whole in the same view', async ({ page, ap
   await write(page, `EXPLAIN CREATE (:${label()} {v: '${'x'.repeat(12_000)}END'})`);
   await run(page).click();
   await ended(page, 'Complete', 'Plan only, nothing ran.');
+  await tab(page, 1, 'JSON').click();
   const lines = json(page, 1).locator('.line');
   const whole = json(page, 1)
     .getByRole('button', { name: /^Whole line/ })
@@ -801,6 +804,7 @@ test('long right-to-left strings inside other values are read from their beginni
   );
   await run(page).click();
   await ended(page, 'Saved');
+  await tab(page, 1, 'Table').click();
   for (const n of [0, 1, 2, 3]) {
     await cell(page, 1, n).click();
     const pre = details(page, 1).locator('pre');
@@ -929,6 +933,7 @@ test('a scroll that takes the focused line out of the page leaves the focus on t
   await write(page, `EXPLAIN MATCH (a)${hops} RETURN '${'x'.repeat(12_000)}' AS v`);
   await run(page).click();
   await ended(page, 'Complete', 'Plan only, nothing ran.');
+  await tab(page, 1, 'JSON').click();
   const box = json(page, 1);
   const whole = box.getByRole('button', { name: /^Whole line/ }).first();
   // Focused where it is, without a scroll of its own.
@@ -950,6 +955,7 @@ test('a path, which the server does not yet make, is spelled in both views', asy
   await write(page, `CREATE (:${label()}) RETURN 'PATH'`);
   await run(page).click();
   await ended(page, 'Saved');
+  await tab(page, 1, 'Table').click();
   await expect(rows(page, 1).locator('td')).toHaveText(['path nodes 1, 2; relationships 3']);
   await tab(page, 1, 'JSON').click();
   await expect(json(page, 1).locator('.line').nth(1)).toHaveText(`[${path}]`);
@@ -1121,6 +1127,7 @@ test('a plan is shown as JSON, with its counters once it has run', async ({
   await write(page, `EXPLAIN ${create}`);
   await run(page).click();
   await ended(page, 'Complete', 'Plan only, nothing ran.');
+  await tab(page, 1, 'JSON').click();
   await expect(json(page, 1).locator('.line').nth(1)).toContainText('<img src=x>');
   await expect(page.locator('.feed img')).toHaveCount(0);
   const explained = await json(page, 1).locator('.line').allTextContents();
@@ -1131,6 +1138,7 @@ test('a plan is shown as JSON, with its counters once it has run', async ({
   await run(page).click();
   await dialog(page).getByRole('button', { name: 'Run and measure' }).click();
   await ended(page, 'Complete', 'The statement ran; any changes it made were committed.');
+  await tab(page, 2, 'JSON').click();
   const profiled = await json(page, 2).locator('.line').allTextContents();
   expect(JSON.parse(profiled.join(''))).toHaveProperty('segments.0.profile.work');
   const operators = (lines: string[]) => lines.join('').match(/(?<="id":\d+,"name":)"\w+"/g);

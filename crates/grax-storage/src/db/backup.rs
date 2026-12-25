@@ -206,11 +206,14 @@ impl Database {
             destination,
             &mut bounds,
             |by| {
-                Ok(self.core.gate.acquire(
+                let lane = self.core.gate.acquire(
                     WriterClass::Foreground,
                     stop,
                     Some(Deadline::at_instant(by)),
-                )?)
+                )?;
+                #[cfg(any(test, feature = "fault-injection"))]
+                self.core.owner.pause_backup_for_test();
+                Ok(lane)
             },
             || self.commit_seq(),
         )?;

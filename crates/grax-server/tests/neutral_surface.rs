@@ -283,6 +283,30 @@ fn the_real_surface_names_no_engine() {
     }
 }
 
+/// The check above reads the operator's surface.
+#[test]
+fn the_sources_hold_the_operator_names() {
+    for (source, name) in [
+        ("routes", "/admin/compaction"),
+        ("routes", "/admin/backup"),
+        ("configuration", "storage.backup_root"),
+        ("emitted documents", "maintenance"),
+        ("metric names", "store_operator_started_total"),
+        ("metric names", "store_operator_requests_total"),
+        ("metric names", "store_operator_last_duration_seconds"),
+        ("metric names", "store_operator_in_progress"),
+    ] {
+        let (_, names) = SOURCES
+            .iter()
+            .find(|(found, _)| *found == source)
+            .expect("a source");
+        assert!(
+            names().iter().any(|found| found == name),
+            "{source}: {name}"
+        );
+    }
+}
+
 #[test]
 fn the_old_key_is_spelled_only_where_old_evidence_needs_it() {
     assert_eq!(

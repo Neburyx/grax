@@ -744,6 +744,10 @@ beside the destination or, after the rename, a complete destination, and neither
 log is told of it. Remove a `.grax-copy-dir-*` or `.grax-destroy-*` directory only when no backup is
 running into that root: a running backup owns such a directory.
 
+The backup's directory is created with mode `0700`, so only the account the server runs as, and
+`root`, can read the files through it. Grax sets no mode on the backup root, which you create, or on
+the data files inside a backup, and a linked file is one file with the database's.
+
 ### Copying a finished backup
 
 On the database's own device a backup shares files with the database, and a backup that has not left
@@ -758,6 +762,26 @@ holds, as some files are not needed, or hold nothing the backup needs. Opening a
 all of it: damage inside a file can go unnoticed until that part is read, and the read then fails.
 Check a copy before relying on it by opening a further copy made from it: opening writes to the
 directory, and the copy that was opened is no longer one that may be copied this way.
+
+### When there is no report
+
+A request which passes the route's checks and gets no report names the reason in `refusal`
+(`spec/wire-format.md`, "Operator documents"), and in Rust the call returns a `CompactionError` or a
+`BackupError`. A request turned away by those checks (`403`, `413`, `415` or `400`) gets the
+ordinary error response.
+
+| `refusal` | What it says, and what to do |
+|---|---|
+| `already_running` | A compaction or a backup is running. Ask again when it has ended: `store_operator_in_progress` shows it. |
+| `busy_scheduler`, `busy_writer`, `busy_reads` | Compaction only: the index scheduler's tick, a write or an open read outlasted the 30 seconds. `writer_age` and `oldest_read_age` say how old they were. Ask again when the long work has ended. |
+| `write_queue_full` | Compaction only: too many writes were waiting. Ask again when fewer are. A backup which finds the queue full answers `failed` with code `BUSY`. |
+| `limit_reached` | The backup reached a limit: 30 seconds for the scheduler's tick and the write lane together, or one hour in all. A backup which cannot get the lane answers this, not a `busy_*` word. Ask again when writes are lighter; if copying takes the hour, put the backup root on the database's device. |
+| `cancelled` | A shutdown stopped the operation. No backup was made; a compaction had not begun its run. One stopped during its run answers with a report instead, `200` and `"end":"stopped"` over HTTP. |
+| `shutting_down` | The server is stopping and started nothing. |
+| `not_configured` | There is no backup root: set `storage.backup_root`. |
+| `invalid_label` | The label breaks the rule above. |
+| `destination_exists` | Something of that name is under the backup root already. Take another label, or remove it by hand once you know what it is. |
+| `failed` | Carries a `code` and no path. After a backup, look in the backup root as under "Backup": the server logs a warning, which names no path either. |
 
 ### What is logged and counted
 

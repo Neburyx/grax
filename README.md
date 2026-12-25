@@ -10,7 +10,9 @@ on macOS that sync does not flush the drive's own cache.
 
 `main` is a pre-release line. Grax is not yet production-qualified. A closed database can be copied on Apple,
 Linux and Android platforms, and an open one can be backed up (`Database::backup`); writers wait while the checkpoint is made and inspected, and resume before publication.
-The `grax-server` binary takes an online backup for `POST /admin/backup`; it has no request for a copy.
+The `grax-server` binary takes an online backup for `POST /admin/backup` and compacts its database for
+`POST /admin/compaction`, both over HTTP, on a loopback listener only and with no authentication; it has no
+request for a copy.
 
 ## Key properties
 

@@ -9667,3 +9667,71 @@ async fn write_coalescing_a_member_cancelled_after_dequeue_but_before_its_own_tu
         "sentinel + M0 + M2 committed; M1 alone was excluded, its exclusion did not touch M0 or M2"
     );
 }
+
+/// `GET /ready` does not wait for a poll: with the engine poll hung it answers at once, and says
+/// that the server is not ready once the last reading is too old.
+// Two workers: a handler that blocked would hold one, and the timeout still fires on the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_answers_while_the_store_poll_hangs() {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut polls = 0;
+    crate::readiness::plant_poll_hook(
+        move || {
+            polls += 1;
+            if polls > 1 {
+                // Ends when the sender goes.
+                let _ = held.recv();
+            }
+        },
+        Duration::from_secs(10),
+    );
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("ready-hung-poll").expect("reserve"),
+    );
+    let db = Database::create(authority.path().expect("path")).expect("create");
+    let service = ExecutionService::start(db, ServerConfig::default()).expect("start service");
+    let app = crate::http::router(service.clone(), 1_000_000);
+    let ready = || async {
+        let request = HttpRequest::builder()
+            .header("host", "localhost")
+            .uri("/ready")
+            .body(Body::empty())
+            .expect("build request");
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::spawn(tower::ServiceExt::oneshot(app.clone(), request)),
+        )
+        .await
+        .expect("answers without the poll")
+        .expect("the request's task")
+        .expect("router responds");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            grax_wire::decode_readiness_response(&bytes).expect("decode readiness"),
+        )
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The first poll ends and the store is known.
+    while ready().await.0 != StatusCode::OK {
+        assert!(Instant::now() < deadline, "{:?}", service.readiness());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    loop {
+        let (status, document) = ready().await;
+        if document
+            .reasons
+            .contains(&grax_wire::WireReadinessReason::StorageUnknown)
+        {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{document:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(release);
+}

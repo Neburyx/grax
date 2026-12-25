@@ -303,7 +303,7 @@ export function testFileProblems(
  * The JSON cases of the server's wire corpus, each of which one test decodes, refuses, or names as
  * one the browser does not read.
  */
-export const CORPUS_CASES = 140;
+export const CORPUS_CASES = 142;
 const CORPUS_TEST =
   /\/test\/fixtures\/cells\.test\.ts: fixture cells > (?:decodes (\S+)|refuses (\S+) as \S+|leaves (\S+) unread)$/;
 

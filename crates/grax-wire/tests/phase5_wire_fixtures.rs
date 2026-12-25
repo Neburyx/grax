@@ -22,10 +22,11 @@ use grax_wire::{
     consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,
     consume_proto_run, consume_proto_terminal, decode_cancel_request, decode_error_response,
     decode_health_response, decode_index_ddl_request, decode_index_job, decode_index_list,
-    decode_request, decode_response, decode_schema_response, decode_terminal_envelope,
-    encode_ndjson_record, fold_terminal_envelope, from_json, to_json, ConsumerOutcome, ReadOutcome,
-    WireCancelResponse, WireCapabilityAdvertisement, WireCell, WireEffectiveDeadline, WireError,
-    WireNdjsonRecord, WireQueryHandle, WireRequestedDeadline, WireValue, WireVersion,
+    decode_readiness_response, decode_request, decode_response, decode_schema_response,
+    decode_terminal_envelope, encode_ndjson_record, fold_terminal_envelope, from_json, to_json,
+    ConsumerOutcome, ReadOutcome, WireCancelResponse, WireCapabilityAdvertisement, WireCell,
+    WireEffectiveDeadline, WireError, WireNdjsonRecord, WireQueryHandle, WireRequestedDeadline,
+    WireValue, WireVersion,
 };
 use prost::Message;
 use syn::visit::{self, Visit};
@@ -103,6 +104,7 @@ fn json_round_trip(case: &FixtureCase) -> JsonRoundTrip {
         (Error, _) => |b| to_json(&decode_error_response(b)?),
         (Response, _) => |b| to_json(&decode_response(b)?),
         (Ndjson, _) => |b| to_json(&from_json::<WireNdjsonRecord>(text(b))?),
+        (Health, "readiness_populated") => |b| to_json(&decode_readiness_response(b)?),
         (Health, _) => |b| to_json(&decode_health_response(b)?),
         (Admin, "index_ddl_request") => |b| to_json(&decode_index_ddl_request(b)?),
         (Admin, "index_job") => |b| to_json(&decode_index_job(b)?),
@@ -153,8 +155,8 @@ fn valid_json_cases_round_trip_through_their_canonical_decoders() {
         );
         count += 1;
     }
-    // 109 valid JSON cases, 8 of them streams, which this loop skips.
-    assert_eq!(count, 101);
+    // 110 valid JSON cases, 8 of them streams, which this loop skips.
+    assert_eq!(count, 102);
 }
 
 /// One record per newline-terminated line.
@@ -397,7 +399,7 @@ type Refuses = fn(&[u8]) -> Result<(), String>;
 /// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
 /// refuses a version other than `CURRENT`. Copied from `tests/fixture_producer.rs:1265-1309`
 /// (the twin-fold tests below reuse these rows for their unsupported-version twins).
-const JSON_VERSIONED: [(&str, &str, Refuses); 14] = [
+const JSON_VERSIONED: [(&str, &str, Refuses); 15] = [
     ("request", "request.mode_read", |b| {
         refusal(decode_request(b))
     }),
@@ -420,6 +422,9 @@ const JSON_VERSIONED: [(&str, &str, Refuses); 14] = [
     ),
     ("health_response", "health.capability_populated", |b| {
         refusal(decode_health_response(b))
+    }),
+    ("readiness_response", "health.readiness_populated", |b| {
+        refusal(decode_readiness_response(b))
     }),
     ("index_ddl_request", "admin.index_ddl_request", |b| {
         refusal(decode_index_ddl_request(b))
@@ -556,8 +561,8 @@ fn invalid_cases_are_rejected_with_their_exact_errors() {
         );
         count += 1;
     }
-    // 6 refusals, 9 non-canonical, 3 one-over, 14 + 7 unsupported-version.
-    assert_eq!(count, 39);
+    // 6 refusals, 9 non-canonical, 3 one-over, 15 + 7 unsupported-version.
+    assert_eq!(count, 40);
 
     // Every class row has its case, and its decoder accepts the valid case it rewrites.
     let find = |id: &str| {
@@ -591,11 +596,11 @@ fn every_case_is_classified_exactly_once() {
         }
         *counts.entry(format!("{:?}", class(case))).or_insert(0) += 1;
     }
-    // 109 + 93 + 39 = 241.
-    let expected = [("Invalid", 39), ("ValidJson", 109), ("ValidProtobuf", 93)];
+    // 110 + 93 + 40 = 243.
+    let expected = [("Invalid", 40), ("ValidJson", 110), ("ValidProtobuf", 93)];
     let expected = expected.map(|(class, count)| (class.to_owned(), count));
     assert_eq!(counts, BTreeMap::from(expected));
-    assert_eq!(cases.len(), 241);
+    assert_eq!(cases.len(), 243);
 }
 
 // ---- 1c: the versioned-class guard -------------------------------------------------------------
@@ -610,7 +615,7 @@ enum Check {
 
 /// `(file under src/, enclosing fn, ordinal of the call in it, target)`: every `check_version(`
 /// call in the crate. `frame_handle` is private, reached from `consume_proto_run`.
-const SITES: [(&str, &str, usize, Check); 25] = [
+const SITES: [(&str, &str, usize, Check); 26] = [
     (
         "operator.rs",
         "decode_operation_refusal",
@@ -673,6 +678,12 @@ const SITES: [(&str, &str, usize, Check); 25] = [
         "decode_health_response",
         0,
         Check::Json("health_response"),
+    ),
+    (
+        "codec.rs",
+        "decode_readiness_response",
+        0,
+        Check::Json("readiness_response"),
     ),
     (
         "codec.rs",
@@ -848,9 +859,9 @@ fn versioned_classes_match_the_strict_check_sites() {
         .iter()
         .map(|(file, (calls, _))| (file.as_str(), *calls))
         .collect();
-    // 14 JSON, 5 protobuf and 6 consumer sites, and no other file.
+    // 15 JSON, 5 protobuf and 6 consumer sites, and no other file.
     let expected = BTreeMap::from([
-        ("codec.rs", 13),
+        ("codec.rs", 14),
         ("consumer.rs", 6),
         ("operator.rs", 1),
         ("proto.rs", 5),

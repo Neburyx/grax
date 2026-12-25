@@ -155,7 +155,7 @@ and [`aggregate-semantics.md`](spec/aggregate-semantics.md).
 
 | What | Where |
 |---|---|
-| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /metrics`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) |
+| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /ready`, `GET /metrics`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) |
 | JSON and protobuf contract, value encoding, errors | [`spec/wire-format.md`](spec/wire-format.md) |
 | gRPC service `Grax` (exactly four RPCs: `Run`, `Schema`, `Health`, `Cancel`) | [`crates/grax-server/proto/grax.proto`](crates/grax-server/proto/grax.proto) |
 | In-process Rust API (`Database`, `Session`, `ReadTxn`, `WriteTxn`) | [`crates/grax/README.md`](crates/grax/README.md) |

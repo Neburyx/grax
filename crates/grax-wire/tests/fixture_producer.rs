@@ -15,13 +15,13 @@ use grax_wire::{
     consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,
     consume_proto_run, consume_proto_terminal, decode_cancel_request, decode_error_response,
     decode_health_response, decode_index_ddl_request, decode_index_job, decode_index_list,
-    decode_request, decode_response, decode_schema_response, decode_terminal_envelope,
-    fold_terminal_envelope, from_json, to_json, ConsumerFailure, ConsumerOutcome, ConsumerTerminal,
-    ReadOutcome, TerminalFoldOutcome, WireCancelResponse, WireCapabilityAdvertisement, WireCell,
-    WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireFramingPreference,
-    WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequestedDeadline,
-    WireResponseBody, WireStats, WireTerminalBody, WireTerminalReason, WireValue, WireVersion,
-    MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
+    decode_readiness_response, decode_request, decode_response, decode_schema_response,
+    decode_terminal_envelope, fold_terminal_envelope, from_json, to_json, ConsumerFailure,
+    ConsumerOutcome, ConsumerTerminal, ReadOutcome, TerminalFoldOutcome, WireCancelResponse,
+    WireCapabilityAdvertisement, WireCell, WireEffectiveDeadline, WireError, WireErrorCode,
+    WireExecutionMode, WireFramingPreference, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow,
+    WireQueryHandle, WireRequestedDeadline, WireResponseBody, WireStats, WireTerminalBody,
+    WireTerminalReason, WireValue, WireVersion, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
 };
 use prost::Message;
 
@@ -887,7 +887,13 @@ type Decodes = fn(&[u8]) -> bool;
 fn health_and_admin_cases_decode_with_their_twins() {
     let cases = all_cases();
     let health = [("capability_default", 0), ("capability_populated", 1)];
-    let expected = expected_ids("health", health.iter().map(|(name, _)| (*name, true)));
+    let expected = expected_ids(
+        "health",
+        health
+            .iter()
+            .map(|(name, _)| (*name, true))
+            .chain([("readiness_populated", false)]),
+    );
     assert_eq!(
         family_ids(&cases, FixtureFamily::Health),
         expected.iter().map(String::as_str).collect()
@@ -921,6 +927,10 @@ fn health_and_admin_cases_decode_with_their_twins() {
             r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown"},"memory_pressure":"unknown","readiness":"not_ready","reasons":["storage_unknown","memory_pressure"],"generation":1,"holds":[]}"#,
         ),
         ("health.capability_populated", HEALTH_POPULATED),
+        (
+            "health.readiness_populated",
+            r#"{"format_version":3,"readiness":"not_ready","reasons":["maintenance","stalled","memory_pressure"],"holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":9007199254740993},{"reason":"memory_pressure","condition_observed":"unknown","remaining_ms":4000}],"generation":9007199254740993}"#,
+        ),
         (
             "admin.operation_refusal_busy_reads",
             r#"{"format_version":3,"refusal":"busy_reads","writer_age":{"status":"absent"},"oldest_read_age":{"status":"present","age_ms":9007199254740993}}"#,
@@ -1282,7 +1292,7 @@ type Refuses = fn(&[u8]) -> Result<(), String>;
 
 /// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
 /// refuses a version other than `CURRENT`.
-const JSON_VERSIONED: [(&str, &str, Refuses); 14] = [
+const JSON_VERSIONED: [(&str, &str, Refuses); 15] = [
     ("request", "request.mode_read", |b| {
         refusal(decode_request(b))
     }),
@@ -1305,6 +1315,9 @@ const JSON_VERSIONED: [(&str, &str, Refuses); 14] = [
     ),
     ("health_response", "health.capability_populated", |b| {
         refusal(decode_health_response(b))
+    }),
+    ("readiness_response", "health.readiness_populated", |b| {
+        refusal(decode_readiness_response(b))
     }),
     ("index_ddl_request", "admin.index_ddl_request", |b| {
         refusal(decode_index_ddl_request(b))
@@ -1663,6 +1676,7 @@ fn producer_covers_every_family_twin_and_pinned_id() {
     // Twinned rows only: the boundary and version cases are outside the twin rule, and so are the
     // Value refusals and the `.ndjson` streams. The query handle is twinned.
     let twinless = [
+        "health.readiness_populated",
         "admin.operation_refusal_busy_reads",
         "admin.operation_refusal_failed",
         "admin.index_ddl_request",

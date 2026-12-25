@@ -314,10 +314,14 @@ mod phase5_gate {
     /// `GET` `app`'s `/health` route in-process via `tower::ServiceExt::oneshot` (no socket bind) and
     /// return the response's status and raw body bytes (Phase 5 Slice 14e).
     async fn get_health(app: axum::Router) -> (StatusCode, Vec<u8>) {
+        get_bare(app, "/health").await
+    }
+
+    async fn get_bare(app: axum::Router, path: &str) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
             .header("host", "localhost")
             .method("GET")
-            .uri("/health")
+            .uri(path)
             .body(Body::empty())
             .expect("build request");
         let response = app.oneshot(request).await.expect("router responds");
@@ -373,6 +377,13 @@ mod phase5_gate {
                 .filter(|first| *first <= WireReadinessReason::Draining)
         };
         assert_eq!(listed(&health.reasons), lifecycle_reason, "HTTP reasons");
+
+        if lifecycle_reason.is_some() {
+            let (status, bytes) = get_bare(app.clone(), "/ready").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "HTTP /ready");
+            let ready = grax_wire::decode_readiness_response(&bytes).expect("decode readiness");
+            assert_eq!(listed(&ready.reasons), lifecycle_reason, "/ready reasons");
+        }
 
         let out = support::grpc::call_message(
             grpc_adapter.clone(),

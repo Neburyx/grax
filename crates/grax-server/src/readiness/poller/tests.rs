@@ -684,3 +684,35 @@ fn the_first_observation_ends_only_once_the_live_values_are_stored_too() {
     assert_eq!(reasons(&poller.snapshot()), [Reason::SchedulerStopped]);
     assert!(poller.join());
 }
+
+/// Owned by a probe: says when the probe has been let go, after taking its time over it.
+struct LetGo(Arc<AtomicBool>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        // Widens the window a start that did not wait for its probe thread would return in.
+        std::thread::sleep(Duration::from_millis(200));
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_start_that_cannot_spawn_a_thread_fails_and_leaves_no_probe() {
+    for thread in [Spawned::Probe, Spawned::Publisher] {
+        let poller = Poller::new(lifecycle(), Duration::from_secs(1));
+        let gone = Arc::new(AtomicBool::new(false));
+        let owned = LetGo(Arc::clone(&gone));
+        plant_spawn_failure(thread);
+
+        let started = poller.start(
+            move || {
+                let _owned = &owned;
+                Some(healthy())
+            },
+            quiet,
+        );
+
+        assert!(started.is_err(), "{thread:?}");
+        assert!(gone.load(Ordering::SeqCst), "{thread:?}: the probe is held");
+    }
+}

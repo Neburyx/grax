@@ -270,6 +270,9 @@ impl BoundPatternGraph {
     /// that scan (there is no logical plan yet); it only needs to make the fact
     /// machine-checkable, which a plain `Option`-typed resolution already does — this method
     /// just names the derived condition.
+    ///
+    /// A relationship whose range starts at zero is not counted: it matches its start node with no
+    /// relationship, whatever it names.
     pub fn has_unknown_name(&self) -> bool {
         self.nodes.iter().any(|n| {
             n.labels.iter().any(|l| matches!(l, BoundLabel::Unknown(_)))

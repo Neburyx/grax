@@ -255,6 +255,8 @@ path         := node_pattern ( rel_pattern node_pattern )*
 - Variable length: `*` (unbounded), `*N` (exactly N: minimum and maximum both N), `*N..M`, `*N..`, `*..M`.
   The bounds written are recorded as written; the absence of a bound is "not written", not a default.
   [oC; the range grammar is openCypher's `RangeLiteral`]
+- A range whose minimum is 0 matches its start node as the end node with no relationship, also when the store holds no
+  relationship of the type named. [Grax decision]
 - The property-map values are full expressions. [oC]
 - Named paths (`p = (a)-->(b)`), bracket-less relationships (`-->`, `--`, `<--`), type alternatives
   (`[:A|B]`) and `$params` as a pattern property map are not parsed. [Grax decision (§9.4, §9.11)]

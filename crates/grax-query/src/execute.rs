@@ -4492,8 +4492,9 @@ fn prop_matches<R: QueryReadProduct>(
 fn rel_ty(rt: &BoundRelType) -> Option<RelTypeId> {
     match rt {
         BoundRelType::Known(id) => Some(*id),
-        // `Any` matches every type; `Unknown` is short-circuited to `EmptyScan` before lowering, so
-        // it is unreachable here — treated as untyped defensively rather than panicking.
+        // `Any` matches every type. `Unknown` reaches here only on a range that starts at zero, and
+        // is read as untyped: that is safe only because `physical::longest_path` caps the range at
+        // zero, so no relationship is followed. Any other unknown name makes an `EmptyScan`.
         BoundRelType::Any | BoundRelType::Unknown(_) => None,
     }
 }

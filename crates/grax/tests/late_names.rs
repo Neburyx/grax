@@ -195,6 +195,14 @@ fn a_zero_length_match_needs_no_relationship_type() {
             &[],
         ));
     }
+    // The pattern goes on from the node the empty range ends on.
+    cases.push((
+        "MATCH (a:P {id: 1})-[:CHILD*0..3]->(b)-[:OTHER]->(c) SET b.seen = true RETURN c.id"
+            .to_owned(),
+        &[2],
+        HIT,
+        &[1],
+    ));
     cases.push((
         "MATCH (a:P {id: 1})-[:CHILD*0..]->(b) DETACH DELETE b RETURN 1".to_owned(),
         &[1],

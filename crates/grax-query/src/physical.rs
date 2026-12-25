@@ -118,7 +118,8 @@ pub enum PhysicalOp {
     Unit { span: Span },
     /// [`PatternGraphPlan::has_unknown_name`] was true — some label/rel-type/prop-key the pattern
     /// names was never interned, so this segment's whole pattern is *provably* unmatchable (a name
-    /// nothing in storage could ever carry). Short-circuits to zero rows instead of scanning at all.
+    /// nothing in storage could ever carry). The exception is a relationship whose range starts at
+    /// zero, which needs none of the names it gives. Short-circuits to zero rows instead of scanning at all.
     /// `child` (Core-P6B sub-slice 4a) is `Some` only when this same segment also opens with
     /// `UNWIND` (`PatternGraphPlan::driving`) — a fully self-contained `ApplyUnwind` node (its own
     /// `child` already correctly `None`/`Some(Unit)`), never overwritten or repurposed. `EmptyScan`

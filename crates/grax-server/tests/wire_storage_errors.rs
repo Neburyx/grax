@@ -79,14 +79,6 @@ const CAPACITY_ERROR: Expected = Expected {
     grpc: tonic::Code::ResourceExhausted,
 };
 
-const NODE_HAS_EDGES: Expected = Expected {
-    code: WireErrorCode::NodeHasEdges,
-    detail_code: proto::ErrorCode::NodeHasEdges,
-    message: "The node still has relationships; use detach delete.",
-    http: StatusCode::CONFLICT,
-    grpc: tonic::Code::FailedPrecondition,
-};
-
 /// The deadline of a request that asks for none: the server's default.
 const DEADLINE_MS: u64 = 30_000;
 
@@ -623,7 +615,8 @@ async fn an_index_definition_that_cannot_be_decoded_fails_a_write_whole() {
 }
 
 /// A row of the hub's that names its incoming relationship as an outgoing one outlives the
-/// relationship, so the hub still looks connected once the delete has removed it.
+/// relationship, so the hub still looks connected once the delete has removed it. The store
+/// disagrees with itself, and no other statement would help.
 #[tokio::test(flavor = "current_thread")]
 async fn a_leftover_relationship_row_fails_a_detach_delete_whole() {
     let served = Seeded::new("fault-stray-row").await.serve();
@@ -636,7 +629,7 @@ async fn a_leftover_relationship_row_fails_a_detach_delete_whole() {
     let before = served.rows();
     let statement = format!("MATCH (n:Hub) WHERE '{MARKER}' <> '' DETACH DELETE n");
     served
-        .assert_everywhere(&statement, Sent::Nothing, NODE_HAS_EDGES)
+        .assert_everywhere(&statement, Sent::Nothing, CORRUPTION)
         .await;
     assert_eq!(served.rows(), before);
     served.assert_still_serves().await;

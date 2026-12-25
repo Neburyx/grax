@@ -6658,7 +6658,16 @@ fn batch_apply_detach_delete(
         cost.merge(batch_apply_delete_edge(tables, EdgeId(e))?);
     }
     drop(reservation); // the loop consumed the set; its table is freed
-    cost.merge(batch_apply_delete_node(tables, node)?);
+
+    // Every relationship the rows named is gone, so a row still there disagrees with the rest of
+    // the store: asking for a detach-delete, which the plain delete's refusal does, cannot help.
+    let deleted = batch_apply_delete_node(tables, node).map_err(|error| match error {
+        StorageError::NodeHasEdges(node) => StorageError::Corrupt(format!(
+            "node {node}: a relationship row is left after its relationships were deleted"
+        )),
+        other => other,
+    })?;
+    cost.merge(deleted);
     Ok(cost)
 }
 

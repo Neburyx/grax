@@ -8,10 +8,11 @@ use super::catalogue::{Group, Kind, Metric, Signal, ENGINE, METRICS, UNIMPLEMENT
 
 /// Why a series has no value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) enum Reason {
     NotSampled,
     ReadFailed,
+    /// Nothing gives this yet: no read is bounded in time.
+    #[cfg_attr(not(test), allow(dead_code))]
     TimedOut,
     UnsupportedPlatform,
 }
@@ -29,10 +30,10 @@ impl Reason {
 
 /// What was last read for one series. A value that could not be read is a reason, never a number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) enum Reading {
     Value(u64),
     /// A value that leaves part of what it names uncounted.
+    #[cfg_attr(not(test), allow(dead_code))]
     Partial(u64),
     Unavailable(Reason),
 }
@@ -83,18 +84,19 @@ impl Registry {
     }
 
     /// Replaces every reading of `group` with what `read` gives for it, observed at `observed`.
-    /// `read` runs outside the lock.
-    ///
-    /// `observed` is recorded whatever the readings are. A sampler whose read failed as a whole
-    /// must call [`Self::fail`] instead, which keeps the time of the last observation.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// `read` runs outside the lock. When every series failed to read, the group fails as a whole
+    /// instead and keeps the time of its last observation.
     pub(super) fn publish(
         &self,
         group: Group,
         observed: Instant,
         read: impl FnMut(Signal) -> Reading,
     ) {
-        let readings = series_of(group).map(read).collect();
+        let readings: Vec<_> = series_of(group).map(read).collect();
+        let failed = Reading::Unavailable(Reason::ReadFailed);
+        if readings.iter().all(|reading| *reading == failed) {
+            return self.fail(group, Reason::ReadFailed);
+        }
         self.samples()[index(group)] = Sample {
             observed: Some(observed),
             readings,
@@ -103,7 +105,6 @@ impl Registry {
 
     /// Withdraws every value of `group` for `reason`. The time of its last observation stays, so
     /// its age goes on growing.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn fail(&self, group: Group, reason: Reason) {
         self.samples()[index(group)]
             .readings

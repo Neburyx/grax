@@ -1,12 +1,18 @@
 //! `GET /metrics` over a started service, driven through the router.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
-use grax::Database;
+use grax::{Database, SchedulerConfig};
+use grax_core::PropMap;
 use grax_server::{router, ExecutionService, ServerConfig};
+use grax_storage::{
+    Availability, Database as StorageDatabase, FaultPlan, Figure, FigureAnswer, FigureProperty,
+};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
@@ -35,7 +41,7 @@ async fn scrape(app: axum::Router) -> (Response<()>, String) {
 }
 
 #[tokio::test]
-async fn a_scrape_answers_while_serving_and_after_the_database_is_released() {
+async fn a_scrape_answers_while_serving_and_after_the_service_has_shut_down() {
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("metrics-route").unwrap());
     let database =
@@ -72,12 +78,180 @@ async fn a_scrape_answers_while_serving_and_after_the_database_is_released() {
     assert!(response.headers().contains_key("x-request-id"));
     assert!(text.len() > grax_wire::MIN_RESPONSE_BYTES, "{}", text.len());
     assert!(text.contains("store_engine_info{engine=\"rocksdb\"} 1\n"));
-    assert!(text.contains(
-        "store_metric_unavailable{metric=\"store_wal_bytes\",series=\"\",reason=\"not_sampled\"} 1\n"
-    ));
+    // The sampler reads each group when the service starts.
+    sampled_scrape(&app).await;
 
     grax_server::shutdown(service).await.unwrap();
+    // Nothing of the service holds the database now.
+    let storage = database.handle().storage().clone();
+    drop(database);
+    storage.close().unwrap();
     let (response, after) = scrape(app).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(after, text);
+    assert!(sampled(&after), "{after}");
+    assert!(after.contains("\nstore_wal_bytes "), "{after}");
+}
+
+/// Whether both groups have been sampled.
+fn sampled(text: &str) -> bool {
+    ["engine", "files"]
+        .iter()
+        .all(|group| text.contains(&format!("store_sample_age_seconds{{group=\"{group}\"}}")))
+}
+
+/// Scrapes until both groups have been sampled.
+async fn sampled_scrape(app: &axum::Router) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let text = scrape(app.clone()).await.1;
+        if sampled(&text) {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn value<T: Copy + Into<u64>>(figure: &Figure<T>) -> u64 {
+    match figure {
+        Ok(Availability::Available(value)) => (*value).into(),
+        other => panic!("expected a figure, got one that is {:?}", other.is_ok()),
+    }
+}
+
+/// Gives every figure but the level counts an answer of its own, so that no two series can be
+/// swapped unseen. The level counts are the store's, which holds files at two levels.
+fn arm_distinct(plan: &FaultPlan) {
+    for (property, bytes) in [
+        (FigureProperty::TableFiles, 1000),
+        (FigureProperty::MemtableBytes, 1),
+        (FigureProperty::LiveData, 30),
+        (FigureProperty::PendingCompaction, 2),
+        (FigureProperty::LiveTableBytes, 3),
+        (FigureProperty::EstimatedEntries, 4),
+        (FigureProperty::KeyspaceFlushes, 5),
+        (FigureProperty::StallDelays, 6),
+        (FigureProperty::StallStops, 7),
+    ] {
+        for family in 0..25 {
+            plan.arm_figure_answer(property, family, FigureAnswer::Bytes(bytes));
+        }
+    }
+    for (property, figure) in [
+        (FigureProperty::RunningCompactions, 11),
+        (FigureProperty::RunningFlushes, 12),
+        (FigureProperty::WriteStopped, 1),
+        (FigureProperty::DelayedWriteRate, 13),
+        (FigureProperty::SnapshotCount, 14),
+        (FigureProperty::OldestSnapshotTime, 15),
+        (FigureProperty::WalBytes, 16),
+        (FigureProperty::PhysicalBytes, 17),
+        (FigureProperty::LiveTableFiles, 18),
+    ] {
+        plan.arm_figure_answer(property, 0, FigureAnswer::Bytes(figure));
+    }
+    plan.arm_headroom_answer(FigureAnswer::Bytes(19));
+}
+
+#[tokio::test]
+async fn every_published_value_is_the_one_its_source_gives() {
+    let plan = FaultPlan::new();
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("metrics-sources").unwrap(),
+    );
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        StorageDatabase::create_with_fault_plan_for_test(path, plan.clone())
+    })
+    .unwrap();
+    let storage = owned.handle();
+    let nodes = |count| {
+        for _ in 0..count {
+            storage.create_node(Vec::new(), PropMap::new()).unwrap();
+        }
+        storage.flush_for_test().unwrap();
+    };
+    // Files below level 0, and then fewer at level 0.
+    nodes(50);
+    storage.maintain_with(Default::default()).unwrap();
+    nodes(1);
+    storage.settle_background_work_for_test().unwrap();
+    arm_distinct(&plan);
+    let database = Database::from_storage(storage.clone(), SchedulerConfig::default()).unwrap();
+    let service = ExecutionService::start(database, ServerConfig::default()).unwrap();
+    let app = router(service.clone(), grax_wire::MIN_RESPONSE_BYTES);
+    let text = sampled_scrape(&app).await;
+
+    let engine = storage.store_signals();
+    let files = storage.store_file_signals();
+    let mut wanted = vec![
+        (
+            "store_compaction_pending_bytes",
+            value(&engine.pending_compaction_bytes),
+        ),
+        ("store_entries_estimate", value(&engine.estimated_entries)),
+        (
+            "store_live_data_bytes_estimate",
+            value(&engine.estimated_live_bytes),
+        ),
+        ("store_live_table_bytes", value(&engine.live_table_bytes)),
+        ("store_held_table_bytes", value(&engine.total_table_bytes)),
+        ("store_stored_bytes", value(&engine.stored_bytes)),
+        (
+            "store_reclaimable_bytes_estimate",
+            value(&engine.reclaimable_estimate_bytes),
+        ),
+        (
+            "store_compactions_running",
+            value(&engine.running_compactions),
+        ),
+        ("store_flushes_running", value(&engine.running_flushes)),
+        (
+            "store_keyspace_flushes_total",
+            value(&engine.keyspace_flushes),
+        ),
+        ("store_write_stopped", value(&engine.write_stopped)),
+        (
+            "store_write_delay_rate_bytes_per_second",
+            value(&engine.delayed_write_rate),
+        ),
+        (
+            "store_write_stalls_total{kind=\"delay\"}",
+            value(&engine.stall_delays),
+        ),
+        (
+            "store_write_stalls_total{kind=\"stop\"}",
+            value(&engine.stall_stops),
+        ),
+        ("store_snapshots", value(&engine.snapshot_count)),
+        (
+            "store_oldest_snapshot_timestamp_seconds",
+            value(&engine.oldest_snapshot_unix_seconds),
+        ),
+        ("store_wal_bytes", value(&files.wal_bytes)),
+        ("store_physical_bytes", value(&files.physical_bytes)),
+        ("store_sst_count", value(&files.live_table_files)),
+        ("store_disk_free_bytes", value(&files.disk_free_bytes)),
+    ]
+    .into_iter()
+    .map(|(series, figure)| (series.to_owned(), figure))
+    .collect::<Vec<_>>();
+    let distinct: BTreeSet<_> = wanted.iter().map(|(_, figure)| figure).collect();
+    assert_eq!(distinct.len(), wanted.len(), "{wanted:?}");
+
+    let levels: Vec<u64> = engine.level_files.iter().map(value).collect();
+    assert!(levels[0] > 0 && levels[1..].iter().any(|count| *count > 0));
+    assert!(levels[1..].iter().any(|count| *count != levels[0]));
+    assert_ne!(levels[0], value(&engine.level0_files_largest_keyspace));
+    for (level, count) in levels.into_iter().enumerate() {
+        wanted.push((format!("store_level_files{{level=\"{level}\"}}"), count));
+    }
+    wanted.push((
+        "store_level0_files_largest_keyspace".to_owned(),
+        value(&engine.level0_files_largest_keyspace),
+    ));
+    for (series, figure) in wanted {
+        let line = format!("{series} {figure}");
+        assert!(text.lines().any(|shown| shown == line), "{line}\n{text}");
+    }
+    grax_server::shutdown(service).await.unwrap();
 }

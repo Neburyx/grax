@@ -17,7 +17,9 @@ export {
   hasEntity,
   type NodeCell,
 } from './model.ts';
+export type { Paint, View } from './draw.ts';
 export type { Colours, Drawing, Position } from './graph.ts';
 export type { Arrangement } from './run.ts';
+export const loadDrawing = () => import('./draw.ts');
 export const loadMapping = () => import('./graph.ts');
 export const loadLayout = () => import('./run.ts');

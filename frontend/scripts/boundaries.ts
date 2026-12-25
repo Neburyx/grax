@@ -10,8 +10,8 @@ const GLOBAL_OBJECTS = new Set([
 ]);
 const WORKERS = new Set(['Worker', 'SharedWorker']);
 const ABSOLUTE = /^([a-z][a-z0-9+.-]*:|\/\/)/i;
-/** The layout package's own worker, which it builds from a `blob:` address. */
-const BLOB_WORKER = /^graphology-layout-forceatlas2\/(web)?worker(\.js)?$/;
+/** Any subpath of the layout package: each leads to its own worker, built from a `blob:` address. */
+const BLOB_WORKER = /^graphology-layout-forceatlas2\//;
 const IMPORTS = new Set([
   'ImportDeclaration',
   'ExportNamedDeclaration',

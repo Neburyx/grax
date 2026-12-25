@@ -120,6 +120,7 @@ describe('the layout package', () => {
     'graphology-layout-forceatlas2/worker',
     'graphology-layout-forceatlas2/worker.js',
     'graphology-layout-forceatlas2/webworker',
+    'graphology-layout-forceatlas2/helpers',
   ])('keeps its own worker out of every folder: %s', async (name) => {
     expect(await from('test-page/graph.ts', name)).toBe(1);
     expect(await from('packages/graph-view/src/a.ts', name)).toBe(1);

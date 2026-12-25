@@ -8,6 +8,9 @@
 //! - `paired-driver load <new-store> <run.json>` makes the base store.
 //! - `paired-driver expect <run.json>` prints what the store must hold, and opens none.
 //! - `paired-driver verify <store> <run.json> <expected.json>` checks a base store row by row.
+//! - `paired-driver prepare <new-store> <run.json> <proof.json>` makes the prepared store that a
+//!   fixture run reads copies of, and its proof.
+//! - `paired-driver restore <prepared> <copy>` copies it and prints the bytes and the time.
 //! - `paired-driver check <store> <run.json> <expected.json>` or
 //!   `paired-driver measure <store> <run.json> <expected.json> <go-ahead.json> [<filter-proofs.json>]`
 //!   opens the base with the run's settings, warms it up if the run says so, runs its phases and
@@ -56,7 +59,7 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     match (command.to_str(), rest) {
         (Some("expect"), []) => {
             let run: paired::Run = read_json(first)?;
-            let expected = paired::expect(&run.cell.input, &run.cell.phases)?;
+            let expected = paired::expect_cell(&run.cell)?;
             print(&(serde_json::to_string(&expected)? + "\n"))
         }
         (Some("pair"), [second]) => Ok(paired::pair(
@@ -70,6 +73,23 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         (Some("load"), [run]) => {
             let run: paired::Run = read_json(run)?;
             paired::load(store, &run.cell.settings, &run.cell.input)
+        }
+        (Some("prepare"), [run, proof]) => {
+            let run: paired::Run = read_json(run)?;
+            let start = Instant::now();
+            paired::prepare(
+                store,
+                &run,
+                Path::new(proof),
+                &mut || start.elapsed(),
+                &mut std::thread::sleep,
+            )
+        }
+        (Some("restore"), [copy]) => {
+            let start = Instant::now();
+            print(&paired::restore(store, Path::new(copy), &mut || {
+                start.elapsed()
+            })?)
         }
         (Some("verify"), [run, expected]) => {
             let run: paired::Run = read_json(run)?;

@@ -47,11 +47,22 @@ pub struct Listed {
     pub bytes: u64,
 }
 
+/// What a prepared store was left as before it was closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// Loaded and maintained.
+    Compacted,
+    /// Loaded only.
+    Loaded,
+}
+
 /// What a prepared store held once it was checked and closed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proof {
     pub engine: String,
+    pub kind: Kind,
     pub commits: u64,
     pub edges: u64,
     /// What each call of `maintain` reported, in order.
@@ -125,11 +136,31 @@ fn until_fixed(call: &mut dyn FnMut() -> Outcome<Maintained>) -> Outcome<Vec<Mai
 }
 
 /// Refuses what does not show a store maintained to a fixed point.
-fn settled(maintained: &[Maintained], quiescence: &Verdict) -> Outcome<()> {
+fn settled(engine: &str, maintained: &[Maintained], quiescence: &Verdict) -> Outcome<()> {
     if maintained.last() != Some(&Maintained::AlreadyAtFixedPoint) {
         return Err("the store was not maintained to a fixed point".into());
     }
-    prepared_arm::witness(quiescence)
+    witness(engine, quiescence)
+}
+
+/// Refuses what the wait after `maintain` saw of a store that is not a compacted one of `engine`.
+/// Both builds judge both engines' proofs, so this goes by the proof's engine and not the build's.
+fn witness(engine: &str, quiescence: &Verdict) -> Outcome<()> {
+    let compacted = match (engine, quiescence) {
+        // No file left at the first level, and some below it.
+        ("rocksdb", Verdict::Quiet { last, .. }) => {
+            last.level_files[0] == 0 && last.level_files.iter().any(|&files| files > 0)
+        }
+        // redb has no levels to look at: the outcomes of `maintain` are all there is.
+        ("redb", Verdict::NoBackgroundWork) => true,
+        _ => false,
+    };
+    match compacted {
+        true => Ok(()),
+        false => {
+            Err(format!("not the levels of a compacted {engine} store: {quiescence:?}").into())
+        }
+    }
 }
 
 /// Opens the closed store, checks every row, closes it and puts its proof in place.
@@ -140,7 +171,7 @@ fn seal(base: Base, maintained: Vec<Maintained>, quiescence: Verdict) -> Outcome
         fixture,
         proof,
     } = base;
-    settled(&maintained, &quiescence)?;
+    settled(arm::ARM, &maintained, &quiescence)?;
     // The check opens the store, which changes its files, so they are listed after it.
     let database = arm::open(store, requested)?;
     let edges = fixture.edges(Order::Complete);
@@ -150,6 +181,7 @@ fn seal(base: Base, maintained: Vec<Maintained>, quiescence: Verdict) -> Outcome
 
     let made = Proof {
         engine: arm::ARM.into(),
+        kind: Kind::Compacted,
         commits,
         edges,
         maintained,
@@ -164,8 +196,40 @@ fn seal(base: Base, maintained: Vec<Maintained>, quiescence: Verdict) -> Outcome
 impl Proof {
     pub fn read(at: &Path) -> Outcome<Self> {
         let proof: Self = serde_json::from_str(&fs::read_to_string(at)?)?;
-        settled(&proof.maintained, &proof.quiescence)?;
+        settled(&proof.engine, &proof.maintained, &proof.quiescence)?;
         Ok(proof)
+    }
+
+    /// Refuses the proof of a base of another size or kind than the run's.
+    pub fn is_of(&self, edges: u64, kind: Kind) -> Outcome<()> {
+        if self.edges != edges {
+            return Err("a proof of another base".into());
+        }
+        if self.kind != kind {
+            return Err("a proof of another kind of base".into());
+        }
+        settled(&self.engine, &self.maintained, &self.quiescence)
+    }
+
+    /// Refuses a count of copied bytes that is not the size of a redb store's one file. A RocksDB
+    /// copy holds more than the files its proof lists, so its count cannot be held to them.
+    pub fn copied(&self, bytes: u64) -> Outcome<()> {
+        let listed: u64 = self.files.iter().map(|file| file.bytes).sum();
+        if self.engine == "redb" && bytes != listed {
+            return Err("the bytes copied are not those of the store's file".into());
+        }
+        Ok(())
+    }
+
+    /// This proof with the files and counts of another store, for a test that plants a fault no
+    /// preparation would let pass.
+    #[cfg(test)]
+    pub fn remade(mut self, store: &Path) -> Outcome<Self> {
+        let database = arm::open(store, &Requested::defaults(32 << 20))?;
+        (self.commits, self.edges) = (database.commit_seq()?, database.edge_count()?);
+        arm::close(database, arm::CLOSE_LIMIT)?;
+        self.files = prepared_arm::files(store)?;
+        Ok(self)
     }
 
     /// Refuses, before it is opened, a copy that is not of the store this proof was made of.
@@ -173,7 +237,7 @@ impl Proof {
         if self.engine != arm::ARM {
             return Err(format!("a proof of a {} store", self.engine).into());
         }
-        settled(&self.maintained, &self.quiescence)?;
+        settled(&self.engine, &self.maintained, &self.quiescence)?;
         let found = prepared_arm::files(copy)?;
         if found != self.files {
             return Err("the store's files are not those of the proof".into());
@@ -238,20 +302,49 @@ fn write_all_of(from: &mut dyn Read, to: &mut dyn Write, bytes: u64) -> io::Resu
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::{os::unix::fs::MetadataExt, thread};
+    use std::os::unix::fs::MetadataExt;
 
     use grax_core::{NodeId, PropMap, RelTypeId};
 
     use super::{
         super::{
             fixture::{tests::made, Shape},
-            tests::Scratch,
+            quiesce::EngineWork,
+            tests::{pause, Scratch},
         },
         *,
     };
 
-    fn pause(_: Duration) {
-        thread::sleep(Duration::from_millis(1));
+    /// One edge for another, to a node it did not lead to: every count stays.
+    pub(in crate::paired) fn misplace_edge(database: &Database, fixture: &Fixture) {
+        let edge = fixture.edge(Order::Complete, 0).unwrap();
+        let src = NodeId(edge.src);
+        let (held, _, _) = database.out_neighbors(src).unwrap()[0];
+        database.delete_edge(held).unwrap();
+        database
+            .create_edge(src, src, RelTypeId(0), PropMap::new())
+            .unwrap();
+    }
+
+    #[test]
+    fn each_engine_s_compacted_store_is_told_by_its_own_wait() {
+        let quiet = |level_files| Verdict::Quiet {
+            samples: 11,
+            last: EngineWork {
+                level_files,
+                ..EngineWork::default()
+            },
+            window: Duration::ZERO,
+        };
+        let held = |engine, wait: &Verdict| witness(engine, wait).is_ok();
+        assert!(held("rocksdb", &quiet([0, 0, 0, 0, 0, 0, 1])));
+        assert!(held("rocksdb", &quiet([0, 1, 0, 0, 0, 0, 0])));
+        assert!(!held("rocksdb", &quiet([1, 0, 0, 0, 0, 0, 1])));
+        assert!(!held("rocksdb", &quiet([0; 7])));
+        assert!(!held("rocksdb", &Verdict::NoBackgroundWork));
+        assert!(held("redb", &Verdict::NoBackgroundWork));
+        assert!(!held("redb", &quiet([0, 0, 0, 0, 0, 0, 1])));
+        assert!(!held("other", &Verdict::NoBackgroundWork));
     }
 
     fn settings() -> Requested {
@@ -437,18 +530,7 @@ pub(super) mod tests {
         let store = scratch.0.join("wrong");
         let database = arm::create(&store, &settings()).unwrap();
         fixture_store::load(&database, &fixture, Order::Complete, 16).unwrap();
-        let edge = fixture.edge(Order::Complete, 0).unwrap();
-        let (held, _, _) = database.out_neighbors(NodeId(edge.src)).unwrap()[0];
-        database.delete_edge(held).unwrap();
-        // One edge for another, to a node it did not lead to.
-        database
-            .create_edge(
-                NodeId(edge.src),
-                NodeId(edge.src),
-                RelTypeId(0),
-                PropMap::new(),
-            )
-            .unwrap();
+        misplace_edge(&database, &fixture);
         assert_eq!(database.edge_count().unwrap(), good.edges);
         arm::close(database, arm::CLOSE_LIMIT).unwrap();
         let requested = settings();

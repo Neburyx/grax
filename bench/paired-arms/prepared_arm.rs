@@ -4,24 +4,12 @@
 use std::{fs, path::Path};
 
 use super::Listed;
-use crate::paired::{quiesce::Verdict, Outcome};
+use crate::paired::Outcome;
 
 pub const SAYS: &str =
     "the engine's table files by name and size, not by their bytes or levels: a \
      compaction that only moves a file to another level does not show in a copy's files. The proof \
      holds the count of files at each level too, as its preparation saw them";
-
-/// Refuses levels that are not a compacted store's: a file left at the first level, or none below it.
-pub fn witness(quiescence: &Verdict) -> Outcome<()> {
-    match quiescence {
-        Verdict::Quiet { last, .. }
-            if last.level_files[0] == 0 && last.level_files.iter().any(|&files| files > 0) =>
-        {
-            Ok(())
-        }
-        _ => Err(format!("the engine's levels are not a compacted store's: {quiescence:?}").into()),
-    }
-}
 
 pub fn files(store: &Path) -> Outcome<Vec<Listed>> {
     let mut found = Vec::new();
@@ -55,26 +43,8 @@ mod tests {
     };
     use crate::paired::{
         fixture::{tests::made, Shape},
-        quiesce::EngineWork,
         tests::Scratch,
     };
-
-    #[test]
-    fn only_no_file_at_the_first_level_and_some_below_is_a_compacted_store() {
-        let quiet = |level_files| Verdict::Quiet {
-            samples: 11,
-            last: EngineWork {
-                level_files,
-                ..EngineWork::default()
-            },
-            window: Duration::ZERO,
-        };
-        assert!(witness(&quiet([0, 0, 0, 0, 0, 0, 1])).is_ok());
-        assert!(witness(&quiet([0, 1, 0, 0, 0, 0, 0])).is_ok());
-        assert!(witness(&quiet([1, 0, 0, 0, 0, 0, 1])).is_err());
-        assert!(witness(&quiet([0; 7])).is_err());
-        assert!(witness(&Verdict::NoBackgroundWork).is_err());
-    }
 
     #[test]
     fn a_maintenance_run_that_really_stopped_leaves_no_proof() {
@@ -100,7 +70,7 @@ mod tests {
             stop(database)?;
             Ok(vec![Maintained::AlreadyAtFixedPoint])
         });
-        assert!(said.starts_with("the engine's levels"), "{said}");
+        assert!(said.starts_with("not the levels"), "{said}");
     }
 
     #[test]

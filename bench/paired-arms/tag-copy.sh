@@ -19,7 +19,8 @@ shared=(graxbench/src/bin/paired-driver.rs
     graxbench/src/paired/reads.rs
     graxbench/src/paired/memory_series.rs
     graxbench/src/paired/read_phase.rs
-    graxbench/src/paired/prepared.rs)
+    graxbench/src/paired/prepared.rs
+    graxbench/src/paired/fixture_run.rs)
 
 if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi
 driver_source() {

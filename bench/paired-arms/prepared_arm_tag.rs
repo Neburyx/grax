@@ -4,15 +4,10 @@
 use std::{fs, path::Path};
 
 use super::Listed;
-use crate::paired::{quiesce::Verdict, Outcome};
+use crate::paired::Outcome;
 
 pub const SAYS: &str = "the size of the store's one file, which is weaker than a list of table \
      files: stores that differ can have one size";
-
-/// redb has no levels to look at: the outcomes of `maintain` are all there is.
-pub fn witness(_: &Verdict) -> Outcome<()> {
-    Ok(())
-}
 
 pub fn files(store: &Path) -> Outcome<Vec<Listed>> {
     let held = fs::symlink_metadata(store)?;

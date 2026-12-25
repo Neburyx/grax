@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     disk, engine_log, engine_records,
+    fixture_run::{self, Admitted, FixtureInput},
     gate::{Mode, Run},
     identity::Host,
     latency::Histogram,
@@ -24,6 +25,7 @@ use super::{
     memory,
     observe::{open_observed, Sources},
     quiesce::{self, RULE},
+    read_phase::{self, Planned},
     record::publishable,
     record::CLOCK_FIGURES,
     record::{
@@ -44,6 +46,38 @@ use crate::arm;
 pub(super) const DRIVER_COMMITS: u64 = 1;
 /// Interned in this order, so that a key's id is its place here.
 const PROPERTY_KEYS: [&str; 4] = ["weight", "category", "ordering", "characters"];
+
+/// What a run's store holds: the generated stream, or the fixture.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Source {
+    Stream(Input),
+    Fixture(FixtureInput),
+}
+
+impl Source {
+    pub(super) fn of_stream(&self) -> Outcome<&Input> {
+        match self {
+            Source::Stream(input) => Ok(input),
+            Source::Fixture(_) => Err("a fixture's store is prepared, not loaded".into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream_mut(&mut self) -> &mut Input {
+        match self {
+            Source::Stream(input) => input,
+            Source::Fixture(_) => panic!("not a stream"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<Input> for Source {
+    fn from(input: Input) -> Self {
+        Source::Stream(input)
+    }
+}
 
 /// The stream a run uses and how its base store holds it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +122,7 @@ pub enum WritePath {
 }
 
 /// One step of a run. A run does its phases in the order listed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Phase {
     /// The edges from where the store stops up to `end`.
@@ -107,6 +141,13 @@ pub enum Phase {
         seed: u64,
         count: u64,
     },
+    /// The reads of one cell of the fixture, which change nothing.
+    Read {
+        cell: String,
+        observation: read_phase::Observation,
+        seed: u64,
+        count: u64,
+    },
 }
 
 /// What the store must hold at one point, and the grouping of the commits that led there from the
@@ -122,13 +163,22 @@ pub struct Point {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expected {
-    input: Input,
+    input: Source,
     phases: Vec<Phase>,
-    pub(super) base: Base,
+    /// The stream's base, which a fixture has none of.
+    base: Option<Base>,
     /// One per `apply` phase.
     pub(super) after: Vec<Point>,
     /// One per lookup phase.
     answers: Vec<Answers>,
+    /// One per read phase.
+    reads: Vec<Planned>,
+}
+
+impl Expected {
+    pub(super) fn base(&self) -> Outcome<Base> {
+        Ok(self.base.ok_or("no stream's base is expected")?)
+    }
 }
 
 /// Adds one commit to a grouping digest: its number, the first edge it created and how many.
@@ -141,7 +191,20 @@ fn grouped(digest: u64, commit: u64, first: u64, count: u64) -> u64 {
 }
 
 /// Opens no store.
-pub fn expect(input: &Input, phases: &[Phase]) -> Outcome<Expected> {
+pub fn expect(source: &Source, phases: &[Phase]) -> Outcome<Expected> {
+    let input = match source {
+        Source::Stream(input) => input,
+        Source::Fixture(input) => {
+            return Ok(Expected {
+                input: source.clone(),
+                phases: phases.to_vec(),
+                base: None,
+                after: Vec::new(),
+                answers: Vec::new(),
+                reads: fixture_run::plan(input, phases)?,
+            })
+        }
+    };
     let stream = input.stream()?;
     let mut loaded = input.loaded(&stream)?;
     let base = Interval::new(&stream, loaded, 1, input.loaded)?.base;
@@ -150,8 +213,8 @@ pub fn expect(input: &Input, phases: &[Phase]) -> Outcome<Expected> {
     let mut since = Since::default();
     let mut seeds = BTreeSet::new();
     let mut held = input.loaded;
-    for &phase in phases {
-        match phase {
+    for phase in phases {
+        match phase.clone() {
             Phase::Apply {
                 edges_per_commit,
                 end,
@@ -186,14 +249,16 @@ pub fn expect(input: &Input, phases: &[Phase]) -> Outcome<Expected> {
                 }
                 answers.push(expected_answers(&stream, held, seed, count));
             }
+            Phase::Read { .. } => return Err("a read is of a fixture".into()),
         }
     }
     Ok(Expected {
-        input: input.clone(),
+        input: source.clone(),
         phases: phases.to_vec(),
-        base,
+        base: Some(base),
         after,
         answers,
+        reads: Vec::new(),
     })
 }
 
@@ -372,8 +437,8 @@ fn runs(range: Range<u64>, size: u64) -> impl Iterator<Item = Range<u64>> {
 }
 
 /// Makes the base store at `path`, which must not exist, closed with nothing left unflushed.
-pub fn load(path: &Path, settings: &Requested, input: &Input) -> Outcome<()> {
-    let database = fill(path, settings, input)?;
+pub fn load(path: &Path, settings: &Requested, input: &Source) -> Outcome<()> {
+    let database = fill(path, settings, input.of_stream()?)?;
     Ok(arm::close(database, arm::CLOSE_LIMIT)?)
 }
 
@@ -475,9 +540,9 @@ fn stream_commits(sequence: u64) -> Outcome<u64> {
 /// Checks a base store against the input. It reads the whole store, so it belongs before the
 /// caches are dropped and before the process that is measured.
 pub fn verify(path: &Path, settings: &Requested, expected: &Expected) -> Outcome<()> {
-    let nodes = expected.input.stream()?.nodes();
+    let nodes = expected.input.of_stream()?.stream()?.nodes();
     let database = arm::open(path, settings)?;
-    expected.base.check(observed(&database, nodes)?)?;
+    expected.base()?.check(observed(&database, nodes)?)?;
     Ok(())
 }
 
@@ -537,6 +602,12 @@ const WARMED_BEFORE_QUIESCENCE: &str =
 const WARMED_AFTER_COMPACTION: &str =
     "maintenance rewrites files after the warm-up, so warmed and unwarmed may differ little";
 
+/// What the run's input gives it to work from.
+enum Held {
+    Stream(Stream),
+    Fixture(Box<Admitted>),
+}
+
 /// Runs the run's phases on a freshly opened base store, checks what a reopen then finds and
 /// returns the record, which is refused when a required part of it is missing.
 pub fn drive(
@@ -587,7 +658,13 @@ pub fn drive(
             (RunMode::Measure, Some(kernel), at_start, Some(started))
         }
     };
-    let stream = cell.input.stream()?;
+    let held = match &cell.input {
+        Source::Stream(input) => Held::Stream(input.stream()?),
+        Source::Fixture(input) => {
+            let admitted = fixture_run::admit(path, run, input, mode)?;
+            Held::Fixture(Box::new(admitted))
+        }
+    };
     // Made empty before the store is opened and filled after the run.
     let kept = match &run.supplied.engine_log {
         Some(to) if arm::HAS_ENGINE_LOG => Some(engine_log::target(path, Path::new(to))?),
@@ -609,12 +686,24 @@ pub fn drive(
     };
     let mut opened = open_observed(path, &cell.settings, mode, opening)?;
     // Only the count: reading the rows here would fill the caches the run is about to use.
-    let commits = stream_commits(opened.commit_seq()?)?;
-    if commits != expected.base.commits {
-        return Err("the store is not the base: it holds another number of commits".into());
-    }
+    let commits = match &held {
+        Held::Stream(_) => {
+            let commits = stream_commits(opened.commit_seq()?)?;
+            if commits != expected.base()?.commits {
+                return Err("the store is not the base: it holds another number of commits".into());
+            }
+            commits
+        }
+        Held::Fixture(admitted) => {
+            opened.require_base(&admitted.proof)?;
+            admitted.proof.commits
+        }
+    };
     if cell.warm {
         opened.warm_up()?;
+        if let Held::Fixture(admitted) = &held {
+            admitted.warm(&mut opened, &expected.reads)?;
+        }
     }
     let (settings, warm_up) = (opened.settings(), opened.warmed());
     let (agreed, figures) = (opened.agreed(), opened.figures());
@@ -630,19 +719,27 @@ pub fn drive(
     if run_mode == RunMode::Measure {
         memory::require_engine(&database)?;
     }
-    let mut from = cell.input.loaded;
-    let mut commits = expected.base.commits;
+    let loaded = match &cell.input {
+        Source::Stream(input) => input.loaded,
+        Source::Fixture(input) => input.loaded,
+    };
+    let mut from = loaded;
+    let mut commits = base_commits;
     let mut groupings = Vec::new();
     let mut answers = expected.answers.iter();
+    let mut reads = expected.reads.iter();
     // The clock before the run's first commit and after its last.
     let mut written: Option<(Duration, Duration)> = None;
-    for &phase in &cell.phases {
-        match phase {
+    for phase in &cell.phases {
+        match phase.clone() {
             Phase::Apply {
                 write_path,
                 edges_per_commit,
                 end,
             } => {
+                let Held::Stream(stream) = &held else {
+                    return Err("a fixture run writes nothing yet".into());
+                };
                 if edges_per_commit == 0 || end < from || end > stream.edges() {
                     return Err("not a phase of this stream".into());
                 }
@@ -660,7 +757,7 @@ pub fn drive(
                         }
                         None => None,
                     };
-                    let made = commit(&database, &stream, ids, write_path, timed)?;
+                    let made = commit(&database, stream, ids, write_path, timed)?;
                     if let Some((start, end)) = made.span {
                         written = Some((written.map_or(start, |span| span.0), end));
                     }
@@ -720,6 +817,9 @@ pub fn drive(
                 count,
             } => {
                 quiesce::step("lookup");
+                let Held::Stream(stream) = &held else {
+                    return Err("a lookup is of a stream".into());
+                };
                 let wanted = *answers.next().ok_or("a lookup with no expected answers")?;
                 // A warm-up leaves no cache state a post-burst read could be compared by.
                 if cell.warm && observation == Observation::PostBurst {
@@ -773,6 +873,18 @@ pub fn drive(
                     .collect();
                 phases.push(PhaseRecord::new("lookup", &taken, figures)?);
             }
+            Phase::Read { .. } => {
+                quiesce::step("read");
+                let Held::Fixture(admitted) = &held else {
+                    return Err("a read is of a fixture".into());
+                };
+                let planned = reads.next().ok_or("a read with no expected answers")?;
+                let clock: Option<&mut dyn FnMut() -> Duration> = match mode {
+                    Mode::Check => None,
+                    Mode::Measure(_) => Some(&mut *sources.clock),
+                };
+                phases.push(admitted.read(&database, phase, planned, cell.warm, clock)?);
+            }
         }
     }
     let stopped = (run_mode == RunMode::Measure).then(|| (sources.clock)());
@@ -813,7 +925,7 @@ pub fn drive(
         let wall = SystemTime::now().duration_since(mark).ok();
         let mark = u64::try_from(mark.duration_since(UNIX_EPOCH)?.as_micros())?;
         let end = disk::sample(path, sources.read)?;
-        let edges = from - cell.input.loaded;
+        let edges = from - loaded;
         // In place of the readings from before the close.
         figures.extend(memory::after_close(sources.read)?);
         figures.extend(disk::figures(path, &started, &end, edges)?);
@@ -836,12 +948,16 @@ pub fn drive(
     };
 
     let database = arm::open(path, &cell.settings)?;
-    let found = observed(&database, stream.nodes())?;
-    let last = expected
-        .after
-        .last()
-        .map_or(expected.base, |point| point.at);
-    last.check(found)?;
+    let (end, fixture_end) = match &held {
+        Held::Stream(stream) => {
+            let found = observed(&database, stream.nodes())?;
+            let base = expected.base()?;
+            let last = expected.after.last().map_or(base, |point| point.at);
+            last.check(found)?;
+            (Some(found), None)
+        }
+        Held::Fixture(admitted) => (None, Some(admitted.end(&database, run_mode)?)),
+    };
     if !groupings
         .iter()
         .eq(expected.after.iter().map(|point| &point.grouping))
@@ -875,7 +991,16 @@ pub fn drive(
         settings,
         warm_up,
         base_commits,
-        end: found,
+        end,
+        fixture_end,
+        base_proof: match &held {
+            Held::Stream(_) => None,
+            Held::Fixture(admitted) => Some(admitted.proof.clone()),
+        },
+        restore: match &held {
+            Held::Stream(_) => None,
+            Held::Fixture(_) => run.supplied.restore,
+        },
         figures,
         commit_interval: (run_mode == RunMode::Measure).then(|| COMMIT_INTERVAL.into()),
         end_memory_at: (run_mode == RunMode::Measure).then(|| END_MEMORY_AT.into()),
@@ -912,7 +1037,7 @@ pub(in crate::paired) mod tests {
             memory::ENGINE_FIGURES,
             record::Commits,
             record::BACKLOG_FIGURES,
-            tests::Scratch,
+            tests::{pause, Scratch},
         },
         *,
     };
@@ -942,7 +1067,7 @@ pub(in crate::paired) mod tests {
             warm,
             disk_waits: true,
             settings: Requested::defaults(32 << 20),
-            input: input(),
+            input: input().into(),
             phases: vec![
                 apply(WritePath::Ordinary, 4, 23),
                 apply(WritePath::Ingest, 6, 40),
@@ -956,7 +1081,7 @@ pub(in crate::paired) mod tests {
         serde_json::from_str(&serde_json::to_string(&made).unwrap()).unwrap()
     }
 
-    fn asked(cell: &Cell) -> Run {
+    pub(in crate::paired) fn asked(cell: &Cell) -> Run {
         Run {
             scope: "test".into(),
             cell: cell.clone(),
@@ -974,6 +1099,7 @@ pub(in crate::paired) mod tests {
                 launcher: None,
                 engine_log: None,
                 record: None,
+                ..Supplied::default()
             },
         }
     }
@@ -983,37 +1109,38 @@ pub(in crate::paired) mod tests {
         if arm::ARM == "redb" { "a" } else { "b" }.repeat(40)
     }
 
-    /// For a wait for a quiet engine: readings a millisecond apart, not a second.
-    fn pause(_: Duration) {
-        std::thread::sleep(Duration::from_millis(1));
+    fn check(path: &Path, cell: &Cell, expected: &Expected) -> Outcome<Record> {
+        check_run(path, &asked(cell), expected, &mut || Ok(()))
     }
 
-    fn check(path: &Path, cell: &Cell, expected: &Expected) -> Outcome<Record> {
+    pub(in crate::paired) fn check_run(
+        path: &Path,
+        run: &Run,
+        expected: &Expected,
+        ended: &mut dyn FnMut() -> Outcome<()>,
+    ) -> Outcome<Record> {
         let sources = Sources {
             clock: &mut || Duration::ZERO,
             pause: &mut pause,
             read: &|_| Err(io::ErrorKind::NotFound.into()),
         };
-        let asked = asked(cell);
-        drive(
-            path,
-            &asked,
-            expected,
-            &Mode::Check,
-            Context::default(),
-            sources,
-            &mut || Ok(()),
-        )
+        let context = Context::default();
+        drive(path, run, expected, &Mode::Check, context, sources, ended)
     }
 
     /// The run of `cell` on the store at `path`, with a place beside it for the engine's log.
     fn asked_at(path: &Path, cell: &Cell) -> Run {
         let mut run = asked(cell);
+        keep_beside(&mut run, path);
+        run
+    }
+
+    /// Gives a measuring run its places for the engine's log and the record, beside the store.
+    pub(in crate::paired) fn keep_beside(run: &mut Run, path: &Path) {
         let kept = path.with_extension("engine-log");
         run.supplied.engine_log = Some(kept.to_str().unwrap().into());
         let record = path.with_extension("record");
         run.supplied.record = Some(record.to_str().unwrap().into());
-        run
     }
 
     /// A measuring run with the given clock.
@@ -1023,9 +1150,22 @@ pub(in crate::paired) mod tests {
         expected: &Expected,
         clock: &mut dyn FnMut() -> Duration,
     ) -> Outcome<Record> {
+        let run = asked_at(path, cell);
+        measure_run(path, &run, expected, clock, &proc, &mut || Ok(()))
+    }
+
+    /// The measuring run under a go-ahead for it, with this host.
+    pub(in crate::paired) fn measure_run(
+        path: &Path,
+        run: &Run,
+        expected: &Expected,
+        clock: &mut dyn FnMut() -> Duration,
+        read: &dyn Fn(&str) -> io::Result<String>,
+        ended: &mut dyn FnMut() -> Outcome<()>,
+    ) -> Outcome<Record> {
         let sources = Sources {
             clock,
-            read: &proc,
+            read,
             pause: &mut pause,
         };
         let commit = ours();
@@ -1040,12 +1180,12 @@ pub(in crate::paired) mod tests {
         };
         drive(
             path,
-            &asked_at(path, cell),
+            run,
             expected,
-            &measuring(cell),
+            &authorised(run, &unfiltered(), None),
             context,
             sources,
-            &mut || Ok(()),
+            ended,
         )
     }
 
@@ -1095,7 +1235,7 @@ pub(in crate::paired) mod tests {
         let cell = cell(true);
         let expected = expected(&cell);
         // 5 nodes in twos and 11 edges in sevens; then 12 edges in fours and 17 in sixes.
-        assert_eq!(expected.base.commits, 5);
+        assert_eq!(expected.base().unwrap().commits, 5);
         let commits: Vec<_> = expected
             .after
             .iter()
@@ -1118,7 +1258,10 @@ pub(in crate::paired) mod tests {
                 (WritePath::Ingest, 11, grouping(1)),
             ]
         );
-        assert_eq!((record.base_commits, record.end), (5, expected.after[1].at));
+        assert_eq!(
+            (record.base_commits, record.end),
+            (5, Some(expected.after[1].at))
+        );
         // It is no longer the base, and a second run is refused before it writes.
         let refused = check(&path, &cell, &expected).unwrap_err().to_string();
         assert!(refused.contains("not the base"), "{refused}");
@@ -1129,20 +1272,20 @@ pub(in crate::paired) mod tests {
     fn the_other_profile_and_payload_shape_go_through_a_store() {
         let scratch = Scratch::new("holdout");
         let mut cell = cell(false);
-        cell.input = Input {
+        cell.input = Source::Stream(Input {
             profile: "holdout".into(),
             payload: Payload::OneProperty,
             edges: 100,
             loaded: 31,
             ..input()
-        };
+        });
         cell.phases = vec![
             apply(WritePath::Ingest, 9, 60),
             apply(WritePath::Ordinary, 8, 100),
         ];
         let expected = expected(&cell);
         // 5 nodes in twos and 31 edges in sevens; then 29 edges in nines and 40 in eights.
-        assert_eq!(expected.base.commits, 8);
+        assert_eq!(expected.base().unwrap().commits, 8);
         let path = loaded(&scratch, &cell);
         verify(&path, &cell.settings, &expected).unwrap();
         let record = check(&path, &cell, &expected).unwrap();
@@ -1151,15 +1294,21 @@ pub(in crate::paired) mod tests {
             .map(|phase| phase.commits)
             .collect();
         assert_eq!(applied, [12, 17]);
-        assert_eq!((record.end.state.nodes, record.end.state.edges), (5, 100));
+        assert_eq!(
+            (
+                record.end.unwrap().state.nodes,
+                record.end.unwrap().state.edges
+            ),
+            (5, 100)
+        );
     }
 
     /// The literal is from a separate implementation: after the base's 5 commits, numbers 6 and 7,
     /// six edges each from edge 11.
     #[test]
     fn a_grouping_digest_of_two_commits_is_the_literal_one() {
-        let made = expect(&input(), &[apply(WritePath::Ordinary, 6, 23)]).unwrap();
-        assert_eq!(made.base.commits, 5);
+        let made = expect(&input().into(), &[apply(WritePath::Ordinary, 6, 23)]).unwrap();
+        assert_eq!(made.base().unwrap().commits, 5);
         assert_eq!(made.after[0].grouping, 0x196c_e833_1095_7d2d);
     }
 
@@ -1192,7 +1341,7 @@ pub(in crate::paired) mod tests {
         let cell = cell(false);
         let path = loaded(&scratch, &cell);
         let mut other = cell.clone();
-        other.input.loaded = 10;
+        other.input.stream_mut().loaded = 10;
         let refused = check(&path, &cell, &expected(&other))
             .unwrap_err()
             .to_string();
@@ -1204,7 +1353,7 @@ pub(in crate::paired) mod tests {
         assert!(check(&path, &cell, &wrong).is_err());
         // Another payload shape: the same counts and other rows.
         let mut other = cell.clone();
-        other.input.payload = Payload::OneProperty;
+        other.input.stream_mut().payload = Payload::OneProperty;
         assert!(verify(&path, &cell.settings, &expected(&other)).is_err());
     }
 
@@ -1237,7 +1386,7 @@ pub(in crate::paired) mod tests {
         let cell = with_lookups(false);
         let expected = expected(&cell);
         // The first sample is taken at 23 edges and the others at all 40.
-        let stream = cell.input.stream().unwrap();
+        let stream = cell.input.of_stream().unwrap().stream().unwrap();
         let at = |edges, seed| expected_answers(&stream, edges, seed, 12);
         assert_eq!(
             expected.answers,
@@ -1482,7 +1631,7 @@ pub(in crate::paired) mod tests {
         // Dropped where `load` closes. The limit of this check: until the store is opened again
         // its log tells of no recovery, and only the count shows that there was no such open.
         let path = scratch.0.join("dropped");
-        drop(fill(&path, &cell.settings, &cell.input).unwrap());
+        drop(fill(&path, &cell.settings, cell.input.of_stream().unwrap()).unwrap());
         engine_log::reopened_clean(&path, 0).unwrap();
         assert!(engine_log::reopened_clean(&path, 1).is_err());
         // The next open has the log to replay.
@@ -1619,7 +1768,7 @@ pub(in crate::paired) mod tests {
         let expected = expected(&cell);
         // A base dropped where `load` closes, so that the run's open has its log to replay.
         let path = scratch.0.join("store");
-        drop(fill(&path, &cell.settings, &cell.input).unwrap());
+        drop(fill(&path, &cell.settings, cell.input.of_stream().unwrap()).unwrap());
         let mut clock = || Duration::ZERO;
         let record = measure(&path, &cell, &expected, &mut clock).unwrap();
         let measured = |value| Figure::Measured { value };
@@ -1822,7 +1971,7 @@ pub(in crate::paired) mod tests {
             "arm": "arm", "binary_sha256": "0".repeat(64),
             "launcher_sha256": "1".repeat(64), "machine": "m"
         }]);
-        let mode = authorised(&cell, &filter, Some(&proofs.to_string()));
+        let mode = authorised(&asked(&cell), &filter, Some(&proofs.to_string()));
         let sources = Sources {
             clock: &mut || Duration::ZERO,
             pause: &mut pause,
@@ -1917,18 +2066,17 @@ pub(in crate::paired) mod tests {
     }
 
     fn measuring(cell: &Cell) -> Mode {
-        authorised(cell, &unfiltered(), None)
+        authorised(&asked(cell), &unfiltered(), None)
     }
 
-    fn authorised(cell: &Cell, filter: &Filter, proofs: Option<&str>) -> Mode {
+    fn authorised(run: &Run, filter: &Filter, proofs: Option<&str>) -> Mode {
         let go = serde_json::json!({
             "scope": "test", "repetitions": 1,
-            "cells": [cell],
+            "cells": [run.cell],
             "binary_sha256": {"arm": "0".repeat(64)},
             "expected_minutes": 1, "disk_bytes": 1, "stop_conditions": ["any"]
         });
-        let authorised =
-            super::super::authorise(&go.to_string(), &asked(cell), "arm", filter, "m", proofs);
+        let authorised = super::super::authorise(&go.to_string(), run, "arm", filter, "m", proofs);
         Mode::Measure(authorised.unwrap())
     }
 
@@ -2144,38 +2292,44 @@ pub(in crate::paired) mod tests {
         for phases in [
             vec![post(1)],
             vec![after(1)],
-            vec![empty, post(1)],
-            vec![ingest, after(1)],
-            vec![maintain, post(1)],
-            vec![maintain, quiet, ingest, after(1)],
+            vec![empty.clone(), post(1)],
+            vec![ingest.clone(), after(1)],
+            vec![maintain.clone(), post(1)],
+            vec![maintain.clone(), quiet.clone(), ingest.clone(), after(1)],
             // `maintain` alone does not show a quiet engine, nor does a wait before it.
-            vec![maintain, after(1)],
-            vec![quiet, maintain, after(1)],
-            vec![quiet, after(1)],
+            vec![maintain.clone(), after(1)],
+            vec![quiet.clone(), maintain.clone(), after(1)],
+            vec![quiet.clone(), after(1)],
             vec![natural(1)],
-            vec![ingest, natural(1)],
-            vec![quiet, ingest, natural(1)],
-            vec![maintain, quiet, natural(1)],
-            vec![ingest, quiet, post(1)],
+            vec![ingest.clone(), natural(1)],
+            vec![quiet.clone(), ingest.clone(), natural(1)],
+            vec![maintain.clone(), quiet.clone(), natural(1)],
+            vec![ingest.clone(), quiet.clone(), post(1)],
             // Not directly after the write: another lookup, or an empty phase, is between.
-            vec![ingest, post(1), post(2)],
-            vec![ingest, apply(WritePath::Ingest, 6, 40), post(1)],
+            vec![ingest.clone(), post(1), post(2)],
+            vec![ingest.clone(), apply(WritePath::Ingest, 6, 40), post(1)],
         ] {
             let refused = expect(&cell.input, &phases).unwrap_err().to_string();
             assert!(refused.contains("observation"), "{phases:?}: {refused}");
         }
         for phases in [
-            vec![ingest, post(1), maintain, quiet, after(1)],
-            vec![maintain, quiet, after(1), after(1)],
+            vec![
+                ingest.clone(),
+                post(1),
+                maintain.clone(),
+                quiet.clone(),
+                after(1),
+            ],
+            vec![maintain.clone(), quiet.clone(), after(1), after(1)],
         ] {
             let refused = expect(&cell.input, &phases).unwrap_err().to_string();
             assert!(refused.contains("one seed"), "{phases:?}: {refused}");
         }
         // What writes nothing leaves a store compacted and quiet.
         for phases in [
-            vec![maintain, quiet, empty, after(1)],
-            vec![ingest, quiet, natural(1)],
-            vec![quiet, natural(1)],
+            vec![maintain.clone(), quiet.clone(), empty.clone(), after(1)],
+            vec![ingest.clone(), quiet.clone(), natural(1)],
+            vec![quiet.clone(), natural(1)],
         ] {
             assert!(expect(&cell.input, &phases).is_ok(), "{phases:?}");
         }

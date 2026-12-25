@@ -11,9 +11,11 @@ use grax_index::{label_seek, prop_seek, IndexKey, Predicate};
 use grax_storage::{Database, TopologyReadProduct, TraversalScanProduct};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use super::fixture_store::same;
 use super::{
     fixture::{permute, Direction, Fixture, InSide, Order, Rows},
-    fixture_store::{node_row, same, LABEL, VALUE},
+    fixture_store::{node_row, LABEL, VALUE},
     lookup::check_sample,
     observe::WARM_UP_SEED,
     second::{mix::mix, RELATION_TYPES},
@@ -308,6 +310,7 @@ impl Answer {
     }
 
     /// Whether `found` holds these rows, in whatever order, each as often.
+    #[cfg(test)]
     fn matches(&self, found: Answer) -> bool {
         fn sorted<T: Ord>(mut rows: Vec<T>) -> Vec<T> {
             rows.sort_unstable();
@@ -414,6 +417,7 @@ pub fn read(database: &Database, read: Read, start: Start) -> Outcome<Answer> {
 
 /// What a sample must find, one answer to a start.
 pub struct Expected {
+    #[cfg(test)]
     cell: String,
     answers: BTreeMap<Start, Answer>,
     /// Reads made after a sample's, to show that its misses asked the right node and way.
@@ -430,6 +434,7 @@ impl Expected {
         &self.controls
     }
 
+    #[cfg(test)]
     pub fn check(&self, start: Start, found: Answer) -> Outcome<()> {
         let expected = self.answers.get(&start);
         if expected.is_some_and(|expected| expected.matches(found)) {
@@ -564,6 +569,7 @@ pub fn expected(
         }
     }
     Ok(Expected {
+        #[cfg(test)]
         cell: cell.name.clone(),
         answers,
         controls,
@@ -572,6 +578,7 @@ pub fn expected(
 
 /// Makes the reads of a sample in order, checks each and returns how many rows they returned.
 /// The control reads of misses come after, outside any span a caller times around the sample.
+#[cfg(test)]
 pub fn run(
     database: &Database,
     cell: &Cell,

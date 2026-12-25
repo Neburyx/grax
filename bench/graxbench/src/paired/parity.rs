@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::{
-    drive::{expect, Expected, Input, Phase},
+    drive::{expect, Expected, Input, Phase, Source},
     gate::Run,
     identity::sha256_hex,
     record::Record,
@@ -312,11 +312,9 @@ fn hold_record(text: &str, arm: &str, run: &Run, expected: &Expected) -> Outcome
     if record.scope != run.scope || record.repetition != run.repetition {
         return Err(format!("the {arm} record is of another scope or repetition").into());
     }
-    let last: Base = expected
-        .after
-        .last()
-        .map_or(expected.base, |point| point.at);
-    if record.base_commits != expected.base.commits || record.end != last {
+    let base = expected.base()?;
+    let last: Base = expected.after.last().map_or(base, |point| point.at);
+    if record.base_commits != base.commits || record.end != Some(last) {
         return Err(
             format!("the {arm} record does not go from the input's base to its end").into(),
         );
@@ -356,18 +354,21 @@ fn held_edges(input: &Input, phases: &[Phase]) -> u64 {
 /// of the input apart from the stated differences, and both records tell of that run. Returns the
 /// rows compared, by point.
 pub fn parity(run: &Run, files: &Files<'_>) -> Outcome<String> {
-    let (input, phases) = (&run.cell.input, &run.cell.phases);
-    let expected = expect(input, phases)?;
+    let Source::Stream(input) = &run.cell.input else {
+        return Err("a fixture run is not compared by rows".into());
+    };
+    let phases = &run.cell.phases;
+    let expected = expect(&run.cell.input, phases)?;
     let stream = input.stream()?;
     let commits = |base: Base| base.commits + super::drive::DRIVER_COMMITS;
     let last = expected
         .after
         .last()
-        .map_or(expected.base, |point| point.at);
+        .map_or(expected.base()?, |point| point.at);
     let mut report = String::new();
     let mut uuids = Vec::new();
     for (point, dumps, edges, commits) in [
-        ("base", files.base, input.loaded, commits(expected.base)),
+        ("base", files.base, input.loaded, commits(expected.base()?)),
         ("end", files.end, held_edges(input, phases), commits(last)),
     ] {
         let common = derived(&stream, edges, commits)?;
@@ -677,7 +678,10 @@ mod tests {
             (("/cell/name", json!("another")), "another cell"),
             (("/scope", json!("another")), "scope"),
             (("/repetition", json!(1)), "repetition"),
-            (("/base_commits", json!(expected.base.commits + 1)), "base"),
+            (
+                ("/base_commits", json!(expected.base().unwrap().commits + 1)),
+                "base",
+            ),
             (
                 (
                     "/end/commits",
@@ -707,7 +711,7 @@ mod tests {
     #[test]
     fn both_arms_at_both_points_are_held_to_the_input() {
         let (run, expected, record) = a_run();
-        let (input, phases) = (&run.cell.input, &run.cell.phases);
+        let (input, phases) = (run.cell.input.of_stream().unwrap(), &run.cell.phases);
         let stream = input.stream().unwrap();
         let last = expected.after.last().unwrap().at;
         let dump = |arm: &str, uuid: u8, edges: u64, commits: u64| {
@@ -719,7 +723,14 @@ mod tests {
             render(&store, arm)
         };
         // The driver's own commit is in the store's count and not in the stream's.
-        let at_base = |arm, uuid| dump(arm, uuid, input.loaded, expected.base.commits + 1);
+        let at_base = |arm, uuid| {
+            dump(
+                arm,
+                uuid,
+                input.loaded,
+                expected.base().unwrap().commits + 1,
+            )
+        };
         let at_end = |arm, uuid| dump(arm, uuid, held_edges(input, phases), last.commits + 1);
         let base = [at_base("redb", 1), at_base("rocksdb", 2)];
         let end = [at_end("redb", 1), at_end("rocksdb", 2)];

@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     second::{mix::mix, Edge, Endpoints, Payload, Profile, Stream},
     Outcome,
@@ -108,7 +110,8 @@ impl Shape {
 }
 
 /// The order edges are written in, and so which id each has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Order {
     /// The core, then the completing edges.
     Complete,
@@ -329,6 +332,7 @@ impl Fixture {
     }
 
     /// The edges only the complete base and the burst hold.
+    #[cfg(test)]
     pub fn completing(&self) -> u64 {
         self.completing
     }

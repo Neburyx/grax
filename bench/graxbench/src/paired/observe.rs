@@ -8,6 +8,9 @@ use grax_storage::Database;
 
 use super::{
     gate::Mode,
+    prepared::Proof,
+    read_phase::{self, Planned},
+    reads::Read,
     record::{Agreed, Figure, Figures, WarmUp},
     second::mix::mix,
     settings::{Requested, Setting, SettingRecord},
@@ -101,6 +104,21 @@ impl Opened {
     /// still fresh is written only by taking this value.
     pub(super) fn commit_seq(&self) -> Outcome<u64> {
         Ok(self.database.commit_seq()?)
+    }
+
+    /// Refuses a copy that does not hold what its proof says, or in which an index job is due:
+    /// its reads would run beside the job.
+    pub(super) fn require_base(&self, proof: &Proof) -> Outcome<()> {
+        proof.compare_counts(&self.database)?;
+        if !self.database.due_index_jobs()?.is_empty() {
+            return Err("an index job is due".into());
+        }
+        Ok(())
+    }
+
+    /// The warm-up reads of one cell.
+    pub(super) fn warm_cell(&mut self, read: Read, planned: &Planned) -> Outcome<()> {
+        read_phase::warm(&self.database, read, planned)
     }
 
     /// Ends the fresh-open state: whoever writes holds the database, and no warm-up is offered on
@@ -248,7 +266,7 @@ mod tests {
                 warm: false,
                 disk_waits: true,
                 settings: Requested::defaults(32 << 20),
-                input: crate::paired::drive::tests::input(),
+                input: crate::paired::drive::tests::input().into(),
                 phases: Vec::new(),
             },
             repetition: 0,

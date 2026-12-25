@@ -16,10 +16,12 @@ use super::{
     drive::WritePath,
     engine_log,
     engine_records::EngineRecords,
+    fixture_run::{self, FixtureEnd, ReadDetails, Restore},
     identity::{is_sha256, Host},
     latency::COMMIT_FIGURES,
     lookup::{Observation, Since},
     memory::{self, Pressure, ENGINE_FIGURES},
+    prepared::Proof,
     quiesce,
     second::Base,
     settings::SettingRecord,
@@ -28,7 +30,13 @@ use super::{
 
 const VERSION: u32 = 1;
 /// The phase kinds this reader knows, each with its one version.
-const KINDS: [(&str, u32); 4] = [("apply", 1), ("maintain", 1), ("lookup", 1), ("quiesce", 1)];
+const KINDS: [(&str, u32); 5] = [
+    ("apply", 1),
+    ("maintain", 1),
+    ("lookup", 1),
+    ("quiesce", 1),
+    ("read", 1),
+];
 /// The figures a measuring run must have. What else a run acquires is added here with it.
 pub const RUN_FIGURES: [&str; 5] = [
     "open_nanos",
@@ -289,8 +297,15 @@ pub struct Record {
     pub warm_up: Option<WarmUp>,
     /// The stream's commits in the base store.
     pub base_commits: u64,
-    /// What a reopen found.
-    pub end: Base,
+    /// What a reopen found of a stream's store.
+    pub end: Option<Base>,
+    /// And of a fixture's, with the proof of its base and what copying that took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_end: Option<FixtureEnd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_proof: Option<Proof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Restore>,
     pub figures: Figures,
     /// What a commit's time spans, when measuring.
     pub commit_interval: Option<String>,
@@ -561,6 +576,7 @@ impl Record {
                 (self.end_memory_at.is_some(), "no memory reading point"),
             ])?;
         }
+        fixture_run::check_record(self)?;
         self.check_phases(warm)
     }
 
@@ -585,6 +601,7 @@ impl Record {
             "a check record with a figure",
         )])?;
         self.check_order()?;
+        fixture_run::check_reads(self)?;
         for (phase, asked) in self.phases.iter().zip(listed).filter(|(p, _)| p.known()) {
             // What the cell asked of the phase is what the phase says it did.
             let asked = asked.as_object().ok_or("a phase that is no object")?;
@@ -608,6 +625,7 @@ impl Record {
                     }
                 }
                 "maintain" => phase.details::<MaintainDetails>().map(|_| ())?,
+                "read" => phase.details::<ReadDetails>().map(|_| ())?,
                 "quiesce" => {
                     let details: QuiesceDetails = phase.details()?;
                     let rule = quiesce::RULE;

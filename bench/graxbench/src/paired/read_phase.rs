@@ -118,6 +118,18 @@ pub struct Planned {
     pub expected: Found,
 }
 
+/// Whether a warmed run makes reads of the cell's own too. The gated cells keep the warm-up every
+/// run has, and a first read has none.
+pub fn warms_itself(read: Read) -> bool {
+    !matches!(
+        read,
+        Read::Adjacency {
+            direction: Direction::Out,
+            ..
+        } | Read::First { .. }
+    )
+}
+
 /// Plans `cell` on a store that holds the first `held` edges of an order. It opens no store.
 pub fn plan(
     fixture: &Fixture,
@@ -132,14 +144,9 @@ pub fn plan(
     for &start in starts.iter().chain(expected.controls()) {
         found.add(expected.answer(start).ok_or("a start with no answer")?);
     }
-    let warm_up = match cell.read {
-        // The gated cells keep the warm-up every run has, and a first read has none.
-        Read::Adjacency {
-            direction: Direction::Out,
-            ..
-        }
-        | Read::First { .. } => Vec::new(),
-        _ => reads::warm_up_samples(fixture, cell)?,
+    let warm_up = match warms_itself(cell.read) {
+        true => reads::warm_up_samples(fixture, cell)?,
+        false => Vec::new(),
     };
     Ok(Planned {
         cell: cell.name.clone(),

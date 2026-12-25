@@ -12,9 +12,8 @@ mod disk;
 mod drive;
 mod engine_log;
 mod engine_records;
-#[cfg(test)]
 mod fixture;
-#[cfg(test)]
+mod fixture_run;
 mod fixture_store;
 mod gate;
 mod identity;
@@ -25,19 +24,19 @@ pub mod memory;
 mod memory_series;
 mod observe;
 mod parity;
-#[cfg(test)]
 mod prepared;
 pub mod quiesce;
-#[cfg(test)]
 mod read_phase;
-#[cfg(test)]
 mod reads;
 pub mod record;
 mod second;
 pub mod settings;
 
-pub use drive::{drive, exchange, expect, load, verify, Context, Expected};
+#[cfg(test)]
+pub use drive::expect;
+pub use drive::{drive, exchange, load, verify, Context, Expected};
 pub use engine_log::reopened_clean;
+pub use fixture_run::{expect_cell, prepare, restore};
 #[cfg(test)]
 use gate::Cell;
 pub use gate::{authorise, covered, filter_state, Mode, Run};
@@ -226,6 +225,11 @@ edge 1 1->0 type 0 props {PropKeyId(1): Int(1)}
 edge 2 2->1 type 0 props {PropKeyId(1): Int(2)}
 edge 3 3->1 type 0 props {PropKeyId(1): Int(3)}
 "#;
+
+    /// For a wait for a quiet engine: readings a millisecond apart, not a second.
+    pub(super) fn pause(_: std::time::Duration) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
     pub(super) struct Scratch(pub(super) PathBuf);
 

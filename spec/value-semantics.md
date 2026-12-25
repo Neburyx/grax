@@ -106,9 +106,15 @@ no-coercion rule):
 | `Int(9223372036854775807)` (`i64::MAX`) vs `Float(9223372036854775808.0)` (`2^63`) | predicate **false**; order `Lt` — the `Float` exceeds the `i64` range and is one larger in real value |
 
 **Overflow / precision:** comparison and index encoding never do arithmetic, so they never overflow.
-Arithmetic overflow only arises in `sum`/`avg` and is specified in `aggregate-semantics.md` (decision:
-all-`Int` inputs accumulate in checked `i64` and **error on overflow**; any `Float` input accumulates
-in `f64`). The alternative — **type-strict `=`** (where `1 ≠ 1.0`) — is **rejected**: it diverges from
+Integer `+ - * / %` and negation can overflow, and integer division or remainder can be by zero. In a
+statement that writes, such a value in a write clause or a `WITH` item fails the statement, which then
+changes nothing; so does an operator or function given a value of the wrong type. The exceptions: `sum`
+and `avg` skip values that are not numbers; `IN`, a label test, `=` and `<>` do not fail; and `<`, `<=`,
+`>`, `>=`, `STARTS WITH`, `ENDS WITH` and `CONTAINS` give `NULL` for other types in a write too
+(`SET n.p = 1 < 'a'` removes `n.p`, as `SET n.p = null` does). Elsewhere (a `WHERE`,
+a `RETURN`, a statement that only reads) it is `NULL`. `sum` over integers accumulates in checked `i64`
+and **errors on overflow** (`aggregate-semantics.md`); any `Float` input accumulates in `f64`, and `avg`
+does not overflow. The alternative — **type-strict `=`** (where `1 ≠ 1.0`) — is **rejected**: it diverges from
 Cypher for no benefit.
 
 ---
@@ -164,7 +170,7 @@ well-defined — "not indexable" restricts *index keys*, not *ordering*.
 
 `ORDER BY` and `min`/`max` need a total order over **all** `Value` kinds, not just within one type.
 `<`, `<=`, `>`, `>=` do not use it: they give `NULL` unless both sides are numbers or both are
-strings. The **fixed variant-tag order** is (`Null` is the **maximum**):
+strings, in a writing statement too. The **fixed variant-tag order** is (`Null` is the **maximum**):
 
 ```
 Bool  <  Number  <  String  <  Bytes  <  List  <  Map  <  Null

@@ -1184,30 +1184,35 @@ impl WriteSubmissionHandoff {
     }
 }
 
-/// A queued write's parameters, counted against the memory ceiling for as long as they are held.
-struct ChargedParams {
+/// A waiting or running statement's parameters, counted against the memory ceiling for as long as
+/// they are held.
+pub(crate) struct ChargedParams {
     params: HashMap<String, Value>,
-    _charge: Reservation,
+    charge: Option<Reservation>,
 }
 
 impl ChargedParams {
-    fn new(
+    pub(crate) fn new(
         governor: &MemoryGovernor,
         params: HashMap<String, Value>,
-    ) -> Result<Self, ServerWriteError> {
+    ) -> Result<Self, ResourceLimit> {
         let bytes = params.iter().fold(0usize, |total, (name, value)| {
             total
                 .saturating_add(size_of::<(String, Value)>())
                 .saturating_add(name.len())
                 .saturating_add(value_extra_bytes(value))
         });
-        let charge = governor
-            .try_reserve(MemoryOwner::Query, bytes)
-            .map_err(ServerWriteError::Resource)?;
+        let charge = governor.try_reserve(MemoryOwner::Query, bytes)?;
         Ok(Self {
             params,
-            _charge: charge,
+            charge: Some(charge),
         })
+    }
+
+    /// Drop the parameters and their charge before the owner itself goes.
+    pub(crate) fn release(&mut self) {
+        self.params = HashMap::new();
+        self.charge = None;
     }
 }
 
@@ -1904,7 +1909,8 @@ impl WriterLane {
         //    writer thread. Whichever Q16a frontier winner (queue-control or dequeue) takes this payload
         //    is the Writer registration's owner from this move onward (see the field doc on
         //    `WriterJobPayload::registration`).
-        let params = ChargedParams::new(&self.inner.governor, params)?;
+        let params =
+            ChargedParams::new(&self.inner.governor, params).map_err(ServerWriteError::Resource)?;
         let (respond, response_rx) = oneshot::channel();
         let commit_mark = CommitMark::default();
         // Own the borrowed correlation id (Slice 16a) so it crosses onto the writer thread.
@@ -2026,7 +2032,8 @@ impl WriterLane {
         handoff: WriteSubmissionHandoff,
     ) -> Result<ResolvedStatementOutcome, ServerWriteError> {
         let disconnect_query = registration.query_registration();
-        let params = ChargedParams::new(&self.inner.governor, params)?;
+        let params =
+            ChargedParams::new(&self.inner.governor, params).map_err(ServerWriteError::Resource)?;
         let (respond, response_rx) = oneshot::channel();
         let commit_mark = CommitMark::default();
         // Own the borrowed correlation id (Slice 16a) so it crosses onto the writer thread.

@@ -141,7 +141,8 @@ pub struct ServerConfig {
     pub batch_channel_capacity: usize,
     /// The maximum serialized batch size, in bytes (Slice 15/wire). Defined-not-used in Slice 09.
     pub max_batch_bytes: usize,
-    /// The slow-client timeout that reclaims a read slot (Slice 15). Defined-not-used in Slice 09.
+    /// How long a connection may take nothing while the server has bytes for it before it is
+    /// closed, and how long a read's row channel may stay full before the read is cancelled.
     pub slow_client_timeout: Duration,
     /// The programmatic deadline applied when a query request supplies no explicit duration.
     /// S3a-e/S3a-f later map validated `grax.toml` schema-v1 input onto this already-live field.

@@ -10,7 +10,7 @@
 //! internal `WriteTxn`. So DDL categorically cannot run through the existing entrypoints; it needs
 //! the `&Database` handle directly, which is what this function takes.
 
-use grax_storage::{Database, IndexJobId, JobRecord};
+use grax_storage::{Database, IndexJobId, IndexStatement, JobRecord};
 
 use crate::bind::{BoundCreateIndexStatement, BoundDropIndexStatement};
 use crate::execute::ExecError;
@@ -73,6 +73,26 @@ pub fn execute_drop_index(
 /// pruned by `Database::prune_index_job_history`) — not a corruption signal.
 pub fn ddl_job_status(db: &Database, job_id: IndexJobId) -> Result<Option<JobRecord>, ExecError> {
     Ok(db.snapshot_read()?.index_job(job_id.get())?)
+}
+
+/// [`execute_ddl`] in the transaction `statement` already holds, which it commits.
+pub(crate) fn execute_ddl_in(
+    physical: &PhysicalParsedStatement,
+    statement: IndexStatement<'_>,
+) -> Result<DdlOutcome, ExecError> {
+    let registration = match &physical.statement {
+        PhysicalStatement::CreateIndex(c) => statement.create(&c.source_label, &c.source_prop)?,
+        PhysicalStatement::DropIndex(d) => statement.drop_index(&d.source_label, &d.source_prop)?,
+        PhysicalStatement::Query(_) => {
+            return Err(ExecError::Unsupported(
+                "execute_ddl called with a non-DDL statement",
+            ))
+        }
+    };
+    Ok(DdlOutcome {
+        job_id: registration.job_id,
+        job: registration.record,
+    })
 }
 
 /// Execute a DDL statement (`CREATE INDEX`/`DROP INDEX`) in auto-commit mode — the **only** way to

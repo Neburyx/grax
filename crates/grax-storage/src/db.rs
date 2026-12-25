@@ -689,6 +689,25 @@ impl SegmentGate {
     }
 }
 
+/// **Test seam**: the in-segment barrier alone. It holds nothing of the database, so whoever keeps
+/// it does not keep the database from closing.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub struct SegmentGateForTest(Arc<SegmentGate>);
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl SegmentGateForTest {
+    /// How many segments have blocked at the barrier.
+    pub fn arrivals(&self) -> u64 {
+        self.0.arrivals()
+    }
+
+    /// Disarm it and wake the blocked segment.
+    pub fn release(&self) {
+        self.0.release();
+    }
+}
+
 #[cfg(any(test, feature = "fault-injection"))]
 type GapHook = Box<dyn FnOnce(&Database) + Send>;
 
@@ -789,7 +808,7 @@ struct DatabaseInner {
     post_commit_wakes: AtomicU64,
     /// In-segment barrier for deterministic cross-crate tests (always present; `_for_test` naming
     /// signals test-only use). Unused in production paths.
-    seg_gate: SegmentGate,
+    seg_gate: Arc<SegmentGate>,
     /// Test seam: a barrier between the scheduler's discovery batches, which holds no write lane.
     #[cfg(any(test, feature = "fault-injection"))]
     batch_gate: SegmentGate,
@@ -1874,7 +1893,7 @@ impl Database {
                 scheduler_gate: SchedulerGate::default(),
                 serving_claim: ActiveServiceClaim::new(),
                 post_commit_wakes: AtomicU64::new(0),
-                seg_gate: SegmentGate::new(),
+                seg_gate: Arc::new(SegmentGate::new()),
                 #[cfg(any(test, feature = "fault-injection"))]
                 batch_gate: SegmentGate::new(),
                 #[cfg(any(test, feature = "fault-injection"))]
@@ -1909,6 +1928,12 @@ impl Database {
     /// How many segments have blocked on the armed test barrier (observability for the unit tests).
     pub fn segment_gate_arrivals_for_test(&self) -> u64 {
         self.core.seg_gate.arrivals()
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn segment_gate_for_test(&self) -> SegmentGateForTest {
+        SegmentGateForTest(Arc::clone(&self.core.seg_gate))
     }
 
     /// How many discovery attempts the scheduler has made so far, whether the batch was collected or
@@ -2583,15 +2608,19 @@ impl Database {
         label: &str,
         prop: &str,
     ) -> Result<IndexRegistration, StorageError> {
-        let w = self.begin_write()?;
-        let registration = w.create_index_named_impl(label, prop)?;
-        // `registration` is captured from the write view above but is NOT visible to any caller until
-        // `commit()` returns `Ok`: a failed commit propagates via `?` here and drops it unread, so no
-        // job id or record ever escapes a non-durable transaction. The scheduler wake that
-        // `apply_create_index` flagged fires from inside `commit()` at the commit boundary — never
-        // here, and never before durable commit.
-        w.commit()?;
-        Ok(registration)
+        IndexStatement(self.begin_write()?).create(label, prop)
+    }
+
+    /// Takes the write lane for one `CREATE INDEX` or `DROP INDEX` that `cancel` or `deadline` can
+    /// refuse, both while it waits and before it commits, as [`Database::begin_write_controlled`]
+    /// does. The statement is planned through [`IndexStatement::view`] and then committed by it.
+    pub fn begin_index_statement(
+        &self,
+        cancel: &CancellationToken,
+        deadline: Option<Deadline>,
+    ) -> Result<IndexStatement<'_>, StorageError> {
+        self.begin_write_controlled(cancel, deadline)
+            .map(IndexStatement)
     }
 
     /// `DROP INDEX` on `(label, prop)` (P3 scope item 6, ADR-060): withdraws the logical mapping,
@@ -2651,12 +2680,7 @@ impl Database {
         label: &str,
         prop: &str,
     ) -> Result<IndexRegistration, StorageError> {
-        let w = self.begin_write()?;
-        let label_id = w.intern_label(label)?;
-        let prop_id = w.intern_propkey(prop)?;
-        let registration = w.drop_index_registered_impl(label_id, prop_id)?;
-        w.commit()?;
-        Ok(registration)
+        IndexStatement(self.begin_write()?).drop_index(label, prop)
     }
 
     /// Run one bounded segment of `job_id`'s backfill (`Create`) or cleanup (`Drop`) work (P3 scope
@@ -4749,6 +4773,35 @@ impl Batch<'_, '_> {
 }
 
 // ---- explicit write transaction -----------------------------------------------------------
+
+/// The write lane held for one index statement: nothing else can be written through it, so the
+/// statement commits alone. Dropping it releases the lane and stores nothing.
+pub struct IndexStatement<'db>(WriteTxn<'db>);
+
+impl IndexStatement<'_> {
+    /// The store as the statement finds it.
+    pub fn view(&self) -> LocalRead<'_> {
+        self.0.local_read()
+    }
+
+    /// [`Database::create_index_named`], in this transaction, which it commits.
+    pub fn create(self, label: &str, prop: &str) -> Result<IndexRegistration, StorageError> {
+        let registration = self.0.create_index_named_impl(label, prop)?;
+        // Not visible to any caller until `commit()` returns `Ok`: a failed commit drops it unread.
+        // The scheduler wake fires from inside `commit()`, never before the durable commit.
+        self.0.commit()?;
+        Ok(registration)
+    }
+
+    /// [`Database::drop_index_named`], in this transaction, which it commits.
+    pub fn drop_index(self, label: &str, prop: &str) -> Result<IndexRegistration, StorageError> {
+        let label_id = self.0.intern_label(label)?;
+        let prop_id = self.0.intern_propkey(prop)?;
+        let registration = self.0.drop_index_registered_impl(label_id, prop_id)?;
+        self.0.commit()?;
+        Ok(registration)
+    }
+}
 
 /// The names a transaction interned, each with its id and its place in the order of first
 /// interning.

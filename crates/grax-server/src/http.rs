@@ -976,7 +976,9 @@ async fn handle_query_inner(
     let bytes = collect_request_body(body, state.max_request_bytes).await?;
 
     // 2. Version probe, then structural decode (including Slice 17a's cell depth/raw-span caps).
-    let req = decode_request(&bytes).map_err(HttpAdapterError::Decode)?;
+    let mut req = decode_request(&bytes).map_err(HttpAdapterError::Decode)?;
+    // A queued write can wait a long time, so nothing keeps a second copy of its parameters.
+    drop(bytes);
     let normalized_deadline = state
         .service
         .normalize_query_deadline(req.requested_deadline.map(|deadline| deadline.timeout_ms))
@@ -991,7 +993,8 @@ async fn handle_query_inner(
         WireExecutionMode::Write => QueryMode::Write,
     };
     *mode_out = Some(mode);
-    let params = convert_wire_params(&req.params).map_err(HttpAdapterError::Decode)?;
+    let params =
+        convert_wire_params(&std::mem::take(&mut req.params)).map_err(HttpAdapterError::Decode)?;
     let framing = req.framing;
     let query_handle = req.query_handle.clone();
     *framing_out = Some(framing);

@@ -2675,6 +2675,7 @@ fn terminal_source_stops_at_a_begin_that_starts_no_transaction() {
         ":BEGIN\nCREATE (:Mark);\n",
         ":begin; CREATE (:Mark);\nCREATE (:Mark);\n",
         "CREATE (:Mark)\n:begin\nRETURN 1;\nCREATE (:Mark);\n",
+        ":beign\nCREATE (:Mark);\n",
     ] {
         std::fs::write(&inner_path, script).unwrap();
         session

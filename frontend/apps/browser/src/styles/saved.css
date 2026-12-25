@@ -1,0 +1,99 @@
+/* The rules of saved statements: the drawer, and the name asked for when one is saved. */
+/* Not those of the dialog that is opened from the drawer. */
+.saved p:not(dialog *) {
+  margin: 8px 0;
+  color: var(--text-2);
+}
+
+.saved ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.saved li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.saved .saved-use {
+  flex: 1;
+  min-width: 0;
+  height: auto;
+  padding: 6px 8px;
+  text-align: left;
+}
+
+.saved .saved-delete {
+  padding: 0 8px;
+}
+
+.saved .saved-use:hover,
+.saved .saved-delete:hover {
+  background: var(--hover);
+}
+
+.saved-title {
+  display: block;
+  font-weight: 600;
+}
+
+/* Three lines of it at most. Its line breaks take no height here; the text itself is as it was. */
+.saved-statement {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  margin-top: 4px;
+  font: 12px / 1.45 var(--mono);
+  white-space: normal;
+}
+
+.saved .more {
+  display: block;
+}
+
+.saved-name {
+  display: block;
+}
+
+.saved-name input {
+  display: block;
+  width: 100%;
+  height: 30px;
+  margin-top: 4px;
+  padding: 0 8px;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.saved-name input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* After both buttons beside it, so that neither moves when it says something. */
+.save-said {
+  order: 1;
+}
+
+/* Takes no place, and no gap, while it says nothing. */
+.save-said:empty {
+  position: absolute;
+}
+
+/* There before it says anything, and then takes no room. */
+dialog .saved-refused {
+  margin: 0;
+  color: var(--text-2);
+}
+
+dialog .saved-refused:not(:empty),
+dialog .saved-name {
+  margin: 8px 0;
+}

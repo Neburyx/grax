@@ -1,0 +1,483 @@
+//! A prepared store: the fixture loaded, maintained and waited for, the proof of what it then held,
+//! and the full copy of it that a run reads.
+
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::Path,
+    time::Duration,
+};
+
+use grax_storage::{Database, MaintenanceOutcome};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    fixture::{Fixture, Order},
+    fixture_store,
+    quiesce::{self, Verdict, RULE},
+    record::{publish, publishable},
+    settings::Requested,
+    Outcome,
+};
+use crate::arm;
+
+/// What differs between the two builds: which files prove a store.
+#[path = "../../../paired-arms/prepared_arm.rs"]
+mod prepared_arm;
+
+/// How much of a file is held while it is copied.
+const PIECE: usize = 1 << 20;
+
+/// How many calls of `maintain` a preparation may take to reach a fixed point.
+const CALLS: usize = 4;
+
+/// What one call of `maintain` reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Maintained {
+    WorkPerformed,
+    AlreadyAtFixedPoint,
+}
+
+/// One file of a store, by its name within it and its size.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listed {
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// What a prepared store held once it was checked and closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proof {
+    pub engine: String,
+    pub commits: u64,
+    pub edges: u64,
+    /// What each call of `maintain` reported, in order.
+    pub maintained: Vec<Maintained>,
+    /// How the wait after `maintain` ended.
+    pub quiescence: Verdict,
+    pub files: Vec<Listed>,
+    /// What the files show, and what they do not.
+    pub files_say: String,
+}
+
+/// What a preparation makes, and from what.
+#[derive(Clone, Copy)]
+pub struct Base<'a> {
+    /// Where the store is made. It must not exist.
+    pub store: &'a Path,
+    pub requested: &'a Requested,
+    pub fixture: &'a Fixture,
+    /// Where its proof is put.
+    pub proof: &'a Path,
+}
+
+/// Makes the compacted base and puts its proof in place. The store is not to be opened again: every
+/// run reads a copy of it.
+pub fn prepare(
+    base: Base,
+    per_commit: u64,
+    clock: &mut dyn FnMut() -> Duration,
+    pause: &mut dyn FnMut(Duration),
+) -> Outcome<Proof> {
+    prepare_with(base, per_commit, &mut maintain, clock, pause)
+}
+
+/// The preparation, with whatever maintains the store.
+fn prepare_with(
+    base: Base,
+    per_commit: u64,
+    maintain: &mut dyn FnMut(&mut Database) -> Outcome<Vec<Maintained>>,
+    clock: &mut dyn FnMut() -> Duration,
+    pause: &mut dyn FnMut(Duration),
+) -> Outcome<Proof> {
+    let mut database = arm::create(base.store, base.requested)?;
+    // Before the work, which a place that cannot be written would waste.
+    publishable(base.store, base.proof)?;
+    fixture_store::load(&database, base.fixture, Order::Complete, per_commit)?;
+    let maintained = maintain(&mut database)?;
+    let quiet = quiesce::await_quiescence(&database, &RULE, clock, pause)?;
+    arm::close(database, arm::CLOSE_LIMIT)?;
+    seal(base, maintained, quiet.verdict)
+}
+
+/// Calls `maintain` until it reports a fixed point.
+fn maintain(database: &mut Database) -> Outcome<Vec<Maintained>> {
+    until_fixed(&mut || {
+        Ok(match database.maintain()? {
+            MaintenanceOutcome::WorkPerformed => Maintained::WorkPerformed,
+            MaintenanceOutcome::AlreadyAtFixedPoint => Maintained::AlreadyAtFixedPoint,
+        })
+    })
+}
+
+fn until_fixed(call: &mut dyn FnMut() -> Outcome<Maintained>) -> Outcome<Vec<Maintained>> {
+    let mut reported = Vec::new();
+    while reported.len() < CALLS {
+        reported.push(call()?);
+        if reported.last() == Some(&Maintained::AlreadyAtFixedPoint) {
+            return Ok(reported);
+        }
+    }
+    Err(format!("maintain reached no fixed point in {CALLS} calls").into())
+}
+
+/// Refuses what does not show a store maintained to a fixed point.
+fn settled(maintained: &[Maintained], quiescence: &Verdict) -> Outcome<()> {
+    if maintained.last() != Some(&Maintained::AlreadyAtFixedPoint) {
+        return Err("the store was not maintained to a fixed point".into());
+    }
+    prepared_arm::witness(quiescence)
+}
+
+/// Opens the closed store, checks every row, closes it and puts its proof in place.
+fn seal(base: Base, maintained: Vec<Maintained>, quiescence: Verdict) -> Outcome<Proof> {
+    let Base {
+        store,
+        requested,
+        fixture,
+        proof,
+    } = base;
+    settled(&maintained, &quiescence)?;
+    // The check opens the store, which changes its files, so they are listed after it.
+    let database = arm::open(store, requested)?;
+    let edges = fixture.edges(Order::Complete);
+    fixture_store::check(&database, fixture, Order::Complete, edges)?;
+    let commits = database.commit_seq()?;
+    arm::close(database, arm::CLOSE_LIMIT)?;
+
+    let made = Proof {
+        engine: arm::ARM.into(),
+        commits,
+        edges,
+        maintained,
+        quiescence,
+        files: prepared_arm::files(store)?,
+        files_say: prepared_arm::SAYS.into(),
+    };
+    publish(&serde_json::to_string(&made)?, proof, &mut |_| {})?;
+    Ok(made)
+}
+
+impl Proof {
+    pub fn read(at: &Path) -> Outcome<Self> {
+        let proof: Self = serde_json::from_str(&fs::read_to_string(at)?)?;
+        settled(&proof.maintained, &proof.quiescence)?;
+        Ok(proof)
+    }
+
+    /// Refuses, before it is opened, a copy that is not of the store this proof was made of.
+    pub fn compare_files(&self, copy: &Path) -> Outcome<()> {
+        if self.engine != arm::ARM {
+            return Err(format!("a proof of a {} store", self.engine).into());
+        }
+        settled(&self.maintained, &self.quiescence)?;
+        let found = prepared_arm::files(copy)?;
+        if found != self.files {
+            return Err("the store's files are not those of the proof".into());
+        }
+        Ok(())
+    }
+
+    /// Refuses an opened copy that holds another number of commits or edges.
+    pub fn compare_counts(&self, database: &Database) -> Outcome<()> {
+        if database.commit_seq()? != self.commits || database.edge_count()? != self.edges {
+            return Err("the store does not hold what the proof says".into());
+        }
+        Ok(())
+    }
+}
+
+/// Copies the store at `from` to `to`, which must not exist, byte by byte: no link, and no copy
+/// within the file system, which may share the bytes instead of writing them. Each file is flushed
+/// to disk, so that dropping the cache afterwards drops it. Returns the bytes written.
+pub fn copy(from: &Path, to: &Path) -> Outcome<u64> {
+    let held = fs::symlink_metadata(from)?;
+    if held.is_dir() {
+        fs::create_dir(to)?;
+        let mut bytes = 0;
+        for entry in fs::read_dir(from)? {
+            let name = entry?.file_name();
+            bytes += copy(&from.join(&name), &to.join(&name))?;
+        }
+        File::open(to)?.sync_all()?;
+        Ok(bytes)
+    } else if held.is_file() {
+        let mut file = File::create_new(to)?;
+        write_all_of(&mut File::open(from)?, &mut file, held.len())?;
+        file.sync_all()?;
+        Ok(held.len())
+    } else {
+        Err(format!("{}: neither a file nor a directory", from.display()).into())
+    }
+}
+
+/// Writes what `from` gives, which must be `bytes` long.
+fn write_all_of(from: &mut dyn Read, to: &mut dyn Write, bytes: u64) -> io::Result<()> {
+    let mut piece = vec![0; PIECE];
+    let mut written = 0;
+    loop {
+        let read = match from.read(&mut piece) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        to.write_all(&piece[..read])?;
+        written += read as u64;
+    }
+    if written != bytes {
+        return Err(io::Error::other(format!(
+            "{written} bytes copied of a file of {bytes}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::{os::unix::fs::MetadataExt, thread};
+
+    use grax_core::{NodeId, PropMap, RelTypeId};
+
+    use super::{
+        super::{
+            fixture::{tests::made, Shape},
+            tests::Scratch,
+        },
+        *,
+    };
+
+    fn pause(_: Duration) {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    fn settings() -> Requested {
+        Requested::defaults(32 << 20)
+    }
+
+    fn prepared(scratch: &Scratch, fixture: &Fixture) -> (std::path::PathBuf, Proof) {
+        let store = scratch.0.join("base");
+        let proof = scratch.0.join("proof");
+        let requested = settings();
+        let base = Base {
+            store: &store,
+            requested: &requested,
+            fixture,
+            proof: &proof,
+        };
+        let made = prepare(base, 16, &mut || Duration::ZERO, &mut pause).unwrap();
+        assert_eq!(Proof::read(&proof).unwrap(), made);
+        (store, made)
+    }
+
+    fn inodes(path: &Path) -> Vec<u64> {
+        let held = fs::symlink_metadata(path).unwrap();
+        let mut found = vec![held.ino()];
+        if held.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                found.extend(inodes(&entry.unwrap().path()));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn two_copies_of_a_prepared_store_match_its_proof_and_hold_its_rows() {
+        let fixture = made(Shape::tiny());
+        let scratch = Scratch::new("prepared");
+        let (store, proof) = prepared(&scratch, &fixture);
+        assert_eq!(proof.engine, arm::ARM);
+        assert_eq!(proof.edges, 90);
+        assert!(!proof.files.is_empty());
+        let held = inodes(&store);
+        for name in ["first", "second"] {
+            let copied = scratch.0.join(name);
+            assert!(copy(&store, &copied).unwrap() > 0);
+            assert!(copy(&store, &copied).is_err());
+            // No link to the prepared store. A clone would pass this too.
+            assert!(inodes(&copied).iter().all(|inode| !held.contains(inode)));
+            proof.compare_files(&copied).unwrap();
+            let database = arm::open(&copied, &settings()).unwrap();
+            proof.compare_counts(&database).unwrap();
+            fixture_store::check(&database, &fixture, Order::Complete, 90).unwrap();
+            for wrong in [
+                Proof {
+                    commits: proof.commits + 1,
+                    ..proof.clone()
+                },
+                Proof {
+                    edges: proof.edges + 1,
+                    ..proof.clone()
+                },
+            ] {
+                assert!(wrong.compare_counts(&database).is_err());
+            }
+            arm::close(database, arm::CLOSE_LIMIT).unwrap();
+        }
+        // Reading a copy left the prepared store as its proof has it.
+        proof.compare_files(&store).unwrap();
+        let other = Proof {
+            engine: "other".into(),
+            ..proof.clone()
+        };
+        assert!(other.compare_files(&store).is_err());
+    }
+
+    #[test]
+    fn a_store_that_was_not_compacted_is_told_from_the_prepared_one_by_its_files() {
+        let fixture = made(Shape::tiny());
+        let scratch = Scratch::new("uncompacted");
+        let (_, proof) = prepared(&scratch, &fixture);
+        let store = scratch.0.join("loaded");
+        let database = arm::create(&store, &settings()).unwrap();
+        // The same writes in the same order, closed once in between so that the engine holds them
+        // in parts. A store closed once, with a single table file to a family, has the files of a
+        // compacted one: compacting it only moves them.
+        fixture_store::load_rows(&database, &fixture, Order::Complete, 16).unwrap();
+        arm::close(database, arm::CLOSE_LIMIT).unwrap();
+        let database = arm::open(&store, &settings()).unwrap();
+        fixture_store::build_index(&database, 1_024).unwrap();
+        arm::close(database, arm::CLOSE_LIMIT).unwrap();
+        // Checked as the prepared one was, so that only `maintain` and the wait differ.
+        let database = arm::open(&store, &settings()).unwrap();
+        fixture_store::check(&database, &fixture, Order::Complete, 90).unwrap();
+        proof.compare_counts(&database).unwrap();
+        arm::close(database, arm::CLOSE_LIMIT).unwrap();
+        let said = proof.compare_files(&store).unwrap_err().to_string();
+        assert_eq!(said, "the store's files are not those of the proof");
+    }
+
+    #[test]
+    fn maintain_is_called_until_a_fixed_point_and_at_most_four_times() {
+        use Maintained::{AlreadyAtFixedPoint as Fixed, WorkPerformed as Work};
+        let run = |answers: &[Maintained]| {
+            let mut calls = 0;
+            let reported = until_fixed(&mut || {
+                calls += 1;
+                Ok(answers[calls - 1])
+            });
+            (reported.ok(), calls)
+        };
+        assert_eq!(run(&[Fixed, Work]), (Some(vec![Fixed]), 1));
+        assert_eq!(
+            run(&[Work, Work, Work, Fixed]),
+            (Some(vec![Work, Work, Work, Fixed]), 4)
+        );
+        assert_eq!(run(&[Work, Work, Work, Work, Fixed]), (None, 4));
+        assert!(until_fixed(&mut || Err("no".into())).is_err());
+    }
+
+    #[test]
+    fn a_preparation_that_did_not_maintain_to_a_fixed_point_leaves_no_proof() {
+        type Step = fn(&mut Database) -> Outcome<Vec<Maintained>>;
+        let fixture = made(Shape::tiny());
+        let steps: [(&str, Step); 3] = [
+            ("skipped", |_| Ok(Vec::new())),
+            ("failed", |_| Err("maintain failed".into())),
+            ("unfinished", |database| {
+                maintain(database)?;
+                Ok(vec![Maintained::WorkPerformed])
+            }),
+        ];
+        for (name, mut step) in steps {
+            let scratch = Scratch::new(name);
+            refused_without_a_proof(&scratch, &fixture, &mut step);
+        }
+    }
+
+    pub(super) fn refused_without_a_proof(
+        scratch: &Scratch,
+        fixture: &Fixture,
+        step: &mut dyn FnMut(&mut Database) -> Outcome<Vec<Maintained>>,
+    ) -> String {
+        let base = Base {
+            store: &scratch.0.join("base"),
+            requested: &settings(),
+            fixture,
+            proof: &scratch.0.join("proof"),
+        };
+        let said = prepare_with(base, 16, step, &mut || Duration::ZERO, &mut pause).unwrap_err();
+        let left: Vec<_> = fs::read_dir(&scratch.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["base"]);
+        said.to_string()
+    }
+
+    #[test]
+    fn a_proof_that_shows_no_fixed_point_is_refused_when_read_and_compared() {
+        let fixture = made(Shape::tiny());
+        let scratch = Scratch::new("unsettled");
+        let (store, proof) = prepared(&scratch, &fixture);
+        assert_eq!(
+            proof.maintained.last(),
+            Some(&Maintained::AlreadyAtFixedPoint)
+        );
+        for maintained in [Vec::new(), vec![Maintained::WorkPerformed]] {
+            let wrong = Proof {
+                maintained,
+                ..proof.clone()
+            };
+            assert!(wrong.compare_files(&store).is_err());
+            let at = scratch.0.join("wrong");
+            fs::write(&at, serde_json::to_string(&wrong).unwrap()).unwrap();
+            assert!(Proof::read(&at).is_err());
+        }
+    }
+
+    #[test]
+    fn a_store_with_a_wrong_edge_and_equal_counts_leaves_no_proof() {
+        let fixture = made(Shape::tiny());
+        let scratch = Scratch::new("wrong-edge");
+        let (_, good) = prepared(&scratch, &fixture);
+        let store = scratch.0.join("wrong");
+        let database = arm::create(&store, &settings()).unwrap();
+        fixture_store::load(&database, &fixture, Order::Complete, 16).unwrap();
+        let edge = fixture.edge(Order::Complete, 0).unwrap();
+        let (held, _, _) = database.out_neighbors(NodeId(edge.src)).unwrap()[0];
+        database.delete_edge(held).unwrap();
+        // One edge for another, to a node it did not lead to.
+        database
+            .create_edge(
+                NodeId(edge.src),
+                NodeId(edge.src),
+                RelTypeId(0),
+                PropMap::new(),
+            )
+            .unwrap();
+        assert_eq!(database.edge_count().unwrap(), good.edges);
+        arm::close(database, arm::CLOSE_LIMIT).unwrap();
+        let requested = settings();
+        let proof = scratch.0.join("wrong-proof");
+        let base = Base {
+            store: &store,
+            requested: &requested,
+            fixture: &fixture,
+            proof: &proof,
+        };
+        // What the good preparation saw, so that only the rows differ.
+        assert!(seal(base, good.maintained, good.quiescence).is_err());
+        assert!(!proof.exists());
+    }
+
+    #[test]
+    fn a_copy_that_comes_short_or_long_is_refused_and_so_is_a_link() {
+        let mut to = Vec::new();
+        write_all_of(&mut &b"abc"[..], &mut to, 3).unwrap();
+        assert_eq!(to, b"abc");
+        for bytes in [2, 4] {
+            assert!(write_all_of(&mut &b"abc"[..], &mut Vec::new(), bytes).is_err());
+        }
+        let scratch = Scratch::new("linked");
+        let from = scratch.0.join("from");
+        fs::create_dir(&from).unwrap();
+        // To a file that is there: following it would copy.
+        fs::write(scratch.0.join("real"), "x").unwrap();
+        std::os::unix::fs::symlink("../real", from.join("link")).unwrap();
+        assert!(copy(&from, &scratch.0.join("to")).is_err());
+    }
+}

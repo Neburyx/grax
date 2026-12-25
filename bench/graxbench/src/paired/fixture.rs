@@ -51,6 +51,32 @@ impl Shape {
         Self::sized(10_000_000, 3_400_000, 10_000, (100, 100), 3)
     }
 
+    /// The shape of a run on tiny inputs, with one of each kind of in side. Planted:
+    /// 3 + 15 + 16 + 6 × 3 + 8 × 3 = 76 edges on 6 + 5 + 8 + 3 + 3 = 25 nodes. Completing:
+    /// 3 + 5 + 4 + 2 × 3 + 3 × 3 = 27.
+    pub fn tiny() -> Self {
+        let group = |degree, appended, out_nodes, in_side| Group {
+            degree,
+            appended,
+            out_nodes,
+            in_side,
+        };
+        Self {
+            edges: 90,
+            nodes: 60,
+            burst: 40,
+            label_every: 7,
+            per_value: 3,
+            groups: vec![
+                group(1, 1, 3, InSide::Paired),
+                group(3, 1, 5, InSide::Among),
+                group(4, 1, 4, InSide::Paired),
+                group(6, 2, 2, InSide::Apart(1)),
+                group(8, 3, 1, InSide::Apart(2)),
+            ],
+        }
+    }
+
     fn sized(
         edges: u64,
         nodes: u64,
@@ -470,31 +496,6 @@ impl Fixture {
 pub(super) mod tests {
     use super::{super::second::Property, *};
 
-    /// One of each kind of in side. Planted: 3 + 15 + 16 + 6 × 3 + 8 × 3 = 76 edges on
-    /// 6 + 5 + 8 + 3 + 3 = 25 nodes. Completing: 3 + 5 + 4 + 2 × 3 + 3 × 3 = 27.
-    pub fn tiny() -> Shape {
-        let group = |degree, appended, out_nodes, in_side| Group {
-            degree,
-            appended,
-            out_nodes,
-            in_side,
-        };
-        Shape {
-            edges: 90,
-            nodes: 60,
-            burst: 40,
-            label_every: 7,
-            per_value: 3,
-            groups: vec![
-                group(1, 1, 3, InSide::Paired),
-                group(3, 1, 5, InSide::Among),
-                group(4, 1, 4, InSide::Paired),
-                group(6, 2, 2, InSide::Apart(1)),
-                group(8, 3, 1, InSide::Apart(2)),
-            ],
-        }
-    }
-
     pub fn made(shape: Shape) -> Fixture {
         Fixture::new(shape, SEED).unwrap()
     }
@@ -570,12 +571,12 @@ pub(super) mod tests {
 
     #[test]
     fn each_planted_node_has_its_degree_before_and_after_the_completing_edges() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         assert_eq!(fixture.completing(), 27);
         assert_eq!(fixture.base_edges(Order::Complete), 90);
         assert_eq!(fixture.base_edges(Order::Burst), 63);
         assert_eq!(fixture.edges(Order::Burst), 103);
-        let all: BTreeSet<u64> = tiny()
+        let all: BTreeSet<u64> = Shape::tiny()
             .groups
             .iter()
             .flat_map(|group| {
@@ -642,12 +643,12 @@ pub(super) mod tests {
                 (0..n).collect()
             );
         }
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         assert_eq!(
             ends(&fixture, Order::Complete),
-            ends(&made(tiny()), Order::Complete)
+            ends(&made(Shape::tiny()), Order::Complete)
         );
-        let other = Fixture::new(tiny(), SEED + 1).unwrap();
+        let other = Fixture::new(Shape::tiny(), SEED + 1).unwrap();
         assert_ne!(
             ends(&fixture, Order::Complete),
             ends(&other, Order::Complete)
@@ -658,7 +659,7 @@ pub(super) mod tests {
     /// node ids, the core or the completing edges is seen.
     #[test]
     fn the_tiny_fixture_has_the_written_out_nodes_and_edges() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let planted = |degree, way| fixture.planted(degree, way).collect::<Vec<_>>();
         // Degree, out-nodes and in-nodes.
         let nodes: [(u64, &[u64], &[u64]); 5] = [
@@ -713,7 +714,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_node_at_the_label_spacing_has_a_value() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         // 9 of the 60 nodes are labelled, 3 to each of 3 values.
         let valued: Vec<_> = (0..60)
             .filter_map(|id| fixture.node(id).unwrap().value.map(|value| (id, value)))
@@ -737,7 +738,7 @@ pub(super) mod tests {
 
     #[test]
     fn rows_have_three_properties_and_adjacency_is_the_edges_of_the_chosen_nodes() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         for id in 0..103 {
             let edge = fixture.edge(Order::Burst, id).unwrap();
             assert_eq!(edge.id, id);
@@ -785,7 +786,7 @@ pub(super) mod tests {
     #[test]
     fn a_shape_that_cannot_be_planted_is_refused() {
         let refused = |change: &dyn Fn(&mut Shape)| {
-            let mut shape = tiny();
+            let mut shape = Shape::tiny();
             change(&mut shape);
             Fixture::new(shape, SEED)
                 .err()

@@ -25,7 +25,11 @@ pub mod memory;
 mod memory_series;
 mod observe;
 mod parity;
+#[cfg(test)]
+mod prepared;
 pub mod quiesce;
+#[cfg(test)]
+mod read_phase;
 #[cfg(test)]
 mod reads;
 pub mod record;

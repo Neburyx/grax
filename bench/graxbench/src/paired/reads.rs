@@ -9,11 +9,13 @@ use std::{
 use grax_core::{EdgeId, LabelId, NodeId, PropMap, RelTypeId, Value};
 use grax_index::{label_seek, prop_seek, IndexKey, Predicate};
 use grax_storage::{Database, TopologyReadProduct, TraversalScanProduct};
+use serde::{Deserialize, Serialize};
 
 use super::{
     fixture::{permute, Direction, Fixture, InSide, Order, Rows},
     fixture_store::{node_row, same, LABEL, VALUE},
     lookup::check_sample,
+    observe::WARM_UP_SEED,
     second::{mix::mix, RELATION_TYPES},
     Outcome,
 };
@@ -104,7 +106,8 @@ pub fn cells(fixture: &Fixture) -> Vec<Cell> {
 }
 
 /// What one read starts from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Start {
     Node(u64),
     /// A node and a relationship type it has no edge of.
@@ -123,8 +126,18 @@ fn draws(seed: u64, n: u64, count: u64) -> impl Iterator<Item = u64> {
 
 /// The starts of a cell's reads, in the order they are made.
 pub fn samples(fixture: &Fixture, cell: &Cell, seed: u64) -> Outcome<Vec<Start>> {
+    check_sample(seed, cell.count)?;
+    drawn(fixture, cell, seed)
+}
+
+/// The starts of the reads that warm a store up for a cell: as many, drawn with the warm-up's seed,
+/// which no measured sample may use.
+pub fn warm_up_samples(fixture: &Fixture, cell: &Cell) -> Outcome<Vec<Start>> {
+    drawn(fixture, cell, WARM_UP_SEED)
+}
+
+fn drawn(fixture: &Fixture, cell: &Cell, seed: u64) -> Outcome<Vec<Start>> {
     let count = cell.count;
-    check_sample(seed, count)?;
     let planted = |degree, direction| -> Outcome<Vec<Start>> {
         let nodes: Vec<u64> = fixture.planted(degree, direction).collect();
         if nodes.is_empty() {
@@ -265,6 +278,35 @@ impl Answer {
         }
     }
 
+    /// The rows, and the sum of each row's mixed words: the same in whatever order the rows come,
+    /// and the same for an answer as expected as for the store's own form of it.
+    pub fn digest(&self) -> (u64, u64) {
+        fn row(words: impl IntoIterator<Item = u64>) -> u64 {
+            words.into_iter().fold(0, |held, word| mix(held ^ word))
+        }
+        fn sum(rows: impl Iterator<Item = u64>) -> u64 {
+            rows.fold(0, u64::wrapping_add)
+        }
+        let sum = match self {
+            Answer::Edges(rows) => sum(rows.iter().map(|&(e, ty, to)| row([e, ty.into(), to]))),
+            Answer::Out(rows) => sum(rows
+                .iter()
+                .map(|&(edge, to, ty)| row([edge.0, ty.0.into(), to.0]))),
+            Answer::In(rows) => sum(rows
+                .iter()
+                .map(|&(edge, from, ty)| row([edge, ty.into(), from]))),
+            // The degree is the number of rows, and there is nothing else to it.
+            Answer::Degree(_) => 0,
+            Answer::Paths(rows) => sum(rows.iter().map(|&(a, b, c)| row([a, b, c]))),
+            // A property value has no number of its own, so the row is read by its debug form.
+            Answer::Node(node) => node.iter().fold(0, |_, (labels, props)| {
+                row(format!("{labels:?}{props:?}").bytes().map(u64::from))
+            }),
+            Answer::Nodes(nodes) => sum(nodes.iter().map(|&node| row([node]))),
+        };
+        (self.rows(), sum)
+    }
+
     /// Whether `found` holds these rows, in whatever order, each as often.
     fn matches(&self, found: Answer) -> bool {
         fn sorted<T: Ord>(mut rows: Vec<T>) -> Vec<T> {
@@ -379,6 +421,15 @@ pub struct Expected {
 }
 
 impl Expected {
+    pub fn answer(&self, start: Start) -> Option<&Answer> {
+        self.answers.get(&start)
+    }
+
+    /// The reads made after a sample's.
+    pub fn controls(&self) -> &[Start] {
+        &self.controls
+    }
+
     pub fn check(&self, start: Start, found: Answer) -> Outcome<()> {
         let expected = self.answers.get(&start);
         if expected.is_some_and(|expected| expected.matches(found)) {
@@ -546,10 +597,7 @@ mod tests {
     use super::{
         super::{
             drive::WritePath,
-            fixture::{
-                tests::{made, tiny},
-                Shape,
-            },
+            fixture::{tests::made, Shape},
             fixture_store::{append, load},
             settings::Requested,
             tests::Scratch,
@@ -614,7 +662,7 @@ mod tests {
 
     #[test]
     fn every_start_is_drawn_once_before_any_repeats() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let cells = cells(&fixture);
         let drawn = |name: &str, count, seed| {
             let mut cell = named(&cells, name);
@@ -664,7 +712,7 @@ mod tests {
 
     #[test]
     fn a_miss_asks_an_absent_key_among_stored_ones() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let mut cell = named(&cells(&fixture), "point-miss");
         cell.count = 30;
         assert_eq!(
@@ -715,7 +763,7 @@ mod tests {
 
     #[test]
     fn a_miss_that_is_none_is_refused() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let cell = named(&cells(&fixture), "point-miss");
         let node = fixture.planted(1, Direction::Out).next().unwrap();
         let ones = BTreeSet::from([node]);
@@ -757,7 +805,7 @@ mod tests {
 
     #[test]
     fn a_miss_is_refused_when_the_node_s_own_count_is_not_there() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let (_scratch, database, held) = stored("reads-control", &fixture, Order::Complete);
         let mut cell = named(&cells(&fixture), "point-miss");
         cell.count = 3;
@@ -801,7 +849,7 @@ mod tests {
 
     #[test]
     fn every_cell_reads_the_expected_rows_from_both_orders_across_a_reopen() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let settings = Requested::defaults(32 << 20);
         for (order, held) in [(Order::Complete, 90), (Order::Burst, 103)] {
             let (scratch, database, all) = stored(&format!("reads-{held}"), &fixture, order);
@@ -887,7 +935,7 @@ mod tests {
 
     #[test]
     fn another_answer_than_the_expected_one_is_refused_for_every_cell() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let (_scratch, database, held) = stored("reads-spoiled", &fixture, Order::Complete);
         for cell in short_cells(&fixture) {
             let (starts, expected) = answered(&fixture, Order::Complete, held, &cell);
@@ -911,7 +959,7 @@ mod tests {
 
     #[test]
     fn a_missing_edge_in_the_store_is_seen_by_the_reads_that_cross_it() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let (_scratch, database, held) = stored("reads-missing", &fixture, Order::Complete);
         let cells = short_cells(&fixture);
         let cell = named(&cells, "two-hop");
@@ -933,7 +981,7 @@ mod tests {
 
     #[test]
     fn a_base_read_before_its_burst_or_a_start_of_another_kind_is_refused() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let cells = short_cells(&fixture);
         for name in ["out-3", "in-8", "two-hop", "first-read"] {
             let cell = named(&cells, name);

@@ -91,7 +91,12 @@ pub fn load(database: &Database, fixture: &Fixture, order: Order, per_commit: u6
     build_index(database, INDEX_SEGMENT)
 }
 
-fn load_rows(database: &Database, fixture: &Fixture, order: Order, per_commit: u64) -> Outcome<()> {
+pub(super) fn load_rows(
+    database: &Database,
+    fixture: &Fixture,
+    order: Order,
+    per_commit: u64,
+) -> Outcome<()> {
     let nodes = parts(0..fixture.nodes(), per_commit)?;
     intern_names(database)?;
     for ids in nodes {
@@ -117,7 +122,7 @@ fn load_rows(database: &Database, fixture: &Fixture, order: Order, per_commit: u
 }
 
 /// Builds the property index, `segment` nodes to a step.
-fn build_index(database: &Database, segment: u64) -> Outcome<()> {
+pub(super) fn build_index(database: &Database, segment: u64) -> Outcome<()> {
     let job = database.create_index(LABEL, VALUE)?;
     loop {
         match database.run_index_job_segment(job, segment)? {
@@ -355,10 +360,7 @@ mod tests {
 
     use super::{
         super::{
-            fixture::{
-                tests::{made, tiny},
-                Direction,
-            },
+            fixture::{tests::made, Direction, Shape},
             settings::Requested,
             tests::Scratch,
         },
@@ -384,7 +386,7 @@ mod tests {
 
     #[test]
     fn both_bases_and_the_burst_hold_the_generated_rows_across_a_reopen() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         for (order, base) in [(Order::Complete, 90), (Order::Burst, 63)] {
             let scratch = Scratch::new(&format!("fixture-load-{base}"));
             let path = scratch.0.join("store");
@@ -420,7 +422,7 @@ mod tests {
     /// Loads the complete base, lets `plant` change it, and returns what the check says after a
     /// reopen.
     fn planted(name: &str, plant: impl FnOnce(&Database, &Fixture)) -> String {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let scratch = Scratch::new(&format!("fixture-{name}"));
         let path = scratch.0.join("store");
         let database = create(&path);
@@ -567,7 +569,7 @@ mod tests {
 
     #[test]
     fn an_edge_row_that_differs_is_refused() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let scratch = Scratch::new("fixture-row");
         let database = create(&scratch.0.join("store"));
         load(&database, &fixture, Order::Complete, 90).unwrap();
@@ -584,7 +586,7 @@ mod tests {
 
     #[test]
     fn a_missing_or_other_index_is_refused() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let scratch = Scratch::new("fixture-index");
         let database = create(&scratch.0.join("store"));
         load_rows(&database, &fixture, Order::Complete, 90).unwrap();
@@ -594,12 +596,12 @@ mod tests {
         build_index(&database, 2).unwrap();
         check(&database, &fixture, Order::Complete, 90).unwrap();
 
-        let mut shape = tiny();
+        let mut shape = Shape::tiny();
         shape.label_every = 6;
         let said = refusal(check_index(&database, &made(shape)));
         assert_eq!(said, "the label scan gives other nodes");
         // The same labelled nodes with other values.
-        let mut shape = tiny();
+        let mut shape = Shape::tiny();
         shape.per_value = 2;
         let said = refusal(check_index(&database, &made(shape)));
         assert_eq!(said, "the index gives other nodes for 0");
@@ -612,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_commit_of_nothing_and_an_edge_past_the_order_are_refused() {
-        let fixture = made(tiny());
+        let fixture = made(Shape::tiny());
         let scratch = Scratch::new("fixture-bounds");
         let database = create(&scratch.0.join("store"));
         let said = refusal(load(&database, &fixture, Order::Complete, 0));

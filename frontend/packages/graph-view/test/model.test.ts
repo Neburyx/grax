@@ -1,6 +1,6 @@
 import type { Cell } from '@grax/wire';
-import { describe, expect, it } from 'vitest';
-import { buildGraph, type EdgeCell, hasEntity, type NodeCell } from '../src/model.ts';
+import { describe, expect, it, vi } from 'vitest';
+import { buildGraph, type EdgeCell, graphSteps, hasEntity, type NodeCell } from '../src/model.ts';
 
 const db = '0'.repeat(32);
 const node = (id: string, props: [string, Cell][] = []): NodeCell => ({
@@ -203,5 +203,26 @@ describe('hasEntity', () => {
     };
     expect(hasEntity([[node('1'), unread], [unread]])).toBe(true);
     expect(hasEntity([[[map(['a', node('1')], ['b', unread]), unread]]])).toBe(true);
+  });
+});
+
+describe('the scan and the slices', () => {
+  it('looks through a result with nothing to draw by no generator', () => {
+    const generators = Object.getPrototypeOf(Object.getPrototypeOf((function* () {})()));
+    const steps = vi.spyOn(generators, 'next');
+    const rows: Cell[][] = Array.from({ length: 100 }, () => ['a', ['b', 'c']]);
+    expect(hasEntity(rows)).toBe(false);
+    expect(steps).not.toHaveBeenCalled();
+    steps.mockRestore();
+  });
+
+  it('pauses inside a long path, each 256 of its nodes', () => {
+    const nodes = Array.from({ length: 1_000 }, (_, at) => `${at}`);
+    const path: Cell = { type: 'path', db: 'd', nodes, edges: nodes.slice(1) };
+    const steps = graphSteps([[path]], 1, () => true);
+    const built: number[] = [];
+    let step = steps.next();
+    for (; !step.done; step = steps.next()) built.push(0);
+    expect([built.length, step.value.nodes.size]).toEqual([3, 1_000]);
   });
 });

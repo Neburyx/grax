@@ -555,7 +555,7 @@ app('a context that is taken away is said, and not taken back', async ({ page, a
         canvas.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
       }
     });
-  await expect(newest(page).locator('.graph')).toHaveText(
+  await expect(newest(page).locator('.graph-rest p')).toHaveText(
     'The drawing was lost: the browser took back its graphics context. The Table view holds the same information.',
   );
   await expect(newest(page).locator('canvas')).toHaveCount(0);

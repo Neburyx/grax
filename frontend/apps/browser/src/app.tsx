@@ -19,6 +19,7 @@ import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
 import { DownloadDialog } from './views/download.tsx';
 import { Drawer } from './views/drawer.tsx';
+import { resume as resumeDrawings } from './views/graph-live.ts';
 import { stopLayout } from './views/graph-view.tsx';
 import { HistoryPanel } from './views/history-panel.tsx';
 import { SavedPanel } from './views/saved-panel.tsx';
@@ -168,6 +169,11 @@ export function App({ controller }: { controller: Controller }) {
     stopLayout();
     if (feed.current) bring(feed.current, at);
   }, [newest, at]);
+  /** The newest result, once its run has ended: what it stopped is drawn then. */
+  const over = shown.entries[at]?.end ? newest : 0;
+  useEffect(() => {
+    if (over) resumeDrawings();
+  }, [over]);
   const answer = (statement: string | undefined) => {
     setAsked(undefined);
     if (statement !== undefined) asked?.run();

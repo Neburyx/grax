@@ -332,6 +332,7 @@ const CODES: Record<Exclude<ErrorCode, 'DEADLINE_EXCEEDED'>, string> = {
   MIGRATION_REQUIRED: no('MIGRATION_REQUIRED'),
   INDEX_JOB_NOT_FOUND: no('INDEX_JOB_NOT_FOUND'),
   NOT_PERMITTED: no('NOT_PERMITTED'),
+  OUTCOME_UNKNOWN: no('OUTCOME_UNKNOWN'),
 };
 
 const REASONS: Record<Exclude<TerminalReason, 'deadline'>, string> = {
@@ -378,6 +379,18 @@ describe('the words for every end', () => {
   it.each(Object.entries(CODES))('for the code %s', (code, sentence) => {
     const refusal = end({ kind: 'refused', error: { code, message: 'No.' } });
     server(refusal, { kind: 'error', code, message: 'No.' }, () => sentence);
+  });
+
+  // Said as a failure it would add that nothing was changed, which is not known.
+  it('for a change whose outcome is unknown, refused or as a lone terminal', () => {
+    const code = 'OUTCOME_UNKNOWN';
+    const body = { kind: 'error', code, message: 'No.' };
+    for (const ran of [
+      end({ kind: 'refused', error: { code, message: 'No.' } }),
+      terminal('terminal', body),
+    ]) {
+      expect(of(ran, AUTO)).toEqual({ mark: 'Outcome unknown', said: [no(code), UNKNOWN] });
+    }
   });
 
   it('for the code of the time limit', () => {

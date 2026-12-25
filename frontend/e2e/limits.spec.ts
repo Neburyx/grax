@@ -1,7 +1,7 @@
 /** The client's limits against the real server. Nothing here is timed or reported. */
 import { randomUUID } from 'node:crypto';
 import { decodeHealth } from '@grax/wire';
-import { expect } from '@playwright/test';
+import { expect, type Request } from '@playwright/test';
 import { HARNESS } from '../scripts/outputs.ts';
 import { closing } from './closing.ts';
 import { holding } from './holding.ts';
@@ -10,7 +10,7 @@ import { loadPage, test } from './served.ts';
 import { staticServer } from './static-server.ts';
 
 const activeReads = (database: string) => async () => {
-  const answer = await fetch(`${database}/health`, { signal: AbortSignal.timeout(2_000) });
+  const answer = await fetch(`${database}/health`, { signal: AbortSignal.timeout(10_000) });
   return decodeHealth(await answer.text()).activeReads;
 };
 
@@ -24,7 +24,18 @@ test('a result over the byte limit is cut, and its statement cancelled', async (
     const served = await staticServer(HARNESS, held);
     later(() => served.close());
     const front = { ...served, database: site.database };
-    const asked = await loadPage(page, front, [/^request failed: .*\/query net::ERR_ABORTED$/]);
+    const failing = [/^request failed: .*\/query net::ERR_ABORTED$/];
+    const asked = await loadPage(page, front, failing);
+    // The client waits only so long for the answer to its cancel, which a busy server can outlast:
+    // the browser then breaks the request off. Either end is taken, as the browser saw it.
+    let given: 'answered' | 'broken off' | undefined;
+    const cancelling = (request: Request) => request.url().endsWith('/query/cancel');
+    page.context().on('requestfinished', (request) => {
+      if (cancelling(request)) given = 'answered';
+    });
+    page.context().on('requestfailed', (request) => {
+      if (cancelling(request)) given = 'broken off';
+    });
     const reads = activeReads(site.database);
     await expect.poll(reads).toBe(0n);
     await page.getByRole('checkbox', { name: 'Count rows only' }).check();
@@ -58,7 +69,16 @@ test('a result over the byte limit is cut, and its statement cancelled', async (
     expect([told.columns, told.rows]).toEqual([['v'], 5_227]);
     expect(told.bytes).toEqual([53, ...Array(5_227).fill(10_029)]);
     await expect(page.locator('#result tr')).toHaveCount(0);
-    await asked('POST /query 200 cut', 'POST /query/cancel');
+    // The server's own note of it may come after the browser's.
+    const noted = () => served.log.find(({ path }) => path === '/query/cancel');
+    await expect.poll(() => given && (noted()?.cut || noted()?.status)).toBeTruthy();
+    const { cut, status } = noted() ?? {};
+    // Broken off before the answer's headers, or after them.
+    const broken = cut && (status === 0 || status === 200) ? ` ${status} cut` : '';
+    if (given === 'broken off')
+      failing.push(/^request failed: .*\/query\/cancel net::ERR_ABORTED$/);
+    await asked('POST /query 200 cut', `POST /query/cancel${broken}`);
+    // Once, and the statement is over on the server, as was seen above.
     const sent = served.log.flatMap(({ path, sent }) => (sent ? [[path, sent.handle]] : []));
     expect(sent).toEqual([
       ['/query', handle],

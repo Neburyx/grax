@@ -9303,6 +9303,10 @@ async fn a_value_the_index_refuses_in_a_group(statement: &str) -> (bool, bool, S
     let _g = TempPath(path.clone());
     let db =
         TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create database");
+    // The index is built by hand below. The scheduler would take the same job, and a segment run
+    // while it holds or waits for the write lane is refused as `Busy`.
+    db.begin_shutdown();
+    db.join().expect("stop the index scheduler");
     {
         let w = db.storage().begin_write().expect("seed");
         let l = w.intern_label("L").expect("intern L");

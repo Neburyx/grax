@@ -33,6 +33,7 @@ fn healthy() -> Observation {
         }),
         write_check: WriteCheckOutcome::Passed,
         read_check: ReadCheckOutcome::Passed,
+        maintenance: false,
         scheduler: SchedulerState::Running,
         scheduler_ticks: SchedulerObservation::default(),
         memory_pressure: Some(PressureState::Normal),
@@ -470,4 +471,27 @@ fn the_lifecycle_and_scheduler_are_taken_as_current() {
     observation.lifecycle = ServiceState::Draining;
     let stale = Node::default().ask(&observation, 0, 600);
     assert_eq!(reasons(&stale), [Reason::Draining, Reason::StorageUnknown]);
+}
+
+#[test]
+fn maintenance_is_taken_as_current_beside_a_stale_poll() {
+    let maintained = Observation {
+        maintenance: true,
+        ..healthy()
+    };
+    let stale = Node::default().ask(&maintained, 0, 600);
+    assert_eq!(
+        reasons(&stale),
+        [Reason::StorageUnknown, Reason::Maintenance]
+    );
+
+    for (reason, condition) in held_conditions() {
+        let mut node = Node::default();
+        node.ask(&condition, 0, 0);
+        let stale = node.ask(&maintained, 1, 600);
+        assert_eq!(
+            reasons(&stale),
+            [Reason::StorageUnknown, Reason::Maintenance, reason]
+        );
+    }
 }

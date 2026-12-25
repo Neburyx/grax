@@ -783,7 +783,9 @@ mod tests {
         ShutdownStatus, ShutdownStep, StepOutcome, TestEvent, TestGate, WorkClass, WorkKind,
     };
     use crate::panic_hook::tests::{in_child, MARKER};
+    use crate::read_executor::phase5_tests::quiesced_scheduler_config;
     use crate::read_executor::TestHook;
+    use crate::readiness::{plant_poll_hook, Reason};
     use crate::writer::{Latch, WriterHook};
     use crate::{BackupError, CompactionError, ExecutionService, QueryMode, ServerConfig};
     use crate::{HostLog, HostLogWriter, LogCloser};
@@ -791,10 +793,13 @@ mod tests {
     use crate::{OperationAtShutdown, OperationKind, OperationOutcome};
     use crate::{ServerWriteError, WriteStatus};
     use grax::log::{BoundedLogController, LogConfig, LogSink};
-    use grax::{Database, MaintenanceEnd, MaintenanceError, MaintenanceReport};
+    use grax::StorageHealthState;
+    use grax::{Database, MaintenanceCause, MaintenanceEnd, MaintenanceError};
+    use grax::{MaintenanceLimits, MaintenanceReport};
     use grax_core::{ActiveServiceClaim, CancellationToken, MemoryGovernor, MemoryOwner};
     use grax_storage::{path_is_claimed_for_test, CloseFaultPoint, IndexScheduler, StorageError};
     use grax_storage::{MaintenancePause, MaintenancePoint};
+    use grax_storage::{StoreReadCheck, StoreWriteCheck};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::collections::HashMap;
     use std::fmt::Debug;
@@ -1278,12 +1283,24 @@ mod tests {
             plan: grax_storage::FaultPlan,
             options: HostedOptions,
         ) -> Run {
+            let scheduler = grax::SchedulerConfig::default();
+            Run::start_scheduled(tag, writer_hook, plan, options, scheduler)
+        }
+
+        fn start_scheduled(
+            tag: &str,
+            writer_hook: WriterHook,
+            plan: grax_storage::FaultPlan,
+            options: HostedOptions,
+            scheduler: grax::SchedulerConfig,
+        ) -> Run {
             let cleanup = temporary(tag);
             let path = cleanup.path().expect("reserved path");
             let storage =
                 grax_storage::Database::create_with_fault_plan_for_test(&path, plan.clone())
                     .expect("create gated storage");
-            let db = Database::from_storage_for_test(storage).expect("wrap gated database");
+            let db = Database::from_storage_with_scheduler_config_for_test(storage, scheduler)
+                .expect("wrap gated database");
             let claim = db.storage().serving_claim().clone();
             let log_closed = Arc::new(AtomicBool::new(false));
             let controller = BoundedLogController::with_writer(
@@ -2251,6 +2268,193 @@ mod tests {
         }
     }
 
+    /// The generation and the reasons of the answer now.
+    fn answer(service: &ExecutionService) -> (u64, Vec<Reason>) {
+        let snapshot = service.readiness();
+        (snapshot.generation, snapshot.evaluation.assessment.reasons)
+    }
+
+    /// The answer once the first poll is part of it, which is ready.
+    fn ready(service: &ExecutionService) -> u64 {
+        runtime().block_on(service.first_observation());
+        let (generation, reasons) = answer(service);
+        assert_eq!(reasons, []);
+        generation
+    }
+
+    #[test]
+    fn readiness_says_maintenance_while_an_engine_step_is_held() {
+        bounded(|| {
+            let run = Run::new("ready-maintenance");
+            let before = ready(&run.service);
+            let (pause, running) = held_compaction(&run);
+
+            let (during, reasons) = answer(&run.service);
+            assert_eq!(reasons, [Reason::Maintenance]);
+            assert!(during > before);
+            // What the poll asks the engine says nothing of the run.
+            let db = run.service.db_cell().clone_db();
+            assert!(matches!(db.can_accept_write(), StoreWriteCheck::Passed));
+            assert!(matches!(db.can_read(), StoreReadCheck::Passed));
+            assert_eq!(db.storage_health().state, StorageHealthState::Healthy);
+            drop(db);
+
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            let (after, reasons) = answer(&run.service);
+            assert_eq!(reasons, []);
+            assert!(after > during);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_stuck_engine_poll_does_not_hide_maintenance() {
+        bounded(|| {
+            let stuck = TestGate::new();
+            let armed = Arc::new(AtomicBool::new(false));
+            let (gate, block) = (Arc::clone(&stuck), Arc::clone(&armed));
+            plant_poll_hook(
+                move || {
+                    if block.swap(false, Ordering::SeqCst) {
+                        gate.enter();
+                    }
+                },
+                BOUND,
+            );
+            let mut run = Run::new("ready-stuck-poll");
+            run.release.1.push(Arc::clone(&stuck));
+            ready(&run.service);
+            armed.store(true, Ordering::SeqCst);
+            stuck.wait_until_arrived();
+
+            let (pause, running) = held_compaction(&run);
+
+            assert!(answer(&run.service).1.contains(&Reason::Maintenance));
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            assert!(!answer(&run.service).1.contains(&Reason::Maintenance));
+            stuck.open();
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_compaction_waiting_for_the_write_lane_is_no_reason() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("ready-queued");
+            ready(&run.service);
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let mut running = compaction(&run.service);
+            assert!(poll_once(&mut running).is_pending());
+            wait_for_the_lane(&run);
+
+            assert_eq!(answer(&run.service).1, []);
+
+            latch.0.open();
+            runtime().block_on(write).expect("written");
+            runtime().block_on(running).expect("a report");
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_backup_adds_no_reason() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("ready-backup");
+            let _root = rooted(&run, "ready");
+            ready(&run.service);
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+
+            assert_eq!(answer(&run.service).1, []);
+
+            latch.0.open();
+            runtime().block_on(write).expect("written");
+            backed.recv_timeout(BOUND).expect("a result").expect("ok");
+            assert_eq!(answer(&run.service).1, []);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn maintenance_leaves_when_the_wait_for_open_reads_times_out() {
+        bounded(|| {
+            // The scheduler ticks once and waits, so no tick is what the run gives up on.
+            let run = Run::start_scheduled(
+                "ready-timeout",
+                WriterHook::default(),
+                grax_storage::FaultPlan::new(),
+                HostedOptions::default(),
+                quiesced_scheduler_config(),
+            );
+            ready(&run.service);
+            let db = run.service.db_cell().clone_db();
+            let watchdog = Instant::now() + BOUND;
+            while db.scheduler_idle_waits() == 0 {
+                assert!(Instant::now() < watchdog, "the scheduler never went idle");
+                std::thread::yield_now();
+            }
+            let read = db.begin_read().expect("a read");
+            let pause = run
+                .release
+                .0
+                .arm_maintenance_pause(MaintenancePoint::ReadsClosed);
+            let maintained = db.clone();
+            let running = std::thread::spawn(move || {
+                let limits = MaintenanceLimits {
+                    drain_timeout: Duration::ZERO,
+                    ..MaintenanceLimits::default()
+                };
+                maintained.maintain_with_cancel(limits, &CancellationToken::new())
+            });
+            assert!(pause.wait_until_paused(BOUND), "the run did not arrive");
+            assert_eq!(answer(&run.service).1, [Reason::Maintenance]);
+
+            pause.release();
+
+            let refused = running.join().expect("the run");
+            assert!(
+                matches!(
+                    &refused,
+                    Err(MaintenanceError::Busy(busy)) if busy.cause == MaintenanceCause::ReadsOpen
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(answer(&run.service).1, []);
+            drop(read);
+            drop(db);
+        });
+    }
+
+    #[test]
+    fn a_shutdown_that_finds_reads_refused_keeps_the_reason() {
+        bounded(|| {
+            let mut run = Run::new("ready-shutdown");
+            ready(&run.service);
+            let (pause, running) = held_compaction(&run);
+            // Reached once the storage is sealed and the run cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            assert!(answer(&run.service).1.contains(&Reason::Maintenance));
+            commits.open();
+            pause.release();
+            assert_stopped(running);
+            assert_shut_down(shutdown, &[]);
+
+            assert!(run.service.db_cell().is_released());
+            assert!(answer(&run.service).1.contains(&Reason::Maintenance));
+        });
+    }
+
     #[test]
     fn a_compaction_that_panics_during_shutdown_still_lets_it_close() {
         bounded(|| {
@@ -2534,7 +2738,18 @@ mod tests {
     fn queued_backup(run: &Run) -> Receiver<Result<grax::BackupReport, BackupError>> {
         let service = Arc::clone(&run.service);
         let (done, result) = mpsc::channel();
-        std::thread::spawn(move || done.send(runtime().block_on(service.backup("a"))));
+        std::thread::spawn(move || {
+            let backed = runtime().block_on(service.backup("a"));
+            // Before the result is out, so that the caller holds the only service left.
+            drop(service);
+            done.send(backed)
+        });
+        wait_for_the_lane(run);
+        result
+    }
+
+    /// Wait until something queues for the write lane.
+    fn wait_for_the_lane(run: &Run) {
         let watchdog = Instant::now() + BOUND;
         // Each look gives its handle back, so that none holds the database at a release.
         while run
@@ -2546,10 +2761,9 @@ mod tests {
             .foreground
             == 0
         {
-            assert!(Instant::now() < watchdog, "the backup did not queue");
+            assert!(Instant::now() < watchdog, "nothing queued for the lane");
             std::thread::yield_now();
         }
-        result
     }
 
     /// The nodes and the last commit of a backup, opened as a store.
@@ -2616,6 +2830,8 @@ mod tests {
             );
             pause.release();
             runtime().block_on(running).expect("the compaction");
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
         });
     }
 

@@ -55,6 +55,7 @@ pub struct ApplyUnwind<'t, P> {
     items: Option<std::vec::IntoIter<Value>>,
     reservation: Option<Reservation>,
     emitted: u64,
+    strict: bool,
 }
 
 impl<'t, P> ApplyUnwind<'t, P> {
@@ -76,7 +77,15 @@ impl<'t, P> ApplyUnwind<'t, P> {
             items: None,
             reservation: None,
             emitted: 0,
+            strict: false,
         }
+    }
+
+    /// Fails a [`UnwindSource::Property`] whose slot holds anything but a map, node, relationship
+    /// or `Null`, rather than reading it as `Null`.
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
     }
 
     /// Drops the child, the items and the charge; every later pull ends.
@@ -140,6 +149,17 @@ impl<P: ProfileSink> ApplyUnwind<'_, P> {
     /// Resolves, caps, charges and clones one evaluation, in that order: nothing is charged before
     /// the cap passes, and nothing is cloned before the charge is held.
     fn evaluate(&mut self, frame: &Frame, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError> {
+        if self.strict {
+            if let UnwindSource::Property { slot, .. } = &self.source {
+                match frame.get(*slot) {
+                    EvalCell::Value(Value::Map(_) | Value::Null)
+                    | EvalCell::Map(_)
+                    | EvalCell::NodeRef(_)
+                    | EvalCell::EdgeRef(_) => {}
+                    _ => return Err(TraverseError::OperandType("a property access")),
+                }
+            }
+        }
         let value = resolve(&self.source, self.params, frame).unwrap_or(&NULL);
         if item_count(value) > ctx.caps().max_unwind_list_len {
             return Err(TraverseError::Cap("max_unwind_list_len"));

@@ -325,9 +325,15 @@ item   := expr [AS ident]        order := expr [ASC | DESC]
 - `ORDER BY` reads the names its clause introduces. A sort key written exactly as an item sorts by that item's value,
   also where a computed alias reuses a name in it (`a.k AS a ... ORDER BY a.k`). Where a variable is renamed onto a
   name (`b AS a ... ORDER BY a.k`), a key reads the new variable; if the projection aggregates, only when it projects
-  all the key's names. After an aggregate, any other key may read only the names the clause projects. In every
-  `RETURN` and `WITH`, a key not so written that takes a property, label or function result from a computed alias that
-  reuses a variable's name is refused with an error naming it. [Grax decision]
+  all the key's names. After an aggregate, any other key may read only the names the clause projects. [Grax decision]
+- In every `RETURN` and `WITH`, a sort key that takes a property from a value that is not a node, relationship, map or
+  `NULL` is a type error when the statement runs, also in a statement that only reads (`value-semantics.md` §2). So
+  `WITH r.item AS r ORDER BY r.rank` sorts maps, and `WITH a.k AS a ORDER BY a.w` fails where `a.k` is a number.
+  [Grax decision]
+- A key written exactly as an item that also reads a renamed variable, and takes a property, label or function result
+  from a computed alias that reuses a variable's name (`b AS a, a.k AS b, b.k + a.k AS s ... ORDER BY b.k + a.k`),
+  mixes the old and new names and is refused. The error names the alias in the REPL and the library; HTTP and gRPC send
+  a fixed text. [Grax decision]
 - Order direction defaults to ascending. [oC]
 - `RETURN *`, `WITH *` and the spellings `ASCENDING`/`DESCENDING` of openCypher are not accepted.
   [Grax decision (§9.11)]

@@ -25,11 +25,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use grax_core::{ErrorCode, MemoryGovernor, Value};
+use grax_core::{MemoryGovernor, Value};
 use grax_index::PropIndex;
 use grax_query::{
     bind_statement, execute, lower_physical, lower_statement, parse_statement, push_down_filters,
-    select_seed_and_order, BindError, BoundParsedStatement, BoundStatement, ExecError,
+    select_seed_and_order, BoundParsedStatement, BoundStatement, ExecError,
     PhysicalParsedStatement, ResultSet, Slot,
 };
 use grax_storage::{Database, StoreGraphStats};
@@ -80,12 +80,6 @@ fn run(db: &Database, src: &str, p: &HashMap<String, Value>) -> Result<ResultSet
         &gov,
         Caps::default(),
     )
-}
-
-fn bind_only(db: &Database, src: &str) -> Result<BoundParsedStatement, BindError> {
-    let parsed = parse_statement(src).expect("must parse");
-    let catalog = db.catalog().unwrap();
-    bind_statement(&parsed, &catalog)
 }
 
 fn rows(items: Vec<Value>) -> HashMap<String, Value> {

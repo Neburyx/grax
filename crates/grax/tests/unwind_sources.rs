@@ -37,6 +37,10 @@ fn with_db(setup: &[&str], test: impl FnOnce(&Database)) {
 fn cell(cell: &ResultCell) -> String {
     match cell {
         ResultCell::Value(value) => text(value),
+        ResultCell::List(items) => {
+            let items: Vec<String> = items.iter().map(cell).collect();
+            format!("[{}]", items.join(","))
+        }
         ResultCell::Node(_) => "node".to_owned(),
         other => format!("{other:?}"),
     }

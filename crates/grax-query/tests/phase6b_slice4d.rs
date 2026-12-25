@@ -100,8 +100,8 @@ fn unwind_prefix(case: &UnwindCase) -> String {
         UnwindScope::AliasChain(_) => {
             "UNWIND $rows AS o WITH o AS q WITH q AS s UNWIND s.items AS r".to_owned()
         }
-        UnwindScope::ComputedAlias => {
-            "UNWIND $rows AS o WITH o + 1 AS q UNWIND q.items AS r".to_owned()
+        UnwindScope::AggregateSource => {
+            "UNWIND $rows AS o WITH o AS q UNWIND collect(q.items) AS r".to_owned()
         }
         UnwindScope::ShadowAttempt => "UNWIND $rows AS o WITH o UNWIND o.items AS o".to_owned(),
     }
@@ -374,7 +374,7 @@ fn normalize_state(db: &Database) -> NormalizedState {
 fn sequence_mode(case: &UnwindCase) -> SequenceMode {
     if matches!(
         case.scope,
-        UnwindScope::ComputedAlias | UnwindScope::ShadowAttempt
+        UnwindScope::AggregateSource | UnwindScope::ShadowAttempt
     ) {
         return SequenceMode::ExpectedBindRejection;
     }
@@ -395,7 +395,7 @@ fn sequence_mode(case: &UnwindCase) -> SequenceMode {
 
 fn expected_bind_rejection(case: &UnwindCase) -> Terminal {
     let code = match case.scope {
-        UnwindScope::ComputedAlias => ErrorCode::UnsupportedStatement,
+        UnwindScope::AggregateSource => ErrorCode::InvalidQuery,
         UnwindScope::ShadowAttempt => ErrorCode::InvalidQuery,
         UnwindScope::Direct | UnwindScope::AliasChain(_) => {
             panic!("not a modeled bind rejection: {case:?}")

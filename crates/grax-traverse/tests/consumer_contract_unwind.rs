@@ -25,9 +25,9 @@ use grax_core::{
 use grax_storage::{Database, QueryReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
-    AppliedSeekFn, ApplySeek, ApplyUnwind, Caps, CollectProfile, EvalCell, ExecCtx, Frame,
+    AppliedSeekFn, ApplySeek, ApplyUnwind, Caps, CollectProfile, EvalCell, ExecCtx, Frame, ItemFn,
     LabelScan, MaterializeResults, OpId, Operator, Project, ProjectFn, SingleRow, Timed,
-    TraverseError, UnwindSource,
+    TraverseError, UnwindExpr, UnwindSource,
 };
 
 #[cfg(feature = "control-test")]
@@ -587,4 +587,24 @@ fn armed_control_trips_once_per_unwind() {
     }
     control_test::on_mutation();
     assert_eq!(calls.get(), 1, "the guard removed the hook");
+}
+
+/// `lower_unwind`'s computed sources: a written list, whose items come one closure call each, and
+/// any other expression.
+#[test]
+fn computed_sources_take_the_consumer_shapes() {
+    let governor = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(2);
+    let ctx = ExecCtx::new(&profile, &governor, Caps::default());
+    let params = HashMap::new();
+    let item: ItemFn<'_> =
+        Box::new(|index, _: &Frame| Ok(EvalCell::Value(Value::Int(index as i64))));
+    let value: ProjectFn<'_> = Box::new(|_: &Frame| Ok(EvalCell::Value(Value::Int(7))));
+    for (source, want) in [
+        (UnwindExpr::List { len: 2, item }, vec![0, 1]),
+        (UnwindExpr::Value(value), vec![7]),
+    ] {
+        let op = ApplyUnwind::computed(OpId(1), None, source, &params, 1);
+        assert_eq!(drive(Box::new(op), &ctx), want);
+    }
 }

@@ -2,10 +2,10 @@
 //! admission contract (ADR-083) and the total, inert `ApplyUnwind` plan shape (ADR-078/082/083),
 //! identified by `cap.a4.unwind.subset` and `cap.a4.plan_shape.unwind_generator`.
 //! Story 1 (parser admission, `phase4_snap.rs`) already proved `UNWIND` parses at both reserved
-//! positions; this file proves the *bound*/*logical*/*physical*/*executed* consequences: the two
-//! admitted source shapes and their provenance-preserving aliases bind into a real
-//! `BoundApplyUnwind`; every other shape returns `BindError::UnsupportedUnwindSource`; a
-//! conflicting output name reuses `VariableAlreadyBound`; and a missing admitted source parameter
+//! positions; this file proves the *bound*/*logical*/*physical*/*executed* consequences:
+//! every source without an aggregate binds into a real
+//! `BoundApplyUnwind`; an aggregate is refused; a
+//! conflicting output name reuses `VariableAlreadyBound`; and a missing source parameter
 //! pre-validates as `ExecError::UnknownParameter` (`cap.a4.unwind.subset` and
 //! `cap.a4.plan_shape.unwind_generator`).
 //!
@@ -789,7 +789,7 @@ fn leading_unwind_combined_with_a_value_anchored_marker_has_no_driving_child() {
 
     let p = params(&[("rows", Value::List(vec![Value::Int(1)]))]);
     let err = run_with_params(db, src, &p).unwrap_err();
-    assert!(matches!(err, ExecError::Unsupported(_)));
+    assert!(matches!(err, ExecError::MissingIndex(_)));
 
     owned.close().unwrap();
 }
@@ -831,7 +831,7 @@ fn post_with_unwind_combined_with_a_value_anchored_marker_has_the_ordinary_unit_
 
     let p = params(&[("rows", Value::List(vec![Value::Int(1)]))]);
     let err = run_with_params(db, src, &p).unwrap_err();
-    assert!(matches!(err, ExecError::Unsupported(_)));
+    assert!(matches!(err, ExecError::MissingIndex(_)));
 
     owned.close().unwrap();
 }

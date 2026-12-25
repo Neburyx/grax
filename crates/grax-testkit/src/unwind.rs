@@ -63,7 +63,7 @@ impl UnwindValueShape {
 pub enum UnwindScope {
     Direct,
     AliasChain(u8),
-    ComputedAlias,
+    AggregateSource,
     ShadowAttempt,
 }
 
@@ -72,7 +72,7 @@ impl UnwindScope {
         Self::Direct,
         Self::AliasChain(1),
         Self::AliasChain(MAX_ALIAS_DEPTH),
-        Self::ComputedAlias,
+        Self::AggregateSource,
         Self::ShadowAttempt,
     ];
 }
@@ -250,7 +250,7 @@ impl UnwindCase {
             + match self.scope {
                 UnwindScope::AliasChain(depth) => u32::from(depth),
                 UnwindScope::Direct => 0,
-                UnwindScope::ComputedAlias | UnwindScope::ShadowAttempt => 1,
+                UnwindScope::AggregateSource | UnwindScope::ShadowAttempt => 1,
             }
     }
 

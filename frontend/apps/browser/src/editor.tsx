@@ -5,13 +5,32 @@ import {
   insertNewline,
   isolateHistory,
 } from '@codemirror/commands';
-import { EditorState, Prec } from '@codemirror/state';
+import { EditorState, Prec, type TransactionSpec } from '@codemirror/state';
 import { drawSelection, EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view';
 import { DEFAULT_DEADLINE_MS } from '@grax/client';
 import { completion, controls, highlight, LIMIT, theme } from '@grax/language';
 import { type RefObject, useEffect, useRef } from 'react';
 import { FULL } from './state/controller.ts';
 import { names } from './state/schema.ts';
+import { Params } from './views/params.tsx';
+import { Save } from './views/save.tsx';
+
+/** What the rest of the page may do to the editor. */
+export interface EditorHandle {
+  /** Puts a statement in the place of the text. */
+  put: (statement: string) => void;
+  /** Writes a text at the cursor, over what is selected. */
+  insert: (text: string) => void;
+}
+
+/** A step of its own: undoing it takes it back whole, and nothing else. */
+export function insertion(state: EditorState, text: string): TransactionSpec {
+  return {
+    ...state.replaceSelection(text),
+    scrollIntoView: true,
+    annotations: isolateHistory.of('full'),
+  };
+}
 
 const keys = keymap.of([
   // A line break and no other change: the library's own command would also indent, and take white
@@ -73,8 +92,8 @@ interface Props {
   /** The time limit of the next run, which a run in read mode has no say in. */
   limitMs: number;
   onLimit: (limitMs: number) => void;
-  /** Holds, while there is an editor, what puts a statement in the place of its text. */
-  puts: RefObject<((statement: string) => void) | null>;
+  /** Holds, while there is an editor, what may be done to it. */
+  handle: RefObject<EditorHandle | null>;
 }
 
 /**
@@ -91,13 +110,14 @@ export function Editor({
   onReadOnly,
   limitMs,
   onLimit,
-  puts,
+  handle,
 }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView>(null);
   const run = () => {
     if (editor.current) onRun(editor.current.state.doc.toString());
   };
+  const text = () => editor.current?.state.doc.toString() ?? '';
   useEffect(() => {
     const element = host.current;
     if (!element) return;
@@ -119,24 +139,30 @@ export function Editor({
     const state = EditorState.create({ extensions: [held(), extensions, send, length] });
     const view = new EditorView({ parent: root, root, state });
     editor.current = view;
-    puts.current = (statement) => {
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: statement },
-        selection: { anchor: statement.length },
-        scrollIntoView: true,
-        // A step of its own: undoing it gives back the text that was there, all of it.
-        annotations: isolateHistory.of('full'),
-      });
-      view.focus();
+    handle.current = {
+      put(statement) {
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: statement },
+          selection: { anchor: statement.length },
+          scrollIntoView: true,
+          // A step of its own: undoing it gives back the text that was there, all of it.
+          annotations: isolateHistory.of('full'),
+        });
+        view.focus();
+      },
+      insert(text) {
+        view.dispatch(insertion(view.state, text));
+        view.focus();
+      },
     };
     onReady(true);
     return () => {
       editor.current = null;
-      puts.current = null;
+      handle.current = null;
       onReady(false);
       view.destroy();
     };
-  }, [onReady, onLong, onRun, puts]);
+  }, [onReady, onLong, onRun, handle]);
   return (
     <>
       <div ref={host} />
@@ -194,6 +220,8 @@ export function Editor({
             <p id="limit-said">For the next run only. Up to 300 s.</p>
           </>
         )}
+        <Params />
+        <Save text={text} />
         <p id="busy" role="status">
           {busy && !stale ? FULL : ''}
         </p>

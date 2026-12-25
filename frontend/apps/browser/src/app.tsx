@@ -1,10 +1,12 @@
 import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Editor } from './editor.tsx';
+import { Editor, type EditorHandle } from './editor.tsx';
 import { PRODUCT } from './name.ts';
-import type { Controller } from './state/controller.ts';
-import { profiles } from './state/profile.ts';
+import { type Controller, press } from './state/controller.ts';
+import { read } from './state/params.ts';
+import { get as schemaNow, subscribe as onSchema } from './state/schema.ts';
 import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
+import { DownloadDialog } from './views/download.tsx';
 import { Drawer } from './views/drawer.tsx';
 import { HistoryPanel } from './views/history-panel.tsx';
 import { SavedPanel } from './views/saved-panel.tsx';
@@ -30,6 +32,24 @@ const PANELS = [
   { title: 'Saved', Panel: SavedPanel, icon: 'M4 2h8v12l-4-3-4 3z' },
 ];
 
+/**
+ * The number of the newest result and its place in the feed. Numbers only rise, and the newest need
+ * not be the first.
+ */
+export function newestOf(entries: readonly { id: number }[]) {
+  const newest = entries.reduce((most, { id }) => Math.max(most, id), 0);
+  return { newest, at: entries.findIndex(({ id }) => id === newest) };
+}
+
+/**
+ * Brings the card at this place in the feed into sight. The first is at the top, with what is said
+ * above it.
+ */
+export function bring(feed: Pick<HTMLElement, 'scrollTop' | 'querySelectorAll'>, at: number) {
+  if (at === 0) feed.scrollTop = 0;
+  else feed.querySelectorAll('article')[at]?.scrollIntoView({ block: 'start' });
+}
+
 /** The page says it is ready while it has an editor. */
 function mark(ready: boolean) {
   if (ready) document.documentElement.dataset.ready = 'true';
@@ -45,36 +65,39 @@ export function App({ controller }: { controller: Controller }) {
     document.getElementById(`rail-${panel}`)?.focus();
     setPanel(undefined);
   };
-  /** A statement that waits for the answer to the question of `PROFILE`. */
-  const [asked, setAsked] = useState<{ statement: string }>();
-  const shown = useSyncExternalStore(controller.subscribe, controller.get);
+  /** A press that waits for the answer to the question of `PROFILE`. */
+  const [asked, setAsked] = useState<ReturnType<typeof press>['asked']>();
+  /** Why the last press sent nothing, where its parameters are the reason. */
+  const [problem, setProblem] = useState('');
+  // The third of each is what a drawing to text reads.
+  const shown = useSyncExternalStore(controller.subscribe, controller.get, controller.get);
+  const schema = useSyncExternalStore(onSchema, schemaNow, schemaNow);
   // Stable: the editor is made again, and its text lost, when this changes.
   const ask = useCallback(
     (statement: string) => {
-      const { full, stale, readOnly } = controller.get();
-      if (full || stale) return;
-      // Read mode can write nothing, so there is nothing to ask about.
-      if (!readOnly && profiles(statement)) setAsked({ statement });
-      else controller.run(statement);
+      const pressed = press(controller, statement, read);
+      setProblem(pressed.problem ?? '');
+      if (pressed.asked) setAsked(pressed.asked);
     },
     [controller],
   );
-  const puts = useRef<(statement: string) => void>(null);
-  const put = useCallback((statement: string) => puts.current?.(statement), []);
+  const handle = useRef<EditorHandle>(null);
+  const put = useCallback((statement: string) => handle.current?.put(statement), []);
+  const insert = useCallback((text: string) => handle.current?.insert(text), []);
   const feed = useRef<HTMLElement>(null);
   /** The newest result that has been brought into sight. */
   const seen = useRef(0);
-  const newest = shown.entries[0]?.id ?? 0;
-  // A new result is at the top, where a reader further down would not know of it. Only a new one:
-  // closing the newest moves nothing.
+  const { newest, at } = newestOf(shown.entries);
+  // A new result may be where a reader further down would not know of it. Only a new one: closing
+  // the newest moves nothing.
   useLayoutEffect(() => {
     if (newest <= seen.current) return;
     seen.current = newest;
-    if (feed.current) feed.current.scrollTop = 0;
-  }, [newest]);
+    if (feed.current) bring(feed.current, at);
+  }, [newest, at]);
   const answer = (statement: string | undefined) => {
     setAsked(undefined);
-    if (statement !== undefined) controller.run(statement);
+    if (statement !== undefined) asked?.run();
   };
   return (
     <div className="shell">
@@ -107,7 +130,7 @@ export function App({ controller }: { controller: Controller }) {
       </nav>
       {open && (
         <Drawer title={open.title} onClose={closeDrawer}>
-          <open.Panel />
+          <open.Panel put={put} insert={insert} />
         </Drawer>
       )}
       <main>
@@ -123,13 +146,16 @@ export function App({ controller }: { controller: Controller }) {
             onReadOnly={controller.setReadOnly}
             limitMs={shown.limitMs}
             onLimit={controller.setLimit}
-            puts={puts}
+            handle={handle}
           />
           <p className="notice" id="long" role="status">
             {long ? 'Highlighting is off above 100,000 characters.' : ''}
           </p>
           <p className="notice" role="status">
-            {shown.refused}
+            {problem || shown.refused}
+          </p>
+          <p className="notice" role="status">
+            {schema.state === 'failed' ? 'The schema could not be loaded. Completion is off.' : ''}
           </p>
         </section>
         <section ref={feed} className="feed" aria-label="Results">
@@ -169,10 +195,13 @@ export function App({ controller }: { controller: Controller }) {
               onStop={controller.stop}
               onClose={controller.close}
               onPut={put}
+              controller={controller}
             />
           ))}
         </section>
       </main>
+      {/* Outside the cards: a dialog opened from one stays when that result is let go. */}
+      <DownloadDialog />
       <ConfirmProfile asked={asked} answer={answer} />
     </div>
   );

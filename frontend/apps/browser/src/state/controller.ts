@@ -3,6 +3,8 @@ import { type createClient, DEFAULT_DEADLINE_MS, RunRefused, type RunResult } fr
 import { type Cell, type Plan, WireError } from '@grax/wire';
 import type { Table } from '../format/json.ts';
 import { VERSIONS, type Words, words } from '../format/words.ts';
+import type { Read } from './params.ts';
+import { profiles } from './profile.ts';
 
 /** The most results the page keeps. */
 export const KEPT = 10;
@@ -188,8 +190,11 @@ export function createController(
       };
     },
     get: () => shown,
-    /** Sends the statement, once, as it is. Not while every place is taken, nor once stale. */
-    run(statement: string) {
+    /**
+     * Sends the statement, once, as it is, with its parameters. Not while every place is taken, nor
+     * once stale.
+     */
+    run(statement: string, params?: Map<string, Cell>) {
       if (shown.stale || places >= PLACES) return;
       let made: ReturnType<typeof start>;
       const id = ids + 1;
@@ -197,11 +202,13 @@ export function createController(
       const raised = shown.limitMs !== DEFAULT_DEADLINE_MS && { deadlineMs: shown.limitMs };
       const mode = shown.readOnly ? 'read' : 'auto';
       try {
-        made = start({ statement, mode, ...raised }, sinkOf(id));
+        made = start({ statement, mode, ...(params && { params }), ...raised }, sinkOf(id));
       } catch (error) {
         if (error instanceof RunRefused) publish({ refused: FULL });
         else if (error instanceof WireError) {
-          publish({ refused: 'Not sent: the statement is too large or cannot be sent.' });
+          const refused =
+            'Not sent: the statement or its parameters are too large or cannot be sent.';
+          publish({ refused });
         } else throw error;
         return;
       }
@@ -251,6 +258,10 @@ export function createController(
       // A read takes no limit of the user's: what was chosen is not kept for later.
       publish({ readOnly, ...(readOnly && { limitMs: DEFAULT_DEADLINE_MS }) });
     },
+    /** The server has been found to speak another wire version, by another than a run. */
+    outdate() {
+      publish({ stale: true });
+    },
     setLimit(limitMs: number) {
       publish({ limitMs });
     },
@@ -275,3 +286,23 @@ export function createController(
 }
 
 export type Controller = ReturnType<typeof createController>;
+
+/**
+ * A press of Run. The parameters are read here, once, and are what is sent, also where `PROFILE` is
+ * first asked about: then `asked.run` sends.
+ */
+export function press(
+  controller: Pick<Controller, 'get' | 'run'>,
+  statement: string,
+  read: () => Read,
+): { problem?: string; asked?: { statement: string; run: () => void } } {
+  const { full, stale, readOnly } = controller.get();
+  if (full || stale) return {};
+  const taken = read();
+  if (taken.problem !== undefined) return { problem: taken.problem };
+  const run = () => controller.run(statement, taken.params);
+  // Read mode can write nothing, so there is nothing to ask about.
+  if (!readOnly && profiles(statement)) return { asked: { statement, run } };
+  run();
+  return {};
+}

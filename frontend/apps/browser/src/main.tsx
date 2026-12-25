@@ -6,6 +6,7 @@ import { Boundary } from './boundary.tsx';
 import { PRODUCT } from './name.ts';
 import { createController } from './state/controller.ts';
 import { watch } from './state/history.ts';
+import { watch as readSchema } from './state/schema.ts';
 import { restore } from './state/theme.ts';
 import './styles/tokens.css';
 import './styles/app.css';
@@ -28,6 +29,7 @@ const controller = createController(
 );
 // Before any run: what has left the page is not listed.
 watch(controller);
+readSchema(controller);
 // Strict mode mounts everything twice under the development server: what is not cleaned up shows.
 if (root) {
   createRoot(root).render(

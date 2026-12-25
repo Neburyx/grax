@@ -7,107 +7,13 @@ import { join } from 'node:path';
 import { type Cell, decodeHealth, encodeQueryHandle, encodeRequest } from '@grax/wire';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { APP, OUTPUT } from '../scripts/outputs.ts';
+import { relay, test } from './app-page.ts';
 import { closing } from './closing.ts';
 import { editor, lines, paste, readable, token } from './editor-page.ts';
 import { holding } from './holding.ts';
 import { OCCUPANTS, occupy } from './occupy.ts';
 import { withServer } from './served.ts';
 import { staticServer } from './static-server.ts';
-
-/**
- * Stands before the database server. It passes every answer on, unless told to hold them until
- * `release`, or to break one off after the server has given it whole.
- */
-async function relay(database: string) {
-  /** `hold-until-cancel` holds as `hold` does, until the page asks for a cancel. */
-  let how: 'pass' | 'hold' | 'hold-until-cancel' | 'break' = 'pass';
-  const held: { pass: () => void; cut: () => void }[] = [];
-  /** A text of every answer from now on, or of one path's, and what stands in its place. */
-  let altered: { texts: [string, string]; path: string | undefined } | undefined;
-  const server = createServer(async (incoming, answer) => {
-    const parts: Buffer[] = [];
-    for await (const part of incoming) parts.push(part as Buffer);
-    if (how === 'hold-until-cancel' && incoming.url === '/query/cancel') {
-      // At once, and here: the page gives the answer only so long after it has asked.
-      how = 'pass';
-      for (const { pass } of held.splice(0)) pass();
-    }
-    const from = await fetch(`${database}${incoming.url}`, {
-      method: incoming.method ?? 'GET',
-      headers: { 'content-type': incoming.headers['content-type'] ?? 'application/json' },
-      ...(incoming.method === 'POST' && { body: Buffer.concat(parts) }),
-    });
-    const given = Buffer.from(await from.arrayBuffer());
-    const changed =
-      altered && (altered.path ?? incoming.url) === incoming.url ? altered : undefined;
-    const body = changed ? Buffer.from(given.toString().replace(...changed.texts)) : given;
-    const headers = { 'content-type': from.headers.get('content-type') ?? '' };
-    // Begun, so that the browser does not send it again by itself, and never finished.
-    const cut = () => {
-      answer.writeHead(from.status, headers).write(body.subarray(0, 1), () => answer.destroy());
-    };
-    const pass = () => answer.writeHead(from.status, headers).end(body);
-    if (how === 'break') cut();
-    else if (how === 'pass') pass();
-    else held.push({ pass, cut });
-  });
-  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
-  return {
-    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    set: (next: typeof how) => {
-      how = next;
-    },
-    alter: (from: string, to: string, path?: string) => {
-      altered = { texts: [from, to], path };
-    },
-    held: () => held.length,
-    release: () => {
-      for (const { pass } of held.splice(0)) pass();
-    },
-    /** Breaks off what is held. */
-    cut: () => {
-      for (const { cut } of held.splice(0)) cut();
-    },
-    close: () => {
-      server.closeAllConnections();
-      server.close();
-    },
-  };
-}
-
-interface Console {
-  between: Awaited<ReturnType<typeof relay>>;
-  /** The bodies of the statements the page has sent. */
-  sent: { statement: string; mode: string; requested_deadline: unknown }[];
-  /** And those of its requests to cancel one. */
-  cancels: unknown[];
-}
-
-/** Every case ends with no policy violation and no error of the page's own. */
-const test = withServer.extend<{ app: Console }>({
-  app: async ({ page, database }, use) => {
-    const between = await relay(database);
-    const server = await staticServer(APP, between.origin);
-    const sent: Console['sent'] = [];
-    const cancels: unknown[] = [];
-    const errors: string[] = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    page.context().on('request', (request) => {
-      const { pathname } = new URL(request.url());
-      if (pathname === '/query') sent.push(request.postDataJSON());
-      if (pathname === '/query/cancel') cancels.push(request.postDataJSON());
-    });
-    try {
-      await page.goto(server.origin);
-      await expect(page.locator('html[data-ready]')).toHaveCount(1);
-      await use({ between, sent, cancels });
-      expect([server.violations, errors]).toEqual([[], []]);
-    } finally {
-      between.close();
-      await server.close();
-    }
-  },
-});
 
 /** Asks the database itself, past the page. */
 async function ask(database: string, statement: string, params?: Map<string, Cell>) {
@@ -249,10 +155,34 @@ async function picture(page: Page, name: string, texts: [string, string][]) {
   }
 }
 
+test('the relay holds, breaks and alters statements, and not the read of the schema', async ({
+  database,
+}) => {
+  const between = await relay(database);
+  try {
+    const read = async () => {
+      const signal = AbortSignal.timeout(10_000);
+      return (await fetch(`${between.origin}/schema`, { signal })).text();
+    };
+    const given = await read();
+    expect(given).toContain('"labels"');
+    between.alter('"labels"', '"altered"');
+    for (const how of ['hold', 'hold-until-cancel', 'break'] as const) {
+      between.set(how);
+      expect(await read()).toBe(given);
+    }
+    expect(between.held()).toBe(0);
+    between.alter('"labels"', '"altered"', '/schema');
+    expect(await read()).toContain('"altered"');
+  } finally {
+    between.close();
+  }
+});
+
 test('a statement is sent as it is, outside read mode, and a write is saved', async ({
   page,
   database,
-  app: { sent },
+  app: { sent, bodies },
 }) => {
   const name = label();
   await write(page, `  CREATE (:${name})\r\n `);
@@ -266,6 +196,7 @@ test('a statement is sent as it is, outside read mode, and a write is saved', as
     },
   ]);
   expect(await stored(database, name)).toBe(1);
+  expect(bodies.map((body) => JSON.parse(body))).toEqual(sent);
 });
 
 test('a statement the server refuses is said with its message, and markup stays text', async ({

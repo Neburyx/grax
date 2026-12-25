@@ -1,7 +1,38 @@
+import { history, undo } from '@codemirror/commands';
+import { EditorSelection, EditorState } from '@codemirror/state';
 import { type createClient, RunRefused, type RunResult } from '@grax/client';
-import { WireError } from '@grax/wire';
-import { describe, expect, it } from 'vitest';
-import { CAP, createController, KEPT } from '../src/state/controller.ts';
+import { type Cell, WireError } from '@grax/wire';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+import { App, bring, newestOf } from '../src/app.tsx';
+import { Editor, insertion } from '../src/editor.tsx';
+import { CAP, createController, type Entry, KEPT, press } from '../src/state/controller.ts';
+import type { Read } from '../src/state/params.ts';
+import type { Read as SchemaRead } from '../src/state/schema.ts';
+import { Card } from '../src/views/card.tsx';
+
+const held = vi.hoisted(() => ({ schema: { state: 'unread' } as { state: string } }));
+vi.mock('../src/state/schema.ts', async (original) => ({
+  ...(await original<object>()),
+  get: () => held.schema,
+}));
+// The browser's own theme is not there to be asked.
+vi.mock('../src/views/theme-button.tsx', () => ({ ThemeButton: () => null }));
+
+// Each stands for itself where its place is, and says what it was given.
+vi.mock('../src/views/params.tsx', () => ({ Params: () => '[params]' }));
+vi.mock('../src/views/save.tsx', () => ({
+  Save: ({ text }: { text: () => string }) => `[save ${JSON.stringify(text())}]`,
+}));
+vi.mock('../src/views/download.tsx', () => ({
+  Download: ({ entry }: { entry: { id: number } }) => `[download ${entry.id}]`,
+  DownloadDialog: () => '[dialog]',
+}));
+vi.mock('../src/views/card-pin.tsx', () => ({
+  CardPin: ({ entry, controller }: { entry: { id: number }; controller: object }) =>
+    `[pin ${entry.id} ${typeof controller}]`,
+}));
 
 type Start = ReturnType<typeof createClient>['start'];
 
@@ -184,7 +215,10 @@ describe('the controller', () => {
 
   it.each([
     [new RunRefused(), /Three runs still take up the places/],
-    [new WireError('invalid-member'), /^Not sent: /],
+    [
+      new WireError('invalid-member'),
+      /^Not sent: the statement or its parameters are too large or cannot be sent\.$/,
+    ],
   ])('says why %s made no result, until a press that does', (error, words) => {
     const { controller, refuse } = fake();
     refuse(error);
@@ -662,5 +696,162 @@ describe('a raised time limit', () => {
       { statement: 'a', mode: 'read' },
       { statement: 'b', mode: 'auto' },
     ]);
+  });
+});
+
+describe('the parameters of a press', () => {
+  const int = (value: number): Cell => ({ type: 'int', value });
+  const given = () => new Map([['a', int(1)]]);
+
+  it('are sent with the statement, and none where there are none', () => {
+    const { controller, sent } = fake();
+    const params = given();
+    controller.run('a', params);
+    controller.run('b');
+    expect(sent[0]).toEqual({ statement: 'a', mode: 'auto', params });
+    expect(sent[1]).not.toHaveProperty('params');
+  });
+
+  it('are read at the press, once, and are what a later answer sends', () => {
+    const { controller, sent } = fake();
+    let held = given();
+    const read = vi.fn((): Read => ({ params: held }));
+    const { asked } = press(controller, 'PROFILE RETURN $a', read);
+    expect([asked?.statement, sent]).toEqual(['PROFILE RETURN $a', []]);
+    // Edited while the question is open.
+    held = new Map([['a', int(2)]]);
+    asked?.run();
+    expect(sent).toEqual([{ statement: 'PROFILE RETURN $a', mode: 'auto', params: given() }]);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['RETURN $a', 'PROFILE RETURN $a'])(
+    'that are at fault send and ask nothing: %s',
+    (at) => {
+      const { controller, sent } = fake();
+      expect(press(controller, at, () => ({ problem: 'Row 1.' }))).toEqual({ problem: 'Row 1.' });
+      expect(sent).toEqual([]);
+    },
+  );
+
+  it('are sent at once where nothing is asked', () => {
+    const { controller, sent } = fake();
+    expect(press(controller, 'a', () => ({ params: given() }))).toEqual({});
+    controller.setReadOnly(true);
+    expect(press(controller, 'PROFILE a', () => ({}))).toEqual({});
+    expect(sent.map(({ statement, params }) => [statement, params])).toEqual([
+      ['a', given()],
+      ['PROFILE a', undefined],
+    ]);
+  });
+});
+
+describe('a server found to speak another version', () => {
+  it('is said, and nothing more is sent or read for sending', () => {
+    const { controller, sent } = fake();
+    let published = 0;
+    controller.subscribe(() => published++);
+    controller.outdate();
+    expect([controller.get().stale, published]).toEqual([true, 1]);
+    const read = vi.fn(() => ({}));
+    expect(press(controller, 'a', read)).toEqual({});
+    controller.run('a');
+    expect([sent.length, read.mock.calls.length]).toEqual([0, 0]);
+  });
+});
+
+describe('the places left for later controls', () => {
+  const nothing = () => {};
+
+  it('are in the actions of the editor, for the parameters and for saving', () => {
+    const drawn = renderToStaticMarkup(
+      createElement(Editor, {
+        onReady: nothing,
+        onLong: nothing,
+        onRun: nothing,
+        busy: false,
+        stale: false,
+        readOnly: false,
+        onReadOnly: nothing,
+        limitMs: 20_000,
+        onLimit: nothing,
+        handle: { current: null },
+      }),
+    );
+    expect(drawn).toContain('[params][save &quot;&quot;]<p id="busy"');
+  });
+
+  it('are on an ended card, before the offer of Read-only, and not on a running one', () => {
+    const { controller } = fake();
+    const card = (entry: Entry) =>
+      renderToStaticMarkup(
+        createElement(Card, {
+          entry,
+          offers: true,
+          onReadOnly: nothing,
+          onStop: nothing,
+          onClose: nothing,
+          onPut: nothing,
+          controller,
+        }),
+      );
+    const running = { id: 7, statement: 'a' };
+    const end = { mark: 'Saved' as const, said: [], suggest: true as const };
+    expect(card({ ...running, end })).toMatch(
+      /\[download 7\]\[pin 7 object\]<button[^>]*>Turn on Read-only</,
+    );
+    expect(card(running)).not.toMatch(/download|pin 7/);
+  });
+
+  it('writes an inserted text at the cursor, as a step of its own', () => {
+    let state = EditorState.create({
+      doc: 'MATCH (n) RETURN n',
+      selection: EditorSelection.cursor(8),
+      extensions: [history()],
+    });
+    const dispatch = (next: { state: EditorState }) => {
+      state = next.state;
+    };
+    // Typed just before, so that the two would else be undone as one.
+    dispatch(state.update(state.replaceSelection(':'), { userEvent: 'input.type' }));
+    dispatch(state.update(insertion(state, 'Person')));
+    expect(state.doc.toString()).toBe('MATCH (n:Person) RETURN n');
+    expect(state.selection.main.head).toBe(15);
+    undo({ state, dispatch });
+    expect(state.doc.toString()).toBe('MATCH (n:) RETURN n');
+  });
+});
+
+describe('the page around its cards', () => {
+  const page = (state: SchemaRead['state']) => {
+    held.schema = { state };
+    return renderToStaticMarkup(createElement(App, { controller: fake().controller }));
+  };
+  const FAILED = 'The schema could not be loaded. Completion is off.';
+
+  it('says under the editor that the schema could not be loaded, and only then', () => {
+    expect(page('failed')).toContain(`<p class="notice" role="status">${FAILED}</p></section>`);
+    expect(page('unread')).not.toContain(FAILED);
+    expect(page('read')).not.toContain(FAILED);
+  });
+
+  it('has the place of the download dialog outside the feed', () => {
+    expect(page('unread')).toContain('</main>[dialog]<dialog');
+  });
+
+  it('takes the highest number for the newest, wherever in the feed it is', () => {
+    expect(newestOf([{ id: 3 }, { id: 10 }, { id: 9 }])).toEqual({ newest: 10, at: 1 });
+    expect(newestOf([])).toEqual({ newest: 0, at: -1 });
+  });
+
+  it('brings the newest card into sight, wherever in the feed it is', () => {
+    const shown: number[] = [];
+    const cards = [0, 1, 2].map((at) => ({ scrollIntoView: () => shown.push(at) }));
+    const feed = { scrollTop: 40, querySelectorAll: () => cards };
+    bring(feed as unknown as HTMLElement, 2);
+    expect([shown, feed.scrollTop]).toEqual([[2], 40]);
+    // The first: the top of the feed, with what is said above it.
+    bring(feed as unknown as HTMLElement, 0);
+    expect([shown, feed.scrollTop]).toEqual([[2], 0]);
   });
 });

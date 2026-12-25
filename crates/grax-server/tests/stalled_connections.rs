@@ -6,7 +6,7 @@
 #[path = "support/stalled_clients.rs"]
 mod clients;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -320,6 +320,48 @@ async fn a_shutdown_lets_a_grpc_reader_finish() {
 #[tokio::test]
 async fn a_shutdown_completes_with_a_silent_grpc_connection() {
     assert_shutdown_completes(Transport::Grpc, |address| {
+        let mut client = send_grpc_preface(address);
+        // The server's settings: the connection is being served.
+        client.read_exact(&mut [0; 9]).expect("the settings");
+        client
+    })
+    .await;
+}
+
+/// Answered after the connections opened before it have been accepted.
+fn another_is_answered(address: SocketAddr) {
+    let mut other = connect(address);
+    let request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    other.write_all(request.as_bytes()).expect("a request");
+    assert!(read_to_close(&mut other, None).starts_with(b"HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn a_shutdown_completes_with_a_silent_http_connection() {
+    assert_shutdown_completes(Transport::Http, |address| {
+        let client = connect(address);
+        another_is_answered(address);
+        client
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_shutdown_completes_with_part_of_an_http_request_head() {
+    assert_shutdown_completes(Transport::Http, |address| {
+        let mut client = connect(address);
+        client
+            .write_all(b"POST /query HTTP/1.1\r\nHost: localhost\r\n")
+            .expect("part of a head");
+        another_is_answered(address);
+        client
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_shutdown_completes_with_a_silent_http2_connection_on_the_http_port() {
+    assert_shutdown_completes(Transport::Http, |address| {
         let mut client = send_grpc_preface(address);
         // The server's settings: the connection is being served.
         client.read_exact(&mut [0; 9]).expect("the settings");

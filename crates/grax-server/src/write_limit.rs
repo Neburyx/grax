@@ -10,19 +10,24 @@
 //!
 //! A stopping listener waits for its connections, so from then on a blocked write gets no longer than
 //! lets its shutdown see the connection end. An HTTP/2 connection also stays open until its client
-//! answers, and keeps a call whose client makes no room for it: where calls are counted, as on the
-//! gRPC listener, one with no call that the server is still working on, on which nothing moves, is
-//! failed.
+//! answers, and keeps a call whose client makes no room for it; an HTTP/1 connection with part of a
+//! request, or none, stays open too. Both listeners count calls, and fail a connection with no call
+//! that the server is still working on, on which nothing moves.
 
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::extract::Request;
+use axum::middleware::Next;
+use axum::response::Response;
+use axum::serve::IncomingStream;
 use bytes::Bytes;
 use http_body::{Frame, SizeHint};
 use socket2::SockRef;
@@ -49,6 +54,8 @@ struct Connection {
     /// Calls the server is working on, rather than waiting for the client to take.
     serving: AtomicUsize,
     last_served: Mutex<Option<Instant>>,
+    /// Set once the connection has seen its listener stopping: only then does it look at its calls.
+    stopping: AtomicBool,
     /// The task driving the connection.
     task: Mutex<Option<Waker>>,
 }
@@ -108,7 +115,10 @@ impl CallTurn {
             return;
         }
         *lock(&connection.last_served) = Some(Instant::now());
-        if connection.serving.fetch_sub(1, Ordering::SeqCst) == 1 {
+        // The count first: a connection that sees the stop only after this still reads it.
+        if connection.serving.fetch_sub(1, Ordering::SeqCst) == 1
+            && connection.stopping.load(Ordering::SeqCst)
+        {
             self.connection.wake();
         }
     }
@@ -131,13 +141,13 @@ impl Drop for Call {
 
 /// A response body that keeps its call counted for as long as it lives, and says whose turn it is:
 /// the server's while the body is working on a frame, the client's once one is there to be taken.
-pub(crate) struct InCall {
-    body: tonic::body::Body,
+pub(crate) struct InCall<B = tonic::body::Body> {
+    body: B,
     call: Option<Call>,
 }
 
-impl InCall {
-    pub(crate) fn new(body: tonic::body::Body, call: Option<Call>) -> Self {
+impl<B> InCall<B> {
+    pub(crate) fn new(body: B, call: Option<Call>) -> Self {
         // The response is now the client's to take: the body is polled once it makes room.
         if let Some(call) = &call {
             call.turn().set_serving(false);
@@ -152,9 +162,9 @@ impl InCall {
     }
 }
 
-impl http_body::Body for InCall {
+impl<B: http_body::Body<Data = Bytes> + Unpin> http_body::Body for InCall<B> {
     type Data = Bytes;
-    type Error = tonic::Status;
+    type Error = B::Error;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -176,6 +186,17 @@ impl http_body::Body for InCall {
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
     }
+}
+
+/// Counts a request as a call on its connection from its head until the response has been sent or
+/// dropped, the arrival of its body included.
+pub(crate) async fn count_call(request: Request, next: Next) -> Response {
+    let call = request
+        .extensions()
+        .get::<ConnectInfo<ConnectionHandle>>()
+        .map(|info| info.0.call());
+    let response = next.run(request).await;
+    response.map(|body| axum::body::Body::new(InCall::new(body, call)))
 }
 
 /// Resolves once the listener has been told to stop.
@@ -203,12 +224,19 @@ impl axum::serve::Listener for WriteLimitedListener {
         // axum's own accept, which waits out the errors that pass.
         let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
         let stream = WriteLimited::new(stream, self.limit)
-            .closing_on(stop(&self.listeners), self.stopping_limit);
+            .closing_on(stop(&self.listeners), self.stopping_limit)
+            .counting_calls();
         (stream, addr)
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
         self.listener.local_addr()
+    }
+}
+
+impl Connected<IncomingStream<'_, WriteLimitedListener>> for ConnectionHandle {
+    fn connect_info(stream: IncomingStream<'_, WriteLimitedListener>) -> Self {
+        stream.io().connection.clone()
     }
 }
 
@@ -286,6 +314,7 @@ impl WriteLimited {
             .is_some_and(|stop| stop.as_mut().poll(cx).is_ready());
         if stopped {
             self.stop = None;
+            self.connection.0.stopping.store(true, Ordering::SeqCst);
             let now = Instant::now();
             self.stopped_at = Some(now);
             self.last_moved = now;

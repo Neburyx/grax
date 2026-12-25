@@ -301,17 +301,13 @@ item   := expr [AS ident]        order := expr [ASC | DESC]
 
 - At least one item is required. `SKIP` and `LIMIT` take any expression syntactically (for example a
   parameter); binding rejects a variable or an aggregate call in them. [oC]
+- In `WITH` the `WHERE` comes last, after `ORDER BY`, `SKIP`, `LIMIT`. [oC]
 - `ORDER BY` reads the names its clause introduces. A sort key written exactly as an item sorts by that item's value,
   also where a computed alias reuses a name in it (`a.k AS a ... ORDER BY a.k`). Where a variable is renamed onto a
   name (`b AS a ... ORDER BY a.k`), a key reads the new variable; if the projection aggregates, only when it projects
   all the key's names. After an aggregate, any other key may read only the names the clause projects, and may not
   take a property, label or function result from a computed alias that reuses a variable's name. [Grax decision]
 - Order direction defaults to ascending. [oC]
-- `ORDER BY` reads the names its clause introduces. In a projection that aggregates, a sort key
-  written exactly as an item sorts by that item's value, also where an alias reuses a name in it
-  (`a.k AS a ... ORDER BY a.k`), and any other key may read only the names the clause projects.
-  Where a variable is renamed onto a name (`b AS a ... ORDER BY a.k`), a key reads the new variable
-  if the clause projects all its names. [Grax decision, not openCypher's]
 - `RETURN *`, `WITH *` and the spellings `ASCENDING`/`DESCENDING` of openCypher are not accepted.
   [Grax decision (§9.11)]
 

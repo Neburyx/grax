@@ -9698,6 +9698,82 @@ async fn write_coalescing_a_member_cancelled_after_dequeue_but_before_its_own_tu
     );
 }
 
+/// `GET /ready` does not wait for a poll: with the engine poll hung it answers at once, and says
+/// that the server is not ready once the last reading is too old.
+// Each request runs on its own thread, so a handler that blocked would leave this one to see it.
+#[tokio::test(flavor = "current_thread")]
+async fn readiness_answers_while_the_store_poll_hangs() {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut polls = 0;
+    crate::readiness::plant_poll_hook(
+        move || {
+            polls += 1;
+            if polls > 1 {
+                // Ends when the sender goes.
+                let _ = held.recv();
+            }
+        },
+        Duration::from_secs(10),
+    );
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("ready-hung-poll").expect("reserve"),
+    );
+    let db = Database::create(authority.path().expect("path")).expect("create");
+    let service = ExecutionService::start(db, ServerConfig::default()).expect("start service");
+    let app = crate::http::router(service.clone(), 1_000_000);
+    let ready = || async {
+        let request = HttpRequest::builder()
+            .header("host", "localhost")
+            .uri("/ready")
+            .body(Body::empty())
+            .expect("build request");
+        let (answer, answered) = std::sync::mpsc::channel();
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let _ = answer.send(runtime.block_on(async {
+                let response = tower::ServiceExt::oneshot(app, request)
+                    .await
+                    .expect("router responds");
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                (status, bytes)
+            }));
+        });
+        let (status, bytes) = answered
+            .recv_timeout(Duration::from_secs(1))
+            .expect("answers without the poll");
+        (
+            status,
+            grax_wire::decode_readiness_response(&bytes).expect("decode readiness"),
+        )
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The first poll ends and the store is known.
+    while ready().await.0 != StatusCode::OK {
+        assert!(Instant::now() < deadline, "{:?}", service.readiness());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    loop {
+        let (status, document) = ready().await;
+        if document
+            .reasons
+            .contains(&grax_wire::WireReadinessReason::StorageUnknown)
+        {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{document:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(release);
+}
+
 // ---- A queued change past its deadline gives the deadline on both transports -----------------------
 
 #[tokio::test]
@@ -9820,4 +9896,198 @@ async fn a_queued_index_change_or_profile_past_its_deadline_is_a_deadline_on_bot
     drop(adapter);
     drop(app);
     drop(svc);
+}
+
+/// A service with one execution slot, held by a first read, so that every further read waits.
+struct WaitingReadParameters {
+    svc: Arc<ExecutionService>,
+    occupier: crate::ServerReadHandle,
+    latch: Arc<CapLatch>,
+    baseline: usize,
+    _open: OpenCapLatchOnDrop,
+    _db: TemporaryDatabase<Database>,
+    _path: TempPath,
+}
+
+const WAITING_PARAMETER_ITEMS: usize = 10_000;
+
+impl WaitingReadParameters {
+    async fn start(tag: &str) -> Self {
+        let path = tmp_path(tag);
+        let guard = TempPath(path.clone());
+        let db = quiesced_db(&path);
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+        let latch = Arc::new(CapLatch::new(arrived_tx));
+        let open = OpenCapLatchOnDrop(Arc::clone(&latch));
+        let mut hook = TestHook::default();
+        hook.latch = Some(Arc::clone(&latch));
+        let config = ServerConfig {
+            max_read_concurrency: 1,
+            ..ServerConfig::default()
+        };
+        let svc = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            config,
+            hook,
+            WriterHook::default(),
+        )
+        .expect("start hooked service");
+        let baseline = svc.governor().in_use_by(MemoryOwner::Query);
+        let occupier = svc
+            .execute_read("RETURN 1 AS n".to_owned(), no_params())
+            .await
+            .expect("the first read starts");
+        arrived_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the first read holds the only slot");
+        Self {
+            svc,
+            occupier,
+            latch,
+            baseline,
+            _open: open,
+            _db: db,
+            _path: guard,
+        }
+    }
+
+    fn query_bytes(&self) -> usize {
+        self.svc.governor().in_use_by(MemoryOwner::Query)
+    }
+
+    /// Leaves room under the ceiling for a read's other charges, not for its parameters.
+    fn fill_ceiling(&self) -> impl Drop {
+        let governor = self.svc.governor();
+        governor
+            .try_reserve(
+                MemoryOwner::WriteOverlay,
+                governor.cap() - governor.in_use() - 64 * 1024,
+            )
+            .expect("hold most of the ceiling")
+    }
+
+    async fn finish(mut self) {
+        while self
+            .occupier
+            .next_batch()
+            .await
+            .expect("first read")
+            .is_some()
+        {}
+        assert_eq!(self.query_bytes(), self.baseline);
+    }
+}
+
+const WAITING_STATEMENTS: [&str; 2] = ["RETURN $v AS n", "EXPLAIN RETURN $v AS n"];
+
+fn waiting_params() -> BTreeMap<String, WireCell> {
+    let list = vec![WireCell::Int(1); WAITING_PARAMETER_ITEMS];
+    BTreeMap::from([("v".to_owned(), WireCell::List(list))])
+}
+
+#[tokio::test]
+async fn http_parameters_of_a_waiting_read_are_charged() {
+    let reads = WaitingReadParameters::start("http-waiting-parameters").await;
+    let app = router(Arc::clone(&reads.svc), 1 << 20);
+    for statement in WAITING_STATEMENTS {
+        let request = || wire_request(statement, waiting_params(), WireExecutionMode::Read);
+        let (first, second) = (request(), request());
+        let before = reads.query_bytes();
+        let mut waiting = Box::pin(post_query(app.clone(), &first));
+        assert!(poll_once(&mut waiting).is_pending());
+        assert_eq!(reads.svc.read_queue_depth(), 1, "{statement}");
+        let charged = reads.query_bytes() - before;
+        assert!(
+            charged >= WAITING_PARAMETER_ITEMS * size_of::<Value>(),
+            "{statement}: {charged}"
+        );
+
+        let held = reads.fill_ceiling();
+        let mut refused = Box::pin(post_query(app.clone(), &second));
+        let Poll::Ready((status, body)) = poll_once(&mut refused) else {
+            panic!("{statement}: a read whose parameters do not fit must not wait");
+        };
+        assert_eq!(status, http_status_for(ErrorCode::ResourceLimit));
+        let body = String::from_utf8(body).expect("utf-8 body");
+        assert!(body.contains("RESOURCE_LIMIT"), "{statement}: {body}");
+        drop(held);
+
+        drop(waiting);
+        assert_eq!(reads.query_bytes(), before, "{statement}: abandoned");
+    }
+
+    // One that waits, then runs.
+    let request = wire_request("RETURN 2 AS n", waiting_params(), WireExecutionMode::Read);
+    let mut waiting = Box::pin(post_query(app.clone(), &request));
+    assert!(poll_once(&mut waiting).is_pending());
+    reads.latch.open();
+    let (status, _) = waiting.await;
+    assert_eq!(status, StatusCode::OK);
+    // It keeps the database open.
+    drop(app);
+    reads.finish().await;
+}
+
+#[tokio::test]
+async fn grpc_parameters_of_a_waiting_read_are_charged() {
+    let reads = WaitingReadParameters::start("grpc-waiting-parameters").await;
+    let adapter = grpc_adapter(&reads.svc);
+    let request = |statement: &str| {
+        let mut request = grpc_run(statement, proto::ExecutionMode::Read);
+        let list = proto::ListValue {
+            values: vec![
+                proto::Value {
+                    kind: Some(proto::value::Kind::IntValue(1)),
+                };
+                WAITING_PARAMETER_ITEMS
+            ],
+        };
+        request.get_mut().parameters = vec![proto::Parameter {
+            name: "v".to_owned(),
+            value: Some(proto::Value {
+                kind: Some(proto::value::Kind::ListValue(list)),
+            }),
+        }];
+        request
+    };
+    for statement in WAITING_STATEMENTS {
+        let before = reads.query_bytes();
+        let mut waiting = run_stream(&adapter, request(statement))
+            .await
+            .expect("stream");
+        assert!(poll_next_once(&mut waiting).is_pending());
+        assert_eq!(reads.svc.read_queue_depth(), 1, "{statement}");
+        let charged = reads.query_bytes() - before;
+        assert!(
+            charged >= WAITING_PARAMETER_ITEMS * size_of::<Value>(),
+            "{statement}: {charged}"
+        );
+
+        let held = reads.fill_ceiling();
+        let mut refused = run_stream(&adapter, request(statement))
+            .await
+            .expect("stream");
+        let Poll::Ready(Some(Err(status))) = poll_next_once(&mut refused) else {
+            panic!("{statement}: a read whose parameters do not fit must not wait");
+        };
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{statement}");
+        drop(held);
+
+        drop(waiting);
+        assert_eq!(reads.query_bytes(), before, "{statement}: abandoned");
+    }
+
+    // One that waits, then runs.
+    let mut waiting = run_stream(&adapter, request("RETURN 2 AS n"))
+        .await
+        .expect("stream");
+    assert!(poll_next_once(&mut waiting).is_pending());
+    reads.latch.open();
+    while let Some(item) = waiting.next().await {
+        item.expect("the waiting read runs");
+    }
+    // Both keep the database open.
+    drop(waiting);
+    drop(adapter);
+    reads.finish().await;
 }

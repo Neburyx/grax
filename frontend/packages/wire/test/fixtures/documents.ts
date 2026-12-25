@@ -10,6 +10,7 @@ import {
   decodeIndexJob,
   decodeIndexList,
   decodeQueryHandle,
+  decodeReadiness,
   decodeRequest,
   decodeRequestedDeadline,
   decodeSchema,
@@ -85,6 +86,14 @@ const errors = Object.fromEntries(
   }),
 );
 
+const deadlineWithPlan = {
+  'error.deadline_exceeded_with_partial_plan': {
+    code: 'DEADLINE_EXCEEDED',
+    message: 'The operation deadline expired before commit.',
+    partialPlan: { segments: [{ id: 0n, name: 'Unit', args: [], children: [], profile: null }] },
+  },
+};
+
 const unsupported = (name: string) => ({
   [`control.unsupported_version_${name}`]: 'version-mismatch' as const,
 });
@@ -125,7 +134,11 @@ const REQUESTS = {
 /** The decoders of whole documents other than results, with the cases each owns. */
 export const DOCUMENT_DECODERS = [
   { decode: decodeRequest, expected: REQUESTS, refused: unsupported('request') },
-  { decode: decodeErrorResponse, expected: errors, refused: unsupported('error_response') },
+  {
+    decode: decodeErrorResponse,
+    expected: { ...errors, ...deadlineWithPlan },
+    refused: unsupported('error_response'),
+  },
   {
     decode: decodeHealth,
     expected: {
@@ -133,6 +146,21 @@ export const DOCUMENT_DECODERS = [
       'health.capability_populated': stale,
     },
     refused: unsupported('health_response'),
+  },
+  {
+    decode: decodeReadiness,
+    expected: {
+      'health.readiness_populated': {
+        readiness: 'not_ready',
+        reasons: ['maintenance', 'stalled', 'memory_pressure'],
+        holds: [
+          { reason: 'stalled', conditionObserved: 'absent', remainingMs: 9007199254740993n },
+          { reason: 'memory_pressure', conditionObserved: 'unknown', remainingMs: 4000n },
+        ],
+        generation: 9007199254740993n,
+      },
+    },
+    refused: unsupported('readiness_response'),
   },
   {
     decode: decodeCapabilities,
@@ -183,6 +211,15 @@ export const DOCUMENT_DECODERS = [
         jobId: 0,
         kind: 'create',
         error: null,
+        progress: 3n,
+      },
+      'admin.index_job_failed': {
+        ...descriptor,
+        jobId: 1,
+        generation: 1,
+        kind: 'create',
+        state: 'failed',
+        error: 'The index build failed.',
         progress: 3n,
       },
     },

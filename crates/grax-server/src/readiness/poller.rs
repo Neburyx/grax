@@ -170,6 +170,9 @@ struct Shared {
     /// Held from an evaluation until its line is written, so that lines keep the order of what
     /// they say. Taken before `state`, and by no poll or snapshot.
     logged: Mutex<Logged>,
+    /// How many snapshots were asked for.
+    #[cfg(test)]
+    snapshots: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -184,11 +187,12 @@ impl Shared {
         if !last_of_shutdown && self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        let key = LogKey::of(&self.evaluate().evaluation);
+        let snapshot = self.evaluate();
+        let key = LogKey::of(&snapshot.evaluation);
         if logged.last.as_ref() == Some(&key) {
             return;
         }
-        key.log();
+        key.log(snapshot.generation);
         #[cfg(test)]
         logged.history.push(key.clone());
         logged.last = Some(key);
@@ -370,6 +374,36 @@ thread_local! {
     static PLANTED_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static PLANTED_SPAWN_FAILURE: std::cell::Cell<Option<Spawned>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Have the next poller started on this thread fail to start the named one of its two threads.
+#[cfg(test)]
+pub(crate) fn plant_spawn_failure(thread: Spawned) {
+    PLANTED_SPAWN_FAILURE.set(Some(thread));
+}
+
+/// The threads of a poller, in the order they are started.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Spawned {
+    Probe,
+    Publisher,
+}
+
+/// The planted failure to start `thread`, if there is one. Always `Ok` outside tests.
+fn planted_spawn(thread: Spawned) -> std::io::Result<()> {
+    #[cfg(test)]
+    if PLANTED_SPAWN_FAILURE.get() == Some(thread) {
+        PLANTED_SPAWN_FAILURE.set(None);
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    let _ = thread;
+    Ok(())
+}
+
 /// Run `hook` inside each poll, while it holds the database, and give the join `limit`.
 #[cfg(test)]
 pub(crate) fn plant_poll_hook(hook: impl FnMut() + Send + 'static, limit: Duration) {
@@ -418,6 +452,8 @@ impl Poller {
                 state: Mutex::default(),
                 database: OnceLock::new(),
                 logged: Mutex::default(),
+                #[cfg(test)]
+                snapshots: Default::default(),
             }),
             threads: StopJoin::new(join_limit),
             panicked: AtomicBool::new(false),
@@ -463,6 +499,7 @@ impl Poller {
 
         let (shared, results, probing) =
             (Arc::clone(&self.shared), events.clone(), running.clone());
+        planted_spawn(Spawned::Probe)?;
         let probe_thread = std::thread::Builder::new()
             .name("grax-readiness-probe".to_owned())
             .spawn(move || {
@@ -485,12 +522,29 @@ impl Poller {
         let (seen, first) = watch::channel(());
         let _ = self.first.set(first);
         let shared = Arc::clone(&self.shared);
-        let watch_thread = std::thread::Builder::new()
-            .name("grax-readiness".to_owned())
-            .spawn(move || {
-                let _running = running;
-                publish(&shared, &received, &ask, &mut live, seen);
-            })?;
+        let publishing = move || {
+            let _running = running;
+            publish(&shared, &received, &ask, &mut live, seen);
+        };
+        let spawned = match planted_spawn(Spawned::Publisher) {
+            Ok(()) => std::thread::Builder::new()
+                .name("grax-readiness".to_owned())
+                .spawn(publishing),
+            // As a refused spawn does: the closure goes, and what it owns with it.
+            Err(error) => {
+                drop(publishing);
+                Err(error)
+            }
+        };
+        let watch_thread = match spawned {
+            Ok(thread) => thread,
+            Err(error) => {
+                // `ask` went with the closure, so the probe thread ends. It holds the database
+                // until then, which the caller is about to close.
+                let _ = probe_thread.join();
+                return Err(error);
+            }
+        };
 
         self.threads
             .started(events, ended, [probe_thread, watch_thread]);
@@ -509,7 +563,14 @@ impl Poller {
     }
 
     pub(crate) fn snapshot(&self) -> ReadinessSnapshot {
+        #[cfg(test)]
+        self.shared.snapshots.fetch_add(1, Ordering::SeqCst);
         self.shared.evaluate()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshots_asked(&self) -> u64 {
+        self.shared.snapshots.load(Ordering::SeqCst)
     }
 
     /// The health the last poll found, with any failure the store has on record, however long ago
@@ -627,8 +688,12 @@ impl LogKey {
         }
     }
 
-    fn log(&self) {
+    /// `generation` is the one at which the publisher saw the change. It also rises without a
+    /// line, so it is no part of the key.
+    fn log(&self, generation: u64) {
         tracing::info!(
+            generation,
+            engine_identity = grax::build_identity().storage_engine.persisted_name(),
             readiness = self.readiness.as_str(),
             health = health_name(self.health),
             reasons = %reason_names(&self.reasons),

@@ -1,0 +1,1 @@
+{"format_version":3,"readiness":"not_ready","reasons":["maintenance","stalled","memory_pressure"],"holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":9007199254740993},{"reason":"memory_pressure","condition_observed":"unknown","remaining_ms":4000}],"generation":9007199254740993}

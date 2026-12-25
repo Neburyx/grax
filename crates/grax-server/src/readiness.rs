@@ -16,6 +16,8 @@ pub use hold::{assess_over_time, Evaluation, HeldCondition, Holds, Limits, Obser
 #[cfg(test)]
 pub(crate) use poller::plant_poll_hook;
 pub(crate) use poller::Poller;
+#[cfg(test)]
+pub(crate) use poller::{plant_spawn_failure, Spawned};
 pub use poller::{LastReading, ReadinessSnapshot};
 
 /// What the policy is asked about.

@@ -120,7 +120,7 @@ pub(super) fn decode_overrides(
     inputs: &[BootstrapOverride<'_>],
 ) -> Result<DecodedOverrides, BootstrapOverrideError> {
     let mut decoded = DecodedOverrides::default();
-    let mut seen = [false; 12];
+    let mut seen = [false; OVERRIDE_KEYS.len()];
     for input in inputs {
         let (key, index) = override_key(input.key).ok_or(BootstrapOverrideError {
             source,
@@ -201,33 +201,53 @@ enum OverrideKey {
     Extended(BootstrapExtendedKey),
 }
 
-fn override_key(key: &str) -> Option<(OverrideKey, usize)> {
-    let (key, index) = match key {
-        "server.listen" => (BootstrapConfigKey::ServerListen, 0),
-        "database.path" => (BootstrapConfigKey::DatabasePath, 1),
-        "logging.filter" => (BootstrapConfigKey::LoggingFilter, 2),
-        "logging.format" => (BootstrapConfigKey::LoggingFormat, 3),
-        "logging.destination" => (BootstrapConfigKey::LoggingDestination, 4),
-        "query.default_deadline_ms" => (BootstrapConfigKey::QueryDefaultDeadlineMs, 5),
-        "query.max_deadline_ms" => (BootstrapConfigKey::QueryMaxDeadlineMs, 6),
-        "server.grpc_listen" => return extended(BootstrapExtendedKey::ServerGrpcListen, 7),
-        "shutdown.reader_drain_ms" => {
-            return extended(BootstrapExtendedKey::ShutdownReaderDrainMs, 8)
-        }
-        "shutdown.transport_join_ms" => {
-            return extended(BootstrapExtendedKey::ShutdownTransportJoinMs, 9)
-        }
-        "shutdown.runtime_teardown_ms" => {
-            return extended(BootstrapExtendedKey::ShutdownRuntimeTeardownMs, 10)
-        }
-        "shutdown.log_join_ms" => return extended(BootstrapExtendedKey::ShutdownLogJoinMs, 11),
-        _ => return None,
-    };
-    Some((OverrideKey::Schema(key), index))
+/// Every name an override may have and the key it sets, at the position `decode_overrides` marks
+/// it as seen.
+const OVERRIDE_KEYS: [(&str, OverrideKey); 12] = {
+    use BootstrapConfigKey as Key;
+    use BootstrapExtendedKey as Extended;
+    use OverrideKey::{Extended as E, Schema as S};
+    [
+        ("server.listen", S(Key::ServerListen)),
+        ("database.path", S(Key::DatabasePath)),
+        ("logging.filter", S(Key::LoggingFilter)),
+        ("logging.format", S(Key::LoggingFormat)),
+        ("logging.destination", S(Key::LoggingDestination)),
+        ("query.default_deadline_ms", S(Key::QueryDefaultDeadlineMs)),
+        ("query.max_deadline_ms", S(Key::QueryMaxDeadlineMs)),
+        ("server.grpc_listen", E(Extended::ServerGrpcListen)),
+        (
+            "shutdown.reader_drain_ms",
+            E(Extended::ShutdownReaderDrainMs),
+        ),
+        (
+            "shutdown.transport_join_ms",
+            E(Extended::ShutdownTransportJoinMs),
+        ),
+        (
+            "shutdown.runtime_teardown_ms",
+            E(Extended::ShutdownRuntimeTeardownMs),
+        ),
+        ("shutdown.log_join_ms", E(Extended::ShutdownLogJoinMs)),
+    ]
+};
+
+/// The override names and the names of the two sources, as diagnostics print them.
+pub(super) fn override_names() -> Vec<String> {
+    let sources = [
+        BootstrapOverrideSource::Environment,
+        BootstrapOverrideSource::Cli,
+    ];
+    OVERRIDE_KEYS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .chain(sources.map(|source| format!("{source:?}")))
+        .collect()
 }
 
-fn extended(key: BootstrapExtendedKey, index: usize) -> Option<(OverrideKey, usize)> {
-    Some((OverrideKey::Extended(key), index))
+fn override_key(key: &str) -> Option<(OverrideKey, usize)> {
+    let index = OVERRIDE_KEYS.iter().position(|(name, _)| *name == key)?;
+    Some((OVERRIDE_KEYS[index].1, index))
 }
 
 #[cfg(test)]

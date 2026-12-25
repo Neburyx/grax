@@ -10,6 +10,7 @@ mod dto;
 mod error;
 pub mod fixtures;
 mod http;
+mod members;
 mod operator;
 mod plan;
 pub mod proto;
@@ -19,8 +20,8 @@ pub mod version;
 pub use cell::{WireCell, WireEdge, WireNode, WirePath, MAX_NESTING_DEPTH, MAX_VALUE_BYTES};
 pub use codec::{
     decode_cancel_request, decode_error_response, decode_health_response, decode_index_ddl_request,
-    decode_index_job, decode_index_list, decode_request, decode_response, decode_schema_response,
-    decode_terminal_envelope, from_json, to_json,
+    decode_index_job, decode_index_list, decode_readiness_response, decode_request,
+    decode_response, decode_schema_response, decode_terminal_envelope, from_json, to_json,
 };
 pub use consumer::{
     consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,
@@ -38,9 +39,10 @@ pub use dto::{
     WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState,
     WireIndexList, WireIndexState, WireJobKind, WireMemoryPressure, WireNdjsonHeader,
     WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireReadiness, WireReadinessHold,
-    WireReadinessReason, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
-    WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState,
-    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats,
+    WireReadinessReason, WireReadinessResponse, WireRequest, WireRequestedDeadline, WireResponse,
+    WireResponseBody, WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth,
+    WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope, WireTerminalReason,
+    WireTerminalStats,
 };
 pub use error::{WireError, WireErrorCode};
 pub use fixtures::all_cases;
@@ -52,10 +54,12 @@ pub use http::{
     encode_buffered_json, encode_buffered_json_value, encode_ndjson_record,
     encode_ndjson_record_capped, BufferedRowsWriter, MIN_RESPONSE_BYTES,
 };
+pub use members::accepted_members;
 pub use operator::{
-    decode_compaction_report, decode_compaction_request, decode_operation_refusal, WireBusyAges,
-    WireCompactionEnd, WireCompactionReport, WireCompactionRequest, WireCompactionWork, WireFigure,
-    WireFilesChanged, WireObservedAge, WireOperationRefusal,
+    decode_backup_report, decode_backup_request, decode_compaction_report,
+    decode_compaction_request, decode_operation_refusal, WireBackupReport, WireBackupRequest,
+    WireBusyAges, WireCompactionEnd, WireCompactionReport, WireCompactionRequest,
+    WireCompactionWork, WireFigure, WireFilesChanged, WireObservedAge, WireOperationRefusal,
 };
 pub use plan::{WirePlanArg, WirePlanDocument, WirePlanNode, WirePlanProfile};
 pub use value::WireValue;

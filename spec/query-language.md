@@ -291,6 +291,20 @@ query       := ( [unwind] match* write* WITH_body )* [unwind] match* write* [ re
 own optional `WHERE`. [oC] Whether the comma-separated paths are connected is a later (binding) decision
 ([ADR-066], `pattern.rs:9`) and is not a parse rule.
 
+**A relationship is used once within one `MATCH` clause** [oC] [ADR-040]. In one result row, the
+relationship patterns of a clause, its comma-separated paths included, are matched to different
+relationships, and a variable-length pattern uses none of them a second time. Another `MATCH` clause,
+of the same part or of a later one, may use the same relationship again. Which pattern the planner
+starts from, and the order it matches them in, do not change the rows.
+
+A relationship variable that an earlier clause or `WITH` bound, named again in a later clause, stands
+for that same relationship. Naming it twice in one clause is an error, as is naming a variable-length
+variable again.
+
+A later clause's pattern must also be connected to the others by a node variable, or be the one
+pattern of its part that a value from `UNWIND` or `WITH` anchors (a literal does not count): a shared
+relationship variable alone does not connect it.
+
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` (`{key: r.s}`, or the same
 equality in `WHERE`) needs an online index on that label and property. Without one the statement is
 refused when it is run (`UNSUPPORTED_STATEMENT`). Create the index first and wait until it is
@@ -435,7 +449,8 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
 - Returning a list that `collect` built copies it, so it needs about twice the list's size of the
   statement's memory budget.
 - The variable of a variable-length relationship is a list of relationships.
-- A relationship is used at most once across all the `MATCH` clauses of a part; `WITH` starts anew.
+- A relationship is used at most once within one `MATCH` clause; another clause may use it again
+  (5.2).
 - `SKIP` and `LIMIT` must evaluate to a non-negative integer, or the statement fails with an invalid
   argument. A parameter that is not supplied is an unknown-parameter error.
 

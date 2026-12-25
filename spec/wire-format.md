@@ -507,6 +507,32 @@ values waiting in the output channel retain their memory-governor charge. Encode
 the independent capped serialization buffers and the non-allocating cell counter described above.
 There is no additional cumulative counter joining these mechanisms.
 
+## Readiness route
+
+`GET /ready` says whether to send the server work. It answers 200 for `ready` and `degraded` and 503
+for `not_ready`, always with the document below. A 503 here carries that document, not an error
+response.
+
+| Member | Value |
+|---|---|
+| `format_version` | the wire version |
+| `readiness` | as on `Health` (see "Readiness") |
+| `reasons` | as on `Health` |
+| `holds` | as on `Health`, empty when nothing is held (see "Held conditions") |
+| `generation` | as on `Health` |
+
+All five are required, in this order. The document is read from one readiness snapshot, so within a
+`generation` it and a `Health` answer agree in full in `readiness`, `reasons` and `holds`,
+`remaining_ms` included. The route reads nothing else and calls no storage
+engine: it does not wait for a reading, and a store that no longer answers is listed as
+`storage_unknown` once its last reading is too old. The document is at most 2 KiB, and
+`max_response_bytes` does not apply to it.
+
+A missing, unknown, `null` or wrong-type member, another version, and everything that refuses
+`reasons`, `holds` or the answer they give on `Health` refuse the whole document.
+
+There is no protobuf form and no gRPC call: `Health` carries the same values.
+
 ## Request headers
 
 What a client must send for the server to serve a request. The rules are checked in the order of
@@ -788,6 +814,29 @@ The request is `{"format_version":3}`. The report:
 it reaches its limit of passes. Ask again, or read the figures. `already_compact` says that the first pass
 left the table files as it found them; it does not prove that nothing was left to compact. `stopped` with
 `files_changed` `unknown` shows neither that files changed nor that they did not.
+
+### Backup
+
+The request is `{"format_version":3,"label":"nightly-1"}`. The label is any string here: which labels are
+taken is the server's rule, and another answers `invalid_label`. The report:
+
+```json
+{"format_version":3,"database_id":"00000000000000000000000000001234","commit_seq":42,"schema_version":5,"size_bytes":1048576,"method":"online","shares_files":true,"files_linked":7,"files_copied":2,"new_table_file_observed":false,"elapsed_ms":40,"lane_held_ms":3}
+```
+
+- `database_id` is 32 lowercase hexadecimal characters, as in a cell.
+- `commit_seq` is the last commit the backup holds, `schema_version` the store's schema.
+- `method` is `online`.
+- `size_bytes` is what the backup's files hold, linked files counted in full, so not the new space it took.
+- `files_linked` counts the files that are hard links to files of the live store, for which no bytes were
+  written. `files_copied` counts the files that are not linked, the lock file included.
+- `shares_files` is `files_linked > 0`: when the backup was made, it shared files with the live store or
+  another backup, so it is no independent copy.
+- `elapsed_ms` is the whole call and `lane_held_ms` how long the backup itself held the write lane, both
+  in whole milliseconds. A write can wait longer: it may have queued before.
+- `new_table_file_observed` says that a table file which was not there when the checkpoint began appeared
+  in the store during it. The backup need not have caused it.
+- Neither the label nor any path is in the report.
 
 ### Refusal
 
@@ -1076,7 +1125,9 @@ rows have been converted and yielded, releasing on the next poll or on drop (ADR
 one engine batch plus one bounded message and adds **no** extra adapter queue — it rides HTTP/2 flow
 control plus the existing bounded engine channel. If a single row cannot fit its own bounded message,
 the stream ends with a `ResponseBufferOverflow` Status. A slow consumer stalls downstream polling; the
-already-bounded engine channel then applies the existing slow-client timeout/reclamation. Client
+already-bounded engine channel then applies the existing slow-client timeout/reclamation. A
+connection whose socket takes nothing for that timeout while the server has bytes for it is closed,
+with every call on it, over HTTP as over gRPC. Client
 disconnect (body drop) drops the stream, which drops the read handle, cancels the producer, and
 releases its snapshot/permit/reservations. The effective normalized request deadline (from HTTP input,
 gRPC metadata/protobuf input, or server default) bounds BOTH the wait for

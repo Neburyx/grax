@@ -1,11 +1,14 @@
 //! The last reading of every series, and its rendering as text.
 
 use std::fmt::Write as _;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+use grax::log::DroppedEvents;
 
 use super::catalogue::{Group, Kind, Metric, Signal, ENGINE, METRICS, UNIMPLEMENTED};
 use super::memory::HighWater;
+use super::readiness;
 use crate::readiness::ReadinessSnapshot;
 
 /// How long a read may be out before its group is shown as timed out.
@@ -49,6 +52,8 @@ pub(super) enum Reading {
     /// A time in milliseconds, shown in seconds.
     Millis(u64),
     Unavailable(Reason),
+    /// The series names something that is not so now: it has no sample and nothing to explain.
+    DoesNotApply,
 }
 
 /// One group's readings, in catalogue order.
@@ -64,6 +69,8 @@ pub(super) struct Registry {
     samples: Mutex<[Sample; Group::ALL.len()]>,
     /// Kept here to outlast each read.
     pub(super) high_water: HighWater,
+    /// Read at each render.
+    pub(super) log_dropped: OnceLock<DroppedEvents>,
 }
 
 fn series_of(group: Group) -> impl Iterator<Item = Signal> {
@@ -81,6 +88,8 @@ fn index(group: Group) -> usize {
         Group::Process => 3,
         Group::Recovery => 4,
         Group::Health => 5,
+        Group::Readiness => 6,
+        Group::Log => 7,
     }
 }
 
@@ -88,6 +97,7 @@ impl Registry {
     pub(super) fn new() -> Self {
         Self {
             high_water: HighWater::default(),
+            log_dropped: OnceLock::new(),
             samples: Mutex::new(Group::ALL.map(|group| {
                 Sample {
                     observed: None,
@@ -195,10 +205,16 @@ impl Registry {
         if let Some(readiness) = readiness {
             for group in Group::ALL {
                 if let Some((observed, answered)) = answered(group, readiness) {
-                    ages[index(group)] = Some(now.saturating_duration_since(observed));
+                    ages[index(group)] =
+                        observed.map(|observed| now.saturating_duration_since(observed));
                     readings[index(group)] = answered.into_iter();
                 }
             }
+        }
+
+        if let Some(dropped) = self.log_dropped.get() {
+            ages[index(Group::Log)] = Some(Duration::ZERO);
+            readings[index(Group::Log)] = vec![Reading::Value(dropped.count())].into_iter();
         }
 
         let mut out = String::new();
@@ -229,6 +245,7 @@ impl Registry {
                     Reading::Unavailable(reason) => {
                         unavailable.push((metric.name, series_label(series.labels), reason));
                     }
+                    Reading::DoesNotApply => {}
                 }
             }
         }
@@ -284,9 +301,13 @@ impl Registry {
     }
 }
 
-/// The readings of `group` that `readiness` gives, and when what they rest on was observed.
-/// `None` if the group is not read from it, or if it holds no observation for the group yet.
-fn answered(group: Group, readiness: &ReadinessSnapshot) -> Option<(Instant, Vec<Reading>)> {
+/// The readings of `group` that `readiness` gives, and when what they rest on was observed, if the
+/// group has an age. `None` if the group is not read from it, or if it holds no observation for the
+/// group yet.
+fn answered(
+    group: Group,
+    readiness: &ReadinessSnapshot,
+) -> Option<(Option<Instant>, Vec<Reading>)> {
     match group {
         Group::Health => {
             let last = readiness.last_reading?;
@@ -299,9 +320,19 @@ fn answered(group: Group, readiness: &ReadinessSnapshot) -> Option<(Instant, Vec
                     .map_or(Reading::Unavailable(Reason::ReadFailed), Reading::Value),
                 _ => Reading::Unavailable(Reason::NotSampled),
             });
-            Some((last.observed_at, readings.collect()))
+            Some((Some(last.observed_at), readings.collect()))
         }
-        Group::Engine | Group::Files | Group::Index | Group::Process | Group::Recovery => None,
+        // Nothing here is stored, so it has no age.
+        Group::Readiness => {
+            let readings = series_of(group).map(|signal| readiness::reading(readiness, signal));
+            Some((None, readings.collect()))
+        }
+        Group::Engine
+        | Group::Files
+        | Group::Index
+        | Group::Process
+        | Group::Recovery
+        | Group::Log => None,
     }
 }
 

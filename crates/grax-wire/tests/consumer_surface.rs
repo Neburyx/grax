@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use syn::ext::IdentExt;
 use syn::visit::Visit;
 
+use grax_wire::accepted_members;
 use grax_wire::fixtures::{
     all_cases as fixtures_all_cases, FixtureCase, FixtureEncoding, FixtureFamily,
 };
@@ -31,28 +32,31 @@ use grax_wire::proto::{
     wire_effective_deadline_to_proto, wire_error_code_to_proto, wire_health_to_proto,
     wire_plan_document_to_proto_checked, wire_query_handle_to_proto, wire_schema_to_proto,
     wire_terminal_envelope_to_proto, AdminRequest, CancelRequest, CancelResponse, ErrorCode,
-    ErrorDetail, ExecutionMode, HealthResponse, IndexJobState, Parameter, QueryHandle,
+    ErrorDetail, ExecutionMode, HealthResponse, IndexJobState, ListValue, Parameter, QueryHandle,
     RequestedDeadline, Row, RowBatch, Rows, RunHeader, RunRequest, SchemaResponse, ServiceState,
     TerminalEnvelope, TerminalStats, Value,
 };
 use grax_wire::{
     all_cases, consume_json_failure, consume_json_ndjson_read, consume_json_response,
     consume_proto_failure, consume_proto_run, convert_failure, convert_outcome, convert_value,
-    convert_wire_params, decode_cancel_request, decode_error_response, decode_health_response,
-    decode_index_ddl_request, decode_index_job, decode_index_list, decode_request, decode_response,
-    decode_schema_response, decode_terminal_envelope, encode_buffered_json,
+    convert_wire_params, decode_backup_report, decode_cancel_request, decode_compaction_report,
+    decode_error_response, decode_health_response, decode_index_ddl_request, decode_index_job,
+    decode_index_list, decode_operation_refusal, decode_readiness_response, decode_request,
+    decode_response, decode_schema_response, decode_terminal_envelope, encode_buffered_json,
     encode_buffered_json_value, encode_ndjson_record, encode_ndjson_record_capped,
     fold_terminal_envelope, from_json, proto, to_json, BufferedRowsWriter, ConsumerError,
     ConsumerFailure, ConsumerOutcome, ConsumerTerminal, EntityNameResolver, ReadOutcome,
-    ReadStreamViolation, TerminalFoldOutcome, WireCancelRequest, WireCancelResponse,
-    WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata,
-    WireCell, WireConditionObserved, WireControlMetadata, WireEdge, WireEffectiveDeadline,
-    WireError, WireErrorCode, WireErrorResponse, WireExecutionMode, WireFramingPreference,
-    WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState,
-    WireIndexList, WireIndexState, WireJobKind, WireMemoryPressure, WireNdjsonHeader,
-    WireNdjsonRecord, WireNdjsonRow, WireNode, WirePath, WirePlanArg, WirePlanDocument,
-    WirePlanNode, WirePlanProfile, WireQueryHandle, WireReadiness, WireReadinessHold,
-    WireReadinessReason, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
+    ReadStreamViolation, TerminalFoldOutcome, WireBackupReport, WireBusyAges, WireCancelRequest,
+    WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId,
+    WireCapabilityMetadata, WireCell, WireCompactionEnd, WireCompactionReport, WireCompactionWork,
+    WireConditionObserved, WireControlMetadata, WireEdge, WireEffectiveDeadline, WireError,
+    WireErrorCode, WireErrorResponse, WireExecutionMode, WireFigure, WireFilesChanged,
+    WireFramingPreference, WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor,
+    WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind,
+    WireMemoryPressure, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireNode,
+    WireObservedAge, WireOperationRefusal, WirePath, WirePlanArg, WirePlanDocument, WirePlanNode,
+    WirePlanProfile, WireQueryHandle, WireReadiness, WireReadinessHold, WireReadinessReason,
+    WireReadinessResponse, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
     WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState,
     WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
     MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
@@ -96,6 +100,10 @@ const _: () = {
     let _ = PhantomData::<(FixtureFamily, proto::RowBatch)>;
     let _ = (decode_cancel_request, decode_error_response);
     let _ = (decode_health_response, decode_index_ddl_request);
+    let _ = (
+        decode_readiness_response,
+        PhantomData::<WireReadinessResponse>,
+    );
     let _ = (decode_index_job, decode_index_list, decode_request);
     let _ = (decode_response, decode_schema_response);
     let _ = (decode_terminal_envelope, from_json::<WireCell>);
@@ -106,6 +114,7 @@ const _: () = {
     let _ = (convert_outcome::<dyn EntityNameResolver>,);
     let _ = (convert_value::<dyn EntityNameResolver>, convert_wire_params);
     let _ = (all_cases, encode_buffered_json);
+    let _ = accepted_members;
     let _ = (encode_buffered_json_value::<WireCell>,);
     let _ = (encode_ndjson_record::<WireNdjsonRecord>,);
     let _ = (encode_ndjson_record_capped::<WireNdjsonRecord>,);
@@ -116,7 +125,7 @@ const _: () = {
     let _ = (WIRE_VERSION, fixtures_all_cases);
     let _ = PhantomData::<(AdminRequest, CancelRequest, CancelResponse)>;
     let _ = PhantomData::<(ErrorCode, ErrorDetail, ExecutionMode)>;
-    let _ = PhantomData::<(HealthResponse, IndexJobState, Parameter, Row)>;
+    let _ = PhantomData::<(HealthResponse, IndexJobState, ListValue, Parameter, Row)>;
     let _ = PhantomData::<(QueryHandle, RequestedDeadline, RowBatch, Rows)>;
     let _ = PhantomData::<(RunHeader, RunRequest, SchemaResponse, Value)>;
     let _ = PhantomData::<(ServiceState, TerminalEnvelope, TerminalStats)>;
@@ -210,6 +219,7 @@ const INVENTORY_MEMBERS: &str = "
 392 field WireHealthResponse storage_health memory_pressure
 392 field WireHealthResponse readiness reasons generation holds
 392 field WireReadinessHold reason condition_observed remaining_ms
+392 field WireReadinessResponse format_version readiness reasons holds generation
 392 field WireStorageHealth state observed_state observed_age_ms background_errors
 397 assoc WireCapabilityAdvertisement new
 398 method WireCapabilityAdvertisement entries
@@ -949,8 +959,8 @@ fn inventory_members_are_candidates() {
         }
     }
     assert_eq!(
-        count, 132,
-        "inventory §1 names 132 methods, functions and fields"
+        count, 137,
+        "inventory §1 names 137 methods, functions and fields"
     );
     for row in rows(EXCLUDED_TRAIT_IMPLS) {
         let [line, ty, items @ ..] = &row[..] else {
@@ -1009,4 +1019,50 @@ fn member_forms_match_form_and_kind() {
     let mirror = member_forms(&mirror_texts(&tree.0), &candidates);
     let missing: Vec<_> = forms.difference(&mirror).collect();
     assert_eq!(missing, [".m("]);
+}
+
+/// The operator documents, in the forms `grax-server` uses.
+#[allow(dead_code)]
+fn operator_document_forms(
+    compaction: WireCompactionReport,
+    backup: WireBackupReport,
+    ages: WireBusyAges,
+) {
+    let _ = WireCompactionReport {
+        run_end: compaction.run_end,
+        waited_ms: compaction.waited_ms,
+        duration_ms: compaction.duration_ms,
+        reclaimable_figure: compaction.reclaimable_figure,
+        pending_figure: compaction.pending_figure,
+        headroom_figure: compaction.headroom_figure,
+    };
+    let _ = WireBackupReport {
+        database_id: backup.database_id,
+        commit_seq: backup.commit_seq,
+        store_schema: backup.store_schema,
+        size_bytes: backup.size_bytes,
+        files_linked: backup.files_linked,
+        files_copied: backup.files_copied,
+        new_table_file_observed: backup.new_table_file_observed,
+        elapsed_ms: backup.elapsed_ms,
+        lane_held_ms: backup.lane_held_ms,
+    };
+    let _ = backup.shares_files();
+    let _: (
+        WireCompactionEnd,
+        WireCompactionWork,
+        WireFigure,
+        WireFilesChanged,
+        WireObservedAge,
+        WireOperationRefusal,
+    );
+    let _ = (
+        decode_backup_report,
+        decode_compaction_report,
+        decode_operation_refusal,
+    );
+    let _ = WireBusyAges {
+        writer_age: ages.writer_age,
+        oldest_read_age: ages.oldest_read_age,
+    };
 }

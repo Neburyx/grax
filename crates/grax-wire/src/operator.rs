@@ -6,18 +6,25 @@
 
 use std::collections::BTreeMap;
 
+use grax_core::DatabaseId;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use crate::cell::{decode_uuid, uuid_string};
 use crate::codec::{
-    enum_member, member, object_level, only_members, string_member, u64_member, utf8,
+    enum_member, member, object_level, only_members, string_member, u32_member, u64_member, utf8,
 };
 use crate::{WireError, WireErrorCode, WireVersion};
 
 type Members<'a> = BTreeMap<String, &'a RawValue>;
 
 const VERSION: &str = "format_version";
+/// Every member of a refusal document; which of them one takes depends on its word.
+pub(crate) const REFUSAL_MEMBERS: [&str; 5] =
+    [VERSION, "refusal", "writer_age", "oldest_read_age", "code"];
+pub(crate) const AGE_MEMBERS: [&str; 2] = ["status", "age_ms"];
+pub(crate) const FIGURE_MEMBERS: [&str; 2] = ["status", "bytes"];
 
 /// The members of a document which has no member outside `known`. Each decoder checks the version
 /// itself first.
@@ -118,11 +125,11 @@ impl Serialize for WireOperationRefusal {
 fn observed_age(members: &Members<'_>, name: &str) -> Result<WireObservedAge, WireError> {
     let age = object_level(member(members, name)?.get(), "an age must be an object")?;
     let (age_value, known): (_, &[&str]) = match string_member(&age, "status")?.as_str() {
-        "absent" => (WireObservedAge::Absent, &["status"]),
-        "not_examined" => (WireObservedAge::NotExamined, &["status"]),
+        "absent" => (WireObservedAge::Absent, &AGE_MEMBERS[..1]),
+        "not_examined" => (WireObservedAge::NotExamined, &AGE_MEMBERS[..1]),
         "present" => {
             let age_ms = u64_member(&age, "age_ms")?;
-            (WireObservedAge::Present { age_ms }, &["status", "age_ms"])
+            (WireObservedAge::Present { age_ms }, &AGE_MEMBERS[..])
         }
         _ => return Err(invalid("unknown age status")),
     };
@@ -136,10 +143,7 @@ pub fn decode_operation_refusal(bytes: &[u8]) -> Result<WireOperationRefusal, Wi
     use WireOperationRefusal as Refusal;
     let text = utf8(bytes)?;
     crate::codec::check_version(text)?;
-    let members = members(
-        text,
-        &[VERSION, "refusal", "writer_age", "oldest_read_age", "code"],
-    )?;
+    let members = members(text, &REFUSAL_MEMBERS)?;
     let ages = || {
         Ok::<_, WireError>(WireBusyAges {
             writer_age: observed_age(&members, "writer_age")?,
@@ -188,10 +192,12 @@ impl Serialize for WireCompactionRequest {
     }
 }
 
+pub(crate) const COMPACTION_REQUEST_MEMBERS: [&str; 1] = [VERSION];
+
 pub fn decode_compaction_request(bytes: &[u8]) -> Result<WireCompactionRequest, WireError> {
     let text = utf8(bytes)?;
     crate::codec::check_version(text)?;
-    members(text, &[VERSION])?;
+    members(text, &COMPACTION_REQUEST_MEMBERS)?;
     Ok(WireCompactionRequest)
 }
 
@@ -270,11 +276,11 @@ impl Serialize for WireCompactionReport {
 fn figure(members: &Members<'_>, name: &str) -> Result<WireFigure, WireError> {
     let figure = object_level(member(members, name)?.get(), "a figure must be an object")?;
     let (value, known): (_, &[&str]) = match string_member(&figure, "status")?.as_str() {
-        "unavailable" => (WireFigure::Unavailable, &["status"]),
-        "failed" => (WireFigure::Failed, &["status"]),
+        "unavailable" => (WireFigure::Unavailable, &FIGURE_MEMBERS[..1]),
+        "failed" => (WireFigure::Failed, &FIGURE_MEMBERS[..1]),
         "available" => {
             let bytes = u64_member(&figure, "bytes")?;
-            (WireFigure::Available { bytes }, &["status", "bytes"])
+            (WireFigure::Available { bytes }, &FIGURE_MEMBERS[..])
         }
         _ => return Err(invalid("unknown figure status")),
     };
@@ -282,7 +288,7 @@ fn figure(members: &Members<'_>, name: &str) -> Result<WireFigure, WireError> {
     Ok(value)
 }
 
-const COMPACTION_REPORT_MEMBERS: [&str; 10] = [
+pub(crate) const COMPACTION_REPORT_MEMBERS: [&str; 10] = [
     VERSION,
     "end",
     "work",
@@ -326,4 +332,120 @@ pub fn decode_compaction_report(bytes: &[u8]) -> Result<WireCompactionReport, Wi
         pending_figure: figure(&members, "pending_compaction_bytes")?,
         headroom_figure: figure(&members, "disk_headroom_bytes")?,
     })
+}
+
+// ---- backup -------------------------------------------------------------------------------------
+
+/// Asks for a backup under `label`. Which labels are taken is the server's rule, not the wire's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireBackupRequest {
+    pub label: String,
+}
+
+impl Serialize for WireBackupRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut document = serializer.serialize_struct("WireBackupRequest", 2)?;
+        document.serialize_field(VERSION, &WireVersion::CURRENT)?;
+        document.serialize_field("label", &self.label)?;
+        document.end()
+    }
+}
+
+pub(crate) const BACKUP_REQUEST_MEMBERS: [&str; 2] = [VERSION, "label"];
+
+pub fn decode_backup_request(bytes: &[u8]) -> Result<WireBackupRequest, WireError> {
+    let text = utf8(bytes)?;
+    crate::codec::check_version(text)?;
+    let members = members(text, &BACKUP_REQUEST_MEMBERS)?;
+    Ok(WireBackupRequest {
+        label: string_member(&members, "label")?,
+    })
+}
+
+/// A backup which was made, online. It names neither the label nor any path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireBackupReport {
+    pub database_id: DatabaseId,
+    pub commit_seq: u64,
+    pub store_schema: u32,
+    pub size_bytes: u64,
+    pub files_linked: u64,
+    pub files_copied: u64,
+    pub new_table_file_observed: bool,
+    pub elapsed_ms: u64,
+    pub lane_held_ms: u64,
+}
+
+impl WireBackupReport {
+    /// Whether, when the backup was made, it shared files with the live store or another backup, so
+    /// is no independent copy.
+    pub const fn shares_files(&self) -> bool {
+        self.files_linked > 0
+    }
+}
+
+const ONLINE: &str = "online";
+
+impl Serialize for WireBackupReport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut document = serializer.serialize_struct("WireBackupReport", 12)?;
+        document.serialize_field(VERSION, &WireVersion::CURRENT)?;
+        document.serialize_field("database_id", &uuid_string(self.database_id))?;
+        document.serialize_field("commit_seq", &self.commit_seq)?;
+        document.serialize_field("schema_version", &self.store_schema)?;
+        document.serialize_field("size_bytes", &self.size_bytes)?;
+        document.serialize_field("method", ONLINE)?;
+        document.serialize_field("shares_files", &self.shares_files())?;
+        document.serialize_field("files_linked", &self.files_linked)?;
+        document.serialize_field("files_copied", &self.files_copied)?;
+        document.serialize_field("new_table_file_observed", &self.new_table_file_observed)?;
+        document.serialize_field("elapsed_ms", &self.elapsed_ms)?;
+        document.serialize_field("lane_held_ms", &self.lane_held_ms)?;
+        document.end()
+    }
+}
+
+fn bool_member(members: &Members<'_>, name: &str) -> Result<bool, WireError> {
+    serde_json::from_str(member(members, name)?.get())
+        .map_err(|_| WireError::Codec(format!("member `{name}` must be a boolean")))
+}
+
+pub(crate) const BACKUP_REPORT_MEMBERS: [&str; 12] = [
+    VERSION,
+    "database_id",
+    "commit_seq",
+    "schema_version",
+    "size_bytes",
+    "method",
+    "shares_files",
+    "files_linked",
+    "files_copied",
+    "new_table_file_observed",
+    "elapsed_ms",
+    "lane_held_ms",
+];
+
+/// Decodes a backup report strictly. `shares_files` must say what `files_linked` does.
+pub fn decode_backup_report(bytes: &[u8]) -> Result<WireBackupReport, WireError> {
+    let text = utf8(bytes)?;
+    crate::codec::check_version(text)?;
+    let members = members(text, &BACKUP_REPORT_MEMBERS)?;
+    if string_member(&members, "method")? != ONLINE {
+        return Err(invalid("unknown backup method"));
+    }
+    let report = WireBackupReport {
+        database_id: decode_uuid(member(&members, "database_id")?)?,
+        commit_seq: u64_member(&members, "commit_seq")?,
+        store_schema: u32_member(&members, "schema_version")?,
+        size_bytes: u64_member(&members, "size_bytes")?,
+        files_linked: u64_member(&members, "files_linked")?,
+        files_copied: u64_member(&members, "files_copied")?,
+        new_table_file_observed: bool_member(&members, "new_table_file_observed")?,
+        elapsed_ms: u64_member(&members, "elapsed_ms")?,
+        lane_held_ms: u64_member(&members, "lane_held_ms")?,
+    };
+    if bool_member(&members, "shares_files")? != report.shares_files() {
+        return Err(invalid("`shares_files` disagrees with `files_linked`"));
+    }
+    Ok(report)
 }

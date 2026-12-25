@@ -82,7 +82,7 @@ fn publish_accounting(
 ) -> BTreeMap<String, String> {
     let now = Instant::now();
     let signals = store.store_signals();
-    publish_engine(registry, now, &signals, &accounting, store.governor());
+    publish_engine(registry, now, &signals, &accounting, store);
     lines(&registry.render(now))
 }
 
@@ -371,7 +371,7 @@ fn a_read_in_which_every_fallible_figure_failed_keeps_the_old_age() {
         start + Duration::from_secs(9),
         &storage.store_signals(),
         &Ok(accounting),
-        storage.governor(),
+        storage,
     );
 
     let shown = lines(&registry.render(start + Duration::from_secs(10)));
@@ -422,11 +422,16 @@ fn a_held_write_and_a_held_read_stop_neither_the_samples_nor_a_scrape() {
     let shown = render_when(&sampler, |shown| {
         ages.iter().all(|age| shown.contains_key(age))
     });
-    // Recovery and health are not the sampler's to read.
+    // Recovery, health, the readiness answer and the log's count are not the sampler's to read.
     let pushed = [
         "store_recovery_",
         "store_health_state",
         "store_background_errors",
+        "store_readiness",
+        "store_service_state",
+        "\"store_memory_pressure\"",
+        "store_observed_storage_health",
+        "store_log_records_dropped_total",
     ];
     assert!(!shown.keys().any(|series| {
         series.starts_with("store_metric_unavailable")

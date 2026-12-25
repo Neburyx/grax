@@ -47,6 +47,7 @@ use crate::lifecycle::{
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
 };
 use crate::listener_control::{SignalStopOutcome, StopListeners};
+use crate::metrics::operator::RequestOutcome;
 use crate::metrics::{Sampler, SchedulerReport};
 use crate::operator::{Compacted, CompactionError, OperationKind, Operator, Unstarted};
 use crate::panic_hook::install_sanitizing_panic_hook;
@@ -1623,7 +1624,6 @@ impl ExecutionService {
         self.sampler.record_recovery(elapsed, log_bytes);
     }
 
-    #[cfg(test)]
     pub(crate) fn operator(&self) -> &Operator {
         &self.operator
     }
@@ -1649,6 +1649,11 @@ impl ExecutionService {
     /// database itself whether reads are refused for maintenance, which calls no engine either.
     pub fn readiness(&self) -> ReadinessSnapshot {
         self.poller.snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshots_asked(&self) -> u64 {
+        self.poller.snapshots_asked()
     }
 
     /// The service's one shutdown coordinator (Phase 5 Slice 20.2-S3a). Tests use it directly to
@@ -1706,7 +1711,12 @@ impl ExecutionService {
     /// or if it was started with [`ExecutionService::start`], whose shutdown closes no host log.
     pub fn adopt_host_log(&self, log: HostLog) -> Result<(), HostLog> {
         match &self.hosted_logs {
-            Some(logs) => logs.adopt(log, || self.shutdown_coordinator.has_begun()),
+            Some(logs) => {
+                let dropped = log.dropped_events();
+                logs.adopt(log, || self.shutdown_coordinator.has_begun())?;
+                self.sampler.watch_log(dropped);
+                Ok(())
+            }
             None => Err(log),
         }
     }
@@ -1731,7 +1741,9 @@ impl ExecutionService {
     ///
     /// See [`CompactionError`].
     pub async fn compact(&self) -> Result<grax::MaintenanceReport, CompactionError> {
-        let result = self.start_compaction()?;
+        let result = self.start_compaction().inspect_err(|_| {
+            self.operator.metrics.refused(OperationKind::Compaction);
+        })?;
         // The thread always sends before it ends.
         match result.await.ok().flatten() {
             Some(ran) => ran.map_err(CompactionError::Refused),
@@ -1790,7 +1802,9 @@ impl ExecutionService {
     ///
     /// See [`BackupError`].
     pub async fn backup(&self, label: &str) -> Result<grax::BackupReport, BackupError> {
-        let result = self.start_backup(label)?;
+        let result = self.start_backup(label).inspect_err(|_| {
+            self.operator.metrics.refused(OperationKind::Backup);
+        })?;
         // The thread always sends before it ends.
         result
             .await
@@ -1814,7 +1828,11 @@ impl ExecutionService {
                 &self.db,
                 &self._guard,
                 registration,
-                move |database, stop| backup::run(database, &destination, stop),
+                move |database, stop| {
+                    let (backed, outcome) = backup::run(database, &destination, stop);
+                    let counted = RequestOutcome::of_backup(&backed);
+                    (backed, outcome, counted)
+                },
             )
         });
         Ok(started?)
@@ -1905,6 +1923,19 @@ impl ExecutionService {
     /// `db.governor()` is reflected here, since it is the one shared budget.
     pub fn reserved_bytes(&self) -> usize {
         self.governor.in_use()
+    }
+
+    /// How long a connection may take nothing of what the server has for it.
+    pub(crate) fn slow_client_timeout(&self) -> std::time::Duration {
+        self.config.slow_client_timeout
+    }
+
+    /// How long a shutdown waits for the listeners to stop.
+    pub(crate) fn transport_join_limit(&self) -> std::time::Duration {
+        self.hosted_options()
+            .unwrap_or_default()
+            .deadlines
+            .transport_join
     }
 
     /// The inclusive per-NDJSON-record byte cap used by the HTTP streaming body (Slice 15a).

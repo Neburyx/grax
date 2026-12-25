@@ -806,7 +806,7 @@ mod tests {
     use grax::{MaintenanceLimits, MaintenanceReport};
     use grax_core::{ActiveServiceClaim, CancellationToken, Deadline, MemoryGovernor, MemoryOwner};
     use grax_storage::{path_is_claimed_for_test, CloseFaultPoint, IndexScheduler, StorageError};
-    use grax_storage::{MaintenancePause, MaintenancePoint};
+    use grax_storage::{MaintenancePause, MaintenancePoint, Observed};
     use grax_storage::{StoreReadCheck, StoreWriteCheck};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::collections::HashMap;
@@ -1603,6 +1603,52 @@ mod tests {
         let (writer, monitor) = HostLogWriter::new(std::io::sink());
         let sink = LogSink::with_writer(governor, LogConfig::default(), writer).expect("sink");
         closer.attach(sink, monitor).expect("attach")
+    }
+
+    #[test]
+    fn a_scrape_shows_what_an_adopted_log_s_sink_had_dropped() {
+        struct Held(std::sync::mpsc::Receiver<()>);
+        impl std::io::Write for Held {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        bounded(|| {
+            let run = Run::new("log-drops");
+            let sinks = MemoryGovernor::new(256 << 20);
+            let closer = LogCloser::start().expect("closer");
+            let (release, held) = std::sync::mpsc::channel();
+            let (writer, monitor) = HostLogWriter::new(Held(held));
+            let config = LogConfig {
+                channel_capacity: 1,
+                max_log_event_bytes: 64,
+            };
+            let sink = LogSink::with_writer(&sinks, config, writer).expect("sink");
+            let mut records = sink.writer();
+            for _ in 0..10 {
+                std::io::Write::write_all(&mut records, b"event").expect("enqueue");
+            }
+            drop((records, release));
+            let dropped = sink.dropped();
+            assert!(dropped >= 8);
+
+            run.service
+                .adopt_host_log(closer.attach(sink, monitor).expect("attach"))
+                .expect("adopted");
+
+            let scrape = run.service.sampler().render(std::time::Instant::now());
+            let wanted = format!("store_log_records_dropped_total {dropped}");
+            assert!(scrape.lines().any(|line| line == wanted), "{wanted}");
+
+            shut_down(&run.service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+            run.assert_released();
+        });
     }
 
     #[test]
@@ -2608,6 +2654,33 @@ mod tests {
             );
             assert_shut_down(shutdown, &[]);
             run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_compaction_stopped_by_shutdown_is_counted_as_cancelled() {
+        bounded(|| {
+            let mut run = Run::new("counted-cancelled");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // Reached once the run has been cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            pause.release();
+            assert_stopped(running);
+            commits.open();
+            assert_shut_down(shutdown, &[]);
+
+            let mut text = String::new();
+            run.service.operator().metrics.write(&mut text);
+            let compaction = "store_operator_requests_total{operation=\"compaction\",";
+            let counted: Vec<_> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix(compaction))
+                .filter(|rest| !rest.ends_with(" 0"))
+                .collect();
+            assert_eq!(counted, ["outcome=\"cancelled\"} 1"]);
         });
     }
 
@@ -4074,5 +4147,261 @@ mod tests {
             assert_eq!(run.report(), report, "the report is as published");
             run.assert_closed_late();
         });
+    }
+
+    // ---- the operator documents, from what a hosted service gave ------------------------------
+
+    use crate::{backup_document, compaction_document};
+    use grax_wire::{
+        decode_backup_report, decode_compaction_report, decode_operation_refusal, to_json,
+        WireBusyAges, WireCompactionEnd, WireCompactionReport, WireCompactionWork, WireErrorCode,
+        WireFigure, WireFilesChanged, WireObservedAge, WireOperationRefusal,
+    };
+
+    /// The document of `refused`, which says nothing but what the refusal holds.
+    fn refusal_of<'a, E>(refused: &'a E) -> WireOperationRefusal
+    where
+        WireOperationRefusal: From<&'a E>,
+    {
+        let refusal = WireOperationRefusal::from(refused);
+        let text = to_json(&refusal).expect("encodes");
+        assert_eq!(decode_operation_refusal(text.as_bytes()), Ok(refusal));
+        refusal
+    }
+
+    /// The document of `report`, checked against the report it was made from.
+    fn compaction_of(report: &MaintenanceReport) -> WireCompactionReport {
+        let document = compaction_document(report);
+        let text = to_json(&document).expect("encodes");
+        assert_eq!(decode_compaction_report(text.as_bytes()), Ok(document));
+        assert_eq!(u128::from(document.waited_ms), report.waited.as_millis());
+        assert_eq!(
+            u128::from(document.duration_ms),
+            report.duration.as_millis()
+        );
+        for (sent, read) in [
+            (document.reclaimable_figure, &report.reclaimable_estimate),
+            (document.pending_figure, &report.pending_compaction),
+            (document.headroom_figure, &report.disk_headroom),
+        ] {
+            let read = match read {
+                Ok(grax_storage::MeasurementAvailability::Available(bytes)) => {
+                    WireFigure::Available { bytes: *bytes }
+                }
+                Ok(grax_storage::MeasurementAvailability::Unavailable) => WireFigure::Unavailable,
+                Err(_) => WireFigure::Failed,
+            };
+            assert_eq!(sent, read);
+        }
+        document
+    }
+
+    #[test]
+    fn a_completed_compaction_is_sent_as_it_ended() {
+        bounded(|| {
+            let run = Run::new("wire-compaction");
+            run.commit(&runtime());
+            let mut works = Vec::new();
+            for _ in 0..2 {
+                let report = runtime().block_on(run.service.compact()).expect("a report");
+                let MaintenanceEnd::Completed(outcome) = report.end else {
+                    panic!("{:?}", report.end);
+                };
+                let work = match outcome {
+                    grax::MaintenanceOutcome::WorkPerformed => WireCompactionWork::Performed,
+                    grax::MaintenanceOutcome::AlreadyAtFixedPoint => {
+                        WireCompactionWork::AlreadyCompact
+                    }
+                };
+                assert_eq!(
+                    compaction_of(&report).run_end,
+                    WireCompactionEnd::Completed { work }
+                );
+                works.push(work);
+            }
+            assert_eq!(works[1], WireCompactionWork::AlreadyCompact);
+        });
+    }
+
+    #[test]
+    fn a_stopped_compaction_is_sent_without_where_it_stopped() {
+        bounded(|| {
+            let run = Run::new("wire-stopped");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            let shutdown = shut_down(&run.service);
+            pause.release();
+            let report = runtime().block_on(running).expect("a report");
+            let MaintenanceEnd::Stopped { files_changed, .. } = report.end else {
+                panic!("{:?}", report.end);
+            };
+            let files_changed = match files_changed {
+                Ok(true) => WireFilesChanged::Yes,
+                Ok(false) => WireFilesChanged::No,
+                Err(_) => WireFilesChanged::Unknown,
+            };
+            assert_eq!(
+                compaction_of(&report).run_end,
+                WireCompactionEnd::Stopped { files_changed }
+            );
+            assert_shut_down(shutdown, &[]);
+            let after = runtime()
+                .block_on(run.service.compact())
+                .expect_err("shutting down");
+            assert_eq!(refusal_of(&after), WireOperationRefusal::ShuttingDown);
+        });
+    }
+
+    #[test]
+    fn a_backup_and_its_refusals_are_sent_without_label_or_path() {
+        const LABEL: &str = "MARKERlabel";
+        bounded(|| {
+            let run = Run::new("wire-backup");
+            run.commit(&runtime());
+            let none = runtime()
+                .block_on(run.service.backup(LABEL))
+                .expect_err("no root");
+            assert_eq!(refusal_of(&none), WireOperationRefusal::NotConfigured);
+
+            let root = rooted(&run, "wire-MARKER");
+            let report = runtime()
+                .block_on(run.service.backup(LABEL))
+                .expect("a backup");
+            let document = backup_document(&report);
+            let text = to_json(&document).expect("encodes");
+            assert_eq!(decode_backup_report(text.as_bytes()), Ok(document));
+            assert!(!text.contains("MARKER"), "{text}");
+            assert_eq!(document.database_id, report.database_id);
+            assert_eq!(document.commit_seq, report.commit_seq);
+            assert_eq!(document.store_schema, report.schema);
+            assert_eq!(document.size_bytes, report.size_bytes);
+            assert_eq!(document.files_linked, report.cost.files_linked);
+            assert_eq!(document.files_copied, report.cost.files_copied);
+            assert_eq!(
+                document.new_table_file_observed,
+                report.cost.new_level0_file_observed
+            );
+            assert_eq!(
+                u128::from(document.elapsed_ms),
+                report.cost.elapsed.as_millis()
+            );
+            assert_eq!(
+                u128::from(document.lane_held_ms),
+                report.cost.lane_held.as_millis()
+            );
+            assert!(document.shares_files());
+
+            for (label, refusal) in [
+                (LABEL, WireOperationRefusal::DestinationExists),
+                ("MARKER/..", WireOperationRefusal::InvalidLabel),
+            ] {
+                let refused = runtime()
+                    .block_on(run.service.backup(label))
+                    .expect_err("refused");
+                assert_eq!(refusal_of(&refused), refusal);
+            }
+            std::fs::remove_dir_all(&root.0).expect("remove the root");
+            let lost = runtime()
+                .block_on(run.service.backup("b"))
+                .expect_err("no directory");
+            let BackupError::Failed(under) = &lost else {
+                panic!("{lost:?}");
+            };
+            let code = WireErrorCode::from(under.code());
+            assert_eq!(refusal_of(&lost), WireOperationRefusal::Failed { code });
+            let text = to_json(&refusal_of(&lost)).expect("encodes");
+            assert!(!text.contains("MARKER"), "{text}");
+        });
+    }
+
+    #[test]
+    fn every_other_refusal_is_sent_as_its_own_word() {
+        use WireOperationRefusal as Refusal;
+        let age = |ms| Observed::Present(Duration::from_millis(ms));
+        let ages = WireBusyAges {
+            writer_age: WireObservedAge::Present { age_ms: 7 },
+            oldest_read_age: WireObservedAge::NotExamined,
+        };
+        for (cause, refusal) in [
+            (MaintenanceCause::AlreadyRunning, Refusal::AlreadyRunning),
+            (
+                MaintenanceCause::SchedulerOutlivedBound,
+                Refusal::BusyScheduler(ages),
+            ),
+            (
+                MaintenanceCause::WriterOutlivedBound,
+                Refusal::BusyWriter(ages),
+            ),
+            (
+                MaintenanceCause::WriteQueueFull,
+                Refusal::WriteQueueFull(ages),
+            ),
+            (MaintenanceCause::ReadsOpen, Refusal::BusyReads(ages)),
+        ] {
+            let busy = grax::MaintenanceBusy {
+                cause,
+                writer_age: age(7),
+                oldest_read_age: Observed::NotExamined,
+            };
+            let refused = CompactionError::Refused(MaintenanceError::Busy(busy));
+            assert_eq!(refusal_of(&refused), refusal);
+        }
+        let reads_only = grax::MaintenanceBusy {
+            cause: MaintenanceCause::ReadsOpen,
+            writer_age: Observed::Absent,
+            oldest_read_age: age(9),
+        };
+        assert_eq!(
+            refusal_of(&CompactionError::Refused(MaintenanceError::Busy(
+                reads_only
+            ))),
+            Refusal::BusyReads(WireBusyAges {
+                writer_age: WireObservedAge::Absent,
+                oldest_read_age: WireObservedAge::Present { age_ms: 9 },
+            })
+        );
+        for (under, code) in [
+            (StorageError::NoSpace, WireErrorCode::IoError),
+            (
+                StorageError::Corrupt("MARKER".into()),
+                WireErrorCode::Corruption,
+            ),
+        ] {
+            let error = CompactionError::Refused(MaintenanceError::Storage(under));
+            let refusal = refusal_of(&error);
+            assert_eq!(refusal, Refusal::Failed { code }, "{error:?}");
+            let text = to_json(&refusal).expect("encodes");
+            assert!(!text.contains("MARKER"), "{text}");
+        }
+        let failed = Refusal::Failed {
+            code: WireErrorCode::InternalError,
+        };
+        for (error, refusal) in [
+            (CompactionError::AlreadyRunning, Refusal::AlreadyRunning),
+            (CompactionError::NotHosted, failed),
+            (CompactionError::NotStarted, failed),
+            (CompactionError::Panicked, failed),
+            (
+                CompactionError::Refused(MaintenanceError::Storage(StorageError::Cancelled)),
+                Refusal::Cancelled,
+            ),
+            (
+                CompactionError::Refused(MaintenanceError::Storage(StorageError::DeadlineExceeded)),
+                Refusal::LimitReached,
+            ),
+        ] {
+            assert_eq!(refusal_of(&error), refusal, "{error:?}");
+        }
+        for (error, refusal) in [
+            (BackupError::AlreadyRunning, Refusal::AlreadyRunning),
+            (BackupError::ShuttingDown, Refusal::ShuttingDown),
+            (BackupError::Cancelled, Refusal::Cancelled),
+            (BackupError::LimitReached, Refusal::LimitReached),
+            (BackupError::NotHosted, failed),
+            (BackupError::NotStarted, failed),
+            (BackupError::Panicked, failed),
+        ] {
+            assert_eq!(refusal_of(&error), refusal, "{error:?}");
+        }
     }
 }

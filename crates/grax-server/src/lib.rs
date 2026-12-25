@@ -21,6 +21,7 @@ mod listener;
 mod listener_control;
 mod metrics;
 mod operator;
+mod operator_wire;
 mod panic_hook;
 mod query_registry;
 mod read_executor;
@@ -30,6 +31,7 @@ mod resolver;
 mod runtime_bridge;
 mod service;
 mod stop_join;
+mod write_limit;
 mod writer;
 
 /// Deterministic hook-driven acceptance proofs for the Slice 11b writer lane (serialization, bounded
@@ -67,6 +69,21 @@ pub use bootstrap::{
     ValidatedBootstrapPlan, ValidatedDatabasePath, SCHEMA_V1_VALUE_KEYS,
 };
 pub use config::ServerConfig;
+
+/// Every metric name `GET /metrics` can give, for a test that checks names.
+#[doc(hidden)]
+pub fn scrape_metric_names() -> Vec<&'static str> {
+    metrics::names()
+}
+
+/// Every name of the configuration, the environment and the command line, for the check of the
+/// public surface.
+#[doc(hidden)]
+pub fn configuration_surface_names() -> Vec<String> {
+    let mut names = bootstrap::configuration_names();
+    names.extend(host::surface_names().into_iter().map(str::to_owned));
+    names
+}
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
 pub use grax_storage::{CloseLimits, CloseStep};
 pub use host::{run_host, ExitClass, HostInput, HostRun, HostStop};
@@ -86,10 +103,11 @@ pub use hosted::{
 pub use backup::BackupError;
 pub use lifecycle::{FailureCause, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome};
 pub use operator::{CompactionError, OperationAtShutdown, OperationKind, OperationOutcome};
+pub use operator_wire::{backup_document, compaction_document};
 pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdownError};
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
-// HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, `GET /metrics`, and the
-// Slice 18 admin routes (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`); handlers, uniform
+// HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, `GET /ready`,
+// `GET /metrics`, and the Slice 18 admin routes (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`); handlers, uniform
 // error enum, and app state stay crate-private. Slice 14a adds the exhaustive `http_status_for`
 // mapping, re-exported so the external `tests/phase5_gate.rs` integration-test crate can exercise it
 // directly. Slice 19.3 adds `HttpAdapter` — the production builder (with a read-only

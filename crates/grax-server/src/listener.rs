@@ -45,6 +45,7 @@ use tokio::net::TcpListener;
 
 use crate::grpc::{spawn_grpc_listener, GrpcConfig, GrpcListenerError};
 use crate::http::{router_with_request_limit, DEFAULT_MAX_REQUEST_BYTES};
+use crate::write_limit::WriteLimitedListener;
 use crate::ExecutionService;
 
 /// The dedicated HTTP-listener configuration (Design Decision D7) — separate from the transport-neutral
@@ -385,6 +386,10 @@ fn build_http_graceful(
     cfg: &HttpConfig,
 ) -> impl std::future::Future<Output = Result<(), ListenerError>> + Send + 'static {
     let mut receiver = service.listener_control().subscribe(); // EAGER: runs when this fn is called, before router build, before the caller can spawn/return
+    let listener = WriteLimitedListener {
+        listener,
+        limit: service.slow_client_timeout(),
+    };
     let router = router_with_request_limit(service, cfg.max_response_bytes, cfg.max_request_bytes);
     let served = axum::serve(listener, router.into_make_service())
         .with_graceful_shutdown(async move { receiver.wait_for_stop().await }); // async move OWNS receiver (Send+'static)
@@ -425,6 +430,10 @@ fn build_http_graceful_observed(
     stop_observed: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> impl std::future::Future<Output = Result<(), ListenerError>> + Send + 'static {
     let mut receiver = service.listener_control().subscribe(); // EAGER: runs when this fn is called, before router build, before the caller can spawn/return
+    let listener = WriteLimitedListener {
+        listener,
+        limit: service.slow_client_timeout(),
+    };
     let router = router_with_request_limit(service, cfg.max_response_bytes, cfg.max_request_bytes);
     let served =
         axum::serve(listener, router.into_make_service()).with_graceful_shutdown(async move {

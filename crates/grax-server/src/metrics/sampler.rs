@@ -12,7 +12,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use grax_core::MemoryGovernor;
+use grax::log::DroppedEvents;
 use grax_storage::{
     resident_size, Availability, ConformanceSample, Database, Figure, IndexState, IndexSummary,
     IndexSummaryUnavailable, MeasurementAvailability, MemoryAccounting, StorageError,
@@ -199,6 +199,11 @@ impl Sampler {
         publish_recovery(&self.registry, elapsed, log_bytes);
     }
 
+    /// Has each render read the count of records the server's log dropped.
+    pub(crate) fn watch_log(&self, dropped: DroppedEvents) {
+        let _ = self.registry.log_dropped.set(dropped);
+    }
+
     /// Ask the thread to end, without waiting for it. No read starts after it has seen this.
     pub(crate) fn stop(&self) {
         self.thread.stop(|stop| {
@@ -229,7 +234,7 @@ pub(super) fn sample(registry: &Registry, store: &Database, group: Group, began:
         Group::Engine => {
             let signals = store.store_signals();
             let accounting = store.memory_accounting();
-            publish_engine(registry, began, &signals, &accounting, store.governor());
+            publish_engine(registry, began, &signals, &accounting, store);
         }
         Group::Files => {
             let signals = store.store_file_signals();
@@ -237,16 +242,33 @@ pub(super) fn sample(registry: &Registry, store: &Database, group: Group, began:
         }
         Group::Index => publish_index(registry, store.index_summary(INDEX_ROW_BUDGET), began),
         Group::Process => {
-            registry.publish(group, began, |signal| process_reading(store, signal));
+            // Read once, so that the figure and its comparison with the ceiling agree.
+            let resident = reading(&resident_size());
+            let cap = store.governor().cap();
+            registry.publish(group, began, |signal| {
+                process_reading(store, resident, cap, signal)
+            });
         }
         // Not sampled.
-        Group::Recovery | Group::Health => {}
+        Group::Recovery | Group::Health | Group::Readiness | Group::Log => {}
     }
 }
 
-fn process_reading(store: &Database, signal: Signal) -> Reading {
+/// Whether a resident size that was read is above `ceiling`. One that was not read stays so.
+pub(super) fn over_ceiling(resident: Reading, ceiling: usize) -> Reading {
+    match resident {
+        Reading::Value(bytes) => {
+            let ceiling = u64::try_from(ceiling).unwrap_or(u64::MAX);
+            Reading::Value(u64::from(bytes > ceiling))
+        }
+        unread => unread,
+    }
+}
+
+fn process_reading(store: &Database, resident: Reading, cap: usize, signal: Signal) -> Reading {
     match signal {
-        Signal::ResidentBytes => reading(&resident_size()),
+        Signal::ResidentBytes => resident,
+        Signal::ResidentOverCeiling => over_ceiling(resident, cap),
         Signal::PeakResidentBytes => reading(&ConformanceSample::peak_resident_size()),
         Signal::OpenReads => Reading::Value(store.open_read_txn_count()),
         Signal::OpenReadsMax => Reading::Value(store.max_open_read_txns()),
@@ -336,10 +358,13 @@ pub(super) fn publish_engine(
     began: Instant,
     signals: &StoreSignals,
     accounting: &Result<MemoryAccounting, StorageError>,
-    governor: &MemoryGovernor,
+    store: &Database,
 ) {
+    let pressure = accounting.as_ref().ok();
+    let pressure = pressure.map(|accounting| store.classify_pressure(accounting));
     registry.publish(Group::Engine, began, |signal| {
-        memory_reading(accounting, governor, &registry.high_water, signal)
+        let (governor, marks) = (store.governor(), &registry.high_water);
+        memory_reading(accounting, pressure.as_ref(), governor, marks, signal)
             .unwrap_or_else(|| engine_reading(signals, signal))
     });
 }
@@ -402,7 +427,17 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         | Signal::RecoveryOpenTime
         | Signal::RecoveryLogBytes
         | Signal::HealthState(_)
-        | Signal::BackgroundErrors => Reading::Unavailable(Reason::NotSampled),
+        | Signal::BackgroundErrors
+        | Signal::ReadinessIs(_)
+        | Signal::ReasonHolds(_)
+        | Signal::ReadinessGeneration
+        | Signal::ServiceStateIs(_)
+        | Signal::PressureIs(_)
+        | Signal::ObservedHealth(_)
+        | Signal::HoldObserved(..)
+        | Signal::HoldRemaining(_)
+        | Signal::ResidentOverCeiling
+        | Signal::DroppedLogRecords => Reading::Unavailable(Reason::NotSampled),
         // Read by `memory_reading`.
         Signal::ClassInfo(_)
         | Signal::ClassBound(_)
@@ -416,7 +451,8 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         | Signal::QueryReservedPeak
         | Signal::MemtableActive
         | Signal::MemtableUnflushed
-        | Signal::MemtableRetained => Reading::Unavailable(Reason::NotSampled),
+        | Signal::MemtableRetained
+        | Signal::PressureRaised(_) => Reading::Unavailable(Reason::NotSampled),
     }
 }
 
@@ -473,6 +509,17 @@ fn file_reading(signals: &StoreFileSignals, signal: Signal) -> Reading {
         | Signal::RecoveryOpenTime
         | Signal::RecoveryLogBytes
         | Signal::HealthState(_)
-        | Signal::BackgroundErrors => Reading::Unavailable(Reason::NotSampled),
+        | Signal::BackgroundErrors
+        | Signal::ReadinessIs(_)
+        | Signal::ReasonHolds(_)
+        | Signal::ReadinessGeneration
+        | Signal::ServiceStateIs(_)
+        | Signal::PressureIs(_)
+        | Signal::ObservedHealth(_)
+        | Signal::HoldObserved(..)
+        | Signal::HoldRemaining(_)
+        | Signal::ResidentOverCeiling
+        | Signal::PressureRaised(_)
+        | Signal::DroppedLogRecords => Reading::Unavailable(Reason::NotSampled),
     }
 }

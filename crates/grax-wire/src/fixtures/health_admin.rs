@@ -12,12 +12,14 @@ use crate::{
     WireConditionObserved, WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor,
     WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind,
     WireMemoryPressure, WireReadiness, WireReadinessHold, WireReadinessReason as Reason,
-    WireSchemaResponse, WireServiceState, WireStorageHealth, WireStorageHealthState, WireVersion,
+    WireReadinessResponse, WireSchemaResponse, WireServiceState, WireStorageHealth,
+    WireStorageHealthState, WireVersion,
 };
 
 pub(super) fn cases() -> Vec<FixtureCase> {
     let mut cases = Vec::new();
     health_cases(&mut cases);
+    readiness_cases(&mut cases);
     admin_cases(&mut cases);
     cases
 }
@@ -127,6 +129,34 @@ fn health_cases(cases: &mut Vec<FixtureCase>) {
     }
 }
 
+/// The `GET /ready` document; it has no `grax.v1` message.
+fn readiness_cases(cases: &mut Vec<FixtureCase>) {
+    let hold = |reason, condition_observed, remaining_ms| WireReadinessHold {
+        reason,
+        condition_observed,
+        remaining_ms,
+    };
+    let document = WireReadinessResponse {
+        format_version: WireVersion::CURRENT,
+        readiness: WireReadiness::NotReady,
+        reasons: vec![Reason::Maintenance, Reason::Stalled, Reason::MemoryPressure],
+        holds: vec![
+            hold(
+                Reason::Stalled,
+                WireConditionObserved::Absent,
+                9_007_199_254_740_993,
+            ),
+            hold(Reason::MemoryPressure, WireConditionObserved::Unknown, 4000),
+        ],
+        generation: 9_007_199_254_740_993,
+    };
+    cases.push(json_case(
+        FixtureFamily::Health,
+        "readiness_populated",
+        &document,
+    ));
+}
+
 /// The spec examples (spec :384, :425, :486, :517) byte for byte.
 fn admin_cases(cases: &mut Vec<FixtureCase>) {
     use FixtureFamily::Admin;
@@ -149,6 +179,14 @@ fn admin_cases(cases: &mut Vec<FixtureCase>) {
         progress: Some("3".to_owned()),
     };
     cases.push(json_case(Admin, "index_job", &job));
+    let failed = WireIndexJob {
+        job_id: 1,
+        generation: 1,
+        state: WireIndexJobState::Failed,
+        error: Some("The index build failed.".to_owned()),
+        ..job
+    };
+    cases.push(json_case(Admin, "index_job_failed", &failed));
     let list = WireIndexList {
         format_version: WireVersion::CURRENT,
         indexes: vec![WireIndexDescriptor {
@@ -176,9 +214,9 @@ fn admin_cases(cases: &mut Vec<FixtureCase>) {
 /// The documents of the operator operations: JSON only.
 fn operator_cases(cases: &mut Vec<FixtureCase>) {
     use crate::{
-        WireBusyAges, WireCompactionEnd, WireCompactionReport, WireCompactionRequest,
-        WireCompactionWork, WireErrorCode, WireFigure, WireFilesChanged, WireObservedAge,
-        WireOperationRefusal,
+        WireBackupReport, WireBackupRequest, WireBusyAges, WireCompactionEnd, WireCompactionReport,
+        WireCompactionRequest, WireCompactionWork, WireErrorCode, WireFigure, WireFilesChanged,
+        WireObservedAge, WireOperationRefusal,
     };
     use FixtureFamily::Admin;
     cases.push(json_case(
@@ -204,6 +242,22 @@ fn operator_cases(cases: &mut Vec<FixtureCase>) {
         ..completed
     };
     cases.push(json_case(Admin, "compaction_report_stopped", &stopped));
+    let request = WireBackupRequest {
+        label: "nightly-1".to_owned(),
+    };
+    cases.push(json_case(Admin, "backup_request", &request));
+    let report = WireBackupReport {
+        database_id: grax_core::DatabaseId(0x1234),
+        commit_seq: 9_007_199_254_740_993,
+        store_schema: 5,
+        size_bytes: 1_048_576,
+        files_linked: 7,
+        files_copied: 2,
+        new_table_file_observed: false,
+        elapsed_ms: 40,
+        lane_held_ms: 3,
+    };
+    cases.push(json_case(Admin, "backup_report", &report));
     let busy = WireOperationRefusal::BusyReads(WireBusyAges {
         writer_age: WireObservedAge::Absent,
         oldest_read_age: WireObservedAge::Present {

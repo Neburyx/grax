@@ -52,6 +52,38 @@ export function hasEntity(rows: Rows, count = rows.length): boolean {
   return someIn(rows, count, () => true);
 }
 
+type Held = NodeCell | EdgeCell | PathCell;
+
+/**
+ * Each entity and path of `cell`, in order, and `undefined` for each other value passed, so that a
+ * caller can pause among those too. Map keys and the properties of an entity are not looked into.
+ */
+function* walk(cell: Cell): Generator<Held | undefined, void> {
+  if (cell !== null && typeof cell === 'object') {
+    if (Array.isArray(cell)) {
+      for (const item of cell) yield* walk(item);
+      return;
+    }
+    if (cell.type === 'node' || cell.type === 'edge' || cell.type === 'path') {
+      yield cell;
+      return;
+    }
+    if (cell.type === 'map') {
+      for (const value of cell.entries.values()) yield* walk(value);
+      return;
+    }
+  }
+  yield undefined;
+}
+
+/** The same of the first `count` rows. */
+function* walkRows(rows: Rows, count: number): Generator<Held | undefined, void> {
+  const end = Math.min(count, rows.length);
+  for (let at = 0; at < end; at++) {
+    for (const cell of rows[at] ?? []) yield* walk(cell);
+  }
+}
+
 function nodeOf(graph: Graph, id: string): GraphNode {
   let node = graph.nodes.get(id);
   if (!node) {
@@ -71,7 +103,7 @@ function addEdge(graph: Graph, cell: EdgeCell): void {
   graph.edges.set(cell.id, { id: cell.id, source: cell.src, target: cell.dst, entity: cell });
 }
 
-function addPath(graph: Graph, path: PathCell): void {
+function* addPath(graph: Graph, path: PathCell, due: () => boolean): Generator<void, void> {
   graph.hasPath = true;
   let source: string | undefined;
   for (const [at, target] of path.nodes.entries()) {
@@ -82,17 +114,29 @@ function addPath(graph: Graph, path: PathCell): void {
       graph.edges.set(id, { id, source, target, entity: null });
     }
     source = target;
+    if (due()) yield;
   }
 }
 
-/** The graph of the first `count` rows. */
-export function buildGraph(rows: Rows, count = rows.length): Graph {
+/** How many values, the nodes of paths among them, are passed between two askings to pause. */
+const ASK_EVERY = 256;
+
+/** Builds the graph of the first `count` rows, and yields wherever `due` says it is time to. */
+export function* graphSteps(rows: Rows, count: number, due: () => boolean): Generator<void, Graph> {
   const graph: Graph = { nodes: new Map(), edges: new Map(), hasPath: false };
-  someIn(rows, count, (cell) => {
-    if (cell.type === 'node') nodeOf(graph, cell.id).entity ??= cell;
-    else if (cell.type === 'edge') addEdge(graph, cell);
-    else addPath(graph, cell);
-    return false;
-  });
+  let passed = 0;
+  const paused = () => ++passed % ASK_EVERY === 0 && due();
+  for (const cell of walkRows(rows, count)) {
+    if (cell?.type === 'node') nodeOf(graph, cell.id).entity ??= cell;
+    else if (cell?.type === 'edge') addEdge(graph, cell);
+    else if (cell) yield* addPath(graph, cell, paused);
+    if (paused()) yield;
+  }
   return graph;
+}
+
+/** The graph of the first `count` rows, built in one go. */
+export function buildGraph(rows: Rows, count = rows.length): Graph {
+  // Never due, so the first step is the last.
+  return graphSteps(rows, count, () => false).next().value as Graph;
 }

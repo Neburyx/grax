@@ -11,8 +11,11 @@ import {
   pathLine,
   pathLoop,
 } from 'sigma/rendering';
+import type { CameraState } from 'sigma/types';
 import { type Colours, type Drawing, mapGraph, type Position } from './graph.ts';
 import type { Drawn } from './limits.ts';
+
+export type { CameraState };
 
 /** The page's colours, read anew at each draw. */
 export type Paint = { colours: Colours; canvas: string; text: string };
@@ -22,6 +25,8 @@ export type View = {
   drawing: Drawing;
   /** Takes the colours again; positions and the view stay. */
   repaint: () => void;
+  /** Where the reader has zoomed and panned to, to be given to a later drawing. */
+  camera: () => CameraState;
   /** Gives back the context and everything that was put into the container. */
   kill: () => void;
 };
@@ -93,6 +98,7 @@ export function draw(
   paint: () => Paint,
   kept: ReadonlyMap<string, Position>,
   lost: () => void,
+  camera?: CameraState,
 ): View {
   const drawing = mapGraph(drawn, paint().colours, kept);
   paintOn(drawing, drawn, paint());
@@ -140,6 +146,8 @@ export function draw(
     },
   });
 
+  if (camera) renderer.getCamera().setState(camera);
+
   /** Ctrl or ⌘ with the wheel zooms about the pointer; the browser would zoom the page. */
   const zoom = (event: WheelEvent) => {
     if (!event.ctrlKey && !event.metaKey) return;
@@ -179,6 +187,7 @@ export function draw(
   return {
     drawing,
     repaint: () => paintOn(drawing, drawn, paint()),
+    camera: () => renderer.getCamera().getState(),
     kill,
   };
 }

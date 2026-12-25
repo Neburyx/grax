@@ -1,4 +1,7 @@
 /** What a graph of a result holds and what of it is drawn. No drawing library is loaded by this. */
+
+export type { CameraState, Paint, View } from './draw.ts';
+export type { Colours, Drawing, Position } from './graph.ts';
 export {
   type Caption,
   type Drawn,
@@ -14,11 +17,10 @@ export {
   type Graph,
   type GraphEdge,
   type GraphNode,
+  graphSteps,
   hasEntity,
   type NodeCell,
 } from './model.ts';
-export type { Paint, View } from './draw.ts';
-export type { Colours, Drawing, Position } from './graph.ts';
 export type { Arrangement } from './run.ts';
 export const loadDrawing = () => import('./draw.ts');
 export const loadMapping = () => import('./graph.ts');

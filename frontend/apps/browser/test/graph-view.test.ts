@@ -1,7 +1,14 @@
 import type { Cell } from '@grax/wire';
 import { describe, expect, it } from 'vitest';
 import type { Table } from '../src/format/json.ts';
-import { colours, drawnText, graphOf, named, offersGraph } from '../src/views/graph-view.tsx';
+import {
+  colours,
+  drawnText,
+  graphInSlices,
+  graphOf,
+  named,
+  offersGraph,
+} from '../src/views/graph-view.tsx';
 
 const node = (id: string, name?: Cell): Cell => ({
   type: 'node',
@@ -84,5 +91,29 @@ describe('the name of a drawing', () => {
     expect(named(drawn)).toBe(
       'Graph of 2 nodes and 0 relationships. The Table view holds the same information.',
     );
+  });
+});
+
+describe('a model built in slices', () => {
+  const many = table(...Array.from({ length: 1_000 }, (_, at) => node(`${at}`)));
+  /** A clock by which a slice is over at every asking. */
+  const hurried = () => {
+    let at = 0;
+    return () => (at += 60);
+  };
+
+  it('gives its turn to what was asked before it ends', async () => {
+    const order: string[] = [];
+    setTimeout(() => order.push('click'), 0);
+    const drawn = await graphInSlices(many, 1_000, new AbortController().signal, hurried());
+    order.push('built');
+    expect(order).toEqual(['click', 'built']);
+    expect(drawn).toEqual(graphOf(many, 1_000));
+  });
+
+  it('comes to nothing once it is stopped between two', async () => {
+    const stopped = new AbortController();
+    setTimeout(() => stopped.abort(), 0);
+    expect(await graphInSlices(many, 1_000, stopped.signal, hurried())).toBeUndefined();
   });
 });

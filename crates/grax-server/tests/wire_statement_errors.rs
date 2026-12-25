@@ -8,20 +8,22 @@ mod grpc;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfig};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    decode_error_response, decode_terminal_envelope, proto, to_json, WireErrorCode,
-    WireErrorResponse, WireExecutionMode, WireFramingPreference, WireQueryHandle, WireRequest,
-    WireTerminalBody, WireTerminalEnvelope, WIRE_VERSION,
+    decode_error_response, decode_index_list, decode_terminal_envelope, proto, to_json,
+    WireEffectiveDeadline, WireErrorCode, WireErrorResponse, WireExecutionMode,
+    WireFramingPreference, WireIndexState, WireQueryHandle, WireRequest, WireTerminalBody,
+    WireTerminalEnvelope, WIRE_VERSION,
 };
 use prost::Message as _;
 use tower::ServiceExt as _;
 
-/// A word every failing statement carries, which no answer may repeat.
+/// A word that failing statements carry in their names and values, which no answer may repeat.
 const MARKER: &str = "Zq7Marker";
 
 /// Text of the engine, of its types and of a failure's own description.
@@ -35,8 +37,11 @@ const SEED: [&str; 4] = [
     "CREATE (:Big {v: 9223372036854775807})",
 ];
 
-/// Everything a failed statement could have changed, read back.
+/// What a failed statement could have changed, read back beside the schema and the index list.
 const CONTENTS: [&str; 2] = ["MATCH (n) RETURN n", "MATCH ()-[r]->() RETURN r"];
+
+/// The deadline an admitted statement is given when it asks for none, in milliseconds.
+const DEADLINE_MS: u64 = 30_000;
 
 /// Where a statement is turned away, which decides the shape of the two answers.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,7 +96,38 @@ impl Store {
                 .await;
             assert!(status.is_success(), "{statement}: {status} {body}");
         }
+        store.indexes_online().await;
         store
+    }
+
+    /// Waits for the index builder, so that the values of the indexed property are checked and
+    /// the index list no longer changes.
+    async fn indexes_online(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let body = self.get("/indexes").await;
+            let list = decode_index_list(body.as_bytes()).unwrap();
+            if list
+                .indexes
+                .iter()
+                .all(|index| index.state == WireIndexState::Online)
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{body}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    async fn get(&self, uri: &str) -> String {
+        let request = Request::get(uri)
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
     }
 
     async fn post(
@@ -147,7 +183,7 @@ impl Store {
         grpc::call_message_with_header(adapter, "Run", &request, "host", "localhost").await
     }
 
-    /// The nodes, the relationships and the names the store knows.
+    /// The nodes, the relationships, the names and the indexes the store knows.
     async fn contents(&self) -> Vec<String> {
         let mut contents = Vec::new();
         for statement in CONTENTS {
@@ -156,14 +192,8 @@ impl Store {
             assert_eq!(status, StatusCode::OK, "{statement}: {body}");
             contents.push(body.replace(handle.as_str(), ""));
         }
-        let request = Request::get("/schema")
-            .header(header::HOST, "localhost")
-            .body(Body::empty())
-            .unwrap();
-        let response = self.app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        contents.push(String::from_utf8(bytes.to_vec()).unwrap());
+        contents.push(self.get("/schema").await);
+        contents.push(self.get("/indexes").await);
         contents
     }
 
@@ -205,17 +235,23 @@ impl Store {
                 assert_eq!(body, to_json(&expected).unwrap(), "{what}");
             }
             Turned::Running | Turned::Reading => {
-                let envelope = decode_terminal_envelope(body.as_bytes()).unwrap();
                 let expected = WireTerminalEnvelope {
                     format_version: WIRE_VERSION,
                     handle: Some(handle),
-                    effective_deadline: envelope.effective_deadline,
+                    effective_deadline: Some(WireEffectiveDeadline {
+                        timeout_ms: DEADLINE_MS,
+                        clamped: false,
+                    }),
                     body: WireTerminalBody::Error {
                         code: failure.code,
                         message: failure.message.to_owned(),
                     },
                 };
-                assert_eq!(envelope, expected, "{what}");
+                assert_eq!(
+                    decode_terminal_envelope(body.as_bytes()).unwrap(),
+                    expected,
+                    "{what}"
+                );
                 assert_eq!(body, to_json(&expected).unwrap(), "{what}");
             }
         }
@@ -273,22 +309,22 @@ impl Store {
     }
 }
 
-/// The column names, no rows, and last the terminal record that holds the error.
+/// One record of column names, then the terminal record that holds the error.
 fn assert_terminal(
     what: &str,
     outcome: &grpc::GrpcOutcome,
     handle: &WireQueryHandle,
     failure: &Failure,
 ) {
-    let mut records = outcome.decode_all::<proto::RowBatch>();
-    let last = records.pop().expect("a terminal record");
-    for record in records {
-        assert!(
-            matches!(record.body, Some(proto::row_batch::Body::Header(_))),
-            "{what}: {record:?}"
-        );
-    }
-    let Some(proto::row_batch::Body::Terminal(terminal)) = last.body else {
+    let records = outcome.decode_all::<proto::RowBatch>();
+    let [header, last] = records.as_slice() else {
+        panic!("{what}: not a header and a terminal: {records:?}");
+    };
+    assert!(
+        matches!(header.body, Some(proto::row_batch::Body::Header(_))),
+        "{what}: {header:?}"
+    );
+    let Some(proto::row_batch::Body::Terminal(terminal)) = &last.body else {
         panic!("{what}: no terminal record: {last:?}");
     };
     assert_eq!(terminal.format_version, WIRE_VERSION.0, "{what}");
@@ -297,7 +333,15 @@ fn assert_terminal(
         Some(proto::wire_query_handle_to_proto(handle)),
         "{what}"
     );
-    let Some(proto::terminal_envelope::Body::Error(error)) = terminal.body else {
+    assert_eq!(
+        terminal
+            .effective_deadline
+            .as_ref()
+            .map(|deadline| (deadline.timeout_ms, deadline.clamped)),
+        Some((DEADLINE_MS, false)),
+        "{what}"
+    );
+    let Some(proto::terminal_envelope::Body::Error(error)) = &terminal.body else {
         panic!("{what}: not an error: {terminal:?}");
     };
     assert_eq!(

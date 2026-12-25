@@ -96,7 +96,7 @@ const FAILED = `not_permitted storage_unavailable syntax_error unsupported_state
   request_too_large write_too_large arithmetic_overflow node_not_found edge_not_found
   missing_endpoint node_has_edges index_encoding_error index_already_exists index_not_found`;
 /** `failed` when reading, else `unknown`. */
-const UNKNOWN = `invalid_argument busy io_error corruption internal_error codec_error
+const UNKNOWN = `outcome_unknown invalid_argument busy io_error corruption internal_error codec_error
   resource_limit capacity_error response_buffer_overflow database_busy scheduler_already_running
   scheduler_panicked scheduler_stopped already_serving invalid_configuration unsupported_file
   migration_required index_job_not_found`;
@@ -161,7 +161,7 @@ it('has a case for every fixture of an end, and every code and reason of the wir
   const lower = (list: readonly string[]) => list.map((name) => name.toLowerCase()).sort();
   expect(ERRORS.map(([name]) => name).sort()).toEqual(lower(ERROR_CODES));
   expect(REASONS.map(([reason]) => reason).sort()).toEqual(lower(TERMINAL_REASONS));
-  expect([names(FAILED).length, names(UNKNOWN).length, ERRORS.length]).toEqual([21, 18, 41]);
+  expect([names(FAILED).length, names(UNKNOWN).length, ERRORS.length]).toEqual([21, 19, 42]);
 });
 
 it.each(ERRORS)('tells the error %s as %s when reading, %s when writing', async (name, ...want) => {

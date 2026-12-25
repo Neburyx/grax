@@ -182,8 +182,8 @@ pub enum PhysicalOp {
         child: Option<Box<PhysicalOp>>,
         span: Span,
     },
-    /// A `SeedKind::Carried` slot's own inline pattern-property filters (`WITH a MATCH (a {x:1})-
-    /// [:R]->(b)`) — that slot gets no scan node of its own (its value is already in the row) and,
+    /// What the pattern says about a `SeedKind::Carried` slot: its labels and its own inline
+    /// pattern-property filters (`WITH a MATCH (a:L {x:1})-[:R]->(b)`) — that slot gets no scan node of its own (its value is already in the row) and,
     /// unlike a `SeedKind::Build` slot, is not guaranteed to ever be the target of a later `Close`
     /// either (it can just as well drive an ordinary `Expand`), so there is nowhere else in the
     /// tree to attach them. `child` is `Unit` when this is the very first thing in the walk, or
@@ -195,6 +195,8 @@ pub enum PhysicalOp {
         /// operator, this node has no other slot field). `pushed_where` conjuncts reference their
         /// variables by name and are self-contained, but `prop_filters` are keyed by property alone.
         slot: Slot,
+        /// Every label the pattern requires on `slot`.
+        labels: Vec<LabelId>,
         prop_filters: Vec<(BoundPropKey, Expr)>,
         pushed_where: Vec<Expr>,
         span: Span,
@@ -874,7 +876,12 @@ fn lower_close(
     build_targets: &HashMap<Slot, (SelectedIndex, SeekSource)>,
 ) -> PhysicalOp {
     let (from, to, direction) = driving_side(rel, bound_slots);
-    let target = match build_targets.get(&to) {
+    // A build set stands in for `to` only until a hop has bound it: every later hop closes on that
+    // node.
+    let build = build_targets
+        .get(&to)
+        .filter(|_| !bound_slots.contains(&to));
+    let target = match build {
         Some((selected, seek)) => PhysicalCloseTarget::BuildSet {
             key: selected.key,
             selected: *selected,
@@ -1088,18 +1095,20 @@ fn lower_pattern_inner(
                 // (whose own filters are picked up at its eventual closing step, since `to_prop_
                 // filters` is fetched unconditionally there), a carried slot may *never* be the
                 // target of any `Close` in this pattern (it can just as well be the driving side of
-                // an ordinary `Expand`) -- so its own inline filters, if any, have nowhere else to
-                // attach and must be checked here, wrapping whatever `current` already is (or a
+                // an ordinary `Expand`) -- so its labels and inline filters, if any, have nowhere
+                // else to attach and must be checked here, wrapping whatever `current` already is (or a
                 // fresh `Unit` if this is the very first thing in the walk).
                 bound_slots.insert(*slot);
                 let (pf, pw, span) = collect_scan_filters(graph, *slot);
+                let labels = slot_known_labels(graph, *slot);
                 let base = current.take().unwrap_or(PhysicalOp::Unit { span });
-                current = Some(if pf.is_empty() && pw.is_empty() {
+                current = Some(if labels.is_empty() && pf.is_empty() && pw.is_empty() {
                     base
                 } else {
                     PhysicalOp::ResidualFilter {
                         child: Box::new(base),
                         slot: *slot,
+                        labels,
                         prop_filters: pf,
                         pushed_where: pw,
                         span,

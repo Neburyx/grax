@@ -10,6 +10,8 @@ const GLOBAL_OBJECTS = new Set([
 ]);
 const WORKERS = new Set(['Worker', 'SharedWorker']);
 const ABSOLUTE = /^([a-z][a-z0-9+.-]*:|\/\/)/i;
+/** The layout package's own worker, which it builds from a `blob:` address. */
+const BLOB_WORKER = /^graphology-layout-forceatlas2\/(web)?worker(\.js)?$/;
 const IMPORTS = new Set([
   'ImportDeclaration',
   'ExportNamedDeclaration',
@@ -84,6 +86,7 @@ export async function boundaryBreaches(path: string, source: string): Promise<st
 
   const checkImport = (specifier: string | undefined) => {
     if (specifier === undefined) return breach('import of a computed name');
+    if (BLOB_WORKER.test(specifier)) return breach(`a worker from a blob: ${specifier}`);
     if (specifier.startsWith('.')) {
       checkRelative(specifier);
     } else if (isWire) {

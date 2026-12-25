@@ -23,6 +23,7 @@ use super::{
     ReadCheckOutcome, Readiness, Reason, StorageReading, WriteCheckOutcome,
 };
 use crate::{
+    failing_work::FailingWork,
     lifecycle::Lifecycle,
     read_executor::{ActiveServiceGuardCell, DatabaseCell},
     ServiceState,
@@ -47,6 +48,8 @@ pub struct ReadinessSnapshot {
     pub evaluation: Evaluation,
     /// What the latest poll read, `None` until a poll has ended.
     pub last_reading: Option<LastReading>,
+    /// The index scheduler's state and failures as last seen, `None` before it was looked at.
+    pub(crate) scheduler: Option<(SchedulerState, SchedulerObservation)>,
     /// Whether that reading was current when this answer was made.
     reading_is_current: bool,
 }
@@ -83,6 +86,7 @@ impl ReadinessSnapshot {
                 .map(|last| (last.health, last.background_errors, last.memory_pressure))
         };
         self.evaluation == other.evaluation
+            && self.scheduler == other.scheduler
             && read(self) == read(other)
             && self.published_pressure() == other.published_pressure()
     }
@@ -234,6 +238,10 @@ impl Shared {
             lifecycle: observation.lifecycle,
             evaluation,
             last_reading,
+            scheduler: state
+                .live
+                .as_ref()
+                .map(|live| (live.scheduler, live.scheduler_ticks)),
             reading_is_current: limits.is_current(taken_at, now),
         };
         if let Some(last) = &state.snapshot {
@@ -442,12 +450,18 @@ impl Poller {
     ) -> std::io::Result<()> {
         let live = database.clone();
         let _ = self.shared.database.set(database.clone());
+        let mut failing = FailingWork::default();
         self.start(store_probe(database, guard), move || {
-            live.peek(|db| Live {
-                recorded: db.write_refusal(),
-                scheduler: db.scheduler_state(),
-                scheduler_ticks: db.scheduler_observation(),
-            })
+            let (seen, failures) = live.peek(|db| {
+                let seen = Live {
+                    recorded: db.write_refusal(),
+                    scheduler: db.scheduler_state(),
+                    scheduler_ticks: db.scheduler_observation(),
+                };
+                (seen, db.scheduler_failures())
+            })?;
+            failing.note(&failures);
+            Some(seen)
         })
     }
 

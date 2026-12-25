@@ -1,8 +1,8 @@
 //! `GET /metrics`: the registry of the store's metrics and its text exposition.
 //!
-//! A scrape renders what the registry holds. It reads nothing from the engine and waits on nothing
-//! but the registry's own short lock, so it answers in every service state. The service's
-//! [`Sampler`] fills the registry.
+//! A scrape renders what the registry holds, then the scheduler's figures as they are now. It reads
+//! nothing from the engine and waits on short locks only, so it answers in every service state. The
+//! service's [`Sampler`] fills the registry.
 
 mod catalogue;
 #[cfg(test)]
@@ -11,6 +11,9 @@ mod registry;
 mod sampler;
 #[cfg(test)]
 mod sampler_tests;
+mod scheduler;
+#[cfg(test)]
+mod scheduler_tests;
 #[cfg(test)]
 mod shutdown_tests;
 #[cfg(test)]
@@ -27,6 +30,7 @@ use crate::http::{finalize_with_correlation, AppState};
 #[cfg(test)]
 pub(crate) use sampler::plant_sample_hook;
 pub(crate) use sampler::Sampler;
+pub(crate) use scheduler::SchedulerReport;
 
 /// The text exposition format version the body is written in.
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -39,7 +43,11 @@ pub(crate) fn route() -> MethodRouter<AppState> {
     get(|State(state): State<AppState>| async move {
         let request_id = state.service().next_request_id();
         let start = Instant::now();
-        let body = state.service().sampler().render(start);
+        let service = state.service();
+        let mut body = service.sampler().render(start);
+        let snapshot = service.readiness();
+        let report = service.scheduler_report();
+        scheduler::write(&mut body, snapshot.scheduler, report.as_ref());
         let response = ([(header::CONTENT_TYPE, CONTENT_TYPE)], body).into_response();
         finalize_with_correlation(&request_id, "GET /metrics", "none", start, Ok(response))
     })

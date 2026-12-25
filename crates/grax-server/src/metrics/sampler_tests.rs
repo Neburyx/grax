@@ -6,13 +6,16 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use grax::{Database, SchedulerConfig};
-use grax_core::PropMap;
-use grax_storage::{Database as StorageDatabase, FaultPlan, FigureAnswer, FigureProperty};
+use grax_core::{MemoryOwner, PropMap};
+use grax_storage::{
+    Availability, BoundKind, BoundUnit, ClassUse, Database as StorageDatabase, FaultPlan, Figure,
+    FigureAnswer, FigureProperty, MemoryAccounting, MemoryClass, MemoryClassName, StorageError,
+};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 use super::catalogue::Group;
 use super::registry::{Reason, Registry, READ_LIMIT};
-use super::sampler::{sample, Sampler};
+use super::sampler::{publish_engine, sample, Sampler};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -69,6 +72,315 @@ fn a_failed_figure_fails_alone_and_a_wholly_failed_read_keeps_the_old_age() {
     assert!(!shown.contains_key("store_physical_bytes"));
     assert_eq!(shown[&unavailable("store_physical_bytes")], "1");
     assert_eq!(shown[age], "5.000");
+}
+
+/// One read of the engine group over `accounting`.
+fn publish_accounting(
+    registry: &Registry,
+    store: &StorageDatabase,
+    accounting: Result<MemoryAccounting, StorageError>,
+) -> BTreeMap<String, String> {
+    let now = Instant::now();
+    let signals = store.store_signals();
+    publish_engine(registry, now, &signals, &accounting, store.governor());
+    lines(&registry.render(now))
+}
+
+#[test]
+fn a_high_water_mark_keeps_the_largest_use_through_lower_and_failed_reads() {
+    let owned = store("sampler-high-water", &FaultPlan::new());
+    let storage = owned.handle();
+    let registry = Registry::new();
+    let used = "store_memory_used_bytes{class=\"native_overhead\"}";
+    let mark = "store_memory_sampled_high_water_bytes{class=\"native_overhead\"}";
+    let read = |answer: Result<u64, String>| {
+        let accounting = storage.memory_accounting_overriding_for_test(
+            "default",
+            "rocksdb.estimate-table-readers-mem",
+            answer,
+        );
+        publish_accounting(&registry, storage, accounting)
+    };
+
+    let low = read(Ok(1_000));
+    assert_eq!(low[mark], low[used]);
+    let high = read(Ok(9_000_000));
+    assert_eq!(high[mark], high[used]);
+    let lower = read(Ok(2_000));
+    assert_ne!(lower[used], high[used]);
+    assert_eq!(lower[mark], high[mark]);
+    let failed = read(Err("injected".to_owned()));
+    assert!(!failed.contains_key(used) && !failed.contains_key(mark));
+    assert_eq!(read(Ok(2_000))[mark], high[mark]);
+    // Only part of the class is counted, and the mark says so too.
+    let partial = "store_metric_partial{metric=\"store_memory_sampled_high_water_bytes\",\
+                   series=\"class=native_overhead\"}";
+    assert_eq!(read(Ok(1))[partial], "1");
+}
+
+#[test]
+fn a_failed_memory_figure_fails_only_what_is_read_from_it() {
+    let owned = store("sampler-memory-failed", &FaultPlan::new());
+    let storage = owned.handle();
+    let registry = Registry::new();
+    let failed = |metric: &str, series: &str| {
+        format!(
+            "store_metric_unavailable{{metric=\"{metric}\",series=\"{series}\",\
+             reason=\"read_failed\"}}"
+        )
+    };
+
+    let accounting = storage.memory_accounting_overriding_for_test(
+        "default",
+        "rocksdb.cur-size-active-mem-table",
+        Err("injected".to_owned()),
+    );
+    let shown = publish_accounting(&registry, storage, accounting);
+    let gone: Vec<_> = shown
+        .keys()
+        .filter(|series| series.ends_with("reason=\"read_failed\"}"))
+        .collect();
+    assert_eq!(gone, [&failed("store_memtable_active_bytes", "")]);
+
+    let lost = Err(StorageError::Io("injected".to_owned()));
+    let shown = publish_accounting(&registry, storage, lost);
+    for (metric, series) in [
+        ("store_memory_used_bytes", "class=shared_cache"),
+        ("store_memory_bound_bytes", "class=write_buffers"),
+        ("store_memtable_retained_bytes", ""),
+    ] {
+        assert_eq!(shown[&failed(metric, series)], "1");
+    }
+    assert!(shown.contains_key("store_memory_ceiling_bytes"));
+    assert!(shown.contains_key("store_memory_peak_bytes{class=\"foreground_write_batches\"}"));
+    assert!(shown.contains_key("store_snapshots"));
+}
+
+/// The label of a class and of the kind of its bound.
+fn class_labels(class: &MemoryClass) -> (&'static str, &'static str) {
+    let name = match class.name {
+        MemoryClassName::SharedCache => "shared_cache",
+        MemoryClassName::WriteBuffers => "write_buffers",
+        MemoryClassName::ForegroundWriteBatches => "foreground_write_batches",
+        MemoryClassName::PinnedCachePressure => "pinned_cache_pressure",
+        MemoryClassName::GovernedReadReservations => "governed_read_reservations",
+        MemoryClassName::CompactionWork => "compaction_work",
+        MemoryClassName::NativeOverhead => "native_overhead",
+        other => panic!("a new class: {other:?}"),
+    };
+    let kind = match class.bound.kind {
+        BoundKind::Capacity => "capacity",
+        BoundKind::SoftThreshold => "soft_threshold",
+        BoundKind::ConfiguredLimit => "configured_limit",
+        BoundKind::CountLimit => "count_limit",
+        BoundKind::SoftCapacity => "soft_capacity",
+        BoundKind::None(_) => "none",
+        other => panic!("a new kind of bound: {other:?}"),
+    };
+    (name, kind)
+}
+
+fn value(figure: &Figure<u64>) -> u64 {
+    match figure {
+        Ok(Availability::Available(value)) => *value,
+        other => panic!("expected a figure: {other:?}"),
+    }
+}
+
+#[test]
+fn every_memory_figure_is_the_one_its_source_gives() {
+    let owned = store("sampler-memory", &FaultPlan::new());
+    let storage = owned.handle();
+    // A table file whose blocks are then cached, and writes that stay in a memtable.
+    let ids: Vec<_> = (0..2000)
+        .map(|_| storage.create_node(Vec::new(), PropMap::new()).unwrap())
+        .collect();
+    storage.flush_for_test().unwrap();
+    for id in ids.iter().step_by(100) {
+        storage.node(*id).unwrap();
+    }
+    for _ in 0..500 {
+        storage.create_node(Vec::new(), PropMap::new()).unwrap();
+    }
+    storage.settle_background_work_for_test().unwrap();
+    // A use and a larger peak for each owner that is published.
+    let governor = storage.governor();
+    let hold = |owner, bytes| governor.try_reserve(owner, bytes).unwrap();
+    let _query = hold(MemoryOwner::Query, 5_000);
+    drop(hold(MemoryOwner::Query, 7_000));
+    let _write = hold(MemoryOwner::WriteOverlay, 3_000);
+    drop(hold(MemoryOwner::WriteOverlay, 8_000));
+    // The active memtables, set apart from the unflushed ones.
+    let accounting = storage.memory_accounting_overriding_for_test(
+        "default",
+        "rocksdb.cur-size-active-mem-table",
+        Ok(1),
+    );
+    let expected = accounting.as_ref().unwrap();
+
+    let mut wanted = Vec::new();
+    let mut absent = Vec::new();
+    let mut uses = BTreeSet::new();
+    let mut with_use = 0;
+    let mut partial = BTreeSet::new();
+    for class in &expected.classes {
+        let (name, kind) = class_labels(class);
+        let label = format!("{{class=\"{name}\"}}");
+        wanted.push(format!(
+            "store_memory_class_info{{class=\"{name}\",kind=\"{kind}\"}} 1"
+        ));
+        match (class.bound.value, class.bound.unit) {
+            (Some(bound), BoundUnit::Bytes) => {
+                wanted.push(format!("store_memory_bound_bytes{label} {bound}"));
+            }
+            (Some(bound), _) => wanted.push(format!("store_memory_bound_reads{label} {bound}")),
+            (None, _) => absent.push(format!("store_memory_bound_bytes{label}")),
+        }
+        match class.used {
+            ClassUse::Available(used) | ClassUse::Partial(used, _) => {
+                with_use += 1;
+                uses.insert(used);
+                assert_ne!(Some(used), class.bound.value, "{name}");
+                wanted.push(format!("store_memory_used_bytes{label} {used}"));
+                // The first read is the largest so far.
+                wanted.push(match name {
+                    "foreground_write_batches" => format!("store_memory_peak_bytes{label} 11000"),
+                    _ => format!("store_memory_sampled_high_water_bytes{label} {used}"),
+                });
+                if matches!(class.used, ClassUse::Partial(..)) {
+                    for metric in ["used", "sampled_high_water"] {
+                        partial.insert(format!(
+                            "store_metric_partial{{metric=\"store_memory_{metric}_bytes\",\
+                             series=\"class={name}\"}}"
+                        ));
+                    }
+                }
+            }
+            _ => absent.push(format!("store_memory_used_bytes{label}")),
+        }
+    }
+    // Distinct, so that no two rows can be swapped unseen.
+    assert_eq!((with_use, uses.len()), (5, 5), "{uses:?}");
+
+    let memory = &expected.engine;
+    let figures = [
+        (
+            "store_memtable_active_bytes",
+            value(&memory.memtable_active),
+        ),
+        (
+            "store_memtable_unflushed_bytes",
+            value(&memory.memtable_unflushed),
+        ),
+        (
+            "store_memtable_retained_bytes",
+            value(&memory.memtable_retained),
+        ),
+        ("store_memory_ceiling_bytes", governor.cap() as u64),
+        ("store_memory_governed_bytes", governor.in_use() as u64),
+        ("store_memory_governed_peak_bytes", governor.peak() as u64),
+        ("store_query_reserved_bytes", 5_000),
+        ("store_query_reserved_peak_bytes", 12_000),
+    ];
+    let distinct: BTreeSet<_> = figures.iter().map(|(_, figure)| figure).collect();
+    // The in-use total and its peak among them.
+    assert_eq!(distinct.len(), figures.len(), "{figures:?}");
+    wanted.extend(figures.map(|(series, figure)| format!("{series} {figure}")));
+
+    let registry = Registry::new();
+    let shown = publish_accounting(&registry, storage, accounting);
+    for line in wanted {
+        let (series, figure) = line.rsplit_once(' ').unwrap();
+        assert_eq!(
+            shown.get(series).map(String::as_str),
+            Some(figure),
+            "{line}"
+        );
+    }
+    for series in absent {
+        assert!(!shown.contains_key(&series), "{series}");
+    }
+    // Those rows and no other: pinned and native overhead.
+    assert_eq!(partial.len(), 4);
+    let marked: BTreeSet<_> = shown
+        .keys()
+        .filter(|series| series.starts_with("store_metric_partial"))
+        .cloned()
+        .collect();
+    assert_eq!(marked, partial);
+
+    // The sampler's own read makes the same accounting.
+    let registry = Registry::new();
+    sample(&registry, storage, Group::Engine, Instant::now());
+    let shown = lines(&registry.render(Instant::now()));
+    let retained = value(
+        &storage
+            .memory_accounting()
+            .unwrap()
+            .engine
+            .memtable_retained,
+    );
+    assert_eq!(shown["store_memtable_retained_bytes"], retained.to_string());
+}
+
+#[test]
+fn a_read_in_which_every_fallible_figure_failed_keeps_the_old_age() {
+    let plan = FaultPlan::new();
+    let owned = store("sampler-all-failed", &plan);
+    let storage = owned.handle();
+    let registry = Registry::new();
+    let start = Instant::now();
+    sample(&registry, storage, Group::Engine, start);
+
+    for property in [
+        FigureProperty::TableFiles,
+        FigureProperty::LiveData,
+        FigureProperty::PendingCompaction,
+        FigureProperty::LiveTableBytes,
+        FigureProperty::EstimatedEntries,
+        FigureProperty::MemtableBytes,
+        FigureProperty::RunningCompactions,
+        FigureProperty::RunningFlushes,
+        FigureProperty::KeyspaceFlushes,
+        FigureProperty::StallDelays,
+        FigureProperty::StallStops,
+        FigureProperty::WriteStopped,
+        FigureProperty::DelayedWriteRate,
+        FigureProperty::LevelFiles,
+        FigureProperty::SnapshotCount,
+        FigureProperty::OldestSnapshotTime,
+    ] {
+        for family in 0..25 {
+            plan.arm_figure_answer(property, family, FigureAnswer::Missing);
+        }
+    }
+    // The four memory figures that can fail, in an otherwise good accounting.
+    let mut accounting = storage
+        .memory_accounting_overriding_for_test(
+            "default",
+            "rocksdb.estimate-table-readers-mem",
+            Err("injected".to_owned()),
+        )
+        .unwrap();
+    let lost = || Err(StorageError::Io("injected".to_owned()));
+    accounting.engine.memtable_active = lost();
+    accounting.engine.memtable_unflushed = lost();
+    accounting.engine.memtable_retained = lost();
+    publish_engine(
+        &registry,
+        start + Duration::from_secs(9),
+        &storage.store_signals(),
+        &Ok(accounting),
+        storage.governor(),
+    );
+
+    let shown = lines(&registry.render(start + Duration::from_secs(10)));
+    assert_eq!(
+        shown["store_sample_age_seconds{group=\"engine\"}"],
+        "10.000"
+    );
+    assert!(!shown.contains_key("store_memory_ceiling_bytes"));
+    assert!(!shown.contains_key("store_memory_used_bytes{class=\"shared_cache\"}"));
 }
 
 /// Waits until `sampler` renders what `wanted` accepts, and returns it.

@@ -13,9 +13,13 @@ use std::sync::{
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use grax_storage::{Availability, Database, Figure, StoreFileSignals, StoreSignals};
+use grax_core::MemoryGovernor;
+use grax_storage::{
+    Availability, Database, Figure, MemoryAccounting, StorageError, StoreFileSignals, StoreSignals,
+};
 
 use super::catalogue::{Group, Signal};
+use super::memory::memory_reading;
 use super::registry::{Reading, Reason, Registry};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 
@@ -216,7 +220,8 @@ pub(super) fn sample(registry: &Registry, store: &Database, group: Group, began:
     match group {
         Group::Engine => {
             let signals = store.store_signals();
-            registry.publish(group, began, |signal| engine_reading(&signals, signal));
+            let accounting = store.memory_accounting();
+            publish_engine(registry, began, &signals, &accounting, store.governor());
         }
         Group::Files => {
             let signals = store.store_file_signals();
@@ -225,7 +230,21 @@ pub(super) fn sample(registry: &Registry, store: &Database, group: Group, began:
     }
 }
 
-fn reading<T: Copy + Into<u64>>(figure: &Figure<T>) -> Reading {
+/// Publishes one read of the engine group, observed at `began`.
+pub(super) fn publish_engine(
+    registry: &Registry,
+    began: Instant,
+    signals: &StoreSignals,
+    accounting: &Result<MemoryAccounting, StorageError>,
+    governor: &MemoryGovernor,
+) {
+    registry.publish(Group::Engine, began, |signal| {
+        memory_reading(accounting, governor, &registry.high_water, signal)
+            .unwrap_or_else(|| engine_reading(signals, signal))
+    });
+}
+
+pub(super) fn reading<T: Copy + Into<u64>>(figure: &Figure<T>) -> Reading {
     match figure {
         Ok(Availability::Available(value)) => Reading::Value((*value).into()),
         Ok(Availability::NotExposed(_)) => Reading::Unavailable(Reason::UnsupportedPlatform),
@@ -260,6 +279,20 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         | Signal::PhysicalBytes
         | Signal::LiveTableFiles
         | Signal::DiskFreeBytes => Reading::Unavailable(Reason::NotSampled),
+        // Read by `memory_reading`.
+        Signal::ClassInfo(_)
+        | Signal::ClassBound(_)
+        | Signal::ClassUsed(_)
+        | Signal::ClassSampledHighWater(_)
+        | Signal::ForegroundPeak
+        | Signal::GovernorCeiling
+        | Signal::GovernorInUse
+        | Signal::GovernorPeak
+        | Signal::QueryReserved
+        | Signal::QueryReservedPeak
+        | Signal::MemtableActive
+        | Signal::MemtableUnflushed
+        | Signal::MemtableRetained => Reading::Unavailable(Reason::NotSampled),
     }
 }
 

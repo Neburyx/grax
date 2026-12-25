@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use grax_storage::MemoryClassName;
+
 use super::catalogue::{Group, Kind, Signal, Unit, METRICS};
 use super::registry::{header, sample, Reading, Reason, Registry};
 
@@ -155,6 +157,32 @@ fn distinct(signal: Signal) -> u64 {
         Signal::PhysicalBytes => 119,
         Signal::LiveTableFiles => 120,
         Signal::DiskFreeBytes => u64::MAX,
+        Signal::ClassInfo(class) => 300 + place(class),
+        Signal::ClassBound(class) => 310 + place(class),
+        Signal::ClassUsed(class) => 320 + place(class),
+        Signal::ClassSampledHighWater(class) => 330 + place(class),
+        Signal::ForegroundPeak => 340,
+        Signal::GovernorCeiling => 341,
+        Signal::GovernorInUse => 342,
+        Signal::GovernorPeak => 343,
+        Signal::QueryReserved => 344,
+        Signal::QueryReservedPeak => 345,
+        Signal::MemtableActive => 346,
+        Signal::MemtableUnflushed => 347,
+        Signal::MemtableRetained => 348,
+    }
+}
+
+fn place(class: MemoryClassName) -> u64 {
+    match class {
+        MemoryClassName::SharedCache => 0,
+        MemoryClassName::WriteBuffers => 1,
+        MemoryClassName::ForegroundWriteBatches => 2,
+        MemoryClassName::PinnedCachePressure => 3,
+        MemoryClassName::GovernedReadReservations => 4,
+        MemoryClassName::CompactionWork => 5,
+        MemoryClassName::NativeOverhead => 6,
+        other => panic!("a new class: {other:?}"),
     }
 }
 
@@ -251,6 +279,36 @@ fn every_series_shows_the_value_published_for_it() {
         "store_physical_bytes 119",
         "store_sst_count 120",
         "store_disk_free_bytes 18446744073709551615",
+        "store_memory_class_info{class=\"shared_cache\",kind=\"capacity\"} 300",
+        "store_memory_class_info{class=\"write_buffers\",kind=\"soft_threshold\"} 301",
+        "store_memory_class_info{class=\"foreground_write_batches\",kind=\"configured_limit\"} 302",
+        "store_memory_class_info{class=\"pinned_cache_pressure\",kind=\"soft_capacity\"} 303",
+        "store_memory_class_info{class=\"governed_read_reservations\",kind=\"count_limit\"} 304",
+        "store_memory_class_info{class=\"compaction_work\",kind=\"none\"} 305",
+        "store_memory_class_info{class=\"native_overhead\",kind=\"none\"} 306",
+        "store_memory_bound_bytes{class=\"shared_cache\"} 310",
+        "store_memory_bound_bytes{class=\"write_buffers\"} 311",
+        "store_memory_bound_bytes{class=\"foreground_write_batches\"} 312",
+        "store_memory_bound_bytes{class=\"pinned_cache_pressure\"} 313",
+        "store_memory_bound_reads{class=\"governed_read_reservations\"} 314",
+        "store_memory_used_bytes{class=\"shared_cache\"} 320",
+        "store_memory_used_bytes{class=\"write_buffers\"} 321",
+        "store_memory_used_bytes{class=\"foreground_write_batches\"} 322",
+        "store_memory_used_bytes{class=\"pinned_cache_pressure\"} 323",
+        "store_memory_used_bytes{class=\"native_overhead\"} 326",
+        "store_memory_sampled_high_water_bytes{class=\"shared_cache\"} 330",
+        "store_memory_sampled_high_water_bytes{class=\"write_buffers\"} 331",
+        "store_memory_sampled_high_water_bytes{class=\"pinned_cache_pressure\"} 333",
+        "store_memory_sampled_high_water_bytes{class=\"native_overhead\"} 336",
+        "store_memory_peak_bytes{class=\"foreground_write_batches\"} 340",
+        "store_memory_ceiling_bytes 341",
+        "store_memory_governed_bytes 342",
+        "store_memory_governed_peak_bytes 343",
+        "store_query_reserved_bytes 344",
+        "store_query_reserved_peak_bytes 345",
+        "store_memtable_active_bytes 346",
+        "store_memtable_unflushed_bytes 347",
+        "store_memtable_retained_bytes 348",
     ]
     .into_iter()
     .map(str::to_owned)

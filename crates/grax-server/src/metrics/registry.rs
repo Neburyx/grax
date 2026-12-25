@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::catalogue::{Group, Kind, Metric, Signal, ENGINE, METRICS, UNIMPLEMENTED};
+use super::memory::HighWater;
 
 /// How long a read may be out before its group is shown as timed out.
 pub(super) const READ_LIMIT: Duration = Duration::from_secs(10);
@@ -34,7 +35,6 @@ impl Reason {
 pub(super) enum Reading {
     Value(u64),
     /// A value that leaves part of what it names uncounted.
-    #[cfg_attr(not(test), allow(dead_code))]
     Partial(u64),
     Unavailable(Reason),
 }
@@ -50,6 +50,8 @@ struct Sample {
 /// Holds one reading for each series of the catalogue, so it never grows.
 pub(super) struct Registry {
     samples: Mutex<[Sample; Group::ALL.len()]>,
+    /// Kept here to outlast each read.
+    pub(super) high_water: HighWater,
 }
 
 fn series_of(group: Group) -> impl Iterator<Item = Signal> {
@@ -69,6 +71,7 @@ fn index(group: Group) -> usize {
 impl Registry {
     pub(super) fn new() -> Self {
         Self {
+            high_water: HighWater::default(),
             samples: Mutex::new(Group::ALL.map(|group| {
                 Sample {
                     observed: None,
@@ -108,8 +111,10 @@ impl Registry {
     }
 
     /// Replaces every reading of `group` with what `read` gives for it, observed at `observed`.
-    /// `read` runs outside the lock. When every series failed to read, the group fails as a whole
-    /// instead and keeps the time of its last observation.
+    /// `read` runs outside the lock. When every series that [shows a read](Signal::shows_a_read)
+    /// failed to read, the group fails as a whole instead and keeps the time of its last
+    /// observation. Its other values are withdrawn with it though they could be had, as the group
+    /// has one age.
     pub(super) fn publish(
         &self,
         group: Group,
@@ -118,7 +123,10 @@ impl Registry {
     ) {
         let readings: Vec<_> = series_of(group).map(read).collect();
         let failed = Reading::Unavailable(Reason::ReadFailed);
-        if readings.iter().all(|reading| *reading == failed) {
+        let mut evidence = series_of(group)
+            .zip(&readings)
+            .filter(|(signal, _)| signal.shows_a_read());
+        if evidence.all(|(_, reading)| *reading == failed) {
             return self.fail(group, Reason::ReadFailed);
         }
         self.samples()[index(group)] = Sample {

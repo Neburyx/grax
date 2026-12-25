@@ -3,6 +3,8 @@
 //! A help text says what a figure leaves out, so that an estimate or a count with a gap is never
 //! read as exact.
 
+use grax_storage::MemoryClassName;
+
 /// The label value naming the engine. It is the one place the engine is named.
 pub(super) const ENGINE: &str = "rocksdb";
 
@@ -64,6 +66,43 @@ pub(super) enum Signal {
     PhysicalBytes,
     LiveTableFiles,
     DiskFreeBytes,
+    /// The constant 1 that says which kind of bound a memory class has.
+    ClassInfo(MemoryClassName),
+    ClassBound(MemoryClassName),
+    ClassUsed(MemoryClassName),
+    ClassSampledHighWater(MemoryClassName),
+    ForegroundPeak,
+    GovernorCeiling,
+    GovernorInUse,
+    GovernorPeak,
+    QueryReserved,
+    QueryReservedPeak,
+    MemtableActive,
+    MemtableUnflushed,
+    MemtableRetained,
+}
+
+impl Signal {
+    /// Whether its value comes from a read of the engine or the store that can fail, so that
+    /// having it shows that the group's read worked. Configured bounds, the governor's counts and
+    /// the use of the cache and write-buffer manager are there whatever else fails.
+    pub(super) fn shows_a_read(self) -> bool {
+        match self {
+            // Table-reader memory is the one class use read from a property.
+            Self::ClassUsed(class) | Self::ClassSampledHighWater(class) => {
+                class == MemoryClassName::NativeOverhead
+            }
+            Self::ClassInfo(_)
+            | Self::ClassBound(_)
+            | Self::ForegroundPeak
+            | Self::GovernorCeiling
+            | Self::GovernorInUse
+            | Self::GovernorPeak
+            | Self::QueryReserved
+            | Self::QueryReservedPeak => false,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +188,24 @@ const fn files(
         group: Group::Files,
         series,
     }
+}
+
+macro_rules! class {
+    ($signal:ident, $class:literal, $name:ident) => {
+        Series {
+            labels: &[("class", $class)],
+            signal: Signal::$signal(MemoryClassName::$name),
+        }
+    };
+}
+
+macro_rules! class_info {
+    ($class:literal, $kind:literal, $name:ident) => {
+        Series {
+            labels: &[("class", $class), ("kind", $kind)],
+            signal: Signal::ClassInfo(MemoryClassName::$name),
+        }
+    };
 }
 
 pub(super) const METRICS: &[Metric] = &[
@@ -319,5 +376,134 @@ pub(super) const METRICS: &[Metric] = &[
         Unit::Bytes,
         single!(DiskFreeBytes),
         "Bytes free to an unprivileged writer on the file system holding the store.",
+    ),
+    engine(
+        "store_memory_class_info",
+        Unit::Count,
+        Kind::Gauge,
+        &[
+            class_info!("shared_cache", "capacity", SharedCache),
+            class_info!("write_buffers", "soft_threshold", WriteBuffers),
+            class_info!("foreground_write_batches", "configured_limit", ForegroundWriteBatches),
+            class_info!("pinned_cache_pressure", "soft_capacity", PinnedCachePressure),
+            class_info!("governed_read_reservations", "count_limit", GovernedReadReservations),
+            class_info!("compaction_work", "none", CompactionWork),
+            class_info!("native_overhead", "none", NativeOverhead),
+        ],
+        "1 for each class of memory, with the kind of its bound. A capacity or threshold is not a hard ceiling, and a count limit bounds no bytes. The configured limit of foreground write batches is on the logical write bytes of one transaction, not on what the class uses.",
+    ),
+    engine(
+        "store_memory_bound_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        &[
+            class!(ClassBound, "shared_cache", SharedCache),
+            class!(ClassBound, "write_buffers", WriteBuffers),
+            class!(ClassBound, "foreground_write_batches", ForegroundWriteBatches),
+            class!(ClassBound, "pinned_cache_pressure", PinnedCachePressure),
+        ],
+        "The bound of each class that has one in bytes: see store_memory_class_info for what kind of bound it is. For foreground write batches it limits the logical write bytes of one transaction; the use is the whole write charge and can sit above it, and maintenance writes are exempt.",
+    ),
+    engine(
+        "store_memory_bound_reads",
+        Unit::Count,
+        Kind::Gauge,
+        &[
+            class!(ClassBound, "governed_read_reservations", GovernedReadReservations),
+        ],
+        "The limit on open reads. It bounds no bytes.",
+    ),
+    engine(
+        "store_memory_used_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        &[
+            class!(ClassUsed, "shared_cache", SharedCache),
+            class!(ClassUsed, "write_buffers", WriteBuffers),
+            class!(ClassUsed, "foreground_write_batches", ForegroundWriteBatches),
+            class!(ClassUsed, "pinned_cache_pressure", PinnedCachePressure),
+            class!(ClassUsed, "native_overhead", NativeOverhead),
+        ],
+        "Bytes each class uses now. Rows overlap and are not added or subtracted: write buffers and pinned bytes are inside the shared cache. Pinned is what the cache cannot evict, pinned index and filter blocks and the write-buffer charges included; blocks alone have no figure of their own, and pinned bytes outside the cache are not counted. Native overhead holds table readers only. Foreground write batches are the whole write charge, the edge counters of a bulk ingest included.",
+    ),
+    engine(
+        "store_memory_sampled_high_water_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        &[
+            class!(ClassSampledHighWater, "shared_cache", SharedCache),
+            class!(ClassSampledHighWater, "write_buffers", WriteBuffers),
+            class!(ClassSampledHighWater, "pinned_cache_pressure", PinnedCachePressure),
+            class!(ClassSampledHighWater, "native_overhead", NativeOverhead),
+        ],
+        "Largest use sampled since the service started. A spike between two samples is missed. Pinned and native overhead leave part uncounted.",
+    ),
+    engine(
+        "store_memory_peak_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        &[
+            Series {
+                labels: &[("class", "foreground_write_batches")],
+                signal: Signal::ForegroundPeak,
+            },
+        ],
+        "Largest charge the class has held since the store was opened, counted at each reservation.",
+    ),
+    engine(
+        "store_memory_ceiling_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(GovernorCeiling),
+        "The ceiling of the memory governor.",
+    ),
+    engine(
+        "store_memory_governed_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(GovernorInUse),
+        "Bytes reserved in the memory governor, fixed floors included.",
+    ),
+    engine(
+        "store_memory_governed_peak_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(GovernorPeak),
+        "Largest total reserved in the governor since the store was opened.",
+    ),
+    engine(
+        "store_query_reserved_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(QueryReserved),
+        "Bytes the governor holds for queries, open read cursors included among other things.",
+    ),
+    engine(
+        "store_query_reserved_peak_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(QueryReservedPeak),
+        "Largest charge for queries since the store was opened.",
+    ),
+    engine(
+        "store_memtable_active_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(MemtableActive),
+        "Bytes in the memtables being written to, as the engine estimates.",
+    ),
+    engine(
+        "store_memtable_unflushed_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(MemtableUnflushed),
+        "Bytes in the active and not yet flushed memtables, as the engine estimates.",
+    ),
+    engine(
+        "store_memtable_retained_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(MemtableRetained),
+        "Bytes in all memtables, flushed ones kept for conflict checking included, as the engine estimates.",
     ),
 ];

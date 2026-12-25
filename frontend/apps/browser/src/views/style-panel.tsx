@@ -1,6 +1,6 @@
 /** A small panel at a chip, in which the reader says how a label's nodes or a type's lines look. */
 import { inkOn } from '@grax/graph-view';
-import { type KeyboardEvent, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import { type KeyboardEvent, useId, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { bounded, pieces } from '../format/text.ts';
 import {
@@ -27,6 +27,8 @@ export const SWATCHES = [
   ['Violet', '#7048e8'],
   ['Slate', '#868e96'],
 ] as const;
+/** Where the reader's own colour starts: none of the swatches, so that it is told from them. */
+const OWN = '#8d6e53';
 /** The five sizes of a node, as shares of the standard one, which is the third. */
 export const SIZES = [0.7, 0.85, 1, 1.25, 1.5] as const;
 const SIZE_NAMES = ['Very small', 'Small', 'Standard', 'Large', 'Very large'];
@@ -76,7 +78,7 @@ interface Option {
 }
 
 /** One choice of several: radio buttons, which the arrows go through. */
-function Choice({ legend, name, options, value, look, onChange }: ChoiceProps) {
+function Choice({ legend, name, options, value, look, onChange, children }: ChoiceProps) {
   return (
     <fieldset>
       <legend>{legend}</legend>
@@ -93,6 +95,7 @@ function Choice({ legend, name, options, value, look, onChange }: ChoiceProps) {
             {look ? look(at) : <span>{option.name}</span>}
           </label>
         ))}
+        {children}
       </div>
     </fieldset>
   );
@@ -106,6 +109,65 @@ interface ChoiceProps {
   /** What stands in place of an option's name. */
   look?: (at: number) => React.ReactNode;
   onChange: (value: string) => void;
+  /** More of the same choice, after the options. */
+  children?: React.ReactNode;
+}
+
+interface OwnProps {
+  /** The reader's own colour, where one is in use. */
+  colour: string | undefined;
+  onChange: (colour: string) => void;
+}
+
+/**
+ * The last circle of the colours: the reader's own. A press on it opens the browser's picker, whose
+ * label it is; by keyboard it is one of the radio buttons, and Space or Enter opens the picker.
+ */
+function OwnColour({ colour, onChange }: OwnProps) {
+  const id = useId();
+  const picker = useRef<HTMLInputElement>(null);
+  // Kept while another colour is tried, so that coming back does not lose it.
+  const last = useRef(colour ?? OWN);
+  if (colour) last.current = colour;
+  return (
+    <span className="style-mine" title="Your own colour">
+      <input
+        type="radio"
+        name="style-colour"
+        checked={colour !== undefined}
+        aria-label="Your own colour"
+        onChange={() => onChange(last.current)}
+        onKeyDown={(event) => {
+          if (event.key !== ' ' && event.key !== 'Enter') return;
+          event.preventDefault();
+          picker.current?.click();
+        }}
+      />
+      {/* biome-ignore lint/a11y/noLabelWithoutControl: the picker below is its input, by id. */}
+      <label
+        htmlFor={id}
+        className="style-swatch style-rainbow"
+        ref={(element) => {
+          // Its own colour in the middle, the rainbow left as a rim.
+          if (element) {
+            element.style.background = colour
+              ? `radial-gradient(circle closest-side, ${colour} 62%, transparent 66%), var(--rainbow)`
+              : '';
+          }
+        }}
+      />
+      <input
+        ref={picker}
+        id={id}
+        className="style-picker"
+        type="color"
+        tabIndex={-1}
+        aria-label="Your own colour"
+        value={last.current}
+        onChange={(event) => onChange(event.currentTarget.value)}
+      />
+    </span>
+  );
 }
 
 export function StylePanel({ kind, name, properties, anchor, onClose }: Props) {
@@ -159,7 +221,7 @@ export function StylePanel({ kind, name, properties, anchor, onClose }: Props) {
     // The focus stays in the panel, round from each end.
     const stops = [
       ...(panel.current?.querySelectorAll<HTMLInputElement>('input, button') ?? []),
-    ].filter((each) => each.type !== 'radio' || each.checked);
+    ].filter((each) => each.tabIndex >= 0 && (each.type !== 'radio' || each.checked));
     const at = stops.indexOf(document.activeElement as HTMLInputElement);
     const next = stops[(at + (event.shiftKey ? stops.length - 1 : 1)) % stops.length];
     event.preventDefault();
@@ -187,7 +249,7 @@ export function StylePanel({ kind, name, properties, anchor, onClose }: Props) {
     { value: '', name: 'Standard', title: node ? 'Standard colour' : 'Standard grey' },
     ...SWATCHES.map(([title, value]) => ({ value, name: title, title })),
   ];
-  const own = style.colour && !SWATCHES.some(([, value]) => value === style.colour);
+  const own = SWATCHES.some(([, value]) => value === style.colour) ? undefined : style.colour;
   const steps: Option[] = (node ? SIZE_NAMES : WIDTH_NAMES).map((title, at) => ({
     value: String(at + 1),
     name: title,
@@ -217,7 +279,7 @@ export function StylePanel({ kind, name, properties, anchor, onClose }: Props) {
         legend="Colour"
         name="colour"
         options={colours}
-        value={own ? 'own' : (style.colour ?? '')}
+        value={style.colour ?? ''}
         look={(at) => (
           <span
             className="style-swatch"
@@ -227,15 +289,9 @@ export function StylePanel({ kind, name, properties, anchor, onClose }: Props) {
           />
         )}
         onChange={(value) => set({ colour: value || undefined } as Style)}
-      />
-      <label className="style-own">
-        <input
-          type="color"
-          value={style.colour ?? '#4c6ef5'}
-          onChange={(event) => set({ colour: event.currentTarget.value })}
-        />
-        Your own colour
-      </label>
+      >
+        <OwnColour colour={own} onChange={(colour) => set({ colour })} />
+      </Choice>
       <Choice
         legend={node ? 'Size' : 'Thickness'}
         name="step"

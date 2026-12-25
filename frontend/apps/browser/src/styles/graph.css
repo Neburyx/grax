@@ -659,7 +659,8 @@ button.graph-chip .more {
   fill: var(--text-2);
 }
 
-.style-colour input:checked + span {
+.style-colour input:checked + span,
+.style-colour input:checked + label {
   box-shadow:
     0 0 0 2px var(--surface),
     0 0 0 4px var(--text);
@@ -672,25 +673,39 @@ button.graph-chip .more {
 }
 
 .style-colour input:focus-visible + span,
+.style-colour input:focus-visible + label,
 .style-step input:focus-visible + svg {
   outline: 2px solid var(--focus);
   outline-offset: 4px;
 }
 
-.style-panel .style-own {
+/* The reader's own colour: a radio button for the keyboard, over it the label that opens the
+   picker, and the picker itself, which is not seen. */
+.style-mine {
+  --rainbow: conic-gradient(#e03131, #f59f00, #37b24d, #1098ad, #4c6ef5, #ae3ec9, #e03131);
+
+  position: relative;
   display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0 0 8px;
+}
+
+.style-rainbow {
+  background: var(--rainbow);
   cursor: pointer;
 }
 
-.style-panel .style-own input {
-  width: 28px;
-  height: 22px;
+.style-panel .style-mine input {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.style-panel .style-mine input.style-picker {
+  inset: auto;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
   padding: 0;
-  border: 1px solid var(--line);
-  background: none;
+  border: 0;
 }
 
 /* A label's chip is a button, which asks how the label is to look; it looks as the chip does. */

@@ -3044,6 +3044,11 @@ impl ServerReadHandle {
         self.cancel_on_drop = false;
     }
 
+    /// The admission a buffered response keeps until it has been sent.
+    pub(crate) fn take_lease(&mut self) -> Option<AdmissionLease> {
+        self.lease.take()
+    }
+
     /// End a live read because the server cannot encode or bound its response. Publish the server
     /// error before signalling and suppress the transport-disconnect drop path.
     pub(crate) fn abort_with_error(&mut self, code: ErrorCode) {
@@ -3185,7 +3190,10 @@ impl ServerReadHandle {
         self.done = true;
         self.rx = None;
         self.terminal = None;
-        self.lease = None;
+        // A buffered response takes the lease with its bytes.
+        if self.terminal_authority != ReadTerminalAuthority::BufferedConsumer {
+            self.lease = None;
+        }
     }
 
     fn observe_done(&mut self) {

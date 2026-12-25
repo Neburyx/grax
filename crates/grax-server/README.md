@@ -460,7 +460,8 @@ next FIFO waiter proceeds right away; a dropped handle on an **active** read can
 immediately, but the `spawn_blocking` producer is not force-abortable — it keeps its execution
 permit and snapshot until it observes the cancellation at its next checkpoint and unwinds, so that
 release is **eventual**, not instantaneous. Either way, no lock and no manual ticket table are
-involved.
+involved. A buffered JSON answer keeps its inflight slot, and the charge for its own bytes, until it
+is sent.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the

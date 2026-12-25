@@ -121,6 +121,24 @@ impl Server {
         (server, idle)
     }
 
+    async fn next_read_is_admitted(&self) -> bool {
+        let next = self
+            .service
+            .execute_read(
+                "MATCH (p:Person) RETURN p.seq LIMIT 1".to_owned(),
+                Default::default(),
+            )
+            .await;
+        next.is_ok()
+    }
+
+    async fn wait_for_the_reservation_to_return(&self, idle: usize) {
+        assert!(
+            wait_until(BOUND, || self.service.reserved_bytes() == idle).await,
+            "the answer is still held"
+        );
+    }
+
     async fn wait_for_the_connection_to_end(&self, idle: usize) {
         assert!(
             wait_until(BOUND, || self.service.reserved_bytes() == idle).await,
@@ -168,6 +186,45 @@ async fn an_http_client_that_takes_nothing_is_disconnected() {
         assert!(
             !rest.ends_with(b"\r\n0\r\n\r\n"),
             "the whole response was still sent"
+        );
+    })
+    .await
+    .expect("the client's end");
+
+    server.stop().await;
+}
+
+/// The connection is all that ends a buffered answer: until then the read stays accounted.
+#[tokio::test]
+async fn an_unread_buffered_answer_stays_accounted_until_its_connection_is_closed() {
+    let config = ServerConfig {
+        max_read_concurrency: 1,
+        max_inflight_reads: 1,
+        ..ServerConfig::default()
+    };
+    let server = Server::start_with(Transport::Http, BUFFERED_ROWS, LIMIT * 3, config).await;
+    let idle = server.service.reserved_bytes();
+    let client = send_http(server.listener.bound_addr(), WireFramingPreference::Json);
+
+    // The status line says the answer is built; the client takes no more of it.
+    let mut client = tokio::task::spawn_blocking(move || read_status_line(client))
+        .await
+        .expect("the client");
+    assert!(
+        server.service.reserved_bytes() >= idle + ANSWER,
+        "an unsent answer is held and not accounted"
+    );
+    assert!(
+        !server.next_read_is_admitted().await,
+        "an unsent answer gave back its in-flight slot"
+    );
+    server.wait_for_the_reservation_to_return(idle).await;
+    assert!(server.next_read_is_admitted().await);
+
+    tokio::task::spawn_blocking(move || {
+        assert!(
+            read_to_close(&mut client, None).len() < ANSWER,
+            "the whole answer was still sent"
         );
     })
     .await

@@ -2,7 +2,7 @@
 
 use crate::cell::EvalCell;
 use crate::error::TraverseError;
-use crate::exec::{ExecCtx, OpId, Operator};
+use crate::exec::{ExecCtx, OpId, Operator, Pace};
 use crate::frame::Frame;
 use crate::profile::ProfileSink;
 
@@ -62,6 +62,7 @@ pub struct Filter<'t, P> {
     id: OpId,
     input: Box<dyn Operator<P> + 't>,
     pred: Predicate<'t>,
+    pace: Pace,
     done: bool,
 }
 
@@ -71,6 +72,7 @@ impl<'t, P> Filter<'t, P> {
             id,
             input,
             pred,
+            pace: Pace::default(),
             done: false,
         }
     }
@@ -79,6 +81,7 @@ impl<'t, P> Filter<'t, P> {
 impl<P: ProfileSink> Operator<P> for Filter<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         while !self.done {
+            self.pace.turn(ctx)?;
             if !self.input.next(frame, ctx)? {
                 self.done = true;
                 break;
@@ -144,6 +147,7 @@ pub struct Skip<'t, P> {
     id: OpId,
     input: Box<dyn Operator<P> + 't>,
     remaining: u64,
+    pace: Pace,
     done: bool,
 }
 
@@ -153,6 +157,7 @@ impl<'t, P> Skip<'t, P> {
             id,
             input,
             remaining: n,
+            pace: Pace::default(),
             done: false,
         }
     }
@@ -161,6 +166,7 @@ impl<'t, P> Skip<'t, P> {
 impl<P: ProfileSink> Operator<P> for Skip<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         while !self.done {
+            self.pace.turn(ctx)?;
             if !self.input.next(frame, ctx)? {
                 self.done = true;
                 break;

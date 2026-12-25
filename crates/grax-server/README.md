@@ -1,6 +1,6 @@
 # grax-server
 
-`grax-server` runs the P5 HTTP and gRPC surfaces over the in-process [`grax`](../grax/README.md)
+`grax-server` runs the HTTP and gRPC surfaces over the in-process [`grax`](../grax/README.md)
 facade. One `Arc<ExecutionService>` is shared by both transports; every read runs on a
 semaphore-bounded `spawn_blocking` executor, and every write runs on one dedicated writer thread
 (a single writer lane over a bounded FIFO submission queue). The service and its listeners own no
@@ -33,6 +33,30 @@ The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`,
 `GRAX_LOGGING_`, `GRAX_QUERY_`, `GRAX_SHUTDOWN_` or `GRAX_STORAGE_` is refused.
 The command line overrides the environment, which overrides the file.
 
+| Key | Default |
+|---|---|
+| `server.listen` (HTTP) | `127.0.0.1:7474` |
+| `server.grpc_listen` | `127.0.0.1:7475` |
+| `database.path` | `./grax.db` |
+| `logging.filter` | `info` |
+| `logging.format` | `compact` (or `json`) |
+| `logging.destination` | `stderr` (or `stdout`) |
+| `query.default_deadline_ms` | 30000 |
+| `query.max_deadline_ms` | 300000 |
+
+`server.listen` and `server.grpc_listen` must be loopback addresses; the binary refuses any other.
+
+The limits of a shutdown, in milliseconds, each from 1 to 3600000:
+
+| Key | Default | Bounds the wait for |
+|---|---|---|
+| `shutdown.reader_drain_ms` | 30000 | reads in flight, and a readiness poll or metrics sample still in the engine |
+| `shutdown.transport_join_ms` | 30000 | requests still being served |
+| `shutdown.log_join_ms` | 5000 | each log to close |
+| `shutdown.runtime_teardown_ms` | 5000 | work still running on the runtime's threads |
+
+Accepted writes, the index scheduler and the writer thread are waited for without limit.
+
 `storage.close_time_limit_ms`, how long a database close may take before it is refused, is set in
 the configuration file only: 30000 by default, from 1000 to 3600000. A close first writes the data
 still held in memory to the database's table files, so it takes longer the more unsaved data there
@@ -47,9 +71,12 @@ blocked in an uninterruptible disk call ends only when that call returns, even w
 `storage.backup_root`, the directory that backups go under, is also set in the configuration file only,
 with no default. It must be an existing directory that is not a symlink, outside the database
 directory; a relative path is resolved like `database.path`. Otherwise the server refuses to start,
-naming the key and not the path. Code that starts its own service reads the setting from
+naming the key and not the path. The binary has no
+request that takes a backup or compacts the database: no HTTP route, gRPC call or command does
+either. Code that starts its own service reads the setting from
 `ValidatedBootstrapPlan::backup_root` and gives it to a hosted service with
 `ExecutionService::adopt_backup_root`. Backups are taken under it as described in "Hosted shutdown".
+Only Rust code can take a backup or a copy, so with this binary the setting alone does nothing.
 
 ```toml
 config_version = 1
@@ -59,7 +86,19 @@ close_time_limit_ms = 30000
 backup_root = "backups"
 ```
 
-It exits with `0` when the configuration is valid and the database was opened or created and
+The exit numbers, with the name the `event=failed` and `event=exit` lines give them in `exit=`:
+
+| Number | Name | Meaning |
+|---|---|---|
+| `0` | `clean` | nothing failed |
+| `2` | `configuration_invalid` | the arguments, environment, file or settings were refused |
+| `3` | `storage_refused` | the database could not be opened or created, or its store had failed |
+| `4` | `service_refused` | the service could not be started, or a resource or memory limit refused; see below |
+| `5` | `listener_bind_failure` | an address could not be bound |
+| `6` | `task_panicked` | a task or thread panicked |
+| `7` | `shutdown_step_failed` | the shutdown ran with a failed step; see below |
+
+The details follow. It exits with `0` when the configuration is valid and the database was opened or created and
 released, or when a stop came before it was opened, and with `2` when the configuration is refused.
 A database path that holds a redb file exits with `3`, naming it and leaving it untouched: rebuild
 the database from its source data, as there is no migration tool.
@@ -112,7 +151,7 @@ resource limit or the memory settings. The line of a refusal names what was dete
 known: the engine, the layout finding, and in `detected_schema` the schema number the store holds. A
 database that another process or handle holds also exits with `3`, with `detail=lock_conflict`; its
 holder is not disturbed. While another process is still creating a database, the refusal can name
-another detail; the start can be tried again. It exits with `7` when the shutdown has a failed step,
+another detail, such as `invalid_layout` or `io`; the start can be tried again. It exits with `7` when the shutdown has a failed step,
 when it does not release the database, and when accepted writes, the scheduler or the writer were
 unfinished at its end: it then waits for them without limit, writing `event=waiting
 detail=unfinished_work`, and closes nothing before they are done. If the service cannot be started,
@@ -160,7 +199,8 @@ gave up on a stuck disk operation returns with the database still held: dropping
 returned, or an ordinary process exit, can then wait without limit, which the binary avoids as
 described above. While a call into the storage engine is still running, such an exit can also crash
 with a segmentation fault (seen on Linux). While a call into the storage engine has not returned at
-all, neither the exit number nor a limit on how long the exit takes is guaranteed.
+all, neither the exit number nor a limit on how long the exit takes is guaranteed. Such a call cannot be
+cancelled.
 
 The server does not wait for ever to end. Once the database close has returned or will not
 run, or where no database was opened, and no accepted write or late close is left, it has
@@ -217,6 +257,10 @@ fingerprint):
 | `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
 | `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. |
 | `slow_client_timeout` | `Duration` | `30s` | The timeout that reclaims a read slot from a slow/stalled client. |
+| `max_write_batch_size` | `usize` | `32` | The most queued plain writes committed as one; `1` turns this off. |
+| `max_retained_queries` | `usize` | `100,000` | The most finished queries remembered, so that a retry with the same handle is not run again. |
+| `default_query_deadline` | `Duration` | `30s` | The deadline of a query that asks for none. |
+| `max_query_deadline` | `Duration` | `300s` | The longest deadline a query gets. |
 
 ## HTTP
 
@@ -226,7 +270,8 @@ convenience `router` wrapper) build the complete route surface:
 | Method | Path | Handler |
 |---|---|---|
 | `POST` | `/query` | Execute a query (read, write, or DDL, per the request's mode) |
-| `GET` | `/health` | Service health/introspection |
+| `POST` | `/query/cancel` | Cancel a query |
+| `GET` | `/health` | Service state and load (below) |
 | `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. The index figures are read only from the first request on, so that one shows none; each read of them takes one of `max_open_read_txns` while it runs, so with `max_read_concurrency` as high as that limit a client read can be refused as busy meanwhile. One stuck read stops all sampling: the other groups keep their last values, and only `store_sample_age_seconds` shows it. The index scheduler's figures are read at the request, and are absent when there is no reading; failing background work is counted by kind and error code, and a warning in the log names the job or row; not subject to `max_response_bytes` |
 | `GET` | `/indexes` | Enumerate indexes |
 | `POST` | `/indexes` | Create an index (committing) |
@@ -236,7 +281,9 @@ convenience `router` wrapper) build the complete route surface:
 
 A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
 `:authority`. A server on another machine is reached by its IP address. A request with an `Origin`
-header is refused. Either refusal is `403` with code `NOT_PERMITTED`.
+header is refused. Either refusal is `403` with code `NOT_PERMITTED`. A server reached by a name (a
+container's or machine's host name, `host.docker.internal`) must be called by its IP address or
+through `localhost`. The server's log names the rule that refused a request, on both transports.
 
 A request with a method other than `GET` or `HEAD` needs exactly one `Content-Type`, of media type
 `application/json` (parameters such as `charset` are allowed), else the answer is `415` with code
@@ -245,6 +292,24 @@ carries `Cache-Control: no-store` (unless it has a `Cache-Control` of its own),
 `X-Content-Type-Options: nosniff` and
 `Cross-Origin-Resource-Policy: same-origin`, and no CORS header. With these rules a web page cannot
 change anything or read an answer.
+
+Besides the build identity, the capabilities and the storage and readiness members that
+`spec/wire-format.md` describes, `GET /health` answers with:
+
+| Member | Value |
+|---|---|
+| `state` | `running`, `draining`, `stopping`, `stopped` or `failed` |
+| `active_reads`, `active_writes` | reads and writes executing now; writes are never more than 1 |
+| `read_queue_depth` | reads waiting for a slot |
+| `reserved_bytes` | memory reserved from the database's shared budget now |
+| `scheduler_id` | identifies the database's index scheduler |
+| `config_fingerprint` | a number that stands for the server configuration's values |
+
+Two scripts help with trying the server. `scripts/grax-query.sh` sends one statement: `-m` sets the
+mode, `-f` the framing, `-p` the parameters as JSON and `-u` the server's address. Without `-u` it
+uses `GRAX_URL`, and without that `http://127.0.0.1:8080`, the example server's address; for the
+binary pass `http://127.0.0.1:7474`. `scripts/grax-load.py` loads a generated graph into a server
+(`--url`, or one it starts itself) and times it; `--help` lists its options.
 
 `serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — these
 functions start no runtime. `HttpConfig` controls binding:
@@ -263,27 +328,32 @@ so an operator who sets `allow_insecure_remote = true` is explicitly acknowledgi
 listener is unauthenticated. A successful non-loopback bind emits exactly one `WARN` at bind time;
 a loopback bind never warns.
 
-> **V2 product boundary:** `allow_insecure_remote` is retained for Core-P5 development and
-> controlled security tests only. The V2-P05 release gate rejects this configuration; a permissive
-> binary carries the release-disabled marker, and its readiness encoder omits readiness for
-> such a binary.
-
 ## gRPC
 
 `GrpcAdapter::new(service, config)` implements the generated `Grax` trait
 (`GraxServer<GrpcAdapter>`) over the same shared `Arc<ExecutionService>`; calling
-`.into_service()` on it consumes the adapter and returns `GrpcService`, the outer Tower wrapper
-actually passed to `serve_grpc`:
+`.into_service()` on it consumes the adapter and returns `GrpcService`, the outer Tower wrapper.
+The listener (`serve_grpc`) serves it behind the request header checks described below, and a call
+they refuse gets its request id and access line there:
 
 | RPC | Shape | Purpose |
 |---|---|---|
-| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch |
+| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch. A read cut off by its deadline or by cancel once it is streaming still ends with status OK: read the terminal before treating the rows as complete. Cut off before its first columns, it ends with `DEADLINE_EXCEEDED` or `CANCELLED` |
 | `Schema` | unary | Enumerate the database schema |
 | `Health` | unary | Service health/introspection |
+| `Cancel` | unary | Cancel a query |
+
+The listener accepts a call only if `:authority` (or `Host`) is an IP address or `localhost`, with
+or without a port, and it has no `Origin` header. A gRPC client given `localhost:7474` or
+`127.0.0.1:7474` as its target sends such a name; one given any other host name is refused, so a
+server on another machine is reached by its IP address. A refusal is `PermissionDenied` with code
+`NOT_PERMITTED`, and nothing of the call runs. `into_service()` alone does not check this: the
+listener does. The [wire format specification](../../spec/wire-format.md#request-headers) lists
+what each transport requires.
 
 `serve_grpc`/`bind_grpc_listener` run on the **caller's** current-thread `tokio` runtime, exactly
 like HTTP — these functions start no runtime for either transport. `GrpcConfig` mirrors
-`HttpConfig`'s safety posture by design (D11):
+`HttpConfig`'s safety posture:
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
@@ -327,6 +397,17 @@ same per-request cancel/deadline plumbing — the writer lane remains the **sole
 deadline enforcer. The gRPC transport-level response future never races or interrupts a commit
 already past its commit point, so a committed write can never be falsely reported as
 `DeadlineExceeded`.
+
+## Known limits of cancel and deadlines
+
+- A `PROFILE` statement or an index statement (`CREATE INDEX`, `DROP INDEX`) that has started is not
+  stopped by cancel or by its deadline. It keeps its read slot, or the single writer, until it ends:
+  a long `PROFILE` of a write holds up every other write, and a shutdown waits for it.
+- A write waiting in the queue is not answered when its deadline passes. The answer comes when the
+  writer reaches it, and the expired write is then not applied.
+- A statement is parsed on the one thread that also serves every request. While a very large one is
+  parsed, no other request, health check or cancel is served. Keep statements small and pass data as
+  parameters.
 
 ## Concurrency and bounded resources
 
@@ -402,13 +483,51 @@ a second publishes the answer, which itself calls no engine:
 - **`memory_pressure` means the engine's memory is under pressure, or that it could not be read.**
   A reading that failed starts no hold.
 
-A passing poll does not prove that every row can be read or that the next write will succeed. The
-poll sends an empty write only when there is a reason for doubt. The check does not change how the
+A passing poll does not prove that every row can be read or that the next write will succeed: one
+bad block or a single bad file may go undetected. The poll sends an empty write only when there is a reason for doubt. The check does not change how the
 database is closed.
 
-Dropping a service that was not shut down can block for up to one second while a poll ends, so
+Dropping a service that was not shut down can block for up to one second while a poll ends, and as
+long again while a metrics sample ends, so
 async callers should shut down first. After a drop during a stuck poll the database stays in use
 until the poll returns.
+
+## Metrics
+
+`GET /metrics` on the HTTP listener answers with the store's figures as plain text, in the
+Prometheus text format (version `0.0.4`). Like every route it has no authentication. It covers the
+store only: there are no figures about requests or queries.
+
+A scrape returns what was last read and never calls the engine. A thread of its own reads the
+engine's figures every 10 s, the figures from a walk of the database directory every 60 s and, once
+a first scrape has asked, the index figures every 30 s, so a value can be that old, or older while a
+read is slow. No new read starts once a shutdown has closed admission.
+
+- Store figures have names starting `store_`. The `# HELP` line of each says what it leaves out;
+  several are estimates.
+- `store_sample_age_seconds` gives the age of each group (`engine`, `files`, `index`).
+- A series with no value is left out and listed in `store_metric_unavailable`, with the reason
+  `not_sampled`, `read_failed`, `timed_out`, `unsupported_platform`, `unreadable_rows` or
+  `row_budget` (one read of the index figures walks at most 100,000 rows).
+- `store_metric_partial` lists a series whose value leaves something uncounted.
+- `store_signal_unimplemented` names the signals that are not published at all.
+- Counters start again from zero when the database is opened again.
+
+| Metric | Meaning |
+|---|---|
+| `store_engine_info` | which storage engine |
+| `store_compaction_pending_bytes`, `store_reclaimable_bytes_estimate` | estimates of compaction work left and of what a full compaction could free |
+| `store_entries_estimate` | estimate of engine entries, not a count of nodes or edges |
+| `store_live_data_bytes_estimate`, `store_live_table_bytes`, `store_held_table_bytes`, `store_stored_bytes` | sizes of the data and of the table files |
+| `store_compactions_running`, `store_flushes_running` | background work running now |
+| `store_keyspace_flushes_total` | flush attempts since open |
+| `store_write_stopped`, `store_write_delay_rate_bytes_per_second`, `store_write_stalls_total` | writes stopped or slowed by backpressure |
+| `store_level_files`, `store_level0_files_largest_keyspace`, `store_sst_count` | table file counts |
+| `store_snapshots`, `store_oldest_snapshot_timestamp_seconds` | engine snapshots held |
+| `store_wal_bytes`, `store_physical_bytes`, `store_disk_free_bytes` | log size, directory size, free disk space |
+| `store_index_generations`, `store_index_jobs` | index generations by state, index job records by kind and status |
+| `store_index_cleanup_backlog_generations`, `store_index_cleanup_backlog_entries` | failed and dropped index generations still to be removed, and their entries |
+| `store_index_unreadable_rows` | index catalog rows, job records and entry counts that could not be read |
 
 ## Ordered shutdown
 
@@ -443,8 +562,8 @@ every registered writer-class entry has drained. For a service from `ExecutionSe
 `DrainReaders` similarly drains reader registrations, with no timeout, and only after both drains
 does `ReleaseBackend` release the two remaining long-lived backend shares — never forcibly
 invalidating retained work, because by that point none remains to invalidate. The one exception is a readiness
-poll that has not returned within 30 s: the shutdown then fails at `ReleaseBackend`, and the
-database stays in use until the poll returns. A readiness thread that panicked also fails that step,
+poll or a metrics sample that has not returned within 30 s: the shutdown then fails at
+`ReleaseBackend`, and the database stays in use until it returns. A readiness thread that panicked also fails that step,
 with the database released. A hosted service differs in both steps (below).
 
 `ShutdownReport` exposes what a caller needs: `status()` (`Stopped` or `Failed` — `ShutdownStatus`
@@ -483,7 +602,8 @@ compaction or backup is refused as cancelled and no index-building tick starts u
 `service.compact().await` compacts the database while the service goes on serving it. It runs one at
 a time, on a thread of its own, and goes on if the caller stops waiting. While it holds the write
 lane new reads are refused and writes wait. A shutdown cancels it and waits for it, without limit,
-before anything is closed; a step of the run already in the engine finishes first. A service started
+before anything is closed; a step of the run already in the engine finishes first. Index building
+pauses for the whole run. A service started
 with `ExecutionService::start` refuses it.
 
 While new reads are refused for a compaction, readiness answers `not ready` with `maintenance`. The
@@ -517,8 +637,8 @@ What a run that could not finish leaves:
 - **Reads still holding the database at the drain deadline:** `DrainReaders` is `TimedOut`. If they
   still hold it at the release step, the database is not closed and
   `take_retained_database()` hands the kept handle to the caller, once.
-- **A readiness poll still in the engine at the release step:** the database is not closed, as for
-  a read that still holds it. The reader drain limit also bounds the wait for that poll, counted
+- **A readiness poll or metrics sample still in the engine at the release step:** the database is
+  not closed, as for a read that still holds it. The reader drain limit also bounds the wait for it, counted
   from when admission closed.
 - **The database held elsewhere:** `release_status()` is `Refused`. Drop every other clone of the
   `Database` before shutting down.
@@ -539,9 +659,8 @@ the shutdown if it never started, and otherwise returns its report.
 
 ## Performance evidence
 
-Any Phase 5 performance claim requires a **dedicated bench host** (ADR-020) — shared CI or a
-developer machine may validate harness *mechanics*, but neither can support a Phase 5 performance
-*claim*. The fixed contract, in full in [the performance contract](../../spec/perf-contract.md):
+Any performance claim requires a **dedicated bench host**: shared CI or a developer machine may
+validate harness *mechanics*, but neither can support a performance *claim*. The fixed contract, in full in [the performance contract](../../spec/perf-contract.md):
 
 | ID | Workload |
 |---|---|
@@ -552,6 +671,5 @@ developer machine may validate harness *mechanics*, but neither can support a Ph
 | HF-5 | Engine memory ceiling |
 | HF-6 | Larger-than-cache correctness and liveness |
 
-A miss against any HF requires a written ADR amendment, never a silently loosened threshold.
-Sub-slice 21h owns the authoritative dedicated-host measurements; this document states no
-measured result, benchmark table, or threshold of its own.
+A miss against any HF requires a written amendment of the contract, never a silently loosened
+threshold. This document states no measured result, benchmark table, or threshold of its own.

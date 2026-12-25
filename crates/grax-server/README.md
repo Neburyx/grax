@@ -482,9 +482,9 @@ compaction or backup is refused as cancelled and no index-building tick starts u
 
 `service.compact().await` compacts the database while the service goes on serving it. It runs one at
 a time, on a thread of its own, and goes on if the caller stops waiting. While it holds the write
-lane new reads are refused and writes wait. A shutdown cancels it and waits for it, without limit,
-before anything is closed; a step of the run already in the engine finishes first. A service started
-with `ExecutionService::start` refuses it.
+lane new reads are refused and writes wait, `CREATE INDEX` and `DROP INDEX` among them. A shutdown
+cancels it and waits for it, without limit, before anything is closed; a step of the run already in
+the engine finishes first. A service started with `ExecutionService::start` refuses it.
 
 While new reads are refused for a compaction, readiness answers `not ready` with `maintenance`. The
 wait for the write lane does not count, and a backup adds no reason. A hosted service's shutdown

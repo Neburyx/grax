@@ -153,22 +153,28 @@ fn read_status_line(mut client: TcpStream) -> TcpStream {
     client
 }
 
-/// The connection is all that ends a buffered answer: until then the read stays accounted.
-#[tokio::test]
-async fn an_unread_buffered_answer_stays_accounted_until_its_connection_is_closed() {
+/// A server that runs one read at a time, with a client that has been sent the start of a buffered
+/// answer and takes no more of it.
+async fn with_an_unread_buffered_answer(limit: Duration) -> (Server, usize, TcpStream) {
     let config = ServerConfig {
         max_read_concurrency: 1,
         max_inflight_reads: 1,
         ..ServerConfig::default()
     };
-    let server = Server::start_with(Transport::Http, BUFFERED_ROWS, LIMIT * 3, config).await;
+    let server = Server::start_with(Transport::Http, BUFFERED_ROWS, limit, config).await;
     let idle = server.service.reserved_bytes();
     let client = send_http(server.listener.bound_addr(), WireFramingPreference::Json);
-
-    // The status line says the answer is built; the client takes no more of it.
-    let mut client = tokio::task::spawn_blocking(move || read_status_line(client))
+    // The status line says the answer is built.
+    let client = tokio::task::spawn_blocking(move || read_status_line(client))
         .await
         .expect("the client");
+    (server, idle, client)
+}
+
+/// The limit is far longer than the test: only the client's going releases the read.
+#[tokio::test]
+async fn an_unread_buffered_answer_stays_accounted_until_its_client_goes() {
+    let (server, idle, client) = with_an_unread_buffered_answer(BOUND * 3).await;
     assert!(
         server.service.reserved_bytes() >= idle + ANSWER,
         "an unsent answer is held and not accounted"
@@ -177,6 +183,17 @@ async fn an_unread_buffered_answer_stays_accounted_until_its_connection_is_close
         !server.next_read_is_admitted().await,
         "an unsent answer gave back its in-flight slot"
     );
+
+    drop(client);
+    server.wait_for_the_reservation_to_return(idle).await;
+    assert!(server.next_read_is_admitted().await);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_unread_buffered_answer_is_given_up_with_its_connection() {
+    let (server, idle, mut client) = with_an_unread_buffered_answer(LIMIT).await;
     server.wait_for_the_reservation_to_return(idle).await;
     assert!(server.next_read_is_admitted().await);
 

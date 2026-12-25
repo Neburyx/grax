@@ -221,7 +221,9 @@ compared with the full cache capacity) and the resident-memory ceiling are **sof
 - **Where the server shows it.** The health answer, over HTTP and gRPC, carries `memory_pressure`
   and, among the readiness reasons and holds, `memory_pressure`; `GET /ready` carries the reason and
   the hold. `GET /metrics` has the reason and the hold, `store_memory_pressure` (clear, pressured or
-  unknown) and `store_memory_pressure_raised`, which names each bound that is raised.
+  unknown) and `store_memory_pressure_raised`, which is 1 for each bound that is raised. The server
+  log's `readiness changed` lines name the reason and the hold, and the readiness line written at
+  start names the reason.
 
 ## 5. Workloads (goals measured per workload)
 

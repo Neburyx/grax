@@ -1176,7 +1176,7 @@ is left for another such timeout. Over either transport, a connection whose sock
 that timeout while the server has bytes for it is closed. So is, on the HTTP port, an HTTP/2
 connection with calls that all wait for their client, of which the client takes nothing for that
 timeout. While a listener is stopping, the limit on a blocked write is that timeout or a quarter of
-the transport join deadline, whichever is less, and a gRPC connection with no call the server is
+the transport join deadline, whichever is less, and a connection with no call the server is
 still working on, on which nothing moves for as long, is closed too (on the HTTP port, pings and
 window updates of an HTTP/2 connection that has calls do not count as moving). Client disconnect
 (body drop) drops the stream, which drops the read handle, cancels the producer, and releases its

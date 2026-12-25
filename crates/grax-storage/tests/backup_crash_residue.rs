@@ -19,7 +19,9 @@ use backup_support::{names, quiet_source};
 use commit_matrix::process::{
     assert_killed, publish, publish_baseline, read_baseline, read_published, spawn_child, BOUND,
 };
-use grax_storage::{destroy_database, BackupLimits, BackupProbe, BackupStep, Database, StepHook};
+use grax_storage::{
+    destroy_database, BackupLimits, BackupProbe, BackupStep, Database, StepHook, StorageError,
+};
 use grax_testkit::{
     TemporaryCleanupAuthority, TemporaryDatabaseTarget, TemporaryProcessWaitTimeoutError,
 };
@@ -147,7 +149,11 @@ fn assert_complete(store: &Path, root: &Path) {
 /// contents are not compared).
 fn assert_refused(store: &Path) {
     let before = names(store);
-    assert!(Database::open(store).is_err());
+    let error = Database::open(store).err();
+    assert!(
+        matches!(&error, Some(StorageError::Io(text)) if text.starts_with("not a Grax column-family store")),
+        "expected an incomplete store to be refused, got {error:?}"
+    );
     assert_eq!(names(store), before);
 }
 

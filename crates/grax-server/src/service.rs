@@ -47,7 +47,7 @@ use crate::lifecycle::{
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
 };
 use crate::listener_control::{SignalStopOutcome, StopListeners};
-use crate::metrics::Sampler;
+use crate::metrics::{Sampler, SchedulerReport};
 use crate::operator::{Compacted, CompactionError, OperationKind, Operator, Unstarted};
 use crate::panic_hook::install_sanitizing_panic_hook;
 use crate::query_registry::{
@@ -1606,6 +1606,12 @@ impl ExecutionService {
 
     pub(crate) fn sampler(&self) -> &Sampler {
         &self.sampler
+    }
+
+    /// What the index scheduler says of its work, `None` once the database is released. It does
+    /// not wait for the engine.
+    pub(crate) fn scheduler_report(&self) -> Option<SchedulerReport> {
+        self.read_executor.db_cell().peek(SchedulerReport::read)
     }
 
     /// Takes in what the open of the store reported, for `GET /metrics`.

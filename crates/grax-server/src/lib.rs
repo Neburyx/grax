@@ -10,6 +10,7 @@ mod backup;
 mod bootstrap;
 mod capabilities;
 mod config;
+mod failing_work;
 mod grpc;
 mod host;
 mod host_log;

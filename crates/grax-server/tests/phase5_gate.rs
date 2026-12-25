@@ -8801,10 +8801,15 @@ mod phase5_gate {
             ("listener.rs", include_str!("../src/listener.rs")),
             ("grpc.rs", include_str!("../src/grpc.rs")),
         ] {
-            assert!(
-                !src.contains("ExecutionService::start("),
-                "{name} must not call ExecutionService::start — a listener takes an existing Arc"
-            );
+            for start in [
+                "ExecutionService::start(",
+                "ExecutionService::start_hosted(",
+            ] {
+                assert!(
+                    !src.contains(start),
+                    "{name} must not call {start}..) — a listener takes an existing Arc"
+                );
+            }
         }
     }
 
@@ -12604,11 +12609,14 @@ mod phase5_gate {
         let failing = "PROFILE MATCH (a:Person) WITH a UNWIND $private_rows AS item CREATE (x:Ghost {ok: item})-[:KNOWS]->(y:Ghost {bad: a})";
         let (http_status, http_bytes) = post_query(http.clone(), &http_request(failing)).await;
         assert_ne!(http_status, StatusCode::OK);
-        assert_eq!(
-            decode_terminal_error_code(&http_bytes),
-            WireErrorCode::TypeError,
-            "the existing admitted HTTP terminal remains the stable no-plan error carrier"
-        );
+        let http_error = decode_error(&http_bytes);
+        assert_eq!(http_error.code, WireErrorCode::TypeError);
+        let mut http_partial = http_error
+            .partial_plan
+            .expect("HTTP failure retains partial PROFILE");
+        normalize_plan_timing(&mut http_partial);
+        assert!(!format!("{http_partial:?}").contains("private_value"));
+        observed_args.push(unwind_args(&http_partial));
 
         let grpc_out =
             support::grpc::call_message(grpc.clone(), "Run", &grpc_request(failing)).await;

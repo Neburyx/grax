@@ -3,35 +3,46 @@
 
 use std::time::Duration;
 
-use grax_storage::{Database, StorageError};
+use grax_storage::{Database, MaintenanceOutcome, StorageError};
 
-use super::{process, sample_while, Read, Series};
+use super::{process, sample_while, Read, Series, Taken};
 use crate::paired::{
     memory::{Pressure, ENGINE_FIGURES},
     record::Figure,
     Outcome,
 };
 
-pub fn maintain(
-    database: &mut Database,
-    series: &mut Series,
-    interval: Duration,
-    read: &Read,
-) -> Outcome<()> {
-    let governor = database.governor().clone();
-    let take = move || {
-        let reason = "the redb build cannot be read while it maintains";
-        let mut figures = process(&governor, read);
-        for name in ENGINE_FIGURES {
-            let reason = reason.into();
-            figures.insert(name.into(), Figure::Inapplicable { reason });
+impl Series {
+    /// Takes one sample of the process and the governor, from any thread. It holds a clone of the
+    /// governor and nothing of the store.
+    pub fn sampler<'a>(
+        database: &Database,
+        read: &'a Read,
+    ) -> impl FnMut() -> Taken + Send + 'a {
+        let governor = database.governor().clone();
+        move || {
+            let reason = "the redb build gives no engine reading in a sample";
+            let mut figures = process(&governor, read);
+            for name in ENGINE_FIGURES {
+                let reason = reason.into();
+                figures.insert(name.into(), Figure::Inapplicable { reason });
+            }
+            (figures, Some(Ok(Pressure::Inapplicable(reason.into()))))
         }
-        (figures, Some(Ok(Pressure::Inapplicable(reason.into()))))
-    };
-    let work = || database.maintain().map(drop);
-    let maintained: Result<(), StorageError> =
-        sample_while(series, "maintain", interval, take, work)?;
-    Ok(maintained?)
+    }
+
+    pub fn maintain(
+        &mut self,
+        database: &mut Database,
+        interval: Duration,
+        read: &Read,
+    ) -> Outcome<MaintenanceOutcome> {
+        let take = Series::sampler(database, read);
+        let work = || database.maintain();
+        let maintained: Result<_, StorageError> =
+            sample_while(self, "maintain", interval, take, work)?;
+        Ok(maintained?)
+    }
 }
 
 #[cfg(test)]
@@ -61,7 +72,9 @@ mod tests {
                 write.create_node(Vec::new(), PropMap::new()).unwrap();
             }
             write.commit().unwrap();
-            maintain(&mut database, &mut series, Duration::ZERO, &host_answers).unwrap();
+            series
+                .maintain(&mut database, Duration::ZERO, &host_answers)
+                .unwrap();
             if entries(&side).unwrap().iter().any(inside) {
                 break;
             }

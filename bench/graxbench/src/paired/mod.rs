@@ -33,6 +33,8 @@ mod read_phase;
 #[cfg(test)]
 mod reads;
 pub mod record;
+#[cfg(test)]
+mod scenario;
 mod second;
 pub mod settings;
 

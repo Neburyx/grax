@@ -227,18 +227,24 @@ convenience `router` wrapper) build the complete route surface:
 |---|---|---|
 | `POST` | `/query` | Execute a query (read, write, or DDL, per the request's mode) |
 | `GET` | `/health` | Service health/introspection |
-| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. One stuck read stops all sampling: the other group keeps its last values, and only `store_sample_age_seconds` shows it; not subject to `max_response_bytes` |
+| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. The index figures are read only from the first request on, so that one shows none; each read of them takes one of `max_open_read_txns` while it runs, so with `max_read_concurrency` as high as that limit a client read can be refused as busy meanwhile. One stuck read stops all sampling: the other groups keep their last values, and only `store_sample_age_seconds` shows it; not subject to `max_response_bytes` |
 | `GET` | `/indexes` | Enumerate indexes |
 | `POST` | `/indexes` | Create an index (committing) |
 | `DELETE` | `/indexes` | Drop an index (committing) |
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
 
+A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
+`:authority`. A server on another machine is reached by its IP address. A request with an `Origin`
+header is refused. Either refusal is `403` with code `NOT_PERMITTED`.
+
 A request with a method other than `GET` or `HEAD` needs exactly one `Content-Type`, of media type
 `application/json` (parameters such as `charset` are allowed), else the answer is `415` with code
 `INVALID_ARGUMENT` and the body is not read. Every answer to a request that could be parsed
-carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
-`Cross-Origin-Resource-Policy: same-origin`, and no CORS header.
+carries `Cache-Control: no-store` (unless it has a `Cache-Control` of its own),
+`X-Content-Type-Options: nosniff` and
+`Cross-Origin-Resource-Policy: same-origin`, and no CORS header. With these rules a web page cannot
+change anything or read an answer.
 
 `serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — these
 functions start no runtime. `HttpConfig` controls binding:
@@ -301,15 +307,17 @@ fsync begins, it is never interrupted:
 |---|---|
 | Cancellation observed → terminal `Cancelled` | Cancellation/deadline are no longer consulted |
 | Deadline exceeded → terminal `DeadlineExceeded` | Once fsync begins, it is **never interrupted** |
-| Any other terminal error → `Failed(error.code())` | A durable success is never turned into a timeout or cancellation — a successful commit → `Committed` |
+| Any other terminal error → `Failed(error.code())`, or `Unknown` | A durable success is never turned into a timeout or cancellation — a successful commit → `Committed` |
 
-The mapping from any terminal candidate to a recorded status is total, with no third option:
-`Ok(_) → Committed`, `Err(error) → Failed(error.code())`. **No `OutcomeUnknown` variant exists on
-the server write surface** — ADR-037 defines `OutcomeUnknown` as a **client-side** (SDK/CLI)
-classification, never a server response; today only test harnesses model it, since Phase 6's own
-CLI client doesn't exist yet.
+The mapping from any terminal candidate to a recorded status is total: `Ok(_) → Committed`, an error
+with the code `OUTCOME_UNKNOWN` → `Unknown`, and any other error → `Failed(error.code())`.
+**`OUTCOME_UNKNOWN`** (HTTP 500, gRPC `Unknown`) is answered when the storage engine's own commit
+returned an error that does not prove nothing was written: the change may or may not have been
+stored, so read the data back before you repeat the request
+([wire format, "Unknown outcomes"](../../spec/wire-format.md#unknown-outcomes)). A client that loses
+the connection before an answer arrives is in the same position (ADR-037).
 
-The definitive terminal status (`Committed` or `Failed`) is recorded independently of, and before,
+The terminal status (`Committed`, `Failed` or `Unknown`) is recorded independently of, and before,
 any attempt to deliver a response — a client that disconnects before receiving its response still
 gets a correctly recorded terminal outcome server-side; only delivery, not execution truth, is
 affected.
@@ -375,7 +383,8 @@ involved.
 
 `ExecutionService::readiness()` says whether the service should be given work: `ready`, `degraded`
 (ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds. `Health`
-carries the answer and the reasons over HTTP and gRPC (`spec/wire-format.md`). The service looks about
+carries the answer, the reasons and, for a condition that is held, the time left over HTTP and gRPC
+(`spec/wire-format.md`). The service looks about
 once a second and logs a change it finds as `readiness changed`, so one that comes and goes between two
 looks, as a short compaction can, is not logged; in a shutdown the last such line is the one that says
 the service is draining.

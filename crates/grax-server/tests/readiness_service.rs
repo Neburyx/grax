@@ -69,7 +69,10 @@ fn log_limit_child_entrypoint() {
         writer.create_node(Vec::new(), value.clone()).unwrap();
     }
     let failed = writer.commit().err();
-    assert!(matches!(failed, Some(StorageError::Io(_))), "{failed:?}");
+    assert!(
+        matches!(&failed, Some(StorageError::CommitUnknown { cause }) if matches!(**cause, StorageError::Io(_))),
+        "{failed:?}"
+    );
     assert!(
         storage.write_refusal().is_none(),
         "only the write check can tell the service"

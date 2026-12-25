@@ -16,6 +16,10 @@ pub(super) enum Reason {
     ReadFailed,
     TimedOut,
     UnsupportedPlatform,
+    /// A stored row the figure depends on cannot be read.
+    UnreadableRows,
+    /// More rows than one read walks.
+    RowBudget,
 }
 
 impl Reason {
@@ -25,6 +29,8 @@ impl Reason {
             Self::ReadFailed => "read_failed",
             Self::TimedOut => "timed_out",
             Self::UnsupportedPlatform => "unsupported_platform",
+            Self::UnreadableRows => "unreadable_rows",
+            Self::RowBudget => "row_budget",
         }
     }
 }
@@ -63,6 +69,7 @@ fn index(group: Group) -> usize {
     match group {
         Group::Engine => 0,
         Group::Files => 1,
+        Group::Index => 2,
     }
 }
 

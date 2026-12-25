@@ -66,7 +66,7 @@ fn connect(address: SocketAddr) -> TcpStream {
 /// What `/health` answers on a connection of its own.
 fn health(address: SocketAddr) -> String {
     let mut stream = connect(address);
-    let request = "GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+    let request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     stream.write_all(request.as_bytes()).unwrap();
     let mut answer = String::new();
     // A connection that is cut answers nothing.
@@ -254,7 +254,7 @@ fn outlasts() {
     let arguments = ["--set", "shutdown.transport_join_ms=2000", "--set", quiet];
     let ([address, _], stop, run, error) = serving(&fixture, &arguments);
     let mut stream = connect(address);
-    let head = "POST /query HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
+    let head = "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
                 Content-Length: 100\r\n\r\n{";
     stream.write_all(head.as_bytes()).unwrap();
     // Answered after it, so the server has read the request above.

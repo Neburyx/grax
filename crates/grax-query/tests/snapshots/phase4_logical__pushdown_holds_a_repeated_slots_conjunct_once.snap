@@ -88,46 +88,7 @@ LogicalParsedStatement {
                                     ),
                                     labels: [],
                                     prop_filters: [],
-                                    pushed_where: [
-                                        Expr {
-                                            kind: Binary {
-                                                op: Gt,
-                                                lhs: Expr {
-                                                    kind: PropertyAccess(
-                                                        Expr {
-                                                            kind: Variable(
-                                                                "a",
-                                                            ),
-                                                            span: Span {
-                                                                start: 58,
-                                                                end: 59,
-                                                            },
-                                                        },
-                                                        "age",
-                                                    ),
-                                                    span: Span {
-                                                        start: 58,
-                                                        end: 63,
-                                                    },
-                                                },
-                                                rhs: Expr {
-                                                    kind: Literal(
-                                                        Int(
-                                                            21,
-                                                        ),
-                                                    ),
-                                                    span: Span {
-                                                        start: 66,
-                                                        end: 68,
-                                                    },
-                                                },
-                                            },
-                                            span: Span {
-                                                start: 58,
-                                                end: 68,
-                                            },
-                                        },
-                                    ],
+                                    pushed_where: [],
                                     span: Span {
                                         start: 48,
                                         end: 51,

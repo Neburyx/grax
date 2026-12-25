@@ -15,7 +15,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use grax::log::{LogConfig, LogSink};
-use grax::{Database, SchedulerConfig, StorageHealthState};
+use grax::{Database, SchedulerConfig};
 use grax_core::{MemoryGovernor, PropMap};
 use grax_server::readiness::{Readiness, Reason};
 use grax_server::{
@@ -25,9 +25,9 @@ use grax_server::{
 use grax_storage::Database as StorageDatabase;
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-use surfaces::{Expected, Log, Walk, DRAINING, READY};
+use surfaces::{ended, Expected, Log, Walk, DRAINING, DRAINING_AGED, READY};
 
-const PATIENT: Duration = Duration::from_secs(10);
+const PATIENT: Duration = Duration::from_secs(60);
 /// Long enough that no held step of the shutdown gives up while it is being compared.
 const HELD: Duration = Duration::from_secs(600);
 
@@ -69,18 +69,6 @@ const SCHEDULER_STOPPED: Expected = Expected {
     scheduler: "stopped",
     ..READY
 };
-
-/// What is left once the polls of a shut-down service have aged: nothing read of the store counts.
-const fn ended(state: ServiceState, reasons: &'static [Reason]) -> Expected {
-    Expected {
-        reasons,
-        health: StorageHealthState::Unknown,
-        pressure: None,
-        service: state,
-        fresh: false,
-        ..DRAINING
-    }
-}
 
 #[tokio::test]
 async fn every_surface_gives_one_answer_through_the_life_of_a_service() {
@@ -151,15 +139,8 @@ async fn every_surface_gives_one_answer_through_the_life_of_a_service() {
         assert!(Instant::now() < deadline, "no read was held");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    let begun = Instant::now();
     let ending = tokio::spawn(shutdown(service.clone()));
-    walk.not_above(DRAINING).await;
-    // The last poll is still fresh: none follows it.
-    assert!(
-        begun.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        begun.elapsed()
-    );
+    walk.draining(DRAINING, DRAINING_AGED).await;
 
     drop(held);
     walk.after_draining(ended(

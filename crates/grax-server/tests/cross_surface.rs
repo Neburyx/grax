@@ -99,7 +99,15 @@ async fn every_surface_gives_one_answer_in_each_state_of_the_store_and_its_memor
     })
     .await;
 
-    // A stall while pressure is still held, then both held.
+    // A stall while pressure is still held, then both held, then one unknown. Memory is pressed and
+    // released again before each, so that none of them outlasts the hold of pressure.
+    let reserved = press();
+    walk.not_above(Expected {
+        pressure: Some(PressureState::Pressure),
+        ..not_ready(PRESSED)
+    })
+    .await;
+    drop(reserved);
     storage.force_stall_signal_for_test(Some(StallSignal::Stalled));
     walk.not_above(health(
         Health::Stalled,
@@ -110,6 +118,16 @@ async fn every_surface_gives_one_answer_in_each_state_of_the_store_and_its_memor
     ))
     .await;
 
+    let reserved = press();
+    walk.not_above(health(
+        Health::Stalled,
+        Expected {
+            pressure: Some(PressureState::Pressure),
+            ..not_ready(BOTH)
+        },
+    ))
+    .await;
+    drop(reserved);
     storage.force_stall_signal_for_test(None);
     walk.not_above(Expected {
         held: &[(Reason::Stalled, Absent), (Reason::MemoryPressure, Absent)],
@@ -117,6 +135,24 @@ async fn every_surface_gives_one_answer_in_each_state_of_the_store_and_its_memor
     })
     .await;
 
+    // The stall's own hold is as short, so both are made again before one turns unknown.
+    let reserved = press();
+    storage.force_stall_signal_for_test(Some(StallSignal::Stalled));
+    walk.not_above(health(
+        Health::Stalled,
+        Expected {
+            pressure: Some(PressureState::Pressure),
+            ..not_ready(BOTH)
+        },
+    ))
+    .await;
+    drop(reserved);
+    storage.force_stall_signal_for_test(None);
+    walk.not_above(Expected {
+        held: &[(Reason::Stalled, Absent), (Reason::MemoryPressure, Absent)],
+        ..not_ready(BOTH)
+    })
+    .await;
     storage.force_stall_signal_for_test(Some(StallSignal::Unknown));
     walk.not_above(health(
         Health::Unknown,

@@ -301,11 +301,16 @@ fn backup_documents_round_trip() {
     round_trips(backup(), BACKUP, decode_backup_report);
     let copied = WireBackupReport {
         files_linked: 0,
+        new_table_file_observed: true,
         ..backup()
     };
     let text = BACKUP
         .replace(r#""shares_files":true"#, r#""shares_files":false"#)
-        .replace(r#""files_linked":7"#, r#""files_linked":0"#);
+        .replace(r#""files_linked":7"#, r#""files_linked":0"#)
+        .replace(
+            r#""new_table_file_observed":false"#,
+            r#""new_table_file_observed":true"#,
+        );
     round_trips(copied, &text, decode_backup_report);
 }
 

@@ -371,7 +371,8 @@ pub struct WireBackupReport {
 }
 
 impl WireBackupReport {
-    /// Whether the backup shares files with the live store, so is no independent copy of them.
+    /// Whether, when the backup was made, it shared files with the live store or another backup, so
+    /// is no independent copy.
     pub const fn shares_files(&self) -> bool {
         self.files_linked > 0
     }

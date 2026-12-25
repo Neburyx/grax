@@ -826,8 +826,12 @@ taken is the server's rule, and another answers `invalid_label`. The report:
 
 - `database_id` is 32 lowercase hexadecimal characters, as in a cell.
 - `commit_seq` is the last commit the backup holds, `schema_version` the store's schema.
-- `method` is `online`. `shares_files` is `files_linked > 0`: the backup then shares files with the live
-  store and is no independent copy of them.
+- `method` is `online`.
+- `size_bytes` is what the backup's files hold, linked files counted in full, so not the new space it took.
+- `files_linked` counts the files that are hard links to files of the live store, for which no bytes were
+  written. `files_copied` counts the files that are not linked, the lock file included.
+- `shares_files` is `files_linked > 0`: when the backup was made, it shared files with the live store or
+  another backup, so it is no independent copy.
 - `elapsed_ms` is the whole call and `lane_held_ms` how long the backup itself held the write lane, both
   in whole milliseconds. A write can wait longer: it may have queued before.
 - `new_table_file_observed` says that a table file which was not there when the checkpoint began appeared

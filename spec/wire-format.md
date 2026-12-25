@@ -206,6 +206,88 @@ The payload keys are literal and round-trip unchanged:
 {"$grax":"map","v":{"$grax-user":"literal","plain":1}}
 ```
 
+## `POST /query`
+
+The request needs `Content-Type: application/json`. Its body is one JSON object:
+
+```json
+{"query_handle":"ABEiM0RVZneImaq7zN3u_w","requested_deadline":null,"statement":"RETURN 1 AS n","params":{},"mode":"read","framing":"ndjson","format_version":3}
+```
+
+Every member except `requested_deadline` is required, and no other member is accepted.
+`query_handle`, `requested_deadline` and `format_version` are described under "Versioning and byte
+limits".
+
+| Member | Value |
+|---|---|
+| `statement` | the statement text |
+| `params` | an object from parameter name to value, in the value encoding above; `{}` for none |
+| `mode` | `auto`, `read` or `write` |
+| `framing` | `json` or `ndjson` |
+
+`read` refuses a statement that writes (`INVALID_QUERY`) and an index change
+(`DDL_REQUIRES_AUTO_COMMIT`). `auto` and `write` accept every statement.
+
+### Answers
+
+A completed request answers 200. With `json` framing the body is one object, sent as
+`application/json`:
+
+```json
+{"format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":30000,"clamped":false},"body":{"kind":"rows","columns":["n"],"rows":[[1]],"stats":{"rows_returned":1}}}
+```
+
+`handle` is the request's `query_handle`. `effective_deadline` is the deadline applied,
+`{"timeout_ms":N,"clamped":B}`, or `null`; `clamped` says that the request asked for more than the
+server allows. `body` is one of:
+
+| `kind` | Other members | For |
+|---|---|---|
+| `rows` | `columns`, `rows`, `stats` | a read |
+| `write` | `columns`, `rows`, `stats` | a write |
+| `ddl` | `job_id`, `index_id`, `generation`, `state` | an index change; `state` is as for `GET /index-jobs/{id}` |
+| `plan` | `plan` (a plan document) | `EXPLAIN` or `PROFILE` |
+| `committed` | none | a change that was saved but whose full answer could not be delivered |
+
+`columns` is a list of names, `rows` a list of rows, each a list of values in column order, and
+`stats` is `{"rows_returned":N}`. `PROFILE` of an index change is refused as `UNSUPPORTED_STATEMENT`.
+
+With `ndjson` framing the answer is sent as `application/x-ndjson`, one JSON object a line. A read
+gives a `header`, then zero or more `row` records, then one `terminal`:
+
+```json
+{"kind":"header","format_version":3,"columns":["n"]}
+{"kind":"row","values":[1]}
+{"kind":"terminal","format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false},"body":{"kind":"clean","stats":{"rows_returned":1}}}
+```
+
+The terminal's `body` is `{"kind":"clean","stats":..}`,
+`{"kind":"reason","reason":R,"stats":..}` for a stream that ended early (`R` is `deadline`,
+`cancelled`, `disconnect`, `administrative_termination` or `commit_critical`), or
+`{"kind":"error","code":..,"message":..}`. A stream that ends without a terminal is incomplete.
+
+Every other statement gives one line: the same object as with `json` framing, with no record
+`kind` around it.
+
+### Failed requests
+
+A request turned away before the statement is admitted (a bad body, a syntax error, a statement that
+`read` mode refuses) is answered with an error response (see "Error responses"). A statement is
+admitted as soon as it has been parsed and accepted, before names are resolved and before it runs.
+From then on a failure of the statement is answered with a terminal object, under the HTTP status of
+its code (only a failure to build or encode the answer itself is still an error response):
+
+```json
+{"format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false},"body":{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}
+```
+
+Its `body` is of kind `error` or `reason`, as above, and it never has a `partial_plan`. A `reason`
+answer has status 504 for `deadline` and 503 for `cancelled` and `administrative_termination`. With
+`ndjson` framing the last line is the terminal record; a `header` may come before it, also under a
+status other than 200. Once a 200 stream has started, the status cannot change and the failure is in
+the terminal record. Such a stream can also be cut with no terminal, when a row or the terminal
+itself cannot be encoded. A client must be able to read both shapes.
+
 ## Versioning and byte limits
 
 Every request and every response carries a top-level `format_version`; `WireVersion::CURRENT` equals
@@ -393,6 +475,9 @@ Limit and validation precedence is fixed:
    `NestingTooDeep` and `ValueTooLarge` are both `InvalidArgument` / 400 at the server boundary.
 4. Response per-cell and per-record limits are enforced during encode. An oversized response cell
    or record is `ResponseBufferOverflow` / 500.
+
+A statement past one of the limits of its own size (`query-language.md` 6.3: nesting, expression
+height, operators, parts) is `RequestTooLarge` / 413, gRPC `ResourceExhausted`. Nothing of it has run.
 
 **Buffered JSON terminal.** For a plain buffered JSON read, the HTTP
 consumer, not the producer, records the read's `Clean` or response-encoding outcome. It does so
@@ -642,7 +727,11 @@ scans `prop_index`.
 
 ## Error responses
 
-Every ordinary error response has `format_version`, `code`, and `message`:
+An error response has `format_version`, `code`, and `message`. It is what a request turned away
+before admission gets. **Most failures of `POST /query` come after admission** and carry `code` and
+`message` under `body` instead, or a `reason` and no code (see "Failed requests"). Every other route
+uses this form for all its failures. It is always sent as `application/json`, also when `ndjson`
+framing was asked for.
 
 ```json
 {"format_version":3,"code":"SYNTAX_ERROR","message":"The statement is not valid."}
@@ -700,6 +789,24 @@ enum with an individually pinned spelling:
 The mapping is one-to-one and exhaustive in both directions. Adding a core variant requires adding
 and pinning its wire spelling before the wire crate compiles.
 
+The HTTP status follows from the code:
+
+| Status | Codes |
+|---|---|
+| 400 | `SYNTAX_ERROR`, `UNSUPPORTED_STATEMENT`, `UNSUPPORTED_VERSION`, `UNDEFINED_VARIABLE`, `UNKNOWN_FUNCTION`, `INVALID_QUERY`, `UNKNOWN_PARAMETER`, `INVALID_ARGUMENT`, `TYPE_ERROR`, `DDL_REQUIRES_AUTO_COMMIT`, `MISSING_ENDPOINT`, `INDEX_ENCODING_ERROR` |
+| 403 | `NOT_PERMITTED` |
+| 404 | `NODE_NOT_FOUND`, `EDGE_NOT_FOUND`, `INDEX_NOT_FOUND`, `INDEX_JOB_NOT_FOUND` |
+| 409 | `SCHEDULER_ALREADY_RUNNING`, `SCHEDULER_STOPPED`, `ALREADY_SERVING`, `INDEX_ALREADY_EXISTS`, `NODE_HAS_EDGES` |
+| 413 | `REQUEST_TOO_LARGE`, `WRITE_TOO_LARGE` |
+| 429 | `BUSY` |
+| 500 | `ARITHMETIC_OVERFLOW`, `CAPACITY_ERROR`, `SCHEDULER_PANICKED`, `INVALID_CONFIGURATION`, `UNSUPPORTED_FILE`, `IO_ERROR`, `CODEC_ERROR`, `CORRUPTION`, `INTERNAL_ERROR`, `RESPONSE_BUFFER_OVERFLOW`, `OUTCOME_UNKNOWN` |
+| 503 | `RESOURCE_LIMIT`, `DATABASE_BUSY`, `CANCELLED`, `MIGRATION_REQUIRED`, `STORAGE_UNAVAILABLE` |
+| 504 | `DEADLINE_EXCEEDED` |
+
+Two cases differ. A request body that cannot be read or decoded is 400 whatever its code, so
+`CODEC_ERROR` can come with 400. A wrong content type is `INVALID_ARGUMENT`
+with 415.
+
 ### Refused requests
 
 `NOT_PERMITTED` (HTTP 403, gRPC `PermissionDenied`): "This request is not permitted." The server
@@ -746,12 +853,17 @@ including a failure after the storage engine committed.
 The promise runs one way. `OUTCOME_UNKNOWN` says to check first and `STORAGE_UNAVAILABLE` says the
 request was not applied; `IO_ERROR` or `INTERNAL_ERROR` alone says neither.
 
-ADR-064 partial PROFILE failures add `partial_plan` with the exact `WirePlanDocument` shape, **when
-that document is representable**. A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather
-than emitted — on both transports — because the failure's `code` and sanitized `message` are its
-definitive content while the partial plan is optional detail that is never a result by itself.
+### Partial PROFILE failures
+
+A partial PROFILE failure adds `partial_plan` with the exact `WirePlanDocument` shape, **when
+that document is representable**. gRPC sends it in the error details. `POST /query` does not send it:
+a PROFILE that fails while running is answered with a terminal object, which has no such member.
+A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather than emitted, because the
+failure's `code` and sanitized `message` are its definitive content while the partial plan is
+optional detail that is never a result by itself.
 Emitting an over-deep document would instead make the whole failure undecodable. A client therefore
-treats an absent `partial_plan` as "no annotated plan is available", never as a different failure:
+treats an absent `partial_plan` as "no annotated plan is available", never as a different failure.
+The example shows the shape of the document only; as said above, `POST /query` does not send it:
 
 ```json
 {"format_version":3,"code":"RESOURCE_LIMIT","message":"The operation exceeded a configured resource limit.","partial_plan":{"segments":[{"id":0,"name":"Projection","args":[],"children":[],"profile":{"rows":2,"work":3,"time_coarse":"17000"}}]}}
@@ -868,7 +980,8 @@ gRPC metadata/protobuf input, or server default) bounds BOTH the wait for
 an execution permit (a read still QUEUED behind saturated permits) and the first-columns wait: an
 expiry in either stage yields `DeadlineExceeded` and reclaims admission (the wait is cancelled; a
 still-running background producer retains its admission until it actually finishes). An expiry during
-streaming ends the stream with `DeadlineExceeded`.
+streaming ends the stream with a terminal message of reason `deadline` and gRPC status OK: the rows
+received are partial, so a client must always read the terminal before treating them as complete.
 
 A non-read result is exactly one terminal `RowBatch` carrying the echoed query handle plus
 `write_result`, `ddl_result`, `plan`, or `committed`, bounded by

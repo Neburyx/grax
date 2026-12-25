@@ -47,3 +47,34 @@ export function propertyName(key: unknown, computed: unknown): string | undefine
   if (!computed && node?.type === 'Identifier') return node.name as string;
   return literalText(node);
 }
+
+export interface Tag {
+  /** The whole match; a `<` alone where what follows it cannot be read. */
+  text: string;
+  /** Empty for a comment and a declaration. */
+  name: string;
+  index: number;
+  attributes: { key: string; value: string; double: boolean }[];
+}
+
+/** The tags of HTML or SVG: a `>` inside a quoted value ends none. */
+export function markupTags(source: string): Tag[] {
+  const markup =
+    /<!--(?:-?>|[\s\S]*?--!?>)|<!doctype[^[>]*>|<\?xml\s[^>]*\?>|<\/?([a-z][\w:.-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>|</gi;
+  const attribute = /([^\s/="'<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  return [...source.matchAll(markup)].map((match) => {
+    const [text, name = '', attributes = ''] = match;
+    return {
+      text,
+      name,
+      index: match.index,
+      attributes: [...attributes.matchAll(attribute)].map(
+        ([, key = '', double, single, plain]) => ({
+          key: key.toLowerCase(),
+          value: double ?? single ?? plain ?? '',
+          double: double !== undefined,
+        }),
+      ),
+    };
+  });
+}

@@ -3,7 +3,9 @@
 use std::fmt::Debug;
 
 use grax_wire::{
-    decode_operation_refusal, to_json, WireBusyAges, WireError, WireErrorCode, WireObservedAge,
+    decode_compaction_report, decode_compaction_request, decode_operation_refusal, to_json,
+    WireBusyAges, WireCompactionEnd, WireCompactionReport, WireCompactionRequest,
+    WireCompactionWork, WireError, WireErrorCode, WireFigure, WireFilesChanged, WireObservedAge,
     WireOperationRefusal,
 };
 use serde::Serialize;
@@ -158,4 +160,108 @@ fn a_refusal_is_decoded_strictly() {
     refused(decode, BUSY, absent, r#"{"status":"present"}"#);
     refused(decode, BUSY, r#""age_ms""#, r#""extra":1,"age_ms""#);
     refuses_inexact(decode, BUSY, "age_ms", WIDE);
+}
+
+// ---- compaction ---------------------------------------------------------------------------------
+
+const COMPACTION_REQUEST: &str = r#"{"format_version":3}"#;
+const COMPLETED: &str = concat!(
+    r#"{"format_version":3,"end":"completed","work":"performed","waited_ms":12,"#,
+    r#""duration_ms":9007199254740993,"#,
+    r#""reclaimable_estimate_bytes":{"status":"available","bytes":4096},"#,
+    r#""pending_compaction_bytes":{"status":"unavailable"},"#,
+    r#""disk_headroom_bytes":{"status":"failed"},"cancellation":"before_each_step"}"#
+);
+
+fn completed() -> WireCompactionReport {
+    WireCompactionReport {
+        run_end: WireCompactionEnd::Completed {
+            work: WireCompactionWork::Performed,
+        },
+        waited_ms: 12,
+        duration_ms: WIDE,
+        reclaimable_figure: WireFigure::Available { bytes: 4096 },
+        pending_figure: WireFigure::Unavailable,
+        headroom_figure: WireFigure::Failed,
+    }
+}
+
+#[test]
+fn compaction_documents_round_trip() {
+    round_trips(
+        WireCompactionRequest,
+        COMPACTION_REQUEST,
+        decode_compaction_request,
+    );
+    let decode = decode_compaction_report;
+    round_trips(completed(), COMPLETED, decode);
+    let already = WireCompactionReport {
+        run_end: WireCompactionEnd::Completed {
+            work: WireCompactionWork::AlreadyCompact,
+        },
+        ..completed()
+    };
+    round_trips(
+        already,
+        &COMPLETED.replace("performed", "already_compact"),
+        decode,
+    );
+    for (files_changed, word) in [
+        (WireFilesChanged::Yes, "yes"),
+        (WireFilesChanged::No, "no"),
+        (WireFilesChanged::Unknown, "unknown"),
+    ] {
+        let stopped = WireCompactionReport {
+            run_end: WireCompactionEnd::Stopped { files_changed },
+            ..completed()
+        };
+        let end = format!(r#""end":"stopped","files_changed":"{word}""#);
+        let text = COMPLETED.replace(r#""end":"completed","work":"performed""#, &end);
+        round_trips(stopped, &text, decode);
+    }
+}
+
+#[test]
+fn compaction_documents_are_decoded_strictly() {
+    refuses_what_every_document_does(decode_compaction_request, COMPACTION_REQUEST);
+    let decode = decode_compaction_report;
+    refuses_what_every_document_does(decode, COMPLETED);
+    refused(decode, COMPLETED, "completed", "paused");
+    refused(decode, COMPLETED, "performed", "partly");
+    refused(decode, COMPLETED, r#","work":"performed""#, "");
+    refused(
+        decode,
+        COMPLETED,
+        r#""waited_ms""#,
+        r#""files_changed":"no","waited_ms""#,
+    );
+    refused(decode, COMPLETED, "completed", "stopped");
+    let stopped = COMPLETED.replace(r#""completed""#, r#""stopped""#).replace(
+        r#""work":"performed""#,
+        r#""files_changed":"no","work":"performed""#,
+    );
+    assert!(matches!(
+        decode(stopped.as_bytes()),
+        Err(WireError::Codec(_))
+    ));
+    refused(decode, COMPLETED, "before_each_step", "any_time");
+    refused(decode, COMPLETED, r#""waited_ms":12,"#, "");
+    refused(
+        decode,
+        COMPLETED,
+        r#"{"status":"available","bytes":4096}"#,
+        "4096",
+    );
+    refused(decode, COMPLETED, r#","bytes":4096"#, "");
+    refused(
+        decode,
+        COMPLETED,
+        r#""unavailable""#,
+        r#""unavailable","bytes":1"#,
+    );
+    refused(decode, COMPLETED, r#""failed""#, r#""failed","cause":"x""#);
+    refused(decode, COMPLETED, r#""failed""#, r#""lost""#);
+    refuses_inexact(decode, COMPLETED, "waited_ms", 12);
+    refuses_inexact(decode, COMPLETED, "duration_ms", WIDE);
+    refuses_inexact(decode, COMPLETED, "bytes", 4096);
 }

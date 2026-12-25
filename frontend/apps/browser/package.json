@@ -8,6 +8,7 @@
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.4",
     "@grax/client": "workspace:*",
+    "@grax/graph-view": "workspace:*",
     "@grax/language": "workspace:*",
     "@grax/wire": "workspace:*",
     "react": "19.3.1",

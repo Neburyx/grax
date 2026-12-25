@@ -1,0 +1,19 @@
+/** What a graph of a result holds and what of it is drawn. No drawing library is loaded by this. */
+export {
+  type Caption,
+  type Drawn,
+  type DrawnEdge,
+  type DrawnNode,
+  drawnGraph,
+  MAX_EDGES,
+  MAX_NODES,
+} from './limits.ts';
+export {
+  buildGraph,
+  type EdgeCell,
+  type Graph,
+  type GraphEdge,
+  type GraphNode,
+  hasEntity,
+  type NodeCell,
+} from './model.ts';

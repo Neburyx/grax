@@ -269,6 +269,7 @@ it('asks for every spec file to be listed, and for those that must be there', ()
     'download',
     'editor',
     'frame',
+    'graph-engine',
     'health',
     'history',
     'highlight',

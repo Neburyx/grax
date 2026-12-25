@@ -299,7 +299,8 @@ starts from, and the order it matches them in, do not change the rows.
 
 A relationship variable that an earlier clause or `WITH` bound, named again in a later clause, stands
 for that same relationship. Naming it twice in one clause is an error, as is naming a variable-length
-variable again.
+variable again. A later clause must also share a node variable, or be anchored by value, because a
+shared relationship variable alone does not connect it.
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` (`{key: r.s}`, or the same
 equality in `WHERE`) needs an online index on that label and property. Without one the statement is
@@ -438,7 +439,8 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
 - Returning a list that `collect` built copies it, so it needs about twice the list's size of the
   statement's memory budget.
 - The variable of a variable-length relationship is a list of relationships.
-- A relationship is used at most once across all the `MATCH` clauses of a part; `WITH` starts anew.
+- A relationship is used at most once within one `MATCH` clause; another clause may use it again
+  (5.2).
 - `SKIP` and `LIMIT` must evaluate to a non-negative integer, or the statement fails with an invalid
   argument. A parameter that is not supplied is an unknown-parameter error.
 

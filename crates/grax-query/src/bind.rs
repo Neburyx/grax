@@ -1176,9 +1176,10 @@ impl<'c, C: Catalog> Binder<'c, C> {
         Ok(Some(again))
     }
 
-    /// A relationship variable is never "reused" the way a node variable can be (there's no
-    /// meaningful "the same edge appears twice" reading in one pattern) — any name collision here
-    /// is [`BindError::VariableAlreadyBound`], whatever kind the existing binding is.
+    /// A new slot for a relationship variable that may not already be bound: one named twice in a
+    /// `MATCH` clause, one in `CREATE`, or a variable-length one. Any name collision here is
+    /// [`BindError::VariableAlreadyBound`], whatever kind the existing binding is. A later clause
+    /// naming one relationship again is handled by `bind_match_rel`.
     fn bind_rel_variable(
         &mut self,
         variable: Option<&str>,

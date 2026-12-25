@@ -7,10 +7,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use grax_core::{MemoryGovernor, PropMap, ResultCell, Value};
 use grax_index::PropIndex;
 use grax_query::{
-    bind_statement, execute, lower_physical, lower_statement, parse_statement, push_down_filters,
-    select_naive_seed_and_order, select_seed_and_order, BoundStatement, ResultSet, Slot,
+    bind_statement, execute, execute_write_and_commit, lower_physical, lower_statement,
+    parse_statement, push_down_filters, select_naive_seed_and_order, select_seed_and_order,
+    BoundStatement, ResultSet, Slot,
 };
-use grax_storage::{Database, StoreGraphStats};
+use grax_storage::{Database, SegmentOutcome, StoreGraphStats};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_topology::StoreProductTopology;
 use grax_traverse::Caps;
@@ -180,6 +181,126 @@ fn a_relationship_variable_named_again_is_the_same_relationship() {
         assert_eq!(counts(&g, src), rows, "{src}");
     }
     g.owned.close().unwrap();
+}
+
+/// `(:N {k: 0})` with two relationships to `(:N {k: 1})`, carrying `w: 1` and `w: 2`, and an
+/// online index on `:N(k)`. Returns the database and the two relationship ids.
+fn keyed_graph(name: &str) -> (OwnedTemporaryDatabase<Database>, [i64; 2]) {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(name).unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let write = db.begin_write().unwrap();
+    let label = write.intern_label("N").unwrap();
+    let rel = write.intern_reltype("R").unwrap();
+    let k = write.intern_propkey("k").unwrap();
+    let w = write.intern_propkey("w").unwrap();
+    let props = |key, value| [(key, Value::Int(value))].into_iter().collect::<PropMap>();
+    let from = write.create_node(vec![label], props(k, 0)).unwrap();
+    let to = write.create_node(vec![label], props(k, 1)).unwrap();
+    let ids = [1, 2].map(|weight| {
+        let id = write.create_edge(from, to, rel, props(w, weight)).unwrap();
+        id.get() as i64
+    });
+    write.commit().unwrap();
+    let job = db.create_index(label, k).unwrap();
+    loop {
+        match db.run_index_job_segment(job, 64).unwrap() {
+            SegmentOutcome::Completed => break,
+            SegmentOutcome::NoOp => panic!("index job never progressed"),
+            SegmentOutcome::Progressed => continue,
+        }
+    }
+    drop(borrowed);
+    (owned, ids)
+}
+
+/// The rows of `src`, the same under both planners.
+fn rows(db: &Database, src: &str) -> Vec<Vec<i64>> {
+    let cost = rows_of(&run(db, src, Planner::Cost));
+    let naive = rows_of(&run(db, src, Planner::Naive));
+    assert_eq!(cost, naive, "the planners disagree on {src}");
+    cost
+}
+
+fn write(db: &Database, src: &str) {
+    let parsed = parse_statement(src).expect("must parse");
+    let catalog = db.catalog().unwrap();
+    let bound = bind_statement(&parsed, &catalog).expect("must bind");
+    let logical = lower_statement(&bound);
+    let (scopes, carried): (Vec<BTreeMap<String, Slot>>, Vec<BTreeSet<Slot>>) =
+        match &bound.statement {
+            BoundStatement::Query(q) => q
+                .segments
+                .iter()
+                .map(|s| (s.scope.clone(), s.carried.clone()))
+                .unzip(),
+            _ => (Vec::new(), Vec::new()),
+        };
+    let pushed = push_down_filters(logical, &scopes);
+    let txn = db.begin_write().unwrap();
+    let view = txn.local_read();
+    let stats = StoreGraphStats::new(&view);
+    let index = PropIndex::new(&view);
+    let seeded =
+        select_seed_and_order(pushed, &carried, &stats, &catalog, &index).expect("plan ok");
+    let physical = lower_physical(seeded, &index);
+    execute_write_and_commit(
+        &physical,
+        &scopes,
+        txn,
+        &HashMap::new(),
+        db.database_id(),
+        &MemoryGovernor::new(1 << 28),
+        Caps::default(),
+        None,
+        None,
+    )
+    .unwrap_or_else(|e| panic!("must execute {src}: {e}"));
+}
+
+#[test]
+fn clauses_anchored_by_two_indexed_values_may_share_a_relationship() {
+    let (owned, [first, second]) = keyed_graph("clause-anchors");
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let anchored = "MATCH (a:N {k: 0})-[r]->(b:N {k: 1}) MATCH (c:N {k: 1})<-[s]-(d:N {k: 0}) \
+                    RETURN id(r), id(s)";
+    assert_eq!(
+        rows(db, anchored),
+        [
+            [first, first],
+            [first, second],
+            [second, first],
+            [second, second],
+        ]
+    );
+    // No node variable is shared: the indexed value anchors the later clause.
+    let rebound = "MATCH (a:N {k: 0})-[r]->(b) MATCH (c:N {k: 1})<-[r]-(d) RETURN id(r)";
+    assert_eq!(rows(db, rebound), [[first], [second]]);
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_relationship_named_again_keeps_its_property_filter() {
+    let (owned, [_, second]) = keyed_graph("clause-rebind-filter");
+    let borrowed = owned.borrow();
+    let src = "MATCH (a)-[r]->(b) MATCH (a)-[r {w: 2}]->(c) RETURN id(r)";
+    assert_eq!(rows(borrowed.handle(), src), [[second]]);
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
+#[test]
+fn deleting_what_two_clauses_both_bound_deletes_it_once() {
+    let (owned, _) = keyed_graph("clause-delete");
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    write(db, "MATCH (a)-[r]->(b) MATCH (a)-[s]->(c) DELETE r, s");
+    assert!(rows(db, "MATCH (a)-[r]->(b) RETURN id(r)").is_empty());
+    drop(borrowed);
+    owned.close().unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1,7 +1,9 @@
-//! What every HTTP request must satisfy before it is routed or its body is read, and the headers
-//! of every answer to a request that could be parsed.
+//! What every HTTP request and gRPC call must satisfy before it is routed or its body is read,
+//! and the headers of every HTTP answer to a request that could be parsed.
 //!
 //! [`layer`] goes on the router after its last route: a route added after it is not checked.
+//! [`grpc_service`] goes around the service the gRPC listener serves, and applies the first two
+//! rules alone.
 //!
 //! In this order:
 //!
@@ -9,11 +11,14 @@
 //!   `:authority` (the two may both be there if they agree), else 403;
 //! - it has no `Origin`, else 403;
 //! - a method other than `GET` or `HEAD` needs `Content-Type: application/json`, else 415.
+//!
+//! gRPC refuses with `NOT_PERMITTED` in its own form, which is `PermissionDenied`.
 
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
@@ -21,6 +26,7 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Uri, Versio
 use axum::middleware::{from_fn_with_state, FromFnLayer, Next};
 use axum::response::Response;
 use grax_core::ErrorCode;
+use tonic::codegen::{BoxFuture, Service as TowerService};
 
 use crate::http::{finalize_with_correlation, HttpAdapterError};
 use crate::service::ExecutionService;
@@ -127,15 +133,20 @@ pub(crate) struct RequestChecks {
 type Checked = Pin<Box<dyn Future<Output = Response> + Send>>;
 type Check = fn(State<RequestChecks>, Request, Next) -> Checked;
 
+impl RequestChecks {
+    fn new(service: &Arc<ExecutionService>) -> Self {
+        RequestChecks {
+            service: Arc::clone(service),
+            refusals: Arc::default(),
+        }
+    }
+}
+
 /// The checks as a layer over a router that serves `service`.
 pub(crate) fn layer(
     service: &Arc<ExecutionService>,
 ) -> FromFnLayer<Check, RequestChecks, (State<RequestChecks>, Request)> {
-    let checks = RequestChecks {
-        service: Arc::clone(service),
-        refusals: Arc::default(),
-    };
-    from_fn_with_state(checks, check as Check)
+    from_fn_with_state(RequestChecks::new(service), check as Check)
 }
 
 fn check(State(checks): State<RequestChecks>, request: Request, next: Next) -> Checked {
@@ -163,16 +174,61 @@ fn protect(headers: &mut HeaderMap) {
 
 /// The first rule `request` breaks, if any.
 fn broken_rule(request: &Request) -> Option<Rule> {
-    let headers = request.headers();
     let reads = request.method() == Method::GET || request.method() == Method::HEAD;
+    broken_sender_rule(request)
+        .or_else(|| (!reads && !is_json(request.headers())).then_some(Rule::ContentType))
+}
+
+/// The first rule about where `request` comes from and whom it names that it breaks, if any.
+fn broken_sender_rule<B>(request: &axum::http::Request<B>) -> Option<Rule> {
+    let headers = request.headers();
     if !is_addressed_here(request.version(), request.uri(), headers) {
         Some(Rule::Host)
     } else if !is_origin_accepted(headers) {
         Some(Rule::Origin)
-    } else if !reads && !is_json(headers) {
-        Some(Rule::ContentType)
     } else {
         None
+    }
+}
+
+/// A gRPC service that is called only for a call the checks accept.
+#[derive(Clone)]
+pub(crate) struct CheckedCalls<S> {
+    checks: RequestChecks,
+    inner: S,
+}
+
+/// `inner`, a gRPC service over `service`, behind the checks.
+pub(crate) fn grpc_service<S>(service: &Arc<ExecutionService>, inner: S) -> CheckedCalls<S> {
+    CheckedCalls {
+        checks: RequestChecks::new(service),
+        inner,
+    }
+}
+
+impl<S, B> TowerService<axum::http::Request<B>> for CheckedCalls<S>
+where
+    S: TowerService<axum::http::Request<B>, Response = axum::http::Response<tonic::body::Body>>,
+    S::Error: Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = BoxFuture<S::Response, S::Error>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: axum::http::Request<B>) -> Self::Future {
+        let Some(rule) = broken_sender_rule(&request) else {
+            return Box::pin(self.inner.call(request));
+        };
+        let start = Instant::now();
+        self.checks.refusals.warn(rule, start);
+        let request_id = self.checks.service.next_request_id();
+        let refused = crate::grpc::not_permitted_response(&request_id, request.uri().path(), start);
+        Box::pin(std::future::ready(Ok(refused)))
     }
 }
 

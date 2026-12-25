@@ -98,8 +98,8 @@ pub use physical::{
     DEFAULT_APPLY_UNWIND_LIMIT,
 };
 pub use prepare::{
-    intern_names_matched_after_written, prepare_statement, prepare_statement_with_product,
-    prepare_write_statement, PrepareError, PreparedStatement,
+    first_unbound_parameter, intern_names_matched_after_written, prepare_statement,
+    prepare_statement_with_product, prepare_write_statement, PrepareError, PreparedStatement,
 };
 pub use profile::{ProfileOutcome, ProfiledNode, ProfiledPlanDocument};
 pub use querylog::{log_query_panic, QueryLogCtx, QueryLogOpts};

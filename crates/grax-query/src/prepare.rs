@@ -16,9 +16,9 @@
 //! caller owns the transaction and its lifetime; preparation only borrows its view long enough to
 //! produce an owned [`PreparedStatement`] that retains no view/transaction/catalog/snapshot borrow.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use grax_core::Diagnostic;
+use grax_core::{Diagnostic, Value};
 use grax_index::PropIndex;
 use grax_storage::{QueryReadProduct, RefCatalog, StorageError, StoreGraphStats, WriteTxn};
 
@@ -27,6 +27,7 @@ use crate::bind::{
     bind_statement, BindError, BoundLabel, BoundPropKey, BoundRelType, BoundSetItem,
     BoundStatement, BoundWriteClause, Slot,
 };
+use crate::lexer::{lex, TokenKind};
 use crate::logical::lower_statement;
 use crate::optimize::{push_down_filters, select_seed_and_order};
 use crate::physical::{lower_physical, PhysicalParsedStatement};
@@ -146,7 +147,7 @@ pub fn prepare_write_statement(
     parsed: &ParsedStatement,
     write: &WriteTxn<'_>,
 ) -> Result<PreparedStatement, PrepareError> {
-    intern_names_matched_after_written(parsed, write)?;
+    intern_names_matched_after_written(parsed, write, || None)?;
     prepare_statement_with_product(parsed, &write.local_read())
 }
 
@@ -155,19 +156,24 @@ pub fn prepare_write_statement(
 /// `write` afterwards resolves it. A pattern holding a name that is not interned is planned as
 /// empty, which would hide from the later part what the earlier part wrote.
 ///
+/// `unbound` is asked, only when there is a name to intern, for a parameter the caller has not
+/// bound. If it names one, that name is returned and nothing is interned, so that the caller can
+/// refuse the statement before it has changed the transaction.
+///
 /// Nothing is interned for any other statement. The names go with the transaction: they are kept
 /// only if it commits. A statement prepared without this, or through a read view, keeps the empty
 /// plan for such a part.
 pub fn intern_names_matched_after_written(
     parsed: &ParsedStatement,
     write: &WriteTxn<'_>,
-) -> Result<(), PrepareError> {
+    unbound: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>, PrepareError> {
     let bound = {
         let local = write.local_read();
         bind_statement(parsed, &RefCatalog::new(&local)).map_err(PrepareError::Bind)?
     };
     let BoundStatement::Query(query) = &bound.statement else {
-        return Ok(());
+        return Ok(None);
     };
     let mut written = Names::default();
     let mut matched = Names::default();
@@ -188,6 +194,12 @@ pub fn intern_names_matched_after_written(
             written.add(clause);
         }
     }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    if let Some(name) = unbound() {
+        return Ok(Some(name));
+    }
     let storage = PrepareError::Storage;
     for name in matched.labels {
         write.intern_label(name).map_err(storage)?;
@@ -198,7 +210,16 @@ pub fn intern_names_matched_after_written(
     for name in matched.keys {
         write.intern_propkey(name).map_err(storage)?;
     }
-    Ok(())
+    Ok(None)
+}
+
+/// The first `$name` written in `src` that `params` does not bind.
+pub fn first_unbound_parameter(src: &str, params: &HashMap<String, Value>) -> Option<String> {
+    let tokens = lex(src).ok()?;
+    tokens.into_iter().find_map(|token| match token.kind {
+        TokenKind::Param(name) if !params.contains_key(&name) => Some(name),
+        _ => None,
+    })
 }
 
 /// Not-yet-interned names, by kind.
@@ -210,6 +231,10 @@ struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
+    fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.types.is_empty() && self.keys.is_empty()
+    }
+
     fn labels(&mut self, among: &BTreeSet<&str>, labels: &'a [BoundLabel]) {
         for label in labels {
             if let BoundLabel::Unknown(name) = label {

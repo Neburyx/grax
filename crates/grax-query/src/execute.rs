@@ -2887,6 +2887,16 @@ where
         Box::new(write)
     }
 
+    /// A seek whose candidates are collected during compilation reads the store before any write
+    /// has run. The planner puts none after a write clause; a plan that has one is refused.
+    fn refuse_seek_after_write(&self) -> Result<(), ExecError> {
+        if self.writes.is_empty() {
+            return Ok(());
+        }
+        debug_assert!(false, "seek compiled after a write");
+        Err(TraverseError::Dangling("seek compiled after a write").into())
+    }
+
     fn compile_op(&mut self, op: &PhysicalOp) -> Result<BoxedOp<'t, P>, ExecError> {
         match op {
             // A carried/write-only base: consume the previous segment's stream if chaining, else a
@@ -3396,26 +3406,6 @@ where
     /// `NodesByIds` id this call is about to allocate, not via a hook inside some operator's
     /// `next()` the way `Expand`'s adjacency-entry work is (there is no such hook to call: by the
     /// time `NodesByIds::next` runs, the candidates are already a plain, already-filtered `Vec`).
-    /// How to read a seek whose candidates are collected during compilation. After a write clause
-    /// that is too early to read the index, so the seek becomes a label scan, which opens when it
-    /// is first pulled; the residual filters keep the same rows.
-    fn resolve_compile_time_seek(
-        &self,
-        seek: &SeekSource,
-        selected: SelectedIndex,
-    ) -> Result<ResolvedSeek, ExecError> {
-        if !self.writes.is_empty() {
-            return Ok(ResolvedSeek::ScanFallback);
-        }
-        Ok(resolve_selected_seek_source(
-            seek,
-            self.params,
-            self.param_cache,
-            self.view,
-            selected,
-        )?)
-    }
-
     fn compile_index_seek(
         &mut self,
         group: usize,
@@ -3425,7 +3415,14 @@ where
         slot: usize,
     ) -> Result<BoxedOp<'t, P>, ExecError> {
         debug_assert_eq!(key, selected.key);
-        match self.resolve_compile_time_seek(seek, selected)? {
+        self.refuse_seek_after_write()?;
+        match resolve_selected_seek_source(
+            seek,
+            self.params,
+            self.param_cache,
+            self.view,
+            selected,
+        )? {
             ResolvedSeek::Prepared(prepared) => {
                 let seek = prepared.open(self.view, Some(self.governor))?;
                 let ids = seek.collect::<Result<Vec<_>, _>>()?;
@@ -3478,9 +3475,16 @@ where
             control = control.with_deadline(deadline);
         }
         control.check_control()?;
+        self.refuse_seek_after_write()?;
 
         let candidates: Box<dyn Iterator<Item = Result<NodeId, TraverseError>> + '_> =
-            match self.resolve_compile_time_seek(seek, selected)? {
+            match resolve_selected_seek_source(
+                seek,
+                self.params,
+                self.param_cache,
+                self.view,
+                selected,
+            )? {
                 ResolvedSeek::Prepared(prepared) => Box::new(
                     prepared
                         .open(self.view, Some(self.governor))?

@@ -49,11 +49,11 @@ use grax_query::{
     execute_profile_logged_controlled_product, execute_write_and_commit_logged_with,
     execute_write_and_commit_logged_with_entry,
     execute_write_and_commit_logged_with_fallible_entry, execute_write_logged_controlled_product,
-    intern_names_matched_after_written, lower_physical, lower_statement, parse_statement,
-    prepare_statement_with_product, prepare_write_statement, push_down_filters, render_plan_logged,
-    select_seed_and_order, BoundParsedStatement, BoundStatement, DispatchError, ParsedStatement,
-    PhysicalParsedStatement, PrepareError, Query, QueryLogCtx, ResultSet as CollectedResultSet,
-    Slot, Statement, StatementClass, StatementModifier,
+    first_unbound_parameter, intern_names_matched_after_written, lower_physical, lower_statement,
+    parse_statement, prepare_statement_with_product, prepare_write_statement, push_down_filters,
+    render_plan_logged, select_seed_and_order, BoundParsedStatement, BoundStatement, DispatchError,
+    ParsedStatement, PhysicalParsedStatement, PrepareError, Query, QueryLogCtx,
+    ResultSet as CollectedResultSet, Slot, Statement, StatementClass, StatementModifier,
 };
 use grax_storage::{
     CloseError, CloseLimits, CloseReport, Database as StorageDatabase, IndexJobId, IndexScheduler,
@@ -1389,15 +1389,22 @@ fn run_read_on(
 fn assemble_write_plan(
     write: &grax_storage::WriteTxn<'_>,
     parsed: &ParsedStatement,
+    src: &str,
+    params: &HashMap<String, Value>,
 ) -> Result<(
     Vec<BTreeMap<String, Slot>>,
     PhysicalParsedStatement,
     Vec<grax_core::Diagnostic>,
 )> {
-    intern_names_matched_after_written(parsed, write).map_err(|error| match error {
-        PrepareError::Bind(error) => Error::Bind(error),
-        PrepareError::Storage(error) => Error::Storage(error),
-    })?;
+    let unbound = || first_unbound_parameter(src, params);
+    if let Some(name) =
+        intern_names_matched_after_written(parsed, write, unbound).map_err(|error| match error {
+            PrepareError::Bind(error) => Error::Bind(error),
+            PrepareError::Storage(error) => Error::Storage(error),
+        })?
+    {
+        return Err(Error::Exec(grax_query::ExecError::UnknownParameter(name)));
+    }
     let local = write.local_read();
     let read = &local;
     let catalog = RefCatalog::new(read);
@@ -1475,7 +1482,7 @@ pub fn drive_write_autocommit_with<R>(
 ) -> Result<(CollectedResultSet, R)> {
     // Plan through the exact local product, then end its lexical borrow before moving the one write
     // owner into the existing product-backed commit/rollback terminal below.
-    let (scopes, physical, _diagnostics) = assemble_write_plan(&write, parsed)?;
+    let (scopes, physical, _diagnostics) = assemble_write_plan(&write, parsed, src, params)?;
     let result = execute_write_and_commit_logged_with(
         src,
         &physical,
@@ -1545,7 +1552,7 @@ pub fn drive_write_autocommit_with_fallible_entry<R>(
     map: impl FnOnce(&CollectedResultSet, &dyn grax_storage::Catalog) -> R,
     on_commit_entry: impl FnOnce() -> std::result::Result<(), grax_storage::StorageError>,
 ) -> Result<(CollectedResultSet, R)> {
-    let (scopes, physical, _diagnostics) = assemble_write_plan(&write, parsed)?;
+    let (scopes, physical, _diagnostics) = assemble_write_plan(&write, parsed, src, params)?;
     let result = execute_write_and_commit_logged_with_fallible_entry(
         src,
         &physical,
@@ -1596,7 +1603,7 @@ pub fn drive_write_batch_member(
     deadline: Option<Deadline>,
     request_id: Option<&str>,
 ) -> Result<CollectedResultSet> {
-    let (scopes, physical, _diagnostics) = assemble_write_plan(write, parsed)?;
+    let (scopes, physical, _diagnostics) = assemble_write_plan(write, parsed, src, params)?;
     let local = write.local_read();
     let topo = TopologyImpl::store(local);
     let catalog = RefCatalog::new(topo.read());
@@ -1662,7 +1669,7 @@ fn run_write_autocommit_controlled_with_entry(
     on_commit_entry: impl FnOnce(),
 ) -> Result<(CollectedResultSet, Vec<grax_core::Diagnostic>)> {
     let write = db.storage().begin_write_controlled(cancel, deadline)?;
-    let (scopes, physical, diagnostics) = assemble_write_plan(&write, parsed)?;
+    let (scopes, physical, diagnostics) = assemble_write_plan(&write, parsed, src, params)?;
     let (result, ()) = execute_write_and_commit_logged_with_entry(
         src,
         &physical,
@@ -1833,6 +1840,9 @@ impl<'db> WriteTxn<'db> {
     /// for the same statement without the prefix, so one transaction can never poison or not poison
     /// for the same class of failure purely because of a `PROFILE` prefix. That includes the
     /// permanent DDL rejection above -- "matching direct DDL" per AC6's own text.
+    ///
+    /// `EXPLAIN` interns no names, so where a later part matches a name only an earlier part
+    /// writes, the plan it shows matches nothing there, while running the statement does.
     pub fn run_statement_controlled_with_diagnostics(
         &mut self,
         src: &str,
@@ -2018,7 +2028,7 @@ fn run_in_write_txn(
 ) -> Result<CollectedResultSet> {
     // Same one shared bind→plan assembly as the auto-commit path (Phase 5 Slice 11a), on this
     // explicit transaction's local product from bind through execution.
-    let (scopes, physical, _diagnostics) = assemble_write_plan(write, parsed)?;
+    let (scopes, physical, _diagnostics) = assemble_write_plan(write, parsed, src, params)?;
     let local = write.local_read();
     let topo = TopologyImpl::store(local);
     let catalog = RefCatalog::new(topo.read());
@@ -2060,7 +2070,7 @@ fn run_in_write_txn_controlled(
     cancel: &CancellationToken,
     deadline: Option<Deadline>,
 ) -> Result<(CollectedResultSet, Vec<grax_core::Diagnostic>)> {
-    let (scopes, physical, diagnostics) = assemble_write_plan(write, parsed)?;
+    let (scopes, physical, diagnostics) = assemble_write_plan(write, parsed, src, params)?;
     let local = write.local_read();
     let topo = TopologyImpl::store(local);
     let catalog = RefCatalog::new(topo.read());

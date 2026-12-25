@@ -206,6 +206,11 @@ fn a_later_part_sees_what_an_earlier_part_wrote() {
         (index, "MATCH (q:Q) CREATE (:P {k: 5})-[:R]->(q) WITH q MATCH (q)<-[:R*1..2]-(b:P {k: 5}) RETURN b"),
         (&[SEED], "MATCH (a:P) CREATE (a)-[:S]->(:T {new: 1}) WITH a MATCH (a)-[:S]->(t:T {new: 1}) RETURN t"),
         (&[SEED], "MATCH (a:P) SET a += {added: 2} WITH a MATCH (a {added: 2}) RETURN a"),
+        // The count is taken after the first write and before the second.
+        (
+            index,
+            "CREATE (a:P {k: 0}) WITH a MATCH (a)-[:NOSUCH]->(b) WITH count(b) AS c MATCH (x:P {k: c}) SET x.seen = 1 RETURN x",
+        ),
     ];
     let mut wrong = Vec::new();
     for mode in MODES {
@@ -270,56 +275,56 @@ fn explain_writes_nothing_and_profile_writes() {
 #[test]
 fn writes_run_once_in_clause_order_over_the_rows_that_reach_them() {
     let setup: &[&str] = &["CREATE (:P {n: 1}), (:P {n: 2}), (:P {n: 2})"];
-    let cases: &[(&str, usize, &str, usize)] = &[
+    let cases: &[(&str, Option<usize>, &str, usize)] = &[
         // A write whose rows are also returned runs once.
         (
             "MATCH (a:P) CREATE (m:Made {n: a.n}) RETURN m",
-            3,
+            Some(3),
             "MATCH (m:Made) RETURN m",
             3,
         ),
         (
             "CREATE (m:Made) RETURN m LIMIT 1",
-            1,
+            Some(1),
             "MATCH (m:Made) RETURN m",
             1,
         ),
         // A later write sees the earlier one.
         (
             "MATCH (a:P) SET a.x = a.n SET a.y = a.x + 1 RETURN a LIMIT 0",
-            0,
+            Some(0),
             "MATCH (a:P) WHERE a.y = a.n + 1 RETURN a",
             3,
         ),
         // A write after a narrowing `WITH` acts on those rows only.
         (
             "MATCH (a:P) SET a.x = 1 WITH a LIMIT 1 CREATE (:Made) WITH a RETURN a LIMIT 0",
-            0,
+            Some(0),
             "MATCH (m:Made) RETURN m",
             1,
         ),
         (
             "MATCH (a:P) SET a.x = 1 WITH a WHERE a.n = 2 CREATE (:Made)",
-            1,
+            None,
             "MATCH (m:Made) RETURN m",
             2,
         ),
         (
             "MATCH (a:P) SET a.x = 1 WITH DISTINCT a.n AS n CREATE (:Made {n: n})",
-            1,
+            None,
             "MATCH (m:Made) RETURN m",
             2,
         ),
         (
             "MATCH (a:P) SET a.x = 1 WITH count(a) AS c CREATE (:Made {n: c})",
-            1,
+            None,
             "MATCH (m:Made {n: 3}) RETURN m",
             1,
         ),
         // A name no part writes matches nothing; the writes stay.
         (
             "CREATE (a:Made)-[:NEWTYPE]->(:Made) WITH a MATCH (a)-[:OTHER]->(c) RETURN c",
-            0,
+            Some(0),
             "MATCH (m:Made) RETURN m",
             2,
         ),
@@ -344,9 +349,8 @@ fn writes_run_once_in_clause_order_over_the_rows_that_reach_them() {
                     rows
                 }
             };
-            if !statement.contains("RETURN") {
-                // A statement without `RETURN` has no result rows to count.
-            } else {
+            // A statement without `RETURN` has no result rows to count.
+            if let Some(returned) = returned {
                 assert_eq!(rows, returned, "{mode:?} {statement}");
             }
             let found = db.session().run(check, params! {}).unwrap().rows.len();
@@ -354,6 +358,121 @@ fn writes_run_once_in_clause_order_over_the_rows_that_reach_them() {
             owned.close().unwrap();
         }
     }
+}
+
+/// Two patterns joined after a write: an indexed lookup on each side, one of them by a value the
+/// write stored.
+const JOIN_AFTER_WRITE: &str = "MATCH (a:P {k: m.k}), (p:P {k: 1})-[:R]->(q:P {k: 2}) \
+                                CREATE (a)-[:S]->(p) RETURN p";
+
+#[test]
+fn a_join_after_a_write_reads_what_was_written() {
+    let written = "CREATE (m:M {k: 7}), (:P {k: 1})-[:R]->(:P {k: 2}) WITH m";
+    // The row `a` matches is stored beforehand, or is written by the statement itself.
+    let found_row = ["CREATE (:P {k: 7})", ""];
+    let also_writes_it = "CREATE (m:M {k: 7}), (:P {k: 7}), (:P {k: 1})-[:R]->(:P {k: 2}) WITH m";
+    let mut wrong = Vec::new();
+    for mode in MODES {
+        for indexed in [false, true] {
+            for (prior, head) in [(found_row[0], written), (found_row[1], also_writes_it)] {
+                let authority = TemporaryCleanupAuthority::new(
+                    TemporaryDatabaseTarget::reserve("statement-writes-join").unwrap(),
+                );
+                let owned =
+                    OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+                        .unwrap();
+                let db = owned.handle();
+                let index = indexed.then_some("CREATE INDEX ON :P(k)");
+                for statement in index
+                    .into_iter()
+                    .chain((!prior.is_empty()).then_some(prior))
+                {
+                    db.session()
+                        .run_statement_controlled(
+                            statement,
+                            params! {},
+                            &CancellationToken::new(),
+                            None,
+                        )
+                        .expect("setup");
+                }
+                wait_for_indexes(db);
+                let statement = format!("{head} {JOIN_AFTER_WRITE}");
+                let rows = match mode {
+                    Mode::AutoCommit => db
+                        .session()
+                        .run(&statement, params! {})
+                        .map(|r| r.rows.len()),
+                    Mode::Transaction => {
+                        let mut tx = db.begin_write().unwrap();
+                        let rows = tx.run(&statement, params! {}).map(|r| r.rows.len());
+                        if rows.is_ok() {
+                            tx.commit().unwrap();
+                        }
+                        rows
+                    }
+                };
+                let count = |query: &str| db.session().run(query, params! {}).unwrap().rows.len();
+                // Without the index the lookup by `m.k` is not supported: nothing is stored.
+                let right = match &rows {
+                    Ok(rows) => {
+                        let edges = count("MATCH (a:P {k: 7})-[:S]->(p:P {k: 1}) RETURN a");
+                        indexed && (*rows, edges) == (1, 1)
+                    }
+                    Err(_) => !indexed && count("MATCH (m:M) RETURN m") == 0,
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{mode:?} indexed={indexed} rows={rows:?} :: {statement}"
+                    ));
+                }
+                owned.close().unwrap();
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn node_names(nodes: &[PublicPlanNode], out: &mut Vec<String>) {
+    for node in nodes {
+        out.push(node.name.clone());
+        node_names(&node.children, out);
+    }
+}
+
+#[test]
+fn a_join_after_a_write_seeks_its_index() {
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("statement-writes-join-plan").unwrap(),
+    );
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle();
+    for statement in [
+        "CREATE INDEX ON :P(k)",
+        "CREATE (:P {k: 7}), (:P {k: 1})-[:R]->(:P {k: 2}), (:M {k: 0})-[:S]->(:M {k: 0})",
+    ] {
+        db.session()
+            .run_statement_controlled(statement, params! {}, &CancellationToken::new(), None)
+            .expect("setup");
+    }
+    wait_for_indexes(db);
+    for prefix in ["EXPLAIN", "PROFILE"] {
+        // No node has the value the write stored, so the join finds nothing.
+        let statement = format!("{prefix} CREATE (m:M {{k: 99}}) WITH m {JOIN_AFTER_WRITE}");
+        let outcome = db
+            .session()
+            .run_statement_controlled(&statement, params! {}, &CancellationToken::new(), None)
+            .expect("plan");
+        let StatementOutcome::Plan { plan } = outcome else {
+            panic!("expected a plan: {outcome:?}");
+        };
+        let mut names = Vec::new();
+        node_names(&plan.segments, &mut names);
+        let count = |name: &str| names.iter().filter(|n| *n == name).count();
+        assert_eq!(count("LabelScan") + count("AllNodesScan"), 0, "{names:?}");
+        assert_eq!(count("ApplySeek"), 2, "{names:?}");
+    }
+    owned.close().unwrap();
 }
 
 fn profiled_rows(nodes: &[PublicPlanNode], name: &str, out: &mut Vec<u64>) {

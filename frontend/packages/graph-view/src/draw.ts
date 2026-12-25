@@ -33,7 +33,19 @@ export type Marked = Omit<Drawn, 'nodes'> & {
 /** One node or relationship of the drawing. */
 export type Picked = { kind: 'node' | 'edge'; id: string };
 
+/** What is not drawn: nodes and lines, by id. */
+export type Gone = { nodes: ReadonlySet<string>; edges: ReadonlySet<string> };
+
+/** A menu is asked for: of what is there, at this place in the window. */
+export type Asked = (target: Picked | undefined, x: number, y: number) => void;
+
 export type View = {
+  /** Takes these out of the drawing and puts all others back. Nothing is moved. */
+  hide: (gone: Gone) => void;
+  /** Brings this node to the middle, at the zoom there is. */
+  center: (id: string) => void;
+  /** Where this is in the window; the middle of the drawing for none. */
+  anchor: (target: Picked | undefined) => { x: number; y: number };
   /** Brings the chosen node into sight, at the zoom there is. */
   reveal: () => void;
   /** Rings it, or marks its line, and dims what it has nothing to do with. */
@@ -62,6 +74,9 @@ const CHANGED = 0.1;
 const GLIDE = 300;
 /** How long a box keeps its size before the nodes are spread for it. */
 const RESTED = 200;
+/** How long a finger rests to ask for the menu, and how far it may stray meanwhile. */
+const LONG = 500;
+const SLACK = 8;
 /** How far outside the box a line's ends may be and its type still be placed. */
 const BEYOND = 100;
 
@@ -211,6 +226,7 @@ function write(
     context.fillText(text, x, y);
   };
   const seen = drawn.nodes
+    .filter((node) => renderer.getNodeDisplayData(node.id)?.visibility !== 'hidden')
     .map((node) => ({ node, ...at(node.id) }))
     .filter(({ x, y }) => x > -200 && y > -100 && x < width + 200 && y < height + 100);
 
@@ -258,10 +274,11 @@ function write(
     Math.max(a.y, b.y) < -BEYOND ||
     Math.min(a.y, b.y) > height + BEYOND;
   for (const edge of drawn.edges) {
+    const data = renderer.getEdgeDisplayData(edge.id) as unknown as Record<string, number>;
+    if ((data as { visibility?: unknown }).visibility === 'hidden') continue;
     // Out of sight, a line's type is not placed.
     const [a, b] = [at(edge.source), at(edge.target)];
     if (outside(a, b)) continue;
-    const data = renderer.getEdgeDisplayData(edge.id) as unknown as Record<string, number>;
     const text = held.width(edge.caption);
     let middle: { x: number; y: number };
     let angle = 0;
@@ -391,12 +408,18 @@ export function draw(
   lost: () => void,
   camera?: CameraState,
   picked?: (next: Picked | undefined) => void,
+  asked?: Asked,
 ): View {
   let now = paint();
   const stress: Stress = {};
   const drawing = mapGraph(drawn, now.colours, kept);
   const size = drawn.nodes.length < SMALL_FROM ? RADIUS : SMALL;
-  drawing.updateEachNodeAttributes((_id, attributes) => Object.assign(attributes, { size }));
+  drawing.updateEachNodeAttributes((_id, attributes) =>
+    Object.assign(attributes, { size, visibility: 'visible' }),
+  );
+  drawing.updateEachEdgeAttributes((_id, attributes) =>
+    Object.assign(attributes, { visibility: 'visible' }),
+  );
   /** The colours of the theme, taken once for each. */
   let inks = mapGraph(drawn, now.colours);
   paintOn(drawing, inks, drawn, now, stress);
@@ -415,12 +438,14 @@ export function draw(
         y: { attribute: 'y' },
         size: { attribute: 'size' },
         color: { attribute: 'fill' },
+        visibility: { attribute: 'visibility' },
         backdropVisibility: 'hidden',
       },
       edges: {
         size: { attribute: 'width' },
         color: { attribute: 'color' },
         head: { attribute: 'head' },
+        visibility: { attribute: 'visibility' },
         path: 'straight',
         parallelPath: 'curved',
         selfLoopPath: 'loop',
@@ -462,9 +487,24 @@ export function draw(
     paintOn(drawing, inks, drawn, now, stress);
     renderer.refresh();
   };
-  renderer.on('clickNode', ({ node }) => picked?.({ kind: 'node', id: node }));
-  renderer.on('clickEdge', ({ edge }) => picked?.({ kind: 'edge', id: edge }));
-  renderer.on('clickStage', () => picked?.(undefined));
+  /** Set by a long press, whose lifting is not also a press. */
+  let longPressed = false;
+  const press = (target: Picked | undefined) => {
+    if (!longPressed) picked?.(target);
+  };
+  renderer.on('clickNode', ({ node }) => press({ kind: 'node', id: node }));
+  renderer.on('clickEdge', ({ edge }) => press({ kind: 'edge', id: edge }));
+  renderer.on('clickStage', () => press(undefined));
+  const ask = (target: Picked | undefined, event: { original: Event }) => {
+    const { clientX, clientY } = event.original as MouseEvent;
+    asked?.(target, clientX, clientY);
+  };
+  renderer.on('rightClickNode', ({ node, event }) => ask({ kind: 'node', id: node }, event));
+  renderer.on('rightClickEdge', ({ edge, event }) => ask({ kind: 'edge', id: edge }, event));
+  renderer.on('rightClickStage', ({ event }) => ask(undefined, event));
+  // The browser's own menu, over the drawing alone.
+  const quiet = (event: Event) => event.preventDefault();
+  container.addEventListener('contextmenu', quiet);
   const hover = (node: string | undefined) => {
     const before = stress.hovered;
     stress.hovered = node;
@@ -497,15 +537,59 @@ export function draw(
   // One finger moves the drawing. The style sheet keeps every touch from the browser, so two
   // fingers are made to scroll what is around it.
   const fingers = new Map<number, { x: number; y: number }>();
+  let pressing = 0;
+  let from = { x: 0, y: 0 };
+  /** What is drawn at a place in the window, for a long press. A loop's line is not found. */
+  const under = (x: number, y: number): Picked | undefined => {
+    const box = container.getBoundingClientRect();
+    const point = { x: x - box.left, y: y - box.top };
+    const place = (id: string) => {
+      const data = renderer.getNodeDisplayData(id);
+      return data && data.visibility !== 'hidden'
+        ? renderer.framedGraphToViewport(data)
+        : undefined;
+    };
+    for (const { id } of drawn.nodes) {
+      const at = place(id);
+      const reach = renderer.scaleSize(renderer.getNodeDisplayData(id)?.size) + 6;
+      if (at && Math.hypot(at.x - point.x, at.y - point.y) <= reach) return { kind: 'node', id };
+    }
+    for (const { id, source, target } of drawn.edges) {
+      if (renderer.getEdgeDisplayData(id)?.visibility === 'hidden' || source === target) continue;
+      const [a, b] = [place(source), place(target)];
+      if (!a || !b) continue;
+      const [dx, dy] = [b.x - a.x, b.y - a.y];
+      const along = ((point.x - a.x) * dx + (point.y - a.y) * dy) / (dx * dx + dy * dy || 1);
+      const share = Math.max(0, Math.min(1, along));
+      const off = Math.hypot(a.x + share * dx - point.x, a.y + share * dy - point.y);
+      if (off <= 10) return { kind: 'edge', id };
+    }
+    return undefined;
+  };
   const touch = (event: PointerEvent) => {
     if (event.pointerType !== 'touch') return;
     const was = fingers.get(event.pointerId);
+    const here = { x: event.clientX, y: event.clientY };
     if (event.type === 'pointerup' || event.type === 'pointercancel') {
+      clearTimeout(pressing);
       fingers.delete(event.pointerId);
       return;
     }
-    fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    if (event.type !== 'pointermove' || !was) return;
+    fingers.set(event.pointerId, here);
+    if (event.type === 'pointerdown') {
+      clearTimeout(pressing);
+      longPressed = false;
+      from = here;
+      if (fingers.size > 1) return;
+      pressing = window.setTimeout(() => {
+        longPressed = true;
+        asked?.(under(here.x, here.y), here.x, here.y);
+      }, LONG);
+      return;
+    }
+    // A finger that has moved this far is dragging.
+    if (Math.hypot(here.x - from.x, here.y - from.y) > SLACK) clearTimeout(pressing);
+    if (event.type !== 'pointermove' || !was || longPressed) return;
     const [right, down] = [was.x - event.clientX, was.y - event.clientY];
     if (fingers.size > 1) scroller(container)?.scrollBy(0, down / fingers.size);
     else pan(right / container.clientWidth, down / container.clientHeight);
@@ -539,8 +623,9 @@ export function draw(
     if (!data) return;
     const { x, y } = renderer.framedGraphToViewport(data);
     const { width, height } = renderer.getDimensions();
-    // Clear of the edges, where the boxes of the drawing lie.
-    const inside = x > 40 && y > 40 && x < width - 60 && y < height - 50;
+    // Clear of the edges, where the boxes of the drawing lie, by less in a small box.
+    const [across, down] = [Math.min(40, width / 8), Math.min(40, height / 8)];
+    const inside = x > across && y > down && x < width - across && y < height - down;
     if (!inside) pan(x / width - 0.5, y / height - 0.5);
   };
 
@@ -655,6 +740,8 @@ export function draw(
     clearTimeout(resting);
     container.removeEventListener('wheel', zoom);
     for (const type of touches) container.removeEventListener(type, touch);
+    container.removeEventListener('contextmenu', quiet);
+    clearTimeout(pressing);
     sheet.remove();
     renderer.kill();
   };
@@ -672,7 +759,63 @@ export function draw(
       paintOn(drawing, inks, drawn, now, stress);
     },
     zoom: (by) => cameraNow().setState({ ratio: cameraNow().getState().ratio * by }),
-    fit: () => cameraNow().setState({ x: 0.5, y: 0.5, ratio: 1, angle: 0 }),
+    fit: () => {
+      const shown = drawing.filterNodes(
+        (id) => renderer.getNodeDisplayData(id)?.visibility !== 'hidden',
+      );
+      // Whole, the drawing is fitted as it was first.
+      if (shown.length === 0 || shown.length === drawing.order) {
+        return cameraNow().setState({ x: 0.5, y: 0.5, ratio: 1, angle: 0 });
+      }
+      const places = shown.map((id) =>
+        renderer.framedGraphToViewport(renderer.getNodeDisplayData(id) as Position),
+      );
+      const xs = places.map((at) => at.x);
+      const ys = places.map((at) => at.y);
+      const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
+      const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
+      const { width, height } = renderer.getDimensions();
+      const middle = renderer.viewportToFramedGraph({ x: (x0 + x1) / 2, y: (y0 + y1) / 2 });
+      // With room around for names and boxes, and not so close that a node fills the box.
+      const grow = Math.max((x1 - x0) / (width - 160), (y1 - y0) / (height - 150));
+      const ratio = Math.max(0.6, cameraNow().getState().ratio * grow);
+      cameraNow().setState({ x: middle.x, y: middle.y, ratio });
+    },
+    hide: (gone) => {
+      drawing.updateEachNodeAttributes((id, attributes) =>
+        Object.assign(attributes, { visibility: gone.nodes.has(id) ? 'hidden' : 'visible' }),
+      );
+      drawing.updateEachEdgeAttributes((id, attributes) =>
+        Object.assign(attributes, { visibility: gone.edges.has(id) ? 'hidden' : 'visible' }),
+      );
+      renderer.refresh();
+    },
+    center: (id) => {
+      const data = renderer.getNodeDisplayData(id);
+      if (!data) return;
+      const { x, y } = renderer.framedGraphToViewport(data);
+      const { width, height } = renderer.getDimensions();
+      pan(x / width - 0.5, y / height - 0.5);
+    },
+    anchor: (target) => {
+      const box = container.getBoundingClientRect();
+      const ids =
+        target?.kind === 'node'
+          ? [target.id]
+          : target && drawing.hasEdge(target.id)
+            ? drawing.extremities(target.id)
+            : [];
+      const places = ids.flatMap((id) => {
+        const data = renderer.getNodeDisplayData(id);
+        return data ? [renderer.framedGraphToViewport(data)] : [];
+      });
+      if (places.length === 0) {
+        return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+      }
+      const mean = (of: (at: { x: number; y: number }) => number) =>
+        places.reduce((sum, at) => sum + of(at), 0) / places.length;
+      return { x: box.left + mean((at) => at.x), y: box.top + mean((at) => at.y) };
+    },
     pan,
     frame,
     reveal: keepChosen,

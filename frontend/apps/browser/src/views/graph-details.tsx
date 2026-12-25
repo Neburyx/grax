@@ -39,6 +39,8 @@ interface Props {
   /** Nodes and relationships known by their id alone. */
   idOnly: { nodes: number; edges: number };
   onClose: () => void;
+  /** Asks for the menu of the chosen one, at its button. */
+  onMore: (button: HTMLElement) => void;
 }
 
 const count = ({ drawn, all }: Tally) =>
@@ -192,7 +194,8 @@ function Fact({ name, value, also }: { name: string; value: string; also?: strin
   );
 }
 
-export function GraphDetails({ id, chosen, labels, types, idOnly, onClose }: Props) {
+export function GraphDetails(props: Props) {
+  const { id, chosen, labels, types, idOnly, onClose, onMore } = props;
   const { node, edge } = chosen ?? {};
   const item = node ?? edge;
   return (
@@ -221,6 +224,17 @@ export function GraphDetails({ id, chosen, labels, types, idOnly, onClose }: Pro
         </button>
       </header>
       {!item && <Overview labels={labels} types={types} idOnly={idOnly} />}
+      {item && (
+        <button
+          type="button"
+          className="graph-more"
+          aria-haspopup="menu"
+          aria-label={`More for the chosen one: result ${id}`}
+          onClick={(event) => onMore(event.currentTarget)}
+        >
+          More
+        </button>
+      )}
       {node?.entity?.labels?.map((label) => (
         <span key={label} className="graph-tag">
           <span className={`graph-dot graph-n${labelSlot(label)}`} aria-hidden="true" />

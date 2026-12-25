@@ -57,6 +57,22 @@ const ICONS = {
   download: <path d="M8 2.5v8M4.8 7.5L8 10.7l3.2-3.2M3 13.5h10" />,
   edit: <path d="M3 13l.6-2.8 7-7 2.2 2.2-7 7z" />,
   plus: <path d="M8 3.5v9M3.5 8h9" />,
+  hide: <path d="M2 8s2.2-4 6-4 6 4 6 4-2.2 4-6 4-6-4-6-4zM3 13L13 3" />,
+  eye: (
+    <>
+      <path d="M2 8s2.2-4 6-4 6 4 6 4-2.2 4-6 4-6-4-6-4z" />
+      <circle cx="8" cy="8" r="1.8" />
+    </>
+  ),
+  contract: <path d="M2.5 2.5L6 6M6 3v3H3M13.5 13.5L10 10M10 13v-3h3" />,
+  target: (
+    <>
+      <circle cx="8" cy="8" r="5.5" />
+      <circle cx="8" cy="8" r="1.5" />
+    </>
+  ),
+  center: <path d="M8 2v3M8 11v3M2 8h3M11 8h3M8 6.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z" />,
+  copy: <path d="M5.5 5.5h8v8h-8zM10.5 3v-.5h-8v8H3" />,
   minus: <path d="M3.5 8h9" />,
   fit: <path d="M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3" />,
   params: (

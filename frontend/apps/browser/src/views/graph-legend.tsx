@@ -9,6 +9,8 @@ export interface LegendEntry {
   /** Its colour, 1 to 6 by its name; 0 is grey, for no label. */
   slot: number;
   count: number;
+  /** How many there are, where some are hidden. */
+  all?: number;
 }
 
 /** No more labels are listed than this. */
@@ -26,13 +28,14 @@ export function GraphLegend({ id, entries, idOnly }: Props) {
   const more = entries.length - MOST;
   return (
     <ul className="graph-legend" aria-label={`Labels in the drawing of result ${id}`}>
-      {entries.slice(0, MOST).map(({ label, sign, slot, count }) => (
+      {entries.slice(0, MOST).map(({ label, sign, slot, count, all }) => (
         <li key={label ?? ''}>
           <span className={`graph-mark graph-n${slot}`} aria-hidden="true">
             {sign}
           </span>
           {label === undefined ? 'No label' : <DbText text={label} limit={NAME} />}{' '}
           {count.toLocaleString('en-US')}
+          {all !== undefined && all !== count && ` of ${all.toLocaleString('en-US')}`}
         </li>
       ))}
       {more > 0 && <li>and {more.toLocaleString('en-US')} more labels</li>}

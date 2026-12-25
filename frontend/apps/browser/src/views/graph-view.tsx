@@ -26,13 +26,15 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { Table } from '../format/json.ts';
+import { cellJson, type Table } from '../format/json.ts';
 import { bounded, pieces } from '../format/text.ts';
 import { labelSlot } from '../state/label-colours.ts';
 import { subscribe } from '../state/theme.ts';
 import { type Chosen, GraphDetails } from './graph-details.tsx';
+import { goneOf, type Hidden, hanging, hiddenCount, hide, NOTHING, only } from './graph-hide.ts';
 import { GraphLegend, type LegendEntry } from './graph-legend.tsx';
 import { join, type Seat, type State } from './graph-live.ts';
+import { GraphMenu, type Item } from './graph-menu.tsx';
 import '../styles/graph.css';
 
 /** A caption on the canvas is no longer than this. */
@@ -44,6 +46,7 @@ export const FAILED = 'The drawing could not be made. The Table view holds the s
 export const LOST =
   'The drawing was lost: the browser took back its graphics context. The Table view holds the same information.';
 export const UNARRANGED = 'The drawing could not be arranged.';
+export const NOT_COPIED = 'The browser did not allow copying.';
 export const WAITING = 'Not drawn: only 3 drawings are kept at once.';
 export const STOPPED = 'Not drawn: a new run stopped the drawing.';
 export const PATHS_ONLY =
@@ -178,6 +181,12 @@ export function colours(token: (name: string) => string): Colours {
   };
 }
 
+/** How many nodes of this first label are shown. */
+const shownOf = (drawn: Marked, { nodes }: Hidden, label: string | undefined) =>
+  drawn.nodes.filter(
+    ({ id, entity }) => entity?.type === 'node' && entity.labels[0] === label && !nodes.has(id),
+  ).length;
+
 /** A card at least this wide has its panel open, in place of the chips. */
 const WIDE = 880;
 
@@ -212,6 +221,36 @@ export function idOnlyNote(count: number): string | undefined {
   return `${count.toLocaleString('en-US')} ${are} drawn by id only, because the statement does not return ${them}.`;
 }
 
+/** The counts by label and type with what is hidden taken off, as for what is left out. */
+function shownCounts({ labels, types, nodes, edges }: Marked, gone: ReturnType<typeof goneOf>) {
+  const less = <K,>(tallies: Map<K, { drawn: number; all: number }>, keys: K[]) => {
+    const copy = new Map([...tallies].map(([key, tally]) => [key, { ...tally }]));
+    for (const key of keys) {
+      const tally = copy.get(key);
+      if (tally) tally.drawn--;
+    }
+    return copy;
+  };
+  return {
+    labels: less(
+      labels,
+      nodes.flatMap(({ id, entity }) =>
+        entity?.type === 'node' && gone.nodes.has(id) ? [entity.labels[0]] : [],
+      ),
+    ),
+    types: less(
+      types,
+      edges.flatMap(({ id, entity }) =>
+        entity?.type === 'edge' && gone.edges.has(id) ? [entity.relationshipType] : [],
+      ),
+    ),
+    idOnly: {
+      nodes: nodes.filter((node) => !node.entity && !gone.nodes.has(node.id)).length,
+      edges: edges.filter((edge) => !edge.entity && !gone.edges.has(edge.id)).length,
+    },
+  };
+}
+
 export const named = ({ nodes, edges }: Drawn) =>
   `Graph of ${counted(nodes.length, 'node')} and ${counted(edges.length, 'relationship')}. The Table view holds the same information.`;
 
@@ -221,6 +260,7 @@ const graphs = new WeakMap<Table, Marked>();
 const arrangements = new WeakMap<Table, Arrangement>();
 const cameras = new WeakMap<Table, CameraState>();
 const chosenOf = new WeakMap<Table, Picked | undefined>();
+const hiddenOf = new WeakMap<Table, Hidden>();
 /** The room each arrangement was last made for. */
 const rooms = new WeakMap<Table, { width: number; height: number }>();
 /** Of each drawing that is being prepared or arranged, what stops that. */
@@ -318,6 +358,86 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
     const to = open ? box.current?.querySelector<HTMLElement>('.graph-panel') : opener.current;
     to?.focus({ preventScroll: true });
   }, [open]);
+  const [hidden, setHidden] = useState(() => hiddenOf.get(table) ?? NOTHING);
+  /** What was last done to the drawing, read out. */
+  const [told, setTold] = useState('');
+  const [menu, setMenu] = useState<{ target: Picked | undefined; at: { x: number; y: number } }>();
+  const gone = useMemo(() => drawn && goneOf(drawn, hidden), [drawn, hidden]);
+  const counts = useMemo(() => drawn && gone && shownCounts(drawn, gone), [drawn, gone]);
+  const hiddenNow = drawn ? hiddenCount(drawn, hidden) : 0;
+  const ask = (target: Picked | undefined, x: number, y: number) =>
+    setMenu({ target, at: { x, y } });
+  const asker = useRef(ask);
+  asker.current = ask;
+  /** Takes `next` for what is hidden, and says what became of the drawing. */
+  const change = (next: Hidden) => {
+    if (!drawn) return;
+    hiddenOf.set(table, next);
+    setHidden(next);
+    const out = goneOf(drawn, next);
+    shown.current?.hide(out);
+    const lost =
+      picked && (picked.kind === 'node' ? out.nodes.has(picked.id) : out.edges.has(picked.id));
+    if (lost) pick(undefined);
+    const many = hiddenCount(drawn, next);
+    setTold(many === 0 ? 'All is shown again.' : `${many.toLocaleString('en-US')} hidden.`);
+  };
+  const copy = (text: string, what: string) => {
+    const failed = () => setTold(NOT_COPIED);
+    if (!navigator.clipboard) return failed();
+    navigator.clipboard.writeText(text).then(() => setTold(`Copied ${what}.`), failed);
+  };
+  /** The entries of the menu of a node, a relationship or the canvas. */
+  const itemsOf = (target: Picked | undefined): Item[] => {
+    if (!drawn) return [];
+    if (!target) {
+      return [
+        {
+          name: 'Show all again',
+          icon: 'eye',
+          off: hiddenNow === 0 ? 'Nothing is hidden' : undefined,
+          act: () => change(NOTHING),
+        },
+        { name: 'Fit to view', icon: 'fit', act: () => shown.current?.fit() },
+      ];
+    }
+    const { id } = target;
+    const list = target.kind === 'node' ? drawn.nodes : drawn.edges;
+    const entity = list.find((each) => each.id === id)?.entity;
+    const bare = entity ? undefined : 'The result has only its id';
+    const copies: Item[] = [
+      { name: 'Copy id', icon: 'copy', act: () => copy(id, 'the id') },
+      {
+        name: 'Copy properties',
+        icon: 'copy',
+        off: bare,
+        // As the JSON view writes them.
+        act: () =>
+          entity && copy(cellJson({ type: 'map', entries: entity.props }), 'the properties'),
+      },
+    ];
+    if (target.kind === 'edge') {
+      return [{ name: 'Hide', icon: 'hide', act: () => change(hide(hidden, [], [id])) }, ...copies];
+    }
+    const leaves = hanging(drawn, hidden, id);
+    return [
+      // `Expand` will stand here, above `Hide`, once the server can be asked for more.
+      { name: 'Hide', icon: 'hide', act: () => change(hide(hidden, [id])) },
+      {
+        name: 'Contract',
+        icon: 'contract',
+        off: leaves.length === 0 ? 'No neighbour hangs on this node alone' : undefined,
+        act: () => change(hide(hidden, leaves)),
+      },
+      {
+        name: 'Show only this and its neighbours',
+        icon: 'target',
+        act: () => change(only(drawn, hidden, id)),
+      },
+      { name: 'Center here', icon: 'center', act: () => shown.current?.center(id) },
+      ...copies,
+    ];
+  };
   const picker = useRef(pick);
   picker.current = pick;
   // Before the drawing is asked for, whose room the panel takes from.
@@ -355,6 +475,7 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
         unsubscribe();
         if (view) {
           cameras.set(table, view.camera());
+          setMenu(undefined);
           view.kill();
           shown.current = undefined;
         }
@@ -405,8 +526,10 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
           () => mine.lost(),
           cameras.get(table),
           (next) => picker.current(next),
+          (target, x, y) => asker.current(target, x, y),
         );
         view.choose(chosenOf.get(table));
+        view.hide(goneOf(drawn, hiddenOf.get(table) ?? NOTHING));
         shown.current = view;
         unsubscribe = subscribe(view.repaint);
         setName(named(drawn));
@@ -469,10 +592,21 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
     }
     // Elsewhere, as in the panel or on a button, the keys keep their own meaning.
     if (target !== stage.current) return;
+    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+      // Else the browser asks for its own menu too.
+      event.preventDefault();
+      const at = shown.current?.anchor(picked);
+      return at && ask(picked, at.x, at.y);
+    }
+    if ((event.key === 'Delete' || event.key === 'Backspace') && picked) {
+      event.preventDefault();
+      const node = picked.kind === 'node';
+      return change(hide(hidden, node ? [picked.id] : [], node ? [] : [picked.id]));
+    }
     // Through the nodes in their order, one at each press.
     if (event.key === 'Enter' && drawn) {
       event.preventDefault();
-      const { nodes } = drawn;
+      const nodes = drawn.nodes.filter((node) => !hidden.nodes.has(node.id));
       const at = nodes.findIndex((node) => picked?.kind === 'node' && node.id === picked.id);
       const step = event.shiftKey ? Math.max(at, 0) - 1 : at + 1;
       const node = nodes[(step + nodes.length) % nodes.length];
@@ -487,7 +621,19 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
   };
   const note = drawn && countsNote(drawn);
   // Not where the hint already says that there are no nodes.
-  const byId = drawn && !drawn.pathsOnly ? idOnlyNote(legend?.idOnly ?? 0) : undefined;
+  const byId = drawn && !drawn.pathsOnly ? idOnlyNote(counts?.idOnly.nodes ?? 0) : undefined;
+  const allHidden = !!drawn && drawn.nodes.length > 0 && hidden.nodes.size >= drawn.nodes.length;
+  /** The legend's counts are of what is shown, against all where some is hidden. */
+  const keyed = drawn &&
+    legend &&
+    counts && {
+      entries: legend.entries.map((entry) => ({
+        ...entry,
+        all: entry.count,
+        count: shownOf(drawn, hidden, entry.label),
+      })),
+      idOnly: counts.idOnly.nodes,
+    };
   const says = !name
     ? 'Preparing the drawing.'
     : arranging
@@ -506,6 +652,21 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
       >
         {said}
       </p>
+      {/* A second voice, for what was done to the drawing. */}
+      <p role="status" className={told === NOT_COPIED ? 'graph-copy' : 'graph-unseen'}>
+        {told}
+      </p>
+      {menu && (
+        <GraphMenu
+          label={menu.target?.kind === 'node' ? 'Node' : menu.target ? 'Relationship' : 'Drawing'}
+          at={menu.at}
+          items={itemsOf(menu.target)}
+          onClose={(held) => {
+            setMenu(undefined);
+            if (held) stage.current?.focus({ preventScroll: true });
+          }}
+        />
+      )}
       {!broken && (
         <>
           {drawn?.pathsOnly && <p className="graph-hint">{PATHS_ONLY}</p>}
@@ -522,14 +683,42 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
                   tabIndex: 0,
                 })}
               />
-              {legend && !(wide && open) && <GraphLegend id={id} {...legend} />}
+              {keyed && !(wide && open) && <GraphLegend id={id} {...keyed} />}
+              {allHidden && state === 'live' && (
+                <div className="graph-rest">
+                  <p>Everything is hidden.</p>
+                  <button type="button" onClick={() => change(NOTHING)}>
+                    Show all
+                  </button>
+                </div>
+              )}
               {state !== 'live' && state !== 'off' && (
                 <Rest id={id} state={state} box={box} onDraw={() => seat.current?.press()} />
               )}
-              {(note || byId) && (
-                <div className="graph-note">
-                  {note && <p>{note}</p>}
-                  {byId && <p>{byId}</p>}
+              {(note || byId || hiddenNow > 0) && (
+                <div className="graph-foot">
+                  {(note || byId) && (
+                    <div className="graph-note">
+                      {note && <p>{note}</p>}
+                      {byId && <p>{byId}</p>}
+                    </div>
+                  )}
+                  {hiddenNow > 0 && (
+                    <div className="graph-hidden">
+                      {hiddenNow.toLocaleString('en-US')} hidden ·
+                      <button
+                        type="button"
+                        className="graph-show"
+                        aria-label={`Show all: result ${id}`}
+                        onClick={() => {
+                          change(NOTHING);
+                          stage.current?.focus({ preventScroll: true });
+                        }}
+                      >
+                        Show all
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
               {/* There while the drawing is not, so that nothing comes and goes. */}
@@ -564,15 +753,16 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
                 </button>
               )}
             </div>
-            {open && drawn && (
+            {open && drawn && counts && (
               <GraphDetails
                 id={id}
                 chosen={chosenIn(drawn, picked)}
-                labels={drawn.labels}
-                types={drawn.types}
-                idOnly={{
-                  nodes: drawn.nodes.filter((node) => !node.entity).length,
-                  edges: drawn.edges.filter((edge) => !edge.entity).length,
+                labels={counts.labels}
+                types={counts.types}
+                idOnly={counts.idOnly}
+                onMore={(button) => {
+                  const box = button.getBoundingClientRect();
+                  ask(picked, box.left, box.bottom + 2);
                 }}
                 onClose={() => {
                   pick(undefined);

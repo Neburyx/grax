@@ -122,16 +122,34 @@
   stroke-dasharray: 3 2;
 }
 
-.graph-note {
+.graph-foot {
   position: absolute;
   bottom: 10px;
   left: 10px;
-  max-width: min(460px, calc(100% - 64px));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: calc(100% - 64px);
+}
+
+.graph-note,
+.graph-hidden {
   padding: 6px 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--surface);
   font-size: 12px;
+}
+
+.graph-note {
+  max-width: 460px;
+}
+
+.graph-hidden {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .graph-note p {
@@ -349,9 +367,85 @@
 /* Too narrow to lie over the drawing: the chips and the note stand under it. */
 @container (max-width: 420px) {
   .graph-legend,
-  .graph-note {
+  .graph-foot {
     position: static;
     max-width: none;
     margin: 8px;
   }
+}
+
+/* Placed by script, over everything. */
+.graph-menu {
+  position: fixed;
+  z-index: 100;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(290px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font: 13px / 1.45 var(--font);
+}
+
+.graph-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: auto;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+}
+
+.graph-item:hover,
+.graph-item:focus-visible {
+  background: var(--hover);
+}
+
+.graph-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.graph-item[aria-disabled="true"] {
+  color: var(--text-2);
+  cursor: default;
+}
+
+.graph-item small {
+  display: block;
+  font-size: 11px;
+}
+
+.graph-more {
+  margin-top: 6px;
+}
+
+.graph-copy {
+  margin: 0;
+  padding: 6px 10px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.graph-show {
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  font-weight: 600;
 }

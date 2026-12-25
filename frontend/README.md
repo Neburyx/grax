@@ -50,6 +50,12 @@ over it. A drag moves it, with one finger too; two fingers scroll the page. The 
 right zooms in, zooms out and fits. On the focused drawing `+`, `-` and `0` do the same, the arrows
 move it, `Enter` and `Shift+Enter` step through the nodes, and `Escape` gives up the choice.
 
+A right click, a long press, the Menu key or `Shift+F10` opens a menu for a node, a relationship or
+the drawing: hide it, hide the neighbours that hang on it alone, show only it and its neighbours,
+centre it, copy its id or its properties as JSON, show all again, or fit. `Delete` hides the chosen
+one. Hiding changes the drawing alone, never the database, the table, the JSON view or a download;
+what is hidden is counted beside the drawing, with **Show all**, and lasts as long as the result's card.
+
 Beside a drawing on a wide card, or behind **Details** on a narrow one, a panel counts the nodes by
 label and the relationships by type, or shows the labels, id and properties of the node or
 relationship that was chosen by a press. Text from the database is only ever text: controls are shown

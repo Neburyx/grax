@@ -104,8 +104,11 @@ in a local session, started with `grax open <path>` or entered with `:open <path
 
 In a session, a statement ends with `;`. `:source <file>` runs statements from a file, nested at most
 16 deep. The history of lines is kept only when `GRAX_HISTORY_FILE` names a file. `connect` takes
-`http://` URLs only. From a server the REPL reads an answer of at most 1 MiB; a larger one is an
-error, and for a write the outcome is then unknown.
+`http://` URLs only. From a server the REPL reads an answer of at most 10 MiB, the server's default
+response limit; `LIMIT` keeps a result smaller. A server set to a higher limit can send more: the
+REPL then reports the size, and for a read that is a failure. For a write it reports that the write
+was committed but its result could not be shown, if the start of the answer shows that; otherwise
+the outcome is unknown.
 
 A run that is not interactive (`-c` or piped input) exits with `0` for success, `1` for a failure, `2`
 when the outcome of a write is unknown and `3` when a write was committed but its result could not be
@@ -172,8 +175,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask gate all                   # full gate
 ```
 
-The gate requires [`cargo-nextest`](https://nexte.st). `cargo xtask ci` runs the same stages and adds a
-locked release build. `cargo xtask` also provides `feature-policy`, `wire-contract` and `coverage`
+The gate requires [`cargo-nextest`](https://nexte.st). The gate runs the Python tests with `python3`,
+which must be Python 3.9 or later; they need no packages. `cargo xtask ci` runs the same stages and adds
+a locked release build. `cargo xtask` also provides `feature-policy`, `wire-contract` and `coverage`
 stages ([`xtask/src/main.rs`](xtask/src/main.rs)).
 
 ## Benchmarks

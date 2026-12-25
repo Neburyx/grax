@@ -28,6 +28,7 @@ mod request_checks;
 mod resolver;
 mod runtime_bridge;
 mod service;
+mod stop_join;
 mod writer;
 
 /// Deterministic hook-driven acceptance proofs for the Slice 11b writer lane (serialization, bounded

@@ -19,6 +19,10 @@ fn exit_code(passed: bool) -> i32 {
 fn gate(phase: xtask::gate::Phase) -> i32 {
     // The in-process stages spawn children that inherit only this process's environment.
     // Nothing else has started, so the process is single-threaded.
+    let inherited = std::env::vars_os().map(|(name, _)| name);
+    for name in xtask::gate::outside_settings(inherited) {
+        std::env::remove_var(name);
+    }
     for (key, value) in xtask::gate::CHILD_ENV {
         std::env::set_var(key, value);
     }

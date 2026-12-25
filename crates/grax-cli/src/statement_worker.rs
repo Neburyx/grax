@@ -25,15 +25,14 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use grax::CancellationToken;
-use grax_cli::{
-    render_json_from_storage, render_ndjson_from_storage, render_table_from_storage_timed,
-    TimingSelection,
-};
+use grax_cli::{render_json_from_storage, render_ndjson_from_storage, TimingSelection};
 
 use crate::backend::RenderedStatement;
 #[cfg(test)]
 use crate::diagnostic_message;
+use crate::presentation::ResultText;
 use crate::statement_control::{ControlRegistry, Generation};
+use crate::table::shell::render_table_from_storage_timed;
 use crate::{FormatSelection, PresentationOptions, StatementDiagnostic, StatementFailure};
 
 /// One statement's outcome once its worker has completed. A worker **panic** is not represented
@@ -423,15 +422,17 @@ fn render_tabular_result(
     format: FormatSelection,
     timing: TimingSelection,
     tap: &crate::ObservationTap,
-) -> Result<String, StatementFailure> {
+) -> Result<ResultText, StatementFailure> {
     match format {
         FormatSelection::Table => {
             render_table_from_storage_timed(result, elapsed, database.storage(), timing, tap)
                 .map_err(StatementFailure::Rendering)
         }
         FormatSelection::Json => render_json_from_storage(result, database.storage(), tap)
+            .map(ResultText::from)
             .map_err(|e| StatementFailure::Rendering(e.into())),
         FormatSelection::Ndjson => render_ndjson_from_storage(result, database.storage(), tap)
+            .map(ResultText::from)
             .map_err(|e| StatementFailure::Rendering(e.into())),
     }
 }
@@ -517,7 +518,7 @@ fn run_controlled_and_render(
             match rendered {
                 Ok(s) => (
                     WorkerOutcome::Rendered(RenderedStatement {
-                        rendered: s,
+                        rendered: s.into(),
                         diagnostics,
                     }),
                     true,
@@ -549,7 +550,7 @@ fn run_controlled_and_render(
             match rendered {
                 Ok(s) => (
                     WorkerOutcome::Rendered(RenderedStatement {
-                        rendered: s,
+                        rendered: s.into(),
                         diagnostics,
                     }),
                     true,
@@ -724,7 +725,7 @@ fn run_unwind_rows_and_render_with_renderer(
         FormatSelection,
         TimingSelection,
         &crate::ObservationTap,
-    ) -> Result<String, StatementFailure>,
+    ) -> Result<ResultText, StatementFailure>,
 ) -> (WorkerOutcome, bool, grax_query::StatementClass) {
     let PresentationOptions { format, timing } = presentation;
     let started = Instant::now();
@@ -898,7 +899,7 @@ fn spawn_unwind_rows_worker_simulating_render_failure(
                                 _: FormatSelection,
                                 _: TimingSelection,
                                 _: &crate::ObservationTap|
-         -> Result<String, StatementFailure> {
+         -> Result<ResultText, StatementFailure> {
             Err(StatementFailure::Rendering(
                 grax_cli::RenderError::InvalidPath(grax_cli::PathRenderError::LengthMismatch {
                     nodes: 0,
@@ -1200,7 +1201,7 @@ mod tests {
                 discard_tap(),
             );
             match handle.join().expect("the worker must not panic") {
-                WorkerOutcome::Rendered(RenderedStatement { rendered: s, .. }) => s,
+                WorkerOutcome::Rendered(RenderedStatement { rendered: s, .. }) => s.to_string(),
                 WorkerOutcome::Failed(_) => panic!("expected a successful render, got Failed"),
                 WorkerOutcome::CancellationWon => {
                     panic!("expected a successful render, got CancellationWon")
@@ -1259,7 +1260,7 @@ mod tests {
                 discard_tap(),
             );
             match handle.join().expect("the worker must not panic") {
-                WorkerOutcome::Rendered(RenderedStatement { rendered: s, .. }) => s,
+                WorkerOutcome::Rendered(RenderedStatement { rendered: s, .. }) => s.to_string(),
                 WorkerOutcome::Failed(_) => panic!("expected a successful render, got Failed"),
                 WorkerOutcome::CancellationWon => {
                     panic!("expected a successful render, got CancellationWon")
@@ -1310,7 +1311,7 @@ mod tests {
                 discard_tap(),
             );
             match handle.join().expect("the worker must not panic") {
-                WorkerOutcome::Rendered(RenderedStatement { rendered: s, .. }) => s,
+                WorkerOutcome::Rendered(RenderedStatement { rendered: s, .. }) => s.to_string(),
                 WorkerOutcome::Failed(_) => panic!("expected a successful render, got Failed"),
                 WorkerOutcome::CancellationWon => {
                     panic!("expected a successful render, got CancellationWon")

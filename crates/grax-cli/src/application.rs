@@ -309,8 +309,7 @@ fn attempt_switch(
 /// `ProtocolOrConsumer` is **NOT** such an assertion, and an earlier version of this doc comment
 /// wrongly said it was (found by sub-slice 5e's holistic review). It means only that the client could
 /// not interpret the response to a request it had already dispatched -- for instance a declared
-/// `Content-Length` over the cap, which `read_response` rejects after reading the headers and before
-/// reading a single body byte. The server may well have committed. It therefore contributes
+/// `Content-Length` over the cap whose body does not show that it answers this request. The server may well have committed. It therefore contributes
 /// `RecoverableFailure::OutcomeUnknown`, exactly like `StatementFailure::OutcomeUnknown`, and its
 /// rendered diagnostic says so; it stays a distinct variant only because naming the specific protocol
 /// defect is more useful to a human than a generic uncertainty message. Wholly
@@ -336,6 +335,8 @@ pub(crate) enum RemoteMutationFailure {
     /// A complete but invalid response (a malformed envelope, a status/body mismatch, a redirect), or
     /// any other local protocol/consumer defect on a FULLY received response.
     ProtocolOrConsumer(String),
+    /// The server applied the write and its answer is too large for the client to read.
+    CommittedNotShown(String),
 }
 
 /// A single statement's failure. `Execution` and `Rendering` distinguish an engine execution failure
@@ -427,6 +428,9 @@ pub(crate) fn diagnostic_message(failure: &StatementFailure) -> String {
         StatementFailure::RemoteMutation(RemoteMutationFailure::DefinitiveServer(failure, _)) => {
             format!("{} ({:?})", failure.message, failure.code)
         }
+        StatementFailure::RemoteMutation(RemoteMutationFailure::CommittedNotShown(reason)) => {
+            format!("{COMMITTED_NOT_SHOWN}: {reason}")
+        }
         StatementFailure::RemoteMutation(RemoteMutationFailure::ProtocolOrConsumer(reason)) => {
             // The reason names the protocol defect; the suffix is the part that matters for
             // truthfulness. The request WAS dispatched, so an undecodable response leaves the commit
@@ -465,7 +469,8 @@ fn remote_partial_plan(
         | StatementFailure::Remote(_)
         | StatementFailure::RemoteMutation(
             RemoteMutationFailure::DefinitelyNotApplied(_)
-            | RemoteMutationFailure::ProtocolOrConsumer(_),
+            | RemoteMutationFailure::ProtocolOrConsumer(_)
+            | RemoteMutationFailure::CommittedNotShown(_),
         )
         | StatementFailure::OutcomeUnknown => None,
     }
@@ -1357,7 +1362,10 @@ const EXIT_COMMITTED_NOT_SHOWN: u8 = 3;
 /// decoded decision under its pre-commit contract.
 pub(crate) fn recoverable_failure_for(failure: &StatementFailure) -> RecoverableFailure {
     match failure {
-        StatementFailure::CommittedNotShown(_) => RecoverableFailure::CommittedNotShown,
+        StatementFailure::CommittedNotShown(_)
+        | StatementFailure::RemoteMutation(RemoteMutationFailure::CommittedNotShown(_)) => {
+            RecoverableFailure::CommittedNotShown
+        }
         StatementFailure::Execution(error)
             if error.code() == grax_core::ErrorCode::OutcomeUnknown =>
         {
@@ -1564,6 +1572,7 @@ pub(crate) fn dispatch_line(
     // many places; released before the shell reads again, so a press at an idle prompt stays inert.
     // See `ControlRegistry::begin_line_dispatch` for the full rationale.
     let _line_dispatch = session.control.begin_line_dispatch();
+    session.backend.interrupt_admin_through(session.control);
     // A press belongs to what was started by the last line that did not come from a file.
     if source.depth == 0 {
         session.control.clear_cancel_request();
@@ -2837,7 +2846,7 @@ fn finalize_idle_statement(
     // Bound before clearing so that every outcome -- including the panic branch below -- clears
     // exactly once, and so the clear precedes the fallible stdout write below: a write failure
     // that ends the shell cannot leave a stale registration.
-    // (The rendering itself already happened inside the worker, before `join` returned.)
+    // (The worker resolved the cells before `join` returned; a table is formatted during the write.)
     let joined = slot.take_and_join().unwrap();
     control.clear(generation);
     match joined {
@@ -2886,8 +2895,11 @@ fn finalize_idle_statement(
     }
 }
 
-fn write_rendered_table(out: &mut dyn OutputSink, rendered: &str) -> std::io::Result<()> {
-    out.write_line_out(rendered)
+fn write_rendered_table(
+    out: &mut dyn OutputSink,
+    rendered: &dyn std::fmt::Display,
+) -> std::io::Result<()> {
+    out.write_result(rendered)
 }
 
 fn write_help(out: &mut dyn OutputSink) -> std::io::Result<()> {
@@ -4129,6 +4141,20 @@ mod tests {
                 },
             ),
             (
+                "RemoteMutation(CommittedNotShown)",
+                StatementFailure::RemoteMutation(RemoteMutationFailure::CommittedNotShown(
+                    "too large".to_string(),
+                )),
+                RecoverableFailure::CommittedNotShown,
+                Box::new(|line: &str| {
+                    assert_eq!(
+                        line,
+                        "error: the change was committed, but its result could not be shown: too \
+                         large"
+                    );
+                }),
+            ),
+            (
                 "RemoteMutation(ProtocolOrConsumer)",
                 StatementFailure::RemoteMutation(RemoteMutationFailure::ProtocolOrConsumer(
                     "malformed envelope".to_string(),
@@ -4320,6 +4346,9 @@ mod tests {
             StatementFailure::RemoteMutation(RemoteMutationFailure::ProtocolOrConsumer(
                 "malformed envelope".to_string(),
             )),
+            StatementFailure::RemoteMutation(RemoteMutationFailure::CommittedNotShown(
+                "too large".to_string(),
+            )),
             StatementFailure::OutcomeUnknown,
         ];
         for failure in &none_cases {
@@ -4436,6 +4465,13 @@ mod tests {
                 "expected every definitive StatementFailure variant to map to Occurred"
             );
         }
+
+        assert_eq!(
+            recoverable_failure_for(&StatementFailure::RemoteMutation(
+                RemoteMutationFailure::CommittedNotShown("too large".to_string())
+            )),
+            RecoverableFailure::CommittedNotShown,
+        );
 
         // Both undetermined variants. `ProtocolOrConsumer` belongs here, not above: the request was
         // dispatched and only the RESPONSE was undecodable, so the server may well have committed.
@@ -4556,7 +4592,7 @@ mod tests {
             &control,
             generation,
             Ok(RenderedStatement {
-                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".to_string(),
+                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".into(),
                 diagnostics: diagnostics.clone(),
             }),
             source,
@@ -4598,7 +4634,7 @@ mod tests {
             &control,
             generation,
             Ok(RenderedStatement {
-                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".to_string(),
+                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".into(),
                 diagnostics: Vec::new(),
             }),
             "RETURN 1",

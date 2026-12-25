@@ -531,7 +531,9 @@ the write lane.
   whole call (another process holding it is `DatabaseBusy`), copies only the engine's own files into a
   private staging directory beside the destination, flushes each file and the directory, publishes by
   a no-replace rename and flushes the parent. The copy of a complete Grax store opens with the source's
-  identity; a copy shares no file with its source. Copying files by hand is not supported.
+  identity; a copy shares no file with its source. Copying files by hand is not supported, with one
+  exception: a finished backup that has not been opened since it was made may be copied as a whole
+  directory with ordinary file tools, while nothing has it or the copy open.
   - *What is copied.* A directory that holds a complete set of column families is copied as it is,
     and Grax does not check its initialization metadata: a complete Grax store copies, opens and
     reports the same identity, while a directory left by an interrupted create copies as one and

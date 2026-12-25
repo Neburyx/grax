@@ -181,7 +181,10 @@ Consequences stated as rules (each follows from the table):
   combined `NOT IN` token.
 - `2 + 3 * 4` is `2 + (3 * 4)`; `(2 + 3) * 4` groups as written.
 - `-2 * 3` is `(-2) * 3`; `- -1` is `-(-1)`; `-a.b` is `-(a.b)` (postfix binds tighter than prefix `-`).
-- Binary operators of one level group to the left: `a - b - c` is `(a - b) - c`.
+- Binary operators of one level group to the left: `a - b - c` is `(a - b) - c`. The exception is a run of
+  `AND`, or of `OR`, which is grouped as a balanced tree over its operands in the order written: `a OR b OR
+  c OR d` is `(a OR b) OR (c OR d)`. Both operators are associative, so the result and the order of
+  evaluation are unchanged, and a plan shows the run flat.
 - Parentheses group and produce no node of their own (3.3).
 - `NOT` is accepted as a prefix operand of any operator, not only at the start of a level-3 operand:
   `a = NOT b`, `1 + NOT x` and `-NOT x` parse, with the `NOT` operand again a full level-4 expression
@@ -233,7 +236,8 @@ carries a span. The span rules:
   base to the end of the last label. `FunctionCall`: from the name to the closing `)`. `ListLiteral`:
   from `[` to `]`. [Grax decision (§9.14)]
 
-Maximum nesting: an expression nested more than **64** levels deep (6.3) is an error. [Grax decision (§9.15)]
+Maximum size: an expression nested more than **64** levels deep, or with a tree more than **96** high, is an
+error (6.3). [Grax decision (§9.15)]
 
 ## 4. Patterns
 
@@ -391,7 +395,7 @@ Every error is one of the following kinds, each with a position (6.2). Only the 
 | *invalid number* | an integer outside the i64 range, or a float that is not finite | syntax error |
 | *unterminated parameter* | `$` not followed by an identifier start | syntax error |
 | *unexpected token* | the parser met a token that cannot continue the construct being parsed (this includes end of input) | syntax error |
-| *nesting too deep* | expression nesting beyond the limit of 3.3 | resource limit |
+| *nesting too deep* | a statement past one of the limits of 6.3 | request too large |
 | *unsupported clause* | `MERGE`, `CALL` or `OPTIONAL` where a clause may start (6.1.1) | unsupported statement |
 | *read after write* | a `MATCH` after a write clause in the same part with no `WITH` | syntax error |
 
@@ -417,7 +421,7 @@ The reported position is a span `[start, end)`.
 | invalid number | the whole numeric literal | [Grax decision (§9.15)] |
 | unterminated parameter | the `$` only | [Grax decision (§9.15)] |
 | unexpected token | the offending token; at end of input the empty span at the source length | [Grax decision (§9.15)] |
-| nesting too deep | the token at which the nesting limit is exceeded | [Grax decision (§9.15)] |
+| nesting too deep | the token at which the limit of 6.3 is found to be exceeded | [Grax decision (§9.15)] |
 | unsupported clause | the keyword token | [Grax decision (§9.15)] |
 | read after write | the `MATCH` token | [Grax decision (§9.15)] |
 
@@ -434,9 +438,28 @@ and the position.
 An expression is parsed through one entry point; each active entry is one level of nesting. The levels are
 entered by: the whole expression, each parenthesised sub-expression, each operand of a prefix `NOT` or `-`,
 the right operand of a binary operator, each function argument, each list element, each property-map value,
-and the argument expressions of `SKIP`, `LIMIT`, `WHERE`. A chain of the same left-associative operator
-(`a AND b AND c ...`) does not nest. The limit is 64 levels; exceeding it is the *nesting too deep* error.
-[Grax decision (§9.15)]
+and the argument expressions of `SKIP`, `LIMIT`, `WHERE`. The limit is 64 levels.
+
+A chain does not nest, but it can make the expression tree tall, so the **height** of the tree is limited
+too, to 96. A literal, parameter or variable has height 1. An operator, postfix, function call or list is one
+higher than its tallest operand, and parentheses add nothing. So `1 + 1 + ...` may have 96 terms. A run of
+`AND`, or of `OR`, is held as a balanced tree: n operands add at most log2(n), rounded up, to the tallest.
+A chain of more than 95 operators other than `AND` and `OR` (e.g. `+`) is refused; use `IN` or a list
+parameter instead of long chains.
+
+A whole statement is also limited to:
+
+- **200 operators**, counted together: each relationship of a `MATCH` pattern, each write clause (`CREATE`,
+  `SET`, `REMOVE`, `DELETE`, `DETACH DELETE`), and each `MATCH` path without a relationship, except the first
+  path of a part's first `MATCH`. What one `CREATE` clause lists is not counted, however long.
+- **64 parts**, which `WITH` separates.
+
+Exceeding any of these limits is the *nesting too deep* error: nothing of the statement runs, and the message
+names what there is too much of. These limits are set for the 8 MiB stack that Grax gives its own threads. A
+program that uses the library and runs statements on a thread of its own needs 8 MiB there in a debug
+build; a release build runs within 2 MiB. Separately, a list that an expression builds
+may nest at most 64 lists deep, over all parts; a deeper one is a resource limit error when the statement
+runs. [Grax decision (§9.15)]
 
 ## 7. Query-statement classes (informative)
 
@@ -530,8 +553,8 @@ span rules and parenthesis widening (`parser.rs:552-566`), and the Unicode white
 **9.15. Error taxonomy, positions and the nesting limit.** openCypher defines no error kinds or
 positions. Code: the kinds of 6.1 (`lexer.rs:126-141`, `parser.rs:81-111`), the public classes
 (`lexer.rs:143-153`, `parser.rs:116-127`), the positions of 6.2 (`lexer.rs:156-290`, `lexer.rs:409-490`,
-`parser.rs:268-300`), first-error-only, and the nesting limit 64 counted as in 6.3
-(`parser.rs:77`, `parser.rs:303-315`). Decision: accept as stated.
+`parser.rs:268-300`), first-error-only, and the limits of 6.3 (the constants `MAX_EXPR_DEPTH`,
+`MAX_EXPR_HEIGHT`, `MAX_OPERATORS` and `MAX_PARTS` in `parser.rs`). Decision: accept as stated.
 
 **9.16. The unbound-create diagnostic (binding, not parsing).** The one benchmark-surface snapshot
 (the unbound `CREATE` fresh-node warning) is a binder diagnostic, not a lexer or parser product: its

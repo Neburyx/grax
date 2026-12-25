@@ -210,12 +210,6 @@ impl Default for WriteLimits {
 #[derive(Clone)]
 pub(crate) enum PoisonReason {
     WriteTooLarge(String),
-    IndexEncoding {
-        label: LabelId,
-        prop: PropKeyId,
-        node: NodeId,
-        reason: String,
-    },
     /// A bulk ingest's edge-id allocator overflowed, or a write unwound after staging a row. It
     /// also names a counter flush skipped by an unwind of the `ingest` closure, which is then
     /// recorded as [`Self::PartialWrite`] holding this error or an earlier one.
@@ -238,17 +232,6 @@ impl PoisonReason {
     pub(crate) fn into_error(self) -> StorageError {
         match self {
             PoisonReason::WriteTooLarge(reason) => StorageError::WriteTooLarge { reason },
-            PoisonReason::IndexEncoding {
-                label,
-                prop,
-                node,
-                reason,
-            } => StorageError::IndexEncodingError {
-                label,
-                prop,
-                node,
-                reason,
-            },
             PoisonReason::CounterFlushFailed(name) => StorageError::CounterOverflow(name),
             PoisonReason::CounterResourceFailed(limit) => StorageError::Resource(limit),
             PoisonReason::PartialWrite(error) => *error,
@@ -2653,6 +2636,26 @@ impl Database {
         Ok(registration)
     }
 
+    /// `DROP INDEX` by name: the drop counterpart of [`Database::create_index_named`]. **One**
+    /// write transaction interns or resolves both names, withdraws the definition and captures the
+    /// cleanup job's record, so a drop that fails stores neither name. Errors
+    /// [`StorageError::IndexNotFound`] if there is no current definition.
+    ///
+    /// A definition made by id can sit over names never stored; the names a drop then stores count
+    /// against the same write limits as the withdrawal.
+    pub fn drop_index_named(
+        &self,
+        label: &str,
+        prop: &str,
+    ) -> Result<IndexRegistration, StorageError> {
+        let w = self.begin_write()?;
+        let label_id = w.intern_label(label)?;
+        let prop_id = w.intern_propkey(prop)?;
+        let registration = w.drop_index_registered_impl(label_id, prop_id)?;
+        w.commit()?;
+        Ok(registration)
+    }
+
     /// Run one bounded segment of `job_id`'s backfill (`Create`) or cleanup (`Drop`) work (P3 scope
     /// item 6, ADR-060): claims the `WriteGate`'s reserved maintenance slot, scans up to
     /// `batch_size` more of the job's `label_index`/`prop_index` range, commits, releases the gate.
@@ -2751,7 +2754,9 @@ impl Database {
                         .record(budget.totals());
                 }
                 drop(budget);
-            })?;
+            })
+            // Maintenance reports the cause: what a failed commit left is its own to say.
+            .map_err(|failure| failure.error)?;
         }
         Ok(outcome)
     }
@@ -2981,14 +2986,16 @@ impl Database {
     /// # Errors
     ///
     /// A failure before anything of this call's committed is returned as it is, and nothing
-    /// changed, unless it is the engine's commit itself that failed.
+    /// changed, unless the engine's commit failed without proving that nothing was written. A
+    /// conflict proves it (the engine turns the commit away while validating it) and counts as a
+    /// failure ahead of that commit.
     /// [`StorageError::WriteTooLarge`] for a generation left `Failed` is returned only when nothing
     /// else stopped the call: as it is if nothing committed, and otherwise as
     /// [`StorageError::PartialCompletion`] with the jobs created and [`CommitOutcome::Definite`]. A
     /// later failure ahead of a commit (a refused or cancelled wait for the lane included) is
     /// returned as [`StorageError::PartialCompletion`] with the cleanup jobs the committed
-    /// transactions created and [`CommitOutcome::Definite`]. A failure **of a commit itself** (I/O,
-    /// a full device, stopped writes, corruption, a conflict) is returned as
+    /// transactions created and [`CommitOutcome::Definite`]. Any other failure **of a commit
+    /// itself** (I/O, a full device, stopped writes, corruption) is returned as
     /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`], not as
     /// [`StorageError::Io`], [`StorageError::Busy`] or the like, which are its cause.
     /// [`StorageError::code`] gives the cause's code, but [`StorageError::Io`],
@@ -3224,12 +3231,14 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// A failure before anything was deleted is returned as it is, and nothing changed, unless it
-    /// is the engine's commit itself that failed. Once a chunk has committed, a failure before a
+    /// A failure before anything was deleted is returned as it is, and nothing changed, unless the
+    /// engine's commit failed without proving that nothing was written. A conflict proves it (the
+    /// engine turns the commit away while validating it) and counts as a failure ahead of that
+    /// commit. Once a chunk has committed, a failure before a
     /// later chunk's engine commit (a refused or cancelled wait for the lane, a read error) is
     /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Definite`] and `Pruned` counting
-    /// the rows of the committed chunks; those stay deleted. An error from the engine's commit
-    /// itself, on any chunk, is that wrapper with [`CommitOutcome::Unknown`], and `Pruned` counts
+    /// the rows of the committed chunks; those stay deleted. Any other error from the engine's
+    /// commit, on any chunk, is that wrapper with [`CommitOutcome::Unknown`], and `Pruned` counts
     /// the earlier chunks alone, which may be none. [`StorageError::code`] gives the cause's code,
     /// but [`StorageError::Io`], [`StorageError::NoSpace`], [`StorageError::BackgroundFailure`] and
     /// [`StorageError::WriteStopped`] share one, so a caller that needs the exact failure or the
@@ -4758,9 +4767,8 @@ pub struct WriteTxn<'db> {
     /// Cumulative logical mutation/byte counts, checked against `limits` on every mutating call.
     mutation_count: std::cell::Cell<u64>,
     byte_count: std::cell::Cell<u64>,
-    /// Set once a cap is crossed, a governed growth is refused, an `Online` index encoding fails,
-    /// a counter flush fails or a write fails partway; the txn is rollback-only from then
-    /// on (durability.md §5, ADR-030).
+    /// Set once a cap is crossed, a governed growth is refused, a counter flush fails or a write
+    /// fails partway; the txn is rollback-only from then on (durability.md §5).
     poisoned: std::cell::RefCell<Option<PoisonReason>>,
     /// Set by [`IngestGuard::acquire`] for the exact duration of one [`WriteTxn::ingest`] call
     /// (the borrowing-batch acquisition attempt itself, through the unconditional deferred-counter
@@ -4855,29 +4863,6 @@ impl<'db> WriteTxn<'db> {
         Ok(())
     }
 
-    /// Poison the txn with an `Online`-generation encoding failure (ADR-030: "fails the entire user
-    /// transaction," not just this one call) and return the error to propagate. Any writes this
-    /// specific call already made stay in the uncommitted write transaction, but `commit()` will
-    /// now refuse — the same "poison, don't roll back the call's own writes, let `commit()` refuse"
-    /// contract [`WriteTxn::charge`] uses for `WriteTooLarge`.
-    fn poison_index_encoding(
-        &self,
-        label: LabelId,
-        prop: PropKeyId,
-        node: NodeId,
-        reason: String,
-    ) -> StorageError {
-        let poison = PoisonReason::IndexEncoding {
-            label,
-            prop,
-            node,
-            reason,
-        };
-        let err = poison.clone().into_error();
-        *self.poisoned.borrow_mut() = Some(poison);
-        err
-    }
-
     /// Charge a mutation's deterministic logical cost. Crossing either cap (or overflowing the
     /// cumulative counters) poisons the txn (rollback-only) and returns `WriteTooLarge`; the
     /// counters are left at their pre-charge values on failure (the crossing operation's own
@@ -4939,10 +4924,9 @@ impl<'db> WriteTxn<'db> {
         }
     }
 
-    /// Charge a mutation's cost on success; on an `Online`-generation encoding failure, poison the
-    /// txn (ADR-030) instead of just returning the plain error. Any other error propagates without
-    /// poisoning here; the [`WriteGuard`] around the write does that if a row was staged, so e.g.
-    /// `MissingNode` stays retryable in the same txn.
+    /// Charge a mutation's cost on success. An error passes through without poisoning here; the
+    /// [`WriteGuard`] around the write does that if a row was staged, so a refusal that came
+    /// first, e.g. `MissingNode` or an unencodable value, stays retryable in the same txn.
     fn charge_or_poison(
         &self,
         result: Result<WriteCost, StorageError>,
@@ -4956,19 +4940,9 @@ impl<'db> WriteTxn<'db> {
         &self,
         result: Result<(T, WriteCost), StorageError>,
     ) -> Result<T, StorageError> {
-        match result {
-            Ok((val, cost)) => {
-                self.charge(cost)?;
-                Ok(val)
-            }
-            Err(StorageError::IndexEncodingError {
-                label,
-                prop,
-                node,
-                reason,
-            }) => Err(self.poison_index_encoding(label, prop, node, reason)),
-            Err(e) => Err(e),
-        }
+        let (val, cost) = result?;
+        self.charge(cost)?;
+        Ok(val)
     }
 
     fn touch_topology(&self, node: NodeId) {
@@ -5001,7 +4975,7 @@ impl<'db> WriteTxn<'db> {
     /// ([`PoisonReason::into_error`]), permanently, for the rest of this transaction's life. The
     /// cleared active interval must never be read as "safe to read this transaction's
     /// structurally-written-but-counter-incomplete state." Every *other* poison reason
-    /// (`WriteTooLarge`, `WriteMemoryRefused`, `IndexEncoding`) is unrelated to counter integrity
+    /// (`WriteTooLarge`, `WriteMemoryRefused`) is unrelated to counter integrity
     /// and does not block reads here. See
     /// `local_read_every_operation_matrix_rejects_during_active_ingest_regardless_of_construction_time`
     /// / `ingest_captured_read_view_during_batch_fails_with_typed_policy_not_silently_stale` /
@@ -5566,13 +5540,15 @@ impl<'db> WriteTxn<'db> {
     /// and expiry: it is never reinterpreted as either. Certainty has a later boundary, the engine's
     /// own commit, which is the last step of that call: a failure ahead of it, inside the session or
     /// before it, changed nothing, and an error from it leaves it unknown whether the writes are
-    /// durable.
+    /// durable and is returned as [`StorageError::CommitUnknown`]. A conflict the engine reports
+    /// from validating the commit wrote nothing and is [`StorageError::Busy`].
     #[doc(hidden)]
     pub fn commit_with_fallible_entry(
         mut self,
         on_commit_entry: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<u64, StorageError> {
-        Ok(self.commit_inner(on_commit_entry)?)
+        self.commit_inner(on_commit_entry)
+            .map_err(CommitError::into_public)
     }
 
     fn commit_inner(
@@ -5665,16 +5641,18 @@ impl<'db> WriteTxn<'db> {
     /// Advance `commit_seq` by one and fsync (`Immediate`). Returns the new `commit_seq`. Refuses
     /// before consuming the selected session if an earlier failure made the transaction
     /// rollback-only, so commit never preserves an earlier prefix (durability.md §5). The error is
-    /// that failure's: `WriteTooLarge`, the typed resource error of a refused governed growth, an
-    /// index encoding or counter error, or the original error of a write that failed partway. The
+    /// that failure's: `WriteTooLarge`, the typed resource error of a refused governed growth, a
+    /// counter error, or the original error of a write that failed partway. The
     /// transaction's governed reservation is released when it ends, before the write lane is handed
     /// on. After a successful commit, and while the `WriteGate` permit is still held, interned
     /// names are published and accumulated [`CommitEffects`] are delivered. Both are
     /// best-effort/infallible and cannot turn the `Ok` into an `Err` (ADR-036/041/048). A failure ahead of the engine's
     /// commit changed nothing; an error from that commit leaves it unknown whether the writes are
-    /// durable.
+    /// durable and is returned as [`StorageError::CommitUnknown`], unless the engine reports it from
+    /// validating the commit, which writes nothing.
     pub fn commit(mut self) -> Result<u64, StorageError> {
-        Ok(self.commit_inner(|| Ok(()))?)
+        self.commit_inner(|| Ok(()))
+            .map_err(CommitError::into_public)
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -5740,15 +5718,23 @@ fn batch_apply_create_node(
     labels.dedup_by_key(|l| l.get());
     let props = strip_nulls(props);
 
-    let mut cost = WriteCost::default();
-    let node_id = batch_alloc_meta(tables, M_NEXT_NODE)?;
-    cost.add(0, 8); // tallied with the count-bump below, as one logical unit (unchanged total)
-
+    // Before the id is allocated, so that a refused create stages nothing.
     let pairs: Vec<(u32, u32, &Value)> = labels
         .iter()
         .flat_map(|l| props.iter().map(move |(k, v)| (l.get(), k.get(), v)))
         .collect();
-    batch_validate_online_encodability(tables, node_id, &pairs)?;
+    if let Err(mut refusal) = batch_validate_online_encodability(tables, 0, &pairs) {
+        // Read only now, so a create that succeeds costs no extra read.
+        if let StorageError::IndexEncodingError { node, .. } = &mut refusal {
+            let next = batch_read_u64(tables, CfId::Meta, LogicalValue::Utf8(M_NEXT_NODE))?;
+            *node = NodeId(next);
+        }
+        return Err(refusal);
+    }
+
+    let mut cost = WriteCost::default();
+    let node_id = batch_alloc_meta(tables, M_NEXT_NODE)?;
+    cost.add(0, 8); // tallied with the count-bump below, as one logical unit (unchanged total)
 
     batch_counter_inc_meta(tables, M_NODE_COUNT)?;
     cost.add(1, 8);
@@ -11237,7 +11223,7 @@ mod phase5_tests {
 
         let refused = Database::run_prune_admitted_phase(w, 0, scope, None)
             .map(|(deleted, _)| deleted)
-            .map_err(StorageError::from);
+            .map_err(|failure| failure.error);
 
         assert!(
             matches!(refused, Err(StorageError::Corrupt(_))),

@@ -142,6 +142,7 @@ pub enum WireErrorCode {
     SchedulerStopped,
     StorageUnavailable,
     NotPermitted,
+    OutcomeUnknown,
 }
 
 impl From<ErrorCode> for WireErrorCode {
@@ -188,6 +189,7 @@ impl From<ErrorCode> for WireErrorCode {
             ErrorCode::SchedulerStopped => WireErrorCode::SchedulerStopped,
             ErrorCode::StorageUnavailable => WireErrorCode::StorageUnavailable,
             ErrorCode::NotPermitted => WireErrorCode::NotPermitted,
+            ErrorCode::OutcomeUnknown => WireErrorCode::OutcomeUnknown,
         }
     }
 }
@@ -236,6 +238,7 @@ impl From<WireErrorCode> for ErrorCode {
             WireErrorCode::SchedulerStopped => ErrorCode::SchedulerStopped,
             WireErrorCode::StorageUnavailable => ErrorCode::StorageUnavailable,
             WireErrorCode::NotPermitted => ErrorCode::NotPermitted,
+            WireErrorCode::OutcomeUnknown => ErrorCode::OutcomeUnknown,
         }
     }
 }

@@ -300,7 +300,7 @@ export function testFileProblems(
 }
 
 /** The JSON cases of the server's wire corpus, each of which one test decodes or refuses. */
-export const CORPUS_CASES = 136;
+export const CORPUS_CASES = 137;
 const CORPUS_TEST =
   /\/test\/fixtures\/cells\.test\.ts: fixture cells > (?:decodes (\S+)|refuses (\S+) as \S+)$/;
 

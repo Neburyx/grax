@@ -184,6 +184,7 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
         // Internal / systemic.
         ErrorCode::SchedulerPanicked => Code::Internal,
         ErrorCode::InternalError => Code::Internal,
+        ErrorCode::OutcomeUnknown => Code::Unknown,
     }
 }
 

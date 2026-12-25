@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use grax_storage::{
     Availability, Database, Figure, IndexState, IndexSummary, IndexSummaryUnavailable,
-    StoreFileSignals, StoreSignals,
+    StorageError, StoreFileSignals, StoreSignals,
 };
 
 use super::catalogue::{Group, Signal};
@@ -281,6 +281,9 @@ pub(super) fn publish_index(
         }),
         Err(IndexSummaryUnavailable::RowBudget { .. }) => {
             registry.fail(Group::Index, Reason::RowBudget);
+        }
+        Err(IndexSummaryUnavailable::Read(StorageError::Busy { .. })) => {
+            registry.fail(Group::Index, Reason::Busy);
         }
         Err(IndexSummaryUnavailable::Read(_)) => registry.fail(Group::Index, Reason::ReadFailed),
     }

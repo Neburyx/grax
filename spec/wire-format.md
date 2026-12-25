@@ -624,9 +624,16 @@ enum with an individually pinned spelling:
 | `ResponseBufferOverflow` | `RESPONSE_BUFFER_OVERFLOW` |
 | `SchedulerStopped` | `SCHEDULER_STOPPED` |
 | `StorageUnavailable` | `STORAGE_UNAVAILABLE` |
+| `NotPermitted` | `NOT_PERMITTED` |
 
 The mapping is one-to-one and exhaustive in both directions. Adding a core variant requires adding
 and pinning its wire spelling before the wire crate compiles.
+
+### Refused requests
+
+`NOT_PERMITTED` (HTTP 403, gRPC `PermissionDenied`): "This request is not permitted." The server
+refused the request for who sent it or how it was addressed, and nothing of it ran. Repeating the
+same request does not help. The message is the same whatever the reason; the server's log tells it.
 
 ### Refused writes
 
@@ -732,7 +739,7 @@ numbers are stable:
   `edges.len() + 1 == nodes.len()`.
 - `PlanProfile.time_coarse` is a canonical decimal total-nanoseconds string (identical grammar to the
   JSON plan document), because the core duration can exceed a `uint64` of nanoseconds.
-- `ErrorCode` occupies explicit stable nonzero values `1..=40` (declaration order mirrors
+- `ErrorCode` occupies explicit stable nonzero values `1..=41` (declaration order mirrors
   `grax_core::ErrorCode`); `ERROR_CODE_UNSPECIFIED = 0` is never emitted and is rejected on decode.
   Every other enum (`ExecutionMode`, `IndexJobState`, `ServiceState`) likewise reserves `0` for
   `_UNSPECIFIED` and rejects it.
@@ -818,6 +825,7 @@ returned. The settled `ErrorCode` → gRPC `Code` table (independent of the HTTP
 | Busy | ResourceExhausted | | UnsupportedFile | FailedPrecondition |
 | DatabaseBusy | Unavailable | | MigrationRequired | FailedPrecondition |
 | SchedulerStopped | FailedPrecondition | | StorageUnavailable | Unavailable |
+| NotPermitted | PermissionDenied | | | |
 
 Semantic separations are deliberate: `Busy` (ResourceExhausted) vs `DatabaseBusy` (Unavailable);
 `Cancelled` (Cancelled) vs `DeadlineExceeded` (DeadlineExceeded); corruption/codec (DataLoss) vs

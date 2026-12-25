@@ -331,6 +331,7 @@ const CODES: Record<Exclude<ErrorCode, 'DEADLINE_EXCEEDED'>, string> = {
   UNSUPPORTED_FILE: no('UNSUPPORTED_FILE'),
   MIGRATION_REQUIRED: no('MIGRATION_REQUIRED'),
   INDEX_JOB_NOT_FOUND: no('INDEX_JOB_NOT_FOUND'),
+  NOT_PERMITTED: no('NOT_PERMITTED'),
 };
 
 const REASONS: Record<Exclude<TerminalReason, 'deadline'>, string> = {

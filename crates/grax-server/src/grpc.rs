@@ -168,6 +168,8 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
         ErrorCode::DatabaseBusy => Code::Unavailable,
         ErrorCode::IoError => Code::Unavailable,
         ErrorCode::StorageUnavailable => Code::Unavailable,
+        // Refused for who asked or how the request was addressed.
+        ErrorCode::NotPermitted => Code::PermissionDenied,
         // Not found.
         ErrorCode::NodeNotFound => Code::NotFound,
         ErrorCode::EdgeNotFound => Code::NotFound,

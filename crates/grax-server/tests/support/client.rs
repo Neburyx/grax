@@ -118,7 +118,7 @@ impl TestClient {
 /// machine-readable discriminant lands in Slice 17. This test-only client reverses that allowlist so
 /// it can expose the requested `Failed(ErrorCode)` classification without changing `grax-wire`.
 fn error_code_for_public_message(message: &str) -> ErrorCode {
-    const CODES: [ErrorCode; 40] = [
+    const CODES: [ErrorCode; 41] = [
         ErrorCode::SyntaxError,
         ErrorCode::UnsupportedStatement,
         ErrorCode::UnsupportedVersion,
@@ -159,6 +159,7 @@ fn error_code_for_public_message(message: &str) -> ErrorCode {
         ErrorCode::ResponseBufferOverflow,
         ErrorCode::SchedulerStopped,
         ErrorCode::StorageUnavailable,
+        ErrorCode::NotPermitted,
     ];
 
     CODES

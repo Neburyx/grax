@@ -386,7 +386,7 @@ message ErrorDetail {
 }
 
 // The stable, nonzero protobuf error code. `UNSPECIFIED` (0) is never emitted and is rejected on
-// decode. Values 1..=40 mirror `grax_core::ErrorCode` in declaration order.
+// decode. Values 1..=41 mirror `grax_core::ErrorCode` in declaration order.
 enum ErrorCode {
   ERROR_CODE_UNSPECIFIED = 0;
   ERROR_CODE_SYNTAX_ERROR = 1;
@@ -429,6 +429,7 @@ enum ErrorCode {
   ERROR_CODE_RESPONSE_BUFFER_OVERFLOW = 38;
   ERROR_CODE_SCHEDULER_STOPPED = 39;
   ERROR_CODE_STORAGE_UNAVAILABLE = 40;
+  ERROR_CODE_NOT_PERMITTED = 41;
 }
 
 // ============================================================================================

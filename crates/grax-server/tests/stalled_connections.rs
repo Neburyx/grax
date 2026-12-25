@@ -284,6 +284,11 @@ async fn assert_a_reader_outlives_the_stop(
     .await
     .expect("the client");
 
+    // A shutdown cancels a read that is still running; this one has only its answer left to send.
+    assert!(
+        wait_until(BOUND, || server.service.active_reads() == 0).await,
+        "the read never finished"
+    );
     let reading = tokio::task::spawn_blocking(move || rows(&mut client));
     server.stop().await;
     assert_eq!(

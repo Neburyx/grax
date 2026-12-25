@@ -24,6 +24,7 @@ mod operator;
 mod operator_routes;
 mod operator_wire;
 mod panic_hook;
+mod param_bytes;
 mod query_registry;
 mod read_executor;
 pub mod readiness;

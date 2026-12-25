@@ -212,4 +212,58 @@ mod tests {
         assert!(!format!("{error:?}").contains(sentinel));
         assert!(std::error::Error::source(&error).is_none());
     }
+
+    /// The text from `start` to the next closing brace in the first column.
+    fn item<'a>(source: &'a str, start: &str) -> &'a str {
+        let from = &source[source.find(start).expect("the item") + start.len()..];
+        &from[..from.find("\n}").expect("its end")]
+    }
+
+    /// Each variant and table key list of the parser which `configuration_names` would miss.
+    fn unlisted(source: &str) -> Vec<String> {
+        let keys = parser::CONFIG_KEYS.map(|key| format!("{key:?}"));
+        let extended = parser::EXTENDED_VALUE_KEYS.map(|key| format!("{key:?}"));
+        let mut out = Vec::new();
+        for (name, listed) in [
+            ("BootstrapConfigKey", &keys[..]),
+            ("BootstrapExtendedKey", &extended[..]),
+        ] {
+            let body = item(source, &format!("pub enum {name} {{"));
+            out.extend(
+                body.lines()
+                    .filter_map(|line| line.trim().strip_suffix(','))
+                    .filter(|variant| !listed.iter().any(|key| key == variant))
+                    .map(str::to_owned),
+            );
+        }
+        let listed: Vec<&str> = item(source, "fn table_keys()")
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .collect();
+        for (at, call) in source.match_indices("validate_known_keys(") {
+            // The declaration names its parameter, not a list.
+            if source[..at].ends_with("fn ") {
+                continue;
+            }
+            let list = source[at + call.len()..].split(',').nth(1).map(str::trim);
+            let list = list.expect("a key list argument");
+            let list = list.strip_prefix('&').unwrap_or(list);
+            let list = list.split('.').next().expect("a name");
+            if !listed.contains(&list) {
+                out.push(list.to_owned());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_configuration_key_and_table_list_is_named() {
+        let source = include_str!("bootstrap/parser.rs");
+        assert!(source.matches("validate_known_keys(").count() > 1);
+        assert_eq!(unlisted(source), Vec::<String>::new());
+
+        let planted = source.replacen("    Root,\n", "    Root,\n    NewKey,\n", 1)
+            + "validate_known_keys(table, &NEW_KEYS, location)"
+            + "validate_known_keys(table, bare_list, location)";
+        assert_eq!(unlisted(&planted), ["NewKey", "NEW_KEYS", "bare_list"]);
+    }
 }

@@ -997,8 +997,9 @@ After a failure that shows the store can no longer write (for instance a full di
 reported by the engine), the store refuses every later write until it is opened again. A refused
 write, `PROFILE` write or index change, whichever route sent it, is answered with
 `STORAGE_UNAVAILABLE` (HTTP 503, gRPC `Unavailable`): "The store cannot accept writes. This request
-was not applied." The request whose failure caused this is not a refusal and keeps that failure's own
-code; it may or may not have been saved.
+was not applied." The request whose failure caused this is not a refusal. It keeps that failure's own
+code, or is answered `OUTCOME_UNKNOWN` ([below](#unknown-outcomes)) when the failure came from the
+storage engine's commit and does not prove that nothing was written; do not take it as not saved.
 
 Repeating a refused request is of no use until the server has been restarted, and a client must not
 repeat it on the status alone: 503 is also sent for conditions that pass. After the restart it is safe

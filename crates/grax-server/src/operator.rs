@@ -10,6 +10,7 @@ use grax::{
     CancellationToken, Database, MaintenanceEnd, MaintenanceError, MaintenanceLimits,
     MaintenanceReport,
 };
+use grax_core::ErrorCode;
 use tokio::sync::oneshot;
 
 use crate::lifecycle::{isolate, WorkRegistration};
@@ -125,6 +126,10 @@ pub enum OperationOutcome {
     Unfinished,
 }
 
+/// What an operation gives: what its caller is sent, how shutdown and the metrics count its end,
+/// and the code of the error it ended with, if it has one.
+pub(crate) type Ran<T> = (T, OperationOutcome, RequestOutcome, Option<ErrorCode>);
+
 /// What the caller of a compaction is sent: nothing in it if the run panicked.
 pub(crate) type Compacted = Option<Result<MaintenanceReport, MaintenanceError>>;
 
@@ -193,7 +198,8 @@ impl Operator {
                 Err(_) => OperationOutcome::Refused,
             };
             let counted = RequestOutcome::of_compaction(&ran);
-            (ran, outcome, counted)
+            let code = compaction_code(&ran);
+            (ran, outcome, counted, code)
         };
         self.start(
             OperationKind::Compaction,
@@ -206,7 +212,8 @@ impl Operator {
 
     /// Run `operation` on a thread of its own, cancelled by the token of `registration`, unless an
     /// operation is running. The receiver is sent what it gave, or `None` if it panicked. A run is
-    /// counted here; a request refused here is for the caller to count.
+    /// counted here; a request refused here is for the caller to count. How it ended is logged
+    /// after the receiver is sent, and shutdown waits for that too.
     ///
     /// The caller holds a won submission until this returns, so whoever sees admission sealed finds
     /// the thread here.
@@ -216,9 +223,7 @@ impl Operator {
         cell: &DatabaseCell,
         guard: &ActiveServiceGuardCell,
         registration: WorkRegistration,
-        operation: impl FnOnce(&Database, &CancellationToken) -> (T, OperationOutcome, RequestOutcome)
-            + Send
-            + 'static,
+        operation: impl FnOnce(&Database, &CancellationToken) -> Ran<T> + Send + 'static,
     ) -> Result<oneshot::Receiver<Option<T>>, Unstarted> {
         #[cfg(test)]
         run_probe(&self.before_spawn);
@@ -246,10 +251,17 @@ impl Operator {
                     let stop = registration.cancellation();
                     ran = Some(operation(&db, stop));
                 });
-                let (ran, outcome, counted) = match ran {
-                    Some((ran, outcome, counted)) => (Some(ran), outcome, counted),
-                    None => (None, OperationOutcome::Panicked, RequestOutcome::Failed),
+                let (ran, outcome, counted, code) = match ran {
+                    Some((ran, outcome, counted, code)) => (Some(ran), outcome, counted, code),
+                    None => (
+                        None,
+                        OperationOutcome::Panicked,
+                        RequestOutcome::Failed,
+                        None,
+                    ),
                 };
+                // A panic has its own warning.
+                let warn = ran.is_some() && failed_backup(kind, counted);
                 // The close needs the only handle, so these go before anyone can see this ended.
                 // A panic in either is contained, so that the end is still recorded.
                 let released = isolate(move || drop((db, share)));
@@ -267,9 +279,12 @@ impl Operator {
                     };
                     log_panic(kind, error_kind, location.as_deref().unwrap_or(""));
                 }
-                drop(registration);
                 // A caller that stopped waiting is not an error.
                 drop(done.send(ran));
+                // The registration is held until the line is out, so a subscriber that blocks
+                // delays shutdown, and nothing else.
+                log_end(kind, counted, code, warn);
+                drop(registration);
                 #[cfg(test)]
                 run_probe(&operator.before_end);
             });
@@ -357,6 +372,37 @@ fn log_panic(kind: OperationKind, error_kind: &str, location: &str) {
     let _ = take_stashed_location();
 }
 
+/// The code of the error a compaction ended with. A refusal as busy has none.
+fn compaction_code(ran: &Result<MaintenanceReport, MaintenanceError>) -> Option<ErrorCode> {
+    match ran {
+        Err(MaintenanceError::Storage(error)) => Some(error.code()),
+        _ => None,
+    }
+}
+
+/// Whether an end is a backup that failed, the one end which is warned of.
+fn failed_backup(kind: OperationKind, counted: RequestOutcome) -> bool {
+    matches!(kind, OperationKind::Backup)
+        && matches!(counted, RequestOutcome::Failed | RequestOutcome::Busy)
+}
+
+/// Log how an operation ended: fixed words and a code, never an error's text, which may hold a
+/// path. A panic of the subscriber is contained.
+fn log_end(kind: OperationKind, counted: RequestOutcome, code: Option<ErrorCode>, warn: bool) {
+    let _guard = ExecutionUnitPanicGuard::new();
+    isolate(|| {
+        let operation = kind.name();
+        let outcome = counted.label();
+        let code = code.map(tracing::field::debug);
+        if warn {
+            tracing::warn!(target: "grax_server::operation", operation, outcome, code);
+        } else {
+            tracing::info!(target: "grax_server::operation", operation, outcome, code);
+        }
+    });
+    let _ = take_stashed_location();
+}
+
 #[cfg(test)]
 fn run_probe(probe: &Probe) {
     let probe = probe.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -364,3 +410,6 @@ fn run_probe(probe: &Probe) {
         probe();
     }
 }
+
+#[cfg(test)]
+mod tests;

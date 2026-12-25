@@ -1,6 +1,126 @@
+import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { EditorHandle } from '../editor.tsx';
+import { bounded, statementParts, unsaid } from '../format/text.ts';
+import { get, MAX_ENTRIES, type Query, remove, subscribe } from '../state/saved.ts';
+import { ClearData } from './clear-data.tsx';
+import { DbParts, DbText } from './db-text.tsx';
 
-/** What the Saved drawer holds. */
-export function SavedPanel(_: Pick<EditorHandle, 'put' | 'insert'>) {
-  return null;
+/** A listed statement draws no more than this, and a name no more than that. */
+const DRAWN = 200;
+const NAMED = 100;
+
+const TROUBLE = {
+  damaged: 'What is stored here cannot be read as saved statements. It is left as it is.',
+  blocked: 'This browser does not let the page store anything: nothing can be saved or listed.',
+};
+
+/**
+ * The entries newest first, each with a key that stays with it as others come and go: what it holds,
+ * and which of those alike it is, counted from the oldest.
+ */
+export function listed(queries: readonly Query[]): { key: string; query: Query }[] {
+  const alike = new Map<string, number>();
+  return queries
+    .map((query) => {
+      const held = JSON.stringify([query.name, query.statement]);
+      const nth = alike.get(held) ?? 0;
+      alike.set(held, nth + 1);
+      return { key: `${nth}${held}`, query };
+    })
+    .reverse();
+}
+
+/** What the Saved drawer holds: the statements kept on this device, the newest first. */
+export function SavedPanel({ put }: Pick<EditorHandle, 'put' | 'insert'>) {
+  // The third is what a drawing to text reads.
+  const { queries, trouble } = useSyncExternalStore(subscribe, get, get);
+  const [failed, setFailed] = useState(false);
+  const panel = useRef<HTMLDivElement>(null);
+  /** The place in the list that an entry was deleted from, until the focus has been moved. */
+  const gone = useRef<number>(undefined);
+  const ids = useId();
+  // The button that had the focus went with its entry.
+  useLayoutEffect(() => {
+    const place = gone.current;
+    if (place === undefined || !panel.current) return;
+    gone.current = undefined;
+    const buttons = panel.current.querySelectorAll<HTMLElement>('.saved-delete');
+    const next = buttons[Math.min(place, buttons.length - 1)];
+    (next ?? panel.current.closest<HTMLElement>('.drawer'))?.focus();
+  });
+  return (
+    <div className="saved" ref={panel}>
+      {/* There before it says anything, so that what it comes to say is announced. */}
+      <div role="status">
+        {trouble && <p>{TROUBLE[trouble]}</p>}
+        {failed && <p>Not deleted: the browser did not take the change.</p>}
+      </div>
+      {!trouble && queries.length === 0 && (
+        <p>Nothing saved yet. Write a statement and choose Save.</p>
+      )}
+      {queries.length > 0 && (
+        <>
+          <p>Choose a statement to put it in the editor. It is not run.</p>
+          <ul aria-label="Saved statements">
+            {listed(queries).map(({ key, query }, place) => {
+              const { shown, more } = bounded(query.statement, DRAWN);
+              const name = `${ids}name${place}`;
+              const act = `${ids}delete${place}`;
+              return (
+                <li key={key}>
+                  <button
+                    type="button"
+                    className="saved-use"
+                    // The second of a pair would be a second step to undo, and would take the focus
+                    // from the editor, which the first gave it.
+                    onMouseDown={(event) => {
+                      if (event.detail > 1) event.preventDefault();
+                    }}
+                    onClick={({ detail }) => {
+                      if (detail <= 1) put(query.statement);
+                    }}
+                  >
+                    <span className="saved-title" id={name}>
+                      <DbText text={query.name} limit={NAMED} />
+                    </span>{' '}
+                    <span className="saved-statement">
+                      <DbParts whole={statementParts(shown)} />
+                    </span>
+                    {/* Outside the box that hides what is over its lines. */}
+                    {more > 0 && <span className="more">{unsaid(more)}</span>}
+                  </button>
+                  <button
+                    type="button"
+                    className="saved-delete"
+                    id={act}
+                    // Named by this button and by the name as it is drawn, not by a copy of it.
+                    aria-labelledby={`${act} ${name}`}
+                    // The second click of a pair, and a held key, would delete the next one.
+                    onClick={({ detail }) => {
+                      if (detail > 1) return;
+                      const removed = remove(query) === 'removed';
+                      setFailed(!removed);
+                      if (removed) gone.current = place;
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.repeat && event.key === 'Enter') event.preventDefault();
+                    }}
+                  >
+                    Delete
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+      {!trouble && (
+        <p>
+          {queries.length} of {MAX_ENTRIES}. Kept on this device, for this address and port, without
+          parameter values.
+        </p>
+      )}
+      <ClearData />
+    </div>
+  );
 }

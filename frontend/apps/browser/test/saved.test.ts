@@ -1,5 +1,12 @@
+import { createElement, isValidElement, type ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// Loaded before anything is stubbed: the editor's library looks at the document as it loads.
+import '../src/format/text.ts';
 import { clear, get, MAX_BYTES, MAX_ENTRIES, remove, save, subscribe } from '../src/state/saved.ts';
+import { ClearData } from '../src/views/clear-data.tsx';
+import { keep, opening, Save } from '../src/views/save.tsx';
+import { listed, SavedPanel } from '../src/views/saved-panel.tsx';
 
 const MIB = 1_048_576;
 let kept: Map<string, string>;
@@ -42,6 +49,9 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
 });
+
+// Whatever it comes to draw, what is read here is the panel's own.
+vi.mock('../src/views/clear-data.tsx', () => ({ ClearData: () => null }));
 
 describe('saving a query', () => {
   it('keeps names and statements, in order, under one key and in no cookie', () => {
@@ -239,5 +249,230 @@ describe('two tabs', () => {
     storageEvent('saved');
     save('', 'RETURN 2');
     expect(heard).toHaveBeenCalledTimes(5);
+  });
+});
+
+/** Draws what it is given, and so gives the hooks of what is called there a place. */
+const Probe = ({ draw }: { draw: () => ReactNode }) => draw();
+
+type Press = {
+  className?: string;
+  onClick: (event: { detail: number }) => void;
+  onMouseDown: (event: { detail: number; preventDefault: () => void }) => void;
+  onKeyDown: (event: { key: string; repeat: boolean; preventDefault: () => void }) => void;
+};
+
+/** A component drawn to text, what its buttons do, and every kind of part it is made of. */
+function draw(component: () => ReactNode) {
+  let tree: ReactNode;
+  const markup = renderToStaticMarkup(
+    createElement(Probe, {
+      draw: () => {
+        tree = component();
+        return tree;
+      },
+    }),
+  );
+  const buttons: Press[] = [];
+  const parts: unknown[] = [];
+  const walk = (node: ReactNode) => {
+    if (Array.isArray(node)) node.forEach(walk);
+    else if (isValidElement<Press & { children?: ReactNode }>(node)) {
+      parts.push(node.type);
+      if (node.type === 'button') buttons.push(node.props);
+      walk(node.props.children);
+    }
+  };
+  walk(tree);
+  const text = markup.replace(/<[^>]*>/g, '');
+  return { markup, text, buttons, parts };
+}
+
+/** Whether a held `Enter`, and one first pressed, are kept from the button. */
+const stops = (button: Press, repeat: boolean) => {
+  const preventDefault = vi.fn();
+  button.onKeyDown({ key: 'Enter', repeat, preventDefault });
+  return preventDefault.mock.calls.length > 0;
+};
+
+describe('the Save button', () => {
+  it('is named for what it saves, and says nothing until pressed', () => {
+    const { markup } = draw(() => Save({ text: () => '' }));
+    expect(markup).toContain('<button type="button" aria-label="Save statement">Save</button>');
+    expect(markup).toContain('<p role="status"></p>');
+  });
+
+  it('asks for no name where the editor is blank', () => {
+    expect(opening('')).toEqual({ said: 'Write a statement first.' });
+    expect(opening(' \n\t ')).toEqual({ said: 'Write a statement first.' });
+    expect(opening('  RETURN 1\n')).toEqual({ statement: '  RETURN 1\n' });
+  });
+
+  it('keeps the statement as it is, under the name or as Untitled', () => {
+    expect(keep('one', ' RETURN 1 ')).toEqual({ done: true, said: 'Saved.' });
+    expect(keep('one', ' RETURN 1 ')).toEqual({
+      done: true,
+      said: 'Already saved under this name.',
+    });
+    expect(keep('  ', 'RETURN 2').done).toBe(true);
+    expect(get().queries).toEqual([q(' RETURN 1 ', 'one'), q('RETURN 2', 'Untitled')]);
+  });
+
+  it.each([
+    [
+      'the list is full',
+      () => put(stored(Array.from({ length: 200 }, (_, i) => q(`${i}`)))),
+      'Not saved: at most 200 statements can be saved. Delete one first.',
+    ],
+    [
+      'the text is too much',
+      () => put(stored([q('a'.repeat(MIB - 4))])),
+      'Not saved: saved statements hold at most 1 MiB of text.',
+    ],
+    [
+      'what is stored is damaged',
+      () => put('not ours'),
+      'Not saved: what is stored cannot be read. “Clear local data”, in Saved, removes it.',
+    ],
+    [
+      'storage is blocked',
+      () => {
+        storage.getItem = refused;
+      },
+      'Not saved: this browser does not let the page store anything.',
+    ],
+    [
+      'the write fails',
+      () => {
+        storage.setItem = refused;
+      },
+      'Not saved: the browser did not take it. Its storage may be full.',
+    ],
+  ])('is not done with, and says why, where %s', (_, arrange, said) => {
+    arrange();
+    expect(keep('name', 'RETURN 1')).toEqual({ done: false, said });
+  });
+});
+
+describe('the Saved drawer', () => {
+  const NONE = 'Nothing saved yet. Write a statement and choose Save.';
+  const DAMAGED_SAID =
+    'What is stored here cannot be read as saved statements. It is left as it is.';
+  const BLOCKED_SAID =
+    'This browser does not let the page store anything: nothing can be saved or listed.';
+
+  let inserted: ReturnType<typeof vi.fn<(text: string) => void>>;
+  let placed: ReturnType<typeof vi.fn<(statement: string) => void>>;
+  const panel = () => draw(() => SavedPanel({ put: placed, insert: inserted }));
+
+  beforeEach(() => {
+    placed = vi.fn();
+    inserted = vi.fn();
+  });
+
+  it('says that there is nothing yet, how many fit, and offers to clear', () => {
+    const { markup, text, parts } = panel();
+    expect(text).toBe(
+      `${NONE}0 of 200. Kept on this device, for this address and port, without parameter values.`,
+    );
+    expect(markup).toContain('<div role="status"></div>');
+    expect(parts).toContain(ClearData);
+  });
+
+  it.each([
+    ['damaged', () => put('not ours'), DAMAGED_SAID],
+    [
+      'blocked',
+      () => {
+        storage.getItem = refused;
+      },
+      BLOCKED_SAID,
+    ],
+  ])('says that the store is %s, not that it is empty, and offers to clear', (_, arrange, said) => {
+    arrange();
+    const { text, parts } = panel();
+    expect(text).toBe(said);
+    expect(parts).toContain(ClearData);
+  });
+
+  it('lists the newest first', () => {
+    save('old', 'RETURN 1');
+    save('new', 'RETURN 2');
+    const { markup, text } = panel();
+    expect(text).toContain(
+      'new RETURN 2Deleteold RETURN 1Delete2 of 200. Kept on this device, for this address',
+    );
+    expect(text).not.toContain(NONE);
+    expect(markup).toContain('<ul aria-label="Saved statements">');
+  });
+
+  it('keys an entry by what it is and which of the alike it is, not by its place', () => {
+    const [a, b] = [q('A', 'x'), q('B', 'x')];
+    const keys = (queries: (typeof a)[]) => listed(queries).map(({ key }) => key);
+    const before = keys([a, b, a]);
+    expect(new Set(before).size).toBe(3);
+    // One more, and one gone: those that stay keep their keys.
+    expect(keys([a, b, a, q('C')]).slice(1)).toEqual(before);
+    expect(keys([a, a])).toEqual([before[0], before[2]]);
+  });
+
+  it('names each Delete by the name as drawn', () => {
+    save('one', 'RETURN 1');
+    const { markup } = panel();
+    const [, act, name] = /id="([^"]+)" aria-labelledby="\1 ([^"]+)"/.exec(markup) ?? [];
+    expect(act).toBeTruthy();
+    expect(markup).toContain(`<span class="saved-title" id="${name}"><bdi>one</bdi></span>`);
+  });
+
+  it('draws a hostile name and statement as text, controls escaped and strings apart', () => {
+    save('<img src=x>\u202e"', "RETURN '<b>\u202e'");
+    const { markup } = panel();
+    expect(markup).not.toContain('<img');
+    expect(markup).not.toContain('<b>');
+    expect(markup).not.toContain('\u202e');
+    expect(markup).toContain(
+      '<bdi>&lt;img src=x&gt;<span class="escaped">\\u202E</span>&quot;</bdi>',
+    );
+    expect(markup).toContain(
+      '<bdi>&#x27;&lt;b&gt;<span class="escaped">\\u202E</span>&#x27;</bdi>',
+    );
+  });
+
+  it('draws only the beginning of a long name and statement', () => {
+    save(`${'n'.repeat(100)}end`, `${'s'.repeat(200)}cut`);
+    const { text } = panel();
+    expect(text).toContain(`${'n'.repeat(100)}… 3 more characters`);
+    expect(text).toContain(`${'s'.repeat(200)}… 3 more characters`);
+    expect(text).not.toContain('nend');
+    expect(text).not.toContain('scut');
+  });
+
+  it('puts the whole statement in the editor once, and inserts nothing', () => {
+    const long = `RETURN 1 //${'x'.repeat(300)}`;
+    save('long', long);
+    const [use] = panel().buttons;
+    use?.onClick({ detail: 1 });
+    use?.onClick({ detail: 2 });
+    // By the keyboard.
+    use?.onClick({ detail: 0 });
+    expect(placed.mock.calls).toEqual([[long], [long]]);
+    expect(inserted).not.toHaveBeenCalled();
+    const preventDefault = vi.fn();
+    use?.onMouseDown({ detail: 1, preventDefault });
+    expect(preventDefault).not.toHaveBeenCalled();
+    use?.onMouseDown({ detail: 2, preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+  });
+
+  it('deletes that entry once, and not again for a second click or a held key', () => {
+    save('old', 'RETURN 1');
+    save('new', 'RETURN 2');
+    const oldest = panel().buttons[3] as Press;
+    oldest.onClick({ detail: 2 });
+    expect(get().queries).toHaveLength(2);
+    expect(stops(oldest, true)).toBe(true);
+    expect(stops(oldest, false)).toBe(false);
+    oldest.onClick({ detail: 1 });
+    expect(get().queries).toEqual([q('RETURN 2', 'new')]);
   });
 });

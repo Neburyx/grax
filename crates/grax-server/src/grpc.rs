@@ -476,20 +476,17 @@ fn convert_row(
     Ok(proto::Row { values })
 }
 
-/// The prost-encoded length of the terminal `RowBatch` that would carry `rows_msg` (Phase 5 Slice
-/// 19.2). Measured EXACTLY via prost by momentarily wrapping the owned `Rows` into a `RowBatch` and
-/// moving it back out (no clone), so byte accounting matches the bytes actually emitted.
-fn measure_rows_batch(rows_msg: &mut proto::Rows) -> usize {
-    let batch = proto::RowBatch {
-        format_version: WIRE_VERSION.0,
-        handle: None,
-        body: Some(proto::row_batch::Body::Rows(std::mem::take(rows_msg))),
-    };
-    let len = proto::row_batch_encoded_len(&batch);
-    if let Some(proto::row_batch::Body::Rows(rows)) = batch.body {
-        *rows_msg = rows;
-    }
-    len
+/// The bytes a length-delimited field with a one-byte key and `len` bytes of content adds to its
+/// message. Counting a `Rows` message this way, one row at a time, reads each value once.
+fn field_len(len: usize) -> usize {
+    let prefix_bits = usize::BITS - (len | 1).leading_zeros();
+    1 + prefix_bits.div_ceil(7) as usize + len
+}
+
+/// The encoded length of a handle-less `RowBatch` of rows whose fields add up to `entries`:
+/// `format_version` (two bytes while it is below 128) and the list.
+fn rows_batch_len(entries: usize) -> usize {
+    2 + field_len(entries)
 }
 
 /// Build ONE bounded `Rows` message from `batch.rows()[*cursor..]` (Phase 5 Slice 19.2, decision D6):
@@ -508,29 +505,34 @@ fn build_bounded_rows(
     let resolver: &dyn EntityNameResolver = batch.names();
     let mut message = proto::Rows { rows: Vec::new() };
     let mut count = 0u64;
+    // What the rows taken so far add to the message, each measured once.
+    let mut entries = 0;
     while *cursor < rows.len() {
         let row = convert_row(&rows[*cursor], resolver, column_capacity)?;
-        message.rows.push(row);
-        if measure_rows_batch(&mut message) <= max_message_bytes {
+        let with_row = entries + field_len(proto::message_encoded_len(&row));
+        if rows_batch_len(with_row) <= max_message_bytes {
+            entries = with_row;
+            message.rows.push(row);
             *cursor += 1;
             count += 1;
-        } else if message.rows.len() == 1 {
+        } else if message.rows.is_empty() {
             // A single row cannot fit its own bounded message (ADR-039/D6): a hard overflow.
             return Err(WireError::ResponseBufferOverflow);
         } else {
-            // Back the overflowing row out; it starts the NEXT message. `*cursor` still points at it.
-            message.rows.pop();
+            // This row starts the NEXT message. `*cursor` still points at it.
             break;
         }
     }
-    Ok((
-        proto::RowBatch {
-            format_version: WIRE_VERSION.0,
-            handle: None,
-            body: Some(proto::row_batch::Body::Rows(message)),
-        },
-        count,
-    ))
+    let batch = proto::RowBatch {
+        format_version: WIRE_VERSION.0,
+        handle: None,
+        body: Some(proto::row_batch::Body::Rows(message)),
+    };
+    debug_assert_eq!(
+        proto::row_batch_encoded_len(&batch),
+        rows_batch_len(entries)
+    );
+    Ok((batch, count))
 }
 
 /// Parse the optional `grpc-timeout` metadata into a monotonic [`Deadline`] (Phase 5 Slice 19.2,
@@ -2153,6 +2155,40 @@ pub(crate) async fn spawn_grpc_listener(
 #[cfg(test)]
 mod phase5_tests {
     use super::*;
+
+    #[test]
+    fn a_rows_message_counted_row_by_row_is_as_long_as_the_whole() {
+        let mut rows = Vec::new();
+        let mut entries = 0;
+        let check = |rows: &Vec<proto::Row>, entries: usize| {
+            let batch = proto::RowBatch {
+                format_version: WIRE_VERSION.0,
+                handle: None,
+                body: Some(proto::row_batch::Body::Rows(proto::Rows {
+                    rows: rows.clone(),
+                })),
+            };
+            assert_eq!(
+                rows_batch_len(entries),
+                proto::row_batch_encoded_len(&batch)
+            );
+        };
+        check(&rows, entries);
+        // Row and list lengths on both sides of each step in the size of a length prefix.
+        for text in [0, 1, 120, 127, 128, 16_370, 16_383, 16_384, 2_100_000] {
+            for values in [0, 1, 3] {
+                let value = proto::Value {
+                    kind: Some(proto::value::Kind::StringValue("x".repeat(text))),
+                };
+                let row = proto::Row {
+                    values: vec![value; values],
+                };
+                entries += field_len(proto::message_encoded_len(&row));
+                rows.push(row);
+                check(&rows, entries);
+            }
+        }
+    }
 
     /// Value-only cells never consult entity names, so every lookup is an error.
     struct NoEntityNames;

@@ -26,9 +26,9 @@ use grax_wire::{
     WireError, WireFramingPreference, WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor,
     WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind,
     WireMemoryPressure, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle,
-    WireReadiness, WireReadinessReason, WireResponse, WireResponseBody, WireSchemaResponse,
-    WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState, WireTerminalBody,
-    WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
+    WireReadiness, WireReadinessHold, WireReadinessReason, WireResponse, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState,
+    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
     MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
     MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH,
     MIN_RESPONSE_BYTES, WIRE_VERSION,
@@ -1865,6 +1865,7 @@ struct Service {
     readiness: WireReadiness,
     reasons: Vec<WireReadinessReason>,
     generation: u64,
+    holds: Vec<WireReadinessHold>,
 }
 
 /// The members of a health answer's storage block, as a reader takes them.
@@ -1912,6 +1913,7 @@ fn service(matrix: &CoreCapabilitySnapshot) -> Service {
         readiness: WireReadiness::Ready,
         reasons: Vec::new(),
         generation: 1,
+        holds: Vec::new(),
     }
 }
 
@@ -1942,6 +1944,7 @@ fn health_response(svc: &Service) -> Result<Response, HttpAdapterError> {
         readiness: svc.readiness,
         reasons: svc.reasons.clone(),
         generation: svc.generation,
+        holds: svc.holds.clone(),
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;
@@ -1969,6 +1972,7 @@ fn grpc_health_response(svc: &Service) -> Result<WireHealthResponse, ErrorCode> 
         readiness: svc.readiness,
         reasons: svc.reasons.clone(),
         generation: svc.generation,
+        holds: svc.holds.clone(),
     })
 }
 

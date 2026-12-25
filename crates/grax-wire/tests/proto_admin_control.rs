@@ -131,6 +131,7 @@ fn health(state: WireServiceState) -> WireHealthResponse {
         readiness: WireReadiness::Ready,
         reasons: Vec::new(),
         generation: 1,
+        holds: Vec::new(),
     }
 }
 
@@ -451,6 +452,58 @@ fn health_readiness_members_are_strict() {
     for bad in [0, 99] {
         assert_eq!(decode(bad, &[]), Err(WireError::UnknownEnum));
         assert_eq!(decode(not_ready, &[bad]), Err(WireError::UnknownEnum));
+    }
+}
+
+#[test]
+fn health_holds_are_strict() {
+    use proto::{ConditionObserved as Observed, Readiness, ReadinessReason as Reason};
+    let mut valid = proto::wire_health_to_proto(&health(WireServiceState::Running));
+    valid.readiness = Readiness::NotReady as i32;
+    valid.reasons = vec![
+        Reason::Draining as i32,
+        Reason::Stalled as i32,
+        Reason::MemoryPressure as i32,
+    ];
+    let decode = |holds: &[(i32, i32)]| {
+        let mut message = valid.clone();
+        message.holds = holds
+            .iter()
+            .map(|&(reason, condition_observed)| proto::ReadinessHold {
+                reason,
+                condition_observed,
+                remaining_ms: 1,
+            })
+            .collect();
+        proto::proto_health_to_wire(&through_bytes(&message))
+    };
+    let absent = Observed::Absent as i32;
+    let stalled = (Reason::Stalled as i32, absent);
+    let pressured = (Reason::MemoryPressure as i32, Observed::Unknown as i32);
+
+    assert!(decode(&[]).is_ok());
+    assert!(decode(&[stalled, pressured]).is_ok());
+    let mut timeless = valid.clone();
+    timeless.holds = vec![proto::ReadinessHold {
+        reason: stalled.0,
+        condition_observed: absent,
+        remaining_ms: 0,
+    }];
+    assert_eq!(
+        proto::proto_health_to_wire(&through_bytes(&timeless)),
+        Err(WireError::InvalidMetadata)
+    );
+    for holds in [
+        vec![pressured, stalled],
+        vec![stalled, stalled],
+        vec![(Reason::Draining as i32, absent)],
+        vec![(Reason::SchedulerFailing as i32, absent)],
+    ] {
+        assert_eq!(decode(&holds), Err(WireError::InvalidMetadata), "{holds:?}");
+    }
+    for bad in [0, 99] {
+        assert_eq!(decode(&[(bad, absent)]), Err(WireError::UnknownEnum));
+        assert_eq!(decode(&[(stalled.0, bad)]), Err(WireError::UnknownEnum));
     }
 }
 

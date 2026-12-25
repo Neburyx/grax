@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { INDEX_STATES, JOB_KINDS } from '../../src/admin.ts';
 import {
+  CONDITIONS_OBSERVED,
   MEMORY_PRESSURES,
   READINESS_REASONS,
   READINESS_STATES,
@@ -77,6 +78,7 @@ describe('closed lists', () => {
     ['memory pressure', 'WireMemoryPressure', 'snake_case', MEMORY_PRESSURES],
     ['readiness answer', 'WireReadiness', 'snake_case', READINESS_STATES],
     ['readiness reason', 'WireReadinessReason', 'snake_case', READINESS_REASONS],
+    ['observed condition', 'WireConditionObserved', 'snake_case', CONDITIONS_OBSERVED],
     ['job kind', 'WireJobKind', 'lowercase', JOB_KINDS],
     ['index state', 'WireIndexState', 'lowercase', INDEX_STATES],
     ['job state', 'WireIndexJobState', 'snake_case', JOB_STATES],

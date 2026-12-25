@@ -767,6 +767,7 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         readiness,
         reasons,
         generation: snapshot.generation,
+        holds: crate::admin::health_holds_to_wire(&snapshot),
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;

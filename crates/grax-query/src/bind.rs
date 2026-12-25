@@ -510,6 +510,10 @@ pub struct BoundCreateIndexStatement {
 pub struct BoundDropIndexStatement {
     pub label: BoundLabel,
     pub prop: BoundPropKey,
+    /// The source spellings, kept as on [`BoundCreateIndexStatement`] so that the drop resolves
+    /// its names inside its own transaction.
+    pub source_label: String,
+    pub source_prop: String,
     pub span: Span,
 }
 
@@ -1694,6 +1698,8 @@ impl<'c, C: Catalog> Binder<'c, C> {
         Ok(BoundDropIndexStatement {
             label: self.resolve_label(&d.label)?,
             prop: self.resolve_propkey(&d.prop)?,
+            source_label: d.label.clone(),
+            source_prop: d.prop.clone(),
             span: d.span,
         })
     }

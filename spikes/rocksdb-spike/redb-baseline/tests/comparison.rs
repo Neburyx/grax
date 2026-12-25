@@ -17,7 +17,7 @@ fn dir() -> PathBuf {
         .unwrap()
         .as_nanos();
     let path = PathBuf::from(format!(
-        "/ins/redb-comparison-test-{}-{nonce}",
+        "/bench/redb-comparison-test-{}-{nonce}",
         std::process::id()
     ));
     std::fs::create_dir(&path).unwrap();

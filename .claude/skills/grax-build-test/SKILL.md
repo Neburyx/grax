@@ -17,9 +17,8 @@ cargo run -p xtask -- coverage --profile a5    # A5 coverage gate (>=80% lines, 
 cargo run -p xtask -- coverage --profile a6    # A6 coverage gate (100% lines+branches, grax-wire)
 ```
 
-**Coverage.** `cargo-llvm-cov` cannot be installed here (the Artifactory mirror cannot serve its
-tarball), so `cargo run -p xtask -- coverage` drives `llvm-profdata`/`llvm-cov` — which ship via
-rustup's own `llvm-tools` component — directly. Thresholds, package sets, and test filters are
+**Coverage.** The coverage command, `cargo run -p xtask -- coverage`, calls `llvm-profdata` and
+`llvm-cov` directly; they ship with rustup's `llvm-tools` component. Thresholds, package sets, and test filters are
 compiled-in constants in `xtask/src/coverage/profile.rs`, not CLI flags, so an acceptance criterion
 cannot be relaxed from a shell invocation. `--profile a6` needs the nightly toolchain (branch coverage
 is nightly-only): `rustup toolchain install nightly && rustup component add llvm-tools --toolchain

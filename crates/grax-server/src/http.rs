@@ -3712,6 +3712,191 @@ mod phase5_tests {
         assert_eq!(node_count(), 2);
     }
 
+    /// Send one query under the handle made of `id` and wait until that handle is no longer active.
+    async fn send_under_handle(
+        service: Arc<ExecutionService>,
+        id: u8,
+        statement: &'static str,
+        mode: WireExecutionMode,
+    ) -> StatusCode {
+        let wire = WireQueryHandle::from_bytes([id; 16]);
+        let request = WireRequest {
+            query_handle: wire.clone(),
+            requested_deadline: None,
+            statement: statement.to_owned(),
+            params: BTreeMap::new(),
+            mode,
+            framing: WireFramingPreference::Json,
+            format_version: WIRE_VERSION,
+        };
+        let body = to_json(&request).expect("encode query");
+        let status = router(Arc::clone(&service), 1_000_000)
+            .oneshot(json_post("/query", body))
+            .await
+            .expect("query route")
+            .status();
+        let handle = QueryHandle::from_wire(wire);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while service.query_state_for_test(&handle)
+                == crate::query_registry::QueryEntryState::Active
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("query retires");
+        status
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn requests_that_never_ran_do_not_displace_a_finished_write() {
+        let db = TemporaryDatabase::create("never-ran");
+        let baseline_nodes = db.storage().node_count().expect("baseline node count");
+        let config = ServerConfig {
+            max_retained_queries: 4,
+            max_write_queue_depth: 1,
+            max_write_batch_size: 1,
+            ..ServerConfig::default()
+        };
+        let submitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            config,
+            TestHook::default(),
+            WriterHook {
+                try_send_invocations: Some(Arc::clone(&submitted)),
+                ..WriterHook::default()
+            },
+        )
+        .expect("start service");
+        let send =
+            |id, statement, mode| send_under_handle(Arc::clone(&service), id, statement, mode);
+        let create = "CREATE (:Once)";
+        let write = WireExecutionMode::Write;
+        let refused_resend = http_status_for(ErrorCode::InvalidArgument);
+        let node_count = || db.storage().node_count().expect("node count") - baseline_nodes;
+
+        assert_eq!(send(1, create, write).await, StatusCode::OK);
+
+        for id in 10..20 {
+            assert_ne!(send(id, "NOT A STATEMENT", write).await, StatusCode::OK);
+        }
+        assert_eq!(
+            send(1, create, write).await,
+            refused_resend,
+            "syntax errors"
+        );
+
+        for id in 20..30 {
+            assert_ne!(
+                send(id, create, WireExecutionMode::Read).await,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(send(1, create, write).await, refused_resend, "read mode");
+
+        // Hold the write gate so one write is in the lane and another fills its queue.
+        let gate = db.storage().begin_write().expect("hold the write gate");
+        let running = tokio::spawn(send(2, create, write));
+        while service.active_writes() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let queued = tokio::spawn(send(3, create, write));
+        while submitted.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+        }
+        for id in 30..40 {
+            assert_eq!(
+                send(id, create, write).await,
+                http_status_for(ErrorCode::Busy),
+                "the queue is full"
+            );
+        }
+        assert_eq!(send(1, create, write).await, refused_resend, "full queue");
+        drop(gate);
+        assert_eq!(running.await.expect("running write"), StatusCode::OK);
+        assert_eq!(queued.await.expect("queued write"), StatusCode::OK);
+
+        for id in [1, 2, 3] {
+            assert_eq!(send(id, create, write).await, refused_resend);
+        }
+        assert_eq!(node_count(), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finished_index_change_and_profile_write_stay_through_a_flood() {
+        let db = TemporaryDatabase::create("accepted-dispatch");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig {
+                max_retained_queries: 4,
+                ..ServerConfig::default()
+            },
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let send =
+            |id, statement, mode| send_under_handle(Arc::clone(&service), id, statement, mode);
+        let write = WireExecutionMode::Write;
+        let index = "CREATE INDEX ON :Once(id)";
+        let profile = "PROFILE CREATE (:Once)";
+
+        assert_eq!(send(1, index, write).await, StatusCode::OK);
+        assert_eq!(send(2, profile, write).await, StatusCode::OK);
+        for id in 10..20 {
+            assert_eq!(
+                send(id, "RETURN 1 AS n", WireExecutionMode::Read).await,
+                StatusCode::OK
+            );
+            assert_ne!(
+                send(id + 10, "NOT A STATEMENT", write).await,
+                StatusCode::OK
+            );
+        }
+        for (id, statement) in [(1, index), (2, profile)] {
+            assert_eq!(
+                send(id, statement, write).await,
+                http_status_for(ErrorCode::InvalidArgument),
+                "{statement}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn panic_between_marking_and_sending_a_write_keeps_its_handle() {
+        let db = TemporaryDatabase::create("panic-before-send");
+        let hook = WriterHook::default();
+        let panic_before_send = Arc::clone(&hook.panic_before_send);
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig {
+                max_retained_queries: 4,
+                ..ServerConfig::default()
+            },
+            TestHook::default(),
+            hook,
+        )
+        .expect("start service");
+        let send =
+            |id, statement, mode| send_under_handle(Arc::clone(&service), id, statement, mode);
+        let write = WireExecutionMode::Write;
+        let create = "CREATE (:Once)";
+
+        panic_before_send.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(tokio::spawn(send(1, create, write))
+            .await
+            .expect_err("the injected panic")
+            .is_panic());
+        for id in 10..20 {
+            assert_ne!(send(id, "NOT A STATEMENT", write).await, StatusCode::OK);
+        }
+        assert_eq!(
+            send(1, create, write).await,
+            http_status_for(ErrorCode::InvalidArgument)
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn requested_deadline_http_adapter_validates_before_registration() {
         let db = TemporaryDatabase::create("deadline-policy");

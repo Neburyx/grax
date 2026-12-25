@@ -654,44 +654,76 @@ fn compute_order(
             }
         }
 
-        // Greedy walk: repeatedly schedule the lowest-scoring not-yet-scheduled edge eligible right
-        // now -- one incident to `driveable` (not just `bound`, per the `Build`-anchor note above).
-        // It closes when both its endpoints are in `bound`, and expands otherwise.
-        let mut remaining = component_edges;
-        while !remaining.is_empty() {
-            let mut ranked = Vec::with_capacity(remaining.len());
-            for &rel_idx in &remaining {
-                let rel = &graph.relationships[rel_idx];
-                // One end must be driveable: a `Build` anchor has no value until a hop from a
-                // driveable end closes on it.
-                if driveable.contains(&rel.from) || driveable.contains(&rel.to) {
-                    ranked.push((edge_rank(graph, rel_idx, &bound, stats)?, rel_idx));
-                }
-            }
-            let (_, best) = ranked.into_iter().min().expect(
-                "a connected component always has an edge eligible off the current driveable \
-                 frontier or ready to close, as long as edges remain",
-            );
-            remaining.remove(&best);
-            let rel = &graph.relationships[best];
-            if bound.contains(&rel.from) && bound.contains(&rel.to) {
-                steps.push(PlanStep::Close { rel_index: best });
-                // Closing a `Build` anchor's edge is exactly what makes it driveable from here on
-                // (its own closing hop just gave it a concrete value) -- a no-op insert otherwise.
-                driveable.insert(rel.from);
-                driveable.insert(rel.to);
-            } else {
-                steps.push(PlanStep::Expand { rel_index: best });
-                bound.insert(rel.from);
-                bound.insert(rel.to);
-                driveable.insert(rel.from);
-                driveable.insert(rel.to);
-            }
-        }
+        walk_edges(
+            graph,
+            &adjacency,
+            component_edges,
+            &mut bound,
+            &mut driveable,
+            &mut steps,
+            stats,
+        )?;
     }
 
     graph.order = steps;
     graph.selection = SelectionState::Ran(selection);
+    Ok(())
+}
+
+/// Greedy walk over one component: repeatedly schedules the lowest-ranked ([`edge_rank`]) edge not
+/// yet scheduled among those with an end in `driveable` — not just in `bound`, since a `Build` anchor
+/// has no value until a hop from a driveable end closes on it. It closes when both its ends are in
+/// `bound`, and expands otherwise.
+///
+/// An edge's rank changes only when one of its ends joins `bound` or `driveable`, so only that
+/// slot's edges are ranked again: the walk's work follows the number of edges, not its square.
+fn walk_edges(
+    graph: &PatternGraphPlan,
+    adjacency: &BTreeMap<Slot, Vec<usize>>,
+    mut remaining: BTreeSet<usize>,
+    bound: &mut BTreeSet<Slot>,
+    driveable: &mut BTreeSet<Slot>,
+    steps: &mut Vec<PlanStep>,
+    stats: &impl GraphStats,
+) -> Result<(), StorageError> {
+    // The eligible edges by rank, and each one's current rank, to replace it.
+    let mut eligible = BTreeSet::new();
+    let mut ranks = HashMap::new();
+    let mut changed: Vec<usize> = remaining.iter().copied().collect();
+    while !remaining.is_empty() {
+        for rel_index in changed.drain(..) {
+            let rel = &graph.relationships[rel_index];
+            if !remaining.contains(&rel_index)
+                || !(driveable.contains(&rel.from) || driveable.contains(&rel.to))
+            {
+                continue;
+            }
+            let rank = edge_rank(graph, rel_index, bound, stats)?;
+            if let Some(old) = ranks.insert(rel_index, rank) {
+                eligible.remove(&old);
+            }
+            eligible.insert(rank);
+        }
+        let (.., best) = eligible.pop_first().expect(
+            "a connected component always has an edge eligible off the current driveable \
+             frontier or ready to close, as long as edges remain",
+        );
+        remaining.remove(&best);
+        let rel = &graph.relationships[best];
+        if bound.contains(&rel.from) && bound.contains(&rel.to) {
+            steps.push(PlanStep::Close { rel_index: best });
+        } else {
+            steps.push(PlanStep::Expand { rel_index: best });
+        }
+        // After a `Close` this is what makes a `Build` anchor driveable.
+        for slot in [rel.from, rel.to] {
+            let newly_bound = bound.insert(slot);
+            let newly_driveable = driveable.insert(slot);
+            if newly_bound || newly_driveable {
+                changed.extend_from_slice(&adjacency[&slot]);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -792,7 +824,7 @@ fn populate_value_anchor_selection(
 
     let mut steps = Vec::new();
     let mut selection = BTreeMap::new();
-    for (component, mut component_edges) in components {
+    for (component, component_edges) in components {
         let mut bound = BTreeSet::new();
         let mut driveable = BTreeSet::new();
         let carried_here: Vec<Slot> = component
@@ -939,31 +971,15 @@ fn populate_value_anchor_selection(
             }
         }
 
-        while !component_edges.is_empty() {
-            let mut ranked = Vec::with_capacity(component_edges.len());
-            for &rel_index in &component_edges {
-                let rel = &graph.relationships[rel_index];
-                // One end must be driveable: a `Build` anchor has no value until a hop from a
-                // driveable end closes on it.
-                if driveable.contains(&rel.from) || driveable.contains(&rel.to) {
-                    ranked.push((edge_rank(graph, rel_index, &bound, stats)?, rel_index));
-                }
-            }
-            let (_, best) = ranked.into_iter().min().expect(
-                "a value-anchored component always has an edge reachable from its selected seed",
-            );
-            component_edges.remove(&best);
-            let rel = &graph.relationships[best];
-            if bound.contains(&rel.from) && bound.contains(&rel.to) {
-                steps.push(PlanStep::Close { rel_index: best });
-            } else {
-                steps.push(PlanStep::Expand { rel_index: best });
-                bound.insert(rel.from);
-                bound.insert(rel.to);
-            }
-            driveable.insert(rel.from);
-            driveable.insert(rel.to);
-        }
+        walk_edges(
+            graph,
+            &adjacency,
+            component_edges,
+            &mut bound,
+            &mut driveable,
+            &mut steps,
+            stats,
+        )?;
     }
     graph.order = steps;
     graph.selection = SelectionState::Ran(selection);
@@ -1902,6 +1918,69 @@ mod index_seek_candidate_tests {
             prop_filters,
             pushed_where: Vec::new(),
             span: Span::new(0, 0),
+        }
+    }
+
+    /// Counts the degree estimates the walk asks for: one each time it ranks an edge to expand.
+    #[derive(Default)]
+    struct CountingStats {
+        ranked: std::cell::Cell<usize>,
+    }
+
+    impl GraphStats for CountingStats {
+        fn node_count(&self) -> Result<u64, StorageError> {
+            Ok(1)
+        }
+        fn label_cardinality(&self, _label: LabelId) -> Result<u64, StorageError> {
+            Ok(1)
+        }
+        fn reltype_count(&self, _ty: grax_core::RelTypeId) -> Result<u64, StorageError> {
+            Ok(1)
+        }
+        fn avg_degree(&self, _ty: Option<grax_core::RelTypeId>) -> Result<f64, StorageError> {
+            self.ranked.set(self.ranked.get() + 1);
+            Ok(1.0)
+        }
+        fn max_degree_upper_bound(&self) -> Result<u64, StorageError> {
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn ordering_ranks_each_edge_once_when_every_edge_is_eligible_at_the_start() {
+        for edges in [1, 50, 200] {
+            // A star: every edge leaves the seed, so all of them wait to be scheduled at once.
+            let mut star = graph(
+                (0..=edges)
+                    .map(|slot| scan(Slot(slot), &[], Vec::new()))
+                    .collect(),
+            );
+            star.relationships = (1..=edges)
+                .map(|to| crate::logical::LogicalRelationship {
+                    slot: None,
+                    rel_type: BoundRelType::Any,
+                    direction: crate::pattern::Direction::Outgoing,
+                    var_length: None,
+                    prop_filters: Vec::new(),
+                    pushed_where: Vec::new(),
+                    from: Slot(0),
+                    to: Slot(to),
+                    span: Span::new(0, 0),
+                })
+                .collect();
+            let stats = CountingStats::default();
+            compute_order(
+                &mut star,
+                &BTreeSet::new(),
+                false,
+                &stats,
+                &FakeCatalog::new(),
+                &FakeIndex::new(),
+            )
+            .unwrap();
+            assert_eq!(star.order.len(), edges + 1);
+            // Once, when the walk starts: nothing changes an edge's rank before it is scheduled.
+            assert_eq!(stats.ranked.get(), edges);
         }
     }
 

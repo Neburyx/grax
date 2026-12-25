@@ -41,6 +41,9 @@ pub use conformance::{
 pub use db::index_summary::{
     CleanupBacklog, GenerationCounts, IndexSummary, IndexSummaryUnavailable, JobCounts,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use db::SegmentGateForTest;
 pub use db::{
     Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,
     RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,

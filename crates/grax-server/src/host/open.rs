@@ -59,7 +59,7 @@ impl Holder {
 /// Open the database at the validated path, or create it where there is none, and build the facade
 /// into `holder`. Says which of the two happened. A failure or a panic leaves in `holder` whatever
 /// there is by then to close.
-#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+#[cfg_attr(not(any(test, feature = "host-selectors")), allow(unused_variables))] // the probes are a test's
 pub(super) fn acquire(
     plan: &ValidatedBootstrapPlan,
     holder: &mut Holder,
@@ -96,14 +96,14 @@ pub(super) fn acquire(
 
 /// Open the database that is there, keeping the report of the open in `holder`. `target` is what
 /// its shape said before the open.
-#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+#[cfg_attr(not(any(test, feature = "host-selectors")), allow(unused_variables))] // the probes are a test's
 fn open_existing(
     path: &Path,
     target: &DetectedIdentity,
     holder: &mut Holder,
     probes: &Probes,
 ) -> Result<Storage, Failure> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     if let Some(plan) = &probes.fault_plan {
         return Storage::open_with_fault_plan_for_test(path, plan.clone())
             .map_err(|error| refused_storage(&error));
@@ -122,9 +122,9 @@ fn open_existing(
 }
 
 /// Create the database. A create that loses a race keeps its own refusal, and nothing is removed.
-#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+#[cfg_attr(not(any(test, feature = "host-selectors")), allow(unused_variables))] // the probes are a test's
 fn create_new(path: &Path, probes: &Probes) -> Result<Storage, Failure> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     if let Some(plan) = &probes.fault_plan {
         return Storage::create_with_fault_plan_for_test(path, plan.clone())
             .map_err(|error| refused_storage(&error));

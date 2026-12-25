@@ -2,8 +2,10 @@
 import { writable } from '@grax/language';
 import {
   type FormEvent,
+  type KeyboardEvent,
   type ReactNode,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -33,6 +35,7 @@ import {
 } from '../state/index-jobs.ts';
 import * as schema from '../state/schema.ts';
 import { DbText } from './db-text.tsx';
+import { Icon } from './icon.tsx';
 import { EndMark } from './mark.tsx';
 
 /** How long after one read of the running jobs the next is made. */
@@ -41,9 +44,9 @@ const NAME_LIMIT = 200;
 const ERROR_LIMIT = 2_000;
 
 type Field = 'label' | 'property';
-const FIELDS: readonly { field: Field; title: string; names: 'labels' | 'propertyKeys' }[] = [
-  { field: 'label', title: 'Label', names: 'labels' },
-  { field: 'property', title: 'Property', names: 'propertyKeys' },
+const FIELDS: readonly { field: Field; title: string }[] = [
+  { field: 'label', title: 'Label' },
+  { field: 'property', title: 'Property' },
 ];
 
 /** Why the server cannot take this as a name, if it cannot. */
@@ -189,9 +192,230 @@ function JobRow({ job, stale }: { job: Job; stale: boolean }) {
   );
 }
 
+/** The most names that the list shows at once. */
+const SHOWN_NAMES = 100;
+
+/** The names that begin with what is typed, then those that only hold it; capitals aside. */
+function narrowed(all: readonly string[], typed: string): readonly string[] {
+  if (typed === '') return all;
+  const sought = typed.toLowerCase();
+  const first: string[] = [];
+  const inside: string[] = [];
+  for (const name of all) {
+    const at = name.toLowerCase().indexOf(sought);
+    if (at === 0) first.push(name);
+    else if (at > 0) inside.push(name);
+  }
+  return first.concat(inside);
+}
+
+/** Puts the list under its field, or over it where there is more room there, within the window. */
+function place(field: HTMLElement, list: HTMLElement): void {
+  const at = field.getBoundingClientRect();
+  const width = Math.min(at.width, window.innerWidth - 8);
+  const below = window.innerHeight - at.bottom - 6;
+  const above = at.top - 6;
+  const under = below >= Math.min(200, above);
+  list.style.width = `${width}px`;
+  list.style.left = `${Math.max(4, Math.min(at.left, window.innerWidth - width - 4))}px`;
+  list.style.maxHeight = `${Math.max(64, Math.min(280, under ? below : above))}px`;
+  list.style.top = `${under ? at.bottom + 2 : at.top - 2 - list.getBoundingClientRect().height}px`;
+}
+
+interface ComboProps {
+  field: Field;
+  title: string;
+  value: string;
+  wrong: boolean;
+  onValue: (value: string) => void;
+  input: (element: HTMLInputElement | null) => void;
+}
+
+/** A field that takes any text, with the schema's names to choose from. */
+function Combo({ field, title, value, wrong, onValue, input }: ComboProps) {
+  const read = useSyncExternalStore(schema.subscribe, schema.get, schema.get);
+  const [open, setOpen] = useState(false);
+  /** Whether what is in the field has been typed since the list opened: only that narrows it. */
+  const [typed, setTyped] = useState(false);
+  const [active, setActive] = useState(-1);
+  const box = useRef<HTMLInputElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  const options = useRef<HTMLDivElement>(null);
+
+  const kind = field === 'label' ? 'labels' : 'propertyKeys';
+  const what = field === 'label' ? 'label' : 'property';
+  const plural = field === 'label' ? 'labels' : 'properties';
+  // Only what a statement can write can be indexed.
+  const all = read.state === 'read' ? read[kind].filter(writable) : [];
+  const matching = narrowed(all, typed ? value.trim() : '');
+  const shown = matching.slice(0, SHOWN_NAMES);
+  const id = `index-${field}`;
+
+  let line: string | undefined;
+  if (read.state === 'unread') line = 'The schema has not been read yet.';
+  else if (read.state === 'failed') line = 'The schema could not be read. Type the name.';
+  else if (all.length === 0) line = `The database has no ${plural} yet. Type the name.`;
+  else if (shown.length === 0) line = `No ${what} matches. The name is taken as typed.`;
+  else if (matching.length > shown.length) {
+    line = `And ${(matching.length - shown.length).toLocaleString('en-US')} more. Type to narrow the list.`;
+  }
+
+  function show(at = shown.indexOf(value)) {
+    if (read.state === 'failed') void schema.reload();
+    setTyped(false);
+    setActive(at);
+    setOpen(true);
+  }
+
+  function choose(name: string) {
+    onValue(name);
+    setOpen(false);
+    box.current?.focus();
+  }
+
+  // At every drawing: what it holds, and so its height, may have changed.
+  useLayoutEffect(() => {
+    if (open && box.current && pop.current) place(box.current, pop.current);
+  });
+  useEffect(() => {
+    if (!open) return;
+    const move = () => {
+      if (box.current && pop.current) place(box.current, pop.current);
+    };
+    window.addEventListener('scroll', move, true);
+    window.addEventListener('resize', move);
+    return () => {
+      window.removeEventListener('scroll', move, true);
+      window.removeEventListener('resize', move);
+    };
+  }, [open]);
+  // The active one in sight, by the list's own scroll: the page's stays.
+  useLayoutEffect(() => {
+    const list = options.current;
+    const option = list?.children[active] as HTMLElement | undefined;
+    if (!open || !list || !option) return;
+    const at = option.getBoundingClientRect();
+    const within = list.getBoundingClientRect();
+    if (at.top < within.top) list.scrollTop -= within.top - at.top;
+    else if (at.bottom > within.bottom) list.scrollTop += at.bottom - within.bottom;
+  }, [open, active]);
+
+  function key(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const down = event.key === 'ArrowDown';
+      if (!open) {
+        const at = all.slice(0, SHOWN_NAMES).indexOf(value);
+        show(at >= 0 ? at : down ? 0 : Math.min(all.length, SHOWN_NAMES) - 1);
+      } else if (shown.length > 0) {
+        const next = active < 0 ? (down ? 0 : -1) : active + (down ? 1 : -1);
+        setActive((next + shown.length) % shown.length);
+      }
+    } else if (event.key === 'Enter' && open) {
+      // Never sends while the list is open: a part of a name would be taken for the name.
+      event.preventDefault();
+      if (event.repeat) return;
+      const name = shown[active];
+      if (name === undefined) setOpen(false);
+      else choose(name);
+    } else if (event.key === 'Escape' && open) {
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+    } else if (event.key === 'Tab') {
+      setOpen(false);
+    }
+  }
+
+  return (
+    <div className="admin-field">
+      <label htmlFor={id}>{title}</label>
+      <div className="combo">
+        <input
+          id={id}
+          ref={(element) => {
+            box.current = element;
+            input(element);
+          }}
+          className="mono"
+          role="combobox"
+          aria-expanded={open}
+          aria-controls={open ? `${id}-list` : undefined}
+          aria-autocomplete="list"
+          aria-activedescendant={
+            open && shown[active] !== undefined ? `${id}-${active}` : undefined
+          }
+          value={value}
+          autoComplete="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          aria-invalid={wrong}
+          aria-describedby={wrong ? 'index-wrong' : undefined}
+          onChange={(event) => {
+            onValue(event.target.value);
+            setTyped(true);
+            setActive(-1);
+            setOpen(true);
+          }}
+          onClick={() => {
+            if (!open) show();
+          }}
+          onKeyDown={key}
+          onBlur={() => setOpen(false)}
+        />
+        <button
+          type="button"
+          className="combo-arrow"
+          tabIndex={-1}
+          aria-label={`Show ${plural}`}
+          aria-expanded={open}
+          // The focus stays in the field.
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={({ detail }) => {
+            if (detail > 1) return;
+            box.current?.focus();
+            if (open) setOpen(false);
+            else show();
+          }}
+        >
+          <Icon name="down" />
+        </button>
+        {open && (
+          // A press in it, on its scroll bar too, leaves the focus in the field.
+          // biome-ignore lint/a11y/noStaticElementInteractions: it only keeps the focus where it is.
+          <div className="combo-pop" ref={pop} onMouseDown={(event) => event.preventDefault()}>
+            <div
+              className="combo-options"
+              id={`${id}-list`}
+              role="listbox"
+              aria-label={title}
+              ref={options}
+            >
+              {shown.map((name, at) => (
+                // biome-ignore lint/a11y/useKeyWithClickEvents: the keys are the field's.
+                <div
+                  key={name}
+                  id={`${id}-${at}`}
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={at === active}
+                  onClick={() => choose(name)}
+                >
+                  <DbText text={name} limit={NAME_LIMIT} />
+                </div>
+              ))}
+            </div>
+            {line && <p role="status">{line}</p>}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function IndexCreate() {
   const { jobs, sending, note, draft, said } = useSyncExternalStore(subscribe, get, get);
-  const names = useSyncExternalStore(schema.subscribe, schema.names, schema.names);
   const readOnly = useSyncExternalStore(subscribeConsole, isReadOnly, isReadOnly);
   const stale = useSyncExternalStore(subscribeConsole, isStale, isStale);
   const [wrong, setWrong] = useState<{ field: Field; text: string }>();
@@ -253,33 +477,21 @@ export function IndexCreate() {
             if (event.repeat && event.key === 'Enter') event.preventDefault();
           }}
         >
-          {FIELDS.map(({ field, title, names: kind }) => (
-            <div className="admin-field" key={field}>
-              <label htmlFor={`index-${field}`}>{title}</label>
-              <input
-                id={`index-${field}`}
-                ref={(element) => {
-                  inputs.current[field] = element;
-                }}
-                className="mono"
-                list={`index-${field}-names`}
-                value={draft[field]}
-                autoComplete="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                aria-invalid={wrong?.field === field}
-                aria-describedby={wrong?.field === field ? 'index-wrong' : undefined}
-                onChange={(event) => {
-                  write({ ...get().draft, [field]: event.target.value });
-                  setWrong(undefined);
-                }}
-              />
-              <datalist id={`index-${field}-names`}>
-                {names[kind].filter(writable).map((name) => (
-                  <option key={name} value={name} />
-                ))}
-              </datalist>
-            </div>
+          {FIELDS.map(({ field, title }) => (
+            <Combo
+              key={field}
+              field={field}
+              title={title}
+              value={draft[field]}
+              wrong={wrong?.field === field}
+              onValue={(value) => {
+                write({ ...get().draft, [field]: value });
+                setWrong(undefined);
+              }}
+              input={(element) => {
+                inputs.current[field] = element;
+              }}
+            />
           ))}
           <button
             type="submit"

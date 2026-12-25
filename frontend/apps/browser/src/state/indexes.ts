@@ -4,7 +4,7 @@
  */
 import { dropIndex, type IndexChange, listIndexes } from '@grax/client';
 import type { IndexDescriptor } from '@grax/wire';
-import { isReadOnly, isStale, outdate } from './admin.ts';
+import { clock, isReadOnly, isStale, outdate } from './admin.ts';
 import { handOver, onListChanged } from './index-link.ts';
 
 /** `read` numbers the reads in the order they were asked for. */
@@ -123,4 +123,5 @@ export async function drop({ label, property }: Target): Promise<void> {
   await read();
 }
 
-onListChanged(() => void read());
+// Through the clock, as Refresh is, so that "Read at" says when what is shown was read.
+onListChanged(() => clock.refresh());

@@ -81,3 +81,84 @@
     gap: 4px;
   }
 }
+
+/* A name with the list of the schema's names: typed freely or chosen. */
+.combo {
+  position: relative;
+}
+
+.admin .combo input {
+  padding-right: 32px;
+}
+
+.admin .combo button.combo-arrow {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 0 5px 5px 0;
+  background: none;
+  color: var(--text-2);
+}
+
+.admin .combo button.combo-arrow:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* Placed by script, so that no box of the page cuts it. */
+.combo-pop {
+  position: fixed;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.combo-options {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.combo-options:not(:empty) {
+  padding: 4px 0;
+}
+
+.combo-options [role="option"] {
+  overflow: hidden;
+  padding: 5px 10px;
+  font: 12px / 18px var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.combo-options [role="option"]:hover {
+  background: var(--hover);
+}
+
+.combo-options [role="option"][aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.admin .combo-pop [role="status"] {
+  margin: 0;
+  padding: 7px 10px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.admin .combo-options:not(:empty) + [role="status"] {
+  border-top: 1px solid var(--line);
+}

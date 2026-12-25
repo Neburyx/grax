@@ -5098,12 +5098,9 @@ mod phase5_statement {
 
         // ================================================================================================
         // D11. `DROP INDEX` for an already-interned (label, prop) with no index definition: the exact
-        // `IndexNotFound` mapping through the *other* production path -- `resolve_names_for_drop`
-        // short-circuits on `(BoundLabel::Known, BoundPropKey::Known)` (`grax-query/src/ddl.rs`) with no
-        // provisional `WriteTxn`/rollback, so the failure comes straight out of
-        // `Database::drop_index`'s own auto-commit `WriteTxn` instead. Materially distinct from D10 (whose
-        // never-seen names force the provisional-intern-then-rollback branch) -- both legs are required,
-        // neither replaces the other.
+        // `IndexNotFound` mapping when both names are already stored, so `Database::drop_index_named`
+        // interns nothing. Materially distinct from D10, whose never-seen names are interned
+        // provisionally and rolled back -- both legs are required, neither replaces the other.
         // ================================================================================================
         {
             let authority = TemporaryCleanupAuthority::new(

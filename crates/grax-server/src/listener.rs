@@ -463,6 +463,47 @@ pub async fn serve_http(
     build_http_graceful(listener, service, &cfg).await
 }
 
+#[cfg(feature = "host-selectors")]
+use crate::host::seam_texts;
+
+/// A failure a test of the built server asks of the HTTP listener.
+#[cfg(feature = "host-selectors")]
+#[derive(Clone, Copy)]
+pub(crate) enum ListenerFault {
+    /// Its task panics while the server serves.
+    Panic,
+    /// It serves, and when it has been stopped its task ends in an error.
+    FailAtJoin,
+}
+
+#[cfg(feature = "host-selectors")]
+thread_local! {
+    static FAULT: std::cell::Cell<Option<ListenerFault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Have the next HTTP listener this thread binds fail so.
+#[cfg(feature = "host-selectors")]
+pub(crate) fn arm_fault(fault: ListenerFault) {
+    FAULT.set(Some(fault));
+}
+
+#[cfg(feature = "host-selectors")]
+async fn with_fault(
+    fault: Option<ListenerFault>,
+    serving: impl std::future::Future<Output = Result<(), ListenerError>>,
+) -> Result<(), ListenerError> {
+    if matches!(fault, Some(ListenerFault::Panic)) {
+        panic!("{}", seam_texts::LISTENER_PANIC);
+    }
+    serving.await?;
+    match fault {
+        Some(_) => Err(ListenerError::Io(std::io::Error::other(
+            seam_texts::LISTENER_JOIN_FAILURE,
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Bind (via [`bind_listener`], synchronously with respect to this async caller — this does not
 /// return until the bind has succeeded) and spawn the same graceful serve composition [`serve_http`]
 /// uses, returning immediately with a separate [`HttpListenerJoin`] (Phase 5 Slice 20.2-S3j). Uses
@@ -487,6 +528,8 @@ pub(crate) async fn spawn_http_listener(
 ) -> Result<HttpListenerJoin, ListenerError> {
     let (listener, addr) = bind_listener(&cfg).await?;
     let graceful = build_http_graceful(listener, service, &cfg); // subscribe + router build run HERE, synchronously
+    #[cfg(feature = "host-selectors")]
+    let graceful = with_fault(FAULT.take(), graceful);
     #[cfg(test)]
     let graceful = async move {
         assert!(

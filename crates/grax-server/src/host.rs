@@ -4,6 +4,8 @@
 mod args;
 #[cfg(test)]
 mod failure_matrix_tests;
+#[cfg(feature = "host-selectors")]
+mod holds;
 mod logging;
 mod open;
 #[cfg(test)]
@@ -18,6 +20,8 @@ mod report;
 #[cfg(test)]
 mod report_tests;
 mod running;
+#[cfg(feature = "host-selectors")]
+pub(crate) mod seam_texts;
 #[cfg(test)]
 mod selector_tests;
 #[cfg(feature = "host-selectors")]
@@ -112,7 +116,7 @@ type Serving = Box<
 #[derive(Default)]
 struct Probes {
     /// Is attached to the store by the create or the open.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     fault_plan: Option<grax_storage::FaultPlan>,
     /// Runs with the storage handle held, before the facade is built over it.
     #[cfg(any(test, feature = "host-selectors"))]

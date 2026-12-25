@@ -202,6 +202,9 @@ Consequences stated as rules (each follows from the table):
 - **Property access** `expr.key`; chains nest to the left: `a.b.c` is `(a.b).c`. The key is an identifier.
   [oC; keyword keys: Grax decision (§9.5)]
 - **Label test** `expr:L1:L2...` a single node holding the base expression and the list of labels. [oC]
+  On a node it is true when the node has every listed label. On a relationship it is true when its type is
+  each listed name. On `NULL` it is `NULL`. On any other value it is a type error, at binding where the
+  value's kind is known. A name never used is carried by nothing.
 - **List literal** `[e1, e2, ...]`, possibly empty; a trailing comma is an error. [oC]
 - **Function call** `name(args)`; any identifier is a syntactically valid name and the argument list may be
   empty; names are not resolved at parse time. A single argument `*` is accepted for **any** function name (only `count(*)` is meaningful; the name is checked later); `*` may not be mixed with other arguments and may not appear elsewhere in an expression. [Grax decision (§9.10)]
@@ -302,7 +305,7 @@ for that same relationship. Naming it twice in one clause is an error, as is nam
 variable again.
 
 A later clause's pattern must also be connected to the others by a node variable, or be the one
-pattern of its part that a value from `UNWIND` or `WITH` anchors (a literal does not count): a shared
+pattern of the statement that a value from `UNWIND` or `WITH` anchors (a literal does not count): a shared
 relationship variable alone does not connect it.
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` (`{key: r.s}`, or the same

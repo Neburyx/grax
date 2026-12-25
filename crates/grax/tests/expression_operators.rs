@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use grax::{params, Database, ResultCell, Value};
+use grax_core::ErrorCode;
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 fn with_db(test: impl FnOnce(&Database)) {
@@ -312,5 +313,149 @@ fn filters_on_stored_nodes_keep_exactly_the_rows_that_are_true() {
             });
         expected.sort();
         assert_eq!(answers, expected);
+    });
+}
+
+/// The rows of `statement`, or the code of the error it fails with.
+fn outcome(db: &Database, statement: &str) -> Result<Vec<Vec<ResultCell>>, ErrorCode> {
+    match db.session().run(statement, params! {}) {
+        Ok(result) => Ok(result.rows),
+        Err(error) => Err(error.code()),
+    }
+}
+
+fn values(db: &Database, statement: &str) -> Vec<Value> {
+    outcome(db, statement)
+        .unwrap_or_else(|code| panic!("{statement}: {code:?}"))
+        .into_iter()
+        .map(|row| match row.into_iter().next() {
+            Some(ResultCell::Value(value)) => value,
+            other => panic!("{statement}: {other:?}"),
+        })
+        .collect()
+}
+
+fn assert_values(db: &Database, statement: &str, expected: &[Value]) {
+    let actual = values(db, statement);
+    assert_eq!(
+        format!("{actual:?}"),
+        format!("{expected:?}"),
+        "{statement}"
+    );
+}
+
+/// One `KNOWS` and one `LIKES` relationship.
+fn seed_relationships(db: &Database) {
+    db.session()
+        .run(
+            "CREATE (:P)-[:KNOWS]->(:P), (:P)-[:LIKES]->(:P)",
+            params! {},
+        )
+        .expect("seed");
+}
+
+#[test]
+fn a_label_test_on_a_relationship_asks_for_its_type() {
+    // The expression, its value on `KNOWS` and its value on `LIKES`.
+    let table: &[(&str, Value, Value)] = &[
+        ("r:KNOWS", TRUE, FALSE),
+        ("NOT r:KNOWS", FALSE, TRUE),
+        ("r:knows", FALSE, FALSE),
+        ("r:Missing", FALSE, FALSE),
+        ("NOT r:Missing", TRUE, TRUE),
+        ("r:KNOWS:KNOWS", TRUE, FALSE),
+        ("r:KNOWS:LIKES", FALSE, FALSE),
+    ];
+    with_db(|db| {
+        seed_relationships(db);
+        for (expression, knows, likes) in table {
+            for (ty, expected) in [("KNOWS", knows), ("LIKES", likes)] {
+                let returned = format!("MATCH ()-[r:{ty}]->() RETURN {expression}");
+                assert_values(db, &returned, std::slice::from_ref(expected));
+                let kept = format!("MATCH ()-[r:{ty}]->() WHERE {expression} RETURN 1");
+                let rows = usize::from(matches!(expected, Value::Bool(true)));
+                assert_eq!(values(db, &kept).len(), rows, "{kept}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_label_test_on_a_value_that_is_no_entity_fails_when_it_is_run() {
+    with_db(|db| {
+        for expression in ["$map:A", "$int:A", "coalesce(1):A"] {
+            let error = db
+                .session()
+                .run(
+                    &format!("RETURN {expression}"),
+                    params! { "map" => Value::Map(Default::default()), "int" => int(1) },
+                )
+                .expect_err(expression);
+            assert_eq!(error.code(), ErrorCode::TypeError, "{expression}");
+        }
+    });
+}
+
+/// Written against types that no statement before these had stored.
+#[test]
+fn a_label_test_sees_a_type_first_created_by_the_same_statement() {
+    with_db(|db| {
+        assert_values(db, "CREATE ()-[s:FIRST]->() RETURN s:FIRST", &[TRUE]);
+        assert_values(
+            db,
+            "CREATE ()-[s:SECOND]->() WITH s WHERE s:SECOND RETURN 1",
+            &[int(1)],
+        );
+        assert_values(
+            db,
+            "CREATE (a)-[s:THIRD]->() SET a.found = s:THIRD RETURN a.found",
+            &[TRUE],
+        );
+    });
+}
+
+#[test]
+fn a_writing_statement_filters_and_stores_by_relationship_type() {
+    with_db(|db| {
+        seed_relationships(db);
+        outcome(db, "MATCH (a)-[r]->() SET a.knows = r:KNOWS").expect("set");
+        assert_values(
+            db,
+            "MATCH (a)-[r]->() WHERE a.knows RETURN type(r)",
+            &[Value::Str("KNOWS".to_owned())],
+        );
+        assert!(matches!(
+            outcome(db, "MATCH (a)-[r]->() SET a.bad = coalesce(1):KNOWS"),
+            Err(ErrorCode::TypeError)
+        ));
+        assert!(values(db, "MATCH (a) WHERE a.bad IS NOT NULL RETURN 1").is_empty());
+        outcome(db, "MATCH ()-[r]->() WHERE r:KNOWS DELETE r").expect("delete");
+        assert_values(
+            db,
+            "MATCH ()-[r]->() RETURN type(r)",
+            &[Value::Str("LIKES".to_owned())],
+        );
+    });
+}
+
+#[test]
+fn a_label_test_on_a_deleted_relationship_answers_as_on_a_deleted_node() {
+    with_db(|db| {
+        for tail in ["RETURN v:NAME", "WITH v RETURN v:NAME", "RETURN v:Missing"] {
+            seed_relationships(db);
+            let node = format!("MATCH (v:P) DETACH DELETE v {}", tail.replace("NAME", "P"));
+            let relationship = format!(
+                "MATCH ()-[v:KNOWS]->() DELETE v {}",
+                tail.replace("NAME", "KNOWS")
+            );
+            let on_node = outcome(db, &node);
+            seed_relationships(db);
+            let on_relationship = outcome(db, &relationship);
+            assert_eq!(
+                format!("{on_relationship:?}"),
+                format!("{on_node:?}"),
+                "{relationship} against {node}"
+            );
+        }
     });
 }

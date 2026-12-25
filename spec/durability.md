@@ -38,13 +38,13 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
   Grax calls this `Immediate` durability.
 - **Failed commit** → a transaction is committed as one engine write batch. A failure ahead of the
   engine's commit leaves **no partial state**, the database stays consistent, and the failure is
-  returned as it is: for instance `StorageError::NoSpace` when the device has no space left. What is
+  returned as it is: for instance the `StorageError::NoSpace` of the simulated case below. What is
   demonstrated is that case: a simulated no-space condition, injected after the commit's writes are
   pending and before the engine commit (test: `disk_full_mid_commit_leaves_consistent_db`). An error
   from the engine's commit itself does not prove that nothing was written, so it does not say whether
   the transaction is durable. `WriteTxn::commit` and its variants, and what commits through them,
   then return `StorageError::CommitUnknown`; its `cause` is the failure the commit reported, such as
-  `Io`, `NoSpace`, `BackgroundFailure`, `WriteStopped` or `Corrupt`, and its code is
+  `Io`, `NoSpace`, `WriteStopped` or `Corrupt`, and its code is
   `OutcomeUnknown`. The exception is a conflict the engine reports from validating the commit, which
   writes nothing and is `StorageError::Busy`. The two public maintenance calls report an uncertain
   outcome in `StorageError::PartialCompletion` instead (§5). A real failure after the engine applied

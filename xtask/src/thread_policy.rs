@@ -531,6 +531,7 @@ mod tests {
                 "grax-readiness",
                 "grax-readiness-probe",
                 "grax-signals",
+                "grax-test-holds",
                 "grax-watchdog",
             ]
         );
@@ -601,6 +602,7 @@ mod tests {
                 "grax-readiness-probe",
                 "grax-signals",
                 "grax-stream-producer",
+                "grax-test-holds",
                 "grax-watchdog",
                 "grax-writer",
             ]

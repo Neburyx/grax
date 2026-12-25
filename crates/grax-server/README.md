@@ -44,6 +44,9 @@ The command line overrides the environment, which overrides the file.
 | `query.default_deadline_ms` | 30000 |
 | `query.max_deadline_ms` | 300000 |
 
+A maximum set below 30000 lowers the default deadline with it, unless the default is set as well; a
+default set above the maximum is refused.
+
 `server.listen` and `server.grpc_listen` must be loopback addresses; the binary refuses any other.
 
 The limits of a shutdown, in milliseconds, each from 1 to 3600000:
@@ -250,13 +253,13 @@ fingerprint):
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `max_read_concurrency` | `usize` | `8` | The semaphore bound on concurrent `spawn_blocking` read executions. Must not exceed the database's `max_open_read_txns`. |
-| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued plus actively executing — enforced by the bounded FIFO admission gate. |
-| `min_per_query_budget` | `usize` | `16 MiB` | The per-query memory budget, in bytes. |
+| `max_read_concurrency` | `usize` | `8` | The semaphore bound on concurrent `spawn_blocking` read executions. Must not exceed the database's `max_open_read_txns`. This many query budgets must fit the memory ceiling together with the store cache, the fixed floors and one write (`max_write_bytes`), or the start is refused. |
+| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued plus actively executing — enforced by the bounded FIFO admission gate. A read past it is refused as busy; one within it waits for an execution slot. A waiting read reserves only its batch-channel slots, no query budget. Its parameters stay in memory and are not counted against the ceiling, for up to this many reads. |
+| `min_per_query_budget` | `usize` | `16 MiB` | Memory reserved for each read while it holds an execution slot; if it does not fit then, the read is refused (resource limit). It is a reservation only: the memory a query's operators ask for is taken from the ceiling besides it, so the start check does not guarantee a write its room while reads run. |
 | `max_write_queue_depth` | `usize` | `256` | The bound on queued writes on the single writer lane. |
 | `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
-| `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. |
-| `slow_client_timeout` | `Duration` | `30s` | The timeout that reclaims a read slot from a slow/stalled client. |
+| `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. Must not be zero. |
+| `slow_client_timeout` | `Duration` | `30s` | The timeout that reclaims a read slot from a slow/stalled client. Must not be zero. |
 | `max_write_batch_size` | `usize` | `32` | The most queued plain writes committed as one; `1` turns this off. |
 | `max_retained_queries` | `usize` | `100,000` | The most finished queries remembered, so that a retry with the same handle is not run again. |
 | `default_query_deadline` | `Duration` | `30s` | The deadline of a query that asks for none. |
@@ -401,9 +404,12 @@ already past its commit point, so a committed write can never be falsely reporte
 
 ## Known limits of cancel and deadlines
 
-- A `PROFILE` statement or an index statement (`CREATE INDEX`, `DROP INDEX`) that has started is not
-  stopped by cancel or by its deadline. It keeps its read slot, or the single writer, until it ends:
-  a long `PROFILE` of a write holds up every other write, and a shutdown waits for it.
+- A `PROFILE` statement that has started is not stopped by cancel or by its deadline. It keeps its
+  read slot, or the single writer, until it ends: a long `PROFILE` of a write holds up every other
+  write, and a shutdown waits for it.
+- An index statement (`CREATE INDEX`, `DROP INDEX`) that the writer has taken up is not stopped by a
+  query cancel. Its deadline or a shutdown still refuses it until its commit begins, and nothing is
+  then stored.
 - A write waiting in the queue is not answered when its deadline passes. The answer comes when the
   writer reaches it, and the expired write is then not applied.
 - A statement is parsed on the one thread that also serves every request. While a very large one is
@@ -421,10 +427,13 @@ its own MVCC snapshot.
 Read admission has two independent bounds: `max_inflight_reads` caps **total** in-flight reads —
 queued **plus** actively executing, together — while `max_read_concurrency` caps only **actively
 executing** reads (the execution semaphore). `AdmissionGate::admit` runs, in order: acquire an
-inflight-permit (`NoPermits` → `AdmissionFull`) → reserve `min_per_query_budget` under
-`MemoryOwner::Query` → reserve the batch-channel-slot bytes under `MemoryOwner::OutputChannel`.
-Queue-full is checked before any memory is charged; any later failure rolls back every
-already-acquired piece via RAII. Streamed row batches flow over a per-query bounded channel
+inflight-permit (`NoPermits` → `AdmissionFull`) → reserve the batch-channel-slot bytes under
+`MemoryOwner::OutputChannel`. Queue-full is checked before any memory is charged; any later failure
+rolls back every already-acquired piece via RAII. `min_per_query_budget` is reserved under
+`MemoryOwner::Query` only when the read gets its execution permit, and is given back with it: a
+waiting read and a finished result that has not been read yet hold none. The one exception is an
+admin read (such as a schema listing), whose reservation stays with its result until the response is
+encoded. Streamed row batches flow over a per-query bounded channel
 (`batch_channel_capacity`).
 
 All memory bounds share one `MemoryGovernor` (defined in `grax-core`, one pointer-identical
@@ -439,12 +448,12 @@ independently-tracked budgets.
 | `reserved_bytes()` | Currently-reserved bytes across the shared governor. |
 | `active_reads()` | Reads currently holding an execution permit. |
 | `active_writes()` | Writes currently in flight (0 or 1 — the lane is serial by construction). |
-| `read_queue_depth()` | Reads admitted (holding an inflight slot + memory) but not yet holding an execution permit, including the FIFO front waiter. |
+| `read_queue_depth()` | Reads admitted (holding an inflight slot) but not yet holding an execution permit, including the FIFO front waiter. |
 
 A slow or disconnected client is reclaimed, never left holding a resource indefinitely, though
 reclamation timing differs by where in the lifecycle the read is: `slow_client_timeout` reclaims a
 stalled read's execution slot; a read cancelled **while still queued** (not yet holding an
-execution permit) releases its inflight permit and both memory reservations immediately, and the
+execution permit) releases its inflight permit and channel-slot reservation immediately, and the
 next FIFO waiter proceeds right away; a dropped handle on an **active** read cancels its token
 immediately, but the `spawn_blocking` producer is not force-abortable — it keeps its execution
 permit and snapshot until it observes the cancellation at its next checkpoint and unwinds, so that
@@ -638,10 +647,10 @@ compaction or backup is refused as cancelled and no index-building tick starts u
 
 `service.compact().await` compacts the database while the service goes on serving it. It runs one at
 a time, on a thread of its own, and goes on if the caller stops waiting. While it holds the write
-lane new reads are refused and writes wait. A shutdown cancels it and waits for it, without limit,
-before anything is closed; a step of the run already in the engine finishes first. Index building
-pauses for the whole run. A service started
-with `ExecutionService::start` refuses it.
+lane new reads are refused and writes wait, `CREATE INDEX` and `DROP INDEX` among them. A shutdown
+cancels it and waits for it, without limit, before anything is closed; a step of the run already in
+the engine finishes first. Index building pauses for the whole run. A service started with
+`ExecutionService::start` refuses it.
 
 While new reads are refused for a compaction, readiness answers `not ready` with `maintenance`. The
 wait for the write lane does not count, and a backup adds no reason. A hosted service's shutdown

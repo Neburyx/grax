@@ -38,6 +38,7 @@ fn unknown_or_missing_command_is_a_usage_error() {
         &["no-such-stage"],
         &["feature-policy", "extra"],
         &["wire-contract", "extra"],
+        &["production-binary", "extra"],
     ] {
         assert_eq!(xtask(args).status.code(), Some(2), "args {args:?}");
     }
@@ -65,6 +66,20 @@ fn a_failing_wire_contract_step_fails_the_stage() {
         .expect("run the xtask binary");
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("step `grax-wire clippy` failed"));
+}
+
+#[test]
+fn a_production_binary_that_does_not_build_fails_the_stage() {
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("production-binary")
+        .env("CARGO", "false")
+        .output()
+        .expect("run the xtask binary");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "production-binary: the server did not build\n"
+    );
 }
 
 #[test]

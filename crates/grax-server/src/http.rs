@@ -98,6 +98,8 @@ pub fn http_status_for(code: ErrorCode) -> StatusCode {
         | ErrorCode::DdlRequiresAutoCommit
         | ErrorCode::MissingEndpoint
         | ErrorCode::IndexEncodingError => StatusCode::BAD_REQUEST,
+        // 403 Forbidden.
+        ErrorCode::NotPermitted => StatusCode::FORBIDDEN,
         // 404 Not Found.
         ErrorCode::NodeNotFound
         | ErrorCode::EdgeNotFound

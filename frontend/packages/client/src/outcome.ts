@@ -61,6 +61,8 @@ const CODES: Record<ErrorCode, Row> = {
   // The store refused the write before the engine saw it. A resent copy of a statement whose
   // first answer was lost is refused for its handle while the server remembers it.
   STORAGE_UNAVAILABLE: FAILED, // crates/grax-storage/src/kv/latch.rs:74
+  // Refused for who sent it or how it was addressed, before anything of it runs.
+  NOT_PERMITTED: FAILED,
   // These can follow changes that the same statement has staged.
   EDGE_NOT_FOUND: ['failed', ROLLED_BACK.refused], // crates/grax-storage/src/db.rs:5781, :8106
   NODE_HAS_EDGES: ['failed', ROLLED_BACK.refused], // crates/grax-storage/src/db.rs:5842

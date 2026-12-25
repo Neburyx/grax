@@ -12,7 +12,7 @@ use grax_wire::{
     WireQueryHandle,
 };
 
-const CORE_CODES: [CoreCode; 40] = [
+const CORE_CODES: [CoreCode; 41] = [
     CoreCode::SyntaxError,
     CoreCode::UnsupportedStatement,
     CoreCode::UnsupportedVersion,
@@ -53,6 +53,7 @@ const CORE_CODES: [CoreCode; 40] = [
     CoreCode::ResponseBufferOverflow,
     CoreCode::SchedulerStopped,
     CoreCode::StorageUnavailable,
+    CoreCode::NotPermitted,
 ];
 
 /// `HANDLE` is `WireQueryHandle::from_bytes([0, 1, …, 15])`.
@@ -74,7 +75,7 @@ fn error_codes_round_trip_all_40() {
             "{core:?}"
         );
     }
-    assert_eq!(values, (1..=40).collect::<BTreeSet<i32>>());
+    assert_eq!(values, (1..=41).collect::<BTreeSet<i32>>());
 }
 
 #[test]
@@ -143,8 +144,8 @@ fn match_arms(name: &str) -> Vec<(String, bool)> {
 #[test]
 fn error_code_matches_are_wildcard_free() {
     for (name, scrutinee, arms) in [
-        ("wire_error_code_to_proto", "WireErrorCode", 40),
-        ("proto_error_code_to_wire", "ErrorCode", 41),
+        ("wire_error_code_to_proto", "WireErrorCode", 41),
+        ("proto_error_code_to_wire", "ErrorCode", 42),
         // W4 holistic N1: the other two scalar enum helpers in `src/proto.rs`.
         ("proto_execution_mode", "ExecutionMode", 4),
         ("proto_job_state_to_wire", "IndexJobState", 7),

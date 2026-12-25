@@ -91,7 +91,7 @@ async function ran(mode: Mode, answer: string) {
 
 // Everything expected is written out here and not read from the client's table.
 /** `failed` in both modes. */
-const FAILED = `storage_unavailable syntax_error unsupported_statement unsupported_version undefined_variable
+const FAILED = `not_permitted storage_unavailable syntax_error unsupported_statement unsupported_version undefined_variable
   unknown_function invalid_query unknown_parameter type_error ddl_requires_auto_commit
   request_too_large write_too_large arithmetic_overflow node_not_found edge_not_found
   missing_endpoint node_has_edges index_encoding_error index_already_exists index_not_found`;
@@ -161,7 +161,7 @@ it('has a case for every fixture of an end, and every code and reason of the wir
   const lower = (list: readonly string[]) => list.map((name) => name.toLowerCase()).sort();
   expect(ERRORS.map(([name]) => name).sort()).toEqual(lower(ERROR_CODES));
   expect(REASONS.map(([reason]) => reason).sort()).toEqual(lower(TERMINAL_REASONS));
-  expect([names(FAILED).length, names(UNKNOWN).length, ERRORS.length]).toEqual([20, 18, 40]);
+  expect([names(FAILED).length, names(UNKNOWN).length, ERRORS.length]).toEqual([21, 18, 41]);
 });
 
 it.each(ERRORS)('tells the error %s as %s when reading, %s when writing', async (name, ...want) => {

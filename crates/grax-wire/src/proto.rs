@@ -581,6 +581,7 @@ pub enum ErrorCode {
     ResponseBufferOverflow = 38,
     SchedulerStopped = 39,
     StorageUnavailable = 40,
+    NotPermitted = 41,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -630,6 +631,7 @@ pub fn wire_error_code_to_proto(code: WireErrorCode) -> ErrorCode {
         WireErrorCode::ResponseBufferOverflow => ErrorCode::ResponseBufferOverflow,
         WireErrorCode::SchedulerStopped => ErrorCode::SchedulerStopped,
         WireErrorCode::StorageUnavailable => ErrorCode::StorageUnavailable,
+        WireErrorCode::NotPermitted => ErrorCode::NotPermitted,
     }
 }
 
@@ -677,6 +679,7 @@ pub fn proto_error_code_to_wire(code: ErrorCode) -> Result<WireErrorCode, WireEr
         ErrorCode::ResponseBufferOverflow => WireErrorCode::ResponseBufferOverflow,
         ErrorCode::SchedulerStopped => WireErrorCode::SchedulerStopped,
         ErrorCode::StorageUnavailable => WireErrorCode::StorageUnavailable,
+        ErrorCode::NotPermitted => WireErrorCode::NotPermitted,
     })
 }
 

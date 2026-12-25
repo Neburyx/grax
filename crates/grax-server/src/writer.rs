@@ -1602,6 +1602,7 @@ impl WriterLane {
         let thread_active = Arc::clone(&active);
         let handle = std::thread::Builder::new()
             .name("grax-writer".to_owned())
+            .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
             .spawn(move || {
                 writer_loop(
                     db,

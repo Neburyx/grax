@@ -254,7 +254,7 @@ pub fn validate_provenance(value: &RunProvenance) -> Result<(), Vec<String>> {
 pub fn validate_runner_identity(value: &RunnerIdentity) -> Result<(), String> {
     if value.redb_version != REDB_VERSION
         || value.package != "rocksdb-spike-redb-baseline"
-        || value.repository_path != "/ins/hellp"
+        || value.repository_path != "/bench/grax"
         || !value.redb_features.is_empty()
         || runner_capture_sha256(value).ok().as_deref() != Some(value.capture_sha256.as_str())
         || !is_sha256(&value.binary_sha256)
@@ -281,7 +281,7 @@ pub fn validate_host(value: &HostQualification) -> Result<(), String> {
         || value.instance_type != INSTANCE_TYPE
         || value.dmi_uuid != DMI_UUID
         || value.machine_id_sha256 != MACHINE_ID_SHA256
-        || value.filesystem_mount != "/ins"
+        || value.filesystem_mount != "/bench"
         || value.filesystem_type != "ext4"
         || value.filesystem_uuid != FILESYSTEM_UUID
         || value.device_name != "nvme1n1"
@@ -362,13 +362,13 @@ pub fn validate_evidence_request(value: &BoundedRunRequest) -> Result<(), String
     let rest = components.by_ref().skip(2).collect::<Vec<_>>();
     let mut prefix = value.database_path.components();
     if prefix.next() != Some(Component::RootDir)
-        || prefix.next() != Some(Component::Normal("ins".as_ref()))
+        || prefix.next() != Some(Component::Normal("bench".as_ref()))
         || rest.is_empty()
         || !rest
             .iter()
             .all(|component| matches!(component, Component::Normal(_)))
     {
-        return Err("evidence database path must be an absolute normalized child of /ins".into());
+        return Err("evidence database path must be an absolute normalized child of /bench".into());
     }
     let parent = value
         .database_path

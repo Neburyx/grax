@@ -200,7 +200,9 @@ export function countsNote(drawn: Drawn): string | undefined {
   if (leftOutNodes === 0 && leftOutEdges === 0) return;
   const of = (shown: number, out: number, one: string) =>
     `${shown.toLocaleString('en-US')} of ${counted(shown + out, one)}`;
-  return `Drawn: ${of(nodes.length, leftOutNodes, 'node')} and ${of(edges.length, leftOutEdges, 'relationship')}. The Table view holds all of them.`;
+  const lines = edges.length + leftOutEdges;
+  const also = lines > 0 ? ` and ${of(edges.length, leftOutEdges, 'relationship')}` : '';
+  return `Drawn: ${of(nodes.length, leftOutNodes, 'node')}${also}. The Table view holds all of them.`;
 }
 
 /** Why some nodes are bare: only where there are such nodes. */
@@ -474,7 +476,9 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
       const at = nodes.findIndex((node) => picked?.kind === 'node' && node.id === picked.id);
       const step = event.shiftKey ? Math.max(at, 0) - 1 : at + 1;
       const node = nodes[(step + nodes.length) % nodes.length];
-      return node && pick({ kind: 'node', id: node.id });
+      if (!node) return;
+      pick({ kind: 'node', id: node.id });
+      return shown.current?.reveal();
     }
     const act = KEYS.get(event.key);
     if (!act || !shown.current) return;

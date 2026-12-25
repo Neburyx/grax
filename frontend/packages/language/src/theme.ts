@@ -38,7 +38,7 @@ export const theme = EditorView.theme({
   '.cm-specialChar': { color: 'var(--tok-mark)' },
   // The second selector is as specific as the library's own for the focused editor.
   '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground':
-    { background: 'color-mix(in srgb, var(--accent) 32%, transparent)' },
+    { background: 'color-mix(in srgb, var(--accent) 28%, transparent)' },
   // The completion list, as the page's menus. A class twice, to be over the list's own theme.
   '& .cm-tooltip.cm-tooltip.cm-tooltip-autocomplete': {
     padding: '4px',

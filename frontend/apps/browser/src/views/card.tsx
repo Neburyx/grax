@@ -24,6 +24,31 @@ function leave(card: HTMLElement) {
   ((next ?? document.querySelector('.run')) as HTMLElement | null)?.focus();
 }
 
+/** A run shorter than this is over before its Stop can be aimed at. */
+const SEEN_MS = 200;
+/** For this long after Stop has gone, the buttons that take its place take no press. */
+const SETTLE_MS = 600;
+
+/**
+ * Whether Stop has just given way to the buttons of an ended result: a press meant for it, by a
+ * pointer or a key, would else fold or close the result.
+ */
+function useSettling(running: boolean, tookMs = 0): boolean {
+  const [was, setWas] = useState(running);
+  const [settling, setSettling] = useState(false);
+  // Set while drawing, so that no button can be pressed before it is known.
+  if (was !== running) {
+    setWas(running);
+    if (!running && tookMs >= SEEN_MS) setSettling(true);
+  }
+  useEffect(() => {
+    if (!settling) return;
+    const timer = setTimeout(() => setSettling(false), SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [settling]);
+  return settling;
+}
+
 /** Gone with the run's end; the focus, if it had it, stays with the card. */
 function Stop({ id, stopping, onStop, card }: StopProps) {
   const button = useRef<HTMLButtonElement>(null);
@@ -142,6 +167,7 @@ export const Card = memo(function Card(props: Props) {
   const [column, setColumn] = useState(0);
   const card = useRef<HTMLElement>(null);
   const ended = end !== undefined;
+  const settling = useSettling(!ended, entry.tookMs);
   // A running result is not drawn: what it holds is still changing.
   const graph = useMemo(
     () => ended && table !== undefined && offersGraph(table, count ?? 0),
@@ -189,7 +215,14 @@ export const Card = memo(function Card(props: Props) {
   const empty = !box && !lines && said[0] === NONE;
   return (
     <article ref={card} className="card" tabIndex={-1} aria-label={`Result ${id}, ${mark}`}>
-      <header className="head">
+      <header
+        className="head"
+        // Said of the buttons in it too, which so are known to take no press.
+        aria-disabled={settling || undefined}
+        onClickCapture={(event) => {
+          if (settling) event.stopPropagation();
+        }}
+      >
         <DbStatement text={statement} limit={DRAWN} name={`Statement of result ${id}`} />
         {!end && <Stop id={id} stopping={stopping} onStop={onStop} card={card} />}
         {end && (

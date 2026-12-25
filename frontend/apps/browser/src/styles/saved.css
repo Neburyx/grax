@@ -85,7 +85,8 @@
   font-size: 12px;
 }
 
-dialog .clear-data-note {
+dialog .clear-data-note,
+dialog .clear-data-note + p {
   color: var(--text-2);
   font-size: 12px;
 }

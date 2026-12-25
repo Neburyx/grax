@@ -2,6 +2,7 @@
 import type { Plan } from '@grax/wire';
 import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { type Operator, planTree } from '../format/plan-tree.ts';
+import { pieces } from '../format/text.ts';
 import { DbText } from './db-text.tsx';
 import '../styles/plan.css';
 
@@ -92,6 +93,13 @@ const Figure = ({ name, value }: { name: string; value: string }) => (
   </span>
 );
 
+/** A step's name as part of a button's: what cannot be seen in it as its escape. */
+const spoken = (name: string) =>
+  pieces(name.slice(0, NAME))
+    .map((piece) => piece.text)
+    .join('')
+    .replaceAll('\n', '\\u000A');
+
 /** A step's arguments, two lines of them until the rest is asked for. */
 function Args({ children, step }: { children: ReactNode; step: string }) {
   const box = useRef<HTMLDivElement>(null);
@@ -152,7 +160,7 @@ function Steps({ steps, level }: { steps: Step[]; level: number }) {
                   <DbText text={name} limit={NAME} />
                 </b>{' '}
                 {args.length + moreArgs > 0 && (
-                  <Args step={name.slice(0, NAME)}>
+                  <Args step={spoken(name)}>
                     {args.map((arg, n) => (
                       // biome-ignore lint/suspicious/noArrayIndexKey: nor do a step's arguments.
                       <span className="arg" key={n}>

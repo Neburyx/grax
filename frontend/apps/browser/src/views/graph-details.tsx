@@ -1,7 +1,7 @@
 /** The panel beside a drawing: what it holds, or what one chosen node or relationship is. */
 import type { Cell } from '@grax/wire';
 import { useRef, useState } from 'react';
-import { bounded } from '../format/text.ts';
+import { bounded, pieces } from '../format/text.ts';
 import { cellShown, cellText } from '../format/value.ts';
 import { labelSlot } from '../state/label-colours.ts';
 import { DbText, DrawnJson, DrawnText } from './db-text.tsx';
@@ -83,6 +83,12 @@ function Overview({ labels, types, idOnly }: Pick<Props, 'labels' | 'types' | 'i
   );
 }
 
+/** A name as a control is called by it: cut, and what cannot be seen as its escape. */
+const said = (name: string) =>
+  pieces(bounded(name, NAME).shown)
+    .map((piece) => piece.text)
+    .join('');
+
 interface ValueProps {
   name: string;
   value: Cell;
@@ -106,7 +112,7 @@ function Value({ name, value, onWhole }: ValueProps) {
         <button
           type="button"
           className="graph-whole"
-          aria-label={`Show whole: ${bounded(name, NAME).shown}`}
+          aria-label={`Show whole: ${said(name)}`}
           onClick={(event) => onWhole(event.currentTarget)}
         >
           Show whole

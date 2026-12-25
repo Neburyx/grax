@@ -92,11 +92,13 @@ body {
   font-weight: 600;
 }
 
+/* It scrolls where the editor leaves the results too little height, as at a high zoom. */
 main {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow-y: auto;
 }
 
 .top {
@@ -114,7 +116,8 @@ main {
 }
 
 .feed {
-  flex: 1;
+  /* The least height of the results. */
+  flex: 1 0 16rem;
   min-height: 0;
   overflow: auto;
   padding: 14px;

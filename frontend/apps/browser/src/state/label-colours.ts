@@ -1,7 +1,9 @@
 /**
  * The colour of a label: one table for the page, read by the Schema drawer, the nodes, the legend
  * and the panel. A label gets the next colour the first time the page meets it, and keeps it while
- * the page lives, so a colour that is shown never changes.
+ * the page lives, so a colour that is shown never changes. The page meets the labels in the order the
+ * database lists them, unless a result is drawn before that list has come: then in the result's, and
+ * after a reload those may differ.
  */
 
 /** `--graph-n1` to `--graph-n6` in the order they are given: blue, gold, green, red, pink, purple. */

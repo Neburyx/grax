@@ -47,12 +47,16 @@ interface Column {
   /** All numbers, or nothing where there is none. */
   numeric: boolean;
   width?: number;
+  /** How many rows it was measured by, how often again, and how wide it was before. */
+  seen: number;
+  again: number;
+  least: number;
 }
 
 /** By the rows of a result, so that a column is looked at once, however often it is drawn. */
 const known = new WeakMap<Cell[][], Map<number, Column>>();
 
-function columnOf(rows: Cell[][], at: number): Column {
+function columnOf(rows: Cell[][], at: number, again = 0, least = 0): Column {
   let columns = known.get(rows);
   if (!columns) {
     columns = new Map();
@@ -63,11 +67,24 @@ function columnOf(rows: Cell[][], at: number): Column {
     const kinds = rows.slice(0, SAMPLE).map((row) => kindOf(row[at] ?? null));
     const numeric =
       kinds.some(isNumber) && kinds.every((kind) => kind === 'null' || isNumber(kind));
-    found = { numeric };
+    found = { numeric, seen: Math.min(rows.length, SAMPLE), again, least };
     // With no rows yet there is nothing to go by.
     if (rows.length > 0) columns.set(at, found);
   }
   return found;
+}
+
+/**
+ * Has a column that was measured by few rows measured again: once when twice as many have come, and
+ * once when all that it is measured by have. Whether it has.
+ */
+function outgrown(rows: Cell[][], at: number, count: number): boolean {
+  const column = known.get(rows)?.get(at);
+  if (!column || column.seen >= SAMPLE) return false;
+  if (count < SAMPLE && (column.again > 0 || count < 2 * column.seen)) return false;
+  known.get(rows)?.delete(at);
+  columnOf(rows, at, column.again + 1, column.width ?? column.least);
+  return true;
 }
 
 /** The width of a column, from its name and its first rows, as the styles draw them. */
@@ -89,7 +106,8 @@ function widthOf(pen: CanvasRenderingContext2D, table: Table, at: number, box: E
     const font = plain ? `${kind === 'boolean' ? 600 : 400} 13px ${ui}` : `12px ${mono}`;
     most = Math.max(most, wide(font, cellShown(row, at).shown));
   }
-  const width = Math.min(WIDE, Math.max(NARROW, Math.ceil(most) + PADDING));
+  // Never narrower than it was: what is being read does not move back.
+  const width = Math.max(column.least, Math.min(WIDE, Math.max(NARROW, Math.ceil(most) + PADDING)));
   if (table.rows.length > 0) column.width = width;
   return width;
 }
@@ -272,10 +290,21 @@ export function TableView({ id, table, count, from, onFrom, short }: Props) {
     return { text: over ? setOut(text) : text, quoted, kind };
   }, [open, rows]);
   const some = count > 0;
+  /** Rises each time that columns are measured again. */
+  const [measure, setMeasure] = useState(0);
+  // Not while the table is being read: scrolled, with the focus in it, or with details open.
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element || open || element.contains(document.activeElement)) return;
+    if (element.scrollTop > 0 || element.scrollLeft > 0) return;
+    let changed = false;
+    for (let n = start; n < end; n++) changed = outgrown(rows, n, count) || changed;
+    if (changed) setMeasure((times) => times + 1);
+  }, [rows, start, end, count, open]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: looked at again when rows first come.
   const numeric = useMemo(
     () => Array.from({ length: across }, (_, n) => columnOf(rows, start + n).numeric),
-    [rows, start, across, some],
+    [rows, start, across, some, measure],
   );
   /** Wide enough for the last row's number. */
   const number = Math.max(36, 21 + String(count).length * 8);
@@ -298,7 +327,7 @@ export function TableView({ id, table, count, from, onFrom, short }: Props) {
     if (cols[0]) cols[0].style.width = `${number}px`;
     grid.style.width = `max(100%, ${total}px)`;
     element.style.scrollPaddingLeft = `${number}px`;
-  }, [table, start, across, number, some]);
+  }, [table, start, across, number, some, measure]);
   // The chosen cell stays in sight when the box narrows for its details.
   useLayoutEffect(() => {
     if (!open) return;

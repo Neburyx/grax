@@ -54,7 +54,9 @@ relationship that was chosen by a press. Text from the database is only ever tex
 as their escapes, and long values are cut, with a way to the whole.
 
 A label has one colour in the whole page: the Schema list, the drawing and the panel read the same
-table, in the order the database lists the labels. Colours repeat when there are more than six.
+table. A label gets its colour when the page first meets it, as a rule in the order the database
+lists the labels; a result drawn before that list has arrived gives its own order, and then a reload
+may colour its labels differently. Colours repeat when there are more than six.
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 

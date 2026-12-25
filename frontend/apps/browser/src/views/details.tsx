@@ -11,6 +11,9 @@ const NAME = 1_000;
 const WORD =
   /(?<![\w.])(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|-?Infinity|NaN|true|false|null)(?![\w.:])/;
 
+/** A longer part is drawn plainly: an element for each number would be too many. */
+const COLOURED = 2_000;
+
 const escaped = (text: string) =>
   pieces(text).map((piece, at) =>
     piece.escaped ? (
@@ -40,6 +43,7 @@ export function Tokens({ whole }: { whole: Part[] }) {
             </span>
           );
         }
+        if (text.length > COLOURED) return escaped(text);
         // The split keeps what it splits at: every other piece is a number or a word.
         return text.split(WORD).map((piece, n) =>
           n % 2 === 0 ? (

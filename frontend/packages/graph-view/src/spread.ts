@@ -35,7 +35,8 @@ const TYPE_ROOM = 2 * RADIUS + 34;
 export const STRETCH = 3;
 /** Rounds of pushing apart; after `HELD` of them the room and the types give way. */
 const ROUNDS = 1200;
-const HELD = 600;
+/** Each round looks at every pair: so many of those looks at most, however many nodes. */
+const LOOKS = 3_000_000;
 
 /** The longer axis of the points laid along the x axis, about their middle. */
 function level(points: Position[]): Position[] {
@@ -119,9 +120,11 @@ function place(
     part(a, b, dx, dy, far - distance);
     return true;
   };
-  for (let round = 0; round < ROUNDS; round++) {
+  const rounds = Math.min(ROUNDS, Math.ceil((2 * LOOKS) / Math.max(1, points.length ** 2)));
+  const held = rounds / 2;
+  for (let round = 0; round < rounds; round++) {
     let moved = false;
-    if (round < HELD && !small) {
+    if (round < held && !small) {
       for (const [at, [source, target]] of edges.entries()) {
         const need = (types[at] ?? 0) + TYPE_ROOM;
         if (source !== target && radial(source, target, need)) moved = true;
@@ -139,7 +142,7 @@ function place(
         if (boxes(a, b, b.x - a.x, b.y - a.y, wa + wb + 4, 2 * NAME_HALF_HIGH + 2)) moved = true;
       }
     }
-    if (round < HELD) {
+    if (round < held) {
       for (const at of points) {
         at.x = Math.max(-width / 2, Math.min(width / 2, at.x));
         at.y = Math.max(-height / 2, Math.min(height / 2, at.y));

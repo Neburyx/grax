@@ -34,6 +34,8 @@ export type Marked = Omit<Drawn, 'nodes'> & {
 export type Picked = { kind: 'node' | 'edge'; id: string };
 
 export type View = {
+  /** Brings the chosen node into sight, at the zoom there is. */
+  reveal: () => void;
   /** Rings it, or marks its line, and dims what it has nothing to do with. */
   choose: (picked: Picked | undefined) => void;
   /** What the layout moves. */
@@ -58,15 +60,19 @@ export type View = {
 const CHANGED = 0.1;
 /** How long nodes take to their new places, in milliseconds. */
 const GLIDE = 300;
+/** How long a box keeps its size before the nodes are spread for it. */
+const RESTED = 200;
+/** How far outside the box a line's ends may be and its type still be placed. */
+const BEYOND = 100;
 
-/** In pixels at the first fit, as the approved drawing has them. */
+/** In pixels at the first fit: the radius of a node. */
 const RADIUS = 19;
 /** With more nodes than this they are drawn small, as they are not spread apart. */
 const SMALL_FROM = 151;
 const SMALL = 8;
 const SMALLEST = 3;
 const EDGE_WIDTH = 1.75;
-/** A head of two strokes, 7 long and 9 wide, in widths of the line. */
+/** A head of two strokes, in widths of the line. */
 const HEAD = { length: 18 / EDGE_WIDTH, width: 20 / EDGE_WIDTH };
 /** Smaller than this on screen, a node has no letters and no name, and no line a type. */
 const LEGIBLE = 9;
@@ -142,6 +148,29 @@ function taken() {
   };
 }
 
+/** What a drawing's lines and texts come to, which no frame changes. */
+function measured(context: CanvasRenderingContext2D, drawn: Marked) {
+  const between = ({ source, target }: { source: string; target: string }) =>
+    source < target ? `${source} ${target}` : `${target} ${source}`;
+  const pairs = new Map<string, number>();
+  for (const edge of drawn.edges) pairs.set(between(edge), (pairs.get(between(edge)) ?? 0) + 1);
+  const widths = new Map<string, number>();
+  return {
+    /** Whether another line runs between the same two nodes. */
+    paired: (edge: { source: string; target: string }) => (pairs.get(between(edge)) ?? 0) > 1,
+    /** Of a text in the context's font, measured once. */
+    width(text: string): number {
+      const key = `${context.font} ${text}`;
+      let width = widths.get(key);
+      if (width === undefined) {
+        width = context.measureText(text).width;
+        widths.set(key, width);
+      }
+      return width;
+    },
+  };
+}
+
 /**
  * Writes on a canvas over the drawing what the library's labels cannot be: letters in the circles,
  * names under them, and types on the lines, each only where it is clear.
@@ -152,6 +181,7 @@ function write(
   drawn: Marked,
   paint: Paint,
   { chosen, hovered }: Stress,
+  held: ReturnType<typeof measured>,
 ): void {
   const context = sheet.getContext('2d');
   if (!context) return;
@@ -212,7 +242,7 @@ function write(
 
   context.font = `600 12px ${paint.font}`;
   for (const { node, x, y } of seen) {
-    const half = context.measureText(node.caption).width / 2;
+    const half = held.width(node.caption) / 2;
     const top = y + radius + 4;
     const box: Box = [x - half, top, x + half, top + 14];
     if (words.has(box) || circles.has(box)) continue;
@@ -222,31 +252,33 @@ function write(
   }
 
   context.font = `500 10.5px ${paint.font}`;
-  const between = ({ source, target }: { source: string; target: string }) =>
-    source < target ? `${source} ${target}` : `${target} ${source}`;
-  const pairs = new Map<string, number>();
-  for (const edge of drawn.edges) pairs.set(between(edge), (pairs.get(between(edge)) ?? 0) + 1);
+  const outside = (a: { x: number; y: number }, b: { x: number; y: number }) =>
+    Math.max(a.x, b.x) < -BEYOND ||
+    Math.min(a.x, b.x) > width + BEYOND ||
+    Math.max(a.y, b.y) < -BEYOND ||
+    Math.min(a.y, b.y) > height + BEYOND;
   for (const edge of drawn.edges) {
+    // Out of sight, a line's type is not placed.
+    const [a, b] = [at(edge.source), at(edge.target)];
+    if (outside(a, b)) continue;
     const data = renderer.getEdgeDisplayData(edge.id) as unknown as Record<string, number>;
-    const text = context.measureText(edge.caption).width;
+    const text = held.width(edge.caption);
     let middle: { x: number; y: number };
     let angle = 0;
     let along = { x: 0, y: 0 };
     let slack = 0;
     if (edge.source === edge.target) {
       // Beyond the loop, which leaves its node up and to the right.
-      const { x, y } = at(edge.source);
-      middle = { x: x + 1.4 * radius + text / 2, y: y - 1.6 * radius };
+      middle = { x: a.x + 1.4 * radius + text / 2, y: a.y - 1.6 * radius };
     } else {
       const from = framed(edge.source);
       const to = framed(edge.target);
       // The top of a curve is half as far out as its control point.
-      const bend = (pairs.get(between(edge)) ?? 0) > 1 ? (data.curvature ?? 0) / 2 : 0;
+      const bend = held.paired(edge) ? (data.curvature ?? 0) / 2 : 0;
       middle = renderer.framedGraphToViewport({
         x: (from.x + to.x) / 2 - (to.y - from.y) * bend,
         y: (from.y + to.y) / 2 + (to.x - from.x) * bend,
       });
-      const [a, b] = [at(edge.source), at(edge.target)];
       // The whole name between the two circles, or none of it.
       const length = Math.hypot(b.x - a.x, b.y - a.y);
       if (text > length - 2 * radius - 4) continue;
@@ -309,37 +341,42 @@ function scroller(element: Element): Element | null {
   return document.scrollingElement;
 }
 
+/** The shapes read more than the mapping writes. */
+type Shapes = MultiDirectedGraph<Record<string, unknown>, Record<string, unknown>>;
+
+/** How these lines look for what stands out now. `inks` has the colours of the theme. */
+function paintLines(
+  drawing: Drawing,
+  inks: Drawing,
+  ids: string[],
+  { canvas, accent }: Paint,
+  { chosen, hovered }: Stress,
+  near: ReturnType<typeof related> | undefined,
+): void {
+  const shapes = drawing as unknown as Shapes;
+  for (const id of ids) {
+    const plain = inks.getEdgeAttribute(id, 'color');
+    const lit =
+      near?.edges.has(id) ||
+      (hovered !== undefined && (shapes.source(id) === hovered || shapes.target(id) === hovered));
+    const color = lit ? accent : chosen ? mix(plain, canvas, DIM) : plain;
+    const head = shapes.getEdgeAttribute(id, 'arrow') ? 'chevron' : 'none';
+    shapes.mergeEdgeAttributes(id, { color, head, width: lit ? 3 : EDGE_WIDTH });
+  }
+}
+
 /** Writes what the shapes are filled with: a placeholder is the canvas. */
-function paintOn(drawing: Drawing, drawn: Drawn, paint: Paint, stress: Stress): void {
-  const { colours, canvas, accent } = paint;
-  const fresh = mapGraph(drawn, colours);
+function paintOn(drawing: Drawing, inks: Drawing, drawn: Drawn, paint: Paint, stress: Stress) {
   const near = stress.chosen && related(drawn, stress.chosen);
-  // The shapes read more than the mapping writes.
-  const shapes = drawing as unknown as MultiDirectedGraph<
-    Record<string, unknown>,
-    Record<string, unknown>
-  >;
-  shapes.updateEachNodeAttributes(
+  (drawing as unknown as Shapes).updateEachNodeAttributes(
     (id, attributes) => {
-      const full = fresh.getNodeAttribute(id, 'color');
-      const color = near && !near.nodes.has(id) ? mix(full, canvas, DIM) : full;
-      return Object.assign(attributes, { color, fill: attributes.ring ? canvas : color });
+      const full = inks.getNodeAttribute(id, 'color');
+      const color = near && !near.nodes.has(id) ? mix(full, paint.canvas, DIM) : full;
+      return Object.assign(attributes, { color, fill: attributes.ring ? paint.canvas : color });
     },
     { attributes: ['color', 'fill'] },
   );
-  shapes.updateEachEdgeAttributes(
-    (id, attributes) => {
-      const plain = fresh.getEdgeAttribute(id, 'color');
-      const lit =
-        near?.edges.has(id) ||
-        (stress.hovered !== undefined &&
-          (shapes.source(id) === stress.hovered || shapes.target(id) === stress.hovered));
-      const color = lit ? accent : near ? mix(plain, canvas, DIM) : plain;
-      const head = attributes.arrow ? 'chevron' : 'none';
-      return Object.assign(attributes, { color, head, width: lit ? 3 : EDGE_WIDTH });
-    },
-    { attributes: ['color', 'head', 'width'] },
-  );
+  paintLines(drawing, inks, drawing.edges(), paint, stress, near);
 }
 
 /**
@@ -360,7 +397,9 @@ export function draw(
   const drawing = mapGraph(drawn, now.colours, kept);
   const size = drawn.nodes.length < SMALL_FROM ? RADIUS : SMALL;
   drawing.updateEachNodeAttributes((_id, attributes) => Object.assign(attributes, { size }));
-  paintOn(drawing, drawn, now, stress);
+  /** The colours of the theme, taken once for each. */
+  let inks = mapGraph(drawn, now.colours);
+  paintOn(drawing, inks, drawn, now, stress);
   const renderer = new Sigma(drawing, container, {
     primitives: {
       nodes: { layers: [layerFill()] },
@@ -412,21 +451,29 @@ export function draw(
   if (camera) renderer.getCamera().setState(camera);
   const sheet = container.appendChild(document.createElement('canvas'));
   sheet.className = 'graph-marks';
-  renderer.on('afterRender', () => write(sheet, renderer as unknown as Sigma, drawn, now, stress));
+  const held = measured(sheet.getContext('2d') as CanvasRenderingContext2D, drawn);
+  renderer.on('afterRender', () =>
+    write(sheet, renderer as unknown as Sigma, drawn, now, stress, held),
+  );
   renderer.refresh();
 
   /** Painted again for what stands out now. */
   const restress = () => {
-    paintOn(drawing, drawn, now, stress);
+    paintOn(drawing, inks, drawn, now, stress);
     renderer.refresh();
   };
   renderer.on('clickNode', ({ node }) => picked?.({ kind: 'node', id: node }));
   renderer.on('clickEdge', ({ edge }) => picked?.({ kind: 'edge', id: edge }));
   renderer.on('clickStage', () => picked?.(undefined));
   const hover = (node: string | undefined) => {
+    const before = stress.hovered;
     stress.hovered = node;
     container.classList.toggle('graph-over', node !== undefined);
-    restress();
+    // Only the lines of the node that was left and of the one that is come to change.
+    const lines = [before, node].flatMap((each) => (each === undefined ? [] : drawing.edges(each)));
+    const near = stress.chosen && related(drawn, stress.chosen);
+    paintLines(drawing, inks, lines, now, stress, near);
+    renderer.scheduleRender();
   };
   // A second click chooses no more, and does not zoom, which a pair of presses would by chance.
   for (const twice of ['doubleClickNode', 'doubleClickEdge', 'doubleClickStage'] as const) {
@@ -482,6 +529,7 @@ export function draw(
   let settled: Map<string, Position> | undefined;
   let framed: { insets: Insets; made: Room } | undefined;
   let gliding = 0;
+  let resting = 0;
   let box: [number, number, number, number] | undefined;
 
   /** Moves the chosen node into sight, where the reader's own view has it outside. */
@@ -491,7 +539,8 @@ export function draw(
     if (!data) return;
     const { x, y } = renderer.framedGraphToViewport(data);
     const { width, height } = renderer.getDimensions();
-    const inside = x > RADIUS && y > RADIUS && x < width - RADIUS && y < height - 2 * RADIUS;
+    // Clear of the edges, where the boxes of the drawing lie.
+    const inside = x > 40 && y > 40 && x < width - 60 && y < height - 50;
     if (!inside) pan(x / width - 0.5, y / height - 0.5);
   };
 
@@ -590,9 +639,10 @@ export function draw(
     // Not while there is no box, which the library refuses.
     if (container.clientWidth === 0 || container.clientHeight === 0) return;
     renderer.resize();
-    // A settled drawing is fitted to its new box, its circles smaller where it has less room.
-    if (framed) frame(framed.insets, framed.made);
     renderer.refresh();
+    // A settled drawing is fitted to its new box once that has come to rest: spreading is work.
+    clearTimeout(resting);
+    resting = window.setTimeout(() => framed && frame(framed.insets, framed.made), RESTED);
   });
   sized.observe(container);
 
@@ -602,6 +652,7 @@ export function draw(
     live = false;
     sized.disconnect();
     cancelAnimationFrame(gliding);
+    clearTimeout(resting);
     container.removeEventListener('wheel', zoom);
     for (const type of touches) container.removeEventListener(type, touch);
     sheet.remove();
@@ -617,12 +668,14 @@ export function draw(
     drawing,
     repaint: () => {
       now = paint();
-      paintOn(drawing, drawn, now, stress);
+      inks = mapGraph(drawn, now.colours);
+      paintOn(drawing, inks, drawn, now, stress);
     },
     zoom: (by) => cameraNow().setState({ ratio: cameraNow().getState().ratio * by }),
     fit: () => cameraNow().setState({ x: 0.5, y: 0.5, ratio: 1, angle: 0 }),
     pan,
     frame,
+    reveal: keepChosen,
     choose: (next) => {
       stress.chosen = next;
       restress();

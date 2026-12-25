@@ -499,7 +499,8 @@ until the poll returns.
 Prometheus text format (version `0.0.4`). Like every route it has no authentication. It covers the
 store only: there are no figures about requests or queries.
 
-A scrape returns what was last read and never calls the engine. A thread of its own reads the
+A scrape returns what was last read, apart from the index scheduler's figures, which are read at the
+request, and never calls the engine. A thread of its own reads the
 engine's figures every 10 s, the figures from a walk of the database directory every 60 s and, once
 a first scrape has asked, the index figures every 30 s, so a value can be that old, or older while a
 read is slow. No new read starts once a shutdown has closed admission.
@@ -508,8 +509,8 @@ read is slow. No new read starts once a shutdown has closed admission.
   several are estimates.
 - `store_sample_age_seconds` gives the age of each group (`engine`, `files`, `index`).
 - A series with no value is left out and listed in `store_metric_unavailable`, with the reason
-  `not_sampled`, `read_failed`, `timed_out`, `unsupported_platform`, `unreadable_rows` or
-  `row_budget` (one read of the index figures walks at most 100,000 rows).
+  `not_sampled`, `read_failed`, `busy` (no read slot was free), `timed_out`, `unsupported_platform`,
+  `unreadable_rows` or `row_budget` (one read of the index figures walks at most 100,000 rows).
 - `store_metric_partial` lists a series whose value leaves something uncounted.
 - `store_signal_unimplemented` names the signals that are not published at all.
 - Counters start again from zero when the database is opened again.
@@ -529,6 +530,9 @@ read is slow. No new read starts once a shutdown has closed admission.
 | `store_index_generations`, `store_index_jobs` | index generations by state, index job records by kind and status |
 | `store_index_cleanup_backlog_generations`, `store_index_cleanup_backlog_entries` | failed and dropped index generations still to be removed, and their entries |
 | `store_index_unreadable_rows` | index catalog rows, job records and entry counts that could not be read |
+| `store_scheduler_state`, `store_scheduler_consecutive_failures`, `store_scheduler_backoff_at_ceiling` | the index scheduler's state, its failed ticks in a row and whether it retries at its longest interval |
+| `store_scheduler_segments_started_total`, `store_scheduler_idle_waits_total` | work segments started and waits with no work |
+| `store_scheduler_failing_subjects`, `store_scheduler_failures_truncated`, `store_scheduler_tick_ended_by` | failing background work by kind and error code, whether the list was cut, and what ended the last tick |
 
 ## Ordered shutdown
 

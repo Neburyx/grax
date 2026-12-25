@@ -8871,7 +8871,7 @@ async fn partial_write_in_a_group(
 async fn write_coalescing_a_half_done_detach_delete_fails_alone() {
     let error = partial_write_in_a_group(PartialFailure::DetachDelete, None).await;
     let error = format!("{error:?}");
-    assert!(error.contains("NodeHasEdges"), "{error}");
+    assert!(error.contains("Corrupt"), "{error}");
 }
 
 #[tokio::test]

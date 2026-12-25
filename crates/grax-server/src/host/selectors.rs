@@ -72,6 +72,12 @@ const SERVING: [Selector; SERVING_NAMES.len()] = [
     holding(false, true, false),
     holding(false, false, true),
     holding(true, true, false),
+    Selector::Hold(holds::Wanted {
+        read: false,
+        commit: false,
+        maintenance: false,
+        backup: true,
+    }),
     Selector::StepFailure,
     Selector::CoordinatorPanic,
 ];
@@ -81,6 +87,7 @@ const fn holding(read: bool, commit: bool, maintenance: bool) -> Selector {
         read,
         commit,
         maintenance,
+        backup: false,
     })
 }
 

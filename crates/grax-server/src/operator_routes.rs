@@ -100,13 +100,13 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use axum::body::{to_bytes, Body};
     use axum::http::Request as HttpRequest;
     use axum::Router;
     use grax::Database;
-    use grax_storage::{FaultPlan, MaintenancePoint};
+    use grax_storage::{FaultPlan, MaintenancePoint, MemoryConfig, WriteLimits};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use grax_wire::{
         decode_compaction_report, decode_operation_refusal, WireBusyAges, WireCompactionEnd,
@@ -119,7 +119,8 @@ mod tests {
     use crate::http::router_with_request_limit;
     use crate::lifecycle::{DurableOp, TestGate};
     use crate::{
-        shutdown_hosted, ExecutionService, HostedOptions, HttpConfig, Listener, ServerConfig,
+        shutdown_hosted, ExecutionService, HostedOptions, HttpConfig, Listener, ReleaseStatus,
+        ServerConfig,
     };
 
     const BOUND: Duration = Duration::from_secs(10);
@@ -139,11 +140,22 @@ mod tests {
     }
 
     fn hosted(tag: &str, plan: FaultPlan) -> (Scratch, Arc<ExecutionService>) {
+        hosted_with(tag, plan, WriteLimits::default())
+    }
+
+    fn hosted_with(
+        tag: &str,
+        plan: FaultPlan,
+        limits: WriteLimits,
+    ) -> (Scratch, Arc<ExecutionService>) {
         let target = TemporaryDatabaseTarget::reserve(tag).expect("reserve");
         let cleanup = TemporaryCleanupAuthority::new(target);
         let path = cleanup.path().expect("reserved path");
-        let storage = grax_storage::Database::create_with_fault_plan_for_test(&path, plan)
-            .expect("create gated storage");
+        let memory = MemoryConfig::default();
+        let storage = grax_storage::Database::create_with_fault_plan_and_config_for_test(
+            &path, plan, limits, memory,
+        )
+        .expect("create gated storage");
         let scheduler = grax::SchedulerConfig::default();
         let db = Database::from_storage_with_scheduler_config_for_test(storage, scheduler)
             .expect("wrap gated database");
@@ -389,6 +401,9 @@ mod tests {
             service.operator().join();
 
             drop(Database::open(root.0.join("nightly")).expect("the backup opens"));
+            let router = router_with_request_limit(Arc::clone(&service), 1 << 20, 64, true);
+            let next = runtime().block_on(ask(&router, "POST", &[LOCAL, JSON], REQUEST));
+            assert_eq!(next.0, 200, "{}", next.1);
             service.shutdown();
         });
     }
@@ -531,6 +546,135 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_shutdown_answers_the_request_of_a_backup_waiting_to_write() {
+        bounded(|| {
+            let (_scratch, service) = hosted("route-backup-shutdown", FaultPlan::new());
+            let root = Root::adopted("route-backup-shutdown-root", &service);
+            let db = service.db_cell().clone_db();
+            let storage = db.storage().clone();
+            drop(db);
+            let write = storage.begin_write().expect("a write");
+            // Holds the shutdown, once it has cancelled, short of closing the database.
+            let commits = TestGate::new();
+            service
+                .shutdown_coordinator()
+                .lifecycle()
+                .arm_durable_fault(DurableOp::Commits, Some(Arc::clone(&commits)), false);
+            let runtime = runtime();
+            let (shutdown,) = runtime.block_on(async {
+                let listener = Listener::bind_http(Arc::clone(&service), HttpConfig::default())
+                    .await
+                    .expect("HTTP binds");
+                let address = listener.bound_addr();
+                let answer =
+                    tokio::task::spawn_blocking(move || post_to(address, "/admin/backup", BACKUP));
+                let waiting = storage.clone();
+                tokio::task::spawn_blocking(move || {
+                    let until = Instant::now() + BOUND;
+                    while waiting.write_gate_waiters().foreground == 0 {
+                        assert!(Instant::now() < until, "the backup did not queue");
+                        std::thread::yield_now();
+                    }
+                })
+                .await
+                .expect("queued");
+                let shutting = Arc::clone(&service);
+                let shutdown =
+                    tokio::spawn(
+                        async move { shutdown_hosted(&shutting, Some(listener), None).await },
+                    );
+
+                // Answered while the write still has the lane.
+                let (status, body) = answer.await.expect("an answer");
+
+                assert_eq!(status, 503, "{body}");
+                let refusal = decode_operation_refusal(body.as_bytes()).expect("a refusal");
+                assert_eq!(refusal, WireOperationRefusal::Cancelled);
+                (shutdown,)
+            });
+            write.rollback();
+            drop(storage);
+            commits.open();
+            let ended = runtime.block_on(shutdown).expect("joined");
+            let ended = ended.expect("shutdown runs");
+            let released = ended.report.release_status();
+            assert!(
+                matches!(released, Some(ReleaseStatus::Released { .. })),
+                "{released:?}"
+            );
+            assert_eq!(std::fs::read_dir(&root.0).expect("root").count(), 0);
+        });
+    }
+
+    /// Samples of the request counter as one scrape of `router` gives them.
+    async fn requests_counted(router: &Router) -> Vec<String> {
+        let (status, text) = ask_at(router, "/metrics", "GET", &[LOCAL], "").await;
+        assert_eq!(status, 200, "{text}");
+        let mut counted: Vec<String> = text
+            .lines()
+            .filter(|line| line.starts_with("store_operator_requests_total{"))
+            .filter(|line| !line.ends_with(" 0"))
+            .map(str::to_owned)
+            .collect();
+        counted.sort();
+        counted
+    }
+
+    #[test]
+    fn a_scrape_counts_what_the_routes_answered() {
+        bounded(|| {
+            // No writer may queue, so a backup that finds the lane taken is busy at once.
+            let limits = WriteLimits {
+                max_write_waiters: 0,
+                ..WriteLimits::default()
+            };
+            let (_scratch, service) = hosted_with("route-scrape", FaultPlan::new(), limits);
+            let _root = Root::adopted("route-scrape-root", &service);
+            let db = service.db_cell().clone_db();
+            let storage = db.storage().clone();
+            drop(db);
+            let router = router_with_request_limit(Arc::clone(&service), 1 << 20, 64, true);
+            let runtime = runtime();
+            let backup = |label: &str| {
+                let body = format!(r#"{{"format_version":3,"label":"{label}"}}"#);
+                let answer = runtime.block_on(ask_at(
+                    &router,
+                    "/admin/backup",
+                    "POST",
+                    &[LOCAL, JSON],
+                    &body,
+                ));
+                // The answer comes before the operation has ended.
+                service.operator().join();
+                answer
+            };
+
+            let made = backup("first");
+            assert_eq!(made.0, 200, "{}", made.1);
+            let refused = backup("first");
+            assert_eq!(refused.0, 409, "{}", refused.1);
+            let write = storage.begin_write().expect("a write");
+            let busy = backup("second");
+            assert_eq!(busy.0, 429, "{}", busy.1);
+            let refusal = decode_operation_refusal(busy.1.as_bytes()).expect("a refusal");
+            let code = ErrorCode::Busy.into();
+            assert_eq!(refusal, WireOperationRefusal::Failed { code });
+            write.rollback();
+
+            assert_eq!(
+                runtime.block_on(requests_counted(&router)),
+                [
+                    r#"store_operator_requests_total{operation="backup",outcome="busy"} 1"#,
+                    r#"store_operator_requests_total{operation="backup",outcome="refused"} 1"#,
+                    r#"store_operator_requests_total{operation="backup",outcome="succeeded"} 1"#,
+                ]
+            );
+            drop(storage);
+            service.shutdown();
+        });
+    }
+
     /// Wait, off the runtime's thread, until something is held at `gate`.
     async fn arrived(gate: &Arc<TestGate>) {
         let gate = Arc::clone(gate);
@@ -541,14 +685,18 @@ mod tests {
 
     /// One request over a socket: its status and body.
     fn post(address: std::net::SocketAddr) -> (u16, String) {
+        post_to(address, "/admin/compaction", REQUEST)
+    }
+
+    fn post_to(address: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
         use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(address).expect("connect");
         let patient = Duration::from_secs(30);
         stream.set_read_timeout(Some(patient)).expect("timeout");
         let request = format!(
-            "POST /admin/compaction HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{REQUEST}",
-            REQUEST.len()
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
         );
         stream.write_all(request.as_bytes()).expect("write");
         let mut answer = String::new();

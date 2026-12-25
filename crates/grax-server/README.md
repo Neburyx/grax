@@ -78,7 +78,7 @@ naming the key and not the path. The binary takes
 backups under it for `POST /admin/backup` (below), which without it answers `not_configured`. Code
 that starts its own service reads the setting from `ValidatedBootstrapPlan::backup_root` and gives it
 to a hosted service with `ExecutionService::adopt_backup_root`. Backups are taken under it as
-described in "Hosted shutdown".
+described in "Operator operations".
 
 ```toml
 config_version = 1
@@ -289,14 +289,14 @@ convenience `router` wrapper) build the complete route surface:
 
 The two `/admin` routes answer only on the server's own HTTP listener, and only if that listener was
 opened without `allow_insecure_remote`; otherwise, and on a router built with `router` or
-`HttpAdapter`, the answer is `403` with code `NOT_PERMITTED`. **There is no authentication:** whoever
-reaches the listener can compact and back up, so forwarding its port, by a proxy or a tunnel, exposes
-both to everyone who can reach the forwarder. The requests are `{"format_version":3}` and
-`{"format_version":3,"label":"nightly-1"}`, within the request-size limit: a label and never a path.
-The documents and statuses are in `spec/wire-format.md`, "Operator documents". The server sets no
-time limit on either request, and a caller that goes away does not stop the run. They do what
-`ExecutionService::compact` and `backup` do ("Hosted shutdown"), and a service that was not started
-hosted refuses them.
+`HttpAdapter`, the answer is `403` with code `NOT_PERMITTED`. **There is no authentication:**
+whoever reaches the listener can compact and back up, so forwarding its port, by a proxy or a
+tunnel, exposes both to everyone who can reach the forwarder. The requests are
+`{"format_version":3}` and `{"format_version":3,"label":"nightly-1"}`, within the request-size
+limit: a label and never a path. The documents and statuses are in `spec/wire-format.md`, "Operator
+documents". The server sets no time limit on either request, and a caller that goes away does not
+stop the run. They do what `ExecutionService::compact` and `backup` do ("Operator operations"), and
+a service that was not started hosted refuses them.
 
 A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
 `:authority`. A server on another machine is reached by its IP address. A request with an `Origin`
@@ -707,6 +707,102 @@ own panic).
 The coordinator needs a free thread of Tokio's blocking pool, which reads also use, so size the pool
 above `max_read_concurrency`.
 
+## Operator operations
+
+A hosted service compacts its database and backs it up while it goes on serving it. Each runs on a
+thread of its own, one at a time: a request while either runs is refused, not queued. An operation
+goes on if its caller stops waiting. A service started with `ExecutionService::start` refuses both.
+The time limits below are fixed: there is no setting for them.
+
+### Compaction
+
+`service.compact().await` compacts the database, and so does `POST /admin/compaction` ("HTTP"). A
+run first waits for the index scheduler's running tick, the write lane and the open reads, 30
+seconds together at most, and is refused as busy when that runs out. The run itself has no time
+limit. While it holds the write lane new reads are refused and writes wait, `CREATE INDEX` and `DROP
+INDEX` among them; a write that waits long can reach its deadline or find the queue full. Index
+building pauses for the whole run.
+
+While new reads are refused for a compaction, readiness answers `not ready` with `maintenance`. The
+wait for the write lane does not count, and a backup adds no reason. A hosted service's shutdown
+that finds reads refused keeps the reason.
+
+### Backup
+
+`service.backup("label").await`, or `POST /admin/backup` ("HTTP"), backs the database up into a new
+directory of that name under the backup root. The label is 1 to 64 of the ASCII letters and digits,
+`.`, `_` and `-`, with no leading dot and no `..`. Anything already there, a link included, is
+refused and left as it was, and so is a request with no backup root.
+
+The backup waits at most 30 seconds from its start for the index scheduler's running tick and the
+write lane, and has one hour in all. The hour is checked between its steps, so a step under way can
+take it past that, and one that runs out after the backup is published does not undo it. A backup
+that reaches either limit fails as `BackupError::LimitReached`, unless its cleanup fails too.
+
+The backup refuses no write; writes wait while it holds the write lane, and one that waits long can
+reach its deadline or find the queue full. On the database's own device that is for the engine's
+checkpoint; on another, or where the filesystem cannot link, for as long as every file takes to
+copy. So put `storage.backup_root` on the database's device and copy the finished backup elsewhere
+from there. Index building pauses for the whole backup. Free space is checked before anything is
+created, and a shortage fails the backup; the estimate is not a bound, so a backup can still run out
+of space.
+
+A cancelled backup leaves no destination. A failed one can keep a directory beside it or at the
+destination; the error's source says what is known, and what is kept is removed by hand. The log
+does not name it: look in the backup root for `.grax-copy-dir-*` and `.grax-destroy-*` directories
+and entries you did not expect. A panic inside storage can leave a `.grax-copy-dir-*` directory
+beside the destination or, after the rename, a complete destination, and neither the caller nor the
+log is told of it. Remove a `.grax-copy-dir-*` or `.grax-destroy-*` directory only when no backup is
+running into that root: a running backup owns such a directory.
+
+The backup's directory is created with mode `0700`, so only the account the server runs as, and
+`root`, can read the files through it. Grax sets no mode on the backup root, which you create, or on
+the data files inside a backup, and a linked file is one file with the database's.
+
+### Copying a finished backup
+
+On the database's own device a backup shares files with the database, and a backup that has not left
+its disk does not protect against losing that disk. A finished backup that has not been opened since
+it was made may be copied to another disk or machine with ordinary file tools: copy the whole
+directory, while nothing has the backup or the copy open. This holds for such a backup only, not for
+a database in use or any other database directory. A backup that has been opened is a database like
+any other.
+
+A copy with a file missing or cut short is refused when it is opened, or holds what the backup
+holds, as some files are not needed, or hold nothing the backup needs. Opening a copy does not read
+all of it: damage inside a file can go unnoticed until that part is read, and the read then fails.
+Check a copy before relying on it by opening a further copy made from it: opening writes to the
+directory, and the copy that was opened is no longer one that may be copied this way.
+
+### When there is no report
+
+A request which passes the route's checks and gets no report names the reason in `refusal`
+(`spec/wire-format.md`, "Operator documents"), and in Rust the call returns a `CompactionError` or a
+`BackupError`. A request turned away by those checks (`403`, `413`, `415` or `400`) gets the
+ordinary error response.
+
+| `refusal` | What it says, and what to do |
+|---|---|
+| `already_running` | A compaction or a backup is running. Ask again when it has ended: `store_operator_in_progress` shows it. |
+| `busy_scheduler`, `busy_writer`, `busy_reads` | Compaction only: the index scheduler's tick, a write or an open read outlasted the 30 seconds. `writer_age` and `oldest_read_age` say how old they were. Ask again when the long work has ended. |
+| `write_queue_full` | Compaction only: too many writes were waiting. Ask again when fewer are. A backup which finds the queue full answers `failed` with code `BUSY`. |
+| `limit_reached` | The backup reached a limit: 30 seconds for the scheduler's tick and the write lane together, or one hour in all. A backup which cannot get the lane answers this, not a `busy_*` word. Ask again when writes are lighter; if copying takes the hour, put the backup root on the database's device. |
+| `cancelled` | A shutdown stopped the operation. No backup was made; a compaction had not begun its run. One stopped during its run answers with a report instead, `200` and `"end":"stopped"` over HTTP. |
+| `shutting_down` | The server is stopping and started nothing. |
+| `not_configured` | There is no backup root: set `storage.backup_root`. |
+| `invalid_label` | The label breaks the rule above. |
+| `destination_exists` | Something of that name is under the backup root already. Take another label, or remove it by hand once you know what it is. |
+| `failed` | Carries a `code` and no path. After a backup, look in the backup root as under "Backup": the server logs a warning, which names no path either. |
+
+### What is logged and counted
+
+Each operation that ran ends with one event under the target `grax_server::operation`: `operation`
+(`compaction` or `backup`), `outcome`, with the words of the metrics, and a `code` where the end has
+one. The event of a backup which storage failed, stopped at a time limit or found itself busy for
+is a warning; every other is information. A panic has a warning of its own before the event. The
+event holds no path and no text of an error. A request refused before anything started logs none. The
+counts are the `store_operator_` series under "Metrics".
+
 ## Hosted shutdown
 
 A process that serves the database itself can ask for a bounded shutdown that ends by closing it:
@@ -729,34 +825,11 @@ overrun its limit and still succeed). Commits, the scheduler and the writer thre
 without limit. `adopt_host_log` hands the service the host's own log to close beside its own.
 
 A hosted shutdown also seals the database for good, on every clone, a retained one included: a new
-compaction or backup is refused as cancelled and no index-building tick starts until a new open.
-
-`service.compact().await` compacts the database while the service goes on serving it. It runs one at
-a time, on a thread of its own, and goes on if the caller stops waiting. While it holds the write
-lane new reads are refused and writes wait, `CREATE INDEX` and `DROP INDEX` among them. A shutdown
-cancels it and waits for it, without limit, before anything is closed; a step of the run already in
-the engine finishes first. Index building pauses for the whole run. A service started with
-`ExecutionService::start` refuses it.
-
-While new reads are refused for a compaction, readiness answers `not ready` with `maintenance`. The
-wait for the write lane does not count, and a backup adds no reason. A hosted service's shutdown
-that finds reads refused keeps the reason.
-
-`service.backup("label").await` backs the database up into a new directory of that name under the
-backup root, while the service goes on serving it. The label is 1 to 64 of the ASCII letters and
-digits, `.`, `_` and `-`, with no leading dot and no `..`. Anything already there, a link included,
-is refused and left as it was, and so is a request with no backup root. One operation runs at a
-time, so a backup and a compaction refuse each other. The backup refuses no write; writes wait while
-it holds the write lane, and one that waits long can reach its deadline or find the queue full. On
-the database's own device that is for the engine's checkpoint; on another, or where the filesystem
-cannot link, for as long as every file takes to copy. Index building pauses for the whole backup. By
-default storage limits a backup to one hour, checked between its steps, so a step under way can take
-it past that. A shutdown cancels a backup and waits for it, without limit: the engine's checkpoint
-is not interrupted, and a backup that is already being published completes. A cancelled backup
-leaves no destination. A failed one can keep a directory beside it or at the destination; the
-error's source says what is known, and what is kept is removed by hand. A panic inside storage can
-leave a `.grax-copy-dir-*` directory beside the destination or, after the rename, a complete
-destination, and neither the caller nor the log is told of it.
+compaction or backup is refused as cancelled and no index-building tick starts until a new open. It
+cancels a compaction or a backup that is running and waits for it, without limit, before anything is
+closed: a step of a compaction already in the engine finishes first, the engine's checkpoint of a
+backup is not interrupted, and a backup that is already being published completes. The operations
+themselves are described under "Operator operations".
 
 If a shutdown found a compaction or a backup running, `ShutdownReport::operation_at_shutdown` gives
 how long it waited from the cancellation and how the operation ended, or that it had not ended. The

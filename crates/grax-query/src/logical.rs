@@ -31,7 +31,8 @@ use crate::bind::{
     BoundCreateClause, BoundCreateIndexStatement, BoundDeleteClause, BoundDropIndexStatement,
     BoundLabel, BoundNode, BoundParsedStatement, BoundPatternGraph, BoundProjection, BoundPropKey,
     BoundQuery, BoundRelType, BoundRemoveClause, BoundSegment, BoundSetClause, BoundStatement,
-    BoundValueAnchor, BoundValueAnchorSource, BoundWriteClause, NodeBinding, Slot,
+    BoundValueAnchor, BoundValueAnchorSource, BoundWriteClause, IndependentAnchorAdmission,
+    NodeBinding, Slot,
 };
 use crate::optimize::{
     match_pushed_equality, match_pushed_prefix, match_pushed_range, referenced_slots,
@@ -261,9 +262,8 @@ pub const INDEPENDENT_ANCHOR_UNSUPPORTED: &str = "this independently anchored sh
 ///
 /// Core-P6B sub-slice 4b Pass 6 changed the Passes 1-5 outcome into an internal-inconsistency guard.
 /// The generator now executes, so the only
-/// way to reach this is a source shape arriving at `compile_op` that
-/// [`crate::bind`]'s own `bind_unwind_source` should already have rejected, or a base variable
-/// missing from its own segment scope. Both are impossible by construction; this refuses rather
+/// way to reach this is a source variable missing from its own segment scope, which binding makes
+/// impossible; this refuses rather
 /// than panicking, matching `Compiler::write_txn`'s own deflect-don't-panic discipline for a state
 /// the binder is supposed to make unreachable.
 pub const APPLY_UNWIND_SOURCE_UNRESOLVED: &str =
@@ -281,6 +281,8 @@ pub enum LogicalPlan {
     /// for an ordinary pattern).
     Unsupported {
         reason: &'static str,
+        /// As [`crate::PhysicalOp::Unsupported`]'s own field.
+        unindexed: Vec<(BoundLabel, BoundPropKey)>,
         driving: Option<Box<LogicalPlan>>,
         span: Span,
     },
@@ -1175,11 +1177,53 @@ fn wrap_projection_tail(mut base: LogicalPlan, proj: &BoundProjection) -> Logica
 }
 
 fn value_anchor_source_slot(anchor: &BoundValueAnchor) -> Slot {
-    match &anchor.source {
+    source_slot(&anchor.source)
+}
+
+fn source_slot(source: &BoundValueAnchorSource) -> Slot {
+    match source {
         BoundValueAnchorSource::OtherSlot(slot)
         | BoundValueAnchorSource::OtherField { slot, .. }
         | BoundValueAnchorSource::NodeProperty { slot, .. } => *slot,
     }
+}
+
+/// The pairs for the first node anchored on a property name that no node has yet, which therefore
+/// no index covers. Empty when an index would not serve the statement either: a segment's own
+/// `UNWIND` drives a seek only by values from its own slot.
+fn unknown_anchor_properties(
+    pattern: &BoundPatternGraph,
+    admission: &IndependentAnchorAdmission,
+    unwound: Option<Slot>,
+) -> Vec<(BoundLabel, BoundPropKey)> {
+    let elsewhere = admission
+        .unknown_properties
+        .iter()
+        .any(|(_, _, source)| unwound.is_some_and(|slot| source_slot(source) != slot));
+    if !admission.value_anchors.is_empty() || elsewhere {
+        return Vec::new();
+    }
+    let pairs_of = |slot: Slot| -> Vec<_> {
+        admission
+            .unknown_properties
+            .iter()
+            .filter(|(target, _, _)| *target == slot)
+            .flat_map(|(_, name, _)| {
+                pattern
+                    .nodes
+                    .iter()
+                    .filter(move |node| node.slot == slot)
+                    .flat_map(|node| node.labels.iter())
+                    .map(move |label| (label.clone(), BoundPropKey::Unknown(name.clone())))
+            })
+            .collect()
+    };
+    admission
+        .unknown_properties
+        .iter()
+        .map(|(slot, _, _)| pairs_of(*slot))
+        .find(|pairs| !pairs.is_empty())
+        .unwrap_or_default()
 }
 
 fn lower_segment(segments: &[BoundSegment], idx: usize) -> LogicalPlan {
@@ -1270,6 +1314,11 @@ fn lower_segment(segments: &[BoundSegment], idx: usize) -> LogicalPlan {
                 } else {
                     LogicalPlan::Unsupported {
                         reason: INDEPENDENT_ANCHOR_UNSUPPORTED,
+                        unindexed: unknown_anchor_properties(
+                            &seg.pattern,
+                            admission,
+                            seg.unwind.as_ref().map(|unwind| unwind.slot),
+                        ),
                         driving,
                         span: admission.span,
                     }
@@ -1440,6 +1489,7 @@ mod applyseek_classifier_tests {
             span: Span::new(0, 0),
             bridge: None,
             value_anchors: Vec::new(),
+            unknown_properties: Vec::new(),
         }
     }
 

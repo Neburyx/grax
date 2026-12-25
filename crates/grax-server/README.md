@@ -255,7 +255,7 @@ fingerprint):
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `max_read_concurrency` | `usize` | `8` | The semaphore bound on concurrent `spawn_blocking` read executions. Must not exceed the database's `max_open_read_txns`. This many query budgets must fit the memory ceiling together with the store cache, the fixed floors and one write (`max_write_bytes`), or the start is refused. |
-| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued plus actively executing — enforced by the bounded FIFO admission gate. A read past it is refused as busy; one within it waits for an execution slot. A waiting read reserves its batch-channel slots and the estimated size of its parameters, no query budget. |
+| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued, actively executing, or holding a buffered answer not yet sent — enforced by the bounded FIFO admission gate. A read past it is refused as busy; one within it waits for an execution slot. A waiting read reserves its batch-channel slots and the estimated size of its parameters, no query budget. |
 | `min_per_query_budget` | `usize` | `16 MiB` | Memory reserved for each read while it holds an execution slot; if it does not fit then, the read is refused (resource limit). It is a reservation only: the memory a query's operators ask for is taken from the ceiling besides it, so the start check does not guarantee a write its room while reads run. |
 | `max_write_queue_depth` | `usize` | `256` | The bound on queued writes on the single writer lane. |
 | `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
@@ -427,7 +427,7 @@ and of a read's while it waits and runs, is charged to the memory ceiling; a req
 do not fit is refused with `ResourceLimit`. Every read runs against its own MVCC snapshot.
 
 Read admission has two independent bounds: `max_inflight_reads` caps **total** in-flight reads —
-queued **plus** actively executing, together — while `max_read_concurrency` caps only **actively
+queued, actively executing, and those whose buffered answer has not been sent yet, together — while `max_read_concurrency` caps only **actively
 executing** reads (the execution semaphore). `AdmissionGate::admit` runs, in order: acquire an
 inflight-permit (`NoPermits` → `AdmissionFull`) → reserve the batch-channel-slot bytes under
 `MemoryOwner::OutputChannel`. Queue-full is checked before any memory is charged; any later failure
@@ -452,13 +452,19 @@ independently-tracked budgets.
 | `active_writes()` | Writes currently in flight (0 or 1 — the lane is serial by construction). |
 | `read_queue_depth()` | Reads admitted (holding an inflight slot) but not yet holding an execution permit, including the FIFO front waiter. |
 
+A buffered answer that is waiting to be sent is in neither count: of these, only `reserved_bytes()`
+shows it.
+
 A client that stops reading or disconnects does not hold a read indefinitely, though reclamation
 timing differs by where in the lifecycle the read is. A streamed HTTP result whose next piece the
 client has not taken for `slow_client_timeout` gives up its execution slot, inflight slot, memory and
-snapshot; one past its deadline or cancelled does so within about a second. A buffered JSON answer
-keeps its inflight slot, and the charge for its own bytes, until it is sent. A gRPC read, or a read
+snapshot; one past its deadline or cancelled does so within about a second. A gRPC read, or a read
 handle consumed directly, is cancelled when its consumer leaves the row channel full for
-`slow_client_timeout`.
+`slow_client_timeout`. A read's buffered JSON answer keeps its inflight slot, and the charge for its
+own bytes, until it is sent; an answer that does not fit the memory ceiling is refused with
+`ResourceLimit`. One case has no limit: over HTTP/2 on the HTTP port, a client that grants no
+flow-control window gives the server nothing to write, so the answer and its slot stay held for as
+long as it keeps the connection.
 
 A read cancelled **while still queued** (not yet holding an execution permit) releases its inflight
 permit and channel-slot reservation immediately, and the next FIFO waiter proceeds right away; a

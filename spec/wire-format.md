@@ -491,8 +491,11 @@ completion only means execution finished. An execution error is still recorded b
 before. A completion the consumer can no longer receive, because it was dropped, is recorded as a
 disconnect. `Clean` is recorded only once the complete response, including its suffix, fits
 `max_response_bytes`. A suffix-only overflow records `Error(ResponseBufferOverflow)`, which matches
-the flat 500 `ResponseBufferOverflow` response with zero rows. An earlier winner is projected
-through the existing response path instead:
+the flat 500 `ResponseBufferOverflow` response with zero rows. The finished answer is held in
+memory until it has been sent, and is charged to the server's memory ceiling: an answer that does not
+fit records `Error(ResourceLimit)` and is answered, like any failure of the statement, with a terminal
+object of kind `error` and code `RESOURCE_LIMIT` under 503, with no rows. An earlier winner is
+projected through the existing response path instead:
 
 - A deadline whose timer is ready before the consumer observes producer completion wins, and the
   response is the 504 `Deadline` terminal.

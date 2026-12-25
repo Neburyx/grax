@@ -537,6 +537,72 @@ async fn post_query(app: axum::Router, request: &WireRequest) -> (StatusCode, Ve
     (status, body.to_vec())
 }
 
+/// The finished answer is charged before it is sent. One that does not fit the memory ceiling fails
+/// the read: a terminal object under the status of its code, which is also the recorded outcome.
+#[tokio::test]
+async fn a_buffered_answer_with_no_room_to_be_held_is_refused() {
+    const ROWS: u64 = 1_100;
+    // Room for the read and its batches, not for the whole answer beside them.
+    const FREE: usize = 6 << 20;
+    let path = tmp_path("unheld-answer");
+    let _guard = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    seed_people(&db, ROWS);
+    let config = ServerConfig {
+        max_read_concurrency: 1,
+        max_inflight_reads: 1,
+        batch_channel_capacity: 1,
+        min_per_query_budget: 1 << 20,
+        ..ServerConfig::default()
+    };
+    let service = ExecutionService::start(db.clone(), config).expect("start");
+    let governor = db.governor();
+    let rest = governor.cap() - governor.in_use() - FREE;
+    let held = governor
+        .try_reserve(MemoryOwner::Logging, rest)
+        .expect("fill the governor");
+    let before = governor.in_use();
+
+    let statement = format!("MATCH (p:Person) RETURN '{}' AS s", "x".repeat(8 << 10));
+    let request = wire_request(&statement, BTreeMap::new(), WireExecutionMode::Read);
+    let handle = QueryHandle::from_wire(request.query_handle.clone());
+    let (status, body) = post_query(router(service.clone(), 64 << 20), &request).await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let envelope: WireTerminalEnvelope =
+        from_json(std::str::from_utf8(&body).expect("UTF-8")).expect("a terminal object");
+    assert!(
+        matches!(
+            envelope.body,
+            WireTerminalBody::Error {
+                code: WireErrorCode::ResourceLimit,
+                ..
+            }
+        ),
+        "got {:?}",
+        envelope.body
+    );
+    assert_eq!(
+        service.query_terminal_for_test(&handle),
+        Some(QueryTerminalOutcome::Error(ErrorCode::ResourceLimit))
+    );
+    assert!(
+        wait_until(|| governor.in_use() == before),
+        "the refused read is still charged"
+    );
+    let followup = service
+        .execute_read(
+            "MATCH (p:Person) RETURN p LIMIT 1".to_owned(),
+            HashMap::new(),
+        )
+        .await;
+    assert!(followup.is_ok(), "the refused read kept its in-flight slot");
+
+    drop(followup);
+    drop(held);
+    drop(service);
+}
+
 /// Locate exactly one definitive writer-outcome event by its raw request id.
 fn write_outcome_for_request(events: &[CapturedEvent], request_id: &str) -> CapturedEvent {
     let matching: Vec<_> = events

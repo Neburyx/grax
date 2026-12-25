@@ -22,6 +22,7 @@ mod listener_control;
 mod metrics;
 mod operator;
 mod panic_hook;
+mod param_bytes;
 mod query_registry;
 mod read_executor;
 pub mod readiness;

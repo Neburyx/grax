@@ -264,7 +264,8 @@ fn clauses_anchored_by_two_indexed_values_may_share_a_relationship() {
     let (owned, [first, second]) = keyed_graph("clause-anchors");
     let borrowed = owned.borrow();
     let db = borrowed.handle();
-    let anchored = "MATCH (a:N {k: 0})-[r]->(b:N {k: 1}) MATCH (c:N {k: 1})<-[s]-(d:N {k: 0}) \
+    let anchored = "UNWIND [{from: 0, to: 1}] AS row \
+                    MATCH (a:N {k: row.from})-[r]->(b) MATCH (c:N {k: row.to})<-[s]-(d) \
                     RETURN id(r), id(s)";
     assert_eq!(
         rows(db, anchored),
@@ -276,7 +277,9 @@ fn clauses_anchored_by_two_indexed_values_may_share_a_relationship() {
         ]
     );
     // No node variable is shared: the indexed value anchors the later clause.
-    let rebound = "MATCH (a:N {k: 0})-[r]->(b) MATCH (c:N {k: 1})<-[r]-(d) RETURN id(r)";
+    let rebound = "UNWIND [{from: 0, to: 1}] AS row \
+                   MATCH (a:N {k: row.from})-[r]->(b) MATCH (c:N {k: row.to})<-[r]-(d) \
+                   RETURN id(r)";
     assert_eq!(rows(db, rebound), [[first], [second]]);
     drop(borrowed);
     owned.close().unwrap();

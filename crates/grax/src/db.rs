@@ -57,9 +57,8 @@ use grax_query::{
 };
 use grax_storage::{
     CloseError, CloseLimits, CloseReport, Database as StorageDatabase, IndexJobId, IndexScheduler,
-    IndexSummary, IndexSummaryUnavailable, QueryReadProduct, RefCatalog, SchedulerConfig,
-    SchedulerState, SnapshotRead, StorageError, StoreGraphStats, WriteGateTurns, WriteGateWaiters,
-    WriteLimits,
+    IndexSummary, IndexSummaryUnavailable, RefCatalog, SchedulerConfig, SchedulerState,
+    SnapshotRead, StorageError, StoreGraphStats, WriteGateTurns, WriteGateWaiters, WriteLimits,
 };
 use grax_topology::TopologyImpl;
 

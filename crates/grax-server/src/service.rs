@@ -1930,12 +1930,15 @@ impl ExecutionService {
         self.config.slow_client_timeout
     }
 
-    /// How long a shutdown waits for the listeners to stop.
-    pub(crate) fn transport_join_limit(&self) -> std::time::Duration {
-        self.hosted_options()
+    /// What a stopping listener gives a client that takes nothing: well inside the time its
+    /// shutdown waits for it.
+    pub(crate) fn stopping_limit(&self) -> std::time::Duration {
+        let join = self
+            .hosted_options()
             .unwrap_or_default()
             .deadlines
-            .transport_join
+            .transport_join;
+        self.config.slow_client_timeout.min(join / 4)
     }
 
     /// The inclusive per-NDJSON-record byte cap used by the HTTP streaming body (Slice 15a).

@@ -7,7 +7,7 @@
 mod clients;
 
 use std::io::Read;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -191,11 +191,15 @@ async fn a_grpc_client_that_takes_nothing_is_disconnected() {
     server.stop().await;
 }
 
-#[tokio::test]
-async fn a_shutdown_completes_with_a_stalled_http_reader() {
-    let server = Server::start(Transport::Http, ROWS, LIMIT).await;
-    let client = send_http(server.listener.bound_addr(), WireFramingPreference::Ndjson);
-    let client = tokio::task::spawn_blocking(move || read_status_line(client))
+/// A shutdown with `client` still connected, where the client limit is as long as the shutdown waits
+/// for the listener, as by default.
+async fn assert_shutdown_completes(
+    transport: Transport,
+    client: impl FnOnce(SocketAddr) -> TcpStream + Send + 'static,
+) {
+    let server = Server::start(transport, ROWS, BOUND).await;
+    let address = server.listener.bound_addr();
+    let client = tokio::task::spawn_blocking(move || client(address))
         .await
         .expect("the client");
 
@@ -205,26 +209,50 @@ async fn a_shutdown_completes_with_a_stalled_http_reader() {
     drop(client);
 }
 
+#[tokio::test]
+async fn a_shutdown_completes_with_a_stalled_http_reader() {
+    assert_shutdown_completes(Transport::Http, |address| {
+        read_status_line(send_http(address, WireFramingPreference::Ndjson))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_shutdown_completes_with_a_stalled_grpc_reader() {
+    assert_shutdown_completes(Transport::Grpc, |address| {
+        let mut client = send_grpc(address);
+        read_first_grpc_data(&mut client);
+        client
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_shutdown_completes_with_a_blocked_grpc_write() {
+    assert_shutdown_completes(Transport::Grpc, |address| {
+        let mut client = send_grpc(address);
+        widen(&mut client, WIDE_WINDOW);
+        read_first_grpc_data(&mut client);
+        client
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_shutdown_completes_with_a_grpc_client_that_grants_no_window() {
+    assert_shutdown_completes(Transport::Grpc, send_grpc_without_window).await;
+}
+
 /// An HTTP/2 connection closes gracefully only once its client answers the server.
 #[tokio::test]
 async fn a_shutdown_completes_with_a_silent_grpc_connection() {
-    // The client limit is as long as the shutdown waits for the listener, as by default.
-    let server = Server::start(Transport::Grpc, 0, BOUND).await;
-    let client = send_grpc_preface(server.listener.bound_addr());
-    // The server's settings: the connection is being served.
-    let client = tokio::task::spawn_blocking(move || {
-        let mut client = client;
-        let mut settings = [0; 9];
-        client.read_exact(&mut settings).expect("the settings");
+    assert_shutdown_completes(Transport::Grpc, |address| {
+        let mut client = send_grpc_preface(address);
+        // The server's settings: the connection is being served.
+        client.read_exact(&mut [0; 9]).expect("the settings");
         client
     })
-    .await
-    .expect("the client");
-
-    let began = Instant::now();
-    server.stop().await;
-    assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
-    drop(client);
+    .await;
 }
 
 #[tokio::test]

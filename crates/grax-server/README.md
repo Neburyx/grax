@@ -478,8 +478,10 @@ channel has a limit of its own: a read whose channel stays full for `slow_client
 even though its connection is kept, so a client that takes longer than that over one batch of large
 rows loses the read (at 256 KiB/s, a batch of 8 MiB at the default 30 s).
 
-A stopping gRPC listener also closes a connection that has no call left and on which nothing has
-moved for `slow_client_timeout` or a quarter of the transport join deadline, whichever is less.
+Once a listener is stopping, both bounds on a connection shorten to `slow_client_timeout` or a quarter
+of the transport join deadline, whichever is less: a write that stays blocked that long fails the
+connection, and so does, for gRPC, that long with nothing moving and no call the server is still
+working on. A call whose client makes no room for its response does not count.
 
 ## Lifecycle
 

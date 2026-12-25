@@ -81,7 +81,7 @@ pub use setprop::{SetItemSpec, SetProp};
 pub use shortestpath::ShortestPath;
 pub use sort::{Sort, SortColumn};
 pub use timed::Timed;
-pub use unwind::{ApplyUnwind, UnwindSource};
+pub use unwind::{ApplyUnwind, ItemFn, UnwindExpr, UnwindSource};
 pub use varlen::{VarLengthExpand, VarTarget};
 pub use writefirst::{AfterWrites, WriteClause};
 

@@ -1096,10 +1096,13 @@ impl<'c, C: Catalog> Binder<'c, C> {
         c: &CreateClause,
         scope: &mut Scope,
     ) -> Result<BoundCreateClause, BindError> {
+        // A property map reads only what was bound before the clause: the entities the clause
+        // creates do not exist when their maps are evaluated.
+        let before = scope.clone();
         let patterns = c
             .patterns
             .iter()
-            .map(|p| self.bind_create_path(p, scope))
+            .map(|p| self.bind_create_path(p, &before, scope))
             .collect::<Result<_, _>>()?;
         Ok(BoundCreateClause {
             patterns,
@@ -1110,9 +1113,10 @@ impl<'c, C: Catalog> Binder<'c, C> {
     fn bind_create_path(
         &mut self,
         path: &PatternPath,
+        before: &Scope,
         scope: &mut Scope,
     ) -> Result<BoundCreatePath, BindError> {
-        let start = self.bind_create_node(&path.start, scope)?;
+        let start = self.bind_create_node(&path.start, before, scope)?;
         let mut steps = Vec::with_capacity(path.steps.len());
         for (rel, node) in &path.steps {
             if rel.var_length.is_some() {
@@ -1120,7 +1124,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             }
             let slot = self.bind_rel_variable(rel.variable.as_deref(), rel.span, scope)?;
             let rel_type = self.resolve_reltype_opt(rel.rel_type.as_deref())?;
-            let props = self.resolve_props(&rel.props, scope)?;
+            let props = self.resolve_props(&rel.props, before)?;
             let bound_edge = BoundCreateEdge {
                 slot,
                 rel_type,
@@ -1128,7 +1132,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 props,
                 span: rel.span,
             };
-            let bound_node = self.bind_create_node(node, scope)?;
+            let bound_node = self.bind_create_node(node, before, scope)?;
             steps.push((bound_edge, bound_node));
         }
         Ok(BoundCreatePath {
@@ -1141,6 +1145,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
     fn bind_create_node(
         &mut self,
         node: &NodePattern,
+        before: &Scope,
         scope: &mut Scope,
     ) -> Result<BoundCreateNode, BindError> {
         let has_shape = !node.labels.is_empty() || !node.props.is_empty();
@@ -1185,7 +1190,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             .iter()
             .map(|l| self.resolve_label(l))
             .collect::<Result<_, _>>()?;
-        let props = self.resolve_props(&node.props, scope)?;
+        let props = self.resolve_props(&node.props, before)?;
         Ok(BoundCreateNode {
             binding,
             labels,

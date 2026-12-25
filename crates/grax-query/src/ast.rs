@@ -313,6 +313,7 @@ mod tests {
             params: &params,
             scope: &scope,
             db: db.database_id(),
+            strict: false,
         };
         let frame = Frame::new(0, 0);
         exprs

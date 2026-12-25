@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{Request, StatusCode};
 use grax::{Database, SchedulerConfig, WriteLimits};
 use grax_core::{LabelId, PropKeyId, PropMap, Value};
 use grax_server::{router, ExecutionService, ServerConfig};
@@ -30,8 +30,12 @@ impl Write for Log {
 }
 
 async fn scrape(app: &axum::Router) -> String {
-    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let request = Request::get("/metrics")
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     String::from_utf8(bytes.to_vec()).unwrap()
 }

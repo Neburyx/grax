@@ -39,8 +39,9 @@ import { GraphMenu, type Item } from './graph-menu.tsx';
 import { Icon, type IconName } from './icon.tsx';
 import '../styles/graph.css';
 
-/** A caption on the canvas is no longer than this. */
+/** A caption on the canvas is no longer than this, and a name shown on hover than that. */
 const CAPTION = 40;
+const WHOLE_NAME = 200;
 
 export const NO_WEBGL =
   'The drawing is not available: this browser gives the page no WebGL 2. The Table view holds the same information.';
@@ -66,6 +67,8 @@ const CONTROLS: { name: string; keys: string[]; icon: IconName; act: (view: View
 ];
 
 const WHOLE = 'The whole graph is in view';
+const RESET = 'Reset the drawing';
+const UNCHANGED = 'Nothing has been changed';
 const FILL = 'Fill the window';
 const LEAVE = 'Leave the full window';
 
@@ -88,6 +91,16 @@ function alone(element: Element): () => void {
   };
 }
 
+/** How far Alt and an arrow move the chosen node, in pixels, and with Shift. */
+const STEP = 8;
+const STRIDE = 32;
+const NUDGES = new Map<string, [right: number, down: number, to: string]>([
+  ['ArrowLeft', [-1, 0, 'left']],
+  ['ArrowRight', [1, 0, 'right']],
+  ['ArrowUp', [0, -1, 'up']],
+  ['ArrowDown', [0, 1, 'down']],
+]);
+
 /** What a key does on the focused drawing: the buttons' keys, and the arrows move it. */
 const KEYS = new Map<string, (view: View) => void>([
   ...CONTROLS.flatMap(({ keys, act }) => keys.map((key) => [key, act] as const)),
@@ -101,14 +114,14 @@ const KEYS = new Map<string, (view: View) => void>([
 const SLICE = 50;
 
 /** Text of the database as the canvas may show it: controls as their escapes, and not long. */
-export function drawnText(text: string): string {
-  const head = bounded(text, CAPTION);
+export function drawnText(text: string, most = CAPTION): string {
+  const head = bounded(text, most);
   const escaped = pieces(head.shown)
     .map((piece) => piece.text)
     .join('')
     .replaceAll('\n', '\\u000A');
-  if (head.more === 0 && escaped.length <= CAPTION) return escaped;
-  return `${bounded(escaped, CAPTION - 1).shown}…`;
+  if (head.more === 0 && escaped.length <= most) return escaped;
+  return `${bounded(escaped, most - 1).shown}…`;
 }
 
 /** A node's name, else its id; a relationship's type. */
@@ -158,7 +171,11 @@ function captioned(graph: Graph): Marked {
   const marks = new Map(legendOf(drawn).entries.map((entry) => [entry.label, entry]));
   const marked = (node: Drawn['nodes'][number]) => {
     const mark = node.entity?.type === 'node' ? marks.get(node.entity.labels[0]) : undefined;
-    return { ...escaped(node), sign: mark?.sign ?? '', slot: mark?.slot ?? 0 };
+    const each = escaped(node);
+    const name = node.entity?.type === 'node' ? node.entity.props.get('name') : undefined;
+    const whole =
+      typeof name === 'string' && name.trim() !== '' ? drawnText(name, WHOLE_NAME) : each.caption;
+    return { ...each, sign: mark?.sign ?? '', slot: mark?.slot ?? 0, whole };
   };
   return { ...drawn, nodes: drawn.nodes.map(marked), edges: drawn.edges.map(escaped) };
 }
@@ -237,7 +254,8 @@ export function idOnlyNote(count: number): string | undefined {
 }
 
 /** The counts by label and type with what is hidden taken off, as for what is left out. */
-function shownCounts({ labels, types, nodes, edges }: Marked, gone: ReturnType<typeof goneOf>) {
+function shownCounts(drawn: Marked, gone: ReturnType<typeof goneOf>) {
+  const { labels, types, nodes, edges, leftOutNodes, leftOutEdges } = drawn;
   const less = <K,>(tallies: Map<K, { drawn: number; all: number }>, keys: K[]) => {
     const copy = new Map([...tallies].map(([key, tally]) => [key, { ...tally }]));
     for (const key of keys) {
@@ -259,6 +277,11 @@ function shownCounts({ labels, types, nodes, edges }: Marked, gone: ReturnType<t
         entity?.type === 'edge' && gone.edges.has(id) ? [entity.relationshipType] : [],
       ),
     ),
+    /** All that is shown, against all of the result. */
+    total: {
+      nodes: { drawn: nodes.length - gone.nodes.size, all: nodes.length + leftOutNodes },
+      edges: { drawn: edges.length - gone.edges.size, all: edges.length + leftOutEdges },
+    },
     idOnly: {
       nodes: nodes.filter((node) => !node.entity && !gone.nodes.has(node.id)).length,
       edges: edges.filter((edge) => !edge.entity && !gone.edges.has(edge.id)).length,
@@ -276,6 +299,8 @@ const arrangements = new WeakMap<Table, Arrangement>();
 const cameras = new WeakMap<Table, CameraState>();
 const chosenOf = new WeakMap<Table, Picked | undefined>();
 const hiddenOf = new WeakMap<Table, Hidden>();
+/** Where the reader has put nodes: the drawing's own record. */
+const placedOf = new WeakMap<Table, Map<string, { x: number; y: number }>>();
 /** The room each arrangement was last made for. */
 const rooms = new WeakMap<Table, { width: number; height: number }>();
 /** Of each drawing that is being prepared or arranged, what stops that. */
@@ -415,6 +440,8 @@ export function GraphView({ id, table, count, head }: Props) {
       }
     };
   }, [fills]);
+  /** Whether the reader has put any node somewhere. */
+  const [moved, setMoved] = useState(() => !!placedOf.get(table)?.size);
   const [hidden, setHidden] = useState(() => hiddenOf.get(table) ?? NOTHING);
   /** What was last done to the drawing, read out. */
   const [told, setTold] = useState('');
@@ -439,6 +466,13 @@ export function GraphView({ id, table, count, head }: Props) {
     const many = hiddenCount(drawn, next);
     setTold(many === 0 ? 'All is shown again.' : `${many.toLocaleString('en-US')} hidden.`);
   };
+  const changed = moved || hiddenNow > 0 || !fits;
+  const reset = () => {
+    change(NOTHING);
+    pick(undefined);
+    shown.current?.reset();
+    setTold('The drawing is reset.');
+  };
   const copy = (text: string, what: string) => {
     const failed = () => setTold(NOT_COPIED);
     if (!navigator.clipboard) return failed();
@@ -461,6 +495,7 @@ export function GraphView({ id, table, count, head }: Props) {
           off: fits ? WHOLE : undefined,
           act: () => shown.current?.fit(),
         },
+        { name: RESET, icon: 'reset', off: changed ? undefined : UNCHANGED, act: reset },
         { name: full ? LEAVE : FILL, icon: full ? 'unfill' : 'fill', act: fill },
       ];
     }
@@ -528,6 +563,7 @@ export function GraphView({ id, table, count, head }: Props) {
       const onRun = () => {
         if (!view) return mine.stopped();
         halt?.();
+        view.still();
         running.delete(onRun);
         setArranging(false);
       };
@@ -562,6 +598,8 @@ export function GraphView({ id, table, count, head }: Props) {
         if (!drawn || stopped.signal.aborted || !container) return;
         graphs.set(table, drawn);
         setDrawn(drawn);
+        const placed = placedOf.get(table) ?? new Map();
+        placedOf.set(table, placed);
         const arrangement = arrangements.get(table) ?? {
           positions: new Map(),
           iterations: 0,
@@ -592,6 +630,8 @@ export function GraphView({ id, table, count, head }: Props) {
           (next) => picker.current(next),
           (target, x, y) => asker.current(target, x, y),
           setFits,
+          placed,
+          () => setMoved(placed.size > 0),
         );
         view.choose(chosenOf.get(table));
         view.hide(goneOf(drawn, hiddenOf.get(table) ?? NOTHING));
@@ -599,10 +639,9 @@ export function GraphView({ id, table, count, head }: Props) {
         unsubscribe = subscribe(view.repaint);
         setName(named(drawn));
         setUnarranged(false);
-        // What the chips, the note's box and the zoom box take of each side, with half a circle
-        // and, below, a name.
+        // What the chips, the note's box and the zoom box take of each side, with half a circle.
         const note = countsNote(drawn) || drawn.nodes.some((node) => !node.entity);
-        const insets = { top: 60, right: 76, bottom: note ? 84 : 48, left: 52 };
+        const insets = { top: 68, right: 80, bottom: note ? 80 : 40, left: 40 };
         const settled = view;
         const room = roomOf(container.clientWidth, container.clientHeight, insets);
         const fit = () => settled.frame(insets, rooms.get(table) ?? room);
@@ -616,12 +655,16 @@ export function GraphView({ id, table, count, head }: Props) {
             setArranging(false);
             setUnarranged(!ok);
             if (ok) fit();
+            settled.still();
           },
           undefined,
           room,
         );
         if (halt) setArranging(true);
-        else running.delete(onRun);
+        else {
+          running.delete(onRun);
+          view.still();
+        }
       };
 
       running.add(onRun);
@@ -645,9 +688,19 @@ export function GraphView({ id, table, count, head }: Props) {
   }, [table, count]);
 
   const press = (event: KeyboardEvent) => {
+    const target = event.target as HTMLElement;
+    const nudge = NUDGES.get(event.key);
+    if (event.altKey && !event.ctrlKey && !event.metaKey && nudge) {
+      if (target !== stage.current || picked?.kind !== 'node') return;
+      // Else the browser goes back or forward.
+      event.preventDefault();
+      const by = event.shiftKey ? STRIDE : STEP;
+      const [right, down, to] = nudge;
+      shown.current?.nudge(picked.id, right * by, down * by);
+      return setTold(`Node moved ${to}.`);
+    }
     // With these held a key is the page's or the browser's.
     if (event.ctrlKey || event.metaKey || event.altKey) return;
-    const target = event.target as HTMLElement;
     // The view of a whole value closes itself.
     if (event.key === 'Escape' && !target.closest('.details')) {
       if (!picked) return full ? setFull(false) : undefined;
@@ -775,7 +828,12 @@ export function GraphView({ id, table, count, head }: Props) {
                 {...(name && {
                   role: 'img',
                   'aria-label': name,
-                  'aria-keyshortcuts': ['Enter', 'Escape', ...KEYS.keys()].join(' '),
+                  'aria-keyshortcuts': [
+                    'Enter',
+                    'Escape',
+                    ...KEYS.keys(),
+                    ...[...NUDGES.keys()].map((key) => `Alt+${key}`),
+                  ].join(' '),
                   tabIndex: 0,
                 })}
               />
@@ -826,6 +884,15 @@ export function GraphView({ id, table, count, head }: Props) {
                   );
                 })}
                 <button
+                  type="button"
+                  aria-label={`${RESET}: result ${id}`}
+                  title={name && !changed ? UNCHANGED : RESET}
+                  aria-disabled={!name || !changed}
+                  onClick={() => name && changed && reset()}
+                >
+                  <Icon name="reset" />
+                </button>
+                <button
                   ref={filler}
                   type="button"
                   aria-label={`${full ? LEAVE : FILL}: result ${id}`}
@@ -857,6 +924,7 @@ export function GraphView({ id, table, count, head }: Props) {
                 labels={counts.labels}
                 types={counts.types}
                 idOnly={counts.idOnly}
+                total={counts.total}
                 onMore={(button) => {
                   const box = button.getBoundingClientRect();
                   ask(picked, box.left, box.bottom + 2);

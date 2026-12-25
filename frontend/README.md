@@ -39,21 +39,30 @@ A pnpm workspace with one application and three packages:
   drawing with Sigma on WebGL 2. The page loads the drawing code only when a graph is first shown.
 
 A finished result with a node, a relationship or a path in any cell opens on **Graph**. Each node and
-relationship is drawn once. A node shows two letters of its first label inside and its name, else
-its id, below; a relationship shows its type where the line has room. What a path or a relationship
+relationship is drawn once. A node has the colour of its first
+label and shows its name, else its id, inside, on up to three lines; the whole name shows on hover.
+A relationship shows its type along its line where there is room. What a path or a relationship
 names and the statement did not return is a dashed node or a line with no head, known by its id. At
 most 1,000 nodes and 3,000 relationships are drawn, and a note says how many of how many. At most
 three drawings are kept at once; one scrolled away is drawn again as it was left.
 
 A wheel zooms the drawing about the pointer, and a scroll of the page that began outside it goes on
 over it. A drag moves it, with one finger too; two fingers scroll the page. The box at the lower
-right zooms in, zooms out, fits, and fills the window. **Fit to view** is off while the whole graph is
+right zooms in, zooms out, fits, resets, and fills the window. **Fit to view** is off while the whole graph is
 in view. On the focused drawing `+`, `-` and `0` do the first three, the arrows move it, `Enter` and
 `Shift+Enter` step through the nodes, and `Escape` gives up the choice.
 
 **Fill the window** gives the drawing, with its panel, the whole window of the page (not the whole
 screen), under one line with the statement and how it ended. The rest of the page takes no focus
 until **Leave the full window** or `Escape` brings the drawing back; a new run does so too.
+
+A node can be dragged to another place, by mouse, pen or finger, and it keeps that place for as long
+as the result's card; `Escape` during the drag puts it back. With a node chosen, `Alt` and an arrow
+move it a step, `Shift` with them a longer one; on the focused drawing the browser does not take
+`Alt+Left` or `Alt+Right` for back and forward.
+
+**Reset the drawing** puts the nodes back where the layout had them, shows all that was hidden, gives
+up the choice and fits the view; it asks nothing.
 
 A right click, a long press, the Menu key or `Shift+F10` opens a menu for a node, a relationship or
 the drawing: hide it, hide the neighbours that hang on it alone, show only it and its neighbours,

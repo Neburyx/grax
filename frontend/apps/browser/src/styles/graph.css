@@ -13,6 +13,8 @@
 }
 
 .graph-stage {
+  /* A drag of a node selects no text of the page. */
+  user-select: none;
   /* What is written over the drawing covers this box alone. */
   position: relative;
   /* Never all of the window, so that the page can be scrolled past it, also when zoomed far in. */
@@ -112,11 +114,9 @@
   display: inline-grid;
   flex: none;
   place-items: center;
-  width: 18px;
-  height: 18px;
-  overflow: hidden;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
-  font: 700 8px var(--font);
   fill: none;
   stroke: currentcolor;
   stroke-dasharray: 3 2;
@@ -210,7 +210,11 @@
 }
 
 .graph-over {
-  cursor: pointer;
+  cursor: grab;
+}
+
+.graph-dragging {
+  cursor: grabbing;
 }
 
 .graph-open {

@@ -80,10 +80,7 @@ export function startLayout(
     ...(room && {
       room: {
         ...room,
-        ...written(
-          drawing.mapNodes((_id, { label }) => label),
-          drawing.mapEdges((_id, { label }) => label),
-        ),
+        ...written(drawing.mapEdges((_id, { label }) => label)),
       },
     }),
   });

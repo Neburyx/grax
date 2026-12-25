@@ -38,10 +38,14 @@ interface Props {
   types: Map<string, Tally>;
   /** Nodes and relationships known by their id alone. */
   idOnly: { nodes: number; edges: number };
+  /** All nodes and relationships, for the headings. */
+  total: { nodes: Tally; edges: Tally };
   onClose: () => void;
   /** Asks for the menu of the chosen one, at its button. */
   onMore: (button: HTMLElement) => void;
 }
+
+type Counts = Pick<Props, 'labels' | 'types' | 'idOnly' | 'total'>;
 
 const count = ({ drawn, all }: Tally) =>
   drawn === all
@@ -57,24 +61,26 @@ function Chips<K>({ entries, chip }: { entries: [K, Tally][]; chip: (key: K) => 
   return entries.slice(0, MOST).map(([key, tally]) => (
     <li key={String(key)} className={`graph-chip ${chip(key)}`}>
       <DbText text={key === undefined ? 'No label' : String(key)} limit={NAME} />{' '}
-      <span>{count(tally)}</span>
+      <span>({count(tally)})</span>
     </li>
   ));
 }
 
-function Overview({ labels, types, idOnly }: Pick<Props, 'labels' | 'types' | 'idOnly'>) {
+function Overview({ labels, types, idOnly, total }: Counts) {
   const byId = (many: number) =>
-    many > 0 && <li className="graph-chip graph-by-id">Id only {many.toLocaleString('en-US')}</li>;
+    many > 0 && (
+      <li className="graph-chip graph-by-id">Id only ({many.toLocaleString('en-US')})</li>
+    );
   return (
     <>
-      <h4>Nodes</h4>
+      <h4>Nodes ({count(total.nodes)})</h4>
       <ul className="graph-chips">
         <Chips entries={[...labels]} chip={(label) => `graph-solid graph-n${labelSlot(label)}`} />
         {byId(idOnly.nodes)}
       </ul>
       {(types.size > 0 || idOnly.edges > 0) && (
         <>
-          <h4>Relationships</h4>
+          <h4>Relationships ({count(total.edges)})</h4>
           <ul className="graph-chips">
             <Chips entries={[...types]} chip={() => 'graph-neutral'} />
             {byId(idOnly.edges)}
@@ -223,7 +229,7 @@ export function GraphDetails(props: Props) {
           ×
         </button>
       </header>
-      {!item && <Overview labels={labels} types={types} idOnly={idOnly} />}
+      {!item && <Overview labels={labels} types={types} idOnly={idOnly} total={props.total} />}
       {item && (
         <button
           type="button"

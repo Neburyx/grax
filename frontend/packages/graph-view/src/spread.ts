@@ -4,33 +4,33 @@ import type { Position } from './graph.ts';
 /** The room that a drawing is to fill, in pixels of the screen. */
 export type Room = { width: number; height: number };
 /** How wide each node's name and each relationship's type are written, in pixels. */
-export type Written = { names: number[]; types: number[] };
+export type Written = { types: number[] };
 export type Insets = { top: number; right: number; bottom: number; left: number };
 
 /** What of a box of this size a drawing may fill. A narrow one has less to spare at its sides. */
 export function roomOf(width: number, height: number, insets: Insets): Room {
   const narrow = width < 640;
-  const left = narrow ? 30 : insets.left;
-  const right = narrow ? 46 : insets.right;
+  const left = narrow ? 34 : insets.left;
+  const right = narrow ? 62 : insets.right;
   return { width: width - left - right, height: height - insets.top - insets.bottom };
 }
 
-/** Near enough to what is written: a little over 7 pixels a letter, and 6.8 for a type. */
-export const written = (names: string[], types: string[]): Written => ({
-  names: names.map((name) => name.length * 7),
-  types: types.map((type) => type.length * 6.8),
+/** Near enough to what is written: a little over 6 pixels a letter of a type. */
+export const written = (types: string[]): Written => ({
+  types: types.map((type) => type.length * 6.4),
 });
 
 /** More nodes than this are drawn small, and left where the layout has them. */
 export const SPREAD_MOST = 150;
-/** A node's circle, and its name below it: as `draw.ts` draws them. */
-export const RADIUS = 19;
-const NAME_DOWN = 30;
-const NAME_HALF_HIGH = 7;
-const GAP = 8;
+/** Of a node's circle, which holds its name: as `draw.ts` draws it. */
+export const RADIUS = 28;
+/** Between two circles at least, so that a line between them is seen. */
+const GAP = 24;
+/** A node is kept this far from a line that is not its own, beyond its radius. */
+const OFF = 6;
 const SMALL_BOX = 560;
 /** A line that carries a type is at least this much longer than the type: the circles and head. */
-const TYPE_ROOM = 2 * RADIUS + 34;
+const TYPE_ROOM = 2 * RADIUS + 22;
 /** The most that one direction is stretched more than the other. */
 export const STRETCH = 3;
 /** Rounds of pushing apart; after `HELD` of them the room and the types give way. */
@@ -94,11 +94,11 @@ const TURNS = 16;
 function clear(
   points: Position[],
   edges: [number, number][],
-  { names, types }: Written,
+  { types }: Written,
   gap: number,
   small: boolean,
 ): void {
-  const near = RADIUS + gap;
+  const near = RADIUS + Math.min(gap, OFF);
   const own: number[][] = points.map(() => []);
   for (const [at, [source, target]] of edges.entries()) {
     if (source === target) continue;
@@ -133,20 +133,9 @@ function clear(
   };
   const crowds = (i: number) => {
     const a = points[i] as Position;
-    const hit = (dx: number, dy: number, wide: number, high: number) =>
-      Math.abs(dx) < wide - 0.5 && Math.abs(dy) < high - 0.5;
-    const high = RADIUS + NAME_HALF_HIGH + 2;
-    return points.some((b, j) => {
-      if (i === j) return false;
-      const [dx, dy] = [b.x - a.x, b.y - a.y];
-      const [wa, wb] = [(names[i] ?? 0) / 2, (names[j] ?? 0) / 2];
-      return (
-        Math.hypot(dx, dy) < 2 * RADIUS + gap - 0.5 ||
-        hit(dx, dy + NAME_DOWN, wa + RADIUS + 2, high) ||
-        hit(dx, dy - NAME_DOWN, wb + RADIUS + 2, high) ||
-        hit(dx, dy, wa + wb + 4, 2 * NAME_HALF_HIGH + 2)
-      );
-    });
+    return points.some(
+      (b, j) => i !== j && Math.hypot(b.x - a.x, b.y - a.y) < 2 * RADIUS + Math.min(gap, OFF) - 0.5,
+    );
   };
   /** How many of its lines have no room for their type. */
   const cramped = (node: number) =>
@@ -179,7 +168,7 @@ function clear(
   // Each try looks at every line and node: so many of those looks at most, as in the rounds.
   let tries = Math.ceil((2 * LOOKS) / Math.max(1, edges.length + points.length));
   /** Moves one node to the nearest place that leaves it with fewer faults and nothing worse. */
-  const shift = (node: number) => {
+  const shift = (node: number, loose: boolean) => {
     const point = points[node] as Position;
     const [before, tight] = [faults(node), cramped(node)];
     const from = { x: point.x, y: point.y };
@@ -187,20 +176,27 @@ function clear(
       if (tries-- <= 0) return false;
       point.x = from.x + x;
       point.y = from.y + y;
-      if (fills() && !crowds(node) && cramped(node) <= tight && faults(node) < before) return true;
+      if (fills() && !crowds(node) && (loose || cramped(node) <= tight) && faults(node) < before)
+        return true;
       point.x = from.x;
       point.y = from.y;
       return false;
     });
   };
   for (let pass = 0; pass < PASSES; pass++) {
+    // A line's type may give way, in the later passes, to a node that would else stay on a line.
+    const loose = pass >= PASSES / 2;
     let moved = false;
     for (let node = 0; node < points.length; node++) {
       for (let at = 0; at < edges.length && tries > 0; at++) {
-        if (on(node, at) && [node, ...(edges[at] as [number, number])].some(shift)) moved = true;
+        if (
+          on(node, at) &&
+          [node, ...(edges[at] as [number, number])].some((each) => shift(each, loose))
+        )
+          moved = true;
       }
     }
-    if (!moved) break;
+    if (!moved && loose) break;
   }
 }
 
@@ -208,12 +204,12 @@ function clear(
 function place(
   positions: Position[],
   edges: [number, number][],
-  { width, height, names, types }: Room & Written,
+  { width, height, types }: Room & Written,
   /** Whether the box asked for is small, which the room given here need not tell. */
   small: boolean,
 ): Position[] {
   // A small box has no room to hold lines long for their types: a type that does not fit is hidden.
-  const gap = small ? 3 : GAP;
+  const gap = small ? 6 : GAP;
   const level0 = level(positions);
   // The longer axis along the longer side.
   const points = height > width ? level0.map(({ x, y }) => ({ x: -y, y: x })) : level0;
@@ -224,14 +220,6 @@ function place(
     a.y -= (dy * by) / 2;
     b.x += (dx * by) / 2;
     b.y += (dy * by) / 2;
-  };
-  /** Pushes two boxes apart the shorter way, where they overlap. */
-  const boxes = (a: Position, b: Position, dx: number, dy: number, wide: number, high: number) => {
-    const [ox, oy] = [wide - Math.abs(dx), high - Math.abs(dy)];
-    if (ox <= 0 || oy <= 0) return false;
-    if (oy <= ox) part(a, b, 0, dy < 0 ? -1 : 1, oy);
-    else part(a, b, dx < 0 ? -1 : 1, 0, ox);
-    return true;
   };
   /** At least `far` between the middles of two nodes. */
   const radial = (i: number, j: number, far: number) => {
@@ -255,16 +243,9 @@ function place(
         if (source !== target && radial(source, target, need)) moved = true;
       }
     }
-    for (const [i, a] of points.entries()) {
+    for (let i = 0; i < points.length; i++) {
       for (let j = i + 1; j < points.length; j++) {
-        const b = points[j] as Position;
         if (radial(i, j, 2 * RADIUS + gap)) moved = true;
-        const [wa, wb] = [(names[i] ?? 0) / 2, (names[j] ?? 0) / 2];
-        const high = RADIUS + NAME_HALF_HIGH + 2;
-        // The name of each on the circle of the other, then on the other's name.
-        if (boxes(a, b, b.x - a.x, b.y - a.y + NAME_DOWN, wa + RADIUS + 2, high)) moved = true;
-        if (boxes(a, b, b.x - a.x, b.y - a.y - NAME_DOWN, wb + RADIUS + 2, high)) moved = true;
-        if (boxes(a, b, b.x - a.x, b.y - a.y, wa + wb + 4, 2 * NAME_HALF_HIGH + 2)) moved = true;
       }
     }
     if (round < held) {
@@ -276,7 +257,7 @@ function place(
     if (!moved) break;
   }
   fill(points, { width, height }, true);
-  clear(points, edges, { names, types }, gap, small);
+  clear(points, edges, { types }, gap, small);
   return points;
 }
 
@@ -313,7 +294,7 @@ function reach(points: Position[], edges: [number, number][]): number {
 
 /**
  * Pure: the settled positions, in pixels about the middle of the room, stretched to its shape, with
- * no circle or name on another, and lines long enough for their types where there is room.
+ * no circle on another, and lines long enough for their types where there is room.
  */
 export function spread(
   positions: Position[],

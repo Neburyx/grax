@@ -82,6 +82,7 @@ const ICONS = {
       <path d="M8 2v2.5M8 14v-2.5M2 8h2.5M14 8h-2.5" />
     </>
   ),
+  reset: <path d="M5.5 2.5L2.5 5.5l3 3M2.5 5.5h7a4 4 0 0 1 0 8H6" />,
   fill: <path d="M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3" />,
   unfill: <path d="M5.5 2.5v3h-3M13.5 5.5h-3v-3M10.5 13.5v-3h3M2.5 10.5h3v3" />,
   params: (

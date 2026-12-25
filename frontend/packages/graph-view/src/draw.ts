@@ -5,8 +5,9 @@ import Sigma from 'sigma';
 import { layerFill, layerPlain, pathCurved, pathLine, pathLoop } from 'sigma/rendering';
 import type { CameraState } from 'sigma/types';
 import { type Colours, type Drawing, mapGraph, type Position } from './graph.ts';
+import { inCircle, LINE_HEIGHT, NAME_SIZE } from './label.ts';
 import type { Drawn } from './limits.ts';
-import { type Insets, type Room, roomOf, SPREAD_MOST, spread, written } from './spread.ts';
+import { type Insets, RADIUS, type Room, roomOf, SPREAD_MOST, spread, written } from './spread.ts';
 import { wheelGuard } from './wheel.ts';
 
 export type { CameraState };
@@ -21,13 +22,13 @@ export type Paint = {
   font: string;
   /** Of the lines of what is chosen or under the pointer. */
   accent: string;
-  /** The colour of the letters on the fill of this slot. */
+  /** The colour of what is written on the fill of this slot. */
   ink: (slot: number) => string;
 };
 
-/** The letters inside a node, and the slot of its colour. */
+/** A node's sign, the slot of its colour, and its name where the caption is cut. */
 export type Marked = Omit<Drawn, 'nodes'> & {
-  nodes: (Drawn['nodes'][number] & { sign: string; slot: number })[];
+  nodes: (Drawn['nodes'][number] & { sign: string; slot: number; whole: string })[];
 };
 
 /** One node or relationship of the drawing. */
@@ -64,6 +65,12 @@ export type View = {
   pan: (right: number, down: number) => void;
   /** Where the reader has zoomed and panned to, to be given to a later drawing. */
   camera: () => CameraState;
+  /** The layout has stopped moving nodes: from now on the reader may. */
+  still: () => void;
+  /** Moves a node by this many pixels of the screen, as a drag would. */
+  nudge: (id: string, right: number, down: number) => void;
+  /** Puts every node back to the layout's place, and the view to its fit. */
+  reset: () => void;
   /** Gives back the context and everything that was put into the container. */
   kill: () => void;
 };
@@ -77,33 +84,39 @@ const RESTED = 200;
 /** How long a finger rests to ask for the menu, and how far it may stray meanwhile. */
 const LONG = 500;
 const SLACK = 8;
+/** A mouse or pen that has moved this far is dragging; a finger, as far as `SLACK`. */
+const DRAG = 4;
+/** A layout narrower or lower than this counts as this large, for where a moved node is kept. */
+const LEAST = 100;
 /** How far outside the box a line's ends may be and its type still be placed. */
 const BEYOND = 100;
 
-/** In pixels at the first fit: the radius of a node. */
-const RADIUS = 19;
 /** With more nodes than this they are drawn small, as they are not spread apart. */
 const SMALL_FROM = 151;
 const SMALL = 8;
 const SMALLEST = 3;
-const EDGE_WIDTH = 1.75;
-/** A head of two strokes, in widths of the line. */
-const HEAD = { length: 18 / EDGE_WIDTH, width: 20 / EDGE_WIDTH };
-/** Smaller than this on screen, a node has no letters and no name, and no line a type. */
+const EDGE_WIDTH = 1;
+const LIT_WIDTH = 1.75;
+/** A filled head, in widths of the line. */
+const HEAD = { length: 10, width: 8 };
+/** Smaller than this on screen, the ring of a node and its dashes are not drawn. */
 const LEGIBLE = 9;
-const chevron = {
-  name: 'chevron',
+/** With a smaller radius than this, nothing is written in a node or on a line. */
+const READABLE = 18;
+const TYPE_SIZE = 10;
+/** From a line to the middle of its type. */
+const ABOVE = 7;
+const triangle = {
+  name: 'triangle',
   length: HEAD.length,
   widthFactor: HEAD.width,
   uniforms: [],
   attributes: [],
-  glsl: `float extremity_chevron(vec2 uv, float lengthRatio, float widthRatio) {
+  glsl: `float extremity_triangle(vec2 uv, float lengthRatio, float widthRatio) {
   vec2 p = vec2(uv.x, abs(uv.y));
-  vec2 a = vec2(0.0, 0.5 * widthRatio - 0.5);
-  vec2 ab = vec2(lengthRatio - 0.5, 0.0) - a;
-  float arm = length(p - a - ab * clamp(dot(p - a, ab) / dot(ab, ab), 0.0, 1.0));
-  float shaft = length(p - vec2(clamp(p.x, 0.0, lengthRatio - 0.5), 0.0));
-  return min(arm, shaft) - 0.5;
+  float half_ = 0.5 * widthRatio;
+  float slant = (p.y * lengthRatio + (p.x - lengthRatio) * half_) / length(vec2(lengthRatio, half_));
+  return max(-p.x, slant);
 }`,
 };
 
@@ -170,7 +183,17 @@ function measured(context: CanvasRenderingContext2D, drawn: Marked) {
   const pairs = new Map<string, number>();
   for (const edge of drawn.edges) pairs.set(between(edge), (pairs.get(between(edge)) ?? 0) + 1);
   const widths = new Map<string, number>();
+  const wrapped = new Map<string, string[]>();
   return {
+    /** A name as it stands in its circle; the context's font is that of the first fit. */
+    lines(name: string): string[] {
+      let lines = wrapped.get(name);
+      if (!lines) {
+        lines = inCircle(name, (text) => context.measureText(text).width);
+        wrapped.set(name, lines);
+      }
+      return lines;
+    },
     /** Whether another line runs between the same two nodes. */
     paired: (edge: { source: string; target: string }) => (pairs.get(between(edge)) ?? 0) > 1,
     /** Of a text in the context's font, measured once. */
@@ -217,19 +240,13 @@ function write(
   const words = taken();
   const near = chosen && related(drawn, chosen);
   const faded = (stays: boolean) => (stays ? 1 : 1 - DIM);
-  /** With the canvas behind each letter, so that no line runs through it. */
-  const over = (text: string, x: number, y: number, colour: string) => {
-    context.lineWidth = 4;
-    context.strokeStyle = paint.canvas;
-    context.strokeText(text, x, y);
-    context.fillStyle = colour;
-    context.fillText(text, x, y);
-  };
   const seen = drawn.nodes
     .filter((node) => renderer.getNodeDisplayData(node.id)?.visibility !== 'hidden')
     .map((node) => ({ node, ...at(node.id) }))
     .filter(({ x, y }) => x > -200 && y > -100 && x < width + 200 && y < height + 100);
 
+  // What is written grows and shrinks with its circle.
+  const scale = radius / RADIUS;
   for (const { node, x, y } of seen) {
     circles.add([x - radius, y - radius, x + radius, y + radius]);
     context.globalAlpha = faded(!near || near.nodes.has(node.id));
@@ -241,49 +258,55 @@ function write(
       context.strokeStyle = picked ? paint.text : paint.control;
       context.stroke();
     }
-    context.beginPath();
-    context.arc(x, y, Math.max(0, radius - 1), 0, 2 * Math.PI);
-    context.setLineDash(node.entity ? [] : [3, 3]);
-    context.lineWidth = 2;
-    context.strokeStyle = node.entity ? paint.canvas : paint.control;
-    // On a small node the ring would leave nothing of it to see.
-    if (radius >= LEGIBLE) context.stroke();
-    context.setLineDash([]);
-    if (radius < LEGIBLE) continue;
-    context.font = `700 11px ${paint.font}`;
-    context.fillStyle = node.entity ? paint.ink(node.slot) : paint.muted;
-    context.fillText(node.entity ? node.sign : 'id', x, y);
+    // On a small node a ring would leave nothing of it to see.
+    if (!node.entity && radius >= LEGIBLE) {
+      context.beginPath();
+      context.arc(x, y, radius - 1, 0, 2 * Math.PI);
+      context.setLineDash([3, 3]);
+      context.lineWidth = 1.5;
+      context.strokeStyle = paint.control;
+      context.stroke();
+      context.setLineDash([]);
+    }
   }
-  if (radius < LEGIBLE) return;
-
-  context.font = `600 12px ${paint.font}`;
-  for (const { node, x, y } of seen) {
-    const half = held.width(node.caption) / 2;
-    const top = y + radius + 4;
-    const box: Box = [x - half, top, x + half, top + 14];
-    if (words.has(box) || circles.has(box)) continue;
-    words.add(box);
-    context.globalAlpha = faded(!near || near.nodes.has(node.id));
-    over(node.caption, x, top + 7, paint.text);
+  if (radius >= READABLE) {
+    context.fillStyle = paint.text;
+    for (const { node, x, y } of seen) {
+      context.globalAlpha = faded(!near || near.nodes.has(node.id));
+      context.fillStyle = node.entity ? paint.ink(node.slot) : paint.muted;
+      context.font = `400 ${NAME_SIZE}px ${paint.font}`;
+      const lines = held.lines(node.caption);
+      context.font = `400 ${NAME_SIZE * scale}px ${paint.font}`;
+      for (const [at, line] of lines.entries()) {
+        context.fillText(line, x, y + (at - (lines.length - 1) / 2) * LINE_HEIGHT * scale);
+      }
+    }
   }
 
-  context.font = `500 10.5px ${paint.font}`;
+  context.font = `400 ${TYPE_SIZE}px ${paint.font}`;
+  const spelled = new Map<string, number>();
+  for (const { caption } of drawn.edges) {
+    if (radius >= READABLE && !spelled.has(caption)) spelled.set(caption, held.width(caption));
+  }
+  context.font = `400 ${TYPE_SIZE * scale}px ${paint.font}`;
   const outside = (a: { x: number; y: number }, b: { x: number; y: number }) =>
     Math.max(a.x, b.x) < -BEYOND ||
     Math.min(a.x, b.x) > width + BEYOND ||
     Math.max(a.y, b.y) < -BEYOND ||
     Math.min(a.y, b.y) > height + BEYOND;
-  for (const edge of drawn.edges) {
+  for (const edge of radius >= READABLE ? drawn.edges : []) {
     const data = renderer.getEdgeDisplayData(edge.id) as unknown as Record<string, number>;
     if ((data as { visibility?: unknown }).visibility === 'hidden') continue;
     // Out of sight, a line's type is not placed.
     const [a, b] = [at(edge.source), at(edge.target)];
     if (outside(a, b)) continue;
-    const text = held.width(edge.caption);
+    const text = (spelled.get(edge.caption) as number) * scale;
     let middle: { x: number; y: number };
     let angle = 0;
     let along = { x: 0, y: 0 };
     let slack = 0;
+    /** To which side of the line its type stands: the outer one of a curve. */
+    let side = -1;
     if (edge.source === edge.target) {
       // Beyond the loop, which leaves its node up and to the right.
       middle = { x: a.x + 1.4 * radius + text / 2, y: a.y - 1.6 * radius };
@@ -300,6 +323,8 @@ function write(
       const length = Math.hypot(b.x - a.x, b.y - a.y);
       if (text > length - 2 * radius - 4) continue;
       angle = Math.atan((b.y - a.y) / (b.x - a.x || 1e-9));
+      const lies = (b.y + a.y) / 2;
+      if (bend && (middle.y - lies) * Math.cos(angle) > 0.5) side = 1;
       // Along the line, towards one end or the other, where the middle is not clear.
       along = { x: (b.x - a.x) / length, y: (b.y - a.y) / length };
       slack = Math.min((length - 2 * radius - 4 - text) / 2, length * 0.3);
@@ -310,13 +335,16 @@ function write(
       const count = Math.ceil(text / 8);
       return Array.from({ length: count + 1 }, (_, step) => {
         const off = (step / count - 0.5) * (text - 6);
-        return [x + off * cos - 3, y + off * sin - 4, x + off * cos + 3, y + off * sin + 4] as Box;
+        const [cx, cy] = [x + off * cos, y + off * sin];
+        return [cx - 3, cy - 4, cx + 3, cy + 4] as Box;
       });
     };
     const place = [0, 0.5, -0.5, 1, -1]
       .map((share) => {
-        const x = middle.x + along.x * slack * share;
-        const y = middle.y + along.y * slack * share;
+        // A loop's type is beside it already; a line's stands off the line.
+        const off = edge.source === edge.target ? 0 : side * ABOVE * scale;
+        const x = middle.x + along.x * slack * share - sin * off;
+        const y = middle.y + along.y * slack * share + cos * off;
         return { x, y, boxes: covered(x, y) };
       })
       .find(({ boxes }) => !boxes.some((box) => circles.has(box) || words.has(box)));
@@ -326,15 +354,50 @@ function write(
     context.translate(place.x, place.y);
     context.rotate(angle);
     context.globalAlpha = faded(!near || near.edges.has(edge.id));
-    over(edge.caption, 0, 0, paint.muted);
+    context.fillStyle = paint.muted;
+    context.fillText(edge.caption, 0, 0);
     context.restore();
   }
-  // The name under the pointer over all others, also one that had no room.
+  // The whole name of what is under the pointer, over all else.
   const lifted = seen.find(({ node }) => node.id === hovered);
   if (lifted) {
     context.globalAlpha = 1;
-    context.font = `700 12px ${paint.font}`;
-    over(lifted.node.caption, lifted.x, lifted.y + radius + 11, paint.text);
+    context.font = `400 12px ${paint.font}`;
+    tip(context, lifted.node.whole, lifted.x, lifted.y, radius + 8, width, paint);
+  }
+}
+
+/** A name on a small box of its own above its node, or below where there is no room above. */
+function tip(
+  context: CanvasRenderingContext2D,
+  name: string,
+  x: number,
+  y: number,
+  clear: number,
+  across: number,
+  paint: Paint,
+): void {
+  const most = Math.min(260, across - 16);
+  const lines: string[] = [''];
+  for (const glyph of name) {
+    const line = lines.at(-1) as string;
+    if (line && context.measureText(line + glyph).width > most) lines.push(glyph);
+    else lines[lines.length - 1] = line + glyph;
+  }
+  const wide = Math.max(...lines.map((line) => context.measureText(line).width)) + 14;
+  const high = lines.length * 15 + 7;
+  const left = Math.max(4, Math.min(x - wide / 2, across - wide - 4));
+  const top = y - clear - high > 4 ? y - clear - high : y + clear;
+  context.fillStyle = paint.canvas;
+  context.strokeStyle = paint.control;
+  context.lineWidth = 1;
+  context.beginPath();
+  context.roundRect(left, top, wide, high, 5);
+  context.fill();
+  context.stroke();
+  context.fillStyle = paint.text;
+  for (const [at, line] of lines.entries()) {
+    context.fillText(line, left + wide / 2, top + 11 + at * 15);
   }
 }
 
@@ -379,8 +442,8 @@ function paintLines(
       near?.edges.has(id) ||
       (hovered !== undefined && (shapes.source(id) === hovered || shapes.target(id) === hovered));
     const color = lit ? accent : chosen ? mix(plain, canvas, DIM) : plain;
-    const head = shapes.getEdgeAttribute(id, 'arrow') ? 'chevron' : 'none';
-    shapes.mergeEdgeAttributes(id, { color, head, width: lit ? 3 : EDGE_WIDTH });
+    const head = shapes.getEdgeAttribute(id, 'arrow') ? 'triangle' : 'none';
+    shapes.mergeEdgeAttributes(id, { color, head, width: lit ? LIT_WIDTH : EDGE_WIDTH });
   }
 }
 
@@ -413,6 +476,14 @@ export function draw(
   asked?: Asked,
   /** Told whenever it changes whether "fit" would leave the view as it is. */
   fitting?: (fits: boolean) => void,
+  /**
+   * Where the reader has put nodes, by id, in shares of the layout's width and height about its
+   * middle: so a node keeps its place among the others when they are spread anew. Kept up here, and
+   * given to a later drawing.
+   */
+  placed: Map<string, Position> = new Map(),
+  /** Told when a node has been moved, or all of them put back. */
+  placing?: () => void,
 ): View {
   let now = paint();
   const stress: Stress = {};
@@ -432,7 +503,7 @@ export function draw(
       nodes: { layers: [layerFill()] },
       edges: {
         paths: [pathLine(), pathCurved(), pathLoop()],
-        extremities: [chevron],
+        extremities: [triangle],
         layers: [layerPlain()],
       },
     },
@@ -481,13 +552,24 @@ export function draw(
   const sheet = container.appendChild(document.createElement('canvas'));
   sheet.className = 'graph-marks';
   const held = measured(sheet.getContext('2d') as CanvasRenderingContext2D, drawn);
+  /** Whether a node that the reader has put somewhere is out of the box in this view. */
+  const outside = (view: CameraState) => {
+    const { width, height } = renderer.getDimensions();
+    return [...placed.keys()].some((id) => {
+      const data = renderer.getNodeDisplayData(id);
+      if (!data) return false;
+      const at = renderer.framedGraphToViewport(data, { cameraState: view });
+      return at.x < 0 || at.y < 0 || at.x > width || at.y > height;
+    });
+  };
   /** Where "fit" takes the camera: whole, the drawing is fitted as it was first. */
   const fitted = (): CameraState => {
     const whole = { x: 0.5, y: 0.5, ratio: 1, angle: 0 };
     const shown = drawing.filterNodes(
       (id) => renderer.getNodeDisplayData(id)?.visibility !== 'hidden',
     );
-    if (shown.length === 0 || shown.length === drawing.order) return whole;
+    if (shown.length === 0) return whole;
+    if (shown.length === drawing.order && !outside(whole)) return whole;
     const places = shown.map((id) =>
       renderer.framedGraphToViewport(renderer.getNodeDisplayData(id) as Position),
     );
@@ -557,7 +639,10 @@ export function draw(
     renderer.on(twice, (event: { preventSigmaDefault: () => void }) => event.preventSigmaDefault());
   }
   renderer.on('enterNode', ({ node }) => hover(node));
-  renderer.on('leaveNode', () => hover(undefined));
+  renderer.on('leaveNode', () => {
+    // A node that is dragged stays the one under the pointer.
+    if (!held_) hover(undefined);
+  });
 
   const pan = (right: number, down: number) => {
     const { width, height } = renderer.getDimensions();
@@ -615,10 +700,10 @@ export function draw(
     fingers.set(event.pointerId, here);
     if (event.type === 'pointerdown') {
       clearTimeout(pressing);
-      longPressed = false;
       from = here;
       if (fingers.size > 1) return;
       pressing = window.setTimeout(() => {
+        drop();
         longPressed = true;
         asked?.(under(here.x, here.y), here.x, here.y);
       }, LONG);
@@ -626,13 +711,161 @@ export function draw(
     }
     // A finger that has moved this far is dragging.
     if (Math.hypot(here.x - from.x, here.y - from.y) > SLACK) clearTimeout(pressing);
-    if (event.type !== 'pointermove' || !was || longPressed) return;
+    if (event.type !== 'pointermove' || !was || longPressed || held_) return;
     const [right, down] = [was.x - event.clientX, was.y - event.clientY];
     if (fingers.size > 1) scroller(container)?.scrollBy(0, down / fingers.size);
     else pan(right / container.clientWidth, down / container.clientHeight);
   };
   const touches = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const;
   for (const type of touches) container.addEventListener(type, touch);
+
+  /** The places of the layout for the box there is, without what the reader has moved. */
+  let base: Map<string, Position> | undefined;
+  const places = () =>
+    new Map(drawing.mapNodes((id, at): [string, Position] => [id, { x: at.x, y: at.y }]));
+  /** The middle and size of a layout. */
+  const extentOf = (layout: Map<string, Position>) => {
+    let [left, right, low, high] = [
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ];
+    for (const { x, y } of layout.values()) {
+      [left, right] = [Math.min(left, x), Math.max(right, x)];
+      [low, high] = [Math.min(low, y), Math.max(high, y)];
+    }
+    return {
+      x: (left + right) / 2,
+      y: (low + high) / 2,
+      width: Math.max(right - left, LEAST),
+      height: Math.max(high - low, LEAST),
+    };
+  };
+  /** A layout with the nodes that the reader has moved in their own places among it. */
+  const withPlaced = (layout: Map<string, Position>) => {
+    if (placed.size === 0) return layout;
+    const { x, y, width, height } = extentOf(layout);
+    const all = new Map(layout);
+    for (const [id, share] of placed) {
+      if (all.has(id)) all.set(id, { x: x + share.x * width, y: y + share.y * height });
+    }
+    return all;
+  };
+
+  let still = false;
+  /** Before a node is first moved: the box of the graph stays, so that nothing else does move. */
+  const hold = () => {
+    base ??= places();
+    if (box) return;
+    const { x, y } = renderer.getBBox();
+    box = [...x, ...y] as [number, number, number, number];
+    renderer.setCustomBBox({ x, y });
+  };
+  /** Records where this node now is. */
+  const put = (id: string) => {
+    const { x, y, width, height } = extentOf(base as Map<string, Position>);
+    const at = drawing.getNodeAttributes(id);
+    placed.set(id, { x: (at.x - x) / width, y: (at.y - y) / height });
+    placing?.();
+  };
+  const moveTo = (id: string, point: Position) => {
+    drawing.mergeNodeAttributes(id, renderer.viewportToGraph(point));
+  };
+
+  /** The node that a pointer holds. */
+  let held_:
+    | {
+        id: string;
+        pointer: number;
+        /** Where the pointer came down, and the node from there. */
+        start: Position;
+        off: Position;
+        was: Position;
+        dragged: boolean;
+      }
+    | undefined;
+  /** Lets go of the node: it stays where it is, or with `back` returns to where it was. */
+  const drop = (back = false) => {
+    const drag = held_;
+    if (!drag) return;
+    held_ = undefined;
+    removeEventListener('keydown', onEscape, true);
+    container.classList.remove('graph-dragging');
+    if (container.hasPointerCapture(drag.pointer)) container.releasePointerCapture(drag.pointer);
+    if (!drag.dragged) return;
+    if (back) drawing.mergeNodeAttributes(drag.id, drag.was);
+    else put(drag.id);
+    // Where it was let go may be out of the box, which "fit" is then for.
+    renderer.scheduleRender();
+  };
+  const onEscape = (event: KeyboardEvent) => {
+    if (event.key !== 'Escape' || !held_?.dragged) return;
+    event.preventDefault();
+    event.stopPropagation();
+    drop(true);
+  };
+  const grab = (event: PointerEvent) => {
+    // A second finger ends a drag; the two then scroll.
+    if (held_) return drop();
+    longPressed = false;
+    if (!still || !event.isPrimary || event.button !== 0 || event.ctrlKey) return;
+    const target = under(event.clientX, event.clientY);
+    if (target?.kind !== 'node') return;
+    const data = renderer.getNodeDisplayData(target.id) as Position;
+    const on = renderer.framedGraphToViewport(data);
+    const bounds = container.getBoundingClientRect();
+    const start = { x: event.clientX, y: event.clientY };
+    const off = { x: on.x - (start.x - bounds.left), y: on.y - (start.y - bounds.top) };
+    const { x, y } = drawing.getNodeAttributes(target.id);
+    held_ = {
+      id: target.id,
+      pointer: event.pointerId,
+      start,
+      off,
+      was: { x, y },
+      dragged: false,
+    };
+    container.setPointerCapture(event.pointerId);
+    addEventListener('keydown', onEscape, true);
+    // The library does not hear of it, so it neither pans nor presses. A finger's long press does.
+    if (event.pointerType !== 'touch') event.stopPropagation();
+  };
+  const drag = (event: PointerEvent) => {
+    if (!held_ || event.pointerId !== held_.pointer) return;
+    const { id, start, off } = held_;
+    const far = Math.hypot(event.clientX - start.x, event.clientY - start.y);
+    if (!held_.dragged) {
+      if (far < (event.pointerType === 'touch' ? SLACK : DRAG)) return;
+      hold();
+      held_.dragged = true;
+      // Its lifting is not a press.
+      longPressed = true;
+      clearTimeout(pressing);
+      container.classList.add('graph-dragging');
+    }
+    const bounds = container.getBoundingClientRect();
+    moveTo(id, {
+      x: event.clientX - bounds.left + off.x,
+      y: event.clientY - bounds.top + off.y,
+    });
+  };
+  const release = (event: PointerEvent) => {
+    if (!held_ || event.pointerId !== held_.pointer) return;
+    const { id, dragged } = held_;
+    drop();
+    // A finger's tap is heard by the library.
+    const tap = event.type === 'pointerup' && event.pointerType !== 'touch';
+    if (tap && !dragged) press({ kind: 'node', id });
+  };
+  const lose = (event: PointerEvent) => {
+    if (held_?.pointer === event.pointerId) drop();
+  };
+  container.addEventListener('pointerdown', grab, true);
+  container.addEventListener('pointermove', drag);
+  container.addEventListener('pointerup', release);
+  container.addEventListener('pointercancel', release);
+  container.addEventListener('lostpointercapture', lose);
 
   /** A wheel zooms about the pointer and leaves the page, at the zoom's limits too. */
   const zoom = (event: WheelEvent) => {
@@ -690,13 +923,12 @@ export function draw(
   const frame: View['frame'] = (insets, made) => {
     framed = { insets, made };
     const { x, y, ratio } = renderer.getCamera().getState();
-    // A reader who has zoomed or moved keeps their view.
-    if (Math.abs(x - 0.5) > 1e-6 || Math.abs(y - 0.5) > 1e-6 || Math.abs(ratio - 1) > 1e-6) {
-      return keepChosen();
-    }
+    // A reader who has zoomed or moved keeps their view. A drawing that is made again with the
+    // view it had is spread first, as that view is of what was spread.
+    const own = Math.abs(x - 0.5) > 1e-6 || Math.abs(y - 0.5) > 1e-6 || Math.abs(ratio - 1) > 1e-6;
+    if (own && (box || !camera)) return keepChosen();
     const { clientWidth: width, clientHeight: height } = container;
-    const places = () =>
-      new Map(drawing.mapNodes((id, at): [string, Position] => [id, { x: at.x, y: at.y }]));
+    drop();
     settled ??= places();
     const room = roomOf(width, height, insets);
     const changed =
@@ -715,10 +947,7 @@ export function draw(
         ends,
         {
           ...room,
-          ...written(
-            drawing.mapNodes((_id, { label }) => label),
-            drawing.mapEdges((_id, { label }) => label),
-          ),
+          ...written(drawing.mapEdges((_id, { label }) => label)),
         },
       );
       to = new Map(ids.map((id, at) => [id, moved[at] as Position]));
@@ -741,14 +970,16 @@ export function draw(
     cancelAnimationFrame(gliding);
     const from = places();
     const before = box;
+    base = to;
+    const goal = withPlaced(to);
     if (!before || matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      step(from, to, [next, next], 1);
+      step(from, goal, [next, next], 1);
       return keepChosen();
     }
     const began = performance.now();
     const glide = () => {
       const share = Math.min(1, (performance.now() - began) / GLIDE);
-      step(from, to, [before, next], share * (2 - share));
+      step(from, goal, [before, next], share * (2 - share));
       if (share < 1) gliding = requestAnimationFrame(glide);
       else keepChosen();
     };
@@ -776,6 +1007,12 @@ export function draw(
     cancelAnimationFrame(gliding);
     clearTimeout(resting);
     container.removeEventListener('wheel', zoom);
+    drop();
+    container.removeEventListener('pointerdown', grab, true);
+    container.removeEventListener('pointermove', drag);
+    container.removeEventListener('pointerup', release);
+    container.removeEventListener('pointercancel', release);
+    container.removeEventListener('lostpointercapture', lose);
     for (const type of touches) container.removeEventListener(type, touch);
     container.removeEventListener('contextmenu', quiet);
     clearTimeout(pressing);
@@ -834,6 +1071,34 @@ export function draw(
     },
     pan,
     frame,
+    still: () => {
+      still = true;
+    },
+    nudge: (id, right, down) => {
+      const data = renderer.getNodeDisplayData(id);
+      if (!still || !data) return;
+      hold();
+      const { x, y } = renderer.framedGraphToViewport(data);
+      moveTo(id, { x: x + right, y: y + down });
+      put(id);
+      renderer.scheduleRender();
+      keepChosen();
+    },
+    reset: () => {
+      drop();
+      cancelAnimationFrame(gliding);
+      placed.clear();
+      if (base) {
+        const layout = base;
+        drawing.updateEachNodeAttributes((id, attributes) =>
+          Object.assign(attributes, layout.get(id)),
+        );
+      }
+      cameraNow().setState({ x: 0.5, y: 0.5, ratio: 1, angle: 0 });
+      renderer.refresh();
+      if (framed) frame(framed.insets, framed.made);
+      placing?.();
+    },
     reveal: keepChosen,
     choose: (next) => {
       stress.chosen = next;

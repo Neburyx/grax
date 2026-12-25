@@ -36,8 +36,8 @@ use grax_testkit::{
 };
 use grax_wire::{
     decode_health_response, from_json, proto, to_json, WireCell, WireErrorCode, WireErrorResponse,
-    WireExecutionMode, WireFramingPreference, WireQueryHandle, WireRequest, WireResponse,
-    WireTerminalBody, WireTerminalEnvelope, MIN_RESPONSE_BYTES, WIRE_VERSION,
+    WireExecutionMode, WireFramingPreference, WireHealthResponse, WireQueryHandle, WireRequest,
+    WireResponse, WireTerminalBody, WireTerminalEnvelope, MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 use prost::Message as _;
 use tokio_stream::StreamExt as _;
@@ -200,6 +200,16 @@ async fn live_capability_health_is_shared_ordered_v2_and_http_generic_cap_exempt
         .into_inner();
     assert!(proto::message_encoded_len(&grpc_health) <= MAX_HEALTH_RESPONSE_ENCODED_BYTES);
     let grpc_health = proto::proto_health_to_wire(&grpc_health).expect("decode gRPC health");
+    // The store is polled beside this, and each answer computes its own age of the reading, so what
+    // comes from the readiness snapshot is not compared here.
+    let grpc_health = WireHealthResponse {
+        storage_health: http_health.storage_health,
+        memory_pressure: http_health.memory_pressure,
+        readiness: http_health.readiness,
+        reasons: http_health.reasons.clone(),
+        generation: http_health.generation,
+        ..grpc_health
+    };
     assert_eq!(http_health, grpc_health);
     assert_eq!(http_health.capabilities.format_version, WIRE_VERSION);
     assert_eq!(

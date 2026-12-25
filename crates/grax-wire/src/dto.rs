@@ -699,6 +699,72 @@ pub enum WireServiceState {
     Failed,
 }
 
+/// A store's health, from the best state to the worst.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireStorageHealthState {
+    Healthy,
+    Stalled,
+    Unknown,
+    WriteUnavailable,
+    Failed,
+}
+
+/// Whether memory is under pressure; `Unknown` claims neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireMemoryPressure {
+    Clear,
+    Pressured,
+    Unknown,
+}
+
+/// The `storage_health` member of a health response. `state` is what the server acts on; the other
+/// members are what its last poll read, and are absent before one ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireStorageHealth {
+    pub state: WireStorageHealthState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_state: Option<WireStorageHealthState>,
+    /// How long before this answer that poll began. Present with `observed_state`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_age_ms: Option<u64>,
+    /// Absent also when the poll could not read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_errors: Option<u64>,
+}
+
+/// Whether the server should be given work; `Degraded` still should.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireReadiness {
+    Ready,
+    Degraded,
+    NotReady,
+}
+
+/// A condition that holds against readiness. A lesser value is more severe, and a list of them is
+/// in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireReadinessReason {
+    LifecycleFailed,
+    Stopped,
+    Stopping,
+    Draining,
+    StorageFailed,
+    WriteUnavailable,
+    WriteCheckFailing,
+    ReadCheckFailing,
+    StorageUnknown,
+    Maintenance,
+    WriterStopped,
+    SchedulerStopped,
+    Stalled,
+    MemoryPressure,
+    SchedulerFailing,
+}
+
 /// The `GET /health` response; field order is the wire key order. Always encodes `CURRENT`;
 /// [`crate::decode_health_response`] is the strict decoder. The derived decode is lax except for
 /// the advertisement, so `"capabilities":null` is refused on both paths.
@@ -720,4 +786,12 @@ pub struct WireHealthResponse {
     /// The storage schema version of the server's build.
     pub schema_version: u32,
     pub build_version: String,
+    pub storage_health: WireStorageHealth,
+    pub memory_pressure: WireMemoryPressure,
+    pub readiness: WireReadiness,
+    /// Every condition that holds, most severe first.
+    pub reasons: Vec<WireReadinessReason>,
+    /// Within one run of the server, answers of one generation say the same. It starts again after
+    /// a restart.
+    pub generation: u64,
 }

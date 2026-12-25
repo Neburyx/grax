@@ -544,6 +544,8 @@ shutdown has closed admission.
 - `store_metric_partial` lists a series whose value leaves something uncounted.
 - `store_signal_unimplemented` names the signals that are not published at all.
 - Counters start again from zero when the database is opened again.
+- While the service shuts down, the scheduler figures are the last ones seen. Read
+  `store_service_state` first.
 
 | Metric | Meaning |
 |---|---|

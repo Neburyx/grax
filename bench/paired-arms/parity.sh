@@ -3,7 +3,8 @@
 # parity.sh locks ROOT_LOCK OTHER_LOCK
 #
 # Runs the generated workload on this tree's build and on a copy of the redb-final tree, on tiny
-# inputs in check mode, and holds both stores to the rows the input must leave. No figure is taken.
+# inputs in check mode. Each arm holds its base and its end to the expectations of the input, and
+# both stores are held to the rows the input must leave. No figure is taken.
 # WORK is a new folder for the tag copy, the stores, their dumps and the records. The two builds go
 # into PARITY_TARGETS, or into WORK. REDB_READBACK_TREE is a checkout of the local branch
 # redb-final-measure at the commit named below, which holds bench/redb-readback; no other branch or
@@ -121,7 +122,9 @@ arm_run() { # arm
     local arm=$1 store=$cell/$1-store before
     cat >"$cell/run-$arm.json" <<END
 {$run,
- "supplied":{"record":"$cell/$arm-record","engine_log":"$cell/$arm-run-log"}}
+ "supplied":{"record":"$cell/$arm-record","engine_log":"$cell/$arm-run-log",
+  "compaction_record":"$cell/$arm-compaction",
+  "base_check":"$cell/$arm-base-check"}}
 END
     driver "$arm" load "$store" "$cell/run-$arm.json"
     # Dumps are of a copy, so that the run's base is not opened by anything but the driver. redb's
@@ -129,7 +132,9 @@ END
     # was not closed, and an open by the driver would repair one unseen.
     [[ $arm != redb ]] || cp -R "$store" "$cell/$arm-base-store"
     before=$(old_logs "$store")
-    driver "$arm" verify "$store" "$cell/run-$arm.json" "$cell/$arm-expected.json"
+    # The run is refused without what this prints.
+    driver "$arm" verify "$store" "$cell/run-$arm.json" "$cell/$arm-expected.json" \
+        >"$cell/$arm-base-check"
     reopened_clean "$arm" "$store" $((before + 1))
     [[ $arm == redb ]] || cp -R "$store" "$cell/$arm-base-store"
     read_back "$arm" "$cell/$arm-base-store" "$cell/$arm-base"
@@ -140,8 +145,11 @@ END
     echo continue |
         driver "$arm" check "$store" "$cell/run-$arm.json" "$cell/$arm-expected.json" >"$cell/$arm-out"
     reopened_clean "$arm" "$store" $((before + 2))
-    # The dump opens the store, which begins a new log.
+    # The dump and the compaction step each open the store, which begins a new log.
     [[ $arm == redb ]] || cp "$store/LOG" "$cell/$arm-reopen-log"
+    # The step takes only the store as the run left it, so it comes before the dump, which then
+    # shows the rows after it.
+    driver "$arm" compact-check "$store" "$cell/run-$arm.json" "$cell/$arm-record"
     read_back "$arm" "$store" "$cell/$arm-end"
 }
 
@@ -149,36 +157,53 @@ apply() { # write path, edges per commit, end
     echo "{\"kind\":\"apply\",\"write_path\":\"$1\",\"edges_per_commit\":$2,\"end\":$3}"
 }
 
+# What every cell's run file states, and the expectations the two builds make of it.
+prepare() { # name, input, phases
+    cell=$work/$1
+    mkdir "$cell"
+    run="\"scope\":\"parity\",\"repetition\":0,\"session\":\"parity\",
+ \"binary_sha256\":\"$(printf '0%.0s' {1..64})\",
+ \"cell\":{\"name\":\"$1\",\"warm\":false,\"disk_waits\":true,
+  \"settings\":{\"store_cache_bytes\":16777216,\"total_ceiling_bytes\":1073741824,
+   \"write_buffer_percent\":25,\"log_flush_trigger_bytes\":536870912},
+  \"input\":{$2},
+  \"phases\":[$3]}"
+    echo "== $1"
+    printf '{%s,\n "supplied":{}}\n' "$run" >"$cell/run.json"
+    for arm in redb rocksdb; do
+        driver "$arm" expect "$cell/run.json" >"$cell/$arm-expected.json"
+    done
+    if ! cmp "$cell/redb-expected.json" "$cell/rocksdb-expected.json"; then
+        echo "parity.sh: the two builds expect different things of one input" >&2
+        exit 1
+    fi
+}
+
 for profile in tuning holdout; do
     for payload in one_property three_property; do
-        cell=$work/$profile-$payload
-        mkdir "$cell"
         # Long enough for both ways of writing, and for several nodes and types.
         edges=400
         [[ $profile == holdout ]] && edges=600
         phases="$(apply ordinary 7 $((edges * 2 / 3))),$(apply ingest 30 $edges),{\"kind\":\"maintain\"}"
-        run="\"scope\":\"parity\",\"repetition\":0,\"session\":\"parity\",
- \"binary_sha256\":\"$(printf '0%.0s' {1..64})\",
- \"cell\":{\"name\":\"$profile-$payload\",\"warm\":false,\"disk_waits\":true,
-  \"settings\":{\"store_cache_bytes\":16777216,\"total_ceiling_bytes\":1073741824,
-   \"write_buffer_percent\":25,\"log_flush_trigger_bytes\":536870912},
-  \"input\":{\"profile\":\"$profile\",\"payload\":\"$payload\",\"edges\":$edges,
-   \"nodes_per_commit\":10,\"edges_per_commit\":20,\"loaded\":$((edges / 3))},
-  \"phases\":[$phases]}"
-        echo "== $profile $payload"
-        printf '{%s,\n "supplied":{}}\n' "$run" >"$cell/run.json"
-        for arm in redb rocksdb; do
-            driver "$arm" expect "$cell/run.json" >"$cell/$arm-expected.json"
-        done
-        if ! cmp "$cell/redb-expected.json" "$cell/rocksdb-expected.json"; then
-            echo "parity.sh: the two builds expect different things of one input" >&2
-            exit 1
-        fi
+        prepare "$profile-$payload" "\"profile\":\"$profile\",\"payload\":\"$payload\",\"edges\":$edges,
+   \"nodes_per_commit\":10,\"edges_per_commit\":20,\"loaded\":$((edges / 3))" "$phases"
         arm_run redb
         arm_run rocksdb
         driver rocksdb parity "$cell/run.json" \
             "$cell/redb-base" "$cell/rocksdb-base" "$cell/redb-end" "$cell/rocksdb-end" \
             "$cell/redb-record" "$cell/rocksdb-record"
     done
+done
+
+# The remapped prefix, by both write paths, its rows compared as the generated cells' are.
+for payload in one_property three_property; do
+    phases="$(apply ordinary 8 750),$(apply ingest 100 1001),{\"kind\":\"maintain\"}"
+    prepare "remapped-prefix-$payload" "\"profile\":\"remapped-prefix-300\",\"payload\":\"$payload\",
+   \"edges\":1001,\"nodes_per_commit\":10000,\"edges_per_commit\":32,\"loaded\":500" "$phases"
+    arm_run redb
+    arm_run rocksdb
+    driver rocksdb parity "$cell/run.json" \
+        "$cell/redb-base" "$cell/rocksdb-base" "$cell/redb-end" "$cell/rocksdb-end" \
+        "$cell/redb-record" "$cell/rocksdb-record"
 done
 echo "parity passed"

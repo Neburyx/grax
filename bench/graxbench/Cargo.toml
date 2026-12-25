@@ -12,6 +12,7 @@ grax-index = { path = "../../crates/grax-index", default-features = false }
 grax-query = { path = "../../crates/grax-query", default-features = false }
 grax-traverse = { path = "../../crates/grax-traverse", default-features = false }
 grax-server = { path = "../../crates/grax-server", default-features = false }
+rocksdb-spike-workload = { path = "../../spikes/rocksdb-spike/workload" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "net", "time", "macros"] }

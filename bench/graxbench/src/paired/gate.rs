@@ -74,6 +74,12 @@ pub struct Supplied {
     pub restore: Option<Restore>,
     /// Whether the runner lifts the memory cap once the run has said it ended.
     pub cap_lifted: bool,
+    /// Where what `verify` printed of the base store is; a run needs it.
+    pub base_check: Option<String>,
+    /// Where the compaction step after a run publishes its record, and keeps the engine's log of
+    /// the step. Neither file may exist.
+    pub compaction_record: Option<String>,
+    pub compaction_engine_log: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

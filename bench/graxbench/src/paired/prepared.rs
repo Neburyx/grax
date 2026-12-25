@@ -219,6 +219,11 @@ fn seal(base: Base, maintained: Vec<Maintained>, quiescence: Verdict) -> Outcome
     Ok(made)
 }
 
+/// The files that prove the store at `store`, as this build's engine lists them.
+pub fn files_of(store: &Path) -> Outcome<Vec<Listed>> {
+    prepared_arm::files(store)
+}
+
 impl Proof {
     pub fn read(at: &Path) -> Outcome<Self> {
         let proof: Self = serde_json::from_str(&fs::read_to_string(at)?)?;

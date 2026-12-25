@@ -106,10 +106,17 @@ const CATEGORIES: [&str; 8] = [
 /// The nodes `0..nodes` and then the edges `0..edges`. Each edge is a function of its id alone.
 #[derive(Clone, Copy, Debug)]
 pub struct Stream {
-    profile: Profile,
-    payload: Payload,
+    source: Source,
     edges: u64,
     nodes: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    /// Each edge is drawn when asked for.
+    Drawn(Profile, Payload),
+    /// Edges made elsewhere, each at the place of its id.
+    Held(&'static [Edge]),
 }
 
 impl Stream {
@@ -121,11 +128,19 @@ impl Stream {
             return Err(Invalid("a stream longer than the stated maximum"));
         }
         Ok(Stream {
-            profile,
-            payload,
+            source: Source::Drawn(profile, payload),
             edges,
             nodes: edges.div_ceil(profile.mean_degree).max(2),
         })
+    }
+
+    /// A stream of `edges`, made elsewhere, over the nodes `0..nodes`.
+    pub fn held(nodes: u64, edges: &'static [Edge]) -> Self {
+        Stream {
+            source: Source::Held(edges),
+            edges: edges.len() as u64,
+            nodes,
+        }
     }
 
     pub fn nodes(&self) -> u64 {
@@ -136,17 +151,18 @@ impl Stream {
         self.edges
     }
 
-    fn draw(&self, domain: u64, id: u64) -> u64 {
-        mix(mix(self.profile.seed ^ domain).wrapping_add(id))
-    }
-
     /// Edge `id`, or `None` past the end of the stream.
     pub fn edge(&self, id: u64) -> Option<Edge> {
         if id >= self.edges {
             return None;
         }
-        let drawn = self.draw(DESTINATION, id);
-        let dst = match self.profile.destinations {
+        let (profile, payload) = match self.source {
+            Source::Drawn(profile, payload) => (profile, payload),
+            Source::Held(edges) => return edges.get(usize::try_from(id).ok()?).cloned(),
+        };
+        let draw = |domain| mix(mix(profile.seed ^ domain).wrapping_add(id));
+        let drawn = draw(DESTINATION);
+        let dst = match profile.destinations {
             Endpoints::Uniform => drawn % self.nodes,
             Endpoints::Skewed => {
                 let nodes = u128::from(self.nodes);
@@ -155,8 +171,8 @@ impl Stream {
                 (position * position / nodes) as u64
             }
         };
-        let seed = self.draw(PAYLOAD, id);
-        let properties = match self.payload {
+        let seed = draw(PAYLOAD);
+        let properties = match payload {
             Payload::OneProperty => vec![("weight", Property::Int(1 + (seed % 100) as i64))],
             Payload::ThreeProperty => vec![
                 (
@@ -172,9 +188,9 @@ impl Stream {
         };
         Some(Edge {
             id,
-            src: self.draw(SOURCE, id) % self.nodes,
+            src: draw(SOURCE) % self.nodes,
             dst,
-            relation: self.draw(RELATION, id) % RELATION_TYPES,
+            relation: draw(RELATION) % RELATION_TYPES,
             properties,
         })
     }

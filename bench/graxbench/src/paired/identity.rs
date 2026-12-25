@@ -208,6 +208,7 @@ mod tests {
         let record = |machine, boot, session| {
             let mut record = crate::paired::record::tests::checked();
             record.host = Some(identify(&fixed(machine, boot), session).unwrap());
+            record.base_check.as_mut().unwrap().session = session.into();
             record
         };
         let theirs = |mut record: Record| {

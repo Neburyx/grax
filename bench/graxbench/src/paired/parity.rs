@@ -8,7 +8,8 @@ use super::{
     drive::{expect, Expected, Input, Phase, Source},
     gate::Run,
     identity::sha256_hex,
-    record::Record,
+    prefix,
+    record::{BaseCheck, Record},
     second::{Base, Edge, Property, Stream, RELATION_TYPES},
     Outcome,
 };
@@ -118,13 +119,22 @@ fn edge_record(edge: &Edge) -> Outcome<Vec<u8>> {
     Ok(out)
 }
 
+/// Whether the input's store holds interned names. The remapped prefix's does not: its replay
+/// writes relationship types and property keys as raw ids.
+fn interns_names(input: &Input) -> bool {
+    input.profile != prefix::PROFILE
+}
+
 /// The rows both arms hold once the first `edges` edges of `stream` are in, after `commits`
-/// commits of the store. The uuid is left empty.
-fn derived(stream: &Stream, edges: u64, commits: u64) -> Outcome<Store> {
+/// commits of the store, with the driver's names in the dictionaries if `named`. The uuid is left
+/// empty.
+fn derived(stream: &Stream, edges: u64, commits: u64, named: bool) -> Outcome<Store> {
     let mut store: Store = FAMILIES
         .into_iter()
         .map(|name| (name, Rows::new()))
         .collect();
+    let relations = if named { RELATION_TYPES } else { 0 };
+    let keys: &[&str] = if named { &PROPERTY_KEYS } else { &[] };
     let mut put = |family: &str, key: Vec<u8>, value: Vec<u8>| {
         store
             .get_mut(family)
@@ -138,20 +148,20 @@ fn derived(stream: &Stream, edges: u64, commits: u64) -> Outcome<Store> {
         ("next_index_job_id", 0),
         ("next_label_id", 0),
         ("next_node_id", stream.nodes()),
-        ("next_propkey_id", PROPERTY_KEYS.len() as u64),
-        ("next_reltype_id", RELATION_TYPES),
+        ("next_propkey_id", keys.len() as u64),
+        ("next_reltype_id", relations),
         ("stat_edge_count", edges),
         ("stat_node_count", stream.nodes()),
     ] {
         put("meta", key.into(), big(value));
     }
     put("meta", UUID.into(), Vec::new());
-    for relation in 0..RELATION_TYPES {
+    for relation in 0..relations {
         let name = format!("relation-{relation}").into_bytes();
         put("reltype_fwd", name.clone(), small(relation.try_into()?));
         put("reltype_rev", small(relation.try_into()?), name);
     }
-    for (id, name) in (0..).zip(PROPERTY_KEYS) {
+    for (id, &name) in (0..).zip(keys) {
         put("propkey_fwd", name.into(), small(id));
         put("propkey_rev", small(id), name.into());
     }
@@ -312,6 +322,11 @@ fn hold_record(text: &str, arm: &str, run: &Run, expected: &Expected) -> Outcome
     if record.scope != run.scope || record.repetition != run.repetition {
         return Err(format!("the {arm} record is of another scope or repetition").into());
     }
+    if record.base_check != Some(BaseCheck::of(run, expected, arm)?) {
+        return Err(
+            format!("the {arm} record's base was not checked for this run and input").into(),
+        );
+    }
     let base = expected.base()?;
     let last: Base = expected.after.last().map_or(base, |point| point.at);
     if record.base_commits != base.commits || record.end != Some(last) {
@@ -360,7 +375,7 @@ pub fn parity(run: &Run, files: &Files<'_>) -> Outcome<String> {
     let phases = &run.cell.phases;
     let expected = expect(&run.cell.input, phases)?;
     let stream = input.stream()?;
-    let commits = |base: Base| base.commits + super::drive::DRIVER_COMMITS;
+    let commits = |base: Base| base.commits + input.own_commits();
     let last = expected
         .after
         .last()
@@ -371,7 +386,7 @@ pub fn parity(run: &Run, files: &Files<'_>) -> Outcome<String> {
         ("base", files.base, input.loaded, commits(expected.base()?)),
         ("end", files.end, held_edges(input, phases), commits(last)),
     ] {
-        let common = derived(&stream, edges, commits)?;
+        let common = derived(&stream, edges, commits, interns_names(input))?;
         for (arm, dump) in ARMS.into_iter().zip(dumps) {
             let found = read(dump, arm).map_err(|why| format!("{arm} {point}: {why}"))?;
             hold(&found, &for_arm(&common, arm, edges))
@@ -400,7 +415,10 @@ mod tests {
 
     use crate::arm;
 
-    use super::super::{drive::tests::recorded, second::Payload};
+    use super::super::{
+        drive::{tests::recorded, WritePath},
+        second::Payload,
+    };
     use super::*;
 
     /// What the arm's read-back program would write of these rows.
@@ -444,7 +462,7 @@ mod tests {
 
     fn some_arm(arm: &str) -> Store {
         let stream = stream("tuning", Payload::ThreeProperty, 9);
-        let mut store = for_arm(&derived(&stream, 9, 7).unwrap(), arm, 9);
+        let mut store = for_arm(&derived(&stream, 9, 7, true).unwrap(), arm, 9);
         store
             .get_mut("meta")
             .unwrap()
@@ -483,7 +501,7 @@ mod tests {
         ] {
             // Long enough for numbers that take two bytes in a record.
             let stream = stream(profile, payload, 200);
-            let mut store = for_arm(&derived(&stream, 200, 7).unwrap(), arm, 200);
+            let mut store = for_arm(&derived(&stream, 200, 7, true).unwrap(), arm, 200);
             store
                 .get_mut("meta")
                 .unwrap()
@@ -659,6 +677,191 @@ mod tests {
         (run, expected, record)
     }
 
+    const PREFIX_PAYLOADS: [Payload; 2] = [Payload::ThreeProperty, Payload::OneProperty];
+
+    /// The hashes are of dumps a separate implementation of the rows wrote from the prefix's edges,
+    /// which the replay's pinned digests hold to the workload crate's.
+    #[test]
+    fn the_prefix_s_derived_rows_are_those_of_a_second_implementation() {
+        const HASHES: [[&str; 2]; 2] = [
+            [
+                "858ef5b9b36b3bbc86d4c091523d2ae86c604420e31063560fb0d95d78a5b6b6",
+                "de875241b299d31e9fb3f088ffa25d042c6a79cfece042898d45f5731925eef9",
+            ],
+            [
+                "a8ee4b7aa6cf2ad2f143008e752e27a8de620db3198993210da88047cedfd8a1",
+                "0517236a8d8338681c9102c74c18bd03c1e15a21d29ca0869e208c852c029900",
+            ],
+        ];
+        for (payload, hashes) in PREFIX_PAYLOADS.into_iter().zip(HASHES) {
+            let (run, ..) = a_prefix_run(payload);
+            let stream = run.cell.input.of_stream().unwrap().stream().unwrap();
+            for (arm, hash) in ARMS.into_iter().zip(hashes) {
+                let mut store = for_arm(&derived(&stream, 1_001, 7, false).unwrap(), arm, 1_001);
+                store
+                    .get_mut("meta")
+                    .unwrap()
+                    .insert(UUID.into(), (0..16).collect());
+                assert_eq!(sha256_hex(render(&store, arm).as_bytes()), hash, "{arm}");
+            }
+        }
+    }
+
+    /// A run on the remapped prefix: the base by the replay's writes, then an interval by each
+    /// write path. The record is a run's of this build, told of this cell.
+    fn a_prefix_run(payload: Payload) -> (Run, Expected, Value) {
+        let (run, _, mut record) = a_run();
+        let mut run = run;
+        run.cell.input = Input {
+            profile: prefix::PROFILE.into(),
+            payload,
+            edges: 1_001,
+            nodes_per_commit: 10_000,
+            edges_per_commit: 32,
+            loaded: 500,
+        }
+        .into();
+        let apply = |write_path, edges_per_commit, end| Phase::Apply {
+            write_path,
+            edges_per_commit,
+            end,
+        };
+        run.cell.phases = vec![
+            apply(WritePath::Ordinary, 8, 750),
+            apply(WritePath::Ingest, 100, 1_001),
+        ];
+        let expected = expect(&run.cell.input, &run.cell.phases).unwrap();
+        record["cell"] = serde_json::to_value(&run.cell).unwrap();
+        record["base_commits"] = json!(expected.base().unwrap().commits);
+        record["end"] = serde_json::to_value(expected.after[1].at).unwrap();
+        // The record's run also looked up and maintained; this cell only applies.
+        let applied = record["phases"].as_array_mut().unwrap();
+        applied.retain(|phase| phase["kind"] == "apply");
+        assert_eq!(applied.len(), 2);
+        for ((phase, point), told) in applied
+            .iter_mut()
+            .zip(&expected.after)
+            .zip(&run.cell.phases)
+        {
+            let told = serde_json::to_value(told).unwrap();
+            for name in ["write_path", "edges_per_commit", "end"] {
+                phase["details"][name] = told[name].clone();
+            }
+            phase["details"]["grouping"] = json!(format!("{:016x}", point.grouping));
+        }
+        (run, expected, record)
+    }
+
+    #[test]
+    fn both_arms_of_the_prefix_are_held_to_it_and_planted_drift_is_refused() {
+        for payload in PREFIX_PAYLOADS {
+            let (run, expected, record) = a_prefix_run(payload);
+            let stream = run.cell.input.of_stream().unwrap().stream().unwrap();
+            let base = expected.base().unwrap().commits;
+            let last = expected.after[1].at.commits;
+            let rows = |arm: &str, uuid: u8, edges: u64, commits: u64, named: bool| {
+                let common = derived(&stream, edges, commits, named).unwrap();
+                let mut store = for_arm(&common, arm, edges);
+                store
+                    .get_mut("meta")
+                    .unwrap()
+                    .insert(UUID.into(), vec![uuid; 16]);
+                store
+            };
+            let dump =
+                |arm, uuid, edges, commits| render(&rows(arm, uuid, edges, commits, false), arm);
+            let bases = [dump("redb", 1, 500, base), dump("rocksdb", 2, 500, base)];
+            let ends = [
+                dump("redb", 1, 1_001, last),
+                dump("rocksdb", 2, 1_001, last),
+            ];
+            let records = ARMS.map(|arm| {
+                let mut record: Record = serde_json::from_value(record.clone()).unwrap();
+                crate::paired::record::tests::as_engine(&mut record, arm);
+                record.base_check = Some(BaseCheck::of(&run, &expected, arm).unwrap());
+                serde_json::to_string(&record).unwrap()
+            });
+            let compare = |end: [&str; 2], records: [&str; 2]| {
+                let [redb, rocksdb] = &bases;
+                let files = Files {
+                    base: [redb, rocksdb],
+                    end,
+                    records,
+                };
+                parity(&run, &files).map_err(|why| why.to_string())
+            };
+            let held = [records[0].as_str(), records[1].as_str()];
+            let [redb, rocksdb] = [ends[0].as_str(), ends[1].as_str()];
+            let report = compare([redb, rocksdb], held).unwrap();
+            assert_eq!(report.lines().count(), 4);
+
+            for (at, arm) in ARMS.into_iter().enumerate() {
+                let right = rows(arm, at as u8 + 1, 1_001, last, false);
+                let refused = |altered: String| {
+                    let mut end = [redb, rocksdb];
+                    end[at] = &altered;
+                    compare(end, held).unwrap_err()
+                };
+                // Wrong state, in each write path's interval.
+                for edge in [600, 900] {
+                    let mut store = right.clone();
+                    let row = store.get_mut("edges").unwrap().get_mut(&big(edge)).unwrap();
+                    *row.last_mut().unwrap() ^= 1;
+                    let why = refused(render(&store, arm));
+                    assert!(why.contains("end: edges holds another value"), "{why}");
+                    // An arriving row that names the edge's ends the wrong way round.
+                    let held = stream.edge(edge).unwrap();
+                    let key = |node: u64| {
+                        [
+                            big(node),
+                            small(held.relation.try_into().unwrap()),
+                            big(edge),
+                        ]
+                        .concat()
+                    };
+                    assert_ne!(held.src, held.dst);
+                    let mut store = right.clone();
+                    let arriving = store.get_mut("in_adj").unwrap();
+                    assert!(arriving.remove(&key(held.dst)).is_some());
+                    arriving.insert(key(held.src), big(held.dst));
+                    let why = refused(render(&store, arm));
+                    assert!(why.contains("end: in_adj "), "{why}");
+                }
+                // A row listed twice.
+                let text = render(&right, arm);
+                let start = text.find("family out_adj\n").unwrap() + "family out_adj\n".len();
+                let line = &text[start..start + text[start..].find('\n').unwrap() + 1];
+                let why = refused(text.replacen(line, &line.repeat(2), 1));
+                assert!(why.contains("is there twice"), "{why}");
+                // The commits of another grouping, and the names of a generated input.
+                for other in [
+                    rows(arm, at as u8 + 1, 1_001, last + 1, false),
+                    rows(arm, at as u8 + 1, 1_001, last, true),
+                ] {
+                    let why = refused(render(&other, arm));
+                    assert!(why.contains("end: "), "{why}");
+                }
+                // A record of another grouping, or of another input's digests.
+                let apply = "/phases/1/details/grouping";
+                for (path, value, told) in [
+                    (apply, json!("0000000000000000"), "grouped"),
+                    ("/end/state/rows", json!(1), "end"),
+                    ("/base_commits", json!(base + 1), "base"),
+                ] {
+                    let mut altered: Value = serde_json::from_str(held[at]).unwrap();
+                    let slot = altered.pointer_mut(path).unwrap();
+                    assert_ne!(*slot, value);
+                    *slot = value;
+                    let altered = altered.to_string();
+                    let mut records = held;
+                    records[at] = &altered;
+                    let why = compare([redb, rocksdb], records).unwrap_err();
+                    assert!(why.contains(told), "{why}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_record_of_another_run_arm_or_grouping_is_refused() {
         let (run, expected, record) = a_run();
@@ -677,10 +880,18 @@ mod tests {
         for (change, told) in [
             (("/cell/name", json!("another")), "another cell"),
             (("/scope", json!("another")), "scope"),
-            (("/repetition", json!(1)), "repetition"),
+            (("/repetition", json!(1)), "for this run"),
             (
                 ("/base_commits", json!(expected.base().unwrap().commits + 1)),
                 "base",
+            ),
+            (
+                ("/base_check/expected_sha256", json!("1".repeat(64))),
+                "not checked for this run and input",
+            ),
+            (
+                ("/base_check/session", json!("another")),
+                "not checked for this run and input",
             ),
             (
                 (
@@ -715,7 +926,7 @@ mod tests {
         let stream = input.stream().unwrap();
         let last = expected.after.last().unwrap().at;
         let dump = |arm: &str, uuid: u8, edges: u64, commits: u64| {
-            let mut store = for_arm(&derived(&stream, edges, commits).unwrap(), arm, edges);
+            let mut store = for_arm(&derived(&stream, edges, commits, true).unwrap(), arm, edges);
             store
                 .get_mut("meta")
                 .unwrap()

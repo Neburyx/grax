@@ -7,7 +7,9 @@ use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    drive::{expect_from, grouped, runs, Expected, Phase, Source, WritePath},
+    drive::{
+        expect_from, grouped, runs, Expected, Phase, Source, WritePath, OTHER_CHECK, OTHER_EXPECTED,
+    },
     engine_log,
     fixture::{Fixture, Order, Shape, SEED},
     fixture_store,
@@ -17,10 +19,14 @@ use super::{
     prepared::{self, Base, Kind, Proof},
     read_phase::{self, Done, Observation, Planned},
     reads,
-    record::{self, ApplyDetails, Figure, Figures, PhaseRecord, Record, RunMode, GAP_FIGURE},
+    record::{
+        self, ApplyDetails, BaseCheck, CheckedCopy, Figure, Figures, PhaseRecord, Record, RunMode,
+        GAP_FIGURE,
+    },
     scenario::{self, Scenario},
     Outcome,
 };
+use crate::arm;
 
 /// What each read phase of a measuring run must have.
 pub const READ_FIGURE: &str = "read_p99_nanos";
@@ -296,7 +302,8 @@ pub fn prepare(
 pub struct Restore {
     pub bytes: u64,
     pub nanos: u64,
-    /// Whether the page cache was dropped after the copy, which this program cannot see.
+    /// Whether the page cache was dropped after the copy and the check of it, which reads it whole;
+    /// this program cannot see it.
     #[serde(default)]
     pub cache_dropped: bool,
 }
@@ -453,7 +460,6 @@ pub fn admit(path: &Path, run: &Run, input: &FixtureInput, mode: &Mode) -> Outco
         }
         proof.copied(restore.bytes)?;
     }
-    proof.compare_files(path)?;
     Ok(Admitted {
         input: input.clone(),
         fixture,
@@ -461,7 +467,44 @@ pub fn admit(path: &Path, run: &Run, input: &FixtureInput, mode: &Mode) -> Outco
     })
 }
 
+/// Checks a copy of a prepared store: compares it with the proof before it is opened, holds it to
+/// the proof's counts and to every row of the fixture, closes it and lists the files that leaves.
+pub(super) fn verify(path: &Path, run: &Run, expected: &Expected) -> Outcome<BaseCheck> {
+    let Source::Fixture(input) = &run.cell.input else {
+        return Err(OTHER_EXPECTED.into());
+    };
+    let fixture = input.fixture()?;
+    let proof = proof_of(run, input)?;
+    proof.compare_files(path)?;
+    let database = arm::open(path, &run.cell.settings)?;
+    proof.compare_counts(&database)?;
+    fixture_store::check(&database, &fixture, input.base, proof.edges)?;
+    arm::close(database, arm::CLOSE_LIMIT)?;
+    let files = prepared::files_of(path)?;
+    BaseCheck::of_fixture(run, expected, arm::ARM, &proof, files)
+}
+
 impl Admitted {
+    /// Refuses, before it is opened, a store that is not as the check of it for this run left it.
+    pub(super) fn checked(
+        &self,
+        path: &Path,
+        run: &Run,
+        expected: &Expected,
+        check: &BaseCheck,
+    ) -> Outcome<()> {
+        let files = check.fixture.as_ref().map(|copy| copy.files.clone());
+        let files = files.ok_or(OTHER_CHECK)?;
+        let wanted = BaseCheck::of_fixture(run, expected, arm::ARM, &self.proof, files.clone())?;
+        if *check != wanted {
+            return Err(OTHER_CHECK.into());
+        }
+        if prepared::files_of(path)? != files {
+            return Err("the store's files are not those its base check left".into());
+        }
+        Ok(())
+    }
+
     /// Makes each cell's own warm-up reads.
     pub(super) fn warm(&self, opened: &mut Opened, planned: &[Planned]) -> Outcome<()> {
         for planned in planned {
@@ -577,6 +620,15 @@ pub fn check_record(record: &Record) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     if proof.engine != record.build.engine {
         return Err("a proof of another engine's store".into());
+    }
+    let copy = record
+        .base_check
+        .as_ref()
+        .and_then(|check| check.fixture.as_ref());
+    let copy = copy.ok_or("no check of a copy of the proof's store")?;
+    let of_proof = CheckedCopy::of(proof, copy.files.clone()).map_err(|error| error.to_string())?;
+    if *copy != of_proof || copy.files.is_empty() {
+        return Err("the base check is not of the proof's store".into());
     }
     let measuring = record.mode == RunMode::Measure;
     let checked = match measuring {
@@ -773,14 +825,16 @@ mod tests {
 
     use super::{
         super::{
+            compaction::{compact, Process},
             drive::{
                 drive, load,
                 tests::{
                     asked as asked_of, check_run, input as stream_input, keep_beside, measure_run,
-                    measuring as measuring_mode, recorded,
+                    measuring as measuring_mode, recorded, steady,
                 },
-                Context,
+                verify as verify_base, Context,
             },
+            drive::{OTHER_CHECK, OTHER_EXPECTED},
             identity::{identify, pair, Host},
             memory::tests::host_answers,
             observe::Sources,
@@ -788,7 +842,7 @@ mod tests {
             prepared::tests::misplace_edge,
             prepared::Maintained,
             quiesce::{self, EngineWork, Verdict},
-            record::tests::as_engine,
+            record::{tests::as_engine, BaseCheck, TENTHS},
             settings::Requested,
             tests::{pause, Scratch},
         },
@@ -876,11 +930,25 @@ mod tests {
         run
     }
 
+    /// The expectations of the run, as the process that runs is handed them.
+    fn handed(run: &Run) -> Outcome<Expected> {
+        Ok(serde_json::from_str(&serde_json::to_string(
+            &expect_cell(run)?,
+        )?)?)
+    }
+
+    /// The check of a store that `verify` would refuse, for a test that plants a fault.
+    fn unchecked(store: &Path, run: &Run, expected: &Expected) -> BaseCheck {
+        let at = run.supplied.base_proof.as_deref().unwrap();
+        let proof = Proof::read(Path::new(at)).unwrap();
+        let files = prepared::files_of(store).unwrap();
+        BaseCheck::of_fixture(run, expected, arm::ARM, &proof, files).unwrap()
+    }
+
     fn check(store: &Path, run: &Run, ended: &mut dyn FnMut() -> Outcome<()>) -> Outcome<Record> {
-        let expected = expect_cell(run)?;
-        // As the process that runs is handed it.
-        let expected = serde_json::from_str(&serde_json::to_string(&expected)?)?;
-        check_run(store, run, &expected, ended)
+        let expected = handed(run)?;
+        let base_check = verify_base(store, run, &expected)?;
+        check_run(store, run, &expected, base_check, ended)
     }
 
     fn check_ok(store: &Path, run: &Run) -> Record {
@@ -910,8 +978,18 @@ mod tests {
             now += Duration::from_nanos(1);
             now
         };
-        let expected = expect_cell(&run)?;
-        measure_run(store, &run, &expected, &mut clock, &host_answers, ended)
+        let expected = handed(&run)?;
+        let base_check = verify_base(store, &run, &expected)?;
+        measure_run(
+            store,
+            &run,
+            &expected,
+            base_check,
+            &mut clock,
+            &host_answers,
+            &mut steady(),
+            ended,
+        )
     }
 
     /// Of a check's record, the one the other engine's build would have made.
@@ -919,6 +997,7 @@ mod tests {
         let mut record = record.clone();
         as_engine(&mut record, engine);
         record.host = Some(identify(&|_| Ok("m".into()), "s").unwrap());
+        let files = record.base_check.as_ref().unwrap().fixture.clone();
         let proof = record.base_proof.as_mut().unwrap();
         proof.engine = engine.into();
         proof.quiescence = match engine {
@@ -932,6 +1011,8 @@ mod tests {
                 window: Duration::ZERO,
             },
         };
+        let copy = CheckedCopy::of(proof, files.unwrap().files).unwrap();
+        record.base_check.as_mut().unwrap().fixture = Some(copy);
         record
     }
 
@@ -956,12 +1037,28 @@ mod tests {
     /// Runs the cell's scenario on a fresh copy, with a host that can be read and pauses long
     /// enough for the engine's background work to show.
     fn sampled(prepared: &Prepared, name: &str, cell: &Cell, measure: bool) -> Outcome<Record> {
+        sampled_on(prepared, name, cell, measure, &|store, run, expected| {
+            verify_base(store, run, expected)
+        })
+    }
+
+    /// The check a sampled run's copy is given.
+    type Check = dyn Fn(&Path, &Run, &Expected) -> Outcome<BaseCheck>;
+
+    fn sampled_on(
+        prepared: &Prepared,
+        name: &str,
+        cell: &Cell,
+        measure: bool,
+        checked: &Check,
+    ) -> Outcome<Record> {
         let store = prepared.copy(name);
         let mut run = asked(cell, &prepared.proof);
         let side = prepared.scratch.0.join(format!("{name}-side"));
         run.supplied.series = Some(side.to_str().unwrap().into());
         // As the process that runs is handed it.
-        let expected = serde_json::from_str(&serde_json::to_string(&expect_cell(&run)?)?)?;
+        let expected = handed(&run)?;
+        let base_check = checked(&store, &run, &expected)?;
         let mut now = Duration::ZERO;
         let mut clock = || {
             now += Duration::from_nanos(u64::from(measure));
@@ -969,6 +1066,7 @@ mod tests {
         };
         let sources = Sources {
             clock: &mut clock,
+            wall: &mut steady(),
             pause: &mut |_| {
                 quiesce::step("pause");
                 std::thread::sleep(Duration::from_millis(20));
@@ -992,6 +1090,7 @@ mod tests {
                 session: "s".into(),
             }),
             filter: None,
+            base_check: Some(base_check),
         };
         let ended = &mut || Ok(());
         let record = drive(&store, &run, &expected, &mode, context, sources, ended)?;
@@ -1117,7 +1216,11 @@ mod tests {
         let proof = proof.remade(&prepared.store).unwrap();
         fs::write(&prepared.proof, serde_json::to_string(&proof).unwrap()).unwrap();
         quiesce::steps();
-        let said = sampled(&prepared, "rows", &cell, false).unwrap_err();
+        let refused = sampled(&prepared, "unverified", &cell, false).unwrap_err();
+        assert!(refused.to_string().contains("1001 nodes"), "{refused}");
+        quiesce::steps();
+        let planted: &Check = &|store, run, expected| Ok(unchecked(store, run, expected));
+        let said = sampled_on(&prepared, "rows", &cell, false, planted).unwrap_err();
         assert_eq!(
             said.to_string(),
             "the store holds 1001 nodes and 20063 edges"
@@ -1563,6 +1666,119 @@ mod tests {
     }
 
     #[test]
+    fn a_fixture_run_is_held_to_the_check_of_its_copy_and_the_check_to_the_proof() {
+        let base = Prepared::new("run-chain");
+        let run = asked(&cell(false, vec![read("full-scan", 1)]), &base.proof);
+        let expected = handed(&run).unwrap();
+        let store = base.copy("good");
+        let made = verify_base(&store, &run, &expected).unwrap();
+        let proof = Proof::read(&base.proof).unwrap();
+        let copy = made.fixture.clone().unwrap();
+        assert_eq!(copy, CheckedCopy::of(&proof, copy.files.clone()).unwrap());
+        assert_eq!(made.base, None);
+        let record = check_run(&store, &run, &expected, made.clone(), &mut || Ok(())).unwrap();
+        assert_eq!(record.base_check.as_ref(), Some(&made));
+        assert_eq!(record.base_proof.as_ref(), Some(&proof));
+        assert!(record.store_mark.is_some());
+
+        type Break = fn(&mut BaseCheck);
+        let breaks: [Break; 5] = [
+            |check| check.fixture = None,
+            |check| check.fixture.as_mut().unwrap().proof_sha256 = "1".repeat(64),
+            |check| check.fixture.as_mut().unwrap().commits += 1,
+            |check| check.fixture.as_mut().unwrap().edges += 1,
+            |check| check.fixture.as_mut().unwrap().files.clear(),
+        ];
+        for (at, break_it) in breaks.iter().enumerate() {
+            let mut broken = record.clone();
+            break_it(broken.base_check.as_mut().unwrap());
+            assert!(broken.check().is_err(), "{at}");
+        }
+        let mut unmarked = record.clone();
+        unmarked.store_mark = None;
+        assert!(unmarked.check().is_err());
+
+        // Another repetition's check, and one of another proof.
+        let mut later = run.clone();
+        later.repetition += 1;
+        let of_later = verify_base(&base.copy("later"), &later, &expected).unwrap();
+        let mut of_another = made.clone();
+        of_another.fixture.as_mut().unwrap().proof_sha256 = "1".repeat(64);
+        for (name, check) in [("repeated", of_later), ("another", of_another)] {
+            let ended = &mut || panic!("{name}: the run was not refused at its start");
+            let said = check_run(&base.copy(name), &run, &expected, check, ended);
+            assert_eq!(said.unwrap_err().to_string(), OTHER_CHECK, "{name}");
+        }
+
+        // A check that lists another size than the store's file now has.
+        let store = base.copy("changed-since");
+        let made = verify_base(&store, &run, &expected).unwrap();
+        let mut told = made.clone();
+        told.fixture.as_mut().unwrap().files[0].bytes += 1;
+        let ended = &mut || panic!("the run was not refused at its start");
+        let said = check_run(&store, &run, &expected, told, ended);
+        assert_eq!(
+            said.unwrap_err().to_string(),
+            "the store's files are not those its base check left"
+        );
+    }
+
+    #[test]
+    fn a_check_of_other_expectations_than_the_run_s_is_refused_before_the_store_is_touched() {
+        let base = Prepared::new("run-other-expected");
+        let run = asked(&cell(false, vec![read("full-scan", 1)]), &base.proof);
+        let other = asked(&cell(false, vec![read("label-scan", 1)]), &base.proof);
+        let mut streamed = cell(false, Vec::new());
+        streamed.input = Source::Stream(stream_input());
+        let streamed = expect_cell(&asked_of(&streamed)).unwrap();
+        let absent = base.scratch.0.join("no-store");
+        for expected in [handed(&other).unwrap(), streamed] {
+            let said = verify_base(&absent, &run, &expected).unwrap_err();
+            assert_eq!(said.to_string(), OTHER_EXPECTED);
+        }
+        assert!(!absent.exists());
+    }
+
+    #[test]
+    fn a_fixture_run_has_no_compaction_step() {
+        let base = Prepared::new("run-compaction");
+        let run = asked(&cell(false, vec![read("full-scan", 1)]), &base.proof);
+        let store = base.copy("run");
+        let record = check_ok(&store, &run);
+        let mut clock = || Duration::ZERO;
+        let sources = Sources {
+            clock: &mut clock,
+            wall: &mut steady(),
+            read: &host_answers,
+            pause: &mut pause,
+        };
+        let process = Process {
+            commit: None,
+            host: None,
+        };
+        let text = record.write().unwrap();
+        let why = "no compaction step: a fixture run has none, and this is a fixture run's record";
+        let said = compact(&store, &run, &text, &Mode::Check, process, sources);
+        assert_eq!(said.unwrap_err().to_string(), why);
+
+        // And a stream's run file beside a fixture's record.
+        let mut streamed = run.clone();
+        streamed.cell.input = Source::Stream(stream_input());
+        let sources = Sources {
+            clock: &mut clock,
+            wall: &mut steady(),
+            read: &host_answers,
+            pause: &mut pause,
+        };
+        let process = Process {
+            commit: None,
+            host: None,
+        };
+        let said = compact(&store, &streamed, &text, &Mode::Check, process, sources);
+        assert_eq!(said.unwrap_err().to_string(), why);
+    }
+
+    #[test]
     fn a_store_changed_before_the_reopen_or_wrong_in_a_row_is_refused_when_checked() {
         let base = Prepared::new("run-end");
         let run = asked(&cell(false, vec![read("full-scan", 1)]), &base.proof);
@@ -1591,7 +1807,16 @@ mod tests {
         run.supplied.base_proof = Some(at.to_str().unwrap().into());
         let copy = base.scratch.0.join("wrong-copy");
         restore(&store, &copy, &mut || Duration::ZERO).unwrap();
+        // Refused by the check of the base, and by the reopen of a run that had none.
         let said = refused(&copy, &run);
+        assert!(
+            said.starts_with("node ") && said.contains(": another "),
+            "{said}"
+        );
+        let expected = handed(&run).unwrap();
+        let planted = unchecked(&copy, &run, &expected);
+        let said = check_run(&copy, &run, &expected, planted, &mut || Ok(()));
+        let said = said.unwrap_err().to_string();
         assert!(
             said.starts_with("node ") && said.contains(": another "),
             "{said}"
@@ -1699,9 +1924,11 @@ mod tests {
         let base = Prepared::new("run-warmed-first");
         let mut run = asked(&cell(false, vec![read("first-read", 1)]), &base.proof);
         let expected = expect_cell(&run).unwrap();
+        let store = base.copy("copy");
+        let base_check = verify_base(&store, &run, &expected).unwrap();
         run.cell.warm = true;
         let ended = &mut || panic!("the run was not refused at its start");
-        let said = check_run(&base.copy("copy"), &run, &expected, ended);
+        let said = check_run(&store, &run, &expected, base_check, ended);
         assert_eq!(
             said.unwrap_err().to_string(),
             "the first read after an open has no warmed form"
@@ -1838,7 +2065,9 @@ mod tests {
         lifted.cell.phases.clear();
         lifted.supplied.cap_lifted = true;
         let expected = expect_cell(&lifted).unwrap();
-        let said = check_run(&base.copy("lifted"), &lifted, &expected, &mut || Ok(()));
+        let of_stream = BaseCheck::of(&lifted, &expected, arm::ARM).unwrap();
+        let store = base.copy("lifted");
+        let said = check_run(&store, &lifted, &expected, of_stream, &mut || Ok(()));
         assert_eq!(
             said.unwrap_err().to_string(),
             "only a fixture run has the memory cap lifted"
@@ -1872,7 +2101,14 @@ mod tests {
         run.supplied.base_proof = Some(at.to_str().unwrap().into());
         let copy = base.scratch.0.join("renumbered-copy");
         restore(&store, &copy, &mut || Duration::ZERO).unwrap();
-        assert_eq!(refused(&copy, &run), "the store gave an edge another id");
+        assert!(verify_base(&copy, &run, &handed(&run).unwrap()).is_err());
+        let expected = handed(&run).unwrap();
+        let planted = unchecked(&copy, &run, &expected);
+        let said = check_run(&copy, &run, &expected, planted, &mut || Ok(()));
+        assert_eq!(
+            said.unwrap_err().to_string(),
+            "the store gave an edge another id"
+        );
     }
 
     #[test]
@@ -1891,6 +2127,12 @@ mod tests {
         );
         for phase in &record.phases[1..] {
             assert!(phase.figures.contains_key(GAP_FIGURE));
+        }
+        for name in TENTHS {
+            assert!(record.phases[0].figures.contains_key(name), "{name}");
+            let mut untold = record.clone();
+            untold.phases[0].figures.remove(name);
+            assert!(untold.check().is_err(), "{name}");
         }
         assert_eq!(Record::read(&record.write().unwrap()).unwrap(), record);
         let mut ungapped = record.clone();

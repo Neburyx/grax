@@ -10,7 +10,9 @@ use crate::proto;
 use crate::{
     WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata,
     WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState,
-    WireIndexList, WireIndexState, WireJobKind, WireSchemaResponse, WireServiceState, WireVersion,
+    WireIndexList, WireIndexState, WireJobKind, WireMemoryPressure, WireReadiness,
+    WireReadinessReason as Reason, WireSchemaResponse, WireServiceState, WireStorageHealth,
+    WireStorageHealthState, WireVersion,
 };
 
 pub(super) fn cases() -> Vec<FixtureCase> {
@@ -40,32 +42,74 @@ pub(super) fn advertisement(entries: &[(&str, &[(&str, &str)])]) -> WireCapabili
         .expect("the fixture capability advertisement is valid")
 }
 
-/// Both documents carry the counters of the tier-3 `capability_populated` file, so `default`
-/// differs from it only in its advertisement.
+/// Both documents carry the counters of the tier-3 `capability_populated` file. `default` has no
+/// advertisement and no reading of the store yet.
 fn health_cases(cases: &mut Vec<FixtureCase>) {
-    let health = |capabilities| WireHealthResponse {
-        format_version: WireVersion::CURRENT,
-        state: WireServiceState::Running,
-        active_reads: 1,
-        active_writes: 0,
-        read_queue_depth: 2,
-        reserved_bytes: 4096,
-        scheduler_id: 7,
-        config_fingerprint: 0xDEAD_BEEF,
-        capabilities,
-        storage_engine: "rocksdb".to_owned(),
-        schema_version: 5,
-        build_version: "0.1.0".to_owned(),
+    let health =
+        |capabilities, storage_health, memory_pressure, reasons, generation| WireHealthResponse {
+            format_version: WireVersion::CURRENT,
+            state: WireServiceState::Running,
+            active_reads: 1,
+            active_writes: 0,
+            read_queue_depth: 2,
+            reserved_bytes: 4096,
+            scheduler_id: 7,
+            config_fingerprint: 0xDEAD_BEEF,
+            capabilities,
+            storage_engine: "rocksdb".to_owned(),
+            schema_version: 5,
+            build_version: "0.1.0".to_owned(),
+            storage_health,
+            memory_pressure,
+            readiness: WireReadiness::NotReady,
+            reasons,
+            generation,
+        };
+    // Before the first poll ends.
+    let unread = WireStorageHealth {
+        state: WireStorageHealthState::Unknown,
+        observed_state: None,
+        observed_age_ms: None,
+        background_errors: None,
+    };
+    // A reading too old to act on; both numbers are above 2^53, which a double cannot hold.
+    let stale = WireStorageHealth {
+        state: WireStorageHealthState::Unknown,
+        observed_state: Some(WireStorageHealthState::Stalled),
+        observed_age_ms: Some(9_007_199_254_740_993),
+        background_errors: Some(9_007_199_254_740_993),
     };
     let documents = [
-        ("capability_default", WireCapabilityAdvertisement::default()),
+        (
+            "capability_default",
+            WireCapabilityAdvertisement::default(),
+            unread,
+            WireMemoryPressure::Unknown,
+            vec![Reason::StorageUnknown, Reason::MemoryPressure],
+            1,
+        ),
         (
             "capability_populated",
             advertisement(&[("cap.fixture.example", &[("example", "fixture")])]),
+            stale,
+            WireMemoryPressure::Pressured,
+            vec![
+                Reason::StorageUnknown,
+                Reason::Maintenance,
+                Reason::Stalled,
+                Reason::MemoryPressure,
+            ],
+            9_007_199_254_740_993,
         ),
     ];
-    for (name, capabilities) in documents {
-        let health = health(capabilities);
+    for (name, capabilities, storage_health, memory_pressure, reasons, generation) in documents {
+        let health = health(
+            capabilities,
+            storage_health,
+            memory_pressure,
+            reasons,
+            generation,
+        );
         cases.push(json_case(FixtureFamily::Health, name, &health));
         let twin = proto::wire_health_to_proto(&health);
         cases.push(protobuf_case(FixtureFamily::Health, name, &twin));

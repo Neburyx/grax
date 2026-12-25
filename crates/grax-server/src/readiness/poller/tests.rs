@@ -26,6 +26,7 @@ fn healthy() -> Polled {
             health: StorageHealthState::Healthy,
             stall: StallSignal::Clear,
         }),
+        background_errors: Some(0),
         write_check: WriteCheckOutcome::Passed,
         read_check: ReadCheckOutcome::Passed,
         memory_pressure: Some(PressureState::Normal),
@@ -93,10 +94,24 @@ fn a_hung_poll_does_not_leave_the_last_answer_standing() {
         .unwrap();
 
     let ready = wait_for(&poller, |s| readiness(s) == Readiness::Ready);
-    assert_eq!(poller.snapshot(), ready, "nothing changed");
+    let again = poller.snapshot();
+    assert_eq!(
+        (again.generation, &again.evaluation),
+        (ready.generation, &ready.evaluation),
+        "nothing changed"
+    );
     let stale = wait_for(&poller, |s| readiness(s) == Readiness::NotReady);
     assert!(started.elapsed() > Limits::default().freshness);
     assert_eq!(reasons(&stale), [Reason::StorageUnknown]);
+    // What was read is still shown, but an old clear pressure is no longer claimed.
+    let last = stale.last_reading.expect("a poll has ended");
+    assert_eq!(last.memory_pressure, Some(PressureState::Normal));
+    assert_eq!(ready.published_pressure(), Some(PressureState::Normal));
+    assert_eq!(stale.published_pressure(), None);
+    let (health, pressure) = crate::admin::health_storage_to_wire(&stale);
+    assert!(health.observed_age_ms.expect("a poll has ended") >= 5_000);
+    assert_eq!(health.state, grax_wire::WireStorageHealthState::Unknown);
+    assert_eq!(pressure, grax_wire::WireMemoryPressure::Unknown);
     assert!(stale.generation > ready.generation);
     assert_eq!(
         polls.load(Ordering::SeqCst),
@@ -373,11 +388,16 @@ struct Answers {
     write_refused: AtomicBool,
     write_stalled: AtomicBool,
     pressure_unread: AtomicBool,
+    pressured: AtomicBool,
+    errors: AtomicUsize,
+    errors_unread: AtomicBool,
 }
 
 impl PolledStore for Arc<Answers> {
     fn health(&self) -> (StorageHealthState, StallSignal, Option<u64>) {
-        (StorageHealthState::Healthy, StallSignal::Clear, Some(0))
+        let errors = (!self.errors_unread.load(Ordering::SeqCst))
+            .then(|| self.errors.load(Ordering::SeqCst) as u64);
+        (StorageHealthState::Healthy, StallSignal::Clear, errors)
     }
     fn latest_commit_failed_io(&self) -> bool {
         self.commit_failed.load(Ordering::SeqCst)
@@ -395,7 +415,12 @@ impl PolledStore for Arc<Answers> {
         StoreReadCheck::Passed
     }
     fn pressure(&self) -> Option<PressureState> {
-        (!self.pressure_unread.load(Ordering::SeqCst)).then_some(PressureState::Normal)
+        let state = if self.pressured.load(Ordering::SeqCst) {
+            PressureState::Pressure
+        } else {
+            PressureState::Normal
+        };
+        (!self.pressure_unread.load(Ordering::SeqCst)).then_some(state)
     }
 }
 
@@ -407,6 +432,64 @@ fn polling(answers: &Arc<Answers>) -> Arc<Poller> {
         .start(move || Some(poll(&store, &mut doubt)), quiet)
         .unwrap();
     poller
+}
+
+/// The next snapshot of a poll that began after `after`'s.
+fn polled_after(poller: &Poller, after: &ReadinessSnapshot) -> ReadinessSnapshot {
+    let taken = |snapshot: &ReadinessSnapshot| snapshot.last_reading.map(|last| last.observed_at);
+    wait_for(poller, |s| taken(s) > taken(after))
+}
+
+#[test]
+fn the_generation_follows_what_was_read_and_not_when() {
+    let answers = Arc::new(Answers::default());
+    let poller = polling(&answers);
+    let first = wait_for(&poller, |s| readiness(s) == Readiness::Ready);
+    let next = polled_after(&poller, &first);
+    assert_eq!(next.generation, first.generation);
+
+    // A count changes no verdict, and still makes a new answer.
+    answers.errors.store(3, Ordering::SeqCst);
+    let counted = wait_for(&poller, |s| {
+        s.last_reading.and_then(|last| last.background_errors) == Some(3)
+    });
+    assert_eq!(counted.evaluation, first.evaluation);
+    assert!(counted.generation > first.generation);
+
+    answers.errors_unread.store(true, Ordering::SeqCst);
+    let unread = wait_for(&poller, |s| {
+        s.last_reading.expect("polled").background_errors.is_none()
+    });
+    let (health, _) = crate::admin::health_storage_to_wire(&unread);
+    assert!(health.observed_state.is_some() && health.observed_age_ms.is_some());
+    assert_eq!(health.background_errors, None, "never a zero for unread");
+
+    // A high pressure and an unread one give the same verdict.
+    answers.pressured.store(true, Ordering::SeqCst);
+    let pressured = wait_for(&poller, |s| {
+        s.published_pressure() == Some(PressureState::Pressure)
+    });
+    answers.pressure_unread.store(true, Ordering::SeqCst);
+    let unknown = wait_for(&poller, |s| s.published_pressure().is_none());
+    assert_eq!(unknown.evaluation, pressured.evaluation);
+    assert!(unknown.generation > pressured.generation);
+    assert_eq!(
+        crate::admin::health_storage_to_wire(&unknown).1,
+        grax_wire::WireMemoryPressure::Unknown
+    );
+
+    // A refused write check raises the state above what the store itself reports.
+    answers.commit_failed.store(true, Ordering::SeqCst);
+    answers.write_refused.store(true, Ordering::SeqCst);
+    let refused = wait_for(&poller, |s| reasons(s).contains(&Reason::WriteCheckFailing));
+    let (health, _) = crate::admin::health_storage_to_wire(&refused);
+    assert_eq!(
+        (health.state, health.observed_state),
+        (
+            grax_wire::WireStorageHealthState::WriteUnavailable,
+            Some(grax_wire::WireStorageHealthState::Healthy)
+        )
+    );
 }
 
 #[test]

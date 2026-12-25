@@ -327,7 +327,7 @@ mod tests {
         assert!(
             shown.ends_with(
                 "engine_identity=rocksdb event=failed exit=task_panicked detail=signals \
-                 thread=grax-signals\n\
+                 thread=grax-signals health=healthy\n\
                  engine_identity=rocksdb event=exit exit=task_panicked result=clean \
                  release=released\n"
             ),
@@ -376,7 +376,10 @@ mod tests {
         assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{shown}");
         assert!(!shown.contains("event=shutdown_step "), "{shown}");
         assert!(
-            shown.ends_with("event=failed exit=task_panicked detail=signals thread=grax-signals\n"),
+            shown.ends_with(
+                "event=failed exit=task_panicked detail=signals thread=grax-signals \
+                             health=unknown\n"
+            ),
             "{shown}"
         );
         drop(run);
@@ -431,7 +434,7 @@ mod tests {
             error.text(),
             "engine_identity=rocksdb event=starting\n\
              engine_identity=rocksdb event=failed exit=service_refused detail=signals \
-             error=PermissionDenied\n"
+             error=PermissionDenied health=unknown\n"
         );
         assert!(!root.join("grax.db").exists());
         std::fs::remove_dir_all(&root).unwrap();

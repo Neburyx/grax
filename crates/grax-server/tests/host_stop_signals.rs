@@ -102,6 +102,8 @@ struct SignalsAtLine {
     signals: Vec<&'static str>,
     stop: HostStop,
     seen: Arc<Mutex<Vec<bool>>>,
+    /// Everything written to it.
+    text: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Write for SignalsAtLine {
@@ -121,6 +123,7 @@ impl Write for SignalsAtLine {
                 self.seen.lock().unwrap().push(shown());
             }
         }
+        self.text.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -147,6 +150,7 @@ fn signalled_run(signals: &[&'static str]) -> HostStop {
         signals: signals.to_vec(),
         stop: stop.clone(),
         seen: Arc::clone(&seen),
+        text: Arc::default(),
     };
 
     let run = run_host(fixture.input(error).with_stop(stop.clone()).with_signals());
@@ -155,6 +159,40 @@ fn signalled_run(signals: &[&'static str]) -> HostStop {
     assert_eq!(run.exit_class(), ExitClass::Clean);
     fixture.remove();
     stop
+}
+
+/// A signal that arrives once the database is there, and no service: the start goes no further.
+fn signal_during_start() {
+    let fixture = Fixture::new("during-start");
+    let stop = HostStop::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let text = Arc::new(Mutex::new(Vec::new()));
+    let error = SignalsAtLine {
+        at: "database=created",
+        signals: vec!["TERM"],
+        stop: stop.clone(),
+        seen: Arc::clone(&seen),
+        text: Arc::clone(&text),
+    };
+
+    let run = run_host(fixture.input(error).with_stop(stop).with_signals());
+
+    assert_eq!(*seen.lock().unwrap(), [true]);
+    let text = String::from_utf8(text.lock().unwrap().clone()).unwrap();
+    assert_eq!(run.exit_class(), ExitClass::Clean, "{text}");
+    let said = |part: &str| text.lines().filter(|line| line.contains(part)).count();
+    assert_eq!(said("event=stopping phase=startup"), 1, "{text}");
+    assert_eq!(said("event=listening"), 0, "{text}");
+    assert_eq!(said("event=shutdown_step"), 0, "{text}");
+    fixture.remove();
+}
+
+#[test]
+fn a_signal_during_the_start_ends_it_cleanly() {
+    assert_passed(in_child(
+        "a_signal_during_the_start_ends_it_cleanly",
+        signal_during_start,
+    ));
 }
 
 fn one_sigterm() {
@@ -212,6 +250,7 @@ fn run_without_signals() {
         signals: vec!["TERM"],
         stop: stop.clone(),
         seen: Arc::default(),
+        text: Arc::default(),
     };
     let input = HostInput::new(
         Vec::new(),

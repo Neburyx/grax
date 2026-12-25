@@ -19,7 +19,7 @@ use grax_storage::{StorageError, StoreReadCheck, StoreWriteCheck};
 use tokio::sync::watch;
 
 use super::{
-    assess_over_time, health_name, reason_names, Evaluation, Holds, Limits, Observation,
+    assess, assess_over_time, health_name, reason_names, Evaluation, Holds, Limits, Observation,
     ReadCheckOutcome, Readiness, Reason, StorageReading, WriteCheckOutcome,
 };
 use crate::{
@@ -140,13 +140,9 @@ impl Shared {
         logged.last = Some(key);
     }
 
-    /// The answer now, from what has been stored and the present lifecycle.
-    fn evaluate(&self) -> ReadinessSnapshot {
-        let mut state = self.state();
-        let now = self.origin.elapsed();
-        let (polled, taken_at) = state.polled.unwrap_or((Polled::NOTHING, now));
+    fn observation(&self, state: &State, polled: &Polled) -> Observation {
         let live = state.live.as_ref();
-        let observation = Observation {
+        Observation {
             lifecycle: ServiceState::from(self.lifecycle.state()),
             storage: with_recorded(polled.reading, live.and_then(|live| live.recorded.as_ref())),
             write_check: polled.write_check,
@@ -154,7 +150,15 @@ impl Shared {
             scheduler: live.map_or(SchedulerState::Running, |live| live.scheduler),
             scheduler_ticks: live.map_or_else(Default::default, |live| live.scheduler_ticks),
             memory_pressure: polled.memory_pressure,
-        };
+        }
+    }
+
+    /// The answer now, from what has been stored and the present lifecycle.
+    fn evaluate(&self) -> ReadinessSnapshot {
+        let mut state = self.state();
+        let now = self.origin.elapsed();
+        let (polled, taken_at) = state.polled.unwrap_or((Polled::NOTHING, now));
+        let observation = self.observation(&state, &polled);
         let (holds, evaluation) =
             assess_over_time(state.holds, &observation, taken_at, now, &Limits::default());
         state.holds = holds;
@@ -436,6 +440,14 @@ impl Poller {
 
     pub(crate) fn snapshot(&self) -> ReadinessSnapshot {
         self.shared.evaluate()
+    }
+
+    /// The health the last poll found, with any failure the store has on record, however long ago
+    /// that poll was. `None` before the first. It calls no engine.
+    pub(crate) fn last_health(&self) -> Option<StorageHealthState> {
+        let state = self.shared.state();
+        let (polled, _) = state.polled?;
+        Some(assess(&self.shared.observation(&state, &polled)).health)
     }
 
     /// Ask both threads to end, without waiting for them.

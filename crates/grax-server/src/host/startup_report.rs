@@ -11,6 +11,8 @@ use crate::bootstrap::ValidatedBootstrapPlan;
 pub(super) struct Database {
     /// `created` or `opened`.
     pub(super) state: &'static str,
+    /// The store's health at the first observation, by its name.
+    pub(super) health: &'static str,
     /// What the open reported; `None` for a database this run created, of which no figure is made
     /// up.
     pub(super) open: Option<OpenReport>,
@@ -23,11 +25,11 @@ pub(super) fn line(
     http: SocketAddr,
     grpc: SocketAddr,
 ) -> String {
-    let state = database.state;
+    let (state, health) = (database.state, database.health);
     let digest = plan.effective_config().digest();
     let mut line = format!(
         "event=startup_report database={state} config_schema=1 config_digest={digest} \
-         http={http} grpc={grpc} "
+         http={http} grpc={grpc} health={health} "
     );
     // Writing to a string does not fail.
     let _ = match &database.open {

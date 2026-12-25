@@ -486,7 +486,7 @@ fn a_startup_line_that_returns_an_error_refuses_the_service() {
                     assert_eq!(
                         outcome.lines[line + 1],
                         format!(
-                            "engine_identity=rocksdb{run_id} event=failed exit=service_refused detail=logging error={}\n",
+                            "engine_identity=rocksdb{run_id} event=failed exit=service_refused detail=logging error={} health=unknown\n",
                             fault.kind()
                         )
                     );

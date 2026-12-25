@@ -81,7 +81,10 @@ fn child_body() {
     }));
     let (class, text) = panicking_run();
     assert_eq!(class, ExitClass::TaskPanicked);
-    assert!(text.ends_with("location=unknown\n"), "{text}");
+    assert!(
+        text.ends_with("location=unknown health=unknown\n"),
+        "{text}"
+    );
     assert_eq!(LATER.load(Ordering::SeqCst), 1);
     let _ = panic::take_hook();
 }
@@ -107,7 +110,10 @@ fn stale_locations_are_not_reported() {
     leave();
     let (class, text) = run_with(|| panic::resume_unwind(Box::new(SECRET)));
     assert_eq!(class, ExitClass::TaskPanicked);
-    assert!(text.ends_with("location=unknown\n"), "{text}");
+    assert!(
+        text.ends_with("location=unknown health=unknown\n"),
+        "{text}"
+    );
 
     // Disposing of a payload that panics again leaves none behind either.
     assert!(contained(|| panic::panic_any(Bomb)).is_err());
@@ -223,6 +229,7 @@ fn a_signal_thread_panic_replaces_only_a_clean_class_and_a_failed_step() {
                 abandoned: false,
                 required: None,
                 engine: "rocksdb",
+                health: None,
             };
 
             let decided = after_signals(class, panicked, &mut diagnostics);
@@ -230,7 +237,7 @@ fn a_signal_thread_panic_replaces_only_a_clean_class_and_a_failed_step() {
             assert_eq!(decided, if panicked { expected } else { class });
             let said = String::from_utf8(error.0.lock().unwrap().clone()).unwrap();
             let line = "engine_identity=rocksdb event=failed exit=task_panicked detail=signals \
-                        thread=grax-signals\n";
+                        thread=grax-signals health=unknown\n";
             let changed = decided != class;
             assert_eq!(
                 said,

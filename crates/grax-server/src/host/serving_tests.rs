@@ -4,8 +4,12 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use grax::StorageHealthState;
+use grax_storage::{Database as Storage, FaultSite, FaultStatusKind};
 
 use super::open_tests::{in_module_child, input, Captured, Fixture};
 use super::{run_host, ExitClass, HostInput, HostRun, HostStop};
@@ -135,7 +139,7 @@ fn taken() {
     );
     assert_eq!(run.http_outcome(), None);
     assert!(lines.contains(
-        &"event=failed exit=listener_bind_failure detail=listener protocol=http error=AddrInUse"
+        &"event=failed exit=listener_bind_failure detail=listener protocol=http error=AddrInUse health=healthy"
             .to_owned()
     ));
     assert_eq!(
@@ -167,7 +171,7 @@ fn partial() {
     assert_eq!(run.http_outcome(), Some(ListenerOutcome::Stopped));
     assert_eq!(run.grpc_outcome(), None);
     let failed = "event=failed exit=listener_bind_failure detail=listener protocol=grpc \
-                  error=AddrInUse";
+                  error=AddrInUse health=healthy";
     assert!(lines.contains(&failed.to_owned()), "{lines:?}");
     let start = "event=listening protocol=http address=";
     let http = lines.iter().find_map(|line| line.strip_prefix(start));
@@ -236,7 +240,7 @@ fn grpc_outlasts() {
     assert_eq!(
         lines[lines.len() - 2..],
         [
-            "event=failed exit=shutdown_step_failed detail=listener protocol=grpc outcome=TimedOut",
+            "event=failed exit=shutdown_step_failed detail=listener protocol=grpc outcome=TimedOut health=healthy",
             "event=exit exit=shutdown_step_failed result=failed_steps release=released",
         ]
     );
@@ -279,7 +283,7 @@ fn outlasts() {
     assert_eq!(
         lines[lines.len() - 2..],
         [
-            "event=failed exit=shutdown_step_failed detail=listener protocol=http outcome=TimedOut",
+            "event=failed exit=shutdown_step_failed detail=listener protocol=http outcome=TimedOut health=healthy",
             "event=exit exit=shutdown_step_failed result=failed_steps release=released",
         ]
     );
@@ -293,7 +297,8 @@ in_a_child!(
 
 fn listener_panic() {
     PANIC_IN_LISTENER.store(true, Ordering::SeqCst);
-    let run = ends_by_itself("listener-panic", |_| {}, "http", ListenerOutcome::Panicked);
+    let panicked = ListenerOutcome::Panicked;
+    let run = ends_by_itself("listener-panic", |_| {}, "http", panicked, "healthy");
     assert_eq!(run.grpc_outcome(), Some(ListenerOutcome::Stopped));
 }
 
@@ -310,6 +315,7 @@ fn grpc_listener_panic_while_serving() {
         |_| {},
         "grpc",
         ListenerOutcome::Panicked,
+        "healthy",
     );
     assert_eq!(run.http_outcome(), Some(ListenerOutcome::Stopped));
 }
@@ -325,8 +331,47 @@ fn returned() {
         }));
     };
     // Both end at once; HTTP is looked at first.
-    let run = ends_by_itself("returned", told_to_stop, "http", ListenerOutcome::Stopped);
+    let stopped = ListenerOutcome::Stopped;
+    let run = ends_by_itself("returned", told_to_stop, "http", stopped, "healthy");
     assert_eq!(run.grpc_outcome(), Some(ListenerOutcome::Stopped));
+}
+
+in_a_child!(
+    a_listener_that_ends_says_the_health_seen_while_serving,
+    returned_after_the_store_failed
+);
+
+fn returned_after_the_store_failed() {
+    let held: Arc<Mutex<Option<Storage>>> = Arc::default();
+    let fail_then_end = |input: &mut HostInput| {
+        let taken = Arc::clone(&held);
+        input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
+            *taken.lock().unwrap() = Some(storage.clone());
+        }));
+        let held = Arc::clone(&held);
+        input.probes.serving = Some(Box::new(move |service| {
+            Box::pin(async move {
+                // Dropped here, so that the database can be released.
+                let storage = held.lock().unwrap().take().expect("a clone");
+                let _ = storage.report_status_for_test(
+                    FaultStatusKind::Io,
+                    "injected",
+                    FaultSite::Flush,
+                );
+                drop(storage);
+                let bound = Instant::now() + BOUND;
+                let health = || service.readiness().evaluation.assessment.health;
+                while health() != StorageHealthState::WriteUnavailable {
+                    assert!(Instant::now() < bound, "never seen");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                service.listener_control().signal_stop().unwrap();
+            })
+        }));
+    };
+    let stopped = ListenerOutcome::Stopped;
+    let seen = "write_unavailable";
+    ends_by_itself("returned-unwritable", fail_then_end, "http", stopped, seen);
 }
 
 /// A run that nothing asks to stop, in which the listener of `protocol` ends.
@@ -335,6 +380,7 @@ fn ends_by_itself(
     prepare: impl FnOnce(&mut HostInput),
     protocol: &str,
     outcome: ListenerOutcome,
+    health: &str,
 ) -> HostRun {
     let fixture = Fixture::new(name);
     let error = Captured::default();
@@ -360,7 +406,8 @@ fn ends_by_itself(
     };
     assert_eq!(ended, Some(outcome), "{lines:?}");
     let failed = format!(
-        "event=failed exit={label} detail=listener protocol={protocol} outcome={outcome:?}"
+        "event=failed exit={label} detail=listener protocol={protocol} outcome={outcome:?} \
+         health={health}"
     );
     let said = |start: &str| lines.iter().filter(|line| line.starts_with(start)).count();
     assert_eq!(said("event=failed "), 1, "{lines:?}");

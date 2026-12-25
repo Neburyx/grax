@@ -226,7 +226,7 @@ impl Outcome {
             self.lines(),
             [
                 "event=starting".to_owned(),
-                format!("event=failed exit=configuration_invalid {failure}"),
+                format!("event=failed exit=configuration_invalid {failure} health=unknown"),
             ]
         );
     }
@@ -855,7 +855,7 @@ fn the_binary_passes_its_inputs_in_and_the_exit_number_out() {
     let (code, error) = binary(&fixture, &[], &[("GRAX_SHUTDOWN_LOG_JOIN_MS", "0")]);
     assert_eq!(code, 2, "{error}");
     assert!(error.ends_with(
-        "event=failed exit=configuration_invalid detail=deadline_policy error=DeadlinePolicy\n"
+        "event=failed exit=configuration_invalid detail=deadline_policy error=DeadlinePolicy health=unknown\n"
     ));
 
     #[cfg(unix)]
@@ -864,6 +864,6 @@ fn the_binary_passes_its_inputs_in_and_the_exit_number_out() {
         let argument = OsString::from_vec(b"\xff".to_vec());
         let (code, error) = binary(&fixture, &[argument], &[]);
         assert_eq!(code, 2, "{error}");
-        assert!(error.ends_with("detail=arguments error=UnknownArgument\n"));
+        assert!(error.ends_with("detail=arguments error=UnknownArgument health=unknown\n"));
     }
 }

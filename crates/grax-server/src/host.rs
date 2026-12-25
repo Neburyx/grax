@@ -326,14 +326,18 @@ impl HostRun {
 /// phase=startup` says so. Where the service listens is said in a required line for each,
 /// `event=listening`, with the real port. Once both are bound, one more required line,
 /// `event=startup_report`, says whether the database was created or opened, the configuration's
-/// digest, both addresses and, for a database that was opened, what the open measured. A second
-/// request changes nothing, and the shutdown of a service says so once. After the shutdown, and the
-/// late close where one ran, the error stream gets each step, each listener's and each log's end,
-/// each write the shutdown waited for with the id of its request, what became of the database and,
-/// last, `event=exit` with the class, the shutdown's result and the release. An address that cannot
-/// be bound ends the run as a listener bind failure, and nothing stays bound. The shutdown waits
-/// for the requests of the listeners at most `shutdown.transport_join_ms`, and one still being
-/// served then ends the run as a failed shutdown step.
+/// digest, both addresses, the store's health at its first check and, for a database that was
+/// opened, what the open measured. A second request changes nothing, and the shutdown of a service
+/// says so once. For a run that started a service, after the shutdown and the late close where one
+/// ran, the error stream gets each step, each listener's and each log's end, each write the
+/// shutdown waited for with the id of its request, what became of the database, `event=failed`
+/// where the shutdown is what failed the run (a failure of the start or of serving is said before
+/// the shutdown; every such line ends with the store's health as last observed, `unknown` before
+/// the first check) and, last, `event=exit` with the class, the shutdown's result and the release.
+/// A run that started no service gets no `event=exit`. An address that cannot be bound ends the
+/// run as a listener bind failure, and nothing stays bound. The shutdown waits for the requests of
+/// the listeners at most `shutdown.transport_join_ms`, and one still being served then ends the run
+/// as a failed shutdown step.
 ///
 /// Once the database is open the process log is installed over the configured stream. The host then
 /// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream
@@ -418,6 +422,7 @@ pub fn run_host(input: HostInput) -> HostRun {
         abandoned: false,
         required: None,
         engine: EngineIdentity::of_this_build().persisted_name(),
+        health: None,
     };
     // Its own failure is said once the run has begun.
     #[cfg(feature = "host-selectors")]
@@ -578,7 +583,8 @@ fn log_failure(closed: LogOutcome) -> Option<Failure> {
         LogOutcome::Completed => return None,
         LogOutcome::Failed => "failed",
         LogOutcome::TimedOut => "timed_out",
-        LogOutcome::Panicked | LogOutcome::Absent => "panicked",
+        LogOutcome::Panicked => "panicked",
+        LogOutcome::Absent => "absent",
     };
     Some(Failure {
         class: ExitClass::ShutdownStepFailed,
@@ -622,10 +628,11 @@ fn refused_signals(error: std::io::Error) -> Failure {
 /// cannot be written changes nothing.
 fn report_failure(diagnostics: &mut Diagnostics, failure: Failure) -> ExitClass {
     let fields = format!(
-        "event=failed exit={} detail={} {}",
+        "event=failed exit={} detail={} {} health={}",
         failure.class.label(),
         failure.detail,
-        failure.fields
+        failure.fields,
+        diagnostics.health.unwrap_or("unknown"),
     );
     let _ = if diagnostics.required.is_some() {
         diagnostics.required_line(&fields)
@@ -729,6 +736,8 @@ struct Diagnostics {
     /// While the log is open.
     required: Option<logging::RequiredLines>,
     engine: &'static str,
+    /// The store's health as last observed, once the start has made its first check.
+    health: Option<&'static str>,
 }
 
 impl Diagnostics {
@@ -738,6 +747,16 @@ impl Diagnostics {
         write_line(&self.stream, self.abandoned, &text)
     }
 
+    /// Take up what the service has observed since the first check. It reads what the service's
+    /// polls have stored and calls no engine.
+    fn observe_again(&mut self, service: &ExecutionService) {
+        if self.health.is_some() {
+            if let Some(found) = service.last_observed_health() {
+                self.health = Some(crate::readiness::health_name(found));
+            }
+        }
+    }
+
     /// A writer of notices on the error stream that waits for nothing, for use beside this one.
     fn beside(&self) -> Self {
         Diagnostics {
@@ -745,6 +764,7 @@ impl Diagnostics {
             abandoned: true,
             required: None,
             engine: self.engine,
+            health: self.health,
         }
     }
 

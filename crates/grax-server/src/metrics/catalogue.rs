@@ -4,7 +4,7 @@
 //! read as exact.
 
 use grax::{PressureState, StorageHealthState};
-use grax_storage::{IndexState, JobKind, JobStatus, MemoryClassName};
+use grax_storage::{IndexState, JobKind, JobStatus, MemoryClassName, PressureKind};
 
 use crate::readiness::{ObservedCondition, Readiness, Reason};
 use crate::ServiceState;
@@ -42,10 +42,12 @@ pub(super) enum Group {
     Health,
     /// The service's answer to whether it should be given work, taken at the scrape.
     Readiness,
+    /// What the server's log counts.
+    Log,
 }
 
 impl Group {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Engine,
         Self::Files,
         Self::Index,
@@ -53,6 +55,7 @@ impl Group {
         Self::Recovery,
         Self::Health,
         Self::Readiness,
+        Self::Log,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -64,6 +67,7 @@ impl Group {
             Self::Recovery => "recovery",
             Self::Health => "health",
             Self::Readiness => "readiness",
+            Self::Log => "log",
         }
     }
 }
@@ -140,6 +144,9 @@ pub(super) enum Signal {
     HoldObserved(Reason, ObservedCondition),
     HoldRemaining(Reason),
     ResidentOverCeiling,
+    /// One while this bound of the memory pressure classification is raised.
+    PressureRaised(PressureKind),
+    DroppedLogRecords,
 }
 
 impl Signal {
@@ -159,7 +166,8 @@ impl Signal {
             | Self::GovernorInUse
             | Self::GovernorPeak
             | Self::QueryReserved
-            | Self::QueryReservedPeak => false,
+            | Self::QueryReservedPeak
+            | Self::PressureRaised(_) => false,
             _ => true,
         }
     }
@@ -300,6 +308,15 @@ macro_rules! health {
         Series {
             labels: &[("state", $text)],
             signal: Signal::HealthState(StorageHealthState::$state),
+        }
+    };
+}
+
+macro_rules! pressure {
+    ($text:literal, $kind:ident) => {
+        Series {
+            labels: &[("bound", $text)],
+            signal: Signal::PressureRaised(PressureKind::$kind),
         }
     };
 }
@@ -980,4 +997,27 @@ pub(super) const METRICS: &[Metric] = &[
         ],
         "How much longer a held condition must be seen to be clear. No series for one not held.",
     ),
+    engine(
+        "store_memory_pressure_raised",
+        Unit::Count,
+        Kind::Gauge,
+        &[
+            pressure!("governed", GovernedUsage),
+            pressure!("write_buffers", WriteBufferUsage),
+            pressure!("cache", CacheUsage),
+            pressure!("pinned", PinnedUsage),
+        ],
+        "1 while usage is at (governed) or above (the others) this database's configured share of \
+         the bound: the governor's ceiling, the write-buffer limit, or the cache capacity for the \
+         cache and for its pinned bytes. Sampled, so it can lag the health route.",
+    ),
+    Metric {
+        name: "store_log_records_dropped_total",
+        unit: Unit::Count,
+        kind: Kind::Counter,
+        help: "Records the server's log dropped, its queue being full or closed, since the log was \
+               installed. Only a server that installed the log reports it.",
+        group: Group::Log,
+        series: single!(DroppedLogRecords),
+    },
 ];

@@ -22,6 +22,7 @@ use grax_wire::{
     WireQueryHandle, WireRequestedDeadline, WireResponseBody, WireStats, WireTerminalBody,
     WireTerminalReason, WireValue, WireVersion, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
 };
+use grax_wire::{decode_backup_report, decode_backup_request};
 use grax_wire::{decode_compaction_report, decode_compaction_request, decode_operation_refusal};
 use prost::Message;
 
@@ -619,7 +620,12 @@ fn every_error_code_has_a_json_case_and_a_twin() {
     let codes = every_error_code();
     assert_eq!(codes.len(), 42);
     let cases = all_cases();
-    let expected = expected_ids("error", codes.iter().map(|code| (error_name(*code), true)));
+    let mut names: Vec<String> = codes
+        .iter()
+        .map(|code| error_name(*code).to_owned())
+        .collect();
+    names.push("deadline_exceeded_with_partial_plan".to_owned());
+    let expected = expected_ids("error", names.iter().map(|name| (name.as_str(), true)));
     assert_eq!(
         family_ids(&cases, FixtureFamily::Error),
         expected.iter().map(String::as_str).collect(),
@@ -808,7 +814,7 @@ type BodyKind = fn(&row_batch::Body) -> bool;
 fn response_and_ndjson_cases_decode_with_their_twins() {
     let cases = all_cases();
     // (name, the twin's body kind; `None` for `rows`, which is never unary)
-    let twins: [(&str, Option<BodyKind>); 5] = [
+    let twins: [(&str, Option<BodyKind>); 6] = [
         (
             "committed",
             Some(|b| matches!(b, row_batch::Body::Committed(_))),
@@ -819,6 +825,10 @@ fn response_and_ndjson_cases_decode_with_their_twins() {
         (
             "write",
             Some(|b| matches!(b, row_batch::Body::WriteResult(_))),
+        ),
+        (
+            "plan_with_args",
+            Some(|b| matches!(b, row_batch::Body::Plan(_))),
         ),
     ];
     let expected = expected_ids(
@@ -899,7 +909,9 @@ fn health_and_admin_cases_decode_with_their_twins() {
         expected.iter().map(String::as_str).collect()
     );
     // (name, decoder); only the schema has a `grax.v1` message, so only it has a twin.
-    let admin: [(&str, Decodes); 9] = [
+    let admin: [(&str, Decodes); 12] = [
+        ("backup_request", |b| decode_backup_request(b).is_ok()),
+        ("backup_report", |b| decode_backup_report(b).is_ok()),
         ("compaction_request", |b| {
             decode_compaction_request(b).is_ok()
         }),
@@ -917,6 +929,7 @@ fn health_and_admin_cases_decode_with_their_twins() {
         }),
         ("index_ddl_request", |b| decode_index_ddl_request(b).is_ok()),
         ("index_job", |b| decode_index_job(b).is_ok()),
+        ("index_job_failed", |b| decode_index_job(b).is_ok()),
         ("index_list", |b| decode_index_list(b).is_ok()),
         ("schema", |b| decode_schema_response(b).is_ok()),
     ];
@@ -936,6 +949,14 @@ fn health_and_admin_cases_decode_with_their_twins() {
             r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown"},"memory_pressure":"unknown","readiness":"not_ready","reasons":["storage_unknown","memory_pressure"],"generation":1,"holds":[]}"#,
         ),
         ("health.capability_populated", HEALTH_POPULATED),
+        (
+            "admin.backup_request",
+            r#"{"format_version":3,"label":"nightly-1"}"#,
+        ),
+        (
+            "admin.backup_report",
+            r#"{"format_version":3,"database_id":"00000000000000000000000000001234","commit_seq":9007199254740993,"schema_version":5,"size_bytes":1048576,"method":"online","shares_files":true,"files_linked":7,"files_copied":2,"new_table_file_observed":false,"elapsed_ms":40,"lane_held_ms":3}"#,
+        ),
         ("admin.compaction_request", r#"{"format_version":3}"#),
         (
             "admin.compaction_report_completed",
@@ -1310,7 +1331,7 @@ type Refuses = fn(&[u8]) -> Result<(), String>;
 
 /// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
 /// refuses a version other than `CURRENT`.
-const JSON_VERSIONED: [(&str, &str, Refuses); 17] = [
+const JSON_VERSIONED: [(&str, &str, Refuses); 19] = [
     ("request", "request.mode_read", |b| {
         refusal(decode_request(b))
     }),
@@ -1368,6 +1389,12 @@ const JSON_VERSIONED: [(&str, &str, Refuses); 17] = [
         "admin.compaction_report_completed",
         |b| refusal(decode_compaction_report(b)),
     ),
+    ("backup_request", "admin.backup_request", |b| {
+        refusal(decode_backup_request(b))
+    }),
+    ("backup_report", "admin.backup_report", |b| {
+        refusal(decode_backup_report(b))
+    }),
 ];
 
 const PROTOBUF_VERSIONED: [(&str, &str, Refuses); 7] = [
@@ -1702,6 +1729,8 @@ fn producer_covers_every_family_twin_and_pinned_id() {
     // Twinned rows only: the boundary and version cases are outside the twin rule, and so are the
     // Value refusals and the `.ndjson` streams. The query handle is twinned.
     let twinless = [
+        "admin.backup_request",
+        "admin.backup_report",
         "health.readiness_populated",
         "admin.compaction_request",
         "admin.compaction_report_completed",
@@ -1710,6 +1739,7 @@ fn producer_covers_every_family_twin_and_pinned_id() {
         "admin.operation_refusal_failed",
         "admin.index_ddl_request",
         "admin.index_job",
+        "admin.index_job_failed",
         "admin.index_list",
         "control.deadline_requested",
         "response.rows",

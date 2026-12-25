@@ -135,16 +135,17 @@ the start goes no further, `event=stopping phase=startup` says so, what was acqu
 and the exit is `0` if that went well. The open itself is not interrupted. The shutdown waits for
 requests still being served at most `shutdown.transport_join_ms`, and one that outlasts it makes
 the exit `7`. After the shutdown of a service that was started, standard error gets, in this order:
-each step of the shutdown; how each listener ended; `event=late_close` where the database was closed
-late; how each log closed (`outcome=unknown` where that is not known); an `event=write` line for
-each write the shutdown waited for, with its status, code, whether its caller was answered and its
-`request_id`; how many there were (`event=writes`; the list is not claimed to be complete); what
-became of the database; `event=failed` where the shutdown or a panic is what failed
-the run, or the signal thread panicked, a failure of the
-start or of serving having been said before it; and last `event=exit`, with the exit class, `result`
-for the shutdown itself and `release` for the database. A run that started no service gets no
-`event=exit`. These lines can be lost when a log did not close in time or how it closed is not
-known. A standard error that is blocked otherwise holds the exit until the limit described below
+each step of the shutdown; how each listener ended; if the shutdown found a compaction or a backup
+running, how that stood when the shutdown's report was made, such as `event=operation kind=Backup
+outcome=Stopped waited_ms=12`; `event=late_close` where the database was closed late; how each log
+closed (`outcome=unknown` where that is not known); an `event=write` line for each write the
+shutdown waited for, with its status, code, whether its caller was answered and its `request_id`;
+how many there were (`event=writes`; the list is not claimed to be complete); what became of the
+database; `event=failed` where the shutdown or a panic is what failed the run, or the signal thread
+panicked, a failure of the start or of serving having been said before it; and last `event=exit`,
+with the exit class, `result` for the shutdown itself and `release` for the database. A run that
+started no service gets no `event=exit`. These lines can be lost when a log did not close in time
+or how it closed is not known. A standard error that is blocked otherwise holds the exit until the limit described below
 ends the process. If the thread that reads the signals panics, the server shuts down as for a stop
 and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure, such as a
 listener that panicked, the class is already decided and no `detail=signals` line is added. That
@@ -463,8 +464,16 @@ involved.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the
-client reads: the socket accepts more only once the client has made room for it, which TCP reports in
-steps, so a client must still keep up a minimum rate, which depends on the buffers in between. The row
+client reads: the socket accepts more only once the client has made room for it, which its TCP reports
+in steps, and the server cannot see it reading in between. So a client must still keep up a minimum
+rate of one step per `slow_client_timeout`. The only measurements are on loopback: at the default 30 s
+the floor is about 3 KiB/s with a Linux client and about 55 KiB/s with a macOS client, whose steps
+are larger; other networks and systems have other steps, and have not been measured. A client below
+the floor is taken for one that has stopped: its connection is closed part-way through the response,
+so it gets a body cut short (over HTTP) or a failed connection (over gRPC) instead of a complete
+result, and retrying at the same rate ends the same way. A longer `slow_client_timeout` lowers the
+floor, for a program that builds its own `ServerConfig`; the server binary has no setting for it and
+runs with 30 s. The row
 channel has a limit of its own: a read whose channel stays full for `slow_client_timeout` is cancelled
 even though its connection is kept, so a client that takes longer than that over one batch of large
 rows loses the read (at 256 KiB/s, a batch of 8 MiB at the default 30 s).
@@ -518,12 +527,13 @@ until the poll returns.
 
 `GET /metrics` on the HTTP listener answers with the store's figures as plain text, in the
 Prometheus text format (version `0.0.4`). Like every route it has no authentication. It covers the
-store and the server's process: there are no figures about requests or their latency.
+store and the server's process: there are no figures about queries or their latency.
 
 A scrape returns what was last read and never calls the engine. It also takes the answer to whether
 the service is ready, as `GET /health` does, for the health and readiness figures and for the index
 scheduler's state, failure count and ceiling flag. The scheduler's segment and wait counters and its
-failing-work figures are read at the request. A scheduler figure with no reading is absent. The
+failing-work figures are read at the request, as are the `store_operator_` figures. A scheduler
+figure with no reading is absent. The
 figures come in groups, refreshed as follows, so a value can be that old, or older while a read is
 slow:
 
@@ -536,6 +546,7 @@ slow:
 | `recovery` | what the open of the database reported | once, when the server starts; there is none for a database that start created, or for a service handed an open one |
 | `health` | the store's health and its background-error count, from a poll about once a second | at each scrape, from the latest poll and any failure recorded since |
 | `readiness` | the readiness answer, the service's state, memory pressure and the holds | at each scrape; nothing is stored |
+| `log` | the server log's count of dropped records | read at each scrape; none for a service that installed no log |
 
 One thread reads the `engine`, `files`, `index` and `process` groups. No new read starts once a
 shutdown has closed admission.
@@ -549,12 +560,17 @@ shutdown has closed admission.
   turns `unknown`, unless a failure is on record; `store_background_errors` keeps its last value.
 - A series with no value is left out and listed in `store_metric_unavailable`, with the reason
   `not_sampled`, `read_failed`, `busy` (the store takes no new read now: no read slot is free, or a
-  compaction is running), `timed_out`, `unsupported_platform`, `unreadable_rows` or `row_budget`
+  compaction is running), `timed_out` (a read of
+  the group has not returned after 10 s), `unsupported_platform`, `unreadable_rows` or `row_budget`
   (one read of the index figures walks at most 100,000 rows). The two hold figures are the
   exception: for a condition that is not held they have no series and are not listed.
 - `store_metric_partial` lists a series whose value leaves something uncounted.
 - `store_signal_unimplemented` names the signals that are not published at all.
-- Counters start again from zero when the database is opened again.
+- Counters start again from zero when the database is opened again, except the `store_operator_`
+  ones, which count since the process started, and `store_log_records_dropped_total`, which counts since
+  the log was installed.
+- From the start of a shutdown on, the scheduler figures are the last ones seen. Read
+  `store_service_state` first.
 
 | Metric | Meaning |
 |---|---|
@@ -578,6 +594,8 @@ shutdown has closed admission.
 | `store_process_resident_bytes`, `store_process_resident_peak_bytes` | resident memory of the whole process, on Linux only |
 | `store_open_reads`, `store_open_reads_max`, `store_oldest_read_age_seconds`, `store_oldest_snapshot_age_seconds` | reads open and their limit, and the age of the oldest read and engine snapshot |
 | `store_recovery_open_seconds`, `store_recovery_log_bytes_before_open` | how long the open took, and the log bytes there before it (not what was replayed) |
+| `store_memory_pressure_raised` | 1 for each bound of memory pressure whose usage is at (governed) or above (the others) the database's configured share of it: governed, write buffers, cache, pinned |
+| `store_log_records_dropped_total` | log records dropped because the log's queue was full or closed |
 | `store_health_state`, `store_background_errors` | 1 for the current health state, and the engine's count of background errors since open |
 | `store_readiness`, `store_readiness_reason`, `store_readiness_generation` | the answer `GET /health` gives, its reasons and its generation, taken at the scrape |
 | `store_service_state`, `store_memory_pressure`, `store_observed_storage_health` | the service's state, the memory pressure that can be claimed, and the health the last poll found |
@@ -586,6 +604,17 @@ shutdown has closed admission.
 | `store_scheduler_state`, `store_scheduler_consecutive_failures`, `store_scheduler_backoff_at_ceiling` | the index scheduler's state, its failed ticks in a row and whether it retries at its longest interval |
 | `store_scheduler_segments_started_total`, `store_scheduler_idle_waits_total` | work segments started and waits with no work |
 | `store_scheduler_failing_subjects`, `store_scheduler_failures_truncated`, `store_scheduler_tick_ended_by` | failing background work by kind and error code, whether the list was cut, and what ended the last tick |
+| `store_operator_started_total` | compactions and backups that took the one operation slot and got a thread, by `operation` |
+| `store_operator_requests_total` | requests for a compaction or a backup by `operation` and `outcome`, each counted once, when it is answered or its run ends |
+| `store_operator_last_duration_seconds` | how long the last run of each held the slot, its wait for the write lane included; no sample before one ends |
+| `store_operator_in_progress` | 1 while a compaction or a backup runs |
+
+An `outcome` is `succeeded`; `busy`, when storage was busy or a compaction gave up waiting;
+`cancelled`, by a shutdown; `failed`, by any other error, a panic or a backup's time limit; or
+`refused`, for a request which the service turned away (not hosted, stopping, another operation
+running, no backup root, an invalid label, a label already in use). A label already in use is found
+only after the backup has started, so that request also counts in `store_operator_started_total` and
+sets the last duration. The `store_operator_` counters count since the process started, not since the database was opened.
 
 ## Ordered shutdown
 
@@ -687,7 +716,9 @@ destination, and neither the caller nor the log is told of it.
 If a shutdown found a compaction or a backup running, `ShutdownReport::operation_at_shutdown` gives
 how long it waited from the cancellation and how the operation ended, or that it had not ended. The
 wait includes a compaction's reading of figures; the time of the step that could not be interrupted
-is not measured.
+is not measured. The binary's exit watchdog never ends the process over a compaction or a backup:
+its limit starts only once the shutdown has waited for the operation's thread, whether or not the
+database is then closed.
 
 `clean()` is true only if the report is `Stopped` and every listener given to the call stopped.
 What a run that could not finish leaves:

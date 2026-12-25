@@ -170,6 +170,7 @@ fn classify_bind(error: &BindError) -> Option<Span> {
         BindError::VariableAlreadyBound { span, .. } => Some(*span),
         BindError::VarLengthNotAllowedInCreate { span } => Some(*span),
         BindError::UnsupportedUnwindSource { span } => Some(*span),
+        BindError::LabelTestOnNonEntity { span } => Some(*span),
         BindError::Storage(_) => None,
     }
 }

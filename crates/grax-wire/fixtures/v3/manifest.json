@@ -2,6 +2,18 @@
   {
     "encoding": "json",
     "family": "admin",
+    "id": "admin.backup_report",
+    "path": "admin/backup_report.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.backup_request",
+    "path": "admin/backup_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
     "id": "admin.compaction_report_completed",
     "path": "admin/compaction_report_completed.json"
   },
@@ -28,6 +40,12 @@
     "family": "admin",
     "id": "admin.index_job",
     "path": "admin/index_job.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.index_job_failed",
+    "path": "admin/index_job_failed.json"
   },
   {
     "encoding": "json",
@@ -506,6 +524,18 @@
   {
     "encoding": "json",
     "family": "control",
+    "id": "control.unsupported_version_backup_report",
+    "path": "control/unsupported_version_backup_report.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_backup_request",
+    "path": "control/unsupported_version_backup_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
     "id": "control.unsupported_version_cancel_request",
     "path": "control/unsupported_version_cancel_request.json"
   },
@@ -766,6 +796,18 @@
     "family": "error",
     "id": "error.deadline_exceeded.protobuf",
     "path": "error/deadline_exceeded.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.deadline_exceeded_with_partial_plan",
+    "path": "error/deadline_exceeded_with_partial_plan.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.deadline_exceeded_with_partial_plan.protobuf",
+    "path": "error/deadline_exceeded_with_partial_plan.pb"
   },
   {
     "encoding": "json",
@@ -1324,6 +1366,18 @@
     "family": "response",
     "id": "response.plan.protobuf",
     "path": "response/plan.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "response",
+    "id": "response.plan_with_args",
+    "path": "response/plan_with_args.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "response",
+    "id": "response.plan_with_args.protobuf",
+    "path": "response/plan_with_args.pb"
   },
   {
     "encoding": "json",

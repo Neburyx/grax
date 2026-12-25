@@ -5,7 +5,7 @@ use std::sync::{Mutex, PoisonError};
 
 use grax_core::{MemoryGovernor, MemoryOwner};
 use grax_storage::{
-    ClassUse, Figure, MemoryAccounting, MemoryClass, MemoryClassName, StorageError,
+    ClassUse, Figure, MemoryAccounting, MemoryClass, MemoryClassName, MemoryPressure, StorageError,
 };
 
 use super::catalogue::Signal;
@@ -38,6 +38,7 @@ impl HighWater {
 /// from neither.
 pub(super) fn memory_reading(
     accounting: &Result<MemoryAccounting, StorageError>,
+    pressure: Option<&MemoryPressure>,
     governor: &MemoryGovernor,
     high_water: &HighWater,
     signal: Signal,
@@ -55,6 +56,10 @@ pub(super) fn memory_reading(
     let counted = |bytes: usize| Reading::Value(bytes as u64);
     Some(match signal {
         Signal::ClassInfo(_) => Reading::Value(1),
+        Signal::PressureRaised(kind) => pressure.map_or(failed, |pressure| {
+            let raised = pressure.signals.iter().any(|signal| signal.kind == kind);
+            Reading::Value(u64::from(raised))
+        }),
         Signal::ClassBound(name) => row(name)
             .and_then(|class| class.bound.value)
             .map_or(failed, Reading::Value),

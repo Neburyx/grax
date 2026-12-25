@@ -2,19 +2,19 @@
 //! request ids it prints. Each run is made in a bounded child, as it takes the process's log.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use grax_storage::FaultPlan;
 
 use super::open_tests::{in_module_child, input, Captured, Fixture};
-use super::report::{exit_line, id_fields, write_lines};
+use super::report::{exit_line, id_fields, operation_line, write_lines};
 use super::{run_host, ExitClass, HostRun};
 use crate::hosted::ReleaseStatus;
 use crate::lifecycle::DurableOp;
 use crate::service::QueryMode;
-use crate::{ErrorCode, ExecutionService};
+use crate::{ErrorCode, ExecutionService, OperationAtShutdown, OperationKind, OperationOutcome};
 
 const BOUND: Duration = Duration::from_secs(20);
 
@@ -82,6 +82,71 @@ fn the_last_line_names_the_release_by_what_happened() {
 #[test]
 fn a_missing_record_is_not_reported_as_no_writes() {
     assert_eq!(write_lines(None), ["event=writes record=unavailable"]);
+}
+
+#[test]
+fn an_operation_line_gives_the_kind_the_outcome_and_whole_milliseconds() {
+    let line = operation_line(OperationAtShutdown {
+        kind: OperationKind::Backup,
+        waited: Duration::from_micros(12_999),
+        outcome: OperationOutcome::Stopped,
+    });
+    assert_eq!(
+        line,
+        "event=operation kind=Backup outcome=Stopped waited_ms=12"
+    );
+}
+
+in_a_child!(
+    an_operation_that_shutdown_found_running_is_said_once,
+    found_running
+);
+
+fn found_running() {
+    let fixture = Fixture::new("operation");
+    let error = Captured::default();
+    // The operation's own line is not among the lines asked about here.
+    let arguments = ["--set", "logging.filter=warn"];
+    let mut input = input(&fixture.root, &arguments, &error);
+    input.probes.serving = Some(Box::new(|service| {
+        Box::pin(async move {
+            let (arrive, arrived) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            *service.operator().before_run.lock().unwrap() = Some(Box::new(move || {
+                arrive.send(()).unwrap();
+                released.recv_timeout(BOUND).unwrap();
+            }));
+            let compacting = Arc::clone(&service);
+            let mut compaction = Box::pin(async move { compacting.compact().await.map(drop) });
+            std::future::poll_fn(|context| {
+                assert!(std::future::Future::poll(compaction.as_mut(), context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            arrived.recv_timeout(BOUND).expect("the run did not start");
+            // Held until shutdown has found it running and cancelled it.
+            thread::spawn(move || {
+                let until = Instant::now() + BOUND;
+                while service.operator().at_shutdown().is_none() {
+                    assert!(Instant::now() < until, "no shutdown found the run");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                drop(service);
+                release.send(()).unwrap();
+            });
+        })
+    }));
+    let run = run_host(input);
+    let lines = error.lines();
+    assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
+    let said: Vec<_> = lines
+        .iter()
+        .filter(|line| line.starts_with("event=operation "))
+        .collect();
+    assert_eq!(said.len(), 1, "{lines:?}");
+    // Sealed or cancelled before it began, so storage refused it.
+    let waited = said[0].strip_prefix("event=operation kind=Compaction outcome=Refused waited_ms=");
+    waited.expect(said[0]).parse::<u64>().expect(said[0]);
 }
 
 /// One write under `id`, and the code its caller got.
@@ -190,6 +255,10 @@ fn held_writes() {
     });
     let lines = error.lines();
     assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
+    let operation = lines
+        .iter()
+        .find(|line| line.starts_with("event=operation"));
+    assert_eq!(operation, None, "no operation was running");
     let code = got.lock().unwrap().expect("its caller was answered");
     let code = format!("{:?}", code.expect_err("it was refused"));
     let refused =

@@ -10,9 +10,10 @@
 //! would have called, so those two classes share one cancellation guarantee; its `Ddl` arm (used by
 //! both DDL verbs) dispatches under the same token: the statement waits for the write lane and can
 //! be refused until its commit begins, and nothing is then stored. `grax::Session<'db>` borrows
-//! `&'db grax::Database` and cannot cross a thread boundary on its own; the worker instead clones `Database` (cheap -- `Arc`-backed) and constructs a fresh
-//! `Session` *inside* the spawned thread, mirroring the pattern already proven in
-//! `crates/grax/tests/embedded_gate.rs`'s `controlled_facade_cancels_inflight_read_logs_once_and_releases_resources`.
+//! `&'db grax::Database` and cannot cross a thread boundary on its own; the worker instead clones
+//! `Database` (cheap -- `Arc`-backed) and constructs a fresh `Session` *inside* the spawned thread,
+//! mirroring the pattern already proven in `crates/grax/tests/embedded_gate.rs`'s
+//! `controlled_facade_cancels_inflight_read_logs_once_and_releases_resources`.
 //! The token passed in has a real owner -- the shell's `statement_control::ControlRegistry` mints one
 //! per dispatch (Story 2) -- and, since Story 3 (`Running`) and Story 4 (`Pending`), a real trigger:
 //! the terminal shell's SIGINT handler fires it through `ControlRegistry::cancel_running` while this

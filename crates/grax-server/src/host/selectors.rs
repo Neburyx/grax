@@ -5,8 +5,10 @@
 //! says it there as it arms. One that refuses a line wraps both streams, as the log may be on the
 //! output, and says it on the stream it refuses the line on.
 //!
-//! Besides these failures of a start, a name can hold the server's work (see `holds`) or fail the
-//! HTTP listener: while it serves, or as it is joined at the shutdown.
+//! Besides these failures of a start, a name can hold the server's work (see `holds`), fail the
+//! HTTP listener (while it serves, or as it is joined at the shutdown), report the shutdown's
+//! commit step as failed once it has done its work, or panic the shutdown coordinator twice, so
+//! that the durable work is finished by a second attempt.
 
 use std::any::Any;
 use std::ffi::OsString;
@@ -18,7 +20,9 @@ use grax_core::MemoryOwner;
 use grax_storage::{arm_scheduler_start_fault_for_test, SchedulerStartFault};
 
 use super::{holds, logging::SharedStream, Diagnostics, Failure, Probes};
+use crate::lifecycle::FaultPoint;
 use crate::listener::ListenerFault;
+use crate::ShutdownStep;
 
 use super::seam_texts::SERVING_NAMES;
 pub(super) use super::seam_texts::{NAMES, SELECTOR_VARIABLE as VARIABLE};
@@ -39,6 +43,8 @@ enum Selector {
     ServingPanic,
     Listener(ListenerFault),
     Hold(holds::Wanted),
+    StepFailure,
+    CoordinatorPanic,
 }
 
 /// In the order of [`NAMES`].
@@ -66,6 +72,8 @@ const SERVING: [Selector; SERVING_NAMES.len()] = [
     holding(false, true, false),
     holding(false, false, true),
     holding(true, true, false),
+    Selector::StepFailure,
+    Selector::CoordinatorPanic,
 ];
 
 const fn holding(read: bool, commit: bool, maintenance: bool) -> Selector {
@@ -234,6 +242,28 @@ pub(super) fn arm(
                 .ok_or_else(|| Failure::new("selector", "no_hold_directory"))?;
             said.say();
             holds::arm(wanted, directory.1.clone().into(), probes);
+        }
+        Selector::StepFailure => {
+            probes.serving = Some(Box::new(move |service| {
+                Box::pin(async move {
+                    said.say();
+                    let coordinator = service.shutdown_coordinator();
+                    coordinator.fail_step_for_test(ShutdownStep::FinishCommits);
+                })
+            }));
+        }
+        Selector::CoordinatorPanic => {
+            probes.serving = Some(Box::new(move |service| {
+                Box::pin(async move {
+                    said.say();
+                    // The second is while it recovers from the first, so its task fails.
+                    let coordinator = service.shutdown_coordinator();
+                    let before = FaultPoint::BeforeBarrier(ShutdownStep::CancelWork);
+                    let after = FaultPoint::BarrierRecorded(ShutdownStep::FinishCommits);
+                    coordinator.arm_fault_for_test(before);
+                    coordinator.arm_fault_for_test(after);
+                })
+            }));
         }
         Selector::ServingPanic => {
             probes.serving = Some(Box::new(move |_| {

@@ -291,6 +291,20 @@ query       := ( [unwind] match* write* WITH_body )* [unwind] match* write* [ re
 own optional `WHERE`. [oC] Whether the comma-separated paths are connected is a later (binding) decision
 ([ADR-066], `pattern.rs:9`) and is not a parse rule.
 
+**A relationship is used once within one `MATCH` clause** [oC] [ADR-040]. In one result row, the
+relationship patterns of a clause, its comma-separated paths included, are matched to different
+relationships, and a variable-length pattern uses none of them a second time. Another `MATCH` clause,
+of the same part or of a later one, may use the same relationship again. Which pattern the planner
+starts from, and the order it matches them in, do not change the rows.
+
+A relationship variable that an earlier clause or `WITH` bound, named again in a later clause, stands
+for that same relationship. Naming it twice in one clause is an error, as is naming a variable-length
+variable again.
+
+A later clause's pattern must also be connected to the others by a node variable, or be the one
+pattern of its part that a value from `UNWIND` or `WITH` anchors (a literal does not count): a shared
+relationship variable alone does not connect it.
+
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` (`{key: r.s}`, or the same
 equality in `WHERE`) needs an online index on that label and property. Without one the statement is
 refused when it is run (`UNSUPPORTED_STATEMENT`). Create the index first and wait until it is
@@ -325,9 +339,15 @@ item   := expr [AS ident]        order := expr [ASC | DESC]
 - `ORDER BY` reads the names its clause introduces. A sort key written exactly as an item sorts by that item's value,
   also where a computed alias reuses a name in it (`a.k AS a ... ORDER BY a.k`). Where a variable is renamed onto a
   name (`b AS a ... ORDER BY a.k`), a key reads the new variable; if the projection aggregates, only when it projects
-  all the key's names. After an aggregate, any other key may read only the names the clause projects. In every
-  `RETURN` and `WITH`, a key not so written that takes a property, label or function result from a computed alias that
-  reuses a variable's name is refused with an error naming it. [Grax decision]
+  all the key's names. After an aggregate, any other key may read only the names the clause projects. [Grax decision]
+- In every `RETURN` and `WITH`, a sort key that takes a property from a value that is not a node, relationship, map or
+  `NULL` is a type error when the statement runs, also in a statement that only reads (`value-semantics.md` §2). So
+  `WITH r.item AS r ORDER BY r.rank` sorts maps, and `WITH a.k AS a ORDER BY a.w` fails where `a.k` is a number.
+  [Grax decision]
+- A key written exactly as an item that also reads a renamed variable, and takes a property, label or function result
+  from a computed alias that reuses a variable's name (`b AS a, a.k AS b, b.k + a.k AS s ... ORDER BY b.k + a.k`),
+  mixes the old and new names and is refused. The error names the alias in the REPL and the library; HTTP and gRPC send
+  a fixed text. [Grax decision]
 - Order direction defaults to ascending. [oC]
 - `RETURN *`, `WITH *` and the spellings `ASCENDING`/`DESCENDING` of openCypher are not accepted.
   [Grax decision (§9.11)]
@@ -424,11 +444,13 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
   `NULL`, except where a writing statement fails instead (`value-semantics.md` §2).
 - `+` adds two numbers. With a string on one side and a string, number or boolean on the other it
   joins their text. Other operands, lists among them, and integer overflow yield `NULL`; in a
-  write clause or a `WITH` item of a writing statement the statement fails instead (`value-semantics.md` §2).
+  write clause, a `WITH` item or a sort key of a `WITH` of a writing statement the statement fails instead
+  (`value-semantics.md` §2).
 - Returning a list that `collect` built copies it, so it needs about twice the list's size of the
   statement's memory budget.
 - The variable of a variable-length relationship is a list of relationships.
-- A relationship is used at most once across all the `MATCH` clauses of a part; `WITH` starts anew.
+- A relationship is used at most once within one `MATCH` clause; another clause may use it again
+  (5.2).
 - `SKIP` and `LIMIT` must evaluate to a non-negative integer, or the statement fails with an invalid
   argument. A parameter that is not supplied is an unknown-parameter error.
 

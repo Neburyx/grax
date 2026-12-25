@@ -50,6 +50,7 @@ mod watchdog;
 #[cfg(all(test, unix))]
 mod watchdog_tests;
 
+pub(crate) use args::surface_names;
 pub use stop::HostStop;
 
 use std::ffi::OsString;
@@ -363,16 +364,16 @@ impl HostRun {
 /// digest, both addresses, the store's health at its first check and, for a database that was
 /// opened, what the open measured. A second request changes nothing, and the shutdown of a service
 /// says so once. For a run that started a service, after the shutdown and the late close where one
-/// ran, the error stream gets each step, each listener's and each log's end, each write the
-/// shutdown waited for with the id of its request, what became of the database, `event=failed`
-/// where the shutdown or a panic is what failed the run or the signal thread panicked (a failure of
-/// the start or of serving is said before the shutdown; every such line ends with the store's
-/// health as last observed, `unknown` before the first check) and, last, `event=exit` with the
-/// class, the shutdown's result and the release. A run that started no service gets no
-/// `event=exit`. An address that cannot be bound ends the run as a listener bind failure, and
-/// nothing stays bound. The shutdown waits for the requests of the listeners at most
-/// `shutdown.transport_join_ms`, and one still being served then ends the run as a failed shutdown
-/// step.
+/// ran, the error stream gets each step, each listener's end, the operation the shutdown found
+/// running if there was one, each log's end, each write the shutdown waited for with the id of its
+/// request, what became of the database, `event=failed` where the shutdown or a panic is what
+/// failed the run or the signal thread panicked (a failure of the start or of serving is said
+/// before the shutdown; every such line ends with the store's health as last observed, `unknown`
+/// before the first check) and, last, `event=exit` with the class, the shutdown's result and the
+/// release. A run that started no service gets no `event=exit`. An address that cannot be bound
+/// ends the run as a listener bind failure, and nothing stays bound. The shutdown waits for the
+/// requests of the listeners at most `shutdown.transport_join_ms`, and one still being served then
+/// ends the run as a failed shutdown step.
 ///
 /// Once the database is open the process log is installed over the configured stream. The host then
 /// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream

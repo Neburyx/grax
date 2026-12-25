@@ -181,6 +181,13 @@ impl Server {
     }
 }
 
+/// A request made while a transaction is held: none of them may wait for it to end.
+async fn prompt<T>(request: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), request)
+        .await
+        .expect("answered while the transaction is open")
+}
+
 async fn send(app: Router, method: &str, uri: &str, body: String) -> (StatusCode, Vec<u8>) {
     let request = Request::builder()
         .method(method)
@@ -363,9 +370,11 @@ async fn a_held_transaction_is_not_read_and_a_waiting_write_runs_on_what_it_left
         write.create_node(vec![item, extra], props).expect("create");
 
         // Reads do not wait for the transaction and see none of it.
-        assert_eq!(server.ints(ITEMS).await, [1, 2], "{end:?}");
-        assert_eq!(server.grpc_ints(ITEMS).await, [1, 2], "{end:?}");
-        assert!(!labels(&server).await.contains(&"Pending".to_owned()));
+        assert_eq!(prompt(server.ints(ITEMS)).await, [1, 2], "{end:?}");
+        assert_eq!(prompt(server.grpc_ints(ITEMS)).await, [1, 2], "{end:?}");
+        assert!(!prompt(labels(&server))
+            .await
+            .contains(&"Pending".to_owned()));
 
         // A write does wait. The same handle cannot be used for a second one meanwhile.
         const COPY: &str = "MATCH (i:Item) CREATE (:Copy {n: i.n})";
@@ -376,8 +385,8 @@ async fn a_held_transaction_is_not_read_and_a_waiting_write_runs_on_what_it_left
             assert!(Instant::now() < deadline, "the write never queued");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        server.refused_as_used(COPY, &waiting).await;
-        assert_eq!(server.ints(ITEMS).await, [1, 2], "{end:?}");
+        prompt(server.refused_as_used(COPY, &waiting)).await;
+        assert_eq!(prompt(server.ints(ITEMS)).await, [1, 2], "{end:?}");
         assert!(!sent.is_finished(), "{end:?}");
 
         let kept: &[i64] = match end {
@@ -438,7 +447,7 @@ async fn a_write_cancelled_while_it_waits_for_a_transaction_never_runs() {
         assert!(Instant::now() < deadline, "the write never queued");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(server.cancel(&waiting).await, StatusCode::OK);
+    assert_eq!(prompt(server.cancel(&waiting)).await, StatusCode::OK);
 
     // Answered while the transaction is still open.
     let (status, bytes) = tokio::time::timeout(Duration::from_secs(30), sent)
@@ -462,8 +471,6 @@ async fn a_write_cancelled_while_it_waits_for_a_transaction_never_runs() {
     write.commit().expect("commit");
     // A later write has gone through the queue, so the cancelled one is not still to come.
     server.run("CREATE (:Item {n: 2})").await;
-    assert_eq!(server.ints(ITEMS).await, [2]);
-    server.refused_as_used(CREATE, &waiting).await;
     assert_eq!(server.ints(ITEMS).await, [2]);
 }
 

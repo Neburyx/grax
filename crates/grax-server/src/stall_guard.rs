@@ -8,10 +8,14 @@
 //!
 //! What counts as the client taking the response differs by transport. An HTTP/1 connection
 //! carries one response at a time, so bytes its socket takes are that response's. An HTTP/2 one
-//! carries many: on the HTTP port each call says what has been sent of its own, and a gRPC response
-//! is handed over in small pieces ([`Paced`]); and as the HTTP/2 stack keeps what it was handed
-//! until the client makes room, a gRPC response whose pieces are no longer taken after its read
-//! has gone fails its connection.
+//! carries many, so each call says what has been sent of its own, and a gRPC response is handed
+//! over in small pieces ([`Paced`]).
+//!
+//! The HTTP/2 stack asks a body for more only once the client has made room, so nothing can be
+//! sent to a client that makes none. A released gRPC response therefore drops what it had still to
+//! send: between two messages the terminal that says why follows, and inside one the stream ends
+//! with a status instead, so it cannot end as a complete result. The connection is left to its own
+//! rule, which fails it only when every call on it waits.
 //!
 //! The lock on the read is held for one synchronous poll or one release, never across an await.
 //! The waker a poll leaves behind takes only the small locks of [`Progress`], so a wake from inside
@@ -19,6 +23,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
@@ -26,12 +31,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use grax_wire::WireTerminalReason;
+use http::HeaderMap;
 use http_body::Frame;
 use tokio::time::Instant;
+use tonic::Code;
 
 use crate::config::NormalizedQueryDeadline;
 use crate::query_registry::QueryTerminalOutcome;
-use crate::write_limit::{Call, CallTurn, ConnectionHandle, TRIES_PER_LIMIT};
+use crate::write_limit::{piece_of, Call, CallTurn, ConnectionHandle, TRIES_PER_LIMIT};
 use crate::ServerReadHandle;
 
 /// How long a piece may wait once the read has already ended for another reason: its deadline, a
@@ -74,9 +81,8 @@ pub(crate) struct Progress {
     written: Option<ConnectionHandle>,
     /// HTTP/2: the call whose pieces the client takes.
     taken: Option<Arc<CallTurn>>,
-    /// gRPC: the connection to fail if the response stops being taken after its read has gone.
-    closes: Option<ConnectionHandle>,
-    delivered: AtomicBool,
+    /// gRPC: what the response has still to send, given up when its read is released.
+    response: Mutex<Weak<Mutex<Option<Response>>>>,
     /// gRPC: tells the connection whether this call waits for the server or for the client.
     turn: Option<Arc<CallTurn>>,
     /// Keeps the read from being released while a test looks at it.
@@ -96,15 +102,22 @@ impl Progress {
         })
     }
 
-    pub(crate) fn grpc(
-        connection: Option<ConnectionHandle>,
-        turn: Option<Arc<CallTurn>>,
-    ) -> Arc<Self> {
+    pub(crate) fn grpc(turn: Option<Arc<CallTurn>>) -> Arc<Self> {
         Arc::new(Self {
-            closes: connection,
             turn,
             ..Self::default()
         })
+    }
+
+    /// Give up what a gRPC response has still to send; `released` is how its read ended, or `None`
+    /// where the response had let go of the read itself.
+    fn give_up(&self, released: Option<Code>) {
+        let Some(response) = lock(&self.response).upgrade() else {
+            return;
+        };
+        let body = lock(&response).give_up(released);
+        // Dropped outside the lock.
+        drop(body);
     }
 
     #[cfg(test)]
@@ -217,8 +230,7 @@ fn deadline_instant(deadline: NormalizedQueryDeadline) -> Option<Instant> {
     deadline.deadline.instant().map(Instant::from_std)
 }
 
-/// Release the read once its client has stopped taking it, and then, where the connection can be
-/// failed, do so if what is left of the response is not taken either. Ends with the response.
+/// Release the read once its client has stopped taking it. Ends with the response.
 async fn watch<R: StreamedRead>(
     shared: Weak<Mutex<Shared<R>>>,
     progress: Weak<Progress>,
@@ -226,41 +238,37 @@ async fn watch<R: StreamedRead>(
     deadline: Option<Instant>,
 ) {
     let tick = (limit / 8).clamp(SHORTEST_TICK, LONGEST_TICK);
-    let mut reading = true;
     loop {
         tokio::time::sleep(tick).await;
         let Some(progress) = progress.upgrade() else {
             return;
         };
-        if reading {
-            let state = shared.upgrade().map_or(ReadNow::Gone, |shared| {
-                release_if_stalled(&shared, &progress, limit, deadline)
-            });
-            match state {
-                ReadNow::Held => continue,
-                // What is left has one more limit to be taken.
-                ReadNow::Released => progress.moved(),
-                ReadNow::Gone => {}
-            }
-            reading = false;
-        }
-        let Some(connection) = &progress.closes else {
-            return;
+        let now = shared.upgrade().map_or(ReadNow::Gone, |shared| {
+            release_if_stalled(&shared, &progress, limit, deadline)
+        });
+        let released = match now {
+            ReadNow::Held => continue,
+            ReadNow::Released(outcome) => Some(match outcome {
+                QueryTerminalOutcome::Reason(WireTerminalReason::Deadline) => {
+                    Code::DeadlineExceeded
+                }
+                _ => Code::Cancelled,
+            }),
+            // What a gRPC response still holds has the limit to be taken.
+            ReadNow::Gone if lock(&progress.response).strong_count() == 0 => return,
+            ReadNow::Gone if progress.waited().is_some_and(|waited| waited >= limit) => None,
+            ReadNow::Gone => continue,
         };
-        if progress.delivered.load(Ordering::Acquire) {
-            return;
-        }
-        if progress.waited().is_some_and(|waited| waited >= limit) {
-            connection.close();
-            return;
-        }
+        progress.give_up(released);
+        progress.wake_transport();
+        return;
     }
 }
 
 enum ReadNow {
     Held,
     /// Released here, its client having stopped taking it.
-    Released,
+    Released(QueryTerminalOutcome),
     /// The response had already let go of it.
     Gone,
 }
@@ -316,18 +324,59 @@ fn release_if_stalled<R: StreamedRead>(
         shared.ending = read.abandon(outcome);
     }
     drop(shared);
-    progress.wake_transport();
-    ReadNow::Released
+    ReadNow::Released(outcome)
+}
+
+/// What a gRPC response has still to send.
+struct Response {
+    /// `None` once a message has been cut short.
+    body: Option<tonic::body::Body>,
+    /// Whole messages, of which the first `open` bytes finish one already begun.
+    rest: Bytes,
+    open: usize,
+    /// The status still to be sent in place of the rest of the body.
+    end: Option<Code>,
+}
+
+/// The bytes before a gRPC message: a flag and its length.
+const PREFIX: usize = 5;
+
+impl Response {
+    /// Take the next piece, copied so that it does not keep the rest of its message alive.
+    fn piece(&mut self) -> Bytes {
+        let taken = self.rest.len().min(PIECE);
+        let mut ends = self.open;
+        while ends < taken {
+            let Some(&[_, a, b, c, d]) = self.rest.get(ends..ends + PREFIX) else {
+                break;
+            };
+            ends += PREFIX + u32::from_be_bytes([a, b, c, d]) as usize;
+        }
+        self.open = ends.saturating_sub(taken);
+        Bytes::copy_from_slice(&self.rest.split_to(taken))
+    }
+
+    /// Drop what is still to be sent, and give the body to be dropped with it where no further
+    /// message may follow: one was cut short, or what is dropped held the end of the result.
+    fn give_up(&mut self, released: Option<Code>) -> Option<tonic::body::Body> {
+        let ends_here = self.open > 0 || (released.is_none() && !self.rest.is_empty());
+        self.rest = Bytes::new();
+        self.open = 0;
+        if !ends_here {
+            return None;
+        }
+        self.end = Some(released.unwrap_or(Code::Cancelled));
+        self.body.take()
+    }
 }
 
 /// A gRPC response body handed over in pieces of at most [`PIECE`] bytes, so that a client taking a
 /// large message is seen to be taking it.
 pub(crate) struct Paced {
-    body: tonic::body::Body,
-    rest: Bytes,
+    response: Arc<Mutex<Response>>,
     progress: Arc<Progress>,
-    /// Counted on the connection for as long as the response lives.
-    _call: Option<Call>,
+    /// Counted on the connection for as long as the response, or a piece of it, lives.
+    call: Option<Arc<Call>>,
 }
 
 impl Paced {
@@ -336,14 +385,27 @@ impl Paced {
         progress: Arc<Progress>,
         call: Option<Call>,
     ) -> Self {
-        // The response is now the client's to take: the body is polled once it makes room.
+        // The server's part is done until the body is polled, which hyper does before it reserves
+        // capacity for what it gets.
         progress.server_turn(false);
-        Self {
-            _call: call,
-            body,
+        let response = Arc::new(Mutex::new(Response {
+            body: Some(body),
             rest: Bytes::new(),
+            open: 0,
+            end: None,
+        }));
+        *lock(&progress.response) = Arc::downgrade(&response);
+        Self {
+            response,
             progress,
+            call: call.map(Arc::new),
         }
+    }
+}
+
+impl Drop for Paced {
+    fn drop(&mut self) {
+        self.progress.server_turn(false);
     }
 }
 
@@ -356,33 +418,116 @@ impl http_body::Body for Paced {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = self.get_mut();
-        while this.rest.is_empty() {
-            let frame = match Pin::new(&mut this.body).poll_frame(cx) {
+        let mut response = lock(&this.response);
+        while response.rest.is_empty() {
+            let Some(body) = response.body.as_mut() else {
+                return Poll::Ready(response.end.take().map(|code| Ok(status_trailers(code))));
+            };
+            let frame = match Pin::new(body).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => frame,
-                Poll::Ready(end) => {
-                    this.progress.delivered.store(true, Ordering::Release);
-                    return Poll::Ready(end);
-                }
+                Poll::Ready(end) => return Poll::Ready(end),
                 Poll::Pending => {
                     this.progress.idle();
                     return Poll::Pending;
                 }
             };
             match frame.into_data() {
-                Ok(data) => this.rest = data,
+                Ok(data) => response.rest = data,
                 // The trailers, which are last.
-                Err(trailers) => {
-                    this.progress.delivered.store(true, Ordering::Release);
-                    return Poll::Ready(Some(Ok(trailers)));
-                }
+                Err(trailers) => return Poll::Ready(Some(Ok(trailers))),
             }
         }
-        let piece = this.rest.split_to(this.rest.len().min(PIECE));
+        let mut piece = response.piece();
+        if let Some(call) = &this.call {
+            piece = piece_of(call, piece);
+        }
         this.progress.moved();
         Poll::Ready(Some(Ok(Frame::data(piece))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.rest.is_empty() && self.body.is_end_stream()
+        let response = lock(&self.response);
+        response.rest.is_empty()
+            && match &response.body {
+                Some(body) => body.is_end_stream(),
+                None => response.end.is_none(),
+            }
+    }
+}
+
+/// Trailers that end a response with `code`, where it cannot be said in a message.
+fn status_trailers(code: Code) -> Frame<Bytes> {
+    let mut trailers = HeaderMap::new();
+    // Only a status with details of its own can fail to be written.
+    let _ =
+        tonic::Status::new(code, "the response was not taken in time").add_header(&mut trailers);
+    Frame::trailers(trailers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grax_wire::proto;
+    use tonic::codec::{Codec as _, Streaming};
+
+    /// One long message, then the trailers of a complete response.
+    struct Whole(Option<Bytes>);
+
+    impl http_body::Body for Whole {
+        type Data = Bytes;
+        type Error = tonic::Status;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            Poll::Ready(self.0.take().map(|data| Ok(Frame::data(data))))
+        }
+    }
+
+    /// A response given up once its first piece has been taken.
+    struct Cut {
+        paced: Paced,
+        code: Code,
+    }
+
+    impl http_body::Body for Cut {
+        type Data = Bytes;
+        type Error = tonic::Status;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            let polled = Pin::new(&mut self.paced).poll_frame(cx);
+            self.paced.progress.give_up(Some(self.code));
+            polled
+        }
+    }
+
+    async fn status_read_by_a_client(code: Code) -> Code {
+        const LENGTH: u32 = 3 * PIECE as u32;
+        let mut message = vec![0];
+        message.extend(LENGTH.to_be_bytes());
+        message.resize(PREFIX + LENGTH as usize, 0);
+        let body = tonic::body::Body::new(Whole(Some(message.into())));
+        let paced = Paced::new(body, Progress::grpc(None), None);
+        let decoder =
+            tonic_prost::ProstCodec::<proto::RowBatch, proto::RowBatch>::default().decoder();
+        let mut client = Streaming::new_response(
+            decoder,
+            Cut { paced, code },
+            http::StatusCode::OK,
+            None,
+            None,
+        );
+        client.message().await.expect_err("an end").code()
+    }
+
+    #[tokio::test]
+    async fn a_client_reads_the_status_of_a_response_cut_inside_a_message() {
+        for code in [Code::Cancelled, Code::DeadlineExceeded] {
+            assert_eq!(status_read_by_a_client(code).await, code);
+        }
     }
 }

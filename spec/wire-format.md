@@ -1168,25 +1168,30 @@ message and adds **no** extra adapter queue — it rides HTTP/2 flow control plu
 engine channel. If a single row cannot fit its own bounded message, the stream ends with a
 `ResponseBufferOverflow` Status. A slow consumer stalls downstream polling. A streamed result, over
 HTTP or gRPC, whose next piece the client has not taken for the slow-client timeout (over HTTP/1, a
-quarter as long again after the socket last took bytes) releases its slots, memory and snapshot and
-ends with a `cancelled` terminal, a `deadline` terminal once the deadline has passed, or the
-recorded outcome where another had already ended the query; a connection closed first ends the body
-short. A gRPC server closes the connection, with its other calls, if the client takes none of what
-is left for another such timeout. Over either transport, a connection whose socket takes nothing for
-that timeout while the server has bytes for it is closed. So is, on the HTTP port, an HTTP/2
-connection with calls that all wait for their client, of which the client takes nothing for that
-timeout. While a listener is stopping, the limit on a blocked write is that timeout or a quarter of
-the transport join deadline, whichever is less, and a connection with no call the server is
-still working on, on which nothing moves for as long, is closed too (on the HTTP port, pings and
-window updates of an HTTP/2 connection that has calls do not count as moving). Client disconnect
-(body drop) drops the stream, which drops the read handle, cancels the producer, and releases its
-snapshot/permit/reservations. The effective normalized request deadline (from HTTP input, gRPC
-metadata/protobuf input, or server default) bounds BOTH the wait for an execution permit (a read
-still QUEUED behind saturated permits) and the first-columns wait: an expiry in either stage yields
-`DeadlineExceeded` and reclaims admission (the wait is cancelled; a still-running background
-producer retains its admission until it actually finishes). An expiry during streaming ends the
-stream with a terminal message of reason `deadline` and gRPC status OK: the rows received are
-partial, so a client must always read the terminal before treating them as complete.
+quarter as long again after the socket last took bytes) releases its slots, memory and snapshot; a
+connection closed first ends the body short. Over HTTP the response then ends with a `cancelled`
+terminal, a `deadline` terminal once the deadline has passed, or the recorded outcome where another
+had already ended the query. Over gRPC the stream drops what it had still to send and, once the
+client makes room, ends with that terminal where the release fell between two messages, and
+otherwise with the status `CANCELLED` (`DEADLINE_EXCEEDED` for a deadline) and no terminal message:
+it is never a complete result. A connection whose socket takes nothing for that timeout while the
+server has bytes for it is closed. So is an HTTP/2 connection, on either port, with calls that all
+wait for their client, of which the client takes nothing for that timeout. Until then a released
+stream holds a task, its stream state and at most one 16 KiB piece. A connection has at most 200
+streams open; further calls, a `Cancel` among them, wait in the client, so a program with that many
+open results cancels from a second connection or drops the streams. While a listener is stopping,
+the limit on a blocked write is that timeout or a quarter of the transport join deadline, whichever
+is less, and a connection with no call the server is still working on, on which nothing moves for as
+long, is closed too (pings and window updates of an HTTP/2 connection that has calls do not count as
+moving). Client disconnect (body drop) drops the stream, which drops the read handle, cancels the
+producer, and releases its snapshot/permit/reservations. The effective normalized request deadline
+(from HTTP input, gRPC metadata/protobuf input, or server default) bounds BOTH the wait for an
+execution permit (a read still QUEUED behind saturated permits) and the first-columns wait: an
+expiry in either stage yields `DeadlineExceeded` and reclaims admission (the wait is cancelled; a
+still-running background producer retains its admission until it actually finishes). An expiry
+during streaming ends the stream with a terminal message of reason `deadline` and gRPC status OK:
+the rows received are partial, so a client must always read the terminal before treating them as
+complete.
 
 A non-read result is exactly one terminal `RowBatch` carrying the echoed query handle plus
 `write_result`, `ddl_result`, `plan`, or `committed`, bounded by

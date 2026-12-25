@@ -95,6 +95,10 @@ const REQUEST_ID_HEADER: http::HeaderName = http::HeaderName::from_static(REQUES
 /// 4-byte big-endian message length), read by the [`GrpcService`] request-size preflight (D9).
 const GRPC_HEADER_LEN: usize = 5;
 
+/// The most calls one connection may have open: further ones wait in the client. What a released
+/// response leaves behind is bounded by it, and it is what the HTTP listener's server allows too.
+const MAX_CONCURRENT_STREAMS: u32 = 200;
+
 /// The compiled `.grax.v1` `FileDescriptorSet` (decision D4), emitted by `build.rs` under `OUT_DIR`.
 ///
 /// Exposed for the exact-surface descriptor proof (`grpc_surface_is_run_schema_health_only`); there
@@ -1949,7 +1953,10 @@ where
             let call = parts
                 .extensions
                 .get::<ConnectionHandle>()
-                .map(ConnectionHandle::call);
+                .map(|connection| {
+                    connection.multiplexed();
+                    connection.call()
+                });
 
             // Replace any client-supplied `x-request-id` with the server-owned value, so the handler and
             // its query/writer-outcome logs all join on the id the server controls.
@@ -2008,10 +2015,7 @@ where
             // Reconstruct the request by replaying the peeked prefix ahead of the streamed remainder, and
             // delegate to the generated server. Its own max-decoding-message-size is the actual-size
             // defense in depth beneath this preflight.
-            let progress = Progress::grpc(
-                parts.extensions.get::<ConnectionHandle>().cloned(),
-                call.as_ref().map(Call::turn),
-            );
+            let progress = Progress::grpc(call.as_ref().map(Call::turn));
             parts.extensions.insert(Arc::clone(&progress));
             let inner_req = http::Request::from_parts(parts, tonic::body::Body::new(reconstructed));
             let response = match inner.call(inner_req).await {
@@ -2214,6 +2218,7 @@ fn build_grpc_graceful(
 
     async move {
         tonic::transport::Server::builder()
+            .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
             .serve_with_incoming_shutdown(
                 svc,
                 TcpListenerStream::new(listener).map(move |stream| {

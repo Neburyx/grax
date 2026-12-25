@@ -12,10 +12,12 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use grax::{Database, SchedulerConfig};
 use grax_server::{ExecutionService, GrpcConfig, HttpConfig, Listener, ServerConfig};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
-use grax_wire::{WireFramingPreference, WireTerminalBody};
+use grax_wire::{proto, WireFramingPreference, WireTerminalBody};
+use prost::Message as _;
 
 use clients::*;
 
@@ -311,6 +313,169 @@ async fn a_stalled_http2_stream_is_released_and_its_connection_kept() {
     assert!(
         last.contains(r#""kind":"reason""#) && last.contains(r#""reason":"cancelled""#),
         "got {last}"
+    );
+
+    finish(service, listener, store).await;
+}
+
+/// A `Run` call over `connection`, whose request is still to be sent.
+async fn open_run(
+    connection: h2::client::SendRequest<Bytes>,
+) -> (
+    h2::client::SendRequest<Bytes>,
+    h2::client::ResponseFuture,
+    h2::SendStream<Bytes>,
+) {
+    let request = http::Request::post("http://localhost/grax.v1.Grax/Run")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .expect("a request");
+    let mut connection = connection.ready().await.expect("the connection");
+    let (response, sent) = connection.send_request(request, false).expect("a call");
+    (connection, response, sent)
+}
+
+/// The whole of a response body, taken as it comes, and its trailing `grpc-status`.
+async fn take(mut body: h2::RecvStream) -> (Vec<u8>, String) {
+    let mut data = Vec::new();
+    while let Some(piece) = body.data().await {
+        let piece = piece.expect("the stream was reset");
+        body.flow_control()
+            .release_capacity(piece.len())
+            .expect("capacity");
+        data.extend_from_slice(&piece);
+    }
+    let trailers = body.trailers().await.expect("trailers").expect("a status");
+    let status = trailers["grpc-status"]
+        .to_str()
+        .expect("a number")
+        .to_owned();
+    (data, status)
+}
+
+/// The messages of a gRPC body, and whether it ends inside one.
+fn messages(mut data: &[u8]) -> (Vec<&[u8]>, bool) {
+    let mut whole = Vec::new();
+    while let [_, a, b, c, d, after @ ..] = data {
+        let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+        if after.len() < length {
+            return (whole, true);
+        }
+        whole.push(&after[..length]);
+        data = &after[length..];
+    }
+    (whole, !data.is_empty())
+}
+
+#[tokio::test]
+async fn a_stalled_grpc_stream_is_released_and_its_connection_kept() {
+    let store = Store::seeded(ROWS).await;
+    let config = ServerConfig {
+        batch_channel_capacity: 1,
+        slow_client_timeout: LIMIT,
+        ..one_read()
+    };
+    let floor = config.min_per_query_budget;
+    let service = ExecutionService::start(store.db().clone(), config).expect("start");
+    let idle = service.reserved_bytes();
+    let listener = Listener::bind_grpc(service.clone(), GrpcConfig::default())
+        .await
+        .expect("gRPC binds");
+
+    let socket = tokio::net::TcpStream::connect(listener.bound_addr())
+        .await
+        .expect("connect");
+    let (connection, driven) = h2::client::Builder::new()
+        // Room on the connection for the other call, whatever the stalled one holds.
+        .initial_connection_window_size(1 << 30)
+        .handshake::<_, Bytes>(socket)
+        .await
+        .expect("a connection");
+    let driven = tokio::spawn(driven);
+    // The first call's response is not taken; the second's request has not all arrived.
+    let (connection, response, mut sent) = open_run(connection).await;
+    sent.send_data(run_message(SCAN).into(), true)
+        .expect("the request");
+    let stalled = response.await.expect("a response").into_body();
+    let (_connection, other, mut sent) = open_run(connection).await;
+    let message = run_message("MATCH (p:Person) RETURN p.blob AS blob LIMIT 100");
+    let (first, rest) = message.split_at(message.len() - 4);
+    sent.send_data(Bytes::copy_from_slice(first), false)
+        .expect("part of a request");
+
+    let released = wait_until(BOUND, || service.reserved_bytes() < idle + floor).await;
+    assert!(released, "the stalled stream still holds its memory");
+    assert!(
+        next_read_is_admitted(&service).await,
+        "the only read slot is still taken"
+    );
+    let db = store.db().clone();
+    let idle_reads = store.idle_reads;
+    assert!(
+        wait_until(BOUND, || db.storage().open_read_txn_count() == idle_reads).await,
+        "the read's snapshot is still open"
+    );
+    drop(db);
+
+    sent.send_data(Bytes::copy_from_slice(rest), true)
+        .expect("the rest of the request");
+    let (data, status) = take(other.await.expect("the other call").into_body()).await;
+    assert_eq!(status, "0");
+    let (other_messages, cut) = messages(&data);
+    assert!(!cut);
+    let last =
+        proto::RowBatch::decode(*other_messages.last().expect("a message")).expect("a batch");
+    assert!(
+        matches!(last.body, Some(proto::row_batch::Body::Terminal(_))),
+        "the other call did not finish whole"
+    );
+
+    // Given room, the released stream ends as cancelled, inside the message it was sending.
+    let (data, status) = take(stalled).await;
+    assert_eq!(status, "1", "not CANCELLED");
+    assert!(messages(&data).1, "the message was not cut");
+
+    driven.abort();
+    finish(service, listener, store).await;
+}
+
+#[tokio::test]
+async fn a_grpc_read_with_no_window_is_released_while_the_listener_serves() {
+    let store = Store::seeded(ROWS).await;
+    let config = ServerConfig {
+        batch_channel_capacity: 1,
+        slow_client_timeout: LIMIT,
+        ..one_read()
+    };
+    let floor = config.min_per_query_budget;
+    let service = ExecutionService::start(store.db().clone(), config).expect("start");
+    let idle = service.reserved_bytes();
+    let listener = Listener::bind_grpc(service.clone(), GrpcConfig::default())
+        .await
+        .expect("gRPC binds");
+    let address = listener.bound_addr();
+
+    let mut client = tokio::task::spawn_blocking(move || send_grpc_without_window(address))
+        .await
+        .expect("the client");
+
+    let released = wait_until(BOUND, || service.reserved_bytes() < idle + floor).await;
+    assert!(released, "the read still holds its memory");
+    assert!(
+        next_read_is_admitted(&service).await,
+        "the only read slot is still taken"
+    );
+    let db = store.db().clone();
+    let idle_reads = store.idle_reads;
+    assert!(
+        wait_until(BOUND, || db.storage().open_read_txn_count() == idle_reads).await,
+        "the read's snapshot is still open"
+    );
+    drop(db);
+    assert!(
+        wait_for_close(&mut client, BOUND).await,
+        "the connection was left open"
     );
 
     finish(service, listener, store).await;

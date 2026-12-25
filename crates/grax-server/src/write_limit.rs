@@ -12,8 +12,8 @@
 //! lets its shutdown see the connection end. An HTTP/2 connection also stays open until its client
 //! answers, and keeps a call whose client makes no room for it; an HTTP/1 connection with part of a
 //! request, or none, stays open too. Both listeners count calls, and fail a connection with no call
-//! that the server is still working on, on which nothing moves. An HTTP/2 connection on the HTTP
-//! listener is failed at any time when it has calls, all of them wait for its client, and none of
+//! that the server is still working on, on which nothing moves. An HTTP/2 connection, on either
+//! listener, is failed at any time when it has calls, all of them wait for its client, and none of
 //! them is taken from for the limit: it holds their answers, and the socket has nothing to write.
 
 use std::future::Future;
@@ -49,7 +49,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a request can see of, and do to, the connection it arrived on.
+/// What a request can see of the connection it arrived on.
 #[derive(Clone, Default)]
 pub(crate) struct ConnectionHandle(Arc<Connection>);
 
@@ -59,12 +59,11 @@ struct Connection {
     calls: AtomicUsize,
     /// Calls the server is working on, rather than waiting for the client to take.
     serving: AtomicUsize,
-    /// Set for an HTTP/2 connection on the HTTP listener, where a connection whose every call waits
-    /// for its client is failed whether or not the listener is stopping.
+    /// Set for an HTTP/2 connection, where a connection whose every call waits for its client is
+    /// failed whether or not the listener is stopping.
     multiplexed: AtomicBool,
     last_served: Mutex<Option<Instant>>,
     last_write: Mutex<Option<Instant>>,
-    closed: AtomicBool,
     /// Set once the connection has seen its listener stopping: only then does it look at its calls.
     stopping: AtomicBool,
     /// The task driving the connection.
@@ -92,12 +91,6 @@ impl ConnectionHandle {
         *lock(&self.0.last_write)
     }
 
-    /// Fail the connection, with all its calls.
-    pub(crate) fn close(&self) {
-        self.0.closed.store(true, Ordering::SeqCst);
-        self.wake();
-    }
-
     fn wake(&self) {
         let task = lock(&self.0.task).take();
         if let Some(task) = task {
@@ -105,14 +98,15 @@ impl ConnectionHandle {
         }
     }
 
-    /// Note the task to wake, and fail if the connection has been closed.
-    fn check_open(&self, cx: &Context<'_>) -> io::Result<()> {
-        // Kept before the check, so a close cannot fall between them unseen.
+    /// Note the task to wake when the last call leaves the server's turn.
+    fn watch(&self, cx: &Context<'_>) {
         *lock(&self.0.task) = Some(cx.waker().clone());
-        if self.0.closed.load(Ordering::SeqCst) {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        }
-        Ok(())
+    }
+
+    /// The connection carries many calls, so one whose every call waits for its client is failed
+    /// when none of them is taken from, whether or not the listener is stopping.
+    pub(crate) fn multiplexed(&self) {
+        self.0.multiplexed.store(true, Ordering::SeqCst);
     }
 }
 
@@ -200,7 +194,7 @@ pub(crate) async fn count_call(mut request: Request, next: Next) -> Response {
         return next.run(request).await;
     };
     if multiplexed {
-        connection.0.multiplexed.store(true, Ordering::SeqCst);
+        connection.multiplexed();
     }
     let call = Arc::new(connection.call());
     if multiplexed {
@@ -224,6 +218,14 @@ struct Answer {
 struct Piece {
     bytes: Bytes,
     call: Arc<Call>,
+}
+
+/// `bytes` as a piece of `call`'s answer, which stamps the call once the transport lets it go.
+pub(crate) fn piece_of(call: &Arc<Call>, bytes: Bytes) -> Bytes {
+    Bytes::from_owner(Piece {
+        bytes,
+        call: Arc::clone(call),
+    })
 }
 
 /// The transport may hold many pieces at once, and lets one go once it has sent it.
@@ -287,10 +289,7 @@ impl http_body::Body for Answer {
         }
         let bytes = this.rest.split_to(this.rest.len().min(this.piece));
         this.call.turn().set_serving(false);
-        Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(Piece {
-            bytes,
-            call: Arc::clone(&this.call),
-        })))))
+        Poll::Ready(Some(Ok(Frame::data(piece_of(&this.call, bytes)))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -480,7 +479,6 @@ impl WriteLimited {
         write: impl FnOnce(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<usize>>,
         send: impl Fn(SockRef<'_>) -> io::Result<usize>,
     ) -> Poll<io::Result<usize>> {
-        self.connection.check_open(cx)?;
         self.notice_stop(cx);
         let (pause, limit, stopped_at) = (self.pause(), self.current_limit(), self.stopped_at);
         let mut polled = write(Pin::new(&mut self.stream), cx);
@@ -522,7 +520,7 @@ impl AsyncRead for WriteLimited {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.connection.check_open(cx)?;
+        self.connection.watch(cx);
         self.notice_stop(cx);
         self.check_quiet(cx)?;
         let before = buf.filled().len();
@@ -565,7 +563,6 @@ impl AsyncWrite for WriteLimited {
 
     // A TCP stream holds nothing of its own back, so neither of these waits for the client.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.connection.check_open(cx)?;
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 

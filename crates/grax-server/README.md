@@ -475,12 +475,14 @@ A client that stops reading or disconnects does not hold a read indefinitely, th
 timing differs by where in the lifecycle the read is. A streamed result whose next piece the client
 has not taken for `slow_client_timeout` (over HTTP/1, a quarter as long again after the socket last
 took bytes) gives up its execution slot, inflight slot, memory and snapshot; one past its deadline
-or cancelled does so within about a second. A gRPC client that takes none of what is left for
-another such timeout has its connection closed, with every call on it. A read handle consumed
-directly is cancelled when its consumer leaves the row channel full for `slow_client_timeout`; the
-HTTP and gRPC transports do not apply that limit to the reads they stream. A read's buffered JSON
-answer keeps its inflight slot, and the charge for its own bytes, until it is sent; an answer that
-does not fit the memory ceiling is refused with `ResourceLimit`.
+or cancelled does so within about a second. A released gRPC stream drops what it had still to send.
+Once the client makes room, it ends with its terminal message where the release fell between two
+messages, and otherwise, part of a message having been sent, with the status `CANCELLED`
+(`DEADLINE_EXCEEDED` for a deadline) and no terminal message. It is never a complete result. A read
+handle consumed directly is cancelled when its consumer leaves the row channel full for
+`slow_client_timeout`; the HTTP and gRPC transports do not apply that limit to the reads they
+stream. A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes,
+until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`.
 
 A read cancelled **while still queued** (not yet holding an execution permit) releases its inflight
 permit and channel-slot reservation immediately, and the next FIFO waiter proceeds right away; a
@@ -489,12 +491,20 @@ is not force-abortable — it keeps its execution permit and snapshot until it o
 at its next checkpoint and unwinds, so that release is **eventual**, not instantaneous. Either way, no
 lock and no manual ticket table are involved.
 
-Over HTTP/2 the HTTP listener also closes a connection on which every call waits for its client and
-the client takes nothing of any of them for `slow_client_timeout`, so that an answer it holds is
-given back. A connection with no call stays open, and one with a call the server is still working on,
-or whose request body is still arriving, is not closed for this. The client must return flow-control
+Over HTTP/2, on both ports, a connection on which every call waits for its client and the client
+takes nothing of any of them for `slow_client_timeout` is closed, so that what it holds is given
+back. A connection with no call stays open, and one with a call the server is still working on, or
+whose request body is still arriving, is not closed for this. The client must return flow-control
 credit within the limit: with a 2 MiB window, returned in halves, that is about 35 KiB/s at the
 default.
+
+Until its connection closes, a released stream still holds a task, its stream state and at most one
+16 KiB piece of its response, with the encoder's buffer of up to one message where the release fell
+between two. Only a streamed read is released: the single answer of a gRPC write or unary call that
+is not taken, beside a call that is still served, stays held, up to the response size cap, until the
+connection closes. Each connection, on either port, has at most 200 streams open, which bounds that.
+A further call waits in the client until one ends, a `Cancel` among them: a program with that many
+results open cancels from a second connection, or drops the streams.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the
@@ -507,18 +517,15 @@ the floor is taken for one that has stopped: its connection is closed part-way t
 so it gets a body cut short (over HTTP) or a failed connection (over gRPC) instead of a complete
 result, and retrying at the same rate ends the same way. A longer `slow_client_timeout` lowers the
 floor, for a program that builds its own `ServerConfig`; the server binary has no setting for it and
-runs with 30 s. Over gRPC there is a second
-step: an HTTP/2 client returns flow-control credit in large steps, often half its window, and a read
-whose client returns none for the limit is released. With a 2 MiB window that is about 35 KiB/s at the
-default.
+runs with 30 s.
 
 Once a listener is stopping, the limit on a blocked write becomes `slow_client_timeout` or a quarter
 of the transport join deadline, whichever is less, and each listener gains a second bound: a
 connection with no call the server is still working on, on which nothing moves for that long, is
-failed (over HTTP/2 on the HTTP port, while it has calls, only what is taken of their answers
-counts: pings and window updates do not). A request is a call from its head on, so one whose body is
-still arriving counts; a call whose client makes no room for its response does not. The limits on
-releasing a read do not change.
+failed (over HTTP/2, while it has calls, only what is taken of their answers counts: pings and
+window updates do not). A request is a call from its head on, so one whose body is still arriving
+counts; a call whose client makes no room for its response does not. The limits on releasing a read
+do not change.
 
 So the slowest client that is not cut is faster while stopping. At the defaults the bound is 7.5 s
 instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and 220

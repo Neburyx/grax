@@ -91,6 +91,8 @@ grax-cli = { path = "../grax-cli", default-features = false }
 tracing-subscriber.workspace = true
 # Slice 15c: `BodyExt::frame` pulls the in-process NDJSON response at a controlled one-frame rate.
 http-body-util.workspace = true
+# An HTTP/2 client whose windows a test sets. Already in the tree through hyper.
+h2.workspace = true
 # Unifies the `fault-injection` feature on for this crate's own test targets (`service.rs` and
 # `phase5_gate.rs` arm the neutral `FaultPlan` seam on a storage handle), under a `--workspace` build.
 grax-storage = { path = "../grax-storage", default-features = false, features = ["fault-injection"] }

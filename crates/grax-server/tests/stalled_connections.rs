@@ -522,6 +522,31 @@ async fn a_slow_h2_client_gets_the_whole_buffered_answer() {
     server.stop().await;
 }
 
+/// The stream limit in the settings the server sends a client that says hello.
+async fn announced_streams(transport: Transport) -> Option<u32> {
+    let server = Server::start(transport, 1, LIMIT).await;
+    let address = server.listener.bound_addr();
+    let settings = tokio::task::spawn_blocking(move || {
+        let (kind, _, _, settings) =
+            read_frame(&mut send_grpc_preface(address)).expect("the settings");
+        assert_eq!(kind, SETTINGS);
+        settings
+    })
+    .await
+    .expect("the client");
+    server.stop().await;
+    settings
+        .chunks_exact(6)
+        .find(|setting| setting[..2] == [0, 3])
+        .map(|setting| u32::from_be_bytes(setting[2..].try_into().unwrap()))
+}
+
+#[tokio::test]
+async fn both_listeners_announce_a_stream_limit() {
+    assert_eq!(announced_streams(Transport::Grpc).await, Some(200));
+    assert_eq!(announced_streams(Transport::Http).await, Some(200));
+}
+
 #[tokio::test]
 async fn a_slow_http_client_gets_the_whole_result() {
     let server = Server::start(Transport::Http, ROWS, SLOW_LIMIT).await;

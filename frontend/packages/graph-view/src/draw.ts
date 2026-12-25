@@ -64,6 +64,7 @@ const RADIUS = 19;
 /** With more nodes than this they are drawn small, as they are not spread apart. */
 const SMALL_FROM = 151;
 const SMALL = 8;
+const SMALLEST = 3;
 const EDGE_WIDTH = 1.75;
 /** A head of two strokes, 7 long and 9 wide, in widths of the line. */
 const HEAD = { length: 18 / EDGE_WIDTH, width: 20 / EDGE_WIDTH };
@@ -199,7 +200,8 @@ function write(
     context.setLineDash(node.entity ? [] : [3, 3]);
     context.lineWidth = 2;
     context.strokeStyle = node.entity ? paint.canvas : paint.control;
-    context.stroke();
+    // On a small node the ring would leave nothing of it to see.
+    if (radius >= LEGIBLE) context.stroke();
     context.setLineDash([]);
     if (radius < LEGIBLE) continue;
     context.font = `700 11px ${paint.font}`;
@@ -213,7 +215,7 @@ function write(
     const half = context.measureText(node.caption).width / 2;
     const top = y + radius + 4;
     const box: Box = [x - half, top, x + half, top + 14];
-    if (words.has(box)) continue;
+    if (words.has(box) || circles.has(box)) continue;
     words.add(box);
     context.globalAlpha = faded(!near || near.nodes.has(node.id));
     over(node.caption, x, top + 7, paint.text);
@@ -426,6 +428,10 @@ export function draw(
     container.classList.toggle('graph-over', node !== undefined);
     restress();
   };
+  // A second click chooses no more, and does not zoom, which a pair of presses would by chance.
+  for (const twice of ['doubleClickNode', 'doubleClickEdge', 'doubleClickStage'] as const) {
+    renderer.on(twice, (event: { preventSigmaDefault: () => void }) => event.preventSigmaDefault());
+  }
   renderer.on('enterNode', ({ node }) => hover(node));
   renderer.on('leaveNode', () => hover(undefined));
 
@@ -558,7 +564,8 @@ export function draw(
     const next = [first, first + width * scale, upper - height * scale, upper];
     renderer.setSetting('stagePadding', 0);
     drawing.updateEachNodeAttributes((_id, attributes) =>
-      Object.assign(attributes, { size: size / scale }),
+      // Never so small that a node of a large drawing cannot be seen.
+      Object.assign(attributes, { size: Math.max(size / scale, Math.min(size, SMALLEST)) }),
     );
     cancelAnimationFrame(gliding);
     const from = places();

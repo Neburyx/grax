@@ -13,7 +13,10 @@
 }
 
 .graph-stage {
-  height: 430px;
+  /* What is written over the drawing covers this box alone. */
+  position: relative;
+  /* Never all of the window, so that the page can be scrolled past it, also when zoomed far in. */
+  height: clamp(220px, 75vh, 430px);
   overflow: hidden;
   /* A finger moves the drawing; two scroll the page, by `draw.ts`. */
   touch-action: none;
@@ -24,8 +27,19 @@
   outline-offset: -2px;
 }
 
+/* Read out, not shown: what a button beside it shows already. */
+.graph-unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 /* Over the drawing, so that nothing moves when it goes. */
 .graph-says {
+  z-index: 1;
   position: absolute;
   top: 46px;
   right: 10px;
@@ -183,7 +197,7 @@
 .graph-panel {
   flex: none;
   width: 244px;
-  height: 430px;
+  height: clamp(220px, 75vh, 430px);
   box-sizing: border-box;
   overflow: auto;
   padding: 12px 14px;
@@ -328,6 +342,16 @@
 @container (max-width: 879px) {
   .graph-stage,
   .graph-panel {
-    height: 520px;
+    height: clamp(220px, 75vh, 520px);
+  }
+}
+
+/* Too narrow to lie over the drawing: the chips and the note stand under it. */
+@container (max-width: 420px) {
+  .graph-legend,
+  .graph-note {
+    position: static;
+    max-width: none;
+    margin: 8px;
   }
 }

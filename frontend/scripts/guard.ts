@@ -1,6 +1,8 @@
 /**
- * What a development or test server lets through to the database server, which checks neither the
- * host nor the origin of a request. It protects against web pages, not against local programs.
+ * What a development or test server lets through to the database server. The database server refuses
+ * a request that has an `Origin` or that is addressed to a name other than `localhost`, so this
+ * server forwards neither; it asks of each request that it is its own page's, which the database
+ * server then cannot tell. It protects against web pages, not against local programs.
  */
 import { type IncomingMessage, type ServerResponse, request as send } from 'node:http';
 import { pipeline } from 'node:stream';

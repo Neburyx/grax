@@ -307,6 +307,15 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
     shown.current?.choose(next);
     if (next) setAsked(true);
   };
+  /** Set where opening or closing the panel takes the button that was pressed away. */
+  const refocus = useRef(false);
+  const opener = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!refocus.current) return;
+    refocus.current = false;
+    const to = open ? box.current?.querySelector<HTMLElement>('.graph-panel') : opener.current;
+    to?.focus({ preventScroll: true });
+  }, [open]);
   const picker = useRef(pick);
   picker.current = pick;
   // Before the drawing is asked for, whose room the panel takes from.
@@ -448,9 +457,18 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
   const press = (event: KeyboardEvent) => {
     // With these held a key is the page's or the browser's.
     if (event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.key === 'Escape' && picked) return pick(undefined);
+    const target = event.target as HTMLElement;
+    // The view of a whole value closes itself.
+    if (event.key === 'Escape' && picked && !target.closest('.details')) {
+      pick(undefined);
+      // What had the focus in the panel is gone with what it was of.
+      if (target !== stage.current && target.closest('.graph-panel')) stage.current?.focus();
+      return;
+    }
+    // Elsewhere, as in the panel or on a button, the keys keep their own meaning.
+    if (target !== stage.current) return;
     // Through the nodes in their order, one at each press.
-    if (event.key === 'Enter' && drawn && event.target === stage.current) {
+    if (event.key === 'Enter' && drawn) {
       event.preventDefault();
       const { nodes } = drawn;
       const at = nodes.findIndex((node) => picked?.kind === 'node' && node.id === picked.id);
@@ -469,13 +487,22 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
   const says = !name
     ? 'Preparing the drawing.'
     : arranging
-      ? 'Arranging'
+      ? 'Arranging the graph'
       : unarranged && UNARRANGED;
+  const resting = state === 'waiting' ? WAITING : state === 'stopped' ? STOPPED : LOST;
+  const said = broken ?? (state === 'live' ? says || '' : state === 'off' ? '' : resting);
   return (
     <section ref={box} tabIndex={-1} className="graph" aria-label={`Graph of result ${id}`}>
-      {broken ? (
-        <p className="graph-broken">{broken}</p>
-      ) : (
+      {/* There before what it says, so that a change is read out; politely. */}
+      <p
+        role="status"
+        className={
+          broken ? 'graph-broken' : state === 'live' && says ? 'graph-says' : 'graph-unseen'
+        }
+      >
+        {said}
+      </p>
+      {!broken && (
         <>
           {drawn?.pathsOnly && <p className="graph-hint">{PATHS_ONLY}</p>}
           {/* biome-ignore lint/a11y/noStaticElementInteractions: the keys of what it holds. */}
@@ -492,7 +519,6 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
                 })}
               />
               {legend && !(wide && open) && <GraphLegend id={id} {...legend} />}
-              {state === 'live' && says && <p className="graph-says">{says}</p>}
               {state !== 'live' && state !== 'off' && (
                 <Rest id={id} state={state} box={box} onDraw={() => seat.current?.press()} />
               )}
@@ -521,10 +547,14 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
               </div>
               {!open && (
                 <button
+                  ref={opener}
                   type="button"
                   className="graph-open"
                   aria-label={`Show details: result ${id}`}
-                  onClick={() => setAsked(true)}
+                  onClick={() => {
+                    refocus.current = true;
+                    setAsked(true);
+                  }}
                 >
                   Details
                 </button>
@@ -542,8 +572,8 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
                 }}
                 onClose={() => {
                   pick(undefined);
+                  refocus.current = true;
                   setAsked(false);
-                  box.current?.focus({ preventScroll: true });
                 }}
               />
             )}

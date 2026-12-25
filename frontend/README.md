@@ -4,7 +4,11 @@ A pnpm workspace with one application and three packages:
 
 - `apps/browser` (`@grax/browser`): the application. It runs the editor's statement, three at once at most, stops one
   when asked, and says how each ended; it shows rows, as they come, in a table
-  or as JSON, and plans as JSON. A `PROFILE` is asked about before it is sent. A result can be folded or closed, and its statement put
+  or as JSON, draws the nodes and relationships among them as a graph, and shows a plan as a tree or
+  as JSON. Each result is a card: its statement at the head with the buttons to download, to put it
+  back in the editor, to pin, to fold and to close, under it how it ended, how many rows came and
+  how long it took, and then its views. Under the editor stand `Run`, `Explain`, `Profile`, the
+  Read-only switch, `Time limit`, `Parameters` and `Save`. A `PROFILE` is asked about before it is sent. A result can be folded or closed, and its statement put
   back in the editor. `Explain` and `Profile` send the editor's statement with that word before it, and leave the text as it is.
   A run that failed with a part of its plan shows that part under the error. It keeps 10 results, and no more than 150 MiB of streamed
   rows. Up to 5 results can be pinned, listed first and kept besides those 10, within the same
@@ -29,6 +33,28 @@ A pnpm workspace with one application and three packages:
   `localStorage`, for this address and port; the theme and the Read-only choice in `sessionStorage`,
   for this tab. Saved text can be read by anyone who can open that browser profile.
 - `packages/language` (`@grax/language`): the editor's look, its colouring and its completion.
+- `packages/graph-view` (`@grax/graph-view`): the graph of a result, its layout in a worker and its
+  drawing with Sigma on WebGL 2. The page loads the drawing code only when a graph is first shown.
+
+A finished result with a node, a relationship or a path in any cell opens on **Graph**. Each node and
+relationship is drawn once. A node shows two letters of its first label inside and its name, else
+its id, below; a relationship shows its type where the line has room. What a path or a relationship
+names and the statement did not return is a dashed node or a line with no head, known by its id. At
+most 1,000 nodes and 3,000 relationships are drawn, and a note says how many of how many. At most
+three drawings are kept at once; one scrolled away is drawn again as it was left.
+
+A wheel zooms the drawing about the pointer, and a scroll of the page that began outside it goes on
+over it. A drag moves it, with one finger too; two fingers scroll the page. The box at the lower
+right zooms in, zooms out and fits. On the focused drawing `+`, `-` and `0` do the same, the arrows
+move it, `Enter` and `Shift+Enter` step through the nodes, and `Escape` gives up the choice.
+
+Beside a drawing on a wide card, or behind **Details** on a narrow one, a panel counts the nodes by
+label and the relationships by type, or shows the labels, id and properties of the node or
+relationship that was chosen by a press. Text from the database is only ever text: controls are shown
+as their escapes, and long values are cut, with a way to the whole.
+
+A label has one colour in the whole page: the Schema list, the drawing and the panel read the same
+table, in the order the database lists the labels. Colours repeat when there are more than six.
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
@@ -89,9 +115,10 @@ database server on `127.0.0.1:8080`, for requests of its own page only. That che
 test tooling: a local program can forge the headers it reads, and it does not protect the database
 server's own port.
 
-The example database server refuses a POST that is not `application/json`, but it has no
-authentication. Until the server checks where a request comes from, do not run it with data you value
-while you also browse pages you do not trust.
+The database server refuses a request that has an `Origin`, one addressed to a name other than
+`localhost` or an IP address, and a write that is not `application/json`, so a web page cannot use it
+through a browser. It has no authentication: anything else that can reach its port can read and
+change the database.
 
 ## Gate
 

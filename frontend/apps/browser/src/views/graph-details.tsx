@@ -1,6 +1,7 @@
 /** The panel beside a drawing: what it holds, or what one chosen node or relationship is. */
 import type { Cell } from '@grax/wire';
 import { useRef, useState } from 'react';
+import { bounded } from '../format/text.ts';
 import { cellShown, cellText } from '../format/value.ts';
 import { labelSlot } from '../state/label-colours.ts';
 import { DbText, DrawnJson, DrawnText } from './db-text.tsx';
@@ -8,6 +9,8 @@ import { Details } from './details.tsx';
 
 /** A name, a label, a type or a key draws no more than this, and a panel no more rows or chips. */
 const NAME = 200;
+/** The panel's heading draws less: it stands above all else. */
+const HEADING = 80;
 const MOST = 100;
 
 export type Tally = { drawn: number; all: number };
@@ -67,17 +70,27 @@ function Overview({ labels, types, idOnly }: Pick<Props, 'labels' | 'types' | 'i
         <Chips entries={[...labels]} chip={(label) => `graph-solid graph-n${labelSlot(label)}`} />
         {byId(idOnly.nodes)}
       </ul>
-      <h4>Relationships</h4>
-      <ul className="graph-chips">
-        <Chips entries={[...types]} chip={() => 'graph-neutral'} />
-        {byId(idOnly.edges)}
-      </ul>
+      {(types.size > 0 || idOnly.edges > 0) && (
+        <>
+          <h4>Relationships</h4>
+          <ul className="graph-chips">
+            <Chips entries={[...types]} chip={() => 'graph-neutral'} />
+            {byId(idOnly.edges)}
+          </ul>
+        </>
+      )}
     </>
   );
 }
 
+interface ValueProps {
+  name: string;
+  value: Cell;
+  onWhole: (button: HTMLButtonElement) => void;
+}
+
 /** One property's value, as the table writes it, and a way to the whole of a long one. */
-function Value({ value, onWhole }: { value: Cell; onWhole: () => void }) {
+function Value({ name, value, onWhole }: ValueProps) {
   const { shown, more, quoted } = cellShown([value], 0);
   const Drawn = quoted ? DrawnJson : DrawnText;
   const kind =
@@ -90,7 +103,12 @@ function Value({ value, onWhole }: { value: Cell; onWhole: () => void }) {
     <dd className={kind}>
       <Drawn shown={shown} more={more} />
       {more > 0 && (
-        <button type="button" className="graph-whole" onClick={onWhole}>
+        <button
+          type="button"
+          className="graph-whole"
+          aria-label={`Show whole: ${bounded(name, NAME).shown}`}
+          onClick={(event) => onWhole(event.currentTarget)}
+        >
           Show whole
         </button>
       )}
@@ -102,6 +120,8 @@ function Properties({ id, props }: { id: number; props: Map<string, Cell> }) {
   /** The key whose whole value is shown. */
   const [open, setOpen] = useState<string>();
   const closer = useRef<HTMLButtonElement>(null);
+  /** The button that opened it, which the focus returns to. */
+  const opener = useRef<HTMLButtonElement>(null);
   const whole = open === undefined ? undefined : cellText(props.get(open) ?? null);
   const all = [...props];
   return (
@@ -114,7 +134,14 @@ function Properties({ id, props }: { id: number; props: Map<string, Cell> }) {
             <dt>
               <DbText text={key} limit={NAME} />
             </dt>
-            <Value value={value} onWhole={() => setOpen(key)} />
+            <Value
+              name={key}
+              value={value}
+              onWhole={(button) => {
+                opener.current = button;
+                setOpen(key);
+              }}
+            />
           </div>
         ))}
       </dl>
@@ -130,7 +157,10 @@ function Properties({ id, props }: { id: number; props: Map<string, Cell> }) {
           title={open}
           text={whole.text}
           plain={!whole.quoted}
-          onClose={() => setOpen(undefined)}
+          onClose={() => {
+            setOpen(undefined);
+            opener.current?.focus();
+          }}
           closer={closer}
         />
       )}
@@ -172,7 +202,7 @@ export function GraphDetails({ id, chosen, labels, types, idOnly, onClose }: Pro
             text={
               node ? nameOf(node) : edge ? (edge.entity?.relationshipType ?? edge.id) : 'Overview'
             }
-            limit={NAME}
+            limit={HEADING}
           />
         </h3>
         <button

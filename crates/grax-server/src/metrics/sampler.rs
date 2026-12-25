@@ -1,7 +1,8 @@
 //! The one thread that reads the store's figures into the registry, on a fixed schedule.
 //!
 //! Both reads can wait on the engine's mutex, so no scrape and no async worker makes them. The
-//! thread makes one read at a time, and holds the database only while it reads.
+//! thread makes one read at a time, and holds the database only while it reads. A read that does
+//! not return holds up every later one; the registry shows its group as timed out.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
@@ -37,7 +38,7 @@ thread_local! {
 
 /// Run `hook` inside each read, while it holds the database, and give the join `limit`.
 #[cfg(test)]
-pub(super) fn plant_sample_hook(hook: impl FnMut() + Send + 'static, limit: Duration) {
+pub(crate) fn plant_sample_hook(hook: impl FnMut() + Send + 'static, limit: Duration) {
     PLANTED_HOOK.set(Some(Box::new(hook)));
     PLANTED_LIMIT.set(Some(limit));
 }
@@ -58,8 +59,6 @@ pub(crate) struct Sampler {
     /// A join has waited its limit: a drop does not wait again.
     gave_up: AtomicBool,
     running: Mutex<Option<Running>>,
-    /// When the read now under way began.
-    reading_since: Arc<Mutex<Option<Instant>>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,7 +76,6 @@ impl Sampler {
             stopped_at: OnceLock::new(),
             gave_up: AtomicBool::new(false),
             running: Mutex::new(None),
-            reading_since: Arc::default(),
         })
     }
 
@@ -114,7 +112,6 @@ impl Sampler {
         let (stop, stopped) = mpsc::channel();
         let (alive, ended) = mpsc::channel::<()>();
         let registry = Arc::clone(&self.registry);
-        let reading_since = Arc::clone(&self.reading_since);
         let thread = std::thread::Builder::new()
             .name("grax-metrics-sample".to_owned())
             .spawn(move || {
@@ -132,12 +129,13 @@ impl Sampler {
                     }
                     let began = Instant::now();
                     due[group as usize] = began + intervals[group as usize];
-                    *locked(&reading_since) = Some(began);
+                    registry.begin(group, began);
                     let outcome = catch_unwind(AssertUnwindSafe(|| read(group, began)));
-                    *locked(&reading_since) = None;
+                    // A read that published nothing is not left marked. A failure clears the mark as
+                    // it withdraws the values, so no scrape sees the old ones between the two.
                     match outcome {
-                        Ok(true) => {}
-                        Ok(false) => return,
+                        Ok(true) => registry.end(group),
+                        Ok(false) => return registry.end(group),
                         Err(_) => registry.fail(group, Reason::ReadFailed),
                     }
                 }
@@ -148,6 +146,11 @@ impl Sampler {
             thread,
         });
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn registry(&self) -> &Registry {
+        &self.registry
     }
 
     /// The exposition of what has been sampled. Waits on no read.
@@ -202,7 +205,7 @@ impl Drop for Sampler {
         if self.gave_up.load(Ordering::SeqCst) {
             return;
         }
-        let under_way = *locked(&self.reading_since);
+        let under_way = self.registry.reading_since();
         let age = under_way.map_or(Duration::ZERO, |since| since.elapsed());
         self.collect(DROP_GRACE.saturating_sub(age));
     }

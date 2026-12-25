@@ -6,7 +6,8 @@
 /// The label value naming the engine. It is the one place the engine is named.
 pub(super) const ENGINE: &str = "rocksdb";
 
-/// The metrics that are not published because the engine or the platform has no figure for them.
+/// The metrics that are not published: the engine or the platform has no figure for them, or, for
+/// resident memory, nothing reads it here yet.
 pub(super) const UNIMPLEMENTED: &[&str] = &[
     "compaction_work_memory",
     "read_reservation_bytes",
@@ -15,7 +16,6 @@ pub(super) const UNIMPLEMENTED: &[&str] = &[
     "exact_engine_memory_peak",
     "replayed_log_volume",
     "recovery_flush_count",
-    #[cfg(not(target_os = "linux"))]
     "process_resident_memory",
 ];
 

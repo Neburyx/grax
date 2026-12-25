@@ -54,6 +54,9 @@ fn seeded(name: &'static str) -> (TemporaryCleanupAuthority, OwnedTemporaryDatab
     ] {
         session.run(statement, params! {}).unwrap();
     }
+    // Registering an index wakes the scheduler, which would then run the job before the hand does.
+    db.begin_shutdown();
+    db.join().unwrap();
     let registration = db.storage().create_index_named("Person", "name").unwrap();
     let outcome = db
         .storage()

@@ -1560,6 +1560,7 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         "checked_add(1)",
         "self.txn.put_cf(&meta,tables::M_COMMIT_SEQ",
         "self.owner.before_commit(&self.txn)",
+        "crate::commit_mark::raise()",
         "self.txn.commit()",
     ] {
         let in_order = commit[from..]
@@ -1698,8 +1699,14 @@ fn commit_path_guard_rejects_each_mutation() {
         ("write.rs", "tables::M_COMMIT_SEQ, true)", "tables::M_COMMIT_SEQ, false)", "tracked read order"),
         (
             "write.rs",
-            "self.owner.before_commit(&self.txn)?;\n        // An error of the engine's own commit leaves the outcome unknown, save one it is known to\n        // report from validation, which writes nothing.\n        self.txn.commit().map_err(|error| CommitError {\n            outcome: if refused_in_validation(&error.kind(), error.as_ref()) {\n                CommitOutcome::Definite\n            } else {\n                CommitOutcome::Unknown\n            },\n            error: latch.engine_status(&error, Site::Commit),\n        })?;",
-            "self.txn.commit().map_err(|error| CommitError {\n            outcome: if refused_in_validation(&error.kind(), error.as_ref()) {\n                CommitOutcome::Definite\n            } else {\n                CommitOutcome::Unknown\n            },\n            error: latch.engine_status(&error, Site::Commit),\n        })?;\n        self.owner.before_commit(&self.txn)?;",
+            "self.owner.before_commit(&self.txn)?;\n        crate::commit_mark::raise();\n        // An error of the engine's own commit leaves the outcome unknown, save one it is known to\n        // report from validation, which writes nothing.\n        self.txn.commit().map_err(|error| CommitError {\n            outcome: if refused_in_validation(&error.kind(), error.as_ref()) {\n                CommitOutcome::Definite\n            } else {\n                CommitOutcome::Unknown\n            },\n            error: latch.engine_status(&error, Site::Commit),\n        })?;",
+            "self.txn.commit().map_err(|error| CommitError {\n            outcome: if refused_in_validation(&error.kind(), error.as_ref()) {\n                CommitOutcome::Definite\n            } else {\n                CommitOutcome::Unknown\n            },\n            error: latch.engine_status(&error, Site::Commit),\n        })?;\n        self.owner.before_commit(&self.txn)?;\n        crate::commit_mark::raise();",
+            "tracked read order",
+        ),
+        (
+            "write.rs",
+            "crate::commit_mark::raise();",
+            "",
             "tracked read order",
         ),
         (

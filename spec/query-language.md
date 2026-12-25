@@ -419,6 +419,8 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
   `NULL`.
 - `+` adds two numbers. With a string on one side and a string, number or boolean on the other it
   joins their text. Other operands, lists among them, and integer overflow yield `NULL`.
+- Returning a list that `collect` built copies it, so it needs about twice the list's size of the
+  statement's memory budget.
 - The variable of a variable-length relationship is a list of relationships.
 - A relationship is used at most once across all the `MATCH` clauses of a part; `WITH` starts anew.
 - `SKIP` and `LIMIT` must evaluate to a non-negative integer, or the statement fails with an invalid

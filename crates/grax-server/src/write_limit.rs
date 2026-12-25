@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use axum::extract::connect_info::Connected;
+use axum::serve::IncomingStream;
 use bytes::Bytes;
 use http_body::{Frame, SizeHint};
 use socket2::SockRef;
@@ -49,6 +51,7 @@ struct Connection {
     /// Calls the server is working on, rather than waiting for the client to take.
     serving: AtomicUsize,
     last_served: Mutex<Option<Instant>>,
+    last_write: Mutex<Option<Instant>>,
     /// The task driving the connection.
     task: Mutex<Option<Waker>>,
 }
@@ -62,6 +65,11 @@ impl ConnectionHandle {
         });
         turn.set_serving(true);
         Call(turn)
+    }
+
+    /// When the socket last took bytes.
+    pub(crate) fn last_write(&self) -> Option<Instant> {
+        *lock(&self.0.last_write)
     }
 
     fn wake(&self) {
@@ -212,6 +220,12 @@ impl axum::serve::Listener for WriteLimitedListener {
     }
 }
 
+impl Connected<IncomingStream<'_, WriteLimitedListener>> for ConnectionHandle {
+    fn connect_info(stream: IncomingStream<'_, WriteLimitedListener>) -> Self {
+        stream.io().connection.clone()
+    }
+}
+
 impl tonic::transport::server::Connected for WriteLimited {
     type ConnectInfo = ConnectionHandle;
 
@@ -355,6 +369,7 @@ impl WriteLimited {
             self.stalled = None;
             if matches!(written, Ok(1..)) {
                 self.last_moved = Instant::now();
+                *lock(&self.connection.0.last_write) = Some(self.last_moved);
             }
         }
         polled

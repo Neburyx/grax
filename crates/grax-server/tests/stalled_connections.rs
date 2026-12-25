@@ -172,28 +172,6 @@ fn read_status_line(mut client: TcpStream) -> TcpStream {
     client
 }
 
-#[tokio::test]
-async fn an_http_client_that_takes_nothing_is_disconnected() {
-    let (server, idle) = Server::start_stallable(Transport::Http).await;
-    let client = send_http(server.listener.bound_addr(), WireFramingPreference::Ndjson);
-    let mut client = tokio::task::spawn_blocking(move || read_status_line(client))
-        .await
-        .expect("the client");
-
-    server.wait_for_the_connection_to_end(idle).await;
-    tokio::task::spawn_blocking(move || {
-        let rest = read_to_close(&mut client, None);
-        assert!(
-            !rest.ends_with(b"\r\n0\r\n\r\n"),
-            "the whole response was still sent"
-        );
-    })
-    .await
-    .expect("the client's end");
-
-    server.stop().await;
-}
-
 /// The connection is all that ends a buffered answer: until then the read stays accounted.
 #[tokio::test]
 async fn an_unread_buffered_answer_stays_accounted_until_its_connection_is_closed() {

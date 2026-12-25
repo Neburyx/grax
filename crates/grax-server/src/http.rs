@@ -39,13 +39,15 @@
 //! failure and must never masquerade as a clean EOF.
 //! Non-read outcomes remain one capped response-envelope record. No gRPC (Slice 19) here.
 
+use std::collections::VecDeque;
 use std::future::Future as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -76,6 +78,8 @@ use crate::lifecycle::ShutdownResult;
 use crate::query_registry::{QueryHandle, QueryTerminalOutcome};
 use crate::read_executor::ServerReadBatch;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome, ServerAdminError};
+use crate::stall_guard::{Guarded, Progress, StreamedRead};
+use crate::write_limit::ConnectionHandle;
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadError};
 
 /// The exhaustive `grax_core::ErrorCode` → HTTP `StatusCode` mapping (Phase 5 Slice 14a, Design
@@ -403,13 +407,20 @@ impl NdjsonBody {
     /// itself cannot be encoded, that IS the transport failure (Story 16: "never a clean terminus"),
     /// so it falls back to `fail` too rather than ending cleanly.
     fn finish_with_terminal(&mut self) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
-        let Some(winner) = self
+        match self
             .handle
             .as_ref()
             .and_then(|handle| handle.terminal_outcome())
-        else {
-            return self.fail(BodyError::Read, None);
-        };
+        {
+            Some(winner) => self.finish_as(winner),
+            None => self.fail(BodyError::Read, None),
+        }
+    }
+
+    fn finish_as(
+        &mut self,
+        winner: QueryTerminalOutcome,
+    ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         let effective_deadline = self
             .handle
             .as_ref()
@@ -578,9 +589,52 @@ impl http_body::Body for NdjsonBody {
     }
 }
 
+impl StreamedRead for NdjsonBody {
+    type Item = Result<Frame<Bytes>, BodyError>;
+
+    fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        http_body::Body::poll_frame(Pin::new(self), cx)
+    }
+
+    fn handle(&self) -> Option<&crate::ServerReadHandle> {
+        self.handle.as_ref()
+    }
+
+    fn abandon(mut self, outcome: QueryTerminalOutcome) -> VecDeque<Self::Item> {
+        let mut ending = VecDeque::new();
+        if let Some(chunk) = self.primed_chunk.take() {
+            ending.push_back(Ok(Frame::data(chunk)));
+        }
+        if let Some(handle) = self.handle.as_mut() {
+            handle.end_unread(outcome);
+        }
+        self.current_batch = None;
+        if let Poll::Ready(Some(item)) = self.finish_as(outcome) {
+            ending.push_back(item);
+        }
+        ending
+    }
+}
+
+impl http_body::Body for Guarded<NdjsonBody> {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.poll_item(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.is_end(http_body::Body::is_end_stream)
+    }
+}
+
 const _: fn() = || {
     fn assert_send_static<T: Send + 'static>() {}
-    assert_send_static::<NdjsonBody>();
+    assert_send_static::<Guarded<NdjsonBody>>();
 };
 
 /// The production HTTP adapter over the shared, wire-agnostic [`ExecutionService`] (Phase 5 Slice
@@ -1011,6 +1065,11 @@ async fn handle_query_inner(
     // 1. Manual, extractor-bypassing bounded body collection (Decision D3): no axum extractor's
     //    `DefaultBodyLimit` machinery runs ahead of this module's own uniform error handling. The
     //    request-size limit is enforced before UTF-8/JSON/version/structural decode.
+    // Absent for a router served without one, as in process.
+    let connection = request
+        .extensions()
+        .get::<ConnectInfo<ConnectionHandle>>()
+        .map(|info| info.0.clone());
     let body = request.into_body();
     let bytes = collect_request_body(body, state.max_request_bytes).await?;
 
@@ -1063,7 +1122,8 @@ async fn handle_query_inner(
     // exact clone pattern `service.rs`'s own `execute_query_controlled` already uses.
     let terminal_registration = query_registration.clone();
     let control =
-        ExecutionControl::registered(cancellation, normalized_deadline, query_registration);
+        ExecutionControl::registered(cancellation, normalized_deadline, query_registration)
+            .sent_by_transport();
     // H3 (HC4): a buffered JSON read records its terminal only after its complete response is
     // built, so the registry winner agrees with what the client receives.
     let control = match framing {
@@ -1320,6 +1380,10 @@ async fn handle_query_inner(
                     state.service.max_batch_bytes(),
                     query_handle,
                     response_deadline,
+                    Stall {
+                        limit: state.service.slow_client_timeout(),
+                        progress: Progress::http(connection),
+                    },
                     code_out,
                 )
                 .await
@@ -1351,6 +1415,7 @@ async fn prime_ndjson_read(
     max_batch_bytes: usize,
     query_handle: grax_wire::WireQueryHandle,
     deadline: Deadline,
+    stall: Stall,
     code_out: &mut Option<ErrorCode>,
 ) -> Result<Response, HttpAdapterError> {
     let columns = handle.columns().to_vec();
@@ -1398,7 +1463,7 @@ async fn prime_ndjson_read(
                     query_handle,
                     timer: deadline_timer(deadline),
                 };
-                return Ok(ndjson_stream_response(body));
+                return Ok(ndjson_stream_response(body, stall));
             }
             Ok(None) => {
                 // A cause that won AFTER the drive computed its `Done` leaves the registry
@@ -1450,7 +1515,11 @@ async fn prime_ndjson_read(
                     query_handle,
                     timer: None,
                 };
-                return Ok(ndjson_stream_response_with_status(terminal_status, body));
+                return Ok(ndjson_stream_response_with_status(
+                    terminal_status,
+                    body,
+                    stall,
+                ));
             }
             Err(e) => {
                 // An admitted read that failed during priming always owes a truthful terminal.
@@ -1491,6 +1560,7 @@ async fn prime_ndjson_read(
                     return Ok(ndjson_stream_response_with_status(
                         http_status_for(code),
                         body,
+                        stall,
                     ));
                 }
                 return Err(HttpAdapterError::Query(ServerQueryError::Read(e)));
@@ -1660,11 +1730,17 @@ fn ndjson_response_with_status(status: StatusCode, bytes: Vec<u8>) -> Response {
         .into_response()
 }
 
+/// How long a streamed answer's piece may wait for its client, and how that is seen.
+struct Stall {
+    limit: Duration,
+    progress: Arc<Progress>,
+}
+
 /// A live NDJSON read response over the hand-rolled pull-driven body, always `200 OK` (the only
 /// status this call site can ever legitimately report — a real row/header has committed to
 /// streaming, or a clean empty-result terminal was reached).
-fn ndjson_stream_response(body: NdjsonBody) -> Response {
-    ndjson_stream_response_with_status(StatusCode::OK, body)
+fn ndjson_stream_response(body: NdjsonBody, stall: Stall) -> Response {
+    ndjson_stream_response_with_status(StatusCode::OK, body, stall)
 }
 
 /// S3a-c Story 15/16: the priming-phase counterpart of [`ndjson_stream_response`] for a body whose
@@ -1673,11 +1749,15 @@ fn ndjson_stream_response(body: NdjsonBody) -> Response {
 /// status (e.g. `504` for a `Deadline` winner), unlike a TRUE mid-stream failure
 /// ([`NdjsonBody::finish_with_terminal`]), which can only affect body content because `200` was
 /// already committed the moment streaming began.
-fn ndjson_stream_response_with_status(status: StatusCode, body: NdjsonBody) -> Response {
+fn ndjson_stream_response_with_status(
+    status: StatusCode,
+    body: NdjsonBody,
+    stall: Stall,
+) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "application/x-ndjson")],
-        Body::new(body),
+        Body::new(Guarded::new(body, stall.limit, stall.progress)),
     )
         .into_response()
 }

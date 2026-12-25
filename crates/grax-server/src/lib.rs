@@ -31,6 +31,7 @@ mod request_checks;
 mod resolver;
 mod runtime_bridge;
 mod service;
+mod stall_guard;
 mod stop_join;
 mod write_limit;
 mod writer;

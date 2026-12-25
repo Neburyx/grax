@@ -754,6 +754,7 @@ impl ExecutionService {
                 read_guard.clone(),
                 options.close_limits,
                 Arc::clone(&poller),
+                Arc::clone(&sampler),
             ))
         });
         let late_close = durable
@@ -883,12 +884,12 @@ impl ExecutionService {
             // db.is_serving() stays true during the db-clone teardown, clearing only when the last
             // Arc<Guard> drops. A hosted service closes the database between the two (`Release`).
             Box::new(move || {
-                // The sampler ends first: a read under way holds the database.
-                let sampled = sampler.join();
-                // A hosted release ends the poller itself, once the durable work is done.
+                // A hosted release ends both readers itself, once the durable work is done.
                 if let Some(release) = &close {
                     return release.run();
                 }
+                // They end first: a read under way holds the database.
+                let sampled = sampler.join();
                 let ended = poller.join();
                 read_db_cell.release();
                 service_db_cell.release();
@@ -1475,6 +1476,9 @@ impl ExecutionService {
         let service_guard = ActiveServiceGuardCell::new(guard);
         // Q27: finish_start now accepts DatabaseCell; wrap db (no cell clone into coordinator here).
         let service_db_cell = DatabaseCell::new(db);
+        // Not started: the caller's coordinator has no step that ends one. It reads that
+        // coordinator's lifecycle, so what it answers is this service's state.
+        let poller = Poller::new(shutdown_coordinator.lifecycle(), std::time::Duration::ZERO);
         Self::finish_start(
             None,
             service_db_cell,
@@ -1488,8 +1492,7 @@ impl ExecutionService {
             shutdown_coordinator,
             listener_control,
             None,
-            // Not started: the caller's coordinator has no step that ends one.
-            Poller::new(Lifecycle::new(), std::time::Duration::ZERO),
+            poller,
             Sampler::new(std::time::Duration::ZERO),
             Arc::default(),
         )

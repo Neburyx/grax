@@ -464,8 +464,16 @@ involved.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the
-client reads: the socket accepts more only once the client has made room for it, which TCP reports in
-steps, so a client must still keep up a minimum rate, which depends on the buffers in between. The row
+client reads: the socket accepts more only once the client has made room for it, which its TCP reports
+in steps, and the server cannot see it reading in between. So a client must still keep up a minimum
+rate of one step per `slow_client_timeout`. The only measurements are on loopback: at the default 30 s
+the floor is about 3 KiB/s with a Linux client and about 55 KiB/s with a macOS client, whose steps
+are larger; other networks and systems have other steps, and have not been measured. A client below
+the floor is taken for one that has stopped: its connection is closed part-way through the response,
+so it gets a body cut short (over HTTP) or a failed connection (over gRPC) instead of a complete
+result, and retrying at the same rate ends the same way. A longer `slow_client_timeout` lowers the
+floor, for a program that builds its own `ServerConfig`; the server binary has no setting for it and
+runs with 30 s. The row
 channel has a limit of its own: a read whose channel stays full for `slow_client_timeout` is cancelled
 even though its connection is kept, so a client that takes longer than that over one batch of large
 rows loses the read (at 256 KiB/s, a batch of 8 MiB at the default 30 s).

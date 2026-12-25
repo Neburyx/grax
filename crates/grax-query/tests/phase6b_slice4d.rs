@@ -100,6 +100,9 @@ fn unwind_prefix(case: &UnwindCase) -> String {
         UnwindScope::AliasChain(_) => {
             "UNWIND $rows AS o WITH o AS q WITH q AS s UNWIND s.items AS r".to_owned()
         }
+        UnwindScope::ComputedAlias => {
+            "UNWIND $rows AS o WITH o + 1 AS q UNWIND q.items AS r".to_owned()
+        }
         UnwindScope::AggregateSource => {
             "UNWIND $rows AS o WITH o AS q UNWIND collect(q.items) AS r".to_owned()
         }
@@ -397,7 +400,7 @@ fn expected_bind_rejection(case: &UnwindCase) -> Terminal {
     let code = match case.scope {
         UnwindScope::AggregateSource => ErrorCode::InvalidQuery,
         UnwindScope::ShadowAttempt => ErrorCode::InvalidQuery,
-        UnwindScope::Direct | UnwindScope::AliasChain(_) => {
+        UnwindScope::Direct | UnwindScope::AliasChain(_) | UnwindScope::ComputedAlias => {
             panic!("not a modeled bind rejection: {case:?}")
         }
     };
@@ -520,6 +523,9 @@ fn configured_sequence_statement(case: &UnwindCase, config: DriveConfig<'_>) -> 
 
 fn modeled_unwind_source(case: &UnwindCase) -> Value {
     let emitted = case.emitted_values();
+    if case.scope == UnwindScope::ComputedAlias {
+        return Value::Null;
+    }
     match case.value_shape {
         UnwindValueShape::Null
         | UnwindValueShape::MissingField
@@ -630,9 +636,11 @@ fn sequence_admission_failure(case: &UnwindCase, config: DriveConfig<'_>) -> Opt
             code: ErrorCode::ResourceLimit,
         });
     }
-    // A writing statement refuses a property taken from a number where a reading one finds nothing.
+    // A writing statement refuses a property taken from a number, and arithmetic on a map, where a
+    // reading one finds nothing.
     if is_write(case.consumer)
-        && case.value_shape == UnwindValueShape::NonMapFieldBase
+        && (case.value_shape == UnwindValueShape::NonMapFieldBase
+            || case.scope == UnwindScope::ComputedAlias)
         && matches!(sequence_mode(case), SequenceMode::ExplicitEmpty)
     {
         return Some(Terminal::Error {

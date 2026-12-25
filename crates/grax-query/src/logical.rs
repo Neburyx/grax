@@ -1177,34 +1177,53 @@ fn wrap_projection_tail(mut base: LogicalPlan, proj: &BoundProjection) -> Logica
 }
 
 fn value_anchor_source_slot(anchor: &BoundValueAnchor) -> Slot {
-    match &anchor.source {
+    source_slot(&anchor.source)
+}
+
+fn source_slot(source: &BoundValueAnchorSource) -> Slot {
+    match source {
         BoundValueAnchorSource::OtherSlot(slot)
         | BoundValueAnchorSource::OtherField { slot, .. }
         | BoundValueAnchorSource::NodeProperty { slot, .. } => *slot,
     }
 }
 
-/// The pairs for an anchor on a property name that no node has yet, which therefore no index
-/// covers.
+/// The pairs for the first node anchored on a property name that no node has yet, which therefore
+/// no index covers. Empty when an index would not serve the statement either: a segment's own
+/// `UNWIND` drives a seek only by values from its own slot.
 fn unknown_anchor_properties(
     pattern: &BoundPatternGraph,
     admission: &IndependentAnchorAdmission,
+    unwound: Option<Slot>,
 ) -> Vec<(BoundLabel, BoundPropKey)> {
-    if !admission.value_anchors.is_empty() {
+    let elsewhere = admission
+        .unknown_properties
+        .iter()
+        .any(|(_, _, source)| unwound.is_some_and(|slot| source_slot(source) != slot));
+    if !admission.value_anchors.is_empty() || elsewhere {
         return Vec::new();
     }
+    let pairs_of = |slot: Slot| -> Vec<_> {
+        admission
+            .unknown_properties
+            .iter()
+            .filter(|(target, _, _)| *target == slot)
+            .flat_map(|(_, name, _)| {
+                pattern
+                    .nodes
+                    .iter()
+                    .filter(move |node| node.slot == slot)
+                    .flat_map(|node| node.labels.iter())
+                    .map(move |label| (label.clone(), BoundPropKey::Unknown(name.clone())))
+            })
+            .collect()
+    };
     admission
         .unknown_properties
         .iter()
-        .flat_map(|(slot, name)| {
-            pattern
-                .nodes
-                .iter()
-                .filter(move |node| node.slot == *slot)
-                .flat_map(|node| node.labels.iter())
-                .map(move |label| (label.clone(), BoundPropKey::Unknown(name.clone())))
-        })
-        .collect()
+        .map(|(slot, _, _)| pairs_of(*slot))
+        .find(|pairs| !pairs.is_empty())
+        .unwrap_or_default()
 }
 
 fn lower_segment(segments: &[BoundSegment], idx: usize) -> LogicalPlan {
@@ -1295,7 +1314,11 @@ fn lower_segment(segments: &[BoundSegment], idx: usize) -> LogicalPlan {
                 } else {
                     LogicalPlan::Unsupported {
                         reason: INDEPENDENT_ANCHOR_UNSUPPORTED,
-                        unindexed: unknown_anchor_properties(&seg.pattern, admission),
+                        unindexed: unknown_anchor_properties(
+                            &seg.pattern,
+                            admission,
+                            seg.unwind.as_ref().map(|unwind| unwind.slot),
+                        ),
                         driving,
                         span: admission.span,
                     }

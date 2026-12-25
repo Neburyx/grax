@@ -147,8 +147,9 @@ Defined in [`spec/query-language.md`](spec/query-language.md). Supported, per th
 | Not supported | `MERGE`, `CALL`, `OPTIONAL MATCH` (rejected as unsupported, 6.1.1); comments; backtick-quoted names (2.1, 2.3); among others, `UNION`, `CASE`, `RETURN *`, `count(DISTINCT x)`, `[:A\|B]`, `-->`, named paths, map literals as values, `x[0]` and a `;` ending the query text sent to the server or the library (3.2, 4, 9) |
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` needs an online index on that
-label and property; without one the statement is refused with an error that names them. Create the index first and wait until it is
-online.
+label and property; without one the statement is refused. The library and the REPL name the label and
+property in the error; over HTTP and gRPC the answer is the fixed text of the code. Create the index
+first and wait until it is online.
 
 Value, result and aggregate semantics are pinned in
 [`value-semantics.md`](spec/value-semantics.md), [`resultcell-semantics.md`](spec/resultcell-semantics.md)

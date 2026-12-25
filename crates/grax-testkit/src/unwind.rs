@@ -63,15 +63,19 @@ impl UnwindValueShape {
 pub enum UnwindScope {
     Direct,
     AliasChain(u8),
+    /// A source read from a computed `WITH` item. The arithmetic on the carried map gives `NULL`
+    /// where the statement only reads, so no row, and fails a statement that writes.
+    ComputedAlias,
     AggregateSource,
     ShadowAttempt,
 }
 
 impl UnwindScope {
-    pub const COVERAGE: [Self; 5] = [
+    pub const COVERAGE: [Self; 6] = [
         Self::Direct,
         Self::AliasChain(1),
         Self::AliasChain(MAX_ALIAS_DEPTH),
+        Self::ComputedAlias,
         Self::AggregateSource,
         Self::ShadowAttempt,
     ];
@@ -229,6 +233,9 @@ impl UnwindCase {
     }
 
     pub fn emitted_values(&self) -> Vec<Value> {
+        if self.scope == UnwindScope::ComputedAlias {
+            return Vec::new();
+        }
         let source = if self.source == UnwindSource::NestedMapField {
             match self.value_shape {
                 UnwindValueShape::MissingField | UnwindValueShape::NonMapFieldBase => Value::Null,
@@ -250,7 +257,9 @@ impl UnwindCase {
             + match self.scope {
                 UnwindScope::AliasChain(depth) => u32::from(depth),
                 UnwindScope::Direct => 0,
-                UnwindScope::AggregateSource | UnwindScope::ShadowAttempt => 1,
+                UnwindScope::ComputedAlias
+                | UnwindScope::AggregateSource
+                | UnwindScope::ShadowAttempt => 1,
             }
     }
 

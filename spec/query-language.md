@@ -311,8 +311,9 @@ relationship variable alone does not connect it.
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` (`{key: r.s}`, or the same
 equality in `WHERE`) needs an online index on that label and property. Without one the statement is
-refused when it is run (`UNSUPPORTED_STATEMENT`), with an error that names the label and property of
-the missing index. Create the index first and wait until it is `online`.
+refused when it is run (`UNSUPPORTED_STATEMENT`). The library and the REPL name the label and property
+of the missing index in the error; over HTTP and gRPC the answer is the fixed text of the code. Create
+the index first and wait until it is `online`.
 
 ### 5.3 UNWIND
 
@@ -335,7 +336,7 @@ all, and a statement with an `UNWIND` returns at most 1,000,000 rows.
 Limits of this version:
 
 - A part has one `UNWIND`: two in a row need a `WITH` between them.
-- A pattern cannot start from an unwound node (`UNWIND nodes AS n MATCH (n)-->(m)` is refused).
+- A pattern cannot start from an unwound node (`UNWIND nodes AS n MATCH (n)-[:R]->(m)` is refused).
 - A `MATCH` on an unwound value needs an index (5.2).
 
 ### 5.4 WITH and RETURN

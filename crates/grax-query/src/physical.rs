@@ -686,37 +686,49 @@ fn value_anchor_selection_is_exact(graph: &PatternGraphPlan, anchors: &[BoundVal
             .all(|slot| value_anchor_winner_is_exact(graph, anchors, *slot))
 }
 
-/// For each anchored node that no online index covers, the pairs that would serve it.
+/// The pairs that would serve the first anchored node that no online index covers. One node only,
+/// so that the pairs are alternatives.
 fn unindexed_anchors(
     graph: &PatternGraphPlan,
     anchors: &[BoundValueAnchor],
     index: &impl Index,
 ) -> Vec<(BoundLabel, BoundPropKey)> {
-    let mut wanted = Vec::new();
     for anchor in anchors {
         let slot = anchor.target_slot;
+        let of_node = || {
+            anchors
+                .iter()
+                .filter(move |other| other.target_slot == slot)
+        };
+        let served = slot_known_labels(graph, slot).into_iter().any(|label| {
+            of_node().any(|other| {
+                index.is_online(IndexKey {
+                    label,
+                    prop: other.target_property,
+                })
+            })
+        });
+        if served {
+            continue;
+        }
         let labels = graph
             .scans
             .iter()
             .filter(|scan| scan.slot == slot)
             .flat_map(|scan| scan.labels.iter());
-        let served = anchors
-            .iter()
-            .filter(|other| other.target_slot == slot)
-            .any(|other| {
-                slot_known_labels(graph, slot).into_iter().any(|label| {
-                    index.is_online(IndexKey {
-                        label,
-                        prop: other.target_property,
-                    })
+        let wanted: Vec<_> = labels
+            .flat_map(|label| {
+                of_node().map(move |other| {
+                    let property = BoundPropKey::Known(other.target_property);
+                    (label.clone(), property)
                 })
-            });
-        if !served {
-            let property = BoundPropKey::Known(anchor.target_property);
-            wanted.extend(labels.map(|label| (label.clone(), property.clone())));
+            })
+            .collect();
+        if !wanted.is_empty() {
+            return wanted;
         }
     }
-    wanted
+    Vec::new()
 }
 
 fn to_topology_direction(d: PatternDirection) -> TopoDirection {

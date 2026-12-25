@@ -116,8 +116,9 @@ pub struct IndependentAnchorAdmission {
     pub span: Span,
     pub bridge: Option<(Slot, Slot)>,
     pub value_anchors: Vec<BoundValueAnchor>,
-    /// Anchored properties whose name the catalog does not have, with the node each is on.
-    pub unknown_properties: Vec<(Slot, String)>,
+    /// Anchored properties whose name the catalog does not have: the node each is on, the name and
+    /// the value's source.
+    pub unknown_properties: Vec<(Slot, String, BoundValueAnchorSource)>,
 }
 
 /// A bind-time failure. Like [`crate::ParseError`], always span-tracked. Does not derive
@@ -2059,7 +2060,7 @@ fn where_clause_anchor_source<'e>(
 struct ComponentValueAnchors {
     span: Span,
     facts: Vec<BoundValueAnchor>,
-    unknown: Vec<(Slot, String)>,
+    unknown: Vec<(Slot, String, BoundValueAnchorSource)>,
 }
 
 fn component_value_anchors(
@@ -2089,7 +2090,7 @@ fn component_value_anchors(
                     source,
                     span: n.span,
                 }),
-                BoundPropKey::Unknown(name) => unknown.push((n.slot, name.clone())),
+                BoundPropKey::Unknown(name) => unknown.push((n.slot, name.clone(), source)),
             }
         }
         for (where_expr, own_slots) in owned_where_clauses {
@@ -2114,7 +2115,7 @@ fn component_value_anchors(
                     span: n.span,
                 });
             } else {
-                unknown.push((n.slot, target_name.to_string()));
+                unknown.push((n.slot, target_name.to_string(), source));
             }
         }
     }

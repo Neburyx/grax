@@ -385,14 +385,16 @@ mod phase6_gate {
         rollback_authority.checked_cleanup().unwrap();
 
         let remote_output = loopback::assert_no_remote_request_during(|url| {
-            process::run_grax_with_stdin(&["connect", url], b":begin\n:commit\n:rollback\n:quit\n")
+            process::run_grax_with_stdin(&["connect", url], b":commit\n:rollback\n:begin\n:quit\n")
         });
         assert_eq!(remote_output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&remote_output.stderr);
-        let expected_stderr = "error: transactions require embedded mode (`grax open`)\n".repeat(3);
+        let expected_stderr = "error: transactions require embedded mode (`grax open`)\n".repeat(3)
+            + "error: stopped because `:begin` did not start a transaction: the rest of the input \
+               was not run\n";
         assert_eq!(
             stderr, expected_stderr,
-            "expected exactly the three embedded-only rejection lines and nothing else"
+            "expected the three embedded-only rejections and the stop at `:begin`"
         );
     }
 

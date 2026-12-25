@@ -3,7 +3,7 @@
 //! A help text says what a figure leaves out, so that an estimate or a count with a gap is never
 //! read as exact.
 
-use grax_storage::MemoryClassName;
+use grax_storage::{IndexState, JobKind, JobStatus, MemoryClassName};
 
 /// The label value naming the engine. It is the one place the engine is named.
 pub(super) const ENGINE: &str = "rocksdb";
@@ -28,15 +28,18 @@ pub(super) enum Group {
     Engine,
     /// What a walk of the store directory finds.
     Files,
+    /// What the index catalog and the job records say.
+    Index,
 }
 
 impl Group {
-    pub(super) const ALL: [Self; 2] = [Self::Engine, Self::Files];
+    pub(super) const ALL: [Self; 3] = [Self::Engine, Self::Files, Self::Index];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Engine => "engine",
             Self::Files => "files",
+            Self::Index => "index",
         }
     }
 }
@@ -66,6 +69,13 @@ pub(super) enum Signal {
     PhysicalBytes,
     LiveTableFiles,
     DiskFreeBytes,
+    IndexGenerations(IndexState),
+    IndexJobs(JobKind, JobStatus),
+    BacklogGenerations,
+    BacklogEntries,
+    UnreadableCatalogRows,
+    UnreadableJobRows,
+    UnreadableCountRows,
     /// The constant 1 that says which kind of bound a memory class has.
     ClassInfo(MemoryClassName),
     ClassBound(MemoryClassName),
@@ -190,11 +200,29 @@ const fn files(
     }
 }
 
+macro_rules! generations {
+    ($text:literal, $state:ident) => {
+        Series {
+            labels: &[("state", $text)],
+            signal: Signal::IndexGenerations(IndexState::$state),
+        }
+    };
+}
+
 macro_rules! class {
     ($signal:ident, $class:literal, $name:ident) => {
         Series {
             labels: &[("class", $class)],
             signal: Signal::$signal(MemoryClassName::$name),
+        }
+    };
+}
+
+macro_rules! jobs {
+    ($kind_text:literal, $kind:ident, $status_text:literal, $status:ident) => {
+        Series {
+            labels: &[("kind", $kind_text), ("status", $status_text)],
+            signal: Signal::IndexJobs(JobKind::$kind, JobStatus::$status),
         }
     };
 }
@@ -206,6 +234,26 @@ macro_rules! class_info {
             signal: Signal::ClassInfo(MemoryClassName::$name),
         }
     };
+}
+
+macro_rules! unreadable {
+    ($text:literal, $signal:ident) => {
+        Series {
+            labels: &[("rows", $text)],
+            signal: Signal::$signal,
+        }
+    };
+}
+
+const fn indexes(name: &'static str, series: &'static [Series], help: &'static str) -> Metric {
+    Metric {
+        name,
+        unit: Unit::Count,
+        kind: Kind::Gauge,
+        help,
+        group: Group::Index,
+        series,
+    }
 }
 
 pub(super) const METRICS: &[Metric] = &[
@@ -376,6 +424,57 @@ pub(super) const METRICS: &[Metric] = &[
         Unit::Bytes,
         single!(DiskFreeBytes),
         "Bytes free to an unprivileged writer on the file system holding the store.",
+    ),
+    indexes(
+        "store_index_generations",
+        &[
+            generations!("building", Building),
+            generations!("online", Online),
+            generations!("failed", Failed),
+            generations!("dropping", Dropping),
+        ],
+        "Index generations by state. A replaced or dropped index stays until it is removed. No \
+         value while a catalog row cannot be read.",
+    ),
+    indexes(
+        "store_index_jobs",
+        &[
+            jobs!("create", Create, "building", Building),
+            jobs!("create", Create, "online", Online),
+            jobs!("create", Create, "failed", Failed),
+            jobs!("create", Create, "cancelled", Cancelled),
+            jobs!("create", Create, "dropping", Dropping),
+            jobs!("create", Create, "removed", Removed),
+            jobs!("drop", Drop, "building", Building),
+            jobs!("drop", Drop, "online", Online),
+            jobs!("drop", Drop, "failed", Failed),
+            jobs!("drop", Drop, "cancelled", Cancelled),
+            jobs!("drop", Drop, "dropping", Dropping),
+            jobs!("drop", Drop, "removed", Removed),
+        ],
+        "Index job records held, by kind and status. Old finished records are pruned, so this is \
+         not a count of jobs ever run. No value while a job record cannot be read.",
+    ),
+    indexes(
+        "store_index_cleanup_backlog_generations",
+        single!(BacklogGenerations),
+        "Failed and dropping index generations still to be removed. No value while a catalog row \
+         or an entry count cannot be read.",
+    ),
+    indexes(
+        "store_index_cleanup_backlog_entries",
+        single!(BacklogEntries),
+        "Index entries held by failed and dropping generations, from their stored counts. No \
+         value while a catalog row or an entry count cannot be read.",
+    ),
+    indexes(
+        "store_index_unreadable_rows",
+        &[
+            unreadable!("catalog", UnreadableCatalogRows),
+            unreadable!("count", UnreadableCountRows),
+            unreadable!("job", UnreadableJobRows),
+        ],
+        "Index catalog rows, job records and entry counts that could not be read.",
     ),
     engine(
         "store_memory_class_info",

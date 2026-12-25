@@ -39,13 +39,13 @@ use grax_storage::{
 };
 use grax_topology::{StoreProductTopology, Topology};
 use grax_traverse::{
-    map_write_error, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn, ApplySeek,
-    ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec, Delete,
-    Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IntoTarget,
+    map_write_error, AfterWrites, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn,
+    ApplySeek, ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec,
+    Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IntoTarget,
     LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId, Operator,
     Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec, ResultRow,
     ScopeMark, SetItemSpec, SetProp, SingleRow, Skip, Sort, SortColumn, Timed, TraverseError,
-    UnwindSource, VarLengthExpand, VarTarget,
+    UnwindSource, VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{Expr, ExprKind};
@@ -2043,6 +2043,7 @@ where
         next_slot: base_slots,
         rel_count: 0,
         incoming: None,
+        writes: Vec::new(),
         cur_scope: &EMPTY_SCOPE,
         next_scope: None,
         terminal: false,
@@ -2061,7 +2062,10 @@ where
         cx.terminal = i + 1 == n;
         prev = Some(cx.compile_plan(seg)?);
     }
-    let root = prev.expect("a query has at least one segment");
+    let mut root = prev.expect("a query has at least one segment");
+    if !cx.writes.is_empty() {
+        root = Box::new(AfterWrites::new(std::mem::take(&mut cx.writes), root));
+    }
 
     let total_slots = cx.next_slot;
     let max_path_edges = cx.caps.max_path_len.saturating_add(cx.rel_count);
@@ -2704,6 +2708,8 @@ where
     rel_count: usize,
     /// The previous segment's output stream, plugged into this segment's pattern base (`Unit` leaf).
     incoming: Option<BoxedOp<'t, P>>,
+    /// Every write clause compiled so far, in clause order. See [`Compiler::write_clause`].
+    writes: Vec<WriteClause<'t, P>>,
     cur_scope: &'t BTreeMap<String, Slot>,
     next_scope: Option<&'t BTreeMap<String, Slot>>,
     terminal: bool,
@@ -2848,24 +2854,47 @@ where
                 let already_frozen =
                     matches!(&**input, PhysicalPlan::Scan(PhysicalOp::ApplySeek { .. }));
                 let child = self.compile_plan(input)?;
-                self.compile_create(group, child, clause, already_frozen)
+                let op = self.compile_create(group, child, clause, already_frozen)?;
+                Ok(self.write_clause(op))
             }
             PhysicalPlan::SetProp { input, clause, .. } => {
                 let group = self.begin_node();
                 let child = self.compile_plan(input)?;
-                self.compile_set(group, child, clause)
+                let op = self.compile_set(group, child, clause)?;
+                Ok(self.write_clause(op))
             }
             PhysicalPlan::Remove { input, clause, .. } => {
                 let group = self.begin_node();
                 let child = self.compile_plan(input)?;
-                self.compile_remove(group, child, clause)
+                let op = self.compile_remove(group, child, clause)?;
+                Ok(self.write_clause(op))
             }
             PhysicalPlan::Delete { input, clause, .. } => {
                 let group = self.begin_node();
                 let child = self.compile_plan(input)?;
-                self.compile_delete(group, child, clause)
+                let op = self.compile_delete(group, child, clause)?;
+                Ok(self.write_clause(op))
             }
         }
+    }
+
+    /// The one place a write clause enters the plan. Whatever is compiled above it, the
+    /// statement's root runs it first ([`AfterWrites`]), so it runs exactly once and every later
+    /// part reads what it wrote. `op` must run its whole write on its first pull.
+    fn write_clause(&mut self, op: BoxedOp<'t, P>) -> BoxedOp<'t, P> {
+        let write = WriteClause::new(op);
+        self.writes.push(write.clone());
+        Box::new(write)
+    }
+
+    /// A seek whose candidates are collected during compilation reads the store before any write
+    /// has run. The planner puts none after a write clause; a plan that has one is refused.
+    fn refuse_seek_after_write(&self) -> Result<(), ExecError> {
+        if self.writes.is_empty() {
+            return Ok(());
+        }
+        debug_assert!(false, "seek compiled after a write");
+        Err(TraverseError::Dangling("seek compiled after a write").into())
     }
 
     fn compile_op(&mut self, op: &PhysicalOp) -> Result<BoxedOp<'t, P>, ExecError> {
@@ -2955,13 +2984,14 @@ where
             PhysicalOp::ResidualFilter {
                 child,
                 slot,
+                labels,
                 prop_filters,
                 pushed_where,
                 ..
             } => {
                 let group = self.begin_node();
                 let child = self.compile_op(child)?;
-                let checks = self.node_checks(slot.0, &[], prop_filters, pushed_where);
+                let checks = self.node_checks(slot.0, labels, prop_filters, pushed_where);
                 Ok(self.wrap_checks(group, child, checks))
             }
             PhysicalOp::AllNodesScan {
@@ -3386,6 +3416,7 @@ where
         slot: usize,
     ) -> Result<BoxedOp<'t, P>, ExecError> {
         debug_assert_eq!(key, selected.key);
+        self.refuse_seek_after_write()?;
         match resolve_selected_seek_source(
             seek,
             self.params,
@@ -3445,6 +3476,7 @@ where
             control = control.with_deadline(deadline);
         }
         control.check_control()?;
+        self.refuse_seek_after_write()?;
 
         let candidates: Box<dyn Iterator<Item = Result<NodeId, TraverseError>> + '_> =
             match resolve_selected_seek_source(
@@ -4061,10 +4093,12 @@ where
             }
         }
 
+        // The write's own id is allocated last: a plan node reports its last operator's rows, and
+        // the write counts every row whatever the output side is asked for.
+        let out_id = self.fresh_id_for(group);
         let id = self.fresh_id_for(group);
         let create: BoxedOp<'t, P> =
             self.maybe_timed(id, Box::new(Create::new(id, eager, nodes, edges, write)));
-        let out_id = self.fresh_id_for(group);
         Ok(self.maybe_timed(out_id, Box::new(Eager::new(out_id, create))))
     }
 
@@ -4117,12 +4151,14 @@ where
             .map(|item| self.compile_set_item(item))
             .collect::<Result<Vec<_>, _>>()?;
 
+        // The write's own id is allocated last: a plan node reports its last operator's rows, and
+        // the write counts every row whatever the output side is asked for.
+        let out_id = self.fresh_id_for(group);
         let id = self.fresh_id_for(group);
         let set: BoxedOp<'t, P> = self.maybe_timed(
             id,
             Box::new(SetProp::new(id, eager, items, write, local_read, db)),
         );
-        let out_id = self.fresh_id_for(group);
         Ok(self.maybe_timed(out_id, Box::new(Eager::new(out_id, set))))
     }
 
@@ -4190,10 +4226,12 @@ where
             });
         }
 
+        // The write's own id is allocated last: a plan node reports its last operator's rows, and
+        // the write counts every row whatever the output side is asked for.
+        let out_id = self.fresh_id_for(group);
         let id = self.fresh_id_for(group);
         let remove: BoxedOp<'t, P> =
             self.maybe_timed(id, Box::new(Remove::new(id, eager, items, write)));
-        let out_id = self.fresh_id_for(group);
         Ok(self.maybe_timed(out_id, Box::new(Eager::new(out_id, remove))))
     }
 
@@ -4241,8 +4279,10 @@ where
     /// the grouped output columns survive — so each `ORDER BY` key must resolve to one of those
     /// columns (by output alias, or by matching a grouping-key/aggregate item's expression, e.g.
     /// `ORDER BY count(*)` or `ORDER BY a.city`); it then reads the already-computed output slot. A
-    /// key that references neither (a dropped pre-aggregation variable) is surfaced as
-    /// [`ExecError::Unsupported`], never silently ordered by `NULL`.
+    /// key that reads a renamed variable (`b AS a ... ORDER BY a.k`) does not match by expression,
+    /// because the items are written in the old names. It, and a key matching no column, is
+    /// evaluated against the output columns where they hold all its names. A key that fits neither
+    /// is surfaced as [`ExecError::Unsupported`], never silently ordered by `NULL`.
     fn compile_order_by(
         &mut self,
         group: usize,
@@ -4255,14 +4295,52 @@ where
         } = input
         {
             let columns = self.aggregate_output_columns(agg_items);
+            let output_scope: BTreeMap<String, Slot> = columns
+                .iter()
+                .filter_map(|(expr, alias, slot)| match (alias, &expr.kind) {
+                    (Some(name), _) | (None, ExprKind::Variable(name)) => {
+                        Some((name.clone(), Slot(*slot)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let moved = |name: &str| {
+                renames(
+                    columns.iter().map(|(e, alias, _)| (alias.as_deref(), e)),
+                    name,
+                )
+            };
+            // A computed alias that hides an incoming variable: `a.k AS a`.
+            let hidden = |name: &str| {
+                self.cur_scope.contains_key(name)
+                    && columns.iter().any(|(e, alias, _)| {
+                        alias.as_deref() == Some(name) && !matches!(e.kind, ExprKind::Variable(_))
+                    })
+            };
             items
                 .iter()
                 .map(|it| {
-                    let slot = match_projected(&it.expr, &columns).ok_or(ExecError::Unsupported(
-                        "ORDER BY after aggregation must reference a grouping key or aggregate result",
-                    ))?;
+                    // The identical item, unless a name in the key was handed to another variable.
+                    // Any other key is read in the new names, except that it may take nothing from
+                    // a hidden variable's new value, which would read as `NULL`.
+                    let item = match_projected(&it.expr, &columns);
+                    let new_names = (item.is_none() || reads_name(&it.expr, &moved))
+                        && !crate::logical::expr_contains_aggregate(&it.expr)
+                        && !reads_name(&it.expr, &|name| !output_scope.contains_key(name))
+                        && !takes_from(&it.expr, &hidden);
+                    let key = match item {
+                        _ if new_names => {
+                            self.project_fn_scoped(it.expr.clone(), output_scope.clone())
+                        }
+                        Some(slot) => slot_read_fn(slot),
+                        None => {
+                            return Err(ExecError::Unsupported(
+                                "ORDER BY after aggregation must reference a grouping key or aggregate result",
+                            ))
+                        }
+                    };
                     Ok(SortColumn {
-                        key: slot_read_fn(slot),
+                        key,
                         descending: it.descending,
                     })
                 })
@@ -4284,8 +4362,12 @@ where
                             "aggregate in ORDER BY without a matching RETURN/WITH aggregate",
                         ));
                     }
+                    let key = match self.hidden_item_slot(input, &it.expr) {
+                        Some(slot) => slot_read_fn(slot),
+                        None => self.project_fn_scoped(it.expr.clone(), order_scope.clone()),
+                    };
                     Ok(SortColumn {
-                        key: self.project_fn_scoped(it.expr.clone(), order_scope.clone()),
+                        key,
                         descending: it.descending,
                     })
                 })
@@ -4293,6 +4375,29 @@ where
         };
         let id = self.fresh_id_for(group);
         Ok(self.maybe_timed(id, Box::new(Sort::new(id, child, cols, self.db))))
+    }
+
+    /// The slot of the projected item written exactly as `key`, where a computed item's alias hides
+    /// a name `key` reads (`a.k AS a ... ORDER BY a.k`). A name handed to another variable
+    /// (`b AS a`) keeps its new meaning.
+    fn hidden_item_slot(&self, input: &PhysicalPlan, key: &Expr) -> Option<usize> {
+        let PhysicalPlan::Projection { items, .. } = input else {
+            return None;
+        };
+        let names = || items.iter().map(|i| (i.alias.as_deref(), &i.expr));
+        let hidden = |name: &str| {
+            names()
+                .any(|(alias, e)| alias == Some(name) && !matches!(e.kind, ExprKind::Variable(_)))
+        };
+        if !reads_name(key, &hidden) || reads_name(key, &|name| renames(names(), name)) {
+            return None;
+        }
+        let at = items.iter().position(|i| expr_struct_eq(&i.expr, key))?;
+        if self.terminal {
+            self.outputs.get(at).copied()
+        } else {
+            target_slot(&items[at], self.next_scope?)
+        }
     }
 
     /// The scope a *projection's* `ORDER BY` keys resolve against: the live pattern variables
@@ -4442,6 +4547,51 @@ fn agg_target_slot(item: &AggregateItem, next_scope: &BTreeMap<String, Slot>) ->
 /// to an already-computed aggregate output column (no re-evaluation, no scope).
 fn slot_read_fn<'a>(slot: usize) -> ProjectFn<'a> {
     Box::new(move |frame: &Frame| Ok(frame.get(slot).clone()))
+}
+
+/// Whether an `(alias, expression)` item hands `name` to another variable, as `b AS a` does to `a`.
+fn renames<'e>(mut items: impl Iterator<Item = (Option<&'e str>, &'e Expr)>, name: &str) -> bool {
+    items.any(|(alias, expr)| {
+        alias == Some(name) && matches!(&expr.kind, ExprKind::Variable(old) if old != name)
+    })
+}
+
+/// Whether `expr` reads a variable `name` accepts, outside its aggregate calls (whose arguments
+/// read the rows before grouping).
+fn reads_name(expr: &Expr, name: &dyn Fn(&str) -> bool) -> bool {
+    let reads = |e: &Expr| reads_name(e, name);
+    match &expr.kind {
+        ExprKind::Variable(v) => name(v),
+        ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Wildcard => false,
+        ExprKind::PropertyAccess(base, _) | ExprKind::LabelTest(base, _) => reads(base),
+        ExprKind::ListLiteral(items) => items.iter().any(reads),
+        ExprKind::FunctionCall { args, .. } => {
+            // Aggregate calls do not nest, so this call is one if only it, not an argument, is.
+            let is_aggregate = crate::logical::expr_contains_aggregate(expr)
+                && !args.iter().any(crate::logical::expr_contains_aggregate);
+            !is_aggregate && args.iter().any(reads)
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::IsNull { expr, .. } => reads(expr),
+        ExprKind::Binary { lhs, rhs, .. } => reads(lhs) || reads(rhs),
+        ExprKind::InList { expr, list } => reads(expr) || reads(list),
+    }
+}
+
+/// Whether `expr` takes a property, a label or a function result from a variable `name` accepts.
+fn takes_from(expr: &Expr, name: &dyn Fn(&str) -> bool) -> bool {
+    let takes = |e: &Expr| takes_from(e, name);
+    match &expr.kind {
+        ExprKind::Literal(_)
+        | ExprKind::Parameter(_)
+        | ExprKind::Variable(_)
+        | ExprKind::Wildcard => false,
+        ExprKind::PropertyAccess(base, _) | ExprKind::LabelTest(base, _) => reads_name(base, name),
+        ExprKind::FunctionCall { args, .. } => args.iter().any(|a| reads_name(a, name)),
+        ExprKind::ListLiteral(items) => items.iter().any(takes),
+        ExprKind::Unary { expr, .. } | ExprKind::IsNull { expr, .. } => takes(expr),
+        ExprKind::Binary { lhs, rhs, .. } => takes(lhs) || takes(rhs),
+        ExprKind::InList { expr, list } => takes(expr) || takes(list),
+    }
 }
 
 /// Resolve an `ORDER BY` key against an aggregate's output columns `(expr, alias, slot)`: a bare

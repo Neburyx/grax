@@ -1,8 +1,8 @@
 //! The one thread that reads the store's figures into the registry, on a fixed schedule.
 //!
-//! Both reads can wait on the engine's mutex, so no scrape and no async worker makes them. The
-//! thread makes one read at a time, and holds the database only while it reads. A read that does
-//! not return holds up every later one; the registry shows its group as timed out.
+//! A read can wait on the engine's mutex or walk many rows, so no scrape and no async worker makes
+//! it. The thread makes one read at a time, and holds the database only while it reads. A read
+//! that does not return holds up every later one; the registry shows its group as timed out.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use grax_core::MemoryGovernor;
 use grax_storage::{
-    Availability, Database, Figure, MemoryAccounting, StorageError, StoreFileSignals, StoreSignals,
+    Availability, Database, Figure, IndexState, IndexSummary, IndexSummaryUnavailable,
+    MemoryAccounting, StorageError, StoreFileSignals, StoreSignals,
 };
 
 use super::catalogue::{Group, Signal};
@@ -24,8 +25,21 @@ use super::registry::{Reading, Reason, Registry};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 
 /// The time between the starts of two reads of each group, in the order of [`Group::ALL`]. A walk
-/// of the store directory costs more the more files there are, so it runs less often.
-const INTERVALS: [Duration; Group::ALL.len()] = [Duration::from_secs(10), Duration::from_secs(60)];
+/// of the store directory costs more the more files there are, and a walk of the index rows more
+/// the more rows there are, so both run less often.
+const INTERVALS: [Duration; Group::ALL.len()] = [
+    Duration::from_secs(10),
+    Duration::from_secs(60),
+    Duration::from_secs(30),
+];
+
+/// The most catalog rows and job records, together, that one read of the index group walks. The
+/// read has no other bound on how long it holds its snapshot.
+const INDEX_ROW_BUDGET: u64 = 100_000;
+
+/// The index rows are walked only for someone who reads the figures: the walk takes one of the
+/// store's counted read slots. Until a first scrape, this is how often the thread asks again.
+const UNSCRAPED_RECHECK: Duration = Duration::from_secs(1);
 
 /// How old a read may be for a dropped service to still wait it out.
 const DROP_GRACE: Duration = Duration::from_secs(1);
@@ -63,6 +77,8 @@ pub(crate) struct Sampler {
     /// A join has waited its limit: a drop does not wait again.
     gave_up: AtomicBool,
     running: Mutex<Option<Running>>,
+    /// The figures have been asked for at least once.
+    scraped: Arc<AtomicBool>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -80,6 +96,7 @@ impl Sampler {
             stopped_at: OnceLock::new(),
             gave_up: AtomicBool::new(false),
             running: Mutex::new(None),
+            scraped: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -90,9 +107,11 @@ impl Sampler {
         guard: ActiveServiceGuardCell,
     ) -> std::io::Result<()> {
         let registry = Arc::clone(&self.registry);
+        let scraped = Arc::clone(&self.scraped);
+        let wanted = move |group| group != Group::Index || scraped.load(Ordering::Relaxed);
         #[cfg(test)]
         let mut hook = PLANTED_HOOK.take();
-        self.start(INTERVALS, move |group, began| {
+        self.start_when(INTERVALS, wanted, move |group, began| {
             // Held for this read only, and counted by the release like any reader.
             let Some((db, _share)) = database.acquire(&guard) else {
                 return false;
@@ -101,16 +120,32 @@ impl Sampler {
             if let Some(hook) = &mut hook {
                 hook();
             }
-            sample(&registry, db.storage(), group, began);
+            if group == Group::Index {
+                publish_index(&registry, db.index_summary(INDEX_ROW_BUDGET), began);
+            } else {
+                sample(&registry, db.storage(), group, began);
+            }
             true
         })
     }
 
-    /// Start the thread, which calls `read` for one group at a time until it returns false or the
-    /// sampler is stopped. A `read` that panics fails its group.
+    /// [`start_when`](Self::start_when) with every group wanted.
+    #[cfg(test)]
     pub(super) fn start(
         &self,
         intervals: [Duration; Group::ALL.len()],
+        read: impl FnMut(Group, Instant) -> bool + Send + 'static,
+    ) -> std::io::Result<()> {
+        self.start_when(intervals, |_| true, read)
+    }
+
+    /// Start the thread, which calls `read` for one group at a time until it returns false or the
+    /// sampler is stopped. A group that is due but not `wanted` is not read, and is asked about
+    /// again shortly. A `read` that panics fails its group.
+    fn start_when(
+        &self,
+        intervals: [Duration; Group::ALL.len()],
+        wanted: impl Fn(Group) -> bool + Send + 'static,
         mut read: impl FnMut(Group, Instant) -> bool + Send + 'static,
     ) -> std::io::Result<()> {
         let (stop, stopped) = mpsc::channel();
@@ -132,6 +167,10 @@ impl Sampler {
                         return;
                     }
                     let began = Instant::now();
+                    if !wanted(group) {
+                        due[group as usize] = began + UNSCRAPED_RECHECK;
+                        continue;
+                    }
                     due[group as usize] = began + intervals[group as usize];
                     registry.begin(group, began);
                     let outcome = catch_unwind(AssertUnwindSafe(|| read(group, began)));
@@ -159,6 +198,7 @@ impl Sampler {
 
     /// The exposition of what has been sampled. Waits on no read.
     pub(super) fn render(&self, now: Instant) -> String {
+        self.scraped.store(true, Ordering::Relaxed);
         self.registry.render(now)
     }
 
@@ -227,7 +267,46 @@ pub(super) fn sample(registry: &Registry, store: &Database, group: Group, began:
             let signals = store.store_file_signals();
             registry.publish(group, began, |signal| file_reading(&signals, signal));
         }
+        Group::Index => publish_index(registry, store.index_summary(INDEX_ROW_BUDGET), began),
     }
+}
+
+/// Publishes a summary of the index rows as observed at `began`. Without a summary the group fails
+/// as a whole and keeps the time of its last observation.
+pub(super) fn publish_index(
+    registry: &Registry,
+    summary: Result<IndexSummary, IndexSummaryUnavailable>,
+    began: Instant,
+) {
+    match summary {
+        Ok(summary) => registry.publish(Group::Index, began, |signal| {
+            index_reading(&summary, signal)
+        }),
+        Err(IndexSummaryUnavailable::RowBudget { .. }) => {
+            registry.fail(Group::Index, Reason::RowBudget);
+        }
+        Err(IndexSummaryUnavailable::Read(_)) => registry.fail(Group::Index, Reason::ReadFailed),
+    }
+}
+
+/// A figure the summary leaves out is unavailable, never zero.
+fn index_reading(summary: &IndexSummary, signal: Signal) -> Reading {
+    let value = match signal {
+        Signal::IndexGenerations(state) => summary.generations.map(|counts| match state {
+            IndexState::Building => counts.building,
+            IndexState::Online => counts.online,
+            IndexState::Failed => counts.failed,
+            IndexState::Dropping => counts.dropping,
+        }),
+        Signal::IndexJobs(kind, status) => summary.jobs.map(|counts| counts.get(kind, status)),
+        Signal::BacklogGenerations => summary.backlog.map(|backlog| backlog.generations),
+        Signal::BacklogEntries => summary.backlog.map(|backlog| backlog.entries),
+        Signal::UnreadableCatalogRows => Some(summary.unreadable_catalog_rows),
+        Signal::UnreadableJobRows => Some(summary.unreadable_job_rows),
+        Signal::UnreadableCountRows => Some(summary.unreadable_count_rows),
+        _ => return Reading::Unavailable(Reason::NotSampled),
+    };
+    value.map_or(Reading::Unavailable(Reason::UnreadableRows), Reading::Value)
 }
 
 /// Publishes one read of the engine group, observed at `began`.
@@ -278,7 +357,14 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         Signal::WalBytes
         | Signal::PhysicalBytes
         | Signal::LiveTableFiles
-        | Signal::DiskFreeBytes => Reading::Unavailable(Reason::NotSampled),
+        | Signal::DiskFreeBytes
+        | Signal::IndexGenerations(_)
+        | Signal::IndexJobs(..)
+        | Signal::BacklogGenerations
+        | Signal::BacklogEntries
+        | Signal::UnreadableCatalogRows
+        | Signal::UnreadableJobRows
+        | Signal::UnreadableCountRows => Reading::Unavailable(Reason::NotSampled),
         // Read by `memory_reading`.
         Signal::ClassInfo(_)
         | Signal::ClassBound(_)

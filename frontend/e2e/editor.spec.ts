@@ -107,7 +107,11 @@ test('the editor takes text and gives it back', async ({ page, app: _ }) => {
 test('the editor shows its focus and gives it up by Tab', async ({ page, app: _ }) => {
   const ring = () => style(page, '.cm-editor', 'outline-style');
   expect(await ring()).toBe('none');
-  // The rail, with the theme's button, comes first.
+  // The rail comes first: its three drawers, then the theme's button.
+  for (const name of ['Schema', 'History', 'Saved']) {
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('button', { name, exact: true })).toBeFocused();
+  }
   await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: /^Use (dark|light) theme$/ })).toBeFocused();
   await page.keyboard.press('Tab');
@@ -258,7 +262,9 @@ test('the screen is pictured in both themes, wide and narrow', async ({ page, ap
   await picture('long');
 });
 
-const themes = (page: Page) => page.getByRole('navigation').getByRole('button');
+const themes = (page: Page) =>
+  page.getByRole('navigation').getByRole('button', { name: /^Use (dark|light) theme$/ });
+const THEME = '.rail button[aria-label^="Use "]';
 const ground = (page: Page) => style(page, 'body', 'background-color');
 const IN_BOTH: [string, string][] = [
   ['.rail button', '--text-2'],
@@ -295,8 +301,8 @@ test('the theme follows the system until one is chosen for the tab', async ({ pa
     expect(await themes(page).evaluate((button) => button.scrollHeight - button.clientHeight)).toBe(
       0,
     );
-    expect(await style(page, '.rail button', 'outline-style')).toBe('solid');
-    const [ring, behind] = await painted(page, '.rail button', 'outline-color');
+    expect(await style(page, THEME, 'outline-style')).toBe('solid');
+    const [ring, behind] = await painted(page, THEME, 'outline-color');
     expect(contrast(ring, behind)).toBeGreaterThanOrEqual(3);
     const folder = join(OUTPUT, 'screenshots');
     mkdirSync(folder, { recursive: true });

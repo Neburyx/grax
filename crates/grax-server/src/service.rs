@@ -1476,6 +1476,9 @@ impl ExecutionService {
         let service_guard = ActiveServiceGuardCell::new(guard);
         // Q27: finish_start now accepts DatabaseCell; wrap db (no cell clone into coordinator here).
         let service_db_cell = DatabaseCell::new(db);
+        // Not started: the caller's coordinator has no step that ends one. It reads that
+        // coordinator's lifecycle, so what it answers is this service's state.
+        let poller = Poller::new(shutdown_coordinator.lifecycle(), std::time::Duration::ZERO);
         Self::finish_start(
             None,
             service_db_cell,
@@ -1489,8 +1492,7 @@ impl ExecutionService {
             shutdown_coordinator,
             listener_control,
             None,
-            // Not started: the caller's coordinator has no step that ends one.
-            Poller::new(Lifecycle::new(), std::time::Duration::ZERO),
+            poller,
             Sampler::new(std::time::Duration::ZERO),
             Arc::default(),
         )

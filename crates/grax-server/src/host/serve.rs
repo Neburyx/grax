@@ -35,6 +35,7 @@ pub(super) fn run<T>(
         .enable_io()
         .enable_time()
         .thread_name("grax-host-worker")
+        .thread_stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
         .max_blocking_threads(read_slots.saturating_add(HOST_BLOCKING_THREADS))
         .build()
         .map_err(|error| {

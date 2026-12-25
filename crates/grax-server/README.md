@@ -236,7 +236,9 @@ convenience `router` wrapper) build the complete route surface:
 
 A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
 `:authority`. A server on another machine is reached by its IP address. A request with an `Origin`
-header is refused. Either refusal is `403` with code `NOT_PERMITTED`.
+header is refused. Either refusal is `403` with code `NOT_PERMITTED`. A server reached by a name (a
+container's or machine's host name, `host.docker.internal`) must be called by its IP address or
+through `localhost`. The server's log names the rule that refused a request, on both transports.
 
 A request with a method other than `GET` or `HEAD` needs exactly one `Content-Type`, of media type
 `application/json` (parameters such as `charset` are allowed), else the answer is `415` with code
@@ -272,14 +274,23 @@ a loopback bind never warns.
 
 `GrpcAdapter::new(service, config)` implements the generated `Grax` trait
 (`GraxServer<GrpcAdapter>`) over the same shared `Arc<ExecutionService>`; calling
-`.into_service()` on it consumes the adapter and returns `GrpcService`, the outer Tower wrapper
-actually passed to `serve_grpc`:
+`.into_service()` on it consumes the adapter and returns `GrpcService`, the outer Tower wrapper.
+The listener (`serve_grpc`) serves it behind the request header checks described below, and a call
+they refuse gets its request id and access line there:
 
 | RPC | Shape | Purpose |
 |---|---|---|
 | `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch |
 | `Schema` | unary | Enumerate the database schema |
 | `Health` | unary | Service health/introspection |
+
+The listener accepts a call only if `:authority` (or `Host`) is an IP address or `localhost`, with
+or without a port, and it has no `Origin` header. A gRPC client given `localhost:7474` or
+`127.0.0.1:7474` as its target sends such a name; one given any other host name is refused, so a
+server on another machine is reached by its IP address. A refusal is `PermissionDenied` with code
+`NOT_PERMITTED`, and nothing of the call runs. `into_service()` alone does not check this: the
+listener does. The [wire format specification](../../spec/wire-format.md#request-headers) lists
+what each transport requires.
 
 `serve_grpc`/`bind_grpc_listener` run on the **caller's** current-thread `tokio` runtime, exactly
 like HTTP — these functions start no runtime for either transport. `GrpcConfig` mirrors
@@ -332,7 +343,9 @@ already past its commit point, so a committed write can never be falsely reporte
 
 The single writer lane is one dedicated `grax-writer` thread draining a bounded FIFO submission
 queue (`max_write_queue_depth`) — never `spawn_blocking`, since a durable commit's fsync must
-never run on an async runtime worker. Every read runs against its own MVCC snapshot.
+never run on an async runtime worker. A queued write's parameters are charged to the memory ceiling,
+and a request whose parameters do not fit is refused with `ResourceLimit`. Every read runs against
+its own MVCC snapshot.
 
 Read admission has two independent bounds: `max_inflight_reads` caps **total** in-flight reads —
 queued **plus** actively executing, together — while `max_read_concurrency` caps only **actively

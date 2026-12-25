@@ -9698,6 +9698,82 @@ async fn write_coalescing_a_member_cancelled_after_dequeue_but_before_its_own_tu
     );
 }
 
+/// `GET /ready` does not wait for a poll: with the engine poll hung it answers at once, and says
+/// that the server is not ready once the last reading is too old.
+// Each request runs on its own thread, so a handler that blocked would leave this one to see it.
+#[tokio::test(flavor = "current_thread")]
+async fn readiness_answers_while_the_store_poll_hangs() {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut polls = 0;
+    crate::readiness::plant_poll_hook(
+        move || {
+            polls += 1;
+            if polls > 1 {
+                // Ends when the sender goes.
+                let _ = held.recv();
+            }
+        },
+        Duration::from_secs(10),
+    );
+    let authority = TemporaryCleanupAuthority::new(
+        TemporaryDatabaseTarget::reserve("ready-hung-poll").expect("reserve"),
+    );
+    let db = Database::create(authority.path().expect("path")).expect("create");
+    let service = ExecutionService::start(db, ServerConfig::default()).expect("start service");
+    let app = crate::http::router(service.clone(), 1_000_000);
+    let ready = || async {
+        let request = HttpRequest::builder()
+            .header("host", "localhost")
+            .uri("/ready")
+            .body(Body::empty())
+            .expect("build request");
+        let (answer, answered) = std::sync::mpsc::channel();
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let _ = answer.send(runtime.block_on(async {
+                let response = tower::ServiceExt::oneshot(app, request)
+                    .await
+                    .expect("router responds");
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                (status, bytes)
+            }));
+        });
+        let (status, bytes) = answered
+            .recv_timeout(Duration::from_secs(1))
+            .expect("answers without the poll");
+        (
+            status,
+            grax_wire::decode_readiness_response(&bytes).expect("decode readiness"),
+        )
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The first poll ends and the store is known.
+    while ready().await.0 != StatusCode::OK {
+        assert!(Instant::now() < deadline, "{:?}", service.readiness());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    loop {
+        let (status, document) = ready().await;
+        if document
+            .reasons
+            .contains(&grax_wire::WireReadinessReason::StorageUnknown)
+        {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{document:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(release);
+}
+
 // ---- A queued change past its deadline gives the deadline on both transports -----------------------
 
 #[tokio::test]

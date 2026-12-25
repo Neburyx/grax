@@ -275,6 +275,7 @@ convenience `router` wrapper) build the complete route surface:
 | `POST` | `/query` | Execute a query (read, write, or DDL, per the request's mode) |
 | `POST` | `/query/cancel` | Cancel a query |
 | `GET` | `/health` | Service state and load (below) |
+| `GET` | `/ready` | Whether to send the server work: 200 when ready or degraded, 503 when not, with the reasons either way (`spec/wire-format.md`, "Readiness route") |
 | `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. The index figures are read only from the first request on, so that one shows none; each read of them takes one of `max_open_read_txns` while it runs, so with `max_read_concurrency` as high as that limit a client read can be refused as busy meanwhile. One stuck read stops all sampling: the other groups keep their last values, and only `store_sample_age_seconds` shows it. The index scheduler's state, failure count and ceiling flag come from the readiness answer, and its other figures are read at the request; each is absent when there is no reading; failing background work is counted by kind and error code, and a warning in the log names the job or row; not subject to `max_response_bytes` |
 | `GET` | `/indexes` | Enumerate indexes |
 | `POST` | `/indexes` | Create an index (committing) |

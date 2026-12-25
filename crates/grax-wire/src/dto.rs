@@ -818,3 +818,16 @@ pub struct WireHealthResponse {
     /// active or could not be read.
     pub holds: Vec<WireReadinessHold>,
 }
+
+/// The `GET /ready` response; field order is the wire key order. Its members mean what they mean on
+/// [`WireHealthResponse`]. Always encodes `CURRENT`; [`crate::decode_readiness_response`] is the
+/// decoder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WireReadinessResponse {
+    #[serde(serialize_with = "stamp_current")]
+    pub format_version: WireVersion,
+    pub readiness: WireReadiness,
+    pub reasons: Vec<WireReadinessReason>,
+    pub holds: Vec<WireReadinessHold>,
+    pub generation: u64,
+}

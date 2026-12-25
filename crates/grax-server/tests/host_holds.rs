@@ -1,6 +1,6 @@
-//! The holds and the listener failures of `GRAX_HOST_SELECTOR`, through the built server: each
-//! hold says when it is reached and lets go when told, and each failure ends the run with its
-//! class and the database released.
+//! The holds, the listener failures and the shutdown failures of `GRAX_HOST_SELECTOR`, through the
+//! built server: each hold says when it is reached and lets go when told, and each failure ends
+//! the run with its class and the database released, for another run to open.
 #![cfg(unix)]
 
 use std::net::SocketAddr;
@@ -49,9 +49,26 @@ impl Fixture {
         command
             .args(["--config", "grax.toml"])
             .current_dir(&self.root)
-            .env("GRAX_HOST_SELECTOR", selector)
             .env("GRAX_HOST_HOLD_DIR", self.holds());
+        if !selector.is_empty() {
+            command.env("GRAX_HOST_SELECTOR", selector);
+        }
         command
+    }
+
+    /// Another run of the server opens what this one left, and reads `rows` nodes of it.
+    fn reopens(&self, rows: usize) {
+        let (code, _, error) = stop::run_binary_with(&mut self.server(""), move |text| {
+            let answer = http(address(text), 9, "MATCH (n:A) RETURN n", "read");
+            assert_eq!(
+                answer.matches(r#""labels":["A"]"#).count(),
+                rows,
+                "{answer}"
+            );
+        });
+        assert_eq!(code, Some(0), "{error}");
+        assert!(error.contains("database=opened"), "{error}");
+        assert!(error.ends_with("release=released\n"), "{error}");
     }
 
     /// The path is free, so the run left no claim on it.
@@ -173,19 +190,60 @@ fn a_listener_that_panics_while_serving_ends_the_server() {
     assert!(error.contains(said), "{error}");
     assert!(!error.contains("selected panic"), "{error}");
     assert!(error.ends_with("release=released\n"), "{error}");
+    fixture.reopens(0);
     fixture.remove();
 }
 
 #[test]
 fn a_listener_that_fails_at_the_join_fails_the_shutdown() {
     let fixture = Fixture::new("listener-join-fail");
-    let (code, _, error) = stop::run_binary(&mut fixture.server("listener-join-fail"));
+    let server = &mut fixture.server("listener-join-fail");
+    let (code, _, error) = stop::run_binary_with(server, |text| {
+        http(address(text), 1, "CREATE (:A)", "write");
+    });
     assert_eq!(code, Some(7), "{error}");
     let said = "event=failed exit=shutdown_step_failed detail=listener protocol=http \
                 outcome=TransportError";
     assert!(error.contains(said), "{error}");
     assert!(error.ends_with("release=released\n"), "{error}");
+    fixture.reopens(1);
     fixture.remove();
+}
+
+/// Commit a row on a server with `selector`, stop it, and see it end as a failed shutdown step
+/// with each of `said` and the database released, the row in it.
+fn fails_its_shutdown(selector: &str, said: &[&str]) {
+    let fixture = Fixture::new(selector);
+    let (code, _, error) = stop::run_binary_with(&mut fixture.server(selector), |text| {
+        http(address(text), 1, "CREATE (:A)", "write");
+    });
+    assert_eq!(code, Some(7), "{error}");
+    for said in said {
+        assert!(error.contains(said), "{said}: {error}");
+    }
+    assert!(!error.contains("selected "), "{error}");
+    assert!(error.ends_with("release=released\n"), "{error}");
+    fixture.reopens(1);
+    fixture.remove();
+}
+
+#[test]
+fn a_durability_step_that_fails_ends_the_server_with_the_row_kept() {
+    fails_its_shutdown(
+        "step-fail",
+        &["event=failed exit=shutdown_step_failed detail=shutdown step=FinishCommits "],
+    );
+}
+
+#[test]
+fn a_shutdown_whose_barriers_are_lost_waits_and_closes_late_with_the_row_kept() {
+    fails_its_shutdown(
+        "barrier-panic",
+        &[
+            "event=waiting detail=shutdown\n",
+            "event=failed exit=shutdown_step_failed detail=unfinished_work late_close=ran ",
+        ],
+    );
 }
 
 #[test]

@@ -726,7 +726,7 @@ fn malformed_embedded_terminal_maps_as_consume_proto_terminal() {
         },
         proto::TerminalEnvelope {
             body: Some(terminal_envelope::Body::Error(proto::TerminalError {
-                code: 42,
+                code: 43,
                 message: String::new(),
             })),
             ..base.clone()

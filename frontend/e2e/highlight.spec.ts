@@ -177,7 +177,9 @@ test('above 100,000 characters nothing is coloured, and the page says so', async
   const at = `${'RETURN 1\n'.repeat(11_111)}x`;
   expect(at).toHaveLength(100_000);
   const off = async () => {
-    await expect(notice).toHaveText('Highlighting is off above 100,000 characters.');
+    await expect(notice).toHaveText(
+      'Highlighting and completion are off above 100,000 characters.',
+    );
     await readable(page, [['#long', '--text-2']]);
     await expect(coloured).toHaveCount(0);
   };

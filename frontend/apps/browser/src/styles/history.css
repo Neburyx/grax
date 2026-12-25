@@ -1,0 +1,46 @@
+/* The rules of the History drawer. */
+.history p {
+  margin: 8px 0;
+  color: var(--text-2);
+}
+
+.history ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.history li {
+  margin-top: 6px;
+}
+
+.history button {
+  width: 100%;
+  height: auto;
+  padding: 6px 8px;
+  text-align: left;
+}
+
+.history button:hover {
+  background: var(--hover);
+}
+
+.history time {
+  float: right;
+  color: var(--text-2);
+}
+
+/* Three lines of it at most. Its line breaks take no height here; the text itself is as it was. */
+.history-statement {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  margin-top: 4px;
+  font: 12px / 1.45 var(--mono);
+  white-space: normal;
+}
+
+.history .more {
+  display: block;
+}

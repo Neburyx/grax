@@ -31,8 +31,12 @@ const test = withServer.extend<{ network: Awaited<ReturnType<typeof resendProxy>
     const server = await staticServer(APP, database);
     const network = await resendProxy(server.origin);
     try {
+      const schema = page.waitForResponse(`${network.origin}/schema`, SEEN);
       await page.goto(network.origin);
       await expect(page.locator('html[data-ready]')).toHaveCount(1, SEEN);
+      // The proxy closes the connection that it came on. Were it still out, it could take the warm
+      // one after the warm-up, and close that.
+      await (await schema).finished();
       // The connection that the write then goes out on.
       await run(page, 'MATCH (n:Warm) RETURN n');
       await expect(card(page).getByRole('heading')).toHaveText('Complete', SEEN);

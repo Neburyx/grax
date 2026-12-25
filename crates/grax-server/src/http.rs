@@ -84,7 +84,7 @@ use crate::write_limit::{CallTurn, ConnectionHandle};
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadError};
 
 /// The exhaustive `grax_core::ErrorCode` → HTTP `StatusCode` mapping (Phase 5 Slice 14a, Design
-/// Decision D2). No wildcard arm: a future 37th `ErrorCode` variant must be classified here to
+/// Decision D2). No wildcard arm: a new `ErrorCode` variant must be classified here to
 /// compile, so a new code can never silently inherit an arbitrary status. Semantically-distinct
 /// codes are deliberately kept on distinct statuses (e.g. `Busy` → 429 vs. `DatabaseBusy` → 503;
 /// `Cancelled` → 503 vs. `DeadlineExceeded` → 504) so a parity test cannot collapse two different

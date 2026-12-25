@@ -79,6 +79,131 @@ function fill(points: Position[], room: Room, grow: boolean): void {
   }
 }
 
+/** Times over the nodes, moving those that lie on a line. */
+const PASSES = 4;
+/** How far a node is tried, in clear distances from a line, the nearest first, and in what turns. */
+const REACHES = [0.5, 1, 1.5, 2, 3];
+const TURNS = 16;
+
+/**
+ * Moves a node off a line that is not its own and passes under it, where it would read as joined to
+ * it; where the node cannot go, an end of the line moves it away. A move is made only where it brings no circle or name onto another, shortens no line below
+ * its type, keeps the box that is filled, and leaves fewer such places than there were: so it ends,
+ * and nothing swings. Where no move does all of that, the node stays.
+ */
+function clear(
+  points: Position[],
+  edges: [number, number][],
+  { names, types }: Written,
+  gap: number,
+  small: boolean,
+): void {
+  const near = RADIUS + gap;
+  const own: number[][] = points.map(() => []);
+  for (const [at, [source, target]] of edges.entries()) {
+    if (source === target) continue;
+    own[source]?.push(at);
+    own[target]?.push(at);
+  }
+  /** How far a node is from a line; none where it is not beside the line. */
+  const off = (node: number, at: number) => {
+    const [source, target] = edges[at] as [number, number];
+    if (node === source || node === target || source === target) return;
+    const [a, b, p] = [points[source], points[target], points[node]] as Position[] as [
+      Position,
+      Position,
+      Position,
+    ];
+    const [dx, dy] = [b.x - a.x, b.y - a.y];
+    const length = Math.hypot(dx, dy);
+    const along = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (length * length || 1);
+    if (!length || along <= 0 || along >= 1) return;
+    const [nx, ny] = [-dy / length, dx / length];
+    return Math.abs((p.x - a.x) * nx + (p.y - a.y) * ny);
+  };
+  const on = (node: number, at: number) => (off(node, at) ?? near) < near - 0.5;
+  /** The places where this node lies on a line, or another on a line of its. */
+  const faults = (node: number) => {
+    let count = 0;
+    for (let at = 0; at < edges.length; at++) if (on(node, at)) count++;
+    for (const at of own[node] ?? []) {
+      for (let other = 0; other < points.length; other++) if (on(other, at)) count++;
+    }
+    return count;
+  };
+  const crowds = (i: number) => {
+    const a = points[i] as Position;
+    const hit = (dx: number, dy: number, wide: number, high: number) =>
+      Math.abs(dx) < wide - 0.5 && Math.abs(dy) < high - 0.5;
+    const high = RADIUS + NAME_HALF_HIGH + 2;
+    return points.some((b, j) => {
+      if (i === j) return false;
+      const [dx, dy] = [b.x - a.x, b.y - a.y];
+      const [wa, wb] = [(names[i] ?? 0) / 2, (names[j] ?? 0) / 2];
+      return (
+        Math.hypot(dx, dy) < 2 * RADIUS + gap - 0.5 ||
+        hit(dx, dy + NAME_DOWN, wa + RADIUS + 2, high) ||
+        hit(dx, dy - NAME_DOWN, wb + RADIUS + 2, high) ||
+        hit(dx, dy, wa + wb + 4, 2 * NAME_HALF_HIGH + 2)
+      );
+    });
+  };
+  /** How many of its lines have no room for their type. */
+  const cramped = (node: number) =>
+    small
+      ? 0
+      : (own[node] ?? []).filter((at) => {
+          const [a, b] = (edges[at] as [number, number]).map((end) => points[end] as Position);
+          const length = Math.hypot((b?.x ?? 0) - (a?.x ?? 0), (b?.y ?? 0) - (a?.y ?? 0));
+          return length < (types[at] ?? 0) + TYPE_ROOM - 0.5;
+        }).length;
+  const xs = points.map((at) => at.x);
+  const ys = points.map((at) => at.y);
+  const box = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)] as const;
+  const fills = () => {
+    const x = extent(points.map((at) => at.x));
+    const y = extent(points.map((at) => at.y));
+    return (
+      Math.abs(x.size - (box[1] - box[0])) < 1 &&
+      Math.abs(y.size - (box[3] - box[2])) < 1 &&
+      Math.abs(x.middle - (box[0] + box[1]) / 2) < 1 &&
+      Math.abs(y.middle - (box[2] + box[3]) / 2) < 1
+    );
+  };
+  const moves = REACHES.flatMap((reach) =>
+    Array.from({ length: TURNS }, (_, turn) => ({
+      x: Math.cos((turn / TURNS) * 2 * Math.PI) * reach * near,
+      y: Math.sin((turn / TURNS) * 2 * Math.PI) * reach * near,
+    })),
+  );
+  // Each try looks at every line and node: so many of those looks at most, as in the rounds.
+  let tries = Math.ceil((2 * LOOKS) / Math.max(1, edges.length + points.length));
+  /** Moves one node to the nearest place that leaves it with fewer faults and nothing worse. */
+  const shift = (node: number) => {
+    const point = points[node] as Position;
+    const [before, tight] = [faults(node), cramped(node)];
+    const from = { x: point.x, y: point.y };
+    return moves.some(({ x, y }) => {
+      if (tries-- <= 0) return false;
+      point.x = from.x + x;
+      point.y = from.y + y;
+      if (fills() && !crowds(node) && cramped(node) <= tight && faults(node) < before) return true;
+      point.x = from.x;
+      point.y = from.y;
+      return false;
+    });
+  };
+  for (let pass = 0; pass < PASSES; pass++) {
+    let moved = false;
+    for (let node = 0; node < points.length; node++) {
+      for (let at = 0; at < edges.length && tries > 0; at++) {
+        if (on(node, at) && [node, ...(edges[at] as [number, number])].some(shift)) moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+}
+
 /** The positions spread into one room. */
 function place(
   positions: Position[],
@@ -151,6 +276,7 @@ function place(
     if (!moved) break;
   }
   fill(points, { width, height }, true);
+  clear(points, edges, { names, types }, gap, small);
   return points;
 }
 

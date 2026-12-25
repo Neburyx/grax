@@ -292,3 +292,38 @@ fn a_read_the_server_refuses_for_its_size_names_limit() {
     assert_eq!(run.code, Some(1), "stderr {}", run.stderr);
     assert!(run.stderr.contains("LIMIT"), "{:?}", run.stderr);
 }
+
+/// Padding every row to the widest cell would make this answer's table about a hundred gigabytes.
+#[test]
+fn a_large_table_with_one_wide_cell_among_short_rows_stays_bounded() {
+    const WIDE: usize = 1_000_000;
+    const SHORT_ROWS: usize = 100_000;
+    let run = run(READ_STATEMENT, |handle| {
+        let mut rows = vec![vec![grax_wire::WireCell::Str("w".repeat(WIDE))]];
+        rows.resize(SHORT_ROWS + 1, vec![grax_wire::WireCell::Str("s".into())]);
+        let stats = grax_wire::WireStats {
+            rows_returned: rows.len() as u64,
+        };
+        let body = serde_json::to_vec(&grax_wire::WireResponse {
+            handle: Some(handle),
+            effective_deadline: None,
+            format_version: grax_wire::WireVersion::CURRENT,
+            body: grax_wire::WireResponseBody::Rows {
+                columns: vec!["v".to_string()],
+                rows,
+                stats,
+            },
+        })
+        .expect("encode response");
+        assert!(body.len() > 1024 * 1024 && body.len() < SERVER_DEFAULT_MAX_RESPONSE_BYTES);
+        ("HTTP/1.1 200 OK", body)
+    });
+    assert_eq!(run.code, Some(0), "stderr {}", run.stderr);
+    assert!(run.stdout.contains("Rows: 100001"), "stderr {}", run.stderr);
+    // The wide cell once, and each short row padded to a few hundred characters at most.
+    assert!(
+        run.stdout.len() < 2 * WIDE + SHORT_ROWS * 256,
+        "{} bytes of output",
+        run.stdout.len()
+    );
+}

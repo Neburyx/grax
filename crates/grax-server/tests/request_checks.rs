@@ -18,7 +18,7 @@ use grax_wire::{
 mod support;
 
 /// Every route: its pattern as the router has it, and a path that matches it.
-const ROUTES: [(&str, &str); 9] = [
+const ROUTES: [(&str, &str); 10] = [
     ("/query", "/query"),
     ("/query/cancel", "/query/cancel"),
     ("/health", "/health"),
@@ -28,6 +28,7 @@ const ROUTES: [(&str, &str); 9] = [
     ("/index-jobs/{id}", "/index-jobs/1"),
     ("/schema", "/schema"),
     ("/admin/compaction", "/admin/compaction"),
+    ("/admin/backup", "/admin/backup"),
 ];
 const UNROUTED: &str = "/nothing";
 

@@ -321,3 +321,60 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for VarLengthExpand<'_, P
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use grax_core::MemoryGovernor;
+
+    use super::*;
+    use crate::cell::EvalCell;
+    use crate::exec::Caps;
+    use crate::profile::NoProfile;
+    use crate::scan::NodesByIds;
+    use crate::test_ops::over_graph;
+
+    /// An unbounded walk at its cap goes on by a relationship that another clause has bound.
+    #[test]
+    fn the_cap_counts_a_relationship_that_another_clause_bound() {
+        over_graph("varlen-cap-clause", 3, |g| {
+            let governor = MemoryGovernor::new(1 << 20);
+            let caps = Caps {
+                max_path_len: 1,
+                ..Caps::default()
+            };
+            let ctx: ExecCtx<'_, NoProfile> = ExecCtx::new(&NoProfile, &governor, caps);
+            // The only relationship leaving the node at the end of the walk's one step.
+            let onward = cursor::adjacent(&g.topo, g.nodes[1], Direction::Outgoing, None)
+                .expect("adjacent")
+                .next()
+                .expect("one relationship")
+                .expect("read")
+                .edge;
+            let input = Box::new(NodesByIds::new(OpId(0), vec![g.nodes[0]], 0));
+            let mut walk = VarLengthExpand::new(
+                OpId(1),
+                input,
+                &g.topo,
+                0,
+                1,
+                2,
+                Direction::Outgoing,
+                None,
+                1,
+                1,
+                VarTarget::Any,
+            )
+            .in_clause(1)
+            .unbounded();
+            let mut frame = Frame::new(3, 8);
+            frame.push_edge(onward, 0);
+            assert!(walk.next(&mut frame, &ctx).expect("the first path"));
+            let second = walk.next(&mut frame, &ctx);
+            assert!(
+                matches!(second, Err(TraverseError::Cap("max_path_len"))),
+                "{second:?}"
+            );
+            assert!(matches!(frame.get(1), EvalCell::NodeRef(_)));
+        });
+    }
+}

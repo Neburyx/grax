@@ -3,7 +3,8 @@
 //! all routed through the one unified engine entry point), `POST /query/cancel` owner control,
 //! `GET /health` (Slice 14e), `GET /ready`, and the Slice 18 admin routes — `POST`/`DELETE`/`GET /indexes`,
 //! `GET /index-jobs/{id}`, and `GET /schema` — whose wire boundary lives in the sibling `admin`
-//! module, and `POST /admin/compaction`, whose handler is in `operator_routes`.
+//! module, and `POST /admin/compaction` and `POST /admin/backup`, whose handlers are in
+//! `operator_routes`.
 //!
 //! **One engine contract, wire-agnostic; the adapter is genuinely thin.** `ExecutionService` takes
 //! and returns only native `grax_core`/`grax-server` types; the `POST /query` `grax-wire` types
@@ -642,11 +643,11 @@ impl HttpAdapter {
     /// `GET /ready`, `GET /metrics` and bounded-by-construction error envelopes are exempt from that
     /// response cap. The transport surface is `POST /query`, `POST /query/cancel`, `GET /health`,
     /// `GET /ready`, `GET /metrics`, the Slice 18 admin routes
-    /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`) and
-    /// `POST /admin/compaction`. That last one is refused as not permitted, its body unread,
-    /// unless the server's own listener built the router and accepts loopback connections alone;
-    /// code that builds its own router calls [`ExecutionService::compact`]. Its answer is exempt
-    /// from the response cap too.
+    /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`) and the operator's
+    /// `POST /admin/compaction` and `POST /admin/backup`. Those two are refused as not permitted,
+    /// their bodies unread, unless the server's own listener built the router and accepts loopback
+    /// connections alone; code that builds its own router calls [`ExecutionService::compact`] and
+    /// [`ExecutionService::backup`]. Their answers are exempt from the response cap too.
     ///
     /// # Panics
     /// Panics if `max_response_bytes < grax_wire::MIN_RESPONSE_BYTES` (Slice 14a, Design Decision D5) —
@@ -688,6 +689,7 @@ impl HttpAdapter {
                 "/admin/compaction",
                 post(crate::operator_routes::handle_compaction),
             )
+            .route("/admin/backup", post(crate::operator_routes::handle_backup))
             .layer(crate::request_checks::layer(&state.service))
             .with_state(state)
     }

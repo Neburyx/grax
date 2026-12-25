@@ -74,12 +74,11 @@ blocked in an uninterruptible disk call ends only when that call returns, even w
 `storage.backup_root`, the directory that backups go under, is also set in the configuration file only,
 with no default. It must be an existing directory that is not a symlink, outside the database
 directory; a relative path is resolved like `database.path`. Otherwise the server refuses to start,
-naming the key and not the path. The binary
-answers `POST /admin/compaction` (below), but has no request that takes a backup: no HTTP route,
-gRPC call or command does. Code that starts its own service reads the setting from
-`ValidatedBootstrapPlan::backup_root` and gives it to a hosted service with
-`ExecutionService::adopt_backup_root`. Backups are taken under it as described in "Operator operations".
-Only Rust code can take a backup or a copy, so with this binary the setting alone does nothing.
+naming the key and not the path. The binary takes
+backups under it for `POST /admin/backup` (below), which without it answers `not_configured`. Code
+that starts its own service reads the setting from `ValidatedBootstrapPlan::backup_root` and gives it
+to a hosted service with `ExecutionService::adopt_backup_root`. Backups are taken under it as
+described in "Operator operations".
 
 ```toml
 config_version = 1
@@ -147,9 +146,10 @@ with the exit class, `result` for the shutdown itself and `release` for the data
 started no service gets no `event=exit`. These lines can be lost when a log did not close in time
 or how it closed is not known. A standard error that is blocked otherwise holds the exit until the limit described below
 ends the process. If the thread that reads the signals panics, the server shuts down as for a stop
-and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure, such as a
-listener that panicked, the class is already decided and no `detail=signals` line is added. That
-stop waits for the panic's own line, so a blocked standard error delays it
+and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure that keeps
+its class, such as a listener that panicked, no `detail=signals` line is added, while one that would
+have exited with `7` now exits with `6` and the line is written. That stop waits for the panic's own
+line, so a blocked standard error delays it
 too. A database that cannot be opened or created exits with `3`, or with `4` when the refusal is a
 resource limit or the memory settings. The line of a refusal names what was detected where that is
 known: the engine, the layout finding, and in `detected_schema` the schema number the store holds. A
@@ -175,9 +175,10 @@ memory budget, so a very small memory setting now exits with `4`. A run that wou
 exits with `7` if its log did not close cleanly and in time. A run that would otherwise exit with
 `0` or `7` exits with `6` if one of the server's own threads or tasks panicked between the start of
 the run and the decision to stop, or if the signal thread or the log's writer panicked at any time.
-A panic inside a read's or a write's execution, which the server catches there and answers with an
-error, does not count. A panic anywhere else on one of its threads counts, even if the request was
-answered, and a panic in a step of the shutdown gives `7`. Diagnostics name keys, error kinds, what
+A panic inside the execution of a read, a write, a compaction or a backup, which the server catches
+there and answers with an error, does not count. A panic anywhere else on one of its threads counts,
+even if the request was answered, and a panic in a step of the shutdown gives `7`. Diagnostics name
+keys, error kinds, what
 was detected of a refused database and, for a panic, the code location, never your configuration
 values or paths, stored data or panic messages. The two values from outside that they do show are
 the addresses the server listens on and the request id of a write awaited at shutdown. The server
@@ -284,16 +285,18 @@ convenience `router` wrapper) build the complete route surface:
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
 | `POST` | `/admin/compaction` | Compact the database and answer with the report when the run has ended (below) |
+| `POST` | `/admin/backup` | Back the database up and answer with the report when the backup has ended (below) |
 
-`/admin/compaction` answers only on the server's own HTTP listener, and only if that listener was
+The two `/admin` routes answer only on the server's own HTTP listener, and only if that listener was
 opened without `allow_insecure_remote`; otherwise, and on a router built with `router` or
-`HttpAdapter`, the answer is `403` with code `NOT_PERMITTED`. **There is no authentication:** whoever
-reaches the listener can compact, so forwarding its port, by a proxy or a tunnel, exposes the
-operation to everyone who can reach the forwarder. The request is `{"format_version":3}`, within the
-request-size limit. The documents and statuses are in `spec/wire-format.md`, "Operator documents".
-The server sets no time limit on the request, and a caller that goes away does not stop the run.
-It does what `ExecutionService::compact` does ("Operator operations"): new reads are refused and writes
-wait while it holds the write lane, and a service that was not started hosted refuses it.
+`HttpAdapter`, the answer is `403` with code `NOT_PERMITTED`. **There is no authentication:**
+whoever reaches the listener can compact and back up, so forwarding its port, by a proxy or a
+tunnel, exposes both to everyone who can reach the forwarder. The requests are
+`{"format_version":3}` and `{"format_version":3,"label":"nightly-1"}`, within the request-size
+limit: a label and never a path. The documents and statuses are in `spec/wire-format.md`, "Operator
+documents". The server sets no time limit on either request, and a caller that goes away does not
+stop the run. They do what `ExecutionService::compact` and `backup` do ("Operator operations"), and
+a service that was not started hosted refuses them.
 
 A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
 `:authority`. A server on another machine is reached by its IP address. A request with an `Origin`
@@ -491,8 +494,20 @@ channel has a limit of its own: a read whose channel stays full for `slow_client
 even though its connection is kept, so a client that takes longer than that over one batch of large
 rows loses the read (at 256 KiB/s, a batch of 8 MiB at the default 30 s).
 
-A stopping gRPC listener also closes a connection that has no call left and on which nothing has
-moved for `slow_client_timeout` or a quarter of the transport join deadline, whichever is less.
+Once a listener is stopping, the limit on a blocked write becomes `slow_client_timeout` or a quarter
+of the transport join deadline, whichever is less, and gRPC gains a second bound: a connection with
+no call the server is still working on, on which nothing moves for that long, is failed. A call whose
+client makes no room for its response does not count. The row channel's limit does not change.
+
+So the slowest client that is not cut is faster while stopping. At the defaults the bound is 7.5 s
+instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and
+220 KiB/s with a macOS client, from the same loopback measurements. Over gRPC the client must also
+return flow-control credit within the bound: with hyper's 2 MiB window, returned in 1 MiB steps, a
+client below about 140 KiB/s is cut part-way.
+
+The second bound is the gRPC listener's alone. The HTTP listener also speaks HTTP/2 and counts no
+calls there, so a client that is silent on such a connection can hold its shutdown until the join
+deadline.
 
 ## Lifecycle
 
@@ -697,10 +712,10 @@ that finds reads refused keeps the reason.
 
 ### Backup
 
-`service.backup("label").await` backs the database up into a new directory of that name under the
-backup root. The label is 1 to 64 of the ASCII letters and digits, `.`, `_` and `-`, with no leading
-dot and no `..`. Anything already there, a link included, is refused and left as it was, and so is a
-request with no backup root.
+`service.backup("label").await`, or `POST /admin/backup` ("HTTP"), backs the database up into a new
+directory of that name under the backup root. The label is 1 to 64 of the ASCII letters and digits,
+`.`, `_` and `-`, with no leading dot and no `..`. Anything already there, a link included, is
+refused and left as it was, and so is a request with no backup root.
 
 The backup waits at most 30 seconds from its start for the index scheduler's running tick and the
 write lane, and has one hour in all. The hour is checked between its steps, so a step under way can

@@ -262,9 +262,8 @@ pub const INDEPENDENT_ANCHOR_UNSUPPORTED: &str = "this independently anchored sh
 ///
 /// Core-P6B sub-slice 4b Pass 6 changed the Passes 1-5 outcome into an internal-inconsistency guard.
 /// The generator now executes, so the only
-/// way to reach this is a source shape arriving at `compile_op` that
-/// [`crate::bind`]'s own `bind_unwind_source` should already have rejected, or a base variable
-/// missing from its own segment scope. Both are impossible by construction; this refuses rather
+/// way to reach this is a source variable missing from its own segment scope, which binding makes
+/// impossible; this refuses rather
 /// than panicking, matching `Compiler::write_txn`'s own deflect-don't-panic discipline for a state
 /// the binder is supposed to make unreachable.
 pub const APPLY_UNWIND_SOURCE_UNRESOLVED: &str =
@@ -1467,6 +1466,7 @@ mod applyseek_classifier_tests {
             span: Span::new(0, 0),
             bridge: None,
             value_anchors: Vec::new(),
+            unknown_properties: Vec::new(),
         }
     }
 

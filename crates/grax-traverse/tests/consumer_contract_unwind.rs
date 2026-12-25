@@ -1,15 +1,13 @@
 //! The `UNWIND` surface (the `ApplyUnwind` and `UnwindSource` rows).
 //!
-//! `execute.rs:43` imports `ApplyUnwind` and `:48` `UnwindSource`. `lower_unwind_source`
-//! (`execute.rs:3597-3615`) builds `UnwindSource::Parameter(name.clone())` and
-//! `UnwindSource::Property { slot: slot.0, key: key.clone() }`; the `PhysicalOp::ApplyUnwind` arm
-//! (`execute.rs:2928-2945`) boxes `ApplyUnwind::new(id, child, source, self.params, slot.0)` with
-//! `child` `None` for a leading generator and `Some(..)` post-`WITH`.
+//! For a parameter and for a property of a map, `execute.rs`'s `lower_unwind` builds
+//! `UnwindSource::Parameter` and `UnwindSource::Property` and passes them to `ApplyUnwind::new`,
+//! with no child for a leading generator and one after `WITH`.
 //!
 //! A missing member, bound or signature is a compile error here; behaviour is proven by the
 //! operator's own tests.
 //!
-//! The rest mirrors `lower_unwind_source` (over a stand-in for the consumer's expression kinds) and
+//! The rest mirrors those two arms (over a stand-in for the consumer's expression kinds) and
 //! the arm under `maybe_timed` (`execute.rs:2771-2777`), then runs the consumer's `UNWIND` flows
 //! over a real database to a `RETURN` batch: leading, post-`WITH` and nested generators
 //! (`phase6b_slice4b_live.rs:227-397`), and R16's read shape, two `ApplySeek`s correlated on the

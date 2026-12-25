@@ -10,6 +10,12 @@
   padding: 0 11px;
 }
 
+/* Off stays off under the pointer: the shared hover of a `run` button is stronger than its off. */
+.admin .index-create button.run[aria-disabled="true"] {
+  border-color: var(--control);
+  background: var(--muted);
+}
+
 .admin .index-create input[aria-invalid="true"] {
   border-color: var(--fail-line);
 }

@@ -85,8 +85,12 @@ export const running = (job: Job): boolean =>
 
 export const clearFinished = (): void => publish({ jobs: current.jobs.filter(running) });
 
+/** An index's name as it is announced: a name has no bound, an announcement does. */
+const spoken = (label: string, property: string) =>
+  `:${label.slice(0, 100)}(${property.slice(0, 100)})`;
+
 const named = (kind: Job['kind'], label: string, property: string) =>
-  `${kind === 'create' ? 'Create' : 'Drop'} :${label}(${property})`;
+  `${kind === 'create' ? 'Create' : 'Drop'} ${spoken(label, property)}`;
 
 const ENDED: Partial<Record<Job['state'], string>> = {
   online: 'the index is online',
@@ -163,7 +167,7 @@ export async function readHeld(): Promise<boolean> {
       'absent')
     : 'unread';
   if (held !== current.note.held) {
-    const name = `:${note.label}(${note.property})`;
+    const name = spoken(note.label, note.property);
     const about = note.code
       ? `The server refused to create ${name}.`
       : `Whether ${name} was created is not known.`;

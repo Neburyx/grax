@@ -516,7 +516,11 @@ impl<'a> Walk<'a> {
                         assert_eq!(&line, drained, "a line after draining");
                         true
                     }
-                    (Line::Drain | Line::AfterDrain, _) => says_draining(&line) && told > self.last,
+                    // A line written once the poll had aged says nothing of a fresh answer.
+                    (Line::Drain | Line::AfterDrain, _) => {
+                        let fresh_over_aged = expected.fresh && is_told(&line, &DRAINING_AGED);
+                        says_draining(&line) && !fresh_over_aged && told > self.last
+                    }
                     _ => is_told(&line, expected) && told > self.last,
                 };
                 if said {
@@ -552,12 +556,17 @@ impl<'a> Walk<'a> {
                     }
                 }
             }
-            assert!(
-                Instant::now() < deadline,
-                "after {}: {answers:?}\n{before:?}\n{:?}",
-                self.last,
-                self.log.changes().last()
-            );
+            if Instant::now() >= deadline {
+                let (_, metrics) = get(self.service, "/metrics").await;
+                let scheduler = metrics.lines().find(|line| {
+                    line.starts_with("store_scheduler_state{") && line.ends_with(" 1")
+                });
+                panic!(
+                    "after {}: {answers:?}\n{before:?}\n{:?}\n{scheduler:?}",
+                    self.last,
+                    self.log.changes().last()
+                );
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }

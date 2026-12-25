@@ -536,7 +536,7 @@ mod tests {
         );
 
         // The REPL is exempt from the scan above, and every thread it starts but the address
-        // lookup runs or renders a statement.
+        // lookup and the admin deadline runs or renders a statement.
         let mut files = Vec::new();
         sources(&root, "crates/grax-cli/src", &mut files).expect("the sources are listed");
         let mut cli = Scan::default();

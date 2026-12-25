@@ -13,14 +13,18 @@ use crate::preflight::{deeper, value_depth};
 /// the driver and lent to each operator.
 ///
 /// It also carries the used-edge trail: the relationships bound by the current chain of
-/// expansions. Relationship uniqueness is checked against `trail[scope_base..]`, and `ScopeMark`
-/// moves the base so a `WITH` starts a fresh scope.
+/// expansions, each with the number of the `MATCH` clause that bound it. A clause uses a
+/// relationship once: uniqueness is checked against the entries of `trail[scope_base..]` with the
+/// expansion's own clause number, and `ScopeMark` moves the base so a `WITH` starts a fresh scope.
 #[derive(Debug)]
 pub struct Frame {
     slots: Vec<EvalCell>,
-    trail: Vec<EdgeId>,
+    trail: Vec<TrailEdge>,
     scope_base: usize,
 }
+
+/// A trail entry: a relationship and the clause that bound it.
+pub(crate) type TrailEdge = (EdgeId, u32);
 
 impl Frame {
     /// A frame of `total_slots` empty slots. The trail is pre-sized to `max_path_edges`, so
@@ -66,25 +70,27 @@ impl Frame {
         self.scope_base = base;
     }
 
-    /// Records `edge` as bound by an expansion; the expansion pops it before it advances again.
-    pub(crate) fn push_edge(&mut self, edge: EdgeId) {
-        self.trail.push(edge);
+    /// Records `edge` as bound by an expansion of `clause`; the expansion pops it before it
+    /// advances again.
+    pub(crate) fn push_edge(&mut self, edge: EdgeId, clause: u32) {
+        self.trail.push((edge, clause));
     }
 
     pub(crate) fn pop_edge(&mut self) {
         self.trail.pop();
     }
 
-    /// Whether `edge` is already bound in the current uniqueness scope, `trail[scope_base..]`.
-    pub(crate) fn edge_in_scope(&self, edge: EdgeId) -> bool {
+    /// Whether `clause` has already bound `edge` in the current uniqueness scope,
+    /// `trail[scope_base..]`.
+    pub(crate) fn edge_in_scope(&self, edge: EdgeId, clause: u32) -> bool {
         self.trail
             .get(self.scope_base..)
-            .is_some_and(|scope| scope.contains(&edge))
+            .is_some_and(|scope| scope.contains(&(edge, clause)))
     }
 
     #[cfg(test)]
-    pub(crate) fn trail(&self) -> &[EdgeId] {
-        &self.trail
+    pub(crate) fn trail(&self) -> Vec<EdgeId> {
+        self.trail.iter().map(|&(edge, _)| edge).collect()
     }
 
     pub(crate) fn set_slot(&mut self, slot: usize, cell: EvalCell) {
@@ -114,14 +120,14 @@ impl Frame {
         for cell in &self.slots {
             total = total.saturating_add(cell_bytes(cell, 0)?);
         }
-        Ok(total.saturating_add(self.trail.len().saturating_mul(size_of::<EdgeId>())))
+        Ok(total.saturating_add(self.trail.len().saturating_mul(size_of::<TrailEdge>())))
     }
 }
 
 /// A frame's slots, trail and scope base, as `Eager` buffers them.
 pub(crate) struct FrameSnapshot {
     slots: Vec<EvalCell>,
-    trail: Vec<EdgeId>,
+    trail: Vec<TrailEdge>,
     scope_base: usize,
 }
 
@@ -167,7 +173,7 @@ mod tests {
 
     use std::mem::size_of;
 
-    use super::Frame;
+    use super::{Frame, TrailEdge};
     use crate::cell::EvalCell;
     use crate::error::TraverseError;
 
@@ -245,23 +251,23 @@ mod tests {
     #[test]
     fn trail_grows_and_the_scope_base_is_settable() {
         let mut frame = Frame::new(0, 0);
-        frame.push_edge(EdgeId(1));
-        frame.push_edge(EdgeId(2));
+        frame.push_edge(EdgeId(1), 0);
+        frame.push_edge(EdgeId(2), 0);
         assert_eq!(frame.trail_len(), 2);
-        assert!(frame.edge_in_scope(EdgeId(1)) && frame.edge_in_scope(EdgeId(2)));
+        assert!(frame.edge_in_scope(EdgeId(1), 0) && frame.edge_in_scope(EdgeId(2), 0));
         frame.set_scope_base(1);
         assert!(
-            !frame.edge_in_scope(EdgeId(1)),
+            !frame.edge_in_scope(EdgeId(1), 0),
             "below the base is out of scope"
         );
-        assert!(frame.edge_in_scope(EdgeId(2)));
+        assert!(frame.edge_in_scope(EdgeId(2), 0));
         frame.pop_edge();
         assert_eq!(frame.trail(), [EdgeId(1)]);
-        assert!(!frame.edge_in_scope(EdgeId(2)));
+        assert!(!frame.edge_in_scope(EdgeId(2), 0));
         frame.set_scope_base(2);
         assert_eq!(frame.scope_base(), 2);
         assert!(
-            !frame.edge_in_scope(EdgeId(1)),
+            !frame.edge_in_scope(EdgeId(1), 0),
             "a base past the end is an empty scope"
         );
     }
@@ -281,8 +287,8 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("k".to_owned(), EvalCell::Value(Value::Int(3)));
         frame.set_slot(3, EvalCell::Map(map));
-        frame.push_edge(EdgeId(1));
-        frame.push_edge(EdgeId(2));
+        frame.push_edge(EdgeId(1), 0);
+        frame.push_edge(EdgeId(2), 0);
         frame.set_scope_base(1);
         let snap = frame.snapshot();
 
@@ -290,7 +296,7 @@ mod tests {
         frame.set_slot(1, EvalCell::NodeRef(NodeId(9)));
         frame.set_slot(2, EvalCell::Empty);
         frame.set_slot(3, EvalCell::Value(Value::Null));
-        frame.push_edge(EdgeId(3));
+        frame.push_edge(EdgeId(3), 0);
         frame.set_scope_base(3);
         frame.restore(snap);
 
@@ -305,7 +311,7 @@ mod tests {
             frame.get(3),
             EvalCell::Map(m) if m.len() == 1 && matches!(m.get("k"), Some(EvalCell::Value(Value::Int(3))))
         ));
-        assert_eq!(frame.trail, [EdgeId(1), EdgeId(2)]);
+        assert_eq!(frame.trail(), [EdgeId(1), EdgeId(2)]);
         assert_eq!(frame.scope_base(), 1);
         assert!(frame.trail.capacity() >= 8, "the pre-sized trail is kept");
     }
@@ -343,14 +349,14 @@ mod tests {
         );
         frame.set_slot(5, EvalCell::Map(map));
         for e in 0..3 {
-            frame.push_edge(EdgeId(e));
+            frame.push_edge(EdgeId(e), 0);
         }
         let expected = 6 * cell
             + 5
             + (2 * size_of::<NodeId>() + size_of::<EdgeId>())
             + (2 * cell + 3)
             + (size_of::<String>() + 3 + cell + 2)
-            + 3 * size_of::<EdgeId>();
+            + 3 * size_of::<TrailEdge>();
         assert_eq!(frame.measured_bytes().expect("measure"), expected);
 
         let mut deep = Frame::new(1, 0);

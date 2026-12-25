@@ -7,7 +7,8 @@ use super::{open, ExitClass};
 use crate::host_log::LogOutcome;
 use crate::hosted::{LateClose, ReleaseStatus};
 use crate::{
-    AwaitedWrite, ListenerOutcome, LogOutcomes, ShutdownReport, ShutdownStatus, WritesAtShutdown,
+    AwaitedWrite, ListenerOutcome, LogOutcomes, OperationAtShutdown, ShutdownReport,
+    ShutdownStatus, WritesAtShutdown,
 };
 
 /// The longest a request id is printed, between its quotes.
@@ -50,6 +51,9 @@ pub(super) fn lines(
             "event=listener protocol={protocol} outcome={ended}"
         ));
     }
+    if let Some(operation) = report.operation_at_shutdown() {
+        lines.push(operation_line(operation));
+    }
     if let Some(late) = late {
         let drain = late.reader_drain();
         let drain = drain.map_or_else(|| "already_run".to_owned(), |drain| open::variant(&drain));
@@ -70,6 +74,15 @@ pub(super) fn lines(
     };
     lines.extend(write_lines(writes));
     lines
+}
+
+/// The operation that shutdown found running, as it stood when the report was made: a late close
+/// does not revise it.
+pub(super) fn operation_line(operation: OperationAtShutdown) -> String {
+    let kind = open::variant(&operation.kind);
+    let outcome = open::variant(&operation.outcome);
+    let waited = operation.waited.as_millis();
+    format!("event=operation kind={kind} outcome={outcome} waited_ms={waited}")
 }
 
 /// One line for each write the record holds and one that counts them, or one that says there is

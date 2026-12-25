@@ -13,7 +13,6 @@ pub struct Count {
     pub refused: usize,
     pub refused_deletes: usize,
     pub order_dependent: usize,
-    pub left_out: usize,
     pub index_plans: usize,
     pub build_sets: usize,
 }
@@ -91,10 +90,6 @@ pub const GRAPHS_PER_SEED: usize = 8;
 pub const STATEMENTS_PER_GRAPH: usize = 40;
 
 /// Runs the statements of `seeds`. Stops at the first few wrong answers.
-///
-/// Left out: a statement whose outcome depends on whether a relationship may be used once per
-/// `MATCH` clause, which openCypher says, or once in all the clauses between two `WITH`s, which the
-/// engine does (`known.rs`).
 fn run_seeds(seeds: std::ops::Range<u64>) -> Count {
     let mut count = Count::default();
     let mut wrong: Vec<String> = Vec::new();
@@ -117,13 +112,7 @@ fn run_seeds(seeds: std::ops::Range<u64>) -> Count {
                 let writes = s % 4 == 3;
                 let stmt = statement(&mut rng, &arms[0].2, writes, &[]);
                 for (indexed, store, model, alive) in &mut arms {
-                    let [part, clause] = [Unique::Part, Unique::Clause].map(|unique| {
-                        let mut after = model.clone();
-                        let outcome = after.evaluate_as(unique, &stmt, false);
-                        (outcome, after.canonical())
-                    });
-                    if !*alive || part != clause {
-                        count.left_out += 1;
+                    if !*alive {
                         continue;
                     }
                     if *indexed {
@@ -167,14 +156,13 @@ fn random_statements_agree_with_the_model() {
     let c = run_seeds(longer.unwrap_or(1..3));
     let summary = format!(
         "compared {} (writes {}, refused deletes {}), with rows {}, refused {}, order dependent \
-         {}, left out {}, index seeks {}, build sets {}",
+         {}, index seeks {}, build sets {}",
         c.compared,
         c.writes,
         c.refused_deletes,
         c.with_rows,
         c.refused,
         c.order_dependent,
-        c.left_out,
         c.index_plans,
         c.build_sets,
     );
@@ -183,7 +171,6 @@ fn random_statements_agree_with_the_model() {
     assert!(c.with_rows * 4 >= c.compared, "{summary}");
     assert!(c.refused * 5 <= c.compared, "{summary}");
     assert!(c.order_dependent * 5 <= c.compared, "{summary}");
-    assert!(c.left_out * 4 <= c.compared, "{summary}");
 }
 
 /// The store after a write and a read-only tail equals the store after the write alone, and the

@@ -301,7 +301,7 @@ fn check_health(
 const FROM_THE_ANSWER: [&str; 9] = [
     "store_readiness",
     "store_service_state",
-    "store_memory_pressure",
+    "store_memory_pressure{",
     "store_observed_storage_health",
     "store_health_state",
     "store_background_errors",

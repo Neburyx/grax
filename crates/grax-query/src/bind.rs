@@ -35,7 +35,7 @@ use grax_storage::{Catalog, StorageError};
 use crate::ast::{BinaryOp, Expr, ExprKind};
 use crate::logical::first_aggregate;
 use crate::optimize::collect_variable_names;
-use crate::pattern::{Direction, NodePattern, PatternPath, VarLength};
+use crate::pattern::{Direction, NodePattern, PatternPath, RelPattern, VarLength};
 use crate::span::Span;
 use crate::statement::{
     CreateClause, CreateIndexStatement, DeleteClause, DropIndexStatement, MatchClause, OrderItem,
@@ -226,6 +226,9 @@ pub struct BoundEdge {
     pub from: Slot,
     pub to: Slot,
     pub span: Span,
+    /// Which `MATCH` clause of its part wrote this relationship, from 0. A clause uses a
+    /// relationship once (ADR-040); another clause may use it again.
+    pub clause: u32,
 }
 
 /// A query part's whole `MATCH`-derived pattern graph — every `MATCH` clause in the part unioned
@@ -578,6 +581,29 @@ struct Scope {
     by_name: HashMap<String, (Slot, ScopeKind)>,
 }
 
+/// The relationship variables of the `MATCH` clause being bound.
+struct ClauseRels {
+    clause: u32,
+    names: HashSet<String>,
+    /// The conditions for names bound before this clause.
+    same: Vec<Expr>,
+}
+
+fn binary(op: BinaryOp, lhs: Expr, rhs: Expr) -> Expr {
+    let span = Span::new(
+        lhs.span.start.min(rhs.span.start),
+        lhs.span.end.max(rhs.span.end),
+    );
+    Expr {
+        kind: ExprKind::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+        span,
+    }
+}
+
 /// [`Binder::bind_matches`]'s return shape: bound `MATCH` clauses, the part's pattern graph, the
 /// scope immediately after pattern binding (before `bind_writes` runs), and each `WHERE`
 /// expression paired with the node slots its own `MatchClause` introduced.
@@ -664,6 +690,8 @@ struct Binder<'c, C: Catalog> {
     /// separate propagation logic; a computed projection mints a fresh `Slot` never inserted here,
     /// so provenance is lost exactly where ADR-083 requires it to be.
     unwind_origin_slots: HashSet<Slot>,
+    /// Variable-length relationship variables: each holds a list, so naming one again is refused.
+    var_length_slots: HashSet<Slot>,
 }
 
 impl<'c, C: Catalog> Binder<'c, C> {
@@ -677,6 +705,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             other_slot_sources: HashMap::new(),
             diagnostics: Vec::new(),
             unwind_origin_slots: HashSet::new(),
+            var_length_slots: HashSet::new(),
         }
     }
 
@@ -922,10 +951,15 @@ impl<'c, C: Catalog> Binder<'c, C> {
         // its own clause's patterns bound (captured before/after that clause's own
         // `bind_pattern_path` calls) is what makes that ownership checkable downstream.
         let mut owned_where_clauses: Vec<(Expr, Vec<Slot>)> = Vec::new();
-        for m in matches {
+        for (clause, m) in (0u32..).zip(matches) {
             let nodes_before = graph.nodes.len();
+            let mut named = ClauseRels {
+                clause,
+                names: HashSet::new(),
+                same: Vec::new(),
+            };
             for path in &m.patterns {
-                self.bind_pattern_path(path, &mut working, &mut graph)?;
+                self.bind_pattern_path(path, &mut named, &mut working, &mut graph)?;
             }
             let own_slots: Vec<Slot> = graph.nodes[nodes_before..].iter().map(|n| n.slot).collect();
             // Each clause's own WHERE only sees what's bound *up through this clause* (carried
@@ -939,6 +973,13 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 }
                 None => None,
             };
+            // A relationship variable named again means the same relationship.
+            let where_clause = named.same.into_iter().fold(where_clause, |acc, same| {
+                Some(match acc {
+                    Some(lhs) => binary(BinaryOp::And, lhs, same),
+                    None => same,
+                })
+            });
             bound_matches.push(BoundMatchClause {
                 where_clause,
                 span: m.span,
@@ -1062,12 +1103,13 @@ impl<'c, C: Catalog> Binder<'c, C> {
     fn bind_pattern_path(
         &mut self,
         path: &PatternPath,
+        named: &mut ClauseRels,
         scope: &mut Scope,
         graph: &mut BoundPatternGraph,
     ) -> Result<(), BindError> {
         let mut prev_slot = self.bind_pattern_node(&path.start, scope, graph)?;
         for (rel, node) in &path.steps {
-            let rel_slot = self.bind_rel_variable(rel.variable.as_deref(), rel.span, scope)?;
+            let rel_slot = self.bind_match_rel(rel, named, scope)?;
             let rel_type = self.resolve_reltype_opt(rel.rel_type.as_deref())?;
             let props = self.resolve_props(&rel.props, scope)?;
             let next_slot = self.bind_pattern_node(node, scope, graph)?;
@@ -1080,15 +1122,64 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 from: prev_slot,
                 to: next_slot,
                 span: rel.span,
+                clause: named.clause,
             });
             prev_slot = next_slot;
         }
         Ok(())
     }
 
-    /// A relationship variable is never "reused" the way a node variable can be (there's no
-    /// meaningful "the same edge appears twice" reading in one pattern) — any name collision here
-    /// is [`BindError::VariableAlreadyBound`], whatever kind the existing binding is.
+    /// The slot of a `MATCH` relationship's variable. A name that an earlier clause, or an earlier
+    /// part, bound to one relationship gets a slot of its own under a name no statement can write,
+    /// and the clause gains the condition that both hold the same relationship.
+    fn bind_match_rel(
+        &mut self,
+        rel: &RelPattern,
+        named: &mut ClauseRels,
+        scope: &mut Scope,
+    ) -> Result<Option<Slot>, BindError> {
+        let Some(name) = rel.variable.as_deref() else {
+            return Ok(None);
+        };
+        let first_here = named.names.insert(name.to_string());
+        let earlier = match scope.by_name.get(name) {
+            Some(&(slot, ScopeKind::Edge))
+                if first_here
+                    && rel.var_length.is_none()
+                    && !self.var_length_slots.contains(&slot) =>
+            {
+                slot
+            }
+            _ => {
+                let slot = self.bind_rel_variable(Some(name), rel.span, scope)?;
+                if rel.var_length.is_some() {
+                    self.var_length_slots.extend(slot);
+                }
+                return Ok(slot);
+            }
+        };
+        let again = self.fresh_slot();
+        let hidden = format!("{name}#{}", again.0);
+        debug_assert_ne!(again, earlier);
+        scope
+            .by_name
+            .insert(hidden.clone(), (again, ScopeKind::Edge));
+        let variable = |name: String| Expr {
+            kind: ExprKind::Variable(name),
+            span: rel.span,
+        };
+        named.same.push(binary(
+            BinaryOp::Eq,
+            variable(hidden),
+            variable(name.to_string()),
+        ));
+        Ok(Some(again))
+    }
+
+    /// A new slot for a relationship variable that may not already be bound: one named twice in a
+    /// `MATCH` clause, one in `CREATE`, or a variable-length one. Any name collision here is
+    /// [`BindError::VariableAlreadyBound`], whatever kind the existing binding is. A later clause
+    /// naming one relationship again is handled by `bind_match_rel`.
     fn bind_rel_variable(
         &mut self,
         variable: Option<&str>,

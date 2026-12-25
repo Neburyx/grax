@@ -94,8 +94,7 @@ fn leg_of(identity: &str) -> RuntimeLeg {
 const COPY_CONTRACT: [&str; 0] = [];
 
 /// Tests that show a known defect and fail until it is corrected.
-const OPEN_DIFFERENCES: [&str; 1] =
-    ["grax::random_model known::a_relationship_is_used_once_in_each_match_clause"];
+const OPEN_DIFFERENCES: [&str; 0] = [];
 
 /// `nextest list` arguments for the ignored tests of a leg: the leg's own listing selection with only
 /// the ignored tests shown.

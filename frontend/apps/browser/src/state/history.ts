@@ -52,8 +52,8 @@ function record(results: readonly Entry[]): void {
     entries = entries.map((entry) => ({ ...entry, mark: marks.get(entry.id) ?? entry.mark }));
   }
   let added = false;
-  // The results are the newest first.
-  for (const result of results.toReversed()) {
+  // In the order of their numbers, which is the order they were sent in, however the feed lists them.
+  for (const result of results.toSorted((one, other) => one.id - other.id)) {
     const { id, statement } = result;
     if (id <= seen) continue;
     seen = id;

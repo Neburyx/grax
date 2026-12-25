@@ -1,7 +1,10 @@
 import { type Cell, decodeRequest, encodeRequest } from '@grax/wire';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PARAM_TYPES, type ParamRow, type ParamType, readParams } from '../src/format/params.ts';
 import * as store from '../src/state/params.ts';
+import { Value } from '../src/views/params.tsx';
 
 const row = (type: ParamType, value: string, name = 'a'): ParamRow => ({ name, type, value });
 const int = (value: bigint): Cell => ({ type: 'int', value });
@@ -260,6 +263,17 @@ describe('the rows that are held', () => {
     expect(store.read().params).toEqual(new Map([['a', true]]));
   });
 
+  it('give back what was typed after a row has been a boolean', () => {
+    const id = store.add();
+    store.change(id, { name: 'a', type: 'string', value: 'one\ntwo' });
+    store.change(id, { type: 'boolean' });
+    store.change(id, { value: 'false' });
+    store.change(id, { name: 'b' });
+    expect(store.read().params).toEqual(new Map([['b', false]]));
+    store.change(id, { type: 'string' });
+    expect(store.get()).toStrictEqual([{ id, name: 'b', type: 'string', value: 'one\ntwo' }]);
+  });
+
   it('keep the others as they were when a middle one is changed or removed', () => {
     const [first, middle = 0, last] = three();
     const [one, , other] = store.get();
@@ -309,5 +323,41 @@ describe('the rows that are held', () => {
     expect(store.getFault()).toEqual({ id: middle, field: 'value' });
     store.change(middle, { value: '2' });
     expect(store.getFault()).toBeUndefined();
+  });
+});
+
+describe('the field of a value', () => {
+  const field = (type: ParamType, value: string) =>
+    renderToStaticMarkup(
+      createElement(Value, { row: { id: 1, name: 'a', type, value }, at: 1, invalid: false }),
+    );
+  const lines = (markup: string) => /<textarea[^>]* rows="(\d+)"/.exec(markup)?.[1];
+
+  it.each<ParamType>(['string', 'list', 'map'])(
+    'is of lines for a %s, and says of a CR',
+    (type) => {
+      const drawn = field(type, 'x');
+      expect(lines(drawn)).toBe('2');
+      expect(drawn).toContain('aria-describedby="params-said-1"');
+      expect(drawn).toContain('CR');
+    },
+  );
+
+  it.each<ParamType>(['integer', 'float', 'bytes'])('is of one line for a %s', (type) => {
+    expect(field(type, '1')).toContain('<input type="text"');
+  });
+
+  it.each<ParamType>(['integer', 'float', 'bytes'])(
+    'shows every line that a %s was left with',
+    (type) => {
+      const drawn = field(type, '1\n2\n3');
+      expect(lines(drawn)).toBe('3');
+      expect(drawn).toContain('1\n2\n3</textarea>');
+      expect(drawn).not.toContain('<input');
+    },
+  );
+
+  it('shows no more than six lines at once', () => {
+    expect(lines(field('string', 'x\n'.repeat(20)))).toBe('6');
   });
 });

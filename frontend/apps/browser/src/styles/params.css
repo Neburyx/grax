@@ -25,13 +25,17 @@
 .params td {
   padding: 0 6px 6px 0;
   white-space: nowrap;
+  /* A field of lines is taller than the others of its row, which stay with its first line. */
+  vertical-align: top;
 }
 
 .params tbody th {
   padding: 0 8px 6px 0;
   color: var(--text-2);
   font-weight: 500;
+  line-height: 30px;
   text-align: right;
+  vertical-align: top;
 }
 
 /* The value takes what the others leave. */
@@ -39,8 +43,8 @@
   width: 100%;
 }
 
-.params input {
-  height: 30px;
+.params input,
+.params textarea {
   padding: 0 8px;
   border: 1px solid var(--control);
   border-radius: 6px;
@@ -49,21 +53,41 @@
   font: 12px var(--mono);
 }
 
-.params input[aria-invalid="true"] {
+.params input {
+  height: 30px;
+}
+
+.params textarea {
+  display: block;
+  padding-block: 6px;
+  white-space: pre-wrap;
+  resize: vertical;
+}
+
+/* Under its field, in as many lines as it needs. */
+.params small {
+  display: block;
+  color: var(--text-2);
+  white-space: normal;
+}
+
+.params [aria-invalid="true"] {
   border-color: var(--fail-line);
   border-width: 2px;
 }
 
-.params input.value {
+.params .value {
   width: 100%;
   min-width: 140px;
 }
 
-.params input::placeholder {
+.params input::placeholder,
+.params textarea::placeholder {
   color: var(--text-2);
 }
 
-.params input:focus-visible {
+.params input:focus-visible,
+.params textarea:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }

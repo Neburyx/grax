@@ -5,6 +5,8 @@ import { type ParamRow, readParams } from '../format/params.ts';
 /** One parameter; `id` tells it from the others however they are changed. */
 export interface Row extends ParamRow {
   readonly id: number;
+  /** What was typed before the row became a choice of two, to be given back when it no longer is. */
+  readonly kept?: string;
 }
 
 /** The field that the last reading found at fault, by the row's `id`. */
@@ -57,9 +59,13 @@ export function change(id: number, changes: Partial<ParamRow>): void {
     rows.map((row) => {
       if (row.id !== id) return row;
       const next = { ...row, ...changes };
-      // A choice of two shows one of them, which is then what is sent.
-      const unchosen = next.type === 'boolean' && next.value !== 'true' && next.value !== 'false';
-      return unchosen ? { ...next, value: 'true' } : next;
+      if (next.type === 'boolean') {
+        // A choice of two shows one of them, which is then what is sent.
+        const chosen = next.value === 'true' || next.value === 'false';
+        return chosen ? next : { ...next, value: 'true', kept: next.value };
+      }
+      const { kept, ...typed } = next;
+      return kept === undefined ? next : { ...typed, value: kept };
     }),
     faultWithout(id),
   );

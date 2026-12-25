@@ -209,3 +209,126 @@ test('a row added by key takes the focus and is in sight, however many there are
     await expect(field(page, 'Name', at)).toBeInViewport({ ratio: 1 });
   }
 });
+
+/** Name, type, what is typed, what is in the body, and what the table then shows. */
+const WRITTEN: [string, string, string, string, string][] = [
+  ['blank', 'string', '', '""', '""'],
+  [
+    'lines',
+    'string',
+    ' one\ntwo\n\n"3" ',
+    JSON.stringify(' one\ntwo\n\n"3" '),
+    JSON.stringify(' one\ntwo\n\n"3" '),
+  ],
+  // Set with CR and CRLF, which the field itself turns into LF.
+  ['pasted', 'string', 'a\r\nb\rc', JSON.stringify('a\nb\nc'), JSON.stringify('a\nb\nc')],
+  ['raw', 'bytes', 'AP8Q', '{"$grax":"bytes","v":"AP8Q"}', 'bytes AP8Q'],
+  [
+    'row',
+    'list',
+    `[1.0,\n ${int('9223372036854775807')}, "a\\r"]`,
+    `[1.0,${int('9223372036854775807')},"a\\r"]`,
+    '[1.0, 9223372036854775807, "a\\r"]',
+  ],
+  [
+    'under',
+    'map',
+    '{"z": -1,\n "a": [null, {}]}',
+    '{"a":[null,{}],"z":-1}',
+    '{a: [null, {}], z: -1}',
+  ],
+];
+
+test('strings, bytes, lists and maps reach the server as written, breaks as LF', async ({
+  page,
+  app: { bodies },
+}) => {
+  await button(page, 'Parameters').click();
+  for (const [at, [name, type, typed]] of WRITTEN.entries()) {
+    await parameter(page, at + 1, name, type, typed);
+  }
+  await write(page, `RETURN ${WRITTEN.map(([name]) => `$${name} AS ${name}`).join(', ')}`);
+  await button(page, 'Run').click();
+  await expect(cells(page)).toHaveCount(WRITTEN.length);
+  const sent = [...WRITTEN]
+    .sort(([one], [other]) => (one < other ? -1 : 1))
+    .map(([name, , , body]) => `"${name}":${body}`)
+    .join(',');
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0]).toContain(`"params":{${sent}},"mode":`);
+  for (const [at, [name, , , , shown]] of WRITTEN.entries()) {
+    await expect(cells(page).nth(at), name).toHaveText(shown);
+  }
+});
+
+test('line breaks stay in sight when the type is changed to one of a single line', async ({
+  page,
+  app: { bodies },
+}) => {
+  await button(page, 'Parameters').click();
+  await parameter(page, 1, 'a', 'string', '1\n2');
+  for (const type of ['integer', 'float', 'bytes']) {
+    await field(page, 'Type', 1).selectOption(type);
+    await expect(field(page, 'Value', 1)).toHaveValue('1\n2');
+    await expect(field(page, 'Value', 1)).toHaveJSProperty('tagName', 'TEXTAREA');
+  }
+  await field(page, 'Type', 1).selectOption('integer');
+  await write(page, 'RETURN $a AS a');
+  await button(page, 'Run').click();
+  await expect(
+    notice(
+      page,
+      'Parameter 1: an integer is digits, from -9223372036854775808 to 9223372036854775807.',
+    ),
+  ).toBeVisible();
+  expect(bodies).toEqual([]);
+  // Typed over, it is still the same field.
+  await field(page, 'Value', 1).fill('12');
+  await expect(field(page, 'Value', 1)).toBeFocused();
+  await expect(field(page, 'Value', 1)).toHaveJSProperty('tagName', 'TEXTAREA');
+});
+
+/** Well formed: it is refused for being a node, and for nothing else. */
+const NODE = `{"$grax":"node","v":{"db":"${'0a'.repeat(16)}","id":"1","labels":[],"props":{}}}`;
+/** So many lines of 99 characters. In the body a break takes two bytes, so each takes 101. */
+const long = (lines: number) => `${'x'.repeat(99)}\n`.repeat(lines);
+
+test('a value too large, too deep or an entity is said, and nothing is sent', async ({
+  page,
+  app: { bodies },
+}) => {
+  await write(page, 'RETURN $a AS a');
+  await button(page, 'Parameters').click();
+  // Under 1 MiB as typed, and over it as sent.
+  await parameter(page, 1, 'a', 'string', long(10_382));
+  const refused = async (type: string, value: string | undefined, why: string) => {
+    await field(page, 'Type', 1).selectOption(type);
+    if (value !== undefined) await field(page, 'Value', 1).fill(value);
+    await button(page, 'Run').click();
+    await expect(notice(page, `Parameter 1: ${why}`)).toBeVisible();
+  };
+  await refused('string', undefined, 'the value is over 1 MiB.');
+  await refused('list', `${'['.repeat(66)}${']'.repeat(66)}`, 'the value is nested too deeply.');
+  await refused('list', `[${NODE}]`, 'a node, relationship or path cannot be sent.');
+  expect(bodies).toEqual([]);
+  await expect(page.getByRole('article')).toHaveCount(0);
+});
+
+test('a request over 4 MiB is said, and nothing is sent', async ({ page, app: { bodies } }) => {
+  await write(page, 'RETURN 1 AS a');
+  await button(page, 'Parameters').click();
+  // Each within the bound of a value, the five of them over that of a request.
+  const large = long(9_000);
+  for (let at = 1; at <= 5; at++) await parameter(page, at, `p${at}`, 'string', large);
+  await button(page, 'Run').click();
+  await expect(
+    notice(page, 'Not sent: the statement or its parameters are too large or cannot be sent.'),
+  ).toBeVisible();
+  expect(bodies).toEqual([]);
+  await expect(page.getByRole('article')).toHaveCount(0);
+  // One fewer, and it goes.
+  await button(page, 'Remove parameter 5').click();
+  await button(page, 'Run').click();
+  await expect(cells(page)).toHaveText(['1']);
+  expect(bodies).toHaveLength(1);
+});

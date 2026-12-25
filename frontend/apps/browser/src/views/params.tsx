@@ -1,25 +1,46 @@
 /** The controls of a statement's parameters: a button, and the rows it opens. */
-import { useRef, useState, useSyncExternalStore } from 'react';
-import type { ParamType } from '../format/params.ts';
+import { memo, useRef, useState, useSyncExternalStore } from 'react';
+import { PARAM_TYPES, type ParamType } from '../format/params.ts';
 import { add, change, get, getFault, type Row, remove, subscribe } from '../state/params.ts';
 
-/** The types that can be chosen. */
-const TYPES: readonly ParamType[] = ['null', 'boolean', 'integer', 'float'];
+/** The types whose values are written over as many lines as they take. */
+const OF_LINES: readonly ParamType[] = ['string', 'list', 'map'];
 const HINTS: Partial<Record<ParamType, string>> = {
   integer: 'digits',
   float: '1.5, 1e3, nan, inf, -inf or -0',
+  bytes: 'base64',
+  list: '[1, "two"]',
+  map: '{"key": 1}',
+};
+/** What a field of lines does not do as it may be expected to. */
+const SAID: Partial<Record<ParamType, string>> = {
+  string: 'Line breaks are sent as LF. A CR cannot be typed here.',
+  list: 'Line breaks inside a string are typed as \\n. A CR in one is typed as \\r.',
+  map: 'Line breaks inside a string are typed as \\n. A CR in one is typed as \\r.',
 };
 
 /** What is typed is not to be kept by the browser, nor corrected by it. */
 const TYPED = {
-  type: 'text',
   autoComplete: 'off',
   autoCorrect: 'off',
   autoCapitalize: 'off',
   spellCheck: false,
 } as const;
 
-function Value({ row, at, invalid }: { row: Row; at: number; invalid: boolean }) {
+interface ValueProps {
+  row: Row;
+  at: number;
+  invalid: boolean;
+}
+
+/**
+ * The field of a row's value, to be made anew when the row's type changes. Drawn again only for its
+ * own row: a long value is not gone through at every key press in another.
+ */
+export const Value = memo(function Value({ row, at, invalid }: ValueProps) {
+  // A one-line field would hold line breaks and not show them. Chosen once, so that the field is
+  // not exchanged while it is typed in.
+  const [ofLines] = useState(() => OF_LINES.includes(row.type) || row.value.includes('\n'));
   const label = `Value of parameter ${at}`;
   if (row.type === 'null') return null;
   if (row.type === 'boolean') {
@@ -34,18 +55,31 @@ function Value({ row, at, invalid }: { row: Row; at: number; invalid: boolean })
       </select>
     );
   }
+  const typed = {
+    ...TYPED,
+    className: 'value',
+    'aria-label': label,
+    'aria-invalid': invalid,
+    placeholder: HINTS[row.type],
+    value: row.value,
+    onChange: (event: { target: { value: string } }) =>
+      change(row.id, { value: event.target.value }),
+  };
+  if (!ofLines) return <input type="text" {...typed} />;
+  const said = SAID[row.type];
+  const saidBy = said === undefined ? undefined : `params-said-${row.id}`;
   return (
-    <input
-      {...TYPED}
-      className="value"
-      aria-label={label}
-      aria-invalid={invalid}
-      placeholder={HINTS[row.type]}
-      value={row.value}
-      onChange={(event) => change(row.id, { value: event.target.value })}
-    />
+    <>
+      {/* From two lines to six, and past that it scrolls. */}
+      <textarea
+        {...typed}
+        rows={Math.max(2, row.value.split('\n', 6).length)}
+        aria-describedby={saidBy}
+      />
+      {saidBy && <small id={saidBy}>{said}</small>}
+    </>
   );
-}
+});
 
 export function Params() {
   const rows = useSyncExternalStore(subscribe, get, get);
@@ -99,6 +133,7 @@ export function Params() {
                       <span aria-hidden="true">$</span>
                       <input
                         {...TYPED}
+                        type="text"
                         // A focus also scrolls the row into sight.
                         ref={(input) => {
                           if (!input || added.current !== row.id) return;
@@ -119,7 +154,7 @@ export function Params() {
                           change(row.id, { type: event.target.value as ParamType })
                         }
                       >
-                        {TYPES.map((type) => (
+                        {PARAM_TYPES.map((type) => (
                           <option key={type} value={type}>
                             {type}
                           </option>
@@ -128,6 +163,7 @@ export function Params() {
                     </td>
                     <td>
                       <Value
+                        key={row.type}
                         row={row}
                         at={n + 1}
                         invalid={fault?.id === row.id && fault.field === 'value'}

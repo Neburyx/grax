@@ -33,7 +33,10 @@ impl Write for Log {
 }
 
 async fn scrape(app: axum::Router) -> (Response<()>, String) {
-    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let request = Request::get("/metrics")
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
     let (parts, body) = app.oneshot(request).await.unwrap().into_parts();
     let bytes = body.collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();

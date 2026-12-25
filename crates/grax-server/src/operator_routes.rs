@@ -1,22 +1,25 @@
-//! The HTTP handler of the operator's request to compact the database.
+//! The HTTP handlers of the operator's requests to compact the database and to back it up.
 //!
-//! The answer is sent when the run has ended, however long it takes. A caller that goes away does
+//! An answer is sent when the run has ended, however long it takes. A caller that goes away does
 //! not stop the run. There is no authentication, so only a listener that accepts loopback
 //! connections alone answers.
 
 use std::time::Instant;
 
+use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use grax_core::ErrorCode;
-use grax_wire::{decode_compaction_request, to_json, WireOperationRefusal};
+use grax_wire::{
+    decode_backup_request, decode_compaction_request, to_json, WireError, WireOperationRefusal,
+};
 
 use crate::http::{
     collect_request_body, finalize_with_correlation, http_status_for, json_response, AppState,
     HttpAdapterError,
 };
-use crate::operator_wire::compaction_document;
+use crate::operator_wire::{backup_document, compaction_document};
 
 /// `POST /admin/compaction`.
 pub(crate) async fn handle_compaction(State(state): State<AppState>, request: Request) -> Response {
@@ -26,22 +29,52 @@ pub(crate) async fn handle_compaction(State(state): State<AppState>, request: Re
     finalize_with_correlation(&request_id, "POST /admin/compaction", "none", start, result)
 }
 
-/// Nothing is started unless the whole request is accepted.
-async fn compaction(state: AppState, request: Request) -> Result<Response, HttpAdapterError> {
+/// `POST /admin/backup`.
+pub(crate) async fn handle_backup(State(state): State<AppState>, request: Request) -> Response {
+    let request_id = state.service().next_request_id();
+    let start = Instant::now();
+    let result = backup(state, request).await;
+    finalize_with_correlation(&request_id, "POST /admin/backup", "none", start, result)
+}
+
+/// The body of a request to a route that is open.
+async fn body(state: &AppState, request: Request) -> Result<Bytes, HttpAdapterError> {
     if !state.operator_routes() {
         return Err(HttpAdapterError::Control(ErrorCode::NotPermitted));
     }
-    let bytes = collect_request_body(request.into_body(), state.max_request_bytes()).await?;
+    collect_request_body(request.into_body(), state.max_request_bytes()).await
+}
+
+/// Nothing is started unless the whole request is accepted.
+async fn compaction(state: AppState, request: Request) -> Result<Response, HttpAdapterError> {
+    let bytes = body(&state, request).await?;
     decode_compaction_request(&bytes).map_err(HttpAdapterError::Decode)?;
-    let (status, document) = match state.service().compact().await {
-        Ok(report) => (StatusCode::OK, to_json(&compaction_document(&report))),
-        Err(error) => {
-            let refusal = WireOperationRefusal::from(&error);
-            (refusal_status(&refusal), to_json(&refusal))
-        }
-    };
+    match state.service().compact().await {
+        Ok(report) => answer(StatusCode::OK, to_json(&compaction_document(&report))),
+        Err(error) => refused(WireOperationRefusal::from(&error)),
+    }
+}
+
+/// The label alone is the caller's: where the backup goes, the service decides.
+async fn backup(state: AppState, request: Request) -> Result<Response, HttpAdapterError> {
+    let bytes = body(&state, request).await?;
+    let asked = decode_backup_request(&bytes).map_err(HttpAdapterError::Decode)?;
+    match state.service().backup(&asked.label).await {
+        Ok(report) => answer(StatusCode::OK, to_json(&backup_document(&report))),
+        Err(error) => refused(WireOperationRefusal::from(&error)),
+    }
+}
+
+fn answer(
+    status: StatusCode,
+    document: Result<String, WireError>,
+) -> Result<Response, HttpAdapterError> {
     let document = document.map_err(HttpAdapterError::Encode)?;
     Ok(json_response(status, document.into_bytes()))
+}
+
+fn refused(refusal: WireOperationRefusal) -> Result<Response, HttpAdapterError> {
+    answer(refusal_status(&refusal), to_json(&refusal))
 }
 
 /// The status of an answer that carries `refusal`.
@@ -64,6 +97,7 @@ fn refusal_status(refusal: &WireOperationRefusal) -> StatusCode {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -126,16 +160,24 @@ mod tests {
             .expect("runtime")
     }
 
-    /// The status and body `router` answers one request with.
+    /// The status and body `router` answers one request to compact with.
     async fn ask(
         router: &Router,
         method: &str,
         headers: &[(&str, &str)],
         body: &str,
     ) -> (u16, String) {
-        let mut request = HttpRequest::builder()
-            .method(method)
-            .uri("/admin/compaction");
+        ask_at(router, "/admin/compaction", method, headers, body).await
+    }
+
+    async fn ask_at(
+        router: &Router,
+        path: &str,
+        method: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        let mut request = HttpRequest::builder().method(method).uri(path);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -260,6 +302,127 @@ mod tests {
                 decode_compaction_report(first.1.as_bytes()).expect("a report");
             });
             service.shutdown();
+        });
+    }
+
+    const BACKUP: &str = r#"{"format_version":3,"label":"nightly"}"#;
+
+    /// A directory for backups, removed on drop.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn adopted(tag: &str, service: &ExecutionService) -> Root {
+            let base = std::env::temp_dir().canonicalize().expect("temporary");
+            let path = base.join(format!("grax-{tag}-{}", std::process::id()));
+            std::fs::create_dir(&path).expect("create the root");
+            service
+                .adopt_backup_root(path.clone())
+                .expect("adopt the root");
+            Root(path)
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// A probe that notes that an operation ran.
+    fn probed(service: &ExecutionService) -> Arc<AtomicBool> {
+        let ran = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&ran);
+        *service.operator().before_run.lock().unwrap() =
+            Some(Box::new(move || seen.store(true, Ordering::SeqCst)));
+        ran
+    }
+
+    #[test]
+    fn a_refused_backup_request_starts_nothing() {
+        bounded(|| {
+            let (_scratch, service) = hosted("route-no-root", FaultPlan::new());
+            let ran = probed(&service);
+            let open = router_with_request_limit(Arc::clone(&service), 1 << 20, 64, true);
+            let runtime = runtime();
+            let refused = |status: u16, body: &str| {
+                let answer =
+                    runtime.block_on(ask_at(&open, "/admin/backup", "POST", &[LOCAL, JSON], body));
+                assert_eq!(answer.0, status, "{body}: {}", answer.1);
+                service.operator().join();
+                assert!(!ran.load(Ordering::SeqCst), "{body}");
+                answer.1
+            };
+
+            // No root is configured.
+            let answer = refused(409, BACKUP);
+            let refusal = decode_operation_refusal(answer.as_bytes()).expect("a refusal");
+            assert_eq!(refusal, WireOperationRefusal::NotConfigured);
+
+            let root = Root::adopted("route-refused-root", &service);
+            refused(400, r#"{"format_version":3}"#);
+            refused(400, r#"{"format_version":3,"label":"a","path":"/tmp"}"#);
+            refused(400, r#"{"format_version":3,"label":".."}"#);
+            assert_eq!(std::fs::read_dir(&root.0).expect("root").count(), 0);
+            service.shutdown();
+        });
+    }
+
+    #[test]
+    fn a_backup_goes_on_when_its_caller_goes_away() {
+        bounded(|| {
+            let (_scratch, service) = hosted("route-gone", FaultPlan::new());
+            let root = Root::adopted("route-gone-root", &service);
+            let held = TestGate::new();
+            let gate = Arc::clone(&held);
+            *service.operator().before_run.lock().unwrap() = Some(Box::new(move || gate.enter()));
+            let router = router_with_request_limit(Arc::clone(&service), 1 << 20, 64, true);
+            runtime().block_on(async {
+                let caller = tokio::spawn(async move {
+                    ask_at(&router, "/admin/backup", "POST", &[LOCAL, JSON], BACKUP).await
+                });
+                arrived(&held).await;
+                // The server drops the future of a request whose connection has closed.
+                caller.abort();
+                assert!(caller.await.expect_err("dropped").is_cancelled());
+            });
+            held.open();
+            service.operator().join();
+
+            drop(Database::open(root.0.join("nightly")).expect("the backup opens"));
+            service.shutdown();
+        });
+    }
+
+    #[test]
+    fn a_backup_and_a_compaction_refuse_each_other() {
+        bounded(|| {
+            let both = [("/admin/compaction", REQUEST), ("/admin/backup", BACKUP)];
+            for (held_one, other) in [(both[0], both[1]), (both[1], both[0])] {
+                let (_scratch, service) = hosted("route-both", FaultPlan::new());
+                let _root = Root::adopted("route-both-root", &service);
+                let held = TestGate::new();
+                let gate = Arc::clone(&held);
+                *service.operator().before_run.lock().unwrap() =
+                    Some(Box::new(move || gate.enter()));
+                let router = router_with_request_limit(Arc::clone(&service), 1 << 20, 64, true);
+                runtime().block_on(async {
+                    let first = router.clone();
+                    let first = tokio::spawn(async move {
+                        ask_at(&first, held_one.0, "POST", &[LOCAL, JSON], held_one.1).await
+                    });
+                    arrived(&held).await;
+
+                    let second = ask_at(&router, other.0, "POST", &[LOCAL, JSON], other.1).await;
+
+                    assert_eq!(second.0, 409, "{}", second.1);
+                    let refusal = decode_operation_refusal(second.1.as_bytes()).expect("a refusal");
+                    assert_eq!(refusal, WireOperationRefusal::AlreadyRunning);
+                    held.open();
+                    let first = first.await.expect("the first request");
+                    assert_eq!(first.0, 200, "{}", first.1);
+                });
+                service.shutdown();
+            }
         });
     }
 

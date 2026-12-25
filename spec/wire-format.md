@@ -491,8 +491,11 @@ completion only means execution finished. An execution error is still recorded b
 before. A completion the consumer can no longer receive, because it was dropped, is recorded as a
 disconnect. `Clean` is recorded only once the complete response, including its suffix, fits
 `max_response_bytes`. A suffix-only overflow records `Error(ResponseBufferOverflow)`, which matches
-the flat 500 `ResponseBufferOverflow` response with zero rows. An earlier winner is projected
-through the existing response path instead:
+the flat 500 `ResponseBufferOverflow` response with zero rows. The finished answer is held in
+memory until it has been sent, and is charged to the server's memory ceiling: an answer that does not
+fit records `Error(ResourceLimit)` and is answered, like any failure of the statement, with a terminal
+object of kind `error` and code `RESOURCE_LIMIT` under 503, with no rows. An earlier winner is
+projected through the existing response path instead:
 
 - A deadline whose timer is ready before the consumer observes producer completion wins, and the
   response is the 504 `Deadline` terminal.
@@ -787,8 +790,8 @@ scans `prop_index`.
 
 ## Operator documents
 
-The documents of the two operator operations, compaction and backup. `POST /admin/compaction` serves
-compaction's ("Operator routes"); no route serves backup's yet. They are
+The documents of the two operator operations, compaction and backup. `POST /admin/compaction` and
+`POST /admin/backup` serve them ("Operator routes"). They are
 JSON only, with no protobuf form. Each starts with `format_version` and is decoded strictly: the version
 first, then no member but the document's own. An absent member is omitted, never `null`. A 64-bit member
 is a JSON integer, read exactly.
@@ -871,13 +874,14 @@ was made, and `shutting_down` that nothing was started.
 | Route | Request | Success |
 |---|---|---|
 | `POST /admin/compaction` | the compaction request | 200, the compaction report |
+| `POST /admin/backup` | the backup request | 200, the backup report |
 
-The answer is sent when the run has ended. A run that was stopped answers 200 with `"end":"stopped"`,
-so 200 does not mean that the compaction completed. The server's response-size limit does not apply;
-its request-size limit does.
+The answer is sent when the run has ended; a caller that goes away does not stop it. A compaction
+that was stopped answers 200 with `"end":"stopped"`, so 200 does not mean that the compaction
+completed. The server's response-size limit does not apply; its request-size limit does.
 
-The route is open only on the server's own HTTP listener, opened without `allow_insecure_remote`.
-There is no authentication: whoever reaches that listener can use it. Past the checks of "Request
+The routes are open only on the server's own HTTP listener, opened without `allow_insecure_remote`.
+There is no authentication: whoever reaches that listener can use them. Past the checks of "Request
 headers", a request is judged in this order, and nothing is started for one that is refused here,
 which gets an error response:
 
@@ -887,7 +891,7 @@ which gets an error response:
 | Body over the request-size limit | 413 | `REQUEST_TOO_LARGE` |
 | Body unreadable or not a JSON object, or `format_version` absent or not a valid number | 400 | `CODEC_ERROR` |
 | Another `format_version`, whatever the other members | 400 | `UNSUPPORTED_VERSION` |
-| Any member besides `format_version` | 400 | `CODEC_ERROR` |
+| A member the request does not have, or a backup request whose `label` is absent or not a string | 400 | `CODEC_ERROR` |
 
 A method other than `POST` is answered 405 with no body. A request that gets no report is then
 answered with the refusal document:
@@ -908,7 +912,8 @@ before admission gets. **Most failures of `POST /query` come after admission** a
 `message` under `body` instead, or a `reason` and no code (see "Failed requests"). The exception is a
 `PROFILE` that fails while running and has a partial plan to send, which also gets this form, with
 `partial_plan` (see "Partial PROFILE failures"). Every other route
-uses this form for all its failures. It is always sent as `application/json`, also when `ndjson`
+uses this form for all its failures, except the two `/admin` routes: a request of theirs that gets
+past the checks but no report is answered with the refusal document ("Operator routes"). It is always sent as `application/json`, also when `ndjson`
 framing was asked for.
 
 ```json

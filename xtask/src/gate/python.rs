@@ -35,9 +35,9 @@ fn tests_run(stderr: &str) -> Option<u64> {
     })
 }
 
-/// Runs one test file, echoing what it prints. It passes only if it exits 0 and reports at least
+/// Runs one test file, echoing what it prints, and returns how many tests it ran. It passes only if it exits 0 and reports at least
 /// one test: a file that has lost its call to `unittest.main` exits 0 having run nothing.
-fn run_file(python: &str, root: &Path, file: &str) -> Result<(), String> {
+fn run_file(python: &str, root: &Path, file: &str) -> Result<u64, String> {
     let output = super::command(python, root)
         .args(["-B", file])
         .stdout(Stdio::inherit())
@@ -50,13 +50,14 @@ fn run_file(python: &str, root: &Path, file: &str) -> Result<(), String> {
         return Err(format!("{file} failed"));
     }
     match tests_run(&stderr) {
-        Some(1..) => Ok(()),
+        Some(tests @ 1..) => Ok(tests),
         _ => Err(format!("{file} ran no tests")),
     }
 }
 
-/// Checks `python`'s version, then runs every file of [`TEST_FILES`] under `root`.
-pub fn run(python: &str, root: &Path) -> Result<(), String> {
+/// Checks `python`'s version, then runs every file of [`TEST_FILES`] under `root`; returns the
+/// tests each file ran.
+pub fn run(python: &str, root: &Path) -> Result<Vec<(&'static str, u64)>, String> {
     // `-B` keeps `__pycache__` out of the tree.
     let interpreter = || super::command(python, root);
     let cannot_run = |error| format!("cannot run `{python}`, which the Python tests need: {error}");
@@ -71,13 +72,17 @@ pub fn run(python: &str, root: &Path) -> Result<(), String> {
         ));
     }
     check_version(&String::from_utf8_lossy(&probe.stdout))?;
-    let failed: Vec<String> = TEST_FILES
-        .iter()
-        .filter_map(|file| run_file(python, root, file).err())
-        .collect();
+    let mut ran = Vec::new();
+    let mut failed = Vec::new();
+    for file in TEST_FILES {
+        match run_file(python, root, file) {
+            Ok(tests) => ran.push((file, tests)),
+            Err(error) => failed.push(error),
+        }
+    }
     if failed.is_empty() {
         println!("gate: python-tests: {} files pass", TEST_FILES.len());
-        Ok(())
+        Ok(ran)
     } else {
         Err(format!("Python tests failed: {}", failed.join("; ")))
     }
@@ -114,7 +119,7 @@ mod tests {
             run_file("python3", &root, name)
         };
         let passing = "    def test_a(self): pass";
-        assert_eq!(case("passes.py", passing, true), Ok(()));
+        assert_eq!(case("passes.py", passing, true), Ok(1));
         let failing = "    def test_a(self): self.fail()";
         assert_eq!(
             case("fails.py", failing, true),

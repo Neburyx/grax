@@ -5,6 +5,7 @@
 
 pub mod branch_diff;
 pub mod census;
+pub mod counts;
 pub mod coverage;
 pub mod doctest;
 pub mod ignores;
@@ -77,6 +78,8 @@ pub enum Action {
     PythonTests,
     /// `coverage-produce` in process; both A6 and A5 must be `pass`.
     Coverage,
+    /// No count of this run is below the committed record.
+    TestCounts,
     FeaturePolicy,
     WireContract,
     /// The release server holds none of the listed seam texts.
@@ -197,6 +200,11 @@ pub fn stages(release: bool) -> Vec<Stage> {
             name: "coverage",
             action: Action::Coverage,
         },
+        // Last, so that a log holds every count and every other result when this one fails.
+        Stage {
+            name: counts::STAGE,
+            action: Action::TestCounts,
+        },
     ];
     if release {
         stages.push(Stage {
@@ -291,7 +299,7 @@ pub(crate) fn cargo() -> Command {
     cargo
 }
 
-fn runtime_leg(leg: RuntimeLeg) -> bool {
+fn runtime_leg(leg: RuntimeLeg, stage: &str, counted: &mut counts::Counts) -> bool {
     let prepared = selection().and_then(|selection| {
         if leg == RuntimeLeg::ControlTest {
             control_test_selection(&selection)?;
@@ -304,9 +312,19 @@ fn runtime_leg(leg: RuntimeLeg) -> bool {
             let mut cargo = cargo();
             cargo.args(&args);
             succeeds(cargo, &format!("cargo {}", args.join(" ")))
+                && reported(count_tests(&args, stage, counted))
         }
         Err(error) => reported(Err(error)),
     }
+}
+
+/// Counts, per package, the tests that the `nextest run` of `args` selects.
+fn count_tests(args: &[String], stage: &str, counted: &mut counts::Counts) -> Result<(), String> {
+    let listing = listing(&runtime::listing_of(args))?;
+    for (package, tests) in counts::listed(&listing) {
+        counts::add(counted, stage, &package, tests);
+    }
+    Ok(())
 }
 
 /// What the gate's output calls a runtime leg.
@@ -406,14 +424,23 @@ fn metadata() -> Result<serde_json::Value, String> {
 }
 
 /// Runs every library package's doctests, then fails if any package failed.
-fn doctests() -> Result<(), String> {
+fn doctests(stage: &str, counted: &mut counts::Counts) -> Result<(), String> {
     let packages = doctest::packages(&metadata()?)?;
     let mut failed = Vec::new();
     for package in &packages {
         let args = doctest::args(package);
         let mut cargo = cargo();
-        cargo.args(&args);
-        if !succeeds(cargo, &format!("cargo {}", args.join(" "))) {
+        // Captured to count the tests that passed, then echoed.
+        let output = cargo
+            .args(&args)
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .map_err(|error| format!("cannot run `cargo {}`: {error}", args.join(" ")))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        print!("{stdout}");
+        if output.status.success() {
+            counts::add(counted, stage, package, counts::passed(&stdout));
+        } else {
             failed.push(package.as_str());
         }
     }
@@ -526,8 +553,11 @@ pub fn corpus_is_clean(root: &Path, dir: &str) -> Result<(), String> {
     }
 }
 
-/// The real stage effects, at the workspace root.
-pub struct SystemRunner;
+/// The real stage effects, at the workspace root, with the tests counted so far.
+#[derive(Default)]
+pub struct SystemRunner {
+    counted: counts::Counts,
+}
 
 impl Runner for SystemRunner {
     fn run(&mut self, stage: &Stage) -> bool {
@@ -535,7 +565,12 @@ impl Runner for SystemRunner {
             Action::Cargo(args) => {
                 let mut cargo = cargo();
                 cargo.args(args);
-                succeeds(cargo, &format!("cargo {}", args.join(" ")))
+                let passed = succeeds(cargo, &format!("cargo {}", args.join(" ")));
+                if !(passed && args.starts_with(&["nextest", "run"])) {
+                    return passed;
+                }
+                let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+                reported(count_tests(&args, stage.name, &mut self.counted))
             }
             Action::Census => reported(census()),
             Action::Targets => reported(metadata().and_then(|metadata| {
@@ -555,9 +590,16 @@ impl Runner for SystemRunner {
             Action::WireContract => crate::wire_contract::run(),
             Action::ProductionBinary => crate::production_binary::run(),
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
-            Action::Runtime(leg) => runtime_leg(*leg),
-            Action::Doctests => reported(doctests()),
-            Action::PythonTests => reported(python::run("python3", &workspace_root())),
+            Action::Runtime(leg) => runtime_leg(*leg, stage.name, &mut self.counted),
+            Action::Doctests => reported(doctests(stage.name, &mut self.counted)),
+            Action::PythonTests => {
+                reported(python::run("python3", &workspace_root()).map(|files| {
+                    for (file, tests) in files {
+                        counts::add(&mut self.counted, stage.name, file, tests);
+                    }
+                }))
+            }
+            Action::TestCounts => reported(counts::check(&workspace_root(), &self.counted)),
             Action::Coverage => reported(coverage()),
         }
     }
@@ -569,7 +611,7 @@ pub fn run(phase: Phase) -> i32 {
     let passed = execute(
         phase.label(),
         &stages(phase == Phase::Ci),
-        &mut SystemRunner,
+        &mut SystemRunner::default(),
         &mut std::io::stdout(),
     );
     if passed {
@@ -691,7 +733,8 @@ mod tests {
                 "release-statement-height",
                 "doctests",
                 "python-tests",
-                "coverage"
+                "coverage",
+                "test-counts"
             ]
         );
         assert_eq!(stages(false)[0].action, Action::Census);

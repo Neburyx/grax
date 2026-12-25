@@ -9,6 +9,7 @@ interface Names {
   property_keys?: string[];
 }
 
+const AGAIN = 'Reload this page to read the schema again.';
 const opener = (page: Page) => page.getByRole('button', { name: 'Schema', exact: true });
 const drawer = (page: Page) => page.getByRole('complementary', { name: 'Schema' });
 const refresh = (page: Page) => drawer(page).getByRole('button', { name: 'Refresh' });
@@ -269,6 +270,7 @@ test('reads nothing more once the page is stale', async ({ page, app: _ }) => {
   await refresh(page).click();
   await expect(page.getByRole('button', { name: 'Reload' })).toBeVisible();
   await expect(refresh(page)).toHaveAttribute('aria-disabled', 'true');
+  await expect(drawer(page).locator('.schema-state')).toHaveText(AGAIN);
   // What was read can still be used.
   await expect(named(page, 'Labels')).toHaveText(['Person']);
   const reads = await counted(page);
@@ -278,6 +280,18 @@ test('reads nothing more once the page is stale', async ({ page, app: _ }) => {
   await opener(page).click();
   await opener(page).click();
   await expect(refresh(page)).toHaveAttribute('aria-disabled', 'true');
+});
+
+test('says in the drawer that the page is stale, where the drawer covers the page', async ({
+  page,
+  app: _,
+}) => {
+  await page.setViewportSize({ width: 800, height: 700 });
+  await shown(page, document({ labels: ['Person'] }), document({}, 4));
+  await expect(named(page, 'Labels')).toHaveText(['Person']);
+  await expect(drawer(page).getByText(AGAIN)).toHaveCount(0);
+  await refresh(page).click();
+  await expect(drawer(page).getByText(AGAIN)).toBeInViewport({ ratio: 1 });
 });
 
 test('says nothing while Refresh asks again, and then says it again', async ({ page, app: _ }) => {

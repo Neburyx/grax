@@ -1521,7 +1521,7 @@ const [OURS, THEIRS] = ['"format_version":3', '"format_version":4'];
 const VERSIONS = 'This server and this page speak different wire versions. Reload the page.';
 const panel = (page: Page) => page.getByRole('alert');
 const PANEL =
-  'Reload this page. The server and this page speak different wire versions. Reloading clears the editor, the results and the history of this page.';
+  'Reload this page. The server and this page speak different wire versions. Reloading clears the editor, the parameters, the results and the history of this page.';
 
 test('an answer in another version asks for a reload, and nothing more is sent', async ({
   page,
@@ -1873,7 +1873,9 @@ test('the oldest result is let go past ten, said above the others, the focus han
   // A press while Run refuses would start nothing.
   await expect(run(page)).toHaveAttribute('aria-disabled', 'false');
   await run(page).evaluate((element: HTMLElement) => element.click());
-  await expect(removed).toHaveText('The oldest result was removed. This page keeps 10.');
+  await expect(removed).toHaveText(
+    'The oldest result that is not pinned was removed. This page keeps 10, and the pinned ones.',
+  );
   await expect(oldest).toHaveCount(0);
   await expect(cards(page)).toHaveCount(10);
   await expect(page.getByRole('article', { name: /^Result 2,/ })).toBeFocused();

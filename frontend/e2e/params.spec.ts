@@ -350,6 +350,8 @@ test('a value too large, too deep or an entity is said, and nothing is sent', as
   await parameter(page, 1, 'a', 'string');
   await set(page, 1, long(10_382));
   const refused = async (type: string, value: string | undefined, why: string) => {
+    // Emptied first: a fill over the long value would take minutes.
+    if (value !== undefined) await set(page, 1, '');
     await field(page, 'Type', 1).selectOption(type);
     if (value !== undefined) await field(page, 'Value', 1).fill(value);
     await button(page, 'Run').click();

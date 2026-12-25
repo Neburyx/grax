@@ -111,8 +111,7 @@ test('both files hold the values of the result, and their addresses are given up
   database,
   app: { between },
 }) => {
-  // The addresses are given up only after a while.
-  test.setTimeout(240_000);
+  test.setTimeout(120_000);
   const name = label();
   // A property that is not set reads as `null`.
   const set = VALUES.flatMap(([value], n) => (value === null ? [] : [[`p${n}`, value] as const]));
@@ -125,6 +124,8 @@ test('both files hold the values of the result, and their addresses are given up
   // A column's name that a spreadsheet would read as a formula, which no statement here spells.
   between.alter('"c0"', '"=c0"');
   columns[0] = '=c0';
+  // The addresses are given up only after a while, which the page's clock is moved over.
+  await page.clock.install();
   await watchAddresses(page);
   const returned = VALUES.map((_, n) => `s.p${n} AS c${n}`).join(', ');
   await run(page, `MATCH (s:${name}) SET s.seen = 1 RETURN ${returned}`);
@@ -172,7 +173,15 @@ test('both files hold the values of the result, and their addresses are given up
   await expect(format(page, 'CSV')).toBeChecked();
   await press(page, 'Cancel');
 
-  await expect.poll(async () => (await addresses(page)).freed.length, { timeout: 90_000 }).toBe(2);
+  const first = (await addresses(page)).made;
+  const age = (of: number) =>
+    page.evaluate((at) => performance.now() - at, first[of]?.at ?? Number.NaN);
+  // To 40 s after the first file was asked for: none is given up.
+  await page.clock.fastForward(Math.floor(40_000 - (await age(0))));
+  expect((await addresses(page)).freed).toEqual([]);
+  // And to 50 s after the second: both are.
+  await page.clock.fastForward(Math.ceil(50_000 - (await age(1))));
+  await expect.poll(async () => (await addresses(page)).freed.length).toBe(2);
   const { made, freed } = await addresses(page);
   expect(freed.map(({ address }) => address)).toEqual(made.map(({ address }) => address));
   // Not before the browser has had time to take the file.
@@ -360,6 +369,10 @@ test('a file that cannot be made is said, and the dialog stays to try again', as
   const download = dialog(page).getByRole('button', { name: ROWS });
   await download.click();
   await expect(dialog(page).getByRole('status')).toHaveText('The file could not be made.');
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await readable(page, [['.making', '--text-2']]);
+  }
   await expect(download).toHaveAttribute('aria-disabled', 'false');
   await expect(download).toBeFocused();
   const file = await take(page);

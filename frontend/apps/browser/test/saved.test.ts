@@ -299,7 +299,7 @@ const stops = (button: Press, repeat: boolean) => {
 
 describe('the Save button', () => {
   it('is named for what it saves, and says nothing until pressed', () => {
-    const { markup } = draw(() => Save({ text: () => '' }));
+    const { markup } = draw(() => Save({ text: () => '', edited: { current: undefined } }));
     expect(markup).toContain('<button type="button" aria-label="Save statement">Save</button>');
     expect(markup).toContain('<p class="save-said" role="status"></p>');
   });
@@ -591,6 +591,7 @@ describe('clearing local data', async () => {
     arrange();
     const { markup } = drawn();
     expect(markup).toContain(`<p>${goes} It cannot be undone. The database is not touched.</p>`);
+    expect(markup).toContain('Results, parameters and the editor stay, and the theme');
     expect(markup).toContain('the theme follows the system and Read-only is off.');
     expect(markup).toContain(
       '<p>Other open tabs keep their history and results until they are closed.</p>',

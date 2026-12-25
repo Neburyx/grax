@@ -76,6 +76,10 @@ test('saves under a name, by keyboard, and a held key saves nothing', async ({ p
   await expect(dialog(page)).toBeHidden();
   await expect(saving(page)).toBeFocused();
   await expect(page.getByText('Saved.', { exact: true })).toBeVisible();
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await readable(page, [['.save-said', '--text-2']]);
+  }
   expect(await stored(page)).toBe(listOf(['one', 'RETURN 1']));
 
   // `Esc` leaves it unsaved.
@@ -84,6 +88,28 @@ test('saves under a name, by keyboard, and a held key saves nothing', async ({ p
   await page.keyboard.press('Escape');
   await expect(dialog(page)).toBeHidden();
   expect(await stored(page)).toBe(listOf(['one', 'RETURN 1']));
+});
+
+test('takes back what was said of a save once the list or the text changes', async ({
+  page,
+  app: _,
+}) => {
+  const said = page.locator('.save-said');
+  await saving(page).click();
+  await expect(said).toHaveText('Write a statement first.');
+  await write(page, 'RETURN 1');
+  await expect(said).toHaveText('');
+  await save(page, 'RETURN 1', 'one');
+  await expect(said).toHaveText('Saved.');
+  await write(page, 'RETURN 2');
+  await expect(said).toHaveText('');
+  // The list, by a deletion in the drawer, with the text as it was.
+  await save(page, 'RETURN 2', 'two');
+  await expect(said).toHaveText('Saved.');
+  await opener(page).click();
+  await expect(said).toHaveText('Saved.');
+  await page.getByRole('button', { name: 'Delete one' }).click();
+  await expect(said).toHaveText('');
 });
 
 test('keeps saved statements over a reload, the newest first', async ({ page, app: _ }) => {
@@ -235,6 +261,10 @@ test('says that the store is full, and keeps what it holds', async ({ page, app:
   await expect(dialog(page).getByRole('status')).toHaveText(
     'Not saved: the browser did not take it. Its storage may be full.',
   );
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await readable(page, [['.saved-refused', '--text-2']]);
+  }
   await dialog(page).getByRole('button', { name: 'Cancel' }).click();
   await opener(page).click();
   await expect(entries(page)).toHaveText(['one RETURN 1']);

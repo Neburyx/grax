@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { type SaveResult, save } from '../state/saved.ts';
+import { type RefObject, useEffect, useState } from 'react';
+import { type SaveResult, save, subscribe } from '../state/saved.ts';
 import { Dialog } from './dialog.tsx';
 
 const UNNAMED = 'Untitled';
@@ -26,13 +26,26 @@ export function keep(name: string, statement: string): { done: boolean; said: st
   return { done: result === 'saved' || result === 'already', said: SAID[result] };
 }
 
-/** Saves the statement in the editor, which `text` gives as it then is. */
-export function Save({ text }: { text: () => string }) {
+interface Props {
+  /** The editor's text as it then is. */
+  text: () => string;
+  /** Holds what is to be called at each change of that text. */
+  edited: RefObject<(() => void) | undefined>;
+}
+
+/** Saves the statement in the editor. */
+export function Save({ text, edited }: Props) {
   /** The statement being named, as it was at the press; there is a dialog while there is one. */
   const [statement, setStatement] = useState<string>();
   const [name, setName] = useState(UNNAMED);
-  /** Beside the button, and in the dialog. */
+  /** Beside the button. It holds until the saved list or the editor's text changes. */
   const [said, setSaid] = useState('');
+  // A save tells of its new list before what it says of it is set, which therefore stands.
+  useEffect(() => subscribe(() => setSaid('')), []);
+  useEffect(() => {
+    edited.current = () => setSaid('');
+  }, [edited]);
+  /** In the dialog. */
   const [refused, setRefused] = useState('');
   const close = () => setStatement(undefined);
   const confirm = () => {

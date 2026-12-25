@@ -118,12 +118,15 @@ export function Editor({
     if (editor.current) onRun(editor.current.state.doc.toString());
   };
   const text = () => editor.current?.state.doc.toString() ?? '';
+  const edited = useRef<() => void>(undefined);
   useEffect(() => {
     const element = host.current;
     if (!element) return;
     const root = element.shadowRoot ?? element.attachShadow({ mode: 'open' });
     const length = EditorView.updateListener.of(({ docChanged, state }) => {
-      if (docChanged) onLong(state.doc.length > LIMIT);
+      if (!docChanged) return;
+      onLong(state.doc.length > LIMIT);
+      edited.current?.();
     });
     const send = Prec.high(
       keymap.of([
@@ -223,7 +226,7 @@ export function Editor({
             <p id="limit-said">For the next run only. Up to 300 s.</p>
           </>
         )}
-        <Save text={text} />
+        <Save text={text} edited={edited} />
         <Params />
         <p id="busy" role="status">
           {busy && !stale ? FULL : ''}

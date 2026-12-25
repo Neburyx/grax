@@ -211,7 +211,9 @@ describe('the controller', () => {
       '3',
       '2',
     ]);
-    expect(removed).toBe('The oldest result was removed. This page keeps 10.');
+    expect(removed).toBe(
+      'The oldest result that is not pinned was removed. This page keeps 10, and the pinned ones.',
+    );
   });
 
   it.each([
@@ -407,7 +409,7 @@ describe('the rows of a read', () => {
     fourth.rows(1);
     expect(made.ids()).toEqual([4, 3, 2]);
     expect(made.controller.get().removed).toBe(
-      'The oldest streamed results were removed. This page keeps at most 150 MiB of streamed result data.',
+      'The oldest streamed results that are not pinned were removed. This page keeps at most 150 MiB of streamed result data.',
     );
     // A header counts too.
     made.run(2 * part);
@@ -747,6 +749,21 @@ describe('the parameters of a press', () => {
   });
 });
 
+describe('a press that is taken', () => {
+  it.each([
+    ['that asks first', 'PROFILE a', () => ({})],
+    ['with a parameter at fault', 'a', () => ({ problem: 'Row 1.' })],
+  ])('leaves no earlier refusal standing: %s', (_, statement, read) => {
+    const { controller, sent, refuse } = fake();
+    refuse(new WireError('invalid-member'));
+    press(controller, 'a', () => ({}));
+    expect(controller.get().refused).toMatch(/^Not sent:/);
+    refuse();
+    press(controller, statement, read);
+    expect([controller.get().refused, sent]).toEqual(['', []]);
+  });
+});
+
 describe('a server found to speak another version', () => {
   it('is said, and nothing more is sent or read for sending', () => {
     const { controller, sent } = fake();
@@ -990,7 +1007,9 @@ describe('pinned results', () => {
     await many(1);
     expect(ids()).toEqual([5, 4, 3, 2, 1, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7]);
     expect(pinned()).toEqual([5, 4, 3, 2, 1]);
-    expect(controller.get().removed).toBe('The oldest result was removed. This page keeps 10.');
+    expect(controller.get().removed).toBe(
+      'The oldest result that is not pinned was removed. This page keeps 10, and the pinned ones.',
+    );
   });
 
   it('are not let go for their bytes: the next oldest goes', async () => {
@@ -1030,7 +1049,9 @@ describe('pinned results', () => {
     expect(controller.get().removed).toBe('');
     await many(1);
     expect(ids()).toEqual([12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
-    expect(controller.get().removed).toBe('The oldest results were removed. This page keeps 10.');
+    expect(controller.get().removed).toBe(
+      'The oldest results that are not pinned were removed. This page keeps 10, and the pinned ones.',
+    );
   });
 
   it('that are closed give up their pin and their bytes', async () => {

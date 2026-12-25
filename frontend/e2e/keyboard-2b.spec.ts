@@ -312,10 +312,15 @@ served(
     await button(page, 'History').click();
     const box = await stop.boundingBox();
     if (!box) throw new Error('no Stop button');
-    const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-    const entry = ({ x, y }: typeof at) =>
-      Boolean(document.elementFromPoint(x, y)?.closest('.history button'));
-    expect(await page.evaluate(entry, at)).toBe(true);
+    const x = box.x + box.width / 2;
+    // At a height where an entry lies over it, and not the space between two.
+    const y = await page.evaluate(
+      ({ x, heights }) =>
+        heights.find((y) => document.elementFromPoint(x, y)?.closest('.history button')),
+      { x, heights: [0.5, 0.2, 0.8].map((part) => box.y + box.height * part) },
+    );
+    if (y === undefined) throw new Error('no entry over the Stop button');
+    const at = { x, y };
 
     await page.mouse.dblclick(at.x, at.y);
     await expect(drawers(page)).toHaveCount(0);

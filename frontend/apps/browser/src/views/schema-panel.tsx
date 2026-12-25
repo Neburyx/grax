@@ -151,6 +151,8 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
           </p>
         )}
         {said === 'same' && <p>Nothing new since the last read.</p>}
+        {/* Also here: in a narrow window the drawer lies over what the page says of it. */}
+        {stale && <p>Reload this page to read the schema again.</p>}
       </div>
       {schema.state === 'read' && (
         <>

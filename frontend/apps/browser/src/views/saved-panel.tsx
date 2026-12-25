@@ -1,4 +1,12 @@
-import { useCallback, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import type { EditorHandle } from '../editor.tsx';
 import { bounded, statementParts, unsaid } from '../format/text.ts';
 import { get, MAX_ENTRIES, type Query, remove, subscribe } from '../state/saved.ts';
@@ -47,6 +55,8 @@ export function SavedPanel({ put }: Pick<EditorHandle, 'put' | 'insert'>) {
     };
   }, []);
   const ids = useId();
+  // The whole of every entry is read to make its key: once for a list.
+  const entries = useMemo(() => listed(queries), [queries]);
   // The same button of the entry now at that place, or of the last one.
   useLayoutEffect(() => {
     const from = gone.current;
@@ -70,7 +80,7 @@ export function SavedPanel({ put }: Pick<EditorHandle, 'put' | 'insert'>) {
         <>
           <p>Choose a statement to put it in the editor. It is not run.</p>
           <ul aria-label="Saved statements">
-            {listed(queries).map(({ key, query }, place) => {
+            {entries.map(({ key, query }, place) => {
               const { shown, more } = bounded(query.statement, DRAWN);
               const name = `${ids}name${place}`;
               const act = `${ids}delete${place}`;

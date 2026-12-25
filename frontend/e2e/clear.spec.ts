@@ -11,7 +11,7 @@ const CLEARED = 'Local data cleared.';
 const NOT_CLEARED =
   'History is cleared. The browser did not let the page clear all it has stored: delete the data of this site in the browser’s settings.';
 const NOTHING_SAVED = 'Nothing saved yet. Write a statement and choose Save.';
-const NOTHING_RUN = 'No statements yet. Those you run on this page are listed here.';
+const NOTHING_RUN = 'Nothing listed. Statements you run from now on are listed here.';
 const EMPTY = {
   local: {},
   session: {},
@@ -186,7 +186,7 @@ test('clears what is stored and the history, once it is confirmed', async ({ pag
   await expect(cancel(page)).toBeFocused();
   await expect(dialog(page).locator('p')).toHaveText([
     'This deletes 2 saved statements and this page’s history. It cannot be undone. The database is not touched.',
-    'Everything stored for this address and port goes, the theme and Read-only choices of this tab included. Results and the editor stay, and the theme and Read-only stay as they are until this page is reloaded: then the theme follows the system and Read-only is off.',
+    'Everything stored for this address and port goes, the theme and Read-only choices of this tab included. Results, parameters and the editor stay, and the theme and Read-only stay as they are until this page is reloaded: then the theme follows the system and Read-only is off.',
     'Other open tabs keep their history and results until they are closed.',
   ]);
   await cancel(page).click();

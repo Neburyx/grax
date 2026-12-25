@@ -31,7 +31,7 @@ export function HistoryPanel({ put }: Pick<EditorHandle, 'put' | 'insert'>) {
         {unlisted && <p>A statement larger than 1 MiB was not listed.</p>}
       </div>
       {entries.length === 0 ? (
-        <p>No statements yet. Those you run on this page are listed here.</p>
+        <p>Nothing listed. Statements you run from now on are listed here.</p>
       ) : (
         <>
           <p>Choose a statement to put it in the editor. It is not run.</p>

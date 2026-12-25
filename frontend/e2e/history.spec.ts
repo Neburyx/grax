@@ -3,7 +3,7 @@ import { expect, type Page } from '@playwright/test';
 import { test } from './app-page.ts';
 import { copied, editor, lines, paste, readable } from './editor-page.ts';
 
-const NONE = 'No statements yet. Those you run on this page are listed here.';
+const NONE = 'Nothing listed. Statements you run from now on are listed here.';
 const HINT = 'Choose a statement to put it in the editor. It is not run.';
 const KEPT =
   'Kept until this page is reloaded or closed. Parameter values and results are not kept.';
@@ -51,6 +51,38 @@ test('lists what was run while it was shut, the newest first', async ({ page, ap
   await expect(page.getByRole('button', { name: 'Close History' })).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(listed(page).first()).toBeFocused();
+});
+
+test('is not drawn again for what the page draws besides', async ({ page, app: _ }) => {
+  await run(page, 'RETURN 1');
+  // Each drawing of the list asks its clock for the time of each entry.
+  await page.evaluate(() => {
+    const { prototype } = Intl.DateTimeFormat;
+    const real = Object.getOwnPropertyDescriptor(prototype, 'format')?.get;
+    Object.assign(window, { drawn: 0 });
+    Object.defineProperty(prototype, 'format', {
+      configurable: true,
+      get() {
+        (window as unknown as { drawn: number }).drawn++;
+        return real?.call(this);
+      },
+    });
+  });
+  const drawn = () => page.evaluate(() => (window as unknown as { drawn: number }).drawn);
+  await opener(page).click();
+  await expect(listed(page)).toHaveCount(1);
+  const opened = await drawn();
+  expect(opened).toBeGreaterThan(0);
+  // Read-only is the page's own, as a frame of a run is: it draws the page again.
+  const readOnly = page.getByRole('switch', { name: 'Read-only' });
+  await readOnly.click();
+  await expect(readOnly).toHaveAttribute('aria-checked', 'true');
+  await readOnly.click();
+  await expect(readOnly).toHaveAttribute('aria-checked', 'false');
+  expect(await drawn()).toBe(opened);
+  // What it lists does draw it.
+  await run(page, 'RETURN 2');
+  expect(await drawn()).toBeGreaterThan(opened);
 });
 
 test('follows a run while it is open', async ({ page, app }) => {

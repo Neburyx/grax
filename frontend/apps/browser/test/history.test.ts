@@ -312,7 +312,7 @@ describe('the drawer', () => {
     return { markup, text, presses };
   }
 
-  const NONE = 'No statements yet. Those you run on this page are listed here.';
+  const NONE = 'Nothing listed. Statements you run from now on are listed here.';
   const HINT = 'Choose a statement to put it in the editor. It is not run.';
   const KEPT =
     'Kept until this page is reloaded or closed. Parameter values and results are not kept.';

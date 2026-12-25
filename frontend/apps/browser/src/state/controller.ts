@@ -22,7 +22,7 @@ const NO_PIN =
 const NO_ROOM =
   'Not sent: the pinned results leave no room for this run within 150 MiB of streamed result data. Unpin a result, or wait for a run to end.';
 const TRIMMED =
-  'The oldest streamed results were removed. This page keeps at most 150 MiB of streamed result data.';
+  'The oldest streamed results that are not pinned were removed. This page keeps at most 150 MiB of streamed result data.';
 /** Where the switch "Read-only" is kept, for the tab. */
 const READ_ONLY = 'read-only';
 /** Said while every place is taken. */
@@ -224,6 +224,10 @@ export function createController(
       };
     },
     get: () => shown,
+    /** A press that is taken leaves no earlier refusal standing, whether or not it then sends. */
+    accept() {
+      if (shown.refused) publish({ refused: '' });
+    },
     /**
      * Sends the statement, once, as it is, with its parameters. Not while every place is taken, nor
      * once stale.
@@ -265,8 +269,9 @@ export function createController(
         gone++;
       }
       let { removed } = shown;
-      if (gone === 1) removed = `The oldest result was removed. This page keeps ${KEPT}.`;
-      else if (gone > 1) removed = `The oldest results were removed. This page keeps ${KEPT}.`;
+      const stays = `This page keeps ${KEPT}, and the pinned ones.`;
+      if (gone === 1) removed = `The oldest result that is not pinned was removed. ${stays}`;
+      else if (gone > 1) removed = `The oldest results that are not pinned were removed. ${stays}`;
       // A raised limit is for one run, and this was it.
       const limitMs = DEFAULT_DEADLINE_MS;
       publish({ entries, refused: '', pinRefused: undefined, removed, limitMs });
@@ -352,12 +357,13 @@ export type Controller = ReturnType<typeof createController>;
  * first asked about: then `asked.run` sends.
  */
 export function press(
-  controller: Pick<Controller, 'get' | 'run'>,
+  controller: Pick<Controller, 'get' | 'run' | 'accept'>,
   statement: string,
   read: () => Read,
 ): { problem?: string; asked?: { statement: string; run: () => void } } {
   const { full, stale, readOnly } = controller.get();
   if (full || stale) return {};
+  controller.accept();
   const taken = read();
   if (taken.problem !== undefined) return { problem: taken.problem };
   const run = () => controller.run(statement, taken.params);

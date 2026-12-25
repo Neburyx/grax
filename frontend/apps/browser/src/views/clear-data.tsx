@@ -77,9 +77,9 @@ export function ClearData() {
             <p>{deleted(stored)} It cannot be undone. The database is not touched.</p>
             <p>
               Everything stored for this address and port goes, the theme and Read-only choices of
-              this tab included. Results and the editor stay, and the theme and Read-only stay as
-              they are until this page is reloaded: then the theme follows the system and Read-only
-              is off.
+              this tab included. Results, parameters and the editor stay, and the theme and
+              Read-only stay as they are until this page is reloaded: then the theme follows the
+              system and Read-only is off.
             </p>
             <p>Other open tabs keep their history and results until they are closed.</p>
           </>

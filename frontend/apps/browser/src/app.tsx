@@ -1,8 +1,10 @@
 import {
   type MouseEvent,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -29,15 +31,22 @@ const STARTS = [
   'MATCH (n) RETURN count(*)',
 ];
 
-/** The drawers of the rail, each with its button's picture, as strokes of the text's colour. */
+/**
+ * The drawers of the rail, each with its button's picture, as strokes of the text's colour. A panel
+ * is drawn again for what it reads itself, not at each frame of a run.
+ */
 const PANELS = [
   {
     title: 'Schema',
-    Panel: SchemaPanel,
+    Panel: memo(SchemaPanel),
     icon: 'M6 2h4v4H6zM2 10h4v4H2zM10 10h4v4h-4zM8 6v2M4 10V8h8v2',
   },
-  { title: 'History', Panel: HistoryPanel, icon: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2M8 5v3l2 2' },
-  { title: 'Saved', Panel: SavedPanel, icon: 'M4 2h8v12l-4-3-4 3z' },
+  {
+    title: 'History',
+    Panel: memo(HistoryPanel),
+    icon: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2M8 5v3l2 2',
+  },
+  { title: 'Saved', Panel: memo(SavedPanel), icon: 'M4 2h8v12l-4-3-4 3z' },
 ];
 
 /**
@@ -117,22 +126,25 @@ export function App({ controller }: { controller: Controller }) {
   }, [uncover]);
   /** Whether a press in a drawer has just shut it: further clicks of it would land beneath. */
   const lifted = useRef(false);
-  // Not every browser focuses a clicked button, so a press that writes shuts the drawer itself.
-  const written = () => {
-    if (!matchMedia(NARROW).matches) return;
-    lifted.current = true;
-    setPanel(undefined);
-  };
-  const fromDrawer: EditorHandle = {
-    put(statement) {
-      put(statement);
-      written();
-    },
-    insert(text) {
-      handle.current?.insert(text);
-      written();
-    },
-  };
+  // The same for as long as the page is, so that a panel is not drawn again for it.
+  const fromDrawer = useMemo<EditorHandle>(() => {
+    // Not every browser focuses a clicked button, so a press that writes shuts the drawer itself.
+    const written = () => {
+      if (!matchMedia(NARROW).matches) return;
+      lifted.current = true;
+      setPanel(undefined);
+    };
+    return {
+      put(statement) {
+        put(statement);
+        written();
+      },
+      insert(text) {
+        handle.current?.insert(text);
+        written();
+      },
+    };
+  }, [put]);
   /** Takes the second and later clicks of that press, until the first click of another. */
   const rest = (event: MouseEvent) => {
     if (!lifted.current) return;

@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { encodeQueryHandle, encodeRequest } from '@grax/wire';
 import { expect, type Page } from '@playwright/test';
 import { test } from './app-page.ts';
-import { editor, paste, token } from './editor-page.ts';
+import { editor, paste, readable, token } from './editor-page.ts';
 
 const run = (page: Page) => page.getByRole('button', { name: 'Run', exact: true });
 const cards = (page: Page) => page.getByRole('article');
@@ -211,8 +211,14 @@ test('with a pin, what was removed stays in sight and the new card is not under 
   for (const width of [1440, 800]) {
     await page.setViewportSize({ width, height: 700 });
     await send(page, ++result);
-    await expect(removed).toHaveText('The oldest result was removed. This page keeps 10.');
+    await expect(removed).toHaveText(
+      'The oldest result that is not pinned was removed. This page keeps 10, and the pinned ones.',
+    );
     await expect(removed).toBeInViewport({ ratio: 1 });
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme });
+      await readable(page, [['.removed', '--text-2']]);
+    }
     await expect(card(page, result)).toBeInViewport();
     const notice = await removed.boundingBox();
     const newest = await card(page, result).boundingBox();

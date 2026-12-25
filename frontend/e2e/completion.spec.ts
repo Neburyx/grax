@@ -122,6 +122,8 @@ test('each kind is offered after its character, in the page’s colours', async 
     }
     await write(page, "RETURN 'n:");
     await none(page);
+    await page.keyboard.press('Enter');
+    expect(await lines(page)).toBe("RETURN 'n:\n");
   });
 });
 

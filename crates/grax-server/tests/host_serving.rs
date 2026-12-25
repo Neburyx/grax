@@ -64,6 +64,8 @@ fn the_binary_serves_both_transports_on_a_new_path_and_again_over_it() {
         });
         assert_eq!(steps.count(), 9, "{text}");
         assert_eq!(said(" event=database_close status=released"), 1, "{text}");
+        let last = " event=exit exit=clean result=clean release=released";
+        assert!(text.lines().last().unwrap().ends_with(last), "{text}");
     }
     std::fs::remove_dir_all(&root).unwrap();
     cleanup.checked_cleanup().unwrap();

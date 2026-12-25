@@ -784,8 +784,8 @@ mod tests {
     };
     use crate::panic_hook::tests::{in_child, MARKER};
     use crate::read_executor::TestHook;
-    use crate::writer::WriterHook;
-    use crate::{CompactionError, ExecutionService, QueryMode, ServerConfig};
+    use crate::writer::{Latch, WriterHook};
+    use crate::{BackupError, CompactionError, ExecutionService, QueryMode, ServerConfig};
     use crate::{HostLog, HostLogWriter, LogCloser};
     use crate::{LogOutcome, LogOutcomes};
     use crate::{OperationAtShutdown, OperationKind, OperationOutcome};
@@ -2469,6 +2469,310 @@ mod tests {
 
             assert_eq!(report.operation_at_shutdown(), None);
         });
+    }
+
+    /// A directory for backups, outside any database, removed on drop.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(tag: &str) -> Root {
+            let base = std::env::temp_dir()
+                .canonicalize()
+                .expect("temporary directory");
+            let path = base.join(format!("grax-hosted-root-{tag}-{}", std::process::id()));
+            std::fs::create_dir(&path).expect("create the root");
+            Root(path)
+        }
+
+        /// The names in it.
+        fn names(&self) -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = std::fs::read_dir(&self.0)
+                .expect("read the root")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn rooted(run: &Run, tag: &str) -> Root {
+        let root = Root::new(tag);
+        run.service
+            .adopt_backup_root(root.0.clone())
+            .expect("adopt the root");
+        root
+    }
+
+    /// Opens a writer's latch on drop, so that a failing test ends.
+    struct Opened(Arc<Latch>);
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// A hosted service whose writer stops with the write lane held until the latch is opened.
+    fn held_writer(tag: &str) -> (Run, Opened, Receiver<()>) {
+        let (arrived_tx, arrived) = mpsc::channel();
+        let latch = Arc::new(Latch::new(arrived_tx));
+        let hook = WriterHook {
+            pre_drive_latch: Some(Arc::clone(&latch)),
+            ..WriterHook::default()
+        };
+        let run = Run::start(tag, hook, grax_storage::FaultPlan::new());
+        (run, Opened(latch), arrived)
+    }
+
+    /// Start a backup labelled `a` on a thread and wait until it queues for the write lane.
+    fn queued_backup(run: &Run) -> Receiver<Result<grax::BackupReport, BackupError>> {
+        let service = Arc::clone(&run.service);
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || done.send(runtime().block_on(service.backup("a"))));
+        let watchdog = Instant::now() + BOUND;
+        // Each look gives its handle back, so that none holds the database at a release.
+        while run
+            .service
+            .db_cell()
+            .clone_db()
+            .storage()
+            .write_gate_waiters()
+            .foreground
+            == 0
+        {
+            assert!(Instant::now() < watchdog, "the backup did not queue");
+            std::thread::yield_now();
+        }
+        result
+    }
+
+    /// The nodes and the last commit of a backup, opened as a store.
+    fn opened(path: &std::path::Path) -> (u64, u64) {
+        let store = grax_storage::Database::open(path).expect("open the backup");
+        (
+            store.node_count().expect("count"),
+            store.commit_seq().expect("sequence"),
+        )
+    }
+
+    #[test]
+    fn a_backup_holds_the_writes_before_its_cut_and_none_after() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-cut");
+            let root = rooted(&run, "cut");
+            let first = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+            let second = run.write();
+            latch.0.open();
+
+            let report = backed.recv_timeout(BOUND).expect("a result").expect("ok");
+            runtime().block_on(first).expect("the first write");
+            runtime().block_on(second).expect("the second write");
+            assert_eq!(opened(&root.0.join("a")), (1, report.commit_seq));
+            runtime()
+                .block_on(run.service.backup("b"))
+                .expect("a later backup");
+            assert_eq!(opened(&root.0.join("b")).0, 2);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_backup_and_a_compaction_refuse_each_other() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-slot");
+            let _root = rooted(&run, "slot");
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+
+            let compaction = runtime().block_on(run.service.compact());
+            assert!(
+                matches!(compaction, Err(CompactionError::AlreadyRunning)),
+                "{compaction:?}"
+            );
+            let second = runtime().block_on(run.service.backup("b"));
+            assert!(
+                matches!(second, Err(BackupError::AlreadyRunning)),
+                "{second:?}"
+            );
+            latch.0.open();
+            backed.recv_timeout(BOUND).expect("a result").expect("ok");
+            runtime().block_on(write).expect("the write");
+
+            let (pause, running) = held_compaction(&run);
+            let during = runtime().block_on(run.service.backup("c"));
+            assert!(
+                matches!(during, Err(BackupError::AlreadyRunning)),
+                "{during:?}"
+            );
+            pause.release();
+            runtime().block_on(running).expect("the compaction");
+        });
+    }
+
+    #[test]
+    fn shutdown_cancels_a_backup_and_says_so() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-shutdown");
+            let root = rooted(&run, "shutdown");
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+
+            let shutdown = shut_down(&run.service);
+            // The writer still holds the lane: only the cancellation ends the wait for it.
+            let result = backed.recv_timeout(BOUND).expect("a result");
+            assert!(matches!(result, Err(BackupError::Cancelled)), "{result:?}");
+            latch.0.open();
+            drop(runtime().block_on(write));
+
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+            assert_eq!(report.step_outcomes(), steps_except(&[]));
+            assert_eq!(report.release_status(), Some(RELEASED));
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(
+                (operation.kind, operation.outcome),
+                (OperationKind::Backup, OperationOutcome::Stopped)
+            );
+            assert_eq!(root.names(), Vec::<std::ffi::OsString>::new());
+            let after = runtime().block_on(run.service.backup("a"));
+            assert!(matches!(after, Err(BackupError::ShuttingDown)), "{after:?}");
+        });
+    }
+
+    #[test]
+    fn a_backup_leaves_whatever_is_at_its_destination() {
+        bounded(|| {
+            let run = Run::new("backup-exists");
+            let root = rooted(&run, "exists");
+            let outside = Root::new("exists-outside");
+            std::fs::create_dir(root.0.join("directory")).expect("directory");
+            std::fs::write(root.0.join("directory/kept"), "kept").expect("write");
+            std::fs::write(root.0.join("file"), "kept").expect("write");
+            let links = [
+                ("outward", outside.0.clone()),
+                ("database", run.path.clone()),
+                ("dangling", outside.0.join("missing")),
+            ];
+            for (label, target) in &links {
+                std::os::unix::fs::symlink(target, root.0.join(label)).expect("symlink");
+            }
+            let before = root.names();
+
+            for label in ["directory", "file", "outward", "database", "dangling"] {
+                let refused = runtime().block_on(run.service.backup(label));
+                assert!(
+                    matches!(refused, Err(BackupError::DestinationExists)),
+                    "{label}: {refused:?}"
+                );
+            }
+
+            assert_eq!(root.names(), before);
+            for path in ["directory/kept", "file"] {
+                let kept = std::fs::read_to_string(root.0.join(path)).expect("read");
+                assert_eq!(kept, "kept", "{path}");
+            }
+            for (label, target) in &links {
+                assert_eq!(
+                    &std::fs::read_link(root.0.join(label)).expect("link"),
+                    target
+                );
+            }
+            assert_eq!(outside.names(), Vec::<std::ffi::OsString>::new());
+            run.commit(&runtime());
+        });
+    }
+
+    #[test]
+    fn a_backup_needs_a_hosted_service_a_root_and_a_valid_label() {
+        bounded(|| {
+            let run = Run::new("backup-refused");
+            let none = runtime().block_on(run.service.backup("a"));
+            assert!(matches!(none, Err(BackupError::NoBackupRoot)), "{none:?}");
+
+            let root = rooted(&run, "refused");
+            for label in ["", ".", "..", "a/b", "../a"] {
+                let refused = runtime().block_on(run.service.backup(label));
+                assert!(
+                    matches!(refused, Err(BackupError::InvalidLabel)),
+                    "{label:?}: {refused:?}"
+                );
+            }
+            assert_eq!(root.names(), Vec::<std::ffi::OsString>::new());
+
+            let cleanup = temporary("unhosted-backup");
+            let db = Database::create(cleanup.path().expect("reserved path")).expect("create");
+            let service = ExecutionService::start(db, ServerConfig::default()).expect("start");
+            let unhosted = runtime().block_on(service.backup("a"));
+            assert!(
+                matches!(unhosted, Err(BackupError::NotHosted)),
+                "{unhosted:?}"
+            );
+            drop(service);
+            drop(Scratch(cleanup));
+        });
+    }
+
+    #[test]
+    fn a_failed_backup_keeps_paths_out_of_its_message() {
+        bounded(|| {
+            let run = Run::new("backup-failed");
+            let root = rooted(&run, "failed");
+            std::fs::remove_dir(&root.0).expect("remove the root");
+
+            let failed = runtime().block_on(run.service.backup("a"));
+
+            let Err(error @ BackupError::Failed(_)) = failed else {
+                panic!("{failed:?}");
+            };
+            let under = std::error::Error::source(&error).expect("a source");
+            let path = root.0.display().to_string();
+            assert!(under.to_string().contains(&path), "{under}");
+            assert_eq!(error.to_string(), "the backup failed");
+        });
+    }
+
+    #[test]
+    fn a_panicking_backup_is_contained() {
+        let test = "hosted::tests::a_panicking_backup_is_contained";
+        let Some(lines) = in_child(test, || {
+            bounded(|| {
+                tracing::subscriber::set_global_default(OperationEvents)
+                    .expect("the only subscriber");
+                let run = Run::new("backup-panic");
+                let _root = rooted(&run, "panic");
+                *run.service.operator().before_run.lock().unwrap() =
+                    Some(Box::new(|| panic!("{MARKER}")));
+
+                let result = runtime().block_on(run.service.backup("a"));
+
+                assert!(matches!(result, Err(BackupError::Panicked)), "{result:?}");
+                let events = OPERATION_EVENTS.lock().unwrap().clone();
+                assert!(
+                    events.len() == 1 && events[0].contains("operation=\"backup\""),
+                    "{events:?}"
+                );
+                run.commit(&runtime());
+                runtime()
+                    .block_on(run.service.backup("a"))
+                    .expect("the next backup");
+                assert_shut_down(shut_down(&run.service), &[]);
+                run.assert_released();
+            });
+        }) else {
+            return;
+        };
+        // The hook says nothing: no thread of the server is said to have panicked.
+        assert_eq!(lines, Vec::<String>::new());
     }
 
     #[test]

@@ -1,0 +1,11 @@
+{
+  "name": "@grax/language",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.4"
+  }
+}

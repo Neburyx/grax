@@ -70,6 +70,7 @@ impl TestClient {
         };
         let body = to_json(&wire).expect("encode test-client write request");
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(header::CONTENT_TYPE, "application/json")

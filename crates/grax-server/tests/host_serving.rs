@@ -25,7 +25,7 @@ fn ask(text: &str) {
     let bound = Duration::from_secs(20);
     let mut stream = TcpStream::connect_timeout(&address(text, "http"), bound).unwrap();
     stream.set_read_timeout(Some(bound)).unwrap();
-    let request = "GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+    let request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     stream.write_all(request.as_bytes()).unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();

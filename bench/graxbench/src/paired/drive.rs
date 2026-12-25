@@ -19,7 +19,7 @@ use super::{
     disk, engine_log, engine_records,
     gate::{Mode, Run},
     identity::Host,
-    latency::Histogram,
+    latency::{self, Histogram},
     lookup::{check_sample, expected_answers, read_sample, Answers, Observation, Since},
     mapping, memory,
     observe::{open_observed, Sources},
@@ -69,7 +69,7 @@ impl Input {
 
     /// The commits of the store that are not the stream's. The prefix's store interns no name, as
     /// its replay expects the dictionaries empty.
-    fn own_commits(&self) -> u64 {
+    pub(super) fn own_commits(&self) -> u64 {
         if self.is_prefix() {
             0
         } else {
@@ -288,8 +288,10 @@ fn commit(
     stream: &Stream,
     ids: Range<u64>,
     write_path: WritePath,
-    mut timed: Option<(&mut dyn FnMut() -> Duration, &mut Histogram)>,
+    timed: Option<(&mut dyn FnMut() -> Duration, &mut Histogram)>,
 ) -> Outcome<Committed> {
+    #[cfg(test)]
+    let _held = tests::squeeze(database)?;
     let edges = ids
         .filter_map(|id| stream.edge(id))
         .map(|edge| {
@@ -302,31 +304,35 @@ fn commit(
         })
         .collect::<Outcome<Vec<_>>>()?;
     let count = edges.len() as u64;
-    let start = timed.as_mut().map(|(clock, _)| clock());
-    let write = database.begin_write()?;
-    let mut first = None;
-    match write_path {
-        WritePath::Ordinary => {
-            for (src, dst, relation, props) in edges {
-                let id = write.create_edge(src, dst, relation, props)?;
-                first.get_or_insert(id.0);
+    let (clock, histogram) = match timed {
+        Some((clock, histogram)) => (Some(clock), Some(histogram)),
+        None => (None, None),
+    };
+    let ((first, sequence), span) = latency::timed(clock, || -> Outcome<_> {
+        let write = database.begin_write()?;
+        let mut first = None;
+        match write_path {
+            WritePath::Ordinary => {
+                for (src, dst, relation, props) in edges {
+                    let id = write.create_edge(src, dst, relation, props)?;
+                    first.get_or_insert(id.0);
+                }
             }
+            WritePath::Ingest => write.ingest(|batch| {
+                for (src, dst, relation, props) in edges {
+                    let id = batch.create_edge(src, dst, relation, props)?;
+                    first.get_or_insert(id.0);
+                }
+                Ok(())
+            })?,
         }
-        WritePath::Ingest => write.ingest(|batch| {
-            for (src, dst, relation, props) in edges {
-                let id = batch.create_edge(src, dst, relation, props)?;
-                first.get_or_insert(id.0);
-            }
-            Ok(())
-        })?,
-    }
-    let first = first.ok_or("a commit with no edge")?;
-    let sequence = write.commit()?;
-    let mut span = None;
-    if let (Some((clock, histogram)), Some(start)) = (timed, start) {
-        let end = clock();
+        let first = first.ok_or("a commit with no edge")?;
+        let sequence = write.commit()?;
+        latency::note("committed");
+        Ok((first, sequence))
+    })?;
+    if let (Some(histogram), Some((start, end))) = (histogram, span) {
         histogram.record(since(start, end)?)?;
-        span = Some((start, end));
     }
     Ok(Committed {
         sequence,
@@ -2402,5 +2408,106 @@ pub(in crate::paired) mod tests {
             // And a node more than the stream has is no part of it.
             assert!(observe_state(&database, 0).is_err());
         }
+    }
+
+    thread_local! {
+        static ROOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Leaves a commit no more of the governed memory than `ROOM` says, while what is returned is
+    /// held.
+    pub(super) fn squeeze(database: &Database) -> Outcome<Option<grax_core::Reservation>> {
+        let Some(room) = ROOM.get() else {
+            return Ok(None);
+        };
+        let governor = database.governor();
+        let held = governor.cap() - governor.in_use() - room;
+        Ok(Some(
+            governor.try_reserve(grax_core::MemoryOwner::Query, held)?,
+        ))
+    }
+
+    #[test]
+    fn a_commit_and_each_lookup_lie_inside_their_timed_spans() {
+        let scratch = Scratch::new("spans");
+        let mut cell = cell(false);
+        cell.phases = vec![
+            apply(WritePath::Ordinary, 12, 23),
+            lookup(Observation::PostBurst, 2),
+        ];
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        latency::noted();
+        measure(&path, &cell, &expected, &mut || Duration::ZERO).unwrap();
+        let commit = ["clock", "committed", "clock"];
+        let looked_up = ["clock", "looked up", "clock"];
+        // The one commit, then each of the sample's twelve lookups on its own.
+        let all = [vec![commit], vec![looked_up; 12]].concat().concat();
+        assert_eq!(latency::noted(), all);
+    }
+
+    /// Both write paths leave the same rows. What tells them apart is the engine's own charge: a
+    /// bulk ingest alone holds 64 more governed bytes for each counter it keeps until its end.
+    #[test]
+    fn each_cell_writes_by_the_path_it_names() {
+        // Whether a cell's run fits in `room`, and what it noted on the way.
+        let run = |phases: &[Phase], room| {
+            let scratch = Scratch::new("path");
+            let mut cell = cell(false);
+            cell.phases = phases.to_vec();
+            let expected = expected(&cell);
+            let path = loaded(&scratch, &cell);
+            latency::noted();
+            ROOM.set(Some(room));
+            let run = check(&path, &cell, &expected);
+            ROOM.set(None);
+            let fitted = match run {
+                Ok(_) => true,
+                Err(refused) => {
+                    let refused = refused.to_string();
+                    assert!(refused.contains("memory"), "{refused}");
+                    false
+                }
+            };
+            (fitted, latency::noted())
+        };
+        let fits = |write_path, room| run(&[apply(write_path, 12, 23)], room).0;
+        // The least room, which is none where a write's bytes are counted and not reserved.
+        let least = |fits: &dyn Fn(usize) -> bool| {
+            let (mut short, mut enough) = (0, 1 << 20);
+            while enough - short > 1 {
+                let room = (short + enough) / 2;
+                match fits(room) {
+                    true => enough = room,
+                    false => short = room,
+                }
+            }
+            if fits(short) {
+                short
+            } else {
+                enough
+            }
+        };
+        // The counters of the twelve edges: by node, direction and type, and by type.
+        let stream = cell(false).input.stream().unwrap();
+        let mut counters = BTreeSet::new();
+        for id in 11..23 {
+            let edge = stream.edge(id).unwrap();
+            counters.insert((Some(edge.src), 0, edge.relation));
+            counters.insert((Some(edge.dst), 1, edge.relation));
+            counters.insert((None, 0, edge.relation));
+        }
+        let more = 64 * counters.len();
+        let enough = least(&|room| fits(WritePath::Ordinary, room));
+        assert!(!fits(WritePath::Ingest, enough));
+        assert!(!fits(WritePath::Ingest, enough + more - 1));
+        assert!(fits(WritePath::Ingest, enough + more));
+        // Each phase goes by its own path, not by the one before it: in room for both phases by
+        // the ordinary path, an ingest after an ordinary phase is refused, and only the ingest.
+        let ordinary = apply(WritePath::Ordinary, 12, 23);
+        let both = [ordinary, apply(WritePath::Ordinary, 12, 35)];
+        let room = least(&|room| run(&both, room).0);
+        let mixed = [ordinary, apply(WritePath::Ingest, 12, 35)];
+        assert_eq!(run(&mixed, room), (false, vec!["committed"]));
     }
 }

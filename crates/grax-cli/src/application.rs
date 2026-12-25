@@ -2837,7 +2837,7 @@ fn finalize_idle_statement(
     // Bound before clearing so that every outcome -- including the panic branch below -- clears
     // exactly once, and so the clear precedes the fallible stdout write below: a write failure
     // that ends the shell cannot leave a stale registration.
-    // (The rendering itself already happened inside the worker, before `join` returned.)
+    // (The worker resolved the cells before `join` returned; a table is formatted during the write.)
     let joined = slot.take_and_join().unwrap();
     control.clear(generation);
     match joined {

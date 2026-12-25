@@ -97,6 +97,12 @@ impl Frame {
         self.slots[slot] = cell;
     }
 
+    /// Empties every slot, keeping the trail and the scope base: an operator that charged the row
+    /// in the frame does this before it releases the charge at its end.
+    pub(crate) fn clear_slots(&mut self) {
+        self.slots.fill(EvalCell::Empty);
+    }
+
     pub(crate) fn snapshot(&self) -> FrameSnapshot {
         FrameSnapshot {
             slots: self.slots.clone(),

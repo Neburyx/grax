@@ -37,8 +37,10 @@ struct Entry {
 /// past `MAX_RESULT_NESTING_DEPTH` fails the drain. Each emitted row is its input row's frame as
 /// buffered (slots, trail and scope base).
 ///
-/// Each row is charged to `MemoryOwner::Query` before it is buffered and released as it is
-/// emitted; the sort's scratch space is charged, as an upper bound, while the sort runs. The drain
+/// Each row is charged to `MemoryOwner::Query` before it is buffered and released at the pull
+/// after the one that emits it; the pull that finds no more rows clears the frame's slots before
+/// releasing the last. The sort's scratch space is charged, as an upper bound, while the sort
+/// runs. The drain
 /// checks cancel and deadline before every input pull, the first included. Any error releases the
 /// input and the buffer, and every later `next` returns `Ok(false)`.
 pub struct Sort<'t, P> {
@@ -48,6 +50,8 @@ pub struct Sort<'t, P> {
     db: DatabaseId,
     pending: VecDeque<Entry>,
     reservation: Option<Reservation>,
+    /// The bytes still charged for the row in the frame.
+    emitted: usize,
 }
 
 impl<'t, P> Sort<'t, P> {
@@ -64,6 +68,7 @@ impl<'t, P> Sort<'t, P> {
             db,
             pending: VecDeque::new(),
             reservation: None,
+            emitted: 0,
         }
     }
 }
@@ -107,13 +112,13 @@ impl<P: ProfileSink> Sort<'_, P> {
     fn advance(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         self.drain(frame, ctx)?;
         let Some(entry) = self.pending.pop_front() else {
-            self.reservation = None;
             return Ok(false);
         };
-        frame.restore(entry.snapshot);
         if let Some(reservation) = self.reservation.as_mut() {
-            reservation.shrink(entry.bytes);
+            reservation.shrink(self.emitted);
         }
+        frame.restore(entry.snapshot);
+        self.emitted = entry.bytes;
         ctx.profile().record_row(self.id);
         Ok(true)
     }
@@ -164,6 +169,9 @@ fn compare(columns: &[SortColumn<'_>], a: &Entry, b: &Entry) -> Ordering {
 impl<P: ProfileSink> Operator<P> for Sort<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         let result = self.advance(frame, ctx);
+        if matches!(result, Ok(false)) && self.reservation.is_some() {
+            frame.clear_slots();
+        }
         if !matches!(result, Ok(true)) {
             self.finish();
         }
@@ -564,11 +572,11 @@ mod tests {
         let gov = MemoryGovernor::new(1 << 20);
         let profile = CollectProfile::new(2);
         let ctx = ExecCtx::new(&profile, &gov, Caps::default());
-        let (rows, [r0, _, r2]) = charged_rows();
+        let (rows, [r0, r1, r2]) = charged_rows();
         let (mut op, _, _) = sort_of(rows, true, vec![by(0, false), by(1, false)]);
         let mut frame = Frame::new(2, 8);
-        // Emitted "a" (r1), "bb" (r2), "ccc" (r0); each row's bytes are released as it leaves.
-        for left in [r2 + r0, r0, 0] {
+        // Emitted "a" (r1), "bb" (r2), "ccc" (r0); each row's bytes are released at the next pull.
+        for left in [r0 + r1 + r2, r2 + r0, r0] {
             assert!(op.next(&mut frame, &ctx).expect("row"));
             assert_eq!(gov.in_use_by(MemoryOwner::Query), left);
         }
@@ -587,10 +595,10 @@ mod tests {
         let int_row = size_of::<Entry>() + size_of::<EvalCell>() + size_of::<ResultCell>();
         let ints: Vec<_> = (0..97).map(|x| vec![int(x)]).collect();
         let cases = [
-            (three, true, r0 + r1 + r2, 48, r2 + r0),
-            (ints, false, 97 * int_row, 97, 96 * int_row),
+            (three, true, r0 + r1 + r2, 48),
+            (ints, false, 97 * int_row, 97),
         ];
-        for (rows, trails, held, entries, after_first) in cases {
+        for (rows, trails, held, entries) in cases {
             let scratch = entries * size_of::<Entry>();
             let peak = held + scratch;
             let (n, width) = (rows.len(), rows[0].len());
@@ -604,7 +612,7 @@ mod tests {
                 match op.next(&mut frame, &ctx) {
                     Ok(true) if cap == peak => {
                         let held_after = gov.in_use_by(MemoryOwner::Query);
-                        assert_eq!(held_after, after_first, "scratch released");
+                        assert_eq!(held_after, held, "scratch released");
                     }
                     Err(TraverseError::Resource(limit)) if cap < peak => {
                         assert_eq!(limit.owner, MemoryOwner::Query);
@@ -669,9 +677,10 @@ mod tests {
             while op.next(&mut frame, &ctx).expect("row") {
                 if out.is_empty() {
                     assert_eq!(*seen.charged.borrow(), expected, "sampled at each pull");
+                } else {
+                    held -= row(TEXTS[order[out.len() - 1]]);
                 }
-                held -= row(TEXTS[order[out.len()]]);
-                assert_eq!(gov.in_use(), held, "released as it leaves");
+                assert_eq!(gov.in_use(), held, "released at the next pull");
                 out.push(format!("{:?}", frame.get(0)));
             }
             assert_eq!(out, picked(&TEXTS.map(s), &order));
@@ -873,5 +882,33 @@ mod tests {
             drop(op);
             assert_eq!(released(), (0, BASE));
         });
+    }
+
+    #[test]
+    fn an_emitted_row_stays_charged_until_the_next_pull() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let held = || gov.in_use_by(MemoryOwner::Query);
+        let big = |n| EvalCell::List(vec![int(1); n]);
+        let (mut op, _, _) = sort_of(vec![vec![big(1000)], vec![big(500)]], false, Vec::new());
+        let mut frame = Frame::new(1, 0);
+
+        assert!(op.next(&mut frame, &ctx).expect("first"));
+        let first = frame.measured_bytes().expect("measure") + size_of::<Entry>();
+        let both = held();
+        assert!(op.next(&mut frame, &ctx).expect("second"));
+        let second = frame.measured_bytes().expect("measure") + size_of::<Entry>();
+        assert_eq!(both, first + second, "the emitted row is still charged");
+        assert_eq!(held(), second, "the first row left at this pull");
+
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0);
+        assert!(matches!(frame.get(0), EvalCell::Empty));
+        frame.set_slot(0, node(7));
+        for _ in 0..2 {
+            assert!(!op.next(&mut frame, &ctx).expect("past the end"));
+            assert!(matches!(frame.get(0), EvalCell::NodeRef(NodeId(7))));
+        }
     }
 }

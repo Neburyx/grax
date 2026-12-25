@@ -927,7 +927,7 @@ fn the_chunk_is_charged_to_the_eager_frontier() {
     for emitted in 1..=10 {
         assert!(op.next(&mut frame, &ctx).expect("a row"));
         let held = (gov.in_use_by(Query), gov.in_use_by(EagerFrontier));
-        assert_eq!(held, (0, per * (10 - emitted)), "released as emitted");
+        assert_eq!(held, (0, per * (11 - emitted)), "released at the next pull");
     }
     let charged: Vec<_> = (0..10).map(|k| (0, per * k)).collect();
     assert_eq!(
@@ -945,7 +945,7 @@ fn the_chunk_is_charged_to_the_eager_frontier() {
     for _ in 0..3 {
         assert!(op.next(&mut frame, &ctx).expect("a row"));
     }
-    assert_eq!(gov.in_use_by(EagerFrontier), per * 7);
+    assert_eq!(gov.in_use_by(EagerFrontier), per * 8);
     drop(op);
     assert_eq!(gov.in_use(), 0, "dropped mid-chunk");
     write.rollback();

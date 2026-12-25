@@ -20,6 +20,8 @@ enum State {
     NotRun,
     /// The first pull's result, not yet handed to the plan: its row, or the end.
     Held(Option<(FrameSnapshot, Reservation)>),
+    /// The held row is in the frame, charged until the next pull.
+    Replayed(Reservation),
     Passing,
 }
 
@@ -72,11 +74,19 @@ impl<P: ProfileSink> Operator<P> for WriteClause<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         let mut clause = self.0.borrow_mut();
         match std::mem::replace(&mut clause.state, State::Passing) {
-            State::Held(Some((snapshot, _reservation))) => {
+            State::Held(Some((snapshot, reservation))) => {
                 frame.restore(snapshot);
+                clause.state = State::Replayed(reservation);
                 Ok(true)
             }
             State::Held(None) => Ok(false),
+            State::Replayed(_reservation) => {
+                let more = clause.op.next(frame, ctx)?;
+                if !more {
+                    frame.clear_slots();
+                }
+                Ok(more)
+            }
             State::NotRun | State::Passing => clause.op.next(frame, ctx),
         }
     }
@@ -117,15 +127,16 @@ impl<P: ProfileSink> Operator<P> for AfterWrites<'_, P> {
 mod tests {
     use std::rc::Rc;
 
-    use grax_core::{CancellationToken, MemoryGovernor, MemoryOwner, NodeId};
+    use grax_core::{CancellationToken, MemoryGovernor, MemoryOwner, NodeId, Value};
 
     use super::{AfterWrites, WriteClause};
+    use crate::cell::EvalCell;
     use crate::eager::Eager;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator, SingleRow};
     use crate::frame::Frame;
     use crate::pipe::Limit;
-    use crate::profile::NoProfile;
+    use crate::profile::{NoProfile, ProfileSink};
     use crate::test_ops::Rows;
 
     const ID: OpId = OpId(0);
@@ -194,5 +205,46 @@ mod tests {
             Err(TraverseError::Cancelled)
         ));
         assert!(!root.next(&mut frame, &ctx).expect("fused"));
+    }
+
+    /// One row holding a long list, then the end. It charges nothing itself.
+    struct OneList(bool);
+
+    impl<P: ProfileSink> Operator<P> for OneList {
+        fn next(
+            &mut self,
+            frame: &mut Frame,
+            _ctx: &ExecCtx<'_, P>,
+        ) -> Result<bool, TraverseError> {
+            let first = std::mem::replace(&mut self.0, false);
+            if first {
+                let items = vec![EvalCell::Value(Value::Int(1)); 1000];
+                frame.set_slot(0, EvalCell::List(items));
+            }
+            Ok(first)
+        }
+    }
+
+    #[test]
+    fn the_replayed_row_stays_charged() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+        let mut write = WriteClause::new(Box::new(OneList(true)));
+        let mut frame = Frame::new(1, 0);
+        write.0.borrow_mut().run(&mut frame, &ctx).expect("run");
+        assert!(write.next(&mut frame, &ctx).expect("row"));
+        assert_eq!(
+            gov.in_use_by(MemoryOwner::EagerFrontier),
+            frame.measured_bytes().expect("measure")
+        );
+
+        assert!(!write.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0);
+        assert!(matches!(frame.get(0), EvalCell::Empty));
+        frame.set_slot(0, EvalCell::NodeRef(NodeId(7)));
+        for _ in 0..2 {
+            assert!(!write.next(&mut frame, &ctx).expect("past the end"));
+            assert!(matches!(frame.get(0), EvalCell::NodeRef(NodeId(7))));
+        }
     }
 }

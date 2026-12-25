@@ -1984,3 +1984,26 @@ fn skip_and_limit_take_parameters_and_constant_expressions() {
         assert_eq!(rows(src), vec![40]);
     });
 }
+
+/// `LIMIT` under an aggregate ends without pulling its input again.
+#[test]
+fn a_limit_under_an_aggregate_counts_the_one_collected_row() {
+    let target = TemporaryDatabaseTarget::reserve("limit-under-aggregate").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let s = schema(db);
+    for name in ["a", "b"] {
+        let name = (s.name, Value::Str(name.to_owned()));
+        db.create_node(vec![s.person], props(&[name]))
+            .expect("node");
+    }
+    for src in [
+        "MATCH (n) WITH collect(n.name) AS xs LIMIT 1 RETURN count(*)",
+        "MATCH (n) WITH collect(n.name) AS xs ORDER BY xs LIMIT 1 RETURN count(*)",
+    ] {
+        let rs = run_with(db, src, &HashMap::new(), Caps::default()).expect(src);
+        assert_eq!(format!("{:?}", rs.rows), "[[Value(Int(1))]]", "{src}");
+    }
+}

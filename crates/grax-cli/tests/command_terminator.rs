@@ -30,6 +30,8 @@ fn a_command_statement_runs_without_its_semicolon() {
         "CREATE (:Mark)\n",
         ":explain MATCH (m:Mark) RETURN m",
         ":profile MATCH (m:Mark) RETURN m",
+        "  :explain MATCH (m:Mark) RETURN m",
+        " \t:profile MATCH (m:Mark) RETURN m",
     ] {
         let (code, _, stderr) = run(command);
         assert_eq!(code, Some(0), "{command:?}: {stderr}");

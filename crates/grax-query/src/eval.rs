@@ -628,7 +628,7 @@ fn or3(a: Trilean, b: Trilean) -> Trilean {
 // Comparison over cells (identity for entities, `grax_core::cmp` for values).
 // --------------------------------------------------------------------------------------------
 
-fn pred_eq_cell(a: &EvalCell, b: &EvalCell) -> Trilean {
+pub(crate) fn pred_eq_cell(a: &EvalCell, b: &EvalCell) -> Trilean {
     use EvalCell::*;
     match (a, b) {
         (Value(x), Value(y)) => cmp::pred_eq(x, y), // covers NULL→Unknown, NaN→False, 1==1.0, lists/maps

@@ -54,7 +54,7 @@ use crate::bind::{
     BoundRemoveClause, BoundRemoveItem, BoundSetClause, BoundSetItem, BoundValueAnchorSource,
     NodeBinding, Slot,
 };
-use crate::eval::{eval, eval_predicate, property_of, EvalCtx};
+use crate::eval::{eval, eval_predicate, pred_eq_cell, property_of, EvalCtx};
 use crate::explain::render_plan_with_caps;
 use crate::logical::AggregateItem;
 use crate::optimize::{SeekAtom, SeekSource, ValueSource};
@@ -3205,22 +3205,23 @@ where
                     } => VarTarget::Set(self.build_set(group, *key, *selected, seek)?),
                 };
                 let id = self.fresh_id_for(group);
-                let op: BoxedOp<'t, P> = self.maybe_timed(
+                let mut walk = VarLengthExpand::new(
                     id,
-                    Box::new(VarLengthExpand::new(
-                        id,
-                        child,
-                        self.topology,
-                        from.0,
-                        to.0,
-                        path_slot,
-                        *direction,
-                        rel_ty(rel_type),
-                        vmin,
-                        vmax,
-                        var_target,
-                    )),
+                    child,
+                    self.topology,
+                    from.0,
+                    to.0,
+                    path_slot,
+                    *direction,
+                    rel_ty(rel_type),
+                    vmin,
+                    vmax,
+                    var_target,
                 );
+                if max.is_none() {
+                    walk = walk.unbounded();
+                }
+                let op: BoxedOp<'t, P> = self.maybe_timed(id, Box::new(walk));
                 let checks = self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
                 let op = self.wrap_checks(group, op, checks);
                 let Some(edge_slot) = edge else {
@@ -4563,7 +4564,8 @@ fn is_projection_tail(plan: &PhysicalPlan) -> bool {
 }
 
 /// `actual = eval(value)` under predicate equality — the residual test for an inline pattern
-/// property. A non-scalar value (an entity/container) is a definite mismatch.
+/// property. A scalar or list value is compared as in `WHERE`; only an entity, path or map is a
+/// definite mismatch.
 fn prop_matches<R: QueryReadProduct>(
     actual: &Value,
     value: &Expr,
@@ -4572,6 +4574,10 @@ fn prop_matches<R: QueryReadProduct>(
 ) -> Result<bool, TraverseError> {
     match eval(value, frame, ectx)? {
         grax_traverse::EvalCell::Value(v) => Ok(cmp::pred_eq(actual, &v) == Trilean::True),
+        list @ grax_traverse::EvalCell::List(_) => {
+            let actual = grax_traverse::EvalCell::Value(actual.clone());
+            Ok(pred_eq_cell(&actual, &list) == Trilean::True)
+        }
         _ => Ok(false),
     }
 }

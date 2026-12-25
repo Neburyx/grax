@@ -252,7 +252,11 @@ path         := node_pattern ( rel_pattern node_pattern )*
   an optional property map, always inside brackets. [oC, subset Grax decision (§9.4)]
 - Direction comes from the arrowheads: `-[..]->` outgoing, `<-[..]-` incoming, `-[..]-` either (no
   arrowhead). [oC] Both heads (`<-[..]->`) are rejected in Grax v1. [Grax decision (§9.3)]
-- Variable length: `*` (unbounded), `*N` (exactly N: minimum and maximum both N), `*N..M`, `*N..`, `*..M`.
+- One variable-length relationship covers at most 64 relationships. A written maximum or minimum above 64 is
+  refused with a resource limit error. With no written maximum, the match fails with the same error if the
+  search reaches 64 relationships and an unused relationship continues from there, even if no longer path
+  would match the rest of the pattern. [Grax decision]
+- Variable length: `*` (no written bounds), `*N` (exactly N: minimum and maximum both N), `*N..M`, `*N..`, `*..M`.
   The bounds written are recorded as written; the absence of a bound is "not written", not a default.
   [oC; the range grammar is openCypher's `RangeLiteral`]
 - A range whose minimum is 0 matches its start node as the end node with no relationship, also when the store holds no

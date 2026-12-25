@@ -110,7 +110,7 @@ pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdo
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
 // HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, `GET /ready`,
 // `GET /metrics`, the Slice 18 admin routes (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`)
-// and `POST /admin/compaction`, which this router refuses; handlers, uniform
+// and `POST /admin/compaction` and `/admin/backup`, which this router refuses; handlers, uniform
 // error enum, and app state stay crate-private. Slice 14a adds the exhaustive `http_status_for`
 // mapping, re-exported so the external `tests/phase5_gate.rs` integration-test crate can exercise it
 // directly. Slice 19.3 adds `HttpAdapter` — the production builder (with a read-only

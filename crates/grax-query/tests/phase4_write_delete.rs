@@ -8,8 +8,8 @@ use grax_core::{LabelId, MemoryGovernor, PropKeyId, PropMap, ResultCell, Value};
 use grax_index::PropIndex;
 use grax_query::{
     bind_statement, execute, execute_write_and_commit, lower_physical, lower_statement,
-    parse_statement, push_down_filters, select_seed_and_order, BoundStatement, ExecError,
-    ResultSet, Slot,
+    parse_statement, push_down_filters, select_seed_and_order, BindError, BoundStatement,
+    ExecError, ResultSet, Slot,
 };
 use grax_storage::{Database, StoreGraphStats, WriteLimits};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
@@ -750,7 +750,7 @@ fn a_key_taking_a_property_from_a_computed_alias_fails_without_an_aggregate_too(
     with_two_pairs("order-hidden-plain", |db| {
         let pairs = "MATCH (a:P)-[:R]->(b:P)";
         for distinct in ["", "DISTINCT "] {
-            for key in ["a.k + 1", "a.w", "[a.k]", "a.k IS NULL"] {
+            for key in ["a.k + 1", "a.w", "[a.k]", "a.k IS NULL", "a:P"] {
                 let read = format!("{pairs} RETURN {distinct}a.k AS a ORDER BY {key}");
                 let res = run_res(db, &read, &HashMap::new());
                 assert!(is_type_error(&res), "{read}: {res:?}");
@@ -1019,5 +1019,72 @@ fn a_looked_up_value_taken_from_a_number_fails_only_in_a_writing_statement() {
             assert!(is_type_error(&res), "{found}: {res:?}");
             assert_eq!(nodes(db), 4);
         }
+    });
+}
+
+#[test]
+fn a_label_test_takes_only_a_node_a_relationship_or_null() {
+    with_two_pairs("label-test-kinds", |db| {
+        for (value, allowed) in [
+            ("a", true),
+            ("e", true),
+            ("a.nope", true),
+            ("a.k", false),
+            ("[a.k]", false),
+            ("properties(a)", false),
+        ] {
+            for tail in [
+                "RETURN v:P",
+                "WHERE v:P RETURN v",
+                "RETURN v ORDER BY v:P",
+                "WITH v ORDER BY v:P RETURN v",
+                "RETURN v:P AS y ORDER BY v:P",
+            ] {
+                let query = format!("{BASE} WITH {value} AS v {tail}");
+                let res = run_res(db, &query, &HashMap::new());
+                if allowed {
+                    assert!(res.is_ok(), "{query}: {res:?}");
+                } else {
+                    assert!(is_type_error(&res), "{query}: {res:?}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn a_label_test_on_a_scalar_renamed_onto_a_nodes_name_reaches_no_write() {
+    with_two_pairs("label-test-write", |db| {
+        let res = run_write_res(
+            db,
+            "MATCH (a:P) WITH a.k AS a ORDER BY a:P LIMIT 1 CREATE (:P {k: a})",
+        );
+        assert!(is_type_error(&res), "{res:?}");
+        assert_eq!(nodes(db), 4);
+    });
+}
+
+#[test]
+fn a_label_test_on_what_cannot_be_an_entity_is_refused_at_binding() {
+    with_two_pairs("label-test-bind", |db| {
+        let bind = |src: &str| {
+            let parsed = parse_statement(src).expect("parse");
+            bind_statement(&parsed, &db.catalog().unwrap())
+        };
+        for src in [
+            "RETURN 1:P",
+            "RETURN 'x':P",
+            "RETURN [1]:P",
+            "MATCH (a:P) WHERE 1:P RETURN a",
+            "MATCH (a:P)-[r:R*1..2]->(b:P) RETURN r:P",
+            "MATCH (a:P)-[r:R*1..2]->(b:P) WITH r AS s RETURN s:P",
+        ] {
+            let res = bind(src);
+            assert!(
+                matches!(res, Err(BindError::LabelTestOnNonEntity { .. })),
+                "{src}: {res:?}"
+            );
+        }
+        bind("RETURN null:P").expect("null stays null");
     });
 }

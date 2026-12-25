@@ -109,7 +109,7 @@ no-coercion rule):
 Integer `+ - * / %` and negation can overflow, and integer division or remainder can be by zero. In a
 statement that writes, such a value in a write clause or a `WITH` item fails the statement, which then
 changes nothing; so does an operator or function given a value of the wrong type. The exceptions: `sum`
-and `avg` skip values that are not numbers; `IN`, a label test, `=` and `<>` do not fail; and `<`, `<=`,
+and `avg` skip values that are not numbers; `IN`, `=` and `<>` do not fail; and `<`, `<=`,
 `>`, `>=`, `STARTS WITH`, `ENDS WITH` and `CONTAINS` give `NULL` for other types in a write too
 (`SET n.p = 1 < 'a'` removes `n.p`, as `SET n.p = null` does). A sort key of a writing
 statement, and an item a sort key is written as, fail in the same way, since the order decides which rows are
@@ -117,6 +117,8 @@ written. Elsewhere (a `WHERE`, a `RETURN`, a statement that only reads) it is `N
 
 Taking a property from a value that is not a node, relationship, map or `NULL` is stricter: it fails in a sort
 key of any statement, and anywhere in a statement that writes, `WHERE`, `RETURN` and `UNWIND` included.
+A label test on a value that is not a node, relationship or `NULL` is a type error in every statement, when the
+statement is bound where the kind is known there.
 
 `sum` over integers accumulates in checked `i64`
 and **errors on overflow** (`aggregate-semantics.md`); any `Float` input accumulates in `f64`, and `avg`

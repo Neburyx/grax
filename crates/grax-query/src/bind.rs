@@ -176,6 +176,10 @@ pub enum BindError {
     /// one hide inside a permitted sub-expression.
     #[error("unsupported UNWIND source expression at {span}")]
     UnsupportedUnwindSource { span: Span },
+    /// A label test on a literal, a list or a variable-length relationship's variable, none of
+    /// which can be a node or a relationship. Any other value is checked when the statement runs.
+    #[error("a label test takes a node or a relationship, at {span}")]
+    LabelTestOnNonEntity { span: Span },
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -195,6 +199,7 @@ impl BindError {
             BindError::VariableAlreadyBound { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::VarLengthNotAllowedInCreate { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::UnsupportedUnwindSource { .. } => grax_core::ErrorCode::UnsupportedStatement,
+            BindError::LabelTestOnNonEntity { .. } => grax_core::ErrorCode::TypeError,
             BindError::Storage(source) => source.code(),
         }
     }
@@ -565,6 +570,8 @@ pub fn bind_statement<C: Catalog>(
 enum ScopeKind {
     Node,
     Edge,
+    /// The variable of a variable-length relationship: a list of relationships.
+    EdgeList,
     /// A `WITH`/`RETURN`-projected scalar/computed value with no graph-entity backing.
     Other,
 }
@@ -785,7 +792,21 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 }
             }
             ExprKind::PropertyAccess(base, _) => Self::validate_expr(base, scope),
-            ExprKind::LabelTest(base, _) => Self::validate_expr(base, scope),
+            ExprKind::LabelTest(base, _) => {
+                Self::validate_expr(base, scope)?;
+                let no_entity = match &base.kind {
+                    ExprKind::Literal(value) => !matches!(value, grax_core::Value::Null),
+                    ExprKind::ListLiteral(_) => true,
+                    ExprKind::Variable(name) => {
+                        matches!(scope.by_name.get(name), Some((_, ScopeKind::EdgeList)))
+                    }
+                    _ => false,
+                };
+                if no_entity {
+                    return Err(BindError::LabelTestOnNonEntity { span: expr.span });
+                }
+                Ok(())
+            }
             ExprKind::ListLiteral(items) => {
                 items.iter().try_for_each(|i| Self::validate_expr(i, scope))
             }
@@ -1067,7 +1088,12 @@ impl<'c, C: Catalog> Binder<'c, C> {
     ) -> Result<(), BindError> {
         let mut prev_slot = self.bind_pattern_node(&path.start, scope, graph)?;
         for (rel, node) in &path.steps {
-            let rel_slot = self.bind_rel_variable(rel.variable.as_deref(), rel.span, scope)?;
+            let kind = match rel.var_length {
+                Some(_) => ScopeKind::EdgeList,
+                None => ScopeKind::Edge,
+            };
+            let rel_slot =
+                self.bind_rel_variable(rel.variable.as_deref(), kind, rel.span, scope)?;
             let rel_type = self.resolve_reltype_opt(rel.rel_type.as_deref())?;
             let props = self.resolve_props(&rel.props, scope)?;
             let next_slot = self.bind_pattern_node(node, scope, graph)?;
@@ -1092,6 +1118,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
     fn bind_rel_variable(
         &mut self,
         variable: Option<&str>,
+        kind: ScopeKind,
         span: Span,
         scope: &mut Scope,
     ) -> Result<Option<Slot>, BindError> {
@@ -1105,9 +1132,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             });
         }
         let slot = self.fresh_slot();
-        scope
-            .by_name
-            .insert(name.to_string(), (slot, ScopeKind::Edge));
+        scope.by_name.insert(name.to_string(), (slot, kind));
         Ok(Some(slot))
     }
 
@@ -1120,7 +1145,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         let slot = match &node.variable {
             Some(name) => match scope.by_name.get(name) {
                 Some((slot, ScopeKind::Node)) => *slot,
-                Some((_, ScopeKind::Edge | ScopeKind::Other)) => {
+                Some((_, ScopeKind::Edge | ScopeKind::EdgeList | ScopeKind::Other)) => {
                     return Err(BindError::VariableAlreadyBound {
                         name: name.clone(),
                         span: node.span,
@@ -1214,7 +1239,8 @@ impl<'c, C: Catalog> Binder<'c, C> {
             if rel.var_length.is_some() {
                 return Err(BindError::VarLengthNotAllowedInCreate { span: rel.span });
             }
-            let slot = self.bind_rel_variable(rel.variable.as_deref(), rel.span, scope)?;
+            let slot =
+                self.bind_rel_variable(rel.variable.as_deref(), ScopeKind::Edge, rel.span, scope)?;
             let rel_type = self.resolve_reltype_opt(rel.rel_type.as_deref())?;
             let props = self.resolve_props(&rel.props, before)?;
             let bound_edge = BoundCreateEdge {
@@ -1252,7 +1278,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
                     }
                     NodeBinding::Reused(*slot)
                 }
-                Some((_, ScopeKind::Edge | ScopeKind::Other)) => {
+                Some((_, ScopeKind::Edge | ScopeKind::EdgeList | ScopeKind::Other)) => {
                     return Err(BindError::VariableAlreadyBound {
                         name: name.clone(),
                         span: node.span,
@@ -1870,7 +1896,7 @@ fn collect_free_reference_node_slots(
                     out.extend(sources.iter().copied());
                 }
             }
-            Some((_, ScopeKind::Edge)) | None => {}
+            Some((_, ScopeKind::Edge | ScopeKind::EdgeList)) | None => {}
         },
         ExprKind::PropertyAccess(base, _) | ExprKind::LabelTest(base, _) => {
             collect_free_reference_node_slots(base, scope, other_slot_sources, out);

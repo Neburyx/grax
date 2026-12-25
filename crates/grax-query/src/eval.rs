@@ -352,7 +352,11 @@ fn eval_label_test<R: QueryReadProduct>(
             }
             Ok(bool_cell(true))
         }
-        _ => Ok(bool_cell(false)),
+        // A relationship has no labels.
+        EvalCell::EdgeRef(_) | EvalCell::Empty => Ok(bool_cell(false)),
+        EvalCell::Value(_) | EvalCell::List(_) | EvalCell::Map(_) | EvalCell::PathRef { .. } => {
+            Err(TraverseError::OperandType("a label test"))
+        }
     }
 }
 

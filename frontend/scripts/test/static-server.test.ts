@@ -139,6 +139,9 @@ it('logs of a database request only what was let through, and never its statemen
     });
     const nobody = await staticServer(folder, broken);
     later(() => nobody.close());
+    // With a database server behind it, the schema is that server's to say.
+    expect((await asked('/schema', 'same-origin')).status).toBe(200);
+    expect(site.log.at(-1)).toEqual({ method: 'GET', path: '/schema', status: 200 });
     const failed = await fetch(`${nobody.origin}/health`, {
       headers: { 'Sec-Fetch-Site': 'same-origin' },
       signal,

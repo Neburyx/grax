@@ -286,8 +286,39 @@ mod tests {
         }
     }
 
+    const TRIGGER: &str = "the log fails here";
+
+    /// The captured stream, except that a write holding [`TRIGGER`] fails, so the log does.
+    struct FailsAtTrigger(Captured);
+
+    impl io::Write for FailsAtTrigger {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if String::from_utf8_lossy(bytes).contains(TRIGGER) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The two lines of a run whose log failed and whose signal thread panicked: one for each.
+    fn both_causes(shown: &str) {
+        let lines: Vec<_> = shown
+            .lines()
+            .filter(|line| line.contains("event=failed "))
+            .collect();
+        assert_eq!(lines.len(), 2, "{shown}");
+        let log = "event=failed exit=task_panicked detail=log_close ";
+        assert!(lines[0].contains(log), "{shown}");
+        let signals = "event=failed exit=task_panicked detail=signals thread=grax-signals health=";
+        assert!(lines[1].contains(signals), "{shown}");
+    }
+
     /// A run that serves, to which nothing but one signal is sent. Its stream saw the last line.
-    fn serving_until_a_signal(armed: &AtomicBool) {
+    fn serving_until_a_signal(armed: &AtomicBool, log_fails: bool) {
         let cleanup = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve("host-signals-panic").unwrap(),
         );
@@ -303,9 +334,12 @@ mod tests {
         ];
         armed.store(true, Ordering::SeqCst);
         let stop = HostStop::new();
-        let input = input(Some(root.clone()), &listen, &error)
+        let mut input = input(Some(root.clone()), &listen, &error)
             .with_stop(stop.clone())
             .with_signals();
+        if log_fails {
+            input.error = Box::new(FailsAtTrigger(error.clone()));
+        }
         let running = std::thread::spawn(move || run_host(input));
         let bound = Instant::now() + Duration::from_secs(20);
         while !error.text().contains("event=startup_report") {
@@ -313,6 +347,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!stop.is_requested());
+        if log_fails {
+            tracing::error!("{TRIGGER}");
+        }
         send_term();
         while !running.is_finished() {
             assert!(Instant::now() < bound, "no stop followed the panic");
@@ -324,15 +361,19 @@ mod tests {
         assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{shown}");
         assert_eq!(shown.matches("event=shutdown_step ").count(), 9, "{shown}");
         assert!(!shown.contains("detail=still_stopping"), "{shown}");
-        assert!(
-            shown.ends_with(
-                "engine_identity=rocksdb event=failed exit=task_panicked detail=signals \
-                 thread=grax-signals health=healthy\n\
-                 engine_identity=rocksdb event=exit exit=task_panicked result=clean \
-                 release=released\n"
-            ),
-            "{shown}"
-        );
+        if log_fails {
+            both_causes(&shown);
+        } else {
+            assert!(
+                shown.ends_with(
+                    "engine_identity=rocksdb event=failed exit=task_panicked detail=signals \
+                     thread=grax-signals health=healthy\n\
+                     engine_identity=rocksdb event=exit exit=task_panicked result=clean \
+                     release=released\n"
+                ),
+                "{shown}"
+            );
+        }
         drop(run);
         drop(grax_storage::Database::open(root.join("grax.db")).unwrap());
         std::fs::remove_dir_all(&root).unwrap();
@@ -340,11 +381,15 @@ mod tests {
     }
 
     fn panic_before_request() {
-        serving_until_a_signal(&ARMED_BEFORE);
+        serving_until_a_signal(&ARMED_BEFORE, false);
     }
 
     fn panic_after_request() {
-        serving_until_a_signal(&ARMED_AFTER);
+        serving_until_a_signal(&ARMED_AFTER, false);
+    }
+
+    fn panic_and_a_failed_log() {
+        serving_until_a_signal(&ARMED_BEFORE, true);
     }
 
     /// The signal arrives while the database is being acquired, so no service is ever started.
@@ -388,6 +433,50 @@ mod tests {
         cleanup.checked_cleanup().unwrap();
     }
 
+    /// Without a service: another thread's panic has raised the class of the log's failure by the
+    /// time it is said, before the signal thread is joined.
+    fn a_panic_and_a_failed_log_without_a_service() {
+        let cleanup = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("host-signals-both").unwrap(),
+        );
+        let root = cleanup.path().unwrap().parent().unwrap().join("fixture");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let error = Captured::default();
+        ARMED_BEFORE.store(true, Ordering::SeqCst);
+        let stop = HostStop::new();
+        let mut input = input(Some(root.clone()), &[], &error)
+            .with_stop(stop.clone())
+            .with_signals();
+        input.error = Box::new(FailsAtTrigger(error.clone()));
+        input.probes.no_service = true;
+        input.probes.after_construction = Some(Box::new(|_| {
+            let other = std::thread::Builder::new().name("grax-example".to_owned());
+            let other = other.spawn(|| panic!("another thread")).expect("a thread");
+            assert!(other.join().is_err());
+        }));
+        // Runs with the log installed and before it is closed.
+        input.probes.settlement = Some(Box::new(move || {
+            tracing::error!("{TRIGGER}");
+            send_term();
+            let bound = Instant::now() + Duration::from_secs(20);
+            while !stop.is_requested() {
+                assert!(Instant::now() < bound, "no stop followed the panic");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
+
+        let run = run_host(input);
+
+        let shown = error.text();
+        assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{shown}");
+        both_causes(&shown);
+        drop(run);
+        drop(grax_storage::Database::open(root.join("grax.db")).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+        cleanup.checked_cleanup().unwrap();
+    }
+
     macro_rules! one_line_in_a_child {
         ($name:ident, $body:ident) => {
             #[test]
@@ -410,6 +499,22 @@ mod tests {
         a_panic_after_the_stop_is_asked_fails_the_run,
         panic_after_request
     );
+    #[test]
+    fn a_panic_beside_a_failed_log_is_said_with_a_service() {
+        crate::panic_hook::tests::in_child(
+            "host::signals::tests::a_panic_beside_a_failed_log_is_said_with_a_service",
+            panic_and_a_failed_log,
+        );
+    }
+
+    #[test]
+    fn a_panic_beside_a_failed_log_is_said_without_a_service() {
+        crate::panic_hook::tests::in_child(
+            "host::signals::tests::a_panic_beside_a_failed_log_is_said_without_a_service",
+            a_panic_and_a_failed_log_without_a_service,
+        );
+    }
+
     one_line_in_a_child!(
         a_panic_during_the_start_fails_a_run_without_a_service,
         panic_during_the_start

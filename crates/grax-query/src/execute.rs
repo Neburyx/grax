@@ -3066,6 +3066,7 @@ where
                 to_prop_filters,
                 to_pushed_where,
                 to_labels,
+                clause,
                 ..
             } => {
                 let group = self.begin_node();
@@ -3075,16 +3076,19 @@ where
                 let id = self.fresh_id_for(group);
                 let op: BoxedOp<'t, P> = self.maybe_timed(
                     id,
-                    Box::new(Expand::new(
-                        id,
-                        child,
-                        self.topology,
-                        from.0,
-                        to.0,
-                        edge_slot,
-                        *direction,
-                        rel_ty(rel_type),
-                    )),
+                    Box::new(
+                        Expand::new(
+                            id,
+                            child,
+                            self.topology,
+                            from.0,
+                            to.0,
+                            edge_slot,
+                            *direction,
+                            rel_ty(rel_type),
+                        )
+                        .in_clause(*clause),
+                    ),
                 );
                 let mut checks =
                     self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
@@ -3103,6 +3107,7 @@ where
                 to_prop_filters,
                 to_pushed_where,
                 to_labels,
+                clause,
                 ..
             } => {
                 let group = self.begin_node();
@@ -3130,16 +3135,19 @@ where
                 let id = self.fresh_id_for(group);
                 let op: BoxedOp<'t, P> = self.maybe_timed(
                     id,
-                    Box::new(ExpandInto::new(
-                        id,
-                        child,
-                        self.topology,
-                        from.0,
-                        edge_slot,
-                        *direction,
-                        rel_ty(rel_type),
-                        into_target,
-                    )),
+                    Box::new(
+                        ExpandInto::new(
+                            id,
+                            child,
+                            self.topology,
+                            from.0,
+                            edge_slot,
+                            *direction,
+                            rel_ty(rel_type),
+                            into_target,
+                        )
+                        .in_clause(*clause),
+                    ),
                 );
                 let mut checks =
                     self.node_checks(node_slot, to_labels, to_prop_filters, to_pushed_where);
@@ -3162,6 +3170,7 @@ where
                 to_prop_filters,
                 to_pushed_where,
                 to_labels,
+                clause,
                 ..
             } => {
                 if !edge_prop_filters.is_empty() || !edge_pushed_where.is_empty() {
@@ -3190,19 +3199,22 @@ where
                 let id = self.fresh_id_for(group);
                 let op: BoxedOp<'t, P> = self.maybe_timed(
                     id,
-                    Box::new(VarLengthExpand::new(
-                        id,
-                        child,
-                        self.topology,
-                        from.0,
-                        to.0,
-                        path_slot,
-                        *direction,
-                        rel_ty(rel_type),
-                        vmin,
-                        vmax,
-                        var_target,
-                    )),
+                    Box::new(
+                        VarLengthExpand::new(
+                            id,
+                            child,
+                            self.topology,
+                            from.0,
+                            to.0,
+                            path_slot,
+                            *direction,
+                            rel_ty(rel_type),
+                            vmin,
+                            vmax,
+                            var_target,
+                        )
+                        .in_clause(*clause),
+                    ),
                 );
                 let checks = self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
                 let op = self.wrap_checks(group, op, checks);

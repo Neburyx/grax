@@ -78,6 +78,8 @@ pub struct LogicalRelationship {
     pub from: Slot,
     pub to: Slot,
     pub span: Span,
+    /// The `MATCH` clause that wrote it, see [`crate::BoundEdge::clause`].
+    pub clause: u32,
 }
 
 /// What kind of seed a [`PlanStep::Seed`] is. Orthogonal to
@@ -465,6 +467,7 @@ fn lower_pattern_graph(graph: &BoundPatternGraph) -> PatternGraphPlan {
                 from: e.from,
                 to: e.to,
                 span: e.span,
+                clause: e.clause,
             })
             .collect(),
         order: Vec::new(),

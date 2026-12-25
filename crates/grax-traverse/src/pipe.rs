@@ -13,7 +13,7 @@ pub type Predicate<'t> = Box<dyn Fn(&Frame) -> Result<bool, TraverseError> + 't>
 pub type ProjectFn<'t> = Box<dyn Fn(&Frame) -> Result<EvalCell, TraverseError> + 't>;
 
 /// Passes its input's rows through and starts a fresh relationship-uniqueness scope for everything
-/// downstream, as Cypher does across a `WITH`.
+/// downstream, as Cypher does across a `WITH`: clause numbers may start over after it.
 ///
 /// For each row it yields, the frame's scope base is the trail length at that row, so downstream
 /// expansions check uniqueness only against their own edges. Before pulling the next input row it

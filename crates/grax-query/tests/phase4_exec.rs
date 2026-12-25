@@ -301,7 +301,7 @@ fn rel_property_residual_filters_on_the_edge() {
 #[test]
 fn relationship_uniqueness_holds_end_to_end() {
     // One undirected-usable edge a—b. A 2-hop `Both` walk from a must not return to a by reusing
-    // that same edge (ADR-040 whole-pattern uniqueness), so the pattern yields no rows.
+    // that same edge (ADR-040: a clause uses a relationship once), so the pattern yields no rows.
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("uniqueness").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();

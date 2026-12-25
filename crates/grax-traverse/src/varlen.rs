@@ -61,7 +61,7 @@ struct Walk<S> {
 /// For each input row, emits every path of `min..=max` relationships (in `direction`, optionally of
 /// one type) starting at the node in `from`, depth-first and in pre-order: a path is emitted before
 /// its extensions. `to` is bound to the path's end and `path_slot` to the path, its edges in walk
-/// order from `from`. A relationship already bound in the current uniqueness scope, or already on
+/// order from `from`. A relationship its clause has already bound, or already on
 /// the path, is examined but not walked (ADR-040). Only paths whose end the target accepts are
 /// emitted (the zero-hop row included); every other end is still walked through.
 ///
@@ -83,6 +83,7 @@ pub struct VarLengthExpand<'t, P, T: Topology + ?Sized> {
     max: usize,
     target: Option<VarTarget>,
     walk: Option<Walk<Counted<T::Neighbors<'t>>>>,
+    clause: u32,
 }
 
 impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
@@ -113,7 +114,15 @@ impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
             max,
             target: Some(target),
             walk: None,
+            clause: 0,
         }
+    }
+
+    /// The `MATCH` clause this expansion belongs to (0 unless set): it skips only relationships
+    /// that clause has bound.
+    pub fn in_clause(mut self, clause: u32) -> Self {
+        self.clause = clause;
+        self
     }
 
     /// The first poll: the cap, then the stack. `Ok(false)` when no path can be emitted.
@@ -255,10 +264,10 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for VarLengthExpand<'_, P
             match stream.next() {
                 Some(Ok(rel)) => {
                     ctx.profile().record_work(self.id, 1);
-                    if frame.edge_in_scope(rel.edge) {
+                    if frame.edge_in_scope(rel.edge, self.clause) {
                         continue;
                     }
-                    frame.push_edge(rel.edge);
+                    frame.push_edge(rel.edge, self.clause);
                     walk.edges.push(rel.edge);
                     walk.nodes.push(rel.other);
                     if walk.edges.len() >= self.min && accepts(&self.target, rel.other, walk.goal) {

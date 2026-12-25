@@ -12,7 +12,7 @@ use crate::profile::ProfileSink;
 
 /// For each input row, binds every relationship of the node in `from` (in `direction`, optionally
 /// of one type) into `edge_slot` and its other end into `to`, in the topology's order. A
-/// relationship already bound in the current uniqueness scope is examined but skipped (ADR-040).
+/// relationship its clause has already bound is examined but skipped (ADR-040, [`Expand::in_clause`]).
 ///
 /// The neighbor stream opens lazily per input row and is dropped at its end. After the input ends,
 /// or after any error, the operator holds nothing and returns `Ok(false)` (crate rule R-F).
@@ -27,6 +27,7 @@ pub struct Expand<'t, P, T: Topology + ?Sized> {
     rel_type: Option<RelTypeId>,
     stream: Option<Counted<T::Neighbors<'t>>>,
     pushed: bool,
+    clause: u32,
 }
 
 impl<'t, P, T: Topology + ?Sized> Expand<'t, P, T> {
@@ -52,7 +53,15 @@ impl<'t, P, T: Topology + ?Sized> Expand<'t, P, T> {
             rel_type,
             stream: None,
             pushed: false,
+            clause: 0,
         }
+    }
+
+    /// The `MATCH` clause this expansion belongs to (0 unless set): it skips only relationships
+    /// that clause has bound.
+    pub fn in_clause(mut self, clause: u32) -> Self {
+        self.clause = clause;
+        self
     }
 
     fn fuse(&mut self, error: TraverseError) -> TraverseError {
@@ -74,12 +83,12 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for Expand<'_, P, T> {
                 match stream.next() {
                     Some(Ok(rel)) => {
                         ctx.profile().record_work(self.id, 1);
-                        if frame.edge_in_scope(rel.edge) {
+                        if frame.edge_in_scope(rel.edge, self.clause) {
                             continue;
                         }
                         frame.set_slot(self.to, EvalCell::NodeRef(rel.other));
                         frame.set_slot(self.edge_slot, EvalCell::EdgeRef(rel.edge));
-                        frame.push_edge(rel.edge);
+                        frame.push_edge(rel.edge, self.clause);
                         self.pushed = true;
                         ctx.profile().record_row(self.id);
                         return Ok(true);
@@ -347,6 +356,30 @@ mod tests {
             ys.sort();
             let expected = if scoped { vec![b, b, c, c] } else { vec![b, c] };
             assert_eq!(ys, expected, "scoped: {scoped}");
+            assert_eq!(frame.trail_len(), 0);
+        }
+    }
+
+    #[test]
+    fn another_clause_may_use_a_bound_relationship() {
+        let owned = temp_db("expand-clause");
+        let db = owned.handle();
+        let [a, b] = nodes(db, 2)[..] else {
+            panic!("two nodes")
+        };
+        edge(db, a, b, 0);
+        let topo = StoreProductTopology::new(db.snapshot_read().expect("snapshot"));
+        let gov = MemoryGovernor::new(1 << 20);
+        for (clause, expected) in [(0, vec![]), (1, vec![b])] {
+            let profile = CollectProfile::new(4);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+            let out = Direction::Outgoing;
+            let first = expand(1, seed(vec![a]), &topo, 0, 1, out, None);
+            let mut second =
+                Expand::new(OpId(2), first, &topo, 0, 3, 4, out, None).in_clause(clause);
+            let (rows, frame) = drive(&mut second, &ctx, 5, 3);
+            let ys: Vec<NodeId> = rows.iter().map(|r| r.0).collect();
+            assert_eq!(ys, expected, "clause {clause}");
             assert_eq!(frame.trail_len(), 0);
         }
     }

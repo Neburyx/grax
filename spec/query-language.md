@@ -281,6 +281,16 @@ query       := ( [unwind] match* write* WITH_body )* [unwind] match* write* [ re
 own optional `WHERE`. [oC] Whether the comma-separated paths are connected is a later (binding) decision
 ([ADR-066], `pattern.rs:9`) and is not a parse rule.
 
+**A relationship is used once within one `MATCH` clause** [oC] [ADR-040]. In one result row, the
+relationship patterns of a clause, its comma-separated paths included, are matched to different
+relationships, and a variable-length pattern uses none of them a second time. Another `MATCH` clause,
+of the same part or of a later one, may use the same relationship again. Which pattern the planner
+starts from, and the order it matches them in, do not change the rows.
+
+A relationship variable that an earlier clause or `WITH` bound, named again in a later clause, stands
+for that same relationship. Naming it twice in one clause is an error, as is naming a variable-length
+variable again.
+
 ### 5.3 UNWIND
 
 `UNWIND expr AS name` is a generator clause that may appear **only** at two positions: as the first

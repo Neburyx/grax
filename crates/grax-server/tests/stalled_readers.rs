@@ -229,6 +229,93 @@ async fn slow_reader(transport: Transport) {
     finish(service, listener, store).await;
 }
 
+/// One record far larger than the client takes in a limit's time.
+#[tokio::test]
+async fn a_slow_http2_client_gets_the_whole_of_a_large_row() {
+    const ROWS: i64 = 100;
+    // Each column is one value, under the cap on a value's size.
+    const COLUMNS: [&str; 5] = ["a", "b", "c", "d", "e"];
+    let store = Store::seeded(ROWS).await;
+    let config = ServerConfig {
+        max_batch_bytes: 8 << 20,
+        slow_client_timeout: SLOW_LIMIT,
+        ..one_read()
+    };
+    let service = ExecutionService::start(store.db().clone(), config).expect("start");
+    let listener = Listener::bind_http(service.clone(), HttpConfig::default())
+        .await
+        .expect("HTTP binds");
+    let address = listener.bound_addr();
+
+    let body = tokio::task::spawn_blocking(move || {
+        let columns = COLUMNS.map(|name| format!("collect(p.blob) AS {name}"));
+        let statement = format!("MATCH (p:Person) RETURN {}", columns.join(", "));
+        read_h2_body(&mut send_h2_stream(address, &statement), SLOW)
+    })
+    .await
+    .expect("the slow client")
+    .expect("the slow client was cut");
+    let records = std::str::from_utf8(&body).expect("UTF-8");
+    assert!(
+        records.len() > COLUMNS.len() * ROWS as usize * BLOB,
+        "the row is missing"
+    );
+    let last = records.lines().last().expect("a terminal record");
+    assert!(last.contains(r#""kind":"clean""#), "got {last}");
+
+    finish(service, listener, store).await;
+}
+
+#[tokio::test]
+async fn a_stalled_http2_stream_is_released_and_its_connection_kept() {
+    let store = Store::seeded(ROWS).await;
+    let config = ServerConfig {
+        batch_channel_capacity: 1,
+        slow_client_timeout: LIMIT,
+        ..one_read()
+    };
+    let floor = config.min_per_query_budget;
+    let service = ExecutionService::start(store.db().clone(), config).expect("start");
+    let idle = service.reserved_bytes();
+    let listener = Listener::bind_http(service.clone(), HttpConfig::default())
+        .await
+        .expect("HTTP binds");
+    let address = listener.bound_addr();
+
+    // It takes no more than the first window, while the server waits for another call's body.
+    let mut client = tokio::task::spawn_blocking(move || {
+        let mut client = send_h2_stream(address, SCAN);
+        send_unfinished_h2_request(&mut client);
+        read_to_h2_headers(&mut client);
+        client
+    })
+    .await
+    .expect("the client");
+
+    let released = wait_until(BOUND, || service.reserved_bytes() < idle + floor).await;
+    assert!(released, "the stalled stream still holds its memory");
+    assert!(
+        next_read_is_admitted(&service).await,
+        "the only read slot is still taken"
+    );
+
+    let body = tokio::task::spawn_blocking(move || {
+        grant(&mut client, 1 << 30);
+        read_h2_body(&mut client, None)
+    })
+    .await
+    .expect("the client's end")
+    .expect("the connection was closed");
+    let records = std::str::from_utf8(&body).expect("UTF-8");
+    let last = records.lines().last().expect("a terminal record");
+    assert!(
+        last.contains(r#""kind":"reason""#) && last.contains(r#""reason":"cancelled""#),
+        "got {last}"
+    );
+
+    finish(service, listener, store).await;
+}
+
 /// Either the body is cut short, or its last record says the result is not complete.
 fn assert_http_end(stream: &mut TcpStream) {
     let end = read_http(stream, None);

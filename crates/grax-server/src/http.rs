@@ -80,7 +80,7 @@ use crate::query_registry::{QueryHandle, QueryTerminalOutcome};
 use crate::read_executor::ServerReadBatch;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome, ServerAdminError};
 use crate::stall_guard::{Guarded, Progress, StreamedRead};
-use crate::write_limit::ConnectionHandle;
+use crate::write_limit::{CallTurn, ConnectionHandle};
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadError};
 
 /// The exhaustive `grax_core::ErrorCode` → HTTP `StatusCode` mapping (Phase 5 Slice 14a, Design
@@ -615,6 +615,11 @@ impl StreamedRead for NdjsonBody {
         if let Some(handle) = self.handle.as_mut() {
             handle.end_unread(outcome);
         }
+        // Another end may have been recorded since `outcome` was chosen.
+        let winner = self.handle.as_ref().and_then(|h| h.terminal_outcome());
+        let outcome = winner
+            .filter(|winner| *winner != QueryTerminalOutcome::Clean)
+            .unwrap_or(outcome);
         self.current_batch = None;
         if let Poll::Ready(Some(item)) = self.finish_as(outcome) {
             ending.push_back(item);
@@ -1107,6 +1112,7 @@ async fn handle_query_inner(
         .get::<ConnectInfo<ConnectionHandle>>()
         .filter(|_| request.version() != Version::HTTP_2)
         .map(|info| info.0.clone());
+    let call = request.extensions().get::<Arc<CallTurn>>().cloned();
     let body = request.into_body();
     let bytes = collect_request_body(body, state.max_request_bytes).await?;
 
@@ -1422,7 +1428,7 @@ async fn handle_query_inner(
                     response_deadline,
                     Stall {
                         limit: state.service.slow_client_timeout(),
-                        progress: Progress::http(connection),
+                        progress: Progress::http(connection, call),
                     },
                     code_out,
                 )

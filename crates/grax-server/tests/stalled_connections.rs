@@ -498,7 +498,8 @@ async fn an_h2_request_still_arriving_is_kept() {
         .expect("the rest of the request");
     let length = tokio::task::spawn_blocking(move || read_h2_body(&mut client, None))
         .await
-        .expect("the client");
+        .expect("the client")
+        .map(|body| body.len());
     assert!(length.is_some_and(|length| length >= ANSWER), "{length:?}");
     server.stop().await;
 }
@@ -512,7 +513,8 @@ async fn a_slow_h2_client_gets_the_whole_buffered_answer() {
         read_h2_body(&mut client, SLOW)
     })
     .await
-    .expect("the slow client");
+    .expect("the slow client")
+    .map(|body| body.len());
     assert!(
         length.is_some_and(|length| length >= ANSWER),
         "the slow client was cut: {length:?}"

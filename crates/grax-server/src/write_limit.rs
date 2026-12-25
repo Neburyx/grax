@@ -40,7 +40,7 @@ use crate::listener_control::StopListeners;
 use crate::stall_guard::PIECE;
 
 /// How often within the limit a connection that is doing nothing is looked at.
-const TRIES_PER_LIMIT: u32 = 4;
+pub(crate) const TRIES_PER_LIMIT: u32 = 4;
 const SHORTEST_PAUSE: Duration = Duration::from_millis(1);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -73,6 +73,7 @@ impl ConnectionHandle {
         let turn = Arc::new(CallTurn {
             connection: self.clone(),
             serving: Mutex::new(Some(false)),
+            last_taken: Mutex::new(None),
         });
         // Stamped before the call is counted: a connection that sees the call before it is being
         // served must not measure it from the call before.
@@ -116,6 +117,8 @@ pub(crate) struct CallTurn {
     connection: ConnectionHandle,
     /// `None` once the call has ended.
     serving: Mutex<Option<bool>>,
+    /// When the client last took something of this call's answer, where that is seen per call.
+    last_taken: Mutex<Option<Instant>>,
 }
 
 impl CallTurn {
@@ -130,7 +133,14 @@ impl CallTurn {
 
     /// Stamp that the client has just taken something of the call's answer.
     fn taken(&self) {
-        *lock(&self.connection.0.last_served) = Some(Instant::now());
+        let now = Some(Instant::now());
+        *lock(&self.last_taken) = now;
+        *lock(&self.connection.0.last_served) = now;
+    }
+
+    /// When the client last took a piece of an HTTP/2 answer.
+    pub(crate) fn last_taken(&self) -> Option<Instant> {
+        *lock(&self.last_taken)
     }
 
     fn end(&self) {
@@ -176,7 +186,7 @@ impl Drop for Call {
 
 /// Counts a request as a call on its connection from its head until the response has been sent or
 /// dropped, the arrival of its body included.
-pub(crate) async fn count_call(request: Request, next: Next) -> Response {
+pub(crate) async fn count_call(mut request: Request, next: Next) -> Response {
     let connection = request
         .extensions()
         .get::<ConnectInfo<ConnectionHandle>>()
@@ -189,6 +199,9 @@ pub(crate) async fn count_call(request: Request, next: Next) -> Response {
         connection.0.multiplexed.store(true, Ordering::SeqCst);
     }
     let call = Arc::new(connection.call());
+    if multiplexed {
+        request.extensions_mut().insert(call.turn());
+    }
     let response = next.run(request).await;
     let piece = if multiplexed { PIECE } else { usize::MAX };
     response.map(|body| axum::body::Body::new(Answer::new(body, call, piece)))

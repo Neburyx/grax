@@ -1338,6 +1338,11 @@ impl StreamedRead for ReadState {
         if let Some(handle) = self.handle.as_mut() {
             handle.end_unread(outcome);
         }
+        // Another end may have been recorded since `outcome` was chosen.
+        let winner = self.handle.as_ref().and_then(|h| h.terminal_outcome());
+        let outcome = winner
+            .filter(|winner| *winner != QueryTerminalOutcome::Clean)
+            .unwrap_or(outcome);
         self.current = None;
         if let Poll::Ready(Some(item)) = self.finish_with_terminal(outcome) {
             ending.push_back((item, self.last_error_code));

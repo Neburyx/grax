@@ -309,8 +309,14 @@ reported open and refuses nothing; only backup's space preflight enforces.
   breakers, ADR-014/027) — **not** to `max_write_mutations`/`max_write_bytes`, which bound only the
   *produced* mutations. A statement is therefore bounded by the eager buffer's reservation **and** the
   mutation caps; an unbounded single-statement bulk update (`MATCH (n) SET …` over a whole large
-  graph) exceeds those bounds, so callers use batches (e.g. `SKIP`/`LIMIT` windows). This is a
-  documented v1 user-facing limit.
+  graph) exceeds those bounds, so callers use batches. This is a documented v1 user-facing limit.
+  Each batch is its own statement and nothing keeps a position between them, so do **not** move a
+  `SKIP` window: when the statement changes what its `MATCH` finds (a delete, a removed label, a
+  filter on the property being set), later windows pass over rows that were never processed, with no
+  error. If the change removes a row from the match, repeat the same statement with `LIMIT` alone
+  (`MATCH (n:P) WHERE n.done IS NULL WITH n LIMIT 1000 SET n.done = true`) until the match is empty.
+  Otherwise page by a key that is unique and that the statement does not change
+  (`WHERE n.k > $last WITH n ORDER BY n.k LIMIT 1000`), passing the last key done to the next batch.
 - **Governed memory for the pending write.** A foreground `WriteTxn` reserves its logical byte
   charge on the per-`Database` governor (the write-overlay class) as the charge grows, and releases
   the reservation when the transaction ends (commit, rollback, drop, failure, panic or unwind),

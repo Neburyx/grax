@@ -3,9 +3,8 @@
 # parity.sh locks ROOT_LOCK OTHER_LOCK
 #
 # Runs the generated workload on this tree's build and on a copy of the redb-final tree, on tiny
-# inputs in check mode. Each arm holds its base and its end to the expectations of the input; for
-# the generated inputs, but not for the remapped prefix, both stores are also held to the rows the
-# input must leave. No figure is taken.
+# inputs in check mode. Each arm holds its base and its end to the expectations of the input, and
+# both stores are held to the rows the input must leave. No figure is taken.
 # WORK is a new folder for the tag copy, the stores, their dumps and the records. The two builds go
 # into PARITY_TARGETS, or into WORK. REDB_READBACK_TREE is a checkout of the local branch
 # redb-final-measure at the commit named below, which holds bench/redb-readback; no other branch or
@@ -119,9 +118,8 @@ read_back() { # arm, store, output
     "$targets/$1-readback/debug/$program" "$2" "$3"
 }
 
-# With `rows`, the stores are also dumped, for `parity` to hold to the rows the input must leave.
-arm_run() { # arm, rows or no-rows
-    local arm=$1 rows=$2 store=$cell/$1-store before
+arm_run() { # arm
+    local arm=$1 store=$cell/$1-store before
     cat >"$cell/run-$arm.json" <<END
 {$run,
  "supplied":{"record":"$cell/$arm-record","engine_log":"$cell/$arm-run-log",
@@ -132,16 +130,14 @@ END
     # Dumps are of a copy, so that the run's base is not opened by anything but the driver. redb's
     # is taken before the driver opens the store again: its read-back program refuses a store that
     # was not closed, and an open by the driver would repair one unseen.
-    [[ $rows != rows || $arm != redb ]] || cp -R "$store" "$cell/$arm-base-store"
+    [[ $arm != redb ]] || cp -R "$store" "$cell/$arm-base-store"
     before=$(old_logs "$store")
     # The run is refused without what this prints.
     driver "$arm" verify "$store" "$cell/run-$arm.json" "$cell/$arm-expected.json" \
         >"$cell/$arm-base-check"
     reopened_clean "$arm" "$store" $((before + 1))
-    if [[ $rows == rows ]]; then
-        [[ $arm == redb ]] || cp -R "$store" "$cell/$arm-base-store"
-        read_back "$arm" "$cell/$arm-base-store" "$cell/$arm-base"
-    fi
+    [[ $arm == redb ]] || cp -R "$store" "$cell/$arm-base-store"
+    read_back "$arm" "$cell/$arm-base-store" "$cell/$arm-base"
     # The run ends with the store closed and opened again, two opens in all. On RocksDB a close
     # that fails ends the script. redb closes by a drop, whose result nothing checks, and the
     # driver has opened the store again before the dump: that close is not checked here.
@@ -154,7 +150,6 @@ END
     # The step takes only the store as the run left it, so it comes before the dump, which then
     # shows the rows after it.
     driver "$arm" compact-check "$store" "$cell/run-$arm.json" "$cell/$arm-record"
-    [[ $rows == rows ]] || return 0
     read_back "$arm" "$store" "$cell/$arm-end"
 }
 
@@ -192,22 +187,23 @@ for profile in tuning holdout; do
         phases="$(apply ordinary 7 $((edges * 2 / 3))),$(apply ingest 30 $edges),{\"kind\":\"maintain\"}"
         prepare "$profile-$payload" "\"profile\":\"$profile\",\"payload\":\"$payload\",\"edges\":$edges,
    \"nodes_per_commit\":10,\"edges_per_commit\":20,\"loaded\":$((edges / 3))" "$phases"
-        arm_run redb rows
-        arm_run rocksdb rows
+        arm_run redb
+        arm_run rocksdb
         driver rocksdb parity "$cell/run.json" \
             "$cell/redb-base" "$cell/rocksdb-base" "$cell/redb-end" "$cell/rocksdb-end" \
             "$cell/redb-record" "$cell/rocksdb-record"
     done
 done
 
-# The remapped prefix, by both write paths. Each arm holds its own base and end to the digests of
-# the input, but the rows of the two stores are not compared: they are not derived for this input.
+# The remapped prefix, by both write paths, its rows compared as the generated cells' are.
 for payload in one_property three_property; do
     phases="$(apply ordinary 8 750),$(apply ingest 100 1001),{\"kind\":\"maintain\"}"
     prepare "remapped-prefix-$payload" "\"profile\":\"remapped-prefix-300\",\"payload\":\"$payload\",
    \"edges\":1001,\"nodes_per_commit\":10000,\"edges_per_commit\":32,\"loaded\":500" "$phases"
-    arm_run redb no-rows
-    arm_run rocksdb no-rows
-    echo "remapped-prefix-$payload: rows not compared"
+    arm_run redb
+    arm_run rocksdb
+    driver rocksdb parity "$cell/run.json" \
+        "$cell/redb-base" "$cell/rocksdb-base" "$cell/redb-end" "$cell/rocksdb-end" \
+        "$cell/redb-record" "$cell/rocksdb-record"
 done
 echo "parity passed"

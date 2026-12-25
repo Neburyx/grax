@@ -9,6 +9,8 @@
 //!
 //! Usage: `gen-csv <import-dir> <nodes> <edges-per-node>`. A JSON summary goes to stdout and
 //! nothing goes to stderr on success, because `run-all.sh` captures both streams into one JSON file.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use graxbench::{edge_dst, edge_weight, node_age, node_country, node_name, Spec};

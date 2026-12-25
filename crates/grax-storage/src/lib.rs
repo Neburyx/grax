@@ -25,6 +25,7 @@ mod registry;
 mod scheduler;
 mod shutdown;
 mod stats;
+mod store_signals;
 pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
@@ -39,7 +40,7 @@ pub use db::{
     RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
-pub use health::{StallSignal, StorageHealth, StorageHealthState};
+pub use health::{StallSignal, StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::fault::FaultSite;
@@ -103,12 +104,15 @@ pub use prop_index::{
 pub use read::{LocalRead, SnapshotRead};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
+#[cfg(any(test, feature = "fault-injection"))]
+pub use scheduler::{arm_scheduler_start_fault_for_test, SchedulerStartFault};
 pub use scheduler::{
     FailureSubject, IndexScheduler, RowKey, SchedulerConfig, SchedulerFailure, SchedulerFailures,
     SchedulerJoinError, SchedulerObservation, SchedulerState,
 };
 pub use shutdown::{Alive, CloseCause, CloseError, CloseLimits, CloseReport, CloseStep};
 pub use stats::StoreGraphStats;
+pub use store_signals::{StoreFileSignals, StoreSignals};
 
 use crate::kv::{
     codec::{DecodedValue, LogicalValue},

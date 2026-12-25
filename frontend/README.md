@@ -112,7 +112,7 @@ screenshots of the application to `target/frontend/screenshots/`.
 The `size` and `browser` stages need the headless browser, installed once with
 `pnpm exec playwright install --only-shell chromium` (a download).
 
-`fixtures` decodes the server's wire fixtures in `crates/grax-wire/fixtures/v2/`; every case
+`fixtures` decodes the server's wire fixtures in `crates/grax-wire/fixtures/v3/`; every case
 must be handled.
 
 Stages so far: install, format, lint, types, unit, fixtures, build, size, licences, browser. Install and licences ask the

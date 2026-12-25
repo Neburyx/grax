@@ -125,7 +125,7 @@ describe('a plan as lines of JSON', () => {
   /** What the decoder makes of the lines, put into an answer as its plan. */
   const read = (lines: string[]) => {
     const body = `{"kind":"plan","plan":${lines.join('\n')}}`;
-    const { body: found } = decodeResponse(`{"format_version":2,"body":${body}}`);
+    const { body: found } = decodeResponse(`{"format_version":3,"body":${body}}`);
     return found.kind === 'plan' ? found.plan : undefined;
   };
   const operator = (

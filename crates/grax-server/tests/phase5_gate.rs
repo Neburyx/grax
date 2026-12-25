@@ -165,7 +165,7 @@ mod phase5_gate {
                 "cap.v2.streaming_terminal",
                 &[("grammar", "header-rows-terminal")],
             ),
-            ("cap.v2.wire_format", &[("version", "2")]),
+            ("cap.v2.wire_format", &[("version", "3")]),
         ];
 
         let mut entries = facts
@@ -611,26 +611,28 @@ mod phase5_gate {
         let supported_response = decode_response(&supported_body);
         assert_eq!(supported_response.format_version, WireVersion::CURRENT);
 
-        let unsupported = format!(
-            r#"{{"statement":"RETURN 1","params":{{"p":{{"$grax":"unknown","v":0}}}},"mode":"read","framing":"json","format_version":{}}}"#,
-            WireVersion::CURRENT.0 + 1
-        );
-        let (unsupported_status, unsupported_body) = post_raw(app.clone(), unsupported).await;
-        assert_eq!(
-            WireError::UnsupportedVersion.code(),
-            ErrorCode::UnsupportedVersion
-        );
-        assert_eq!(
-            unsupported_status,
-            http_status_for(ErrorCode::UnsupportedVersion)
-        );
-        assert_eq!(unsupported_status, StatusCode::BAD_REQUEST);
-        let unsupported_error = decode_error(&unsupported_body);
-        assert_eq!(unsupported_error.format_version, WireVersion::CURRENT);
-        assert_eq!(
-            unsupported_error.message,
-            ErrorCode::UnsupportedVersion.public_message()
-        );
+        for version in [WireVersion::CURRENT.0 - 1, WireVersion::CURRENT.0 + 1] {
+            let unsupported = format!(
+                r#"{{"statement":"RETURN 1","params":{{"p":{{"$grax":"unknown","v":0}}}},"mode":"read","framing":"json","format_version":{}}}"#,
+                version
+            );
+            let (unsupported_status, unsupported_body) = post_raw(app.clone(), unsupported).await;
+            assert_eq!(
+                WireError::UnsupportedVersion.code(),
+                ErrorCode::UnsupportedVersion
+            );
+            assert_eq!(
+                unsupported_status,
+                http_status_for(ErrorCode::UnsupportedVersion)
+            );
+            assert_eq!(unsupported_status, StatusCode::BAD_REQUEST);
+            let unsupported_error = decode_error(&unsupported_body);
+            assert_eq!(unsupported_error.format_version, WireVersion::CURRENT);
+            assert_eq!(
+                unsupported_error.message,
+                ErrorCode::UnsupportedVersion.public_message()
+            );
+        }
 
         let (health_status, health_body) = get_health(app).await;
         assert_eq!(health_status, StatusCode::OK);
@@ -660,17 +662,19 @@ mod phase5_gate {
         let app = router(svc.clone(), 2_000_000);
 
         // Request-size wins even though the advertised version is also unsupported.
-        let oversized_body = format!(
-            r#"{{"format_version":{},"padding":"{}"}}"#,
-            WireVersion::CURRENT.0 + 1,
-            "x".repeat(MAX_REQUEST_BYTES)
-        );
-        assert!(oversized_body.len() > MAX_REQUEST_BYTES);
-        let (status, body) = post_raw(app.clone(), oversized_body).await;
-        assert_eq!(status, http_status_for(ErrorCode::RequestTooLarge));
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        let error = decode_error(&body);
-        assert_eq!(error.message, ErrorCode::RequestTooLarge.public_message());
+        for version in [WireVersion::CURRENT.0 - 1, WireVersion::CURRENT.0 + 1] {
+            let oversized_body = format!(
+                r#"{{"format_version":{},"padding":"{}"}}"#,
+                version,
+                "x".repeat(MAX_REQUEST_BYTES)
+            );
+            assert!(oversized_body.len() > MAX_REQUEST_BYTES);
+            let (status, body) = post_raw(app.clone(), oversized_body).await;
+            assert_eq!(status, http_status_for(ErrorCode::RequestTooLarge));
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            let error = decode_error(&body);
+            assert_eq!(error.message, ErrorCode::RequestTooLarge.public_message());
+        }
 
         // S4 (U-26): every over-limit body carries a valid v2 handle, so decode precedence (handle
         // before params) no longer masks the limit. The sanitized 400 cannot tell the branches apart,
@@ -7017,20 +7021,36 @@ mod phase5_gate {
         );
 
         // (8) An unsupported format version.
-        let bad_version = proto::RunRequest {
-            format_version: WIRE_VERSION.0 + 1,
-            statement: "RETURN 1".to_owned(),
-            parameters: vec![],
-            mode: proto::ExecutionMode::Read as i32,
-            ..Default::default()
-        };
-        let bad_version_out = grpc::call_message(adapter(), "Run", &bad_version).await;
-        assert_sanitized(&bad_version_out, "unsupported version", &capture);
-        assert_eq!(
-            bad_version_out.status,
-            tonic::Code::FailedPrecondition,
-            "an unsupported version is UnsupportedVersion (FailedPrecondition)"
-        );
+        for version in [WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1] {
+            let bad_version = proto::RunRequest {
+                format_version: version,
+                statement: "RETURN 1".to_owned(),
+                parameters: vec![],
+                mode: proto::ExecutionMode::Read as i32,
+                ..Default::default()
+            };
+            let bad_version_out = grpc::call_message(adapter(), "Run", &bad_version).await;
+            assert_sanitized(&bad_version_out, "unsupported version", &capture);
+            assert_eq!(
+                bad_version_out.status,
+                tonic::Code::FailedPrecondition,
+                "an unsupported version is UnsupportedVersion (FailedPrecondition)"
+            );
+        }
+
+        // (9) The admin calls refuse another version too.
+        for format_version in [WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1] {
+            for method in ["Schema", "Health"] {
+                let request = proto::AdminRequest { format_version };
+                let out = grpc::call_message(adapter(), method, &request).await;
+                assert_sanitized(&out, "unsupported admin version", &capture);
+                assert_eq!(
+                    out.status,
+                    tonic::Code::FailedPrecondition,
+                    "{method} must refuse version {format_version}"
+                );
+            }
+        }
 
         // NO mutation resulted from any malformed request.
         assert_eq!(
@@ -7209,20 +7229,23 @@ mod phase5_gate {
         assert_eq!(db.storage().node_count().unwrap(), baseline_nodes + 2);
 
         // Version precedence: an unsupported version wins even when the handle is malformed.
-        let unsupported_and_malformed = proto::RunRequest {
-            format_version: WIRE_VERSION.0 + 1,
-            query_handle: Some(proto::QueryHandle {
-                value: format!("{}B", "A".repeat(21)),
-            }),
-            ..plain_write_run()
-        };
-        let precedence_out = grpc::call_message(adapter(), "Run", &unsupported_and_malformed).await;
-        assert_eq!(
-            precedence_out.status,
-            tonic::Code::FailedPrecondition,
-            "the version check must win over handle validation, got {:?}",
-            precedence_out.grpc_message
-        );
+        for version in [WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1] {
+            let unsupported_and_malformed = proto::RunRequest {
+                format_version: version,
+                query_handle: Some(proto::QueryHandle {
+                    value: format!("{}B", "A".repeat(21)),
+                }),
+                ..plain_write_run()
+            };
+            let precedence_out =
+                grpc::call_message(adapter(), "Run", &unsupported_and_malformed).await;
+            assert_eq!(
+                precedence_out.status,
+                tonic::Code::FailedPrecondition,
+                "the version check must win over handle validation, got {:?}",
+                precedence_out.grpc_message
+            );
+        }
         assert_eq!(
             db.storage().node_count().unwrap(),
             baseline_nodes + 2,
@@ -10648,14 +10671,16 @@ mod phase5_gate {
             let (s, _) = post_indexes(app.clone(), "Person", "survive_400").await;
             assert_eq!(s, StatusCode::ACCEPTED);
 
-            // 400 UnsupportedVersion: a valid shape with a future version.
-            let bad_version = format!(
-                r#"{{"label":"Person","property":"vprop","format_version":{}}}"#,
-                WireVersion::CURRENT.0 + 1
-            );
-            let (status, body) = indexes_request(app.clone(), "POST", bad_version).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(decode_error(&body).code, WireErrorCode::UnsupportedVersion);
+            // 400 UnsupportedVersion: a valid shape with another version.
+            for version in [WireVersion::CURRENT.0 - 1, WireVersion::CURRENT.0 + 1] {
+                let bad_version = format!(
+                    r#"{{"label":"Person","property":"vprop","format_version":{}}}"#,
+                    version
+                );
+                let (status, body) = indexes_request(app.clone(), "POST", bad_version).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(decode_error(&body).code, WireErrorCode::UnsupportedVersion);
+            }
             let (s, _) = post_indexes(app.clone(), "Person", "survive_version").await;
             assert_eq!(s, StatusCode::ACCEPTED);
 

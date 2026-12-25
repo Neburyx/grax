@@ -126,6 +126,8 @@
 //! commits individually, each spanning the full `begin_write`/`create_edge`/`commit` sequence through
 //! genuine fsync completion — this harness's own direct storage-layer dispatch has no cancellation/
 //! timeout mechanism that could truncate that interval, unlike the server's own bounded writer lane.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 
 // A `[[bench]]` target compiles as its own crate root, so `grax-server/src/lib.rs`'s
 // `#![forbid(unsafe_code)]` does not cover it automatically; state the same repository-wide

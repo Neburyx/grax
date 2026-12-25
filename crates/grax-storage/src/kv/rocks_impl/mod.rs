@@ -6,6 +6,7 @@
 mod auto_traits;
 mod batch;
 mod checkpoint;
+mod checks;
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 mod copy_files;
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
@@ -38,6 +39,7 @@ mod scratch;
 #[cfg(test)]
 mod seam_scans;
 mod shutdown;
+mod signals;
 mod snapshot;
 mod status;
 mod traversal;

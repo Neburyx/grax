@@ -163,7 +163,7 @@ fn terminal_is_stamped_and_the_version_is_checked_first() {
         proto::proto_to_terminal_envelope(&encoded).map(|e| e.format_version),
         Ok(WireVersion::CURRENT)
     );
-    for version in [0, 1, 3, u32::MAX] {
+    for version in [0, 1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         // The version wins over a missing body and a non-canonical handle.
         let bad = proto::TerminalEnvelope {
             format_version: version,

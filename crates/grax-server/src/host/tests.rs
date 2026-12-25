@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{contained, printable_location, run_host, ExitClass, HostInput};
+use super::{
+    after_panics, contained, logging, printable_location, run_host, Diagnostics, ExitClass,
+    Failure, HostInput, Panics,
+};
 use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
@@ -78,7 +81,10 @@ fn child_body() {
     }));
     let (class, text) = panicking_run();
     assert_eq!(class, ExitClass::TaskPanicked);
-    assert!(text.ends_with("location=unknown\n"), "{text}");
+    assert!(
+        text.ends_with("location=unknown health=unknown\n"),
+        "{text}"
+    );
     assert_eq!(LATER.load(Ordering::SeqCst), 1);
     let _ = panic::take_hook();
 }
@@ -104,12 +110,46 @@ fn stale_locations_are_not_reported() {
     leave();
     let (class, text) = run_with(|| panic::resume_unwind(Box::new(SECRET)));
     assert_eq!(class, ExitClass::TaskPanicked);
-    assert!(text.ends_with("location=unknown\n"), "{text}");
+    assert!(
+        text.ends_with("location=unknown health=unknown\n"),
+        "{text}"
+    );
 
     // Disposing of a payload that panics again leaves none behind either.
     assert!(contained(|| panic::panic_any(Bomb)).is_err());
     assert_eq!(take_stashed_location(), None);
     assert!(contained(|| ()).is_ok());
+}
+
+fn unguarded_run() {
+    use crate::panic_hook::tests::{earlier_calls, install_over_counter, MARKER};
+
+    install_over_counter();
+    let mut input = HostInput::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        Box::new(io::sink()),
+        Box::new(io::sink()),
+    );
+    input.unguarded_probe = Some(|| panic!("{MARKER}"));
+    assert!(catch_unwind(panic::AssertUnwindSafe(|| run_host(input))).is_err());
+    assert_eq!(earlier_calls(), 0);
+    // The thread is the caller's again.
+    assert!(catch_unwind(|| panic!("elsewhere")).is_err());
+    assert_eq!(earlier_calls(), 1);
+}
+
+#[test]
+fn an_unguarded_panic_in_run_host_writes_no_message() {
+    use crate::panic_hook::tests::{assert_one_line, in_child};
+
+    if let Some(lines) = in_child(
+        "host::tests::an_unguarded_panic_in_run_host_writes_no_message",
+        unguarded_run,
+    ) {
+        assert_one_line(&lines, "host", "tests.rs");
+    }
 }
 
 #[test]
@@ -164,4 +204,76 @@ fn a_startup_panic_is_contained_and_leaves_other_panics_alone() {
     assert!(output.status.success(), "{shown}");
     assert!(shown.contains("1 passed"), "the test did not run: {shown}");
     assert!(!shown.contains(SECRET), "{shown}");
+}
+
+#[test]
+fn a_panic_replaces_only_a_clean_class_and_a_failed_step() {
+    use ExitClass::{
+        Clean, ConfigurationInvalid, ListenerBindFailure, ServiceRefused, ShutdownStepFailed,
+        StorageRefused, TaskPanicked,
+    };
+
+    let none = Panics::default();
+    let signals = Panics {
+        signals: true,
+        ..none
+    };
+    let log = Panics { log: true, ..none };
+    let threads = Panics {
+        threads: true,
+        ..none
+    };
+    let every = Panics {
+        signals: true,
+        log: true,
+        threads: true,
+    };
+    // The line names the first of these that happened.
+    let sources = [
+        (none, ""),
+        (signals, "detail=signals thread=grax-signals"),
+        (log, "detail=log_close log=panicked"),
+        (threads, "detail=panic source=thread"),
+        (every, "detail=signals thread=grax-signals"),
+    ];
+    for (class, after) in [
+        (Clean, TaskPanicked),
+        (ConfigurationInvalid, ConfigurationInvalid),
+        (StorageRefused, StorageRefused),
+        (ServiceRefused, ServiceRefused),
+        (ListenerBindFailure, ListenerBindFailure),
+        (TaskPanicked, TaskPanicked),
+        (ShutdownStepFailed, TaskPanicked),
+    ] {
+        for (panics, said_of_it) in sources {
+            let error = Captured::default();
+            let mut diagnostics = Diagnostics {
+                stream: logging::SharedStream::new(Box::new(error.clone())),
+                abandoned: false,
+                required: None,
+                engine: "rocksdb",
+                health: None,
+            };
+
+            let decided = after_panics(class, false, panics, &mut diagnostics);
+
+            let expected = if panics.any() { after } else { class };
+            assert_eq!(decided, expected, "{class:?} {panics:?}");
+            let line =
+                format!(
+                "engine_identity=rocksdb event=failed exit=task_panicked {said_of_it} health=unknown\n"
+            );
+            let said = String::from_utf8(error.0.lock().unwrap().clone()).unwrap();
+            let changed = decided != class;
+            assert_eq!(
+                said,
+                if changed { line.as_str() } else { "" },
+                "{class:?} {panics:?}"
+            );
+            // A failure not yet said takes the same class, and keeps its own words.
+            let failure = panics.raise(Failure::new("shutdown", "x").with_class(class));
+            assert_eq!(failure.class, expected, "{class:?} {panics:?}");
+            assert_eq!(failure.detail, "shutdown");
+        }
+    }
 }

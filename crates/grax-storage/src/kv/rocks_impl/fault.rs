@@ -143,6 +143,10 @@ impl RocksDatabaseOwner {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = signal;
     }
 
+    pub(crate) fn force_read_failures_for_test(&self, fail: bool) {
+        self.latch.force_read_failures(fail);
+    }
+
     /// Changes the level-0 file counts at which one family compacts, delays writes and stops them.
     pub(crate) fn set_level0_triggers_for_test(
         &self,

@@ -5,6 +5,8 @@ texts -- this script never hardcodes them, so the fixture has exactly one source
 Rust test), runs them in order against a real Neo4j over Bolt using the same session/driver-close
 discipline bench/py/parity.py already establishes, and writes one JSON response to stdout.
 
+The output names no storage engine and is not for comparisons or published figures.
+
 Performs no disposition classification -- that happens once, in Rust
 (bench/graxbench/src/diff.rs), so Grax's and Neo4j's raw observations run through the identical
 decision tree rather than two independently-maintained copies.

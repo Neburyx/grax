@@ -8,6 +8,8 @@
 //! - `expand_1hop`           → HF-2 (1-hop expansion p99 < 2 ms, degree ≤ ~100)
 //! - `commit_latency`        → HF-4 (single small commit `Immediate` fsync p99 < 5 ms)
 //! - `edges_between_supernode` → bound-endpoint E-index lookup on a supernode (~0.4 µs target)
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use grax_core::{Direction, NodeId, RelTypeId};

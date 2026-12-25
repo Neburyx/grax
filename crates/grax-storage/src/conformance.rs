@@ -39,12 +39,7 @@ pub type ResidentSize = Figure<u64>;
 pub fn resident_size() -> ResidentSize {
     #[cfg(target_os = "linux")]
     {
-        match std::fs::read_to_string("/proc/self/status") {
-            Ok(text) => parse_resident_status(&text),
-            Err(error) => Err(StorageError::Io(format!(
-                "reading /proc/self/status: {error}"
-            ))),
-        }
+        parse_resident_status(&read_status()?)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -52,23 +47,38 @@ pub fn resident_size() -> ResidentSize {
     }
 }
 
-/// The `VmRSS` line of a `/proc/<pid>/status` text, in bytes (the file counts kibibytes).
+#[cfg(target_os = "linux")]
+fn read_status() -> Result<String, StorageError> {
+    std::fs::read_to_string("/proc/self/status")
+        .map_err(|error| StorageError::Io(format!("reading /proc/self/status: {error}")))
+}
+
+/// The `VmRSS` line of a `/proc/<pid>/status` text, in bytes.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_resident_status(text: &str) -> ResidentSize {
-    let bad = |what: &str| Err(StorageError::Io(format!("resident size: {what}")));
-    let Some(line) = text.lines().find_map(|line| line.strip_prefix("VmRSS:")) else {
-        return bad("no VmRSS line");
+    parse_status_size(text, "VmRSS", "resident size")
+}
+
+/// The `field` line of a `/proc/<pid>/status` text, in bytes (the file counts kibibytes).
+#[cfg(any(target_os = "linux", test))]
+fn parse_status_size(text: &str, field: &str, figure: &str) -> ResidentSize {
+    let bad = |what: String| Err(StorageError::Io(format!("{figure}: {what}")));
+    let Some(line) = text
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+    else {
+        return bad(format!("no {field} line"));
     };
     let mut parts = line.split_whitespace();
     let (Some(number), Some("kB"), None) = (parts.next(), parts.next(), parts.next()) else {
-        return bad("the VmRSS line is not a count of kB");
+        return bad(format!("the {field} line is not a count of kB"));
     };
     let Ok(kibibytes) = number.parse::<u64>() else {
-        return bad("the VmRSS count is not a number");
+        return bad(format!("the {field} count is not a number"));
     };
     match kibibytes.checked_mul(1024) {
         Some(bytes) => Ok(Availability::Available(bytes)),
-        None => bad("the VmRSS count overflows"),
+        None => bad(format!("the {field} count overflows")),
     }
 }
 
@@ -131,6 +141,20 @@ pub struct ConformanceSample {
 }
 
 impl ConformanceSample {
+    /// The largest resident size this process has had. On Linux it is the `VmHWM` line of
+    /// `/proc/self/status`; on every other platform it is a gap, never an estimate. It is read
+    /// when called and is not part of a sample.
+    pub fn peak_resident_size() -> ResidentSize {
+        #[cfg(target_os = "linux")]
+        {
+            parse_status_size(&read_status()?, "VmHWM", "peak resident size")
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Availability::NotExposed(NO_SOURCE))
+        }
+    }
+
     /// A sample with no engine figures, from the caller's own governor clone and resident
     /// reading. `resident` is a byte count for the measuring process's own PID; the library
     /// cannot verify where a caller-supplied reading came from. See [`EngineAbsence`] for when
@@ -740,6 +764,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_peak_line_is_read_by_name_and_checked_like_the_current_one() {
+        let parse = |text| parse_status_size(text, "VmHWM", "peak resident size");
+        assert_eq!(
+            parse("VmRSS:\t 10 kB\nVmHWM:\t    4321 kB\n").unwrap(),
+            Availability::Available(4321 * 1024)
+        );
+        for text in ["VmRSS: 10 kB\n", "VmHWM: abc kB\n", "VmHWM: 12 MB\n"] {
+            assert!(matches!(parse(text), Err(StorageError::Io(_))), "{text:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_peak_resident_size_outlives_a_freed_buffer_on_linux() {
+        // Above glibc's largest mmap threshold, so dropping the buffer returns it to the kernel.
+        const BUFFER: usize = 64 << 20;
+        const MIB: u64 = 1 << 20;
+        let read = |size: ResidentSize| match size {
+            Ok(Availability::Available(bytes)) => bytes,
+            other => panic!("no size: {other:?}"),
+        };
+        let before = read(resident_size());
+        drop(std::hint::black_box(vec![1u8; BUFFER]));
+        let after = read(resident_size());
+        let peak = read(ConformanceSample::peak_resident_size());
+        // The margins are below the buffer because the kernel's resident counters are approximate.
+        assert!(peak >= before + 48 * MIB, "peak {peak}, before {before}");
+        assert!(peak >= after + 32 * MIB, "peak {peak}, after {after}");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_resident_source_reads_this_process_on_linux() {
@@ -751,6 +806,10 @@ mod tests {
     fn the_resident_source_is_a_typed_gap_off_linux() {
         assert!(matches!(
             resident_size(),
+            Ok(Availability::NotExposed(NO_SOURCE))
+        ));
+        assert!(matches!(
+            ConformanceSample::peak_resident_size(),
             Ok(Availability::NotExposed(NO_SOURCE))
         ));
     }

@@ -670,7 +670,8 @@ impl AwaitedWrite {
     }
 }
 
-/// The writes a hosted shutdown waited for, as they were when its report was published.
+/// The writes a hosted shutdown waited for, as they were when its report was published, or, from a
+/// [`LateClose`](crate::LateClose), when they were read again after the durable work had finished.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WritesAtShutdown {
     entries: Vec<AwaitedWrite>,
@@ -3154,6 +3155,7 @@ fn process_batch(
                 // fails immediately and clearly too: the channel's `rx` drops with this thread's
                 // stack, so `tx.try_send` reports `Disconnected`, mapped the same way. No caller
                 // hangs and no caller receives a wrong answer.
+                crate::panic_hook::report_rethrown_panic();
                 std::panic::resume_unwind(payload);
             }
             // The two LEGAL states, both already correct: (a) every slot empty -- the panic

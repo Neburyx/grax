@@ -8,7 +8,7 @@ pub struct WireVersion(pub u32);
 
 impl WireVersion {
     /// The only version this build produces and accepts.
-    pub const CURRENT: WireVersion = WireVersion(2);
+    pub const CURRENT: WireVersion = WireVersion(3);
 }
 
 /// The version every encoder stamps.

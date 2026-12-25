@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Capture the exact post-reopen R16 relationship multiset through HTTP or Bolt."""
+"""Capture the exact post-reopen R16 relationship multiset through HTTP or Bolt.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 import argparse
 import http.client

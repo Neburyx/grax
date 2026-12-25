@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Validate and assemble the bounded R15-specific cell/provenance handoff."""
+"""Validate and assemble the bounded R15-specific cell/provenance handoff.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 from __future__ import annotations
 
@@ -35,9 +38,9 @@ class EvidenceError(ValueError):
 
 
 def supported_ids(health: object) -> set[str]:
-    if not isinstance(health, dict) or health.get("format_version") != 2 \
+    if not isinstance(health, dict) or health.get("format_version") != 3 \
             or not isinstance(health.get("capabilities"), dict) \
-            or health["capabilities"].get("format_version") != 2:
+            or health["capabilities"].get("format_version") != 3:
         raise EvidenceError("missing live capability advertisement")
     entries = health["capabilities"].get("entries")
     if not isinstance(entries, list):

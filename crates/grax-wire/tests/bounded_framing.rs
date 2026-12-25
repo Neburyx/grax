@@ -333,9 +333,9 @@ fn uncapped_ndjson_is_json_plus_newline() {
     );
     assert_eq!(
         out,
-        "{\"kind\":\"header\",\"format_version\":2,\"columns\":[]}\n\
+        "{\"kind\":\"header\",\"format_version\":3,\"columns\":[]}\n\
          {\"kind\":\"row\",\"values\":[]}\n\
-         {\"kind\":\"terminal\",\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\
+         {\"kind\":\"terminal\",\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\
          \"body\":{\"kind\":\"clean\",\"stats\":{\"rows_returned\":1}}}\n"
     );
 }
@@ -637,7 +637,7 @@ fn rows_writer_matches_to_json() {
                     }
                     let out = w.finish().unwrap();
                     assert_eq!(out, identity(h.clone(), *d, &cols, &rows));
-                    assert!(out.starts_with(b"{\"format_version\":2,"));
+                    assert!(out.starts_with(b"{\"format_version\":3,"));
                 }
             }
         }

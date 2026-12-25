@@ -4,17 +4,24 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use grax::{Database, DatabaseCloseError};
 use grax_core::ErrorCode;
 use grax_storage::{CloseCause, CloseError, CloseLimits, CloseStep};
 
+use crate::host_log::{HostedLogs, LogOutcomes};
 #[cfg(test)]
 use crate::lifecycle::DurableOp;
-use crate::lifecycle::{dispose_payload, Lifecycle, ShutdownActionError, ShutdownStep, WorkClass};
+use crate::lifecycle::{
+    dispose_payload, isolate, FailureCause, Lifecycle, ShutdownActionError, ShutdownStep,
+    StepOutcome, WorkClass,
+};
+use crate::operator::{OperationAtShutdown, Operator};
+use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
-use crate::writer::{WriteRecord, WriterLane};
+use crate::readiness::Poller;
+use crate::writer::{WriteRecord, WriterLane, WritesAtShutdown};
 
 const MIN_DEADLINE: Duration = Duration::from_millis(1);
 const MAX_DEADLINE: Duration = Duration::from_secs(60 * 60);
@@ -28,7 +35,8 @@ const REASON_LOG_JOIN: &str = "the log join deadline must be between 1 ms and 1 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ShutdownDeadlines {
-    /// The wait for in-flight reads to let go of the database. Default 30 s.
+    /// The wait for in-flight reads to let go of the database. It also bounds the wait for a
+    /// readiness poll still in the engine, counted from when admission closed. Default 30 s.
     pub reader_drain: Duration,
     /// The wait for the listeners to stop. Default 30 s.
     pub transport_join: Duration,
@@ -81,6 +89,7 @@ pub(crate) struct DurableWork {
     guard: ActiveServiceGuardCell,
     writer: WriterLane,
     record: Arc<WriteRecord>,
+    operator: Arc<Operator>,
     /// The fan-out over registered work has completed. Never before the seal and the record.
     cancelled: AtomicBool,
     commits_drained: AtomicBool,
@@ -96,38 +105,65 @@ impl DurableWork {
         guard: ActiveServiceGuardCell,
         writer: WriterLane,
         record: Arc<WriteRecord>,
-    ) -> Self {
-        DurableWork {
+        operator: Arc<Operator>,
+    ) -> Arc<Self> {
+        let work = Arc::new(DurableWork {
             lifecycle,
             db,
             guard,
             writer,
             record,
+            operator,
             cancelled: AtomicBool::new(false),
             commits_drained: AtomicBool::new(false),
             scheduler_joined: AtomicBool::new(false),
             writer_joined: AtomicBool::new(false),
             finishing: Mutex::new(()),
+        });
+        // Weak: the lifecycle can outlive the service and must not keep its database open.
+        let weak = Arc::downgrade(&work);
+        work.lifecycle.on_first_seal(move || {
+            if let Some(work) = weak.upgrade() {
+                work.seal_storage();
+            }
+        });
+        work
+    }
+
+    /// Seal the database, so that no scheduler tick, compaction or backup starts on it any more.
+    /// Only a hosted service does: an embedded caller goes on using its database.
+    fn seal_storage(&self) {
+        // Empty only once the database is released, when there is nothing left to seal.
+        if let Some((db, _share)) = self.db.acquire(&self.guard) {
+            db.seal_for_shutdown();
         }
     }
 
     /// Seal admission, turn the write record on and cancel registered work, each if still
-    /// missing. Nothing is cancelled unless the first two are done. False if a token panicked.
+    /// missing. Nothing is cancelled unless the first two are done. False if the storage seal or a
+    /// token panicked.
     pub(crate) fn seal(&self) -> bool {
+        let mut sealed = true;
         if !self.lifecycle.admission_sealed() {
-            self.lifecycle.seal_admission();
+            sealed = self.lifecycle.seal_admission();
         }
         self.record.turn_on_if_sealed(&self.lifecycle);
         if self.cancelled.load(Ordering::SeqCst) {
-            return true;
+            return sealed;
         }
         #[cfg(test)]
         self.lifecycle.durable_fault_point(DurableOp::Cancel);
+        self.operator.note_cancellation();
         let clean = self.lifecycle.cancel_registered_work();
         #[cfg(test)]
         self.lifecycle.durable_ran(DurableOp::Cancel);
         self.cancelled.store(true, Ordering::SeqCst);
-        clean
+        clean && sealed
+    }
+
+    /// The operation that was running when its cancellation was due, if one was.
+    pub(crate) fn operation_at_shutdown(&self) -> Option<OperationAtShutdown> {
+        self.operator.at_shutdown()
     }
 
     /// Whether the work `step` is there to do has been done, or `None` if it has none of this kind.
@@ -143,13 +179,18 @@ impl DurableWork {
         Some(flag.load(Ordering::SeqCst))
     }
 
-    /// Wait for every accepted write. Never bounded.
+    /// Wait for every accepted write and for the running operation. Never bounded.
     pub(crate) fn drain_commits(&self) {
         self.seal();
         if !self.commits_drained.load(Ordering::SeqCst) {
             #[cfg(test)]
             self.lifecycle.durable_fault_point(DurableOp::Commits);
             self.lifecycle.wait_for_class_drained(WorkClass::Writer);
+            // Cancelled above; writes queued behind it have finished or been cancelled.
+            self.operator.join();
+            // The join covers one thread. A refused request, one about to be refused and a thread
+            // already replaced may still hold a registration, and shutdown must not end with one.
+            self.lifecycle.wait_for_class_drained(WorkClass::Operator);
             #[cfg(test)]
             self.lifecycle.durable_ran(DurableOp::Commits);
             self.commits_drained.store(true, Ordering::SeqCst);
@@ -249,7 +290,8 @@ pub enum CloseDetail {
         /// An index scheduler was registered.
         scheduler_registered: bool,
     },
-    /// Reads of the service had not let go of the database, so no close was tried.
+    /// Reads of the service, or a readiness poll, had not let go of the database, so no close was
+    /// tried.
     ReadersOutstanding,
     /// The close's time limit was spent at or before `step`.
     LimitSpent { step: CloseStep },
@@ -404,6 +446,8 @@ pub(crate) struct Release {
     read_db: DatabaseCell,
     read_guard: ActiveServiceGuardCell,
     limits: CloseLimits,
+    /// Ended before the database is taken, so that no poll is under way during the close.
+    poller: Arc<Poller>,
     outcome: Mutex<Closed>,
 }
 
@@ -422,12 +466,14 @@ impl Release {
         read_db: DatabaseCell,
         read_guard: ActiveServiceGuardCell,
         limits: CloseLimits,
+        poller: Arc<Poller>,
     ) -> Self {
         Release {
             durable,
             read_db,
             read_guard,
             limits,
+            poller,
             outcome: Mutex::new(Closed {
                 status: ReleaseStatus::NotCompleted,
                 detail: None,
@@ -442,6 +488,13 @@ impl Release {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .status
+    }
+
+    fn detail(&self) -> Option<CloseDetail> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .detail
     }
 
     /// The handle a close did not give up, once.
@@ -459,6 +512,7 @@ impl Release {
         if !self.durable.settled() {
             return Err(ShutdownActionError::new("durable work is unfinished"));
         }
+        self.poller.join();
         let _guards = GuardsLast([&self.read_guard, &self.durable.guard]);
         let (read_db, read_readers) = self.read_db.take();
         // The close needs the only handle.
@@ -479,22 +533,221 @@ impl Release {
         *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = closed;
         #[cfg(test)]
         self.durable.lifecycle.durable_fault_point(DurableOp::Close);
-        detail.map_or(Ok(()), |detail| Err(ShutdownActionError::close(detail)))
+        detail.map_or(Ok(()), |detail| Err(ShutdownActionError::close(detail)))?;
+        if self.poller.panicked() {
+            return Err(ShutdownActionError::new("a readiness thread panicked"));
+        }
+        Ok(())
     }
 }
 
-#[cfg(test)]
+/// The wait of a hosted shutdown for its readers. It remembers that the wait was started, so that a
+/// later close does not wait a second time.
+pub(crate) struct ReaderDrain {
+    lifecycle: Lifecycle,
+    limit: Duration,
+    started: AtomicBool,
+}
+
+impl ReaderDrain {
+    pub(crate) fn new(lifecycle: Lifecycle, limit: Duration) -> Self {
+        ReaderDrain {
+            lifecycle,
+            limit,
+            started: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn run(&self) -> Result<(), ShutdownActionError> {
+        #[cfg(test)]
+        self.lifecycle
+            .emit_event(crate::lifecycle::TestEvent::ReaderDrainBounded(self.limit));
+        let deadline = Instant::now() + self.limit;
+        self.started.store(true, Ordering::SeqCst);
+        if self
+            .lifecycle
+            .wait_for_class_drained_until(WorkClass::Reader, deadline)
+        {
+            Ok(())
+        } else {
+            Err(ShutdownActionError::timed_out())
+        }
+    }
+}
+
+/// What [`ExecutionService::close_after_settlement`](crate::ExecutionService::close_after_settlement)
+/// found.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum LateCloseStatus {
+    /// There is nothing for it to close: the service was started with
+    /// [`ExecutionService::start`](crate::ExecutionService::start), its shutdown has not published
+    /// a result, or that result already had the durable work finished.
+    NotDue,
+    /// The durable work is still unfinished, and nothing was closed. Call again later.
+    Unsettled,
+    /// The close ran, in this call or an earlier one.
+    Ran(LateClose),
+}
+
+/// What closing a hosted database after its shutdown came to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct LateClose {
+    reader_drain: Option<StepOutcome>,
+    log_outcomes: Option<LogOutcomes>,
+    release_status: ReleaseStatus,
+    close_detail: Option<CloseDetail>,
+    writes: Option<WritesAtShutdown>,
+    readiness_panicked: bool,
+}
+
+impl LateClose {
+    /// How the wait for readers ended, or `None` if the shutdown's own had already been started.
+    pub fn reader_drain(&self) -> Option<StepOutcome> {
+        self.reader_drain
+    }
+
+    /// How the logs closed. `None` means it is not known, never that they closed.
+    pub fn log_outcomes(&self) -> Option<LogOutcomes> {
+        self.log_outcomes
+    }
+
+    /// What became of the database.
+    pub fn release_status(&self) -> ReleaseStatus {
+        self.release_status
+    }
+
+    /// Why the database did not close, or `None` if it did.
+    pub fn close_detail(&self) -> Option<CloseDetail> {
+        self.close_detail
+    }
+
+    /// Whether a thread that watched the store's readiness had panicked.
+    pub fn readiness_panicked(&self) -> bool {
+        self.readiness_panicked
+    }
+
+    /// The writes the shutdown waited for, read again once the work had finished, or `None` if
+    /// they were not being recorded.
+    pub fn writes(&self) -> Option<&WritesAtShutdown> {
+        self.writes.as_ref()
+    }
+}
+
+/// Closes what a hosted shutdown left open because its durable work was unfinished.
+pub(crate) struct LateCloser {
+    durable: Arc<DurableWork>,
+    drain: Arc<ReaderDrain>,
+    logs: Arc<HostedLogs>,
+    release: Arc<Release>,
+    record: Arc<WriteRecord>,
+    done: Mutex<Option<LateClose>>,
+}
+
+impl LateCloser {
+    pub(crate) fn new(
+        durable: Arc<DurableWork>,
+        drain: Arc<ReaderDrain>,
+        logs: Arc<HostedLogs>,
+        release: Arc<Release>,
+        record: Arc<WriteRecord>,
+    ) -> Self {
+        LateCloser {
+            durable,
+            drain,
+            logs,
+            release,
+            record,
+            done: Mutex::new(None),
+        }
+    }
+
+    /// Once the durable work is done, wait for the readers if that never began, close the logs and
+    /// then the database. One caller at a time, and only the first does anything: a step that
+    /// unwinds is not run again.
+    pub(crate) fn run(&self) -> LateCloseStatus {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(late) = &*done {
+            return LateCloseStatus::Ran(late.clone());
+        }
+        if !self.durable.finish() {
+            return LateCloseStatus::Unsettled;
+        }
+        let reader_drain = (!self.drain.started.load(Ordering::SeqCst)).then(|| {
+            let mut outcome = StepOutcome::Failed(FailureCause::Panicked);
+            contained_step(|| {
+                #[cfg(test)]
+                self.durable
+                    .lifecycle
+                    .durable_fault_point(DurableOp::LateDrain);
+                outcome = match self.drain.run() {
+                    Ok(()) => StepOutcome::Completed,
+                    Err(_) => StepOutcome::TimedOut,
+                };
+            });
+            outcome
+        });
+        let mut log_outcomes = None;
+        contained_step(|| {
+            #[cfg(test)]
+            self.durable
+                .lifecycle
+                .durable_fault_point(DurableOp::LateLogs);
+            log_outcomes = self.logs.close();
+            #[cfg(test)]
+            self.durable.lifecycle.durable_ran(DurableOp::LateLogs);
+        });
+        // The step's error is the outcome kept in `release`.
+        let ran = contained_step(|| {
+            #[cfg(test)]
+            self.durable
+                .lifecycle
+                .durable_fault_point(DurableOp::LateRelease);
+            drop(self.release.run());
+        });
+        let release_status = self.release.status();
+        let mut close_detail = self.release.detail();
+        if !ran && !matches!(release_status, ReleaseStatus::Released { .. }) {
+            close_detail = close_detail.or(Some(CloseDetail::Panicked));
+        }
+        let mut writes = None;
+        contained_step(|| writes = self.record.snapshot().map(|(writes, _)| writes));
+        let late = LateClose {
+            reader_drain,
+            log_outcomes,
+            release_status,
+            close_detail,
+            writes,
+            readiness_panicked: self.release.poller.panicked(),
+        };
+        *done = Some(late.clone());
+        LateCloseStatus::Ran(late)
+    }
+}
+
+/// Run `step`, containing an unwind and keeping its message off standard error. False if it
+/// unwound.
+fn contained_step(step: impl FnOnce()) -> bool {
+    let _guard = ExecutionUnitPanicGuard::new();
+    let clean = isolate(step);
+    // Not left for a later panic on this thread to be reported with.
+    let _ = take_stashed_location();
+    clean
+}
+
+#[cfg(any(test, feature = "host-selectors"))]
 thread_local! {
     static PANIC_IN_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Make the next hosted start on this thread panic once its helpers exist.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 pub(crate) fn arm_start_panic() {
     PANIC_IN_START.set(true);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 pub(crate) fn start_panic_point() {
     if PANIC_IN_START.replace(false) {
         panic!("injected hosted start panic");
@@ -527,18 +780,24 @@ mod tests {
     use super::*;
     use crate::lifecycle::{
         DurableOp, FailureCause, FaultPoint, Lifecycle, ShutdownReport, ShutdownResult,
-        ShutdownStatus, ShutdownStep, StepOutcome, TestEvent, TestGate, WorkClass,
+        ShutdownStatus, ShutdownStep, StepOutcome, TestEvent, TestGate, WorkClass, WorkKind,
     };
+    use crate::panic_hook::tests::{in_child, MARKER};
     use crate::read_executor::TestHook;
     use crate::writer::WriterHook;
-    use crate::{ExecutionService, QueryMode, ServerConfig, ServerWriteError, WriteStatus};
+    use crate::{CompactionError, ExecutionService, QueryMode, ServerConfig};
     use crate::{HostLog, HostLogWriter, LogCloser};
+    use crate::{LogOutcome, LogOutcomes};
+    use crate::{OperationAtShutdown, OperationKind, OperationOutcome};
+    use crate::{ServerWriteError, WriteStatus};
     use grax::log::{BoundedLogController, LogConfig, LogSink};
-    use grax::Database;
-    use grax_core::{ActiveServiceClaim, MemoryGovernor, MemoryOwner};
-    use grax_storage::{path_is_claimed_for_test, CloseFaultPoint};
+    use grax::{Database, MaintenanceEnd, MaintenanceError, MaintenanceReport};
+    use grax_core::{ActiveServiceClaim, CancellationToken, MemoryGovernor, MemoryOwner};
+    use grax_storage::{path_is_claimed_for_test, CloseFaultPoint, IndexScheduler, StorageError};
+    use grax_storage::{MaintenancePause, MaintenancePoint};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::collections::HashMap;
+    use std::fmt::Debug;
     use std::future::Future;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
@@ -1425,6 +1684,793 @@ mod tests {
         });
     }
 
+    /// A handle of its own to the service's storage. Drop it before the release.
+    fn storage_of(run: &Run) -> grax_storage::Database {
+        run.service.db_cell().clone_db().storage().clone()
+    }
+
+    fn assert_sealed(storage: &grax_storage::Database) {
+        let refused = storage.maintain();
+        assert!(
+            matches!(refused, Err(StorageError::Cancelled)),
+            "not sealed"
+        );
+    }
+
+    #[test]
+    fn a_hosted_shutdown_seals_the_storage_and_an_accepted_index_build_still_commits() {
+        bounded(|| {
+            let mut run = Run::new("sealed-ticks");
+            let runtime = runtime();
+            let held = run.held_commit();
+            let service = Arc::clone(&run.service);
+            let mut index: Pin<Box<dyn Future<Output = Result<(), String>>>> =
+                Box::pin(async move {
+                    let mut lane = None;
+                    service
+                        .execute_query(
+                            QueryMode::Write,
+                            "CREATE INDEX ON :L(name)".to_owned(),
+                            HashMap::new(),
+                            None,
+                            &mut lane,
+                        )
+                        .await
+                        .map(drop)
+                        .map_err(|error| format!("{error:?}"))
+                });
+            assert!(poll_once(&mut index).is_pending());
+            // After the seal and before anything is cancelled.
+            let cancel = run.hold(DurableOp::Cancel, false);
+
+            let shutdown = shut_down(&run.service);
+            cancel.wait_until_arrived();
+            let storage = storage_of(&run);
+            assert_sealed(&storage);
+            run.release.0.release_blocked_commit();
+            runtime.block_on(held).expect("the held commit");
+            // It commits with no tick able to start: no accepted write waits for one.
+            runtime.block_on(index).expect("the queued index");
+
+            // The seal binds every scheduler of the database. A second can only be spawned once
+            // the service's own, the one a database allows, is gone.
+            let db = run.service.db_cell().clone_db();
+            db.begin_shutdown();
+            db.join().expect("the service's scheduler");
+            drop(db);
+            // Work that is due, whatever the service's scheduler left.
+            storage.create_index_named("L", "other").expect("a new job");
+            let second = IndexScheduler::spawn(Arc::new(storage.clone())).expect("spawn");
+            let watchdog = Instant::now() + BOUND;
+            while second.parks() == 0 && second.segments_started() == 0 {
+                assert!(Instant::now() < watchdog, "the worker did nothing");
+                std::thread::yield_now();
+            }
+            assert_eq!(second.segments_started(), 0, "a tick started");
+            second.begin_shutdown();
+            second.join().expect("the second scheduler");
+            drop(second);
+            drop(storage);
+            cancel.open();
+
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+            assert_eq!(report.step_outcomes(), steps_except(&[]));
+            assert_eq!(report.release_status(), Some(RELEASED));
+        });
+    }
+
+    #[test]
+    fn a_seal_that_fails_first_is_made_on_the_recovery_route() {
+        bounded(|| {
+            let mut run = Run::new("sealed-late");
+            run.fail(DurableOp::Seal);
+            let commits = run.hold(DurableOp::Commits, false);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            let storage = storage_of(&run);
+            assert_sealed(&storage);
+            drop(storage);
+            commits.open();
+
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+            assert_eq!(
+                report.step_outcomes(),
+                steps_except(&[(ShutdownStep::CloseAdmission, PANICKED)])
+            );
+            assert_eq!(report.release_status(), Some(RELEASED));
+        });
+    }
+
+    #[test]
+    fn an_embedded_shutdown_leaves_the_database_unsealed() {
+        bounded(|| {
+            let cleanup = temporary("unsealed");
+            let db = Database::create(cleanup.path().expect("reserved path")).expect("create");
+            let service =
+                ExecutionService::start(db.clone(), ServerConfig::default()).expect("start");
+
+            shut_down(&service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+
+            db.storage().maintain().expect("still compacts");
+            drop(db);
+            drop(service);
+            drop(Scratch(cleanup));
+        });
+    }
+
+    type Compaction = Pin<Box<dyn Future<Output = Result<MaintenanceReport, CompactionError>>>>;
+
+    fn compaction(service: &Arc<ExecutionService>) -> Compaction {
+        let service = Arc::clone(service);
+        Box::pin(async move { service.compact().await })
+    }
+
+    /// A compaction started and held in the engine until the pause is released or dropped.
+    fn held_compaction(run: &Run) -> (MaintenancePause, Compaction) {
+        let pause = run.release.0.arm_maintenance_pause(MaintenancePoint::InRun);
+        let mut running = compaction(&run.service);
+        assert!(poll_once(&mut running).is_pending());
+        assert!(pause.wait_until_paused(BOUND), "the run did not arrive");
+        (pause, running)
+    }
+
+    /// The caller's report of a run that shutdown cancelled in the engine.
+    fn assert_stopped(running: Compaction) {
+        let report = runtime().block_on(running).expect("a report");
+        assert!(
+            matches!(report.end, MaintenanceEnd::Stopped { .. }),
+            "{:?}",
+            report.end
+        );
+    }
+
+    /// Every step completed but those in `panicked`, and the database closed.
+    fn assert_shut_down(
+        report: Receiver<ShutdownReport>,
+        panicked: &[ShutdownStep],
+    ) -> ShutdownReport {
+        let report = report.recv_timeout(BOUND).expect("shutdown returns");
+        let panicked: Vec<_> = panicked.iter().map(|&step| (step, PANICKED)).collect();
+        assert_eq!(report.step_outcomes(), steps_except(&panicked));
+        assert_eq!(report.release_status(), Some(RELEASED));
+        if panicked.is_empty() {
+            assert_eq!(report.status(), ShutdownStatus::Stopped);
+        }
+        report
+    }
+
+    #[test]
+    fn a_hosted_service_compacts_and_admits_the_next_compaction() {
+        bounded(|| {
+            let run = Run::new("compact");
+            run.commit(&runtime());
+            for _ in 0..2 {
+                let report = runtime().block_on(run.service.compact()).expect("a report");
+                assert!(matches!(report.end, MaintenanceEnd::Completed(_)));
+            }
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_service_not_started_hosted_refuses_to_compact() {
+        bounded(|| {
+            let cleanup = temporary("unhosted-compaction");
+            let db = Database::create(cleanup.path().expect("reserved path")).expect("create");
+            let service = ExecutionService::start(db, ServerConfig::default()).expect("start");
+
+            let refused = runtime().block_on(service.compact());
+
+            assert!(
+                matches!(refused, Err(CompactionError::NotHosted)),
+                "{refused:?}"
+            );
+            drop(service);
+            drop(Scratch(cleanup));
+        });
+    }
+
+    #[test]
+    fn a_second_compaction_is_refused_while_one_runs() {
+        bounded(|| {
+            let run = Run::new("one-at-a-time");
+            let (pause, running) = held_compaction(&run);
+
+            let second = runtime().block_on(run.service.compact());
+
+            assert!(
+                matches!(second, Err(CompactionError::AlreadyRunning)),
+                "{second:?}"
+            );
+            pause.release();
+            runtime().block_on(running).expect("the first runs on");
+        });
+    }
+
+    #[test]
+    fn a_compaction_that_won_its_submission_is_joined_by_shutdown() {
+        bounded(|| {
+            let mut run = Run::new("submitted-compaction");
+            let submitted = TestGate::new();
+            run.release.1.push(Arc::clone(&submitted));
+            let gate = Arc::clone(&submitted);
+            *run.service.operator().before_spawn.lock().unwrap() =
+                Some(Box::new(move || gate.enter()));
+            let service = Arc::clone(&run.service);
+            let (result_tx, result) = mpsc::channel();
+            std::thread::spawn(move || {
+                let result = runtime().block_on(service.compact());
+                drop(result_tx.send(result));
+            });
+            submitted.wait_until_arrived();
+
+            let shutdown = shut_down(&run.service);
+            while run.events.recv_timeout(BOUND).expect("the seal waits")
+                != TestEvent::HandoffSealWaitParked(1)
+            {}
+            submitted.open();
+
+            // Spawned after the storage was sealed, so it is turned away there.
+            let result = result.recv_timeout(BOUND).expect("a result");
+            assert!(
+                matches!(
+                    result,
+                    Err(CompactionError::Refused(MaintenanceError::Storage(
+                        StorageError::Cancelled
+                    )))
+                ),
+                "{result:?}"
+            );
+            assert_shut_down(shutdown, &[]);
+            let after = runtime().block_on(run.service.compact());
+            assert!(
+                matches!(after, Err(CompactionError::ShuttingDown)),
+                "{after:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_registration_of_a_request_with_no_thread() {
+        bounded(|| {
+            let run = Run::new("registered-only");
+            let registration = run
+                .lifecycle()
+                .register_work(WorkKind::Compaction, CancellationToken::new())
+                .expect("registered");
+
+            let shutdown = shut_down(&run.service);
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            drop(registration);
+
+            assert_shut_down(shutdown, &[]);
+        });
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_thread_of_a_finished_compaction() {
+        bounded(|| {
+            let mut run = Run::new("unended-thread");
+            let ending = TestGate::new();
+            run.release.1.push(Arc::clone(&ending));
+            let gate = Arc::clone(&ending);
+            *run.service.operator().before_end.lock().unwrap() =
+                Some(Box::new(move || gate.enter()));
+            runtime().block_on(run.service.compact()).expect("a report");
+            ending.wait_until_arrived();
+
+            let shutdown = shut_down(&run.service);
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            ending.open();
+
+            assert_shut_down(shutdown, &[]);
+        });
+    }
+
+    #[test]
+    fn a_dropped_wait_does_not_stop_the_compaction() {
+        bounded(|| {
+            let run = Run::new("dropped-wait");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            drop(running);
+            // A cancelled run would take no further step.
+            let next_step = run
+                .release
+                .0
+                .arm_maintenance_pause(MaintenancePoint::BetweenSteps);
+            pause.release();
+            assert!(next_step.wait_until_paused(BOUND), "the run stopped");
+            next_step.release();
+
+            let report = loop {
+                match runtime().block_on(run.service.compact()) {
+                    Err(CompactionError::AlreadyRunning) => std::thread::yield_now(),
+                    admitted => break admitted,
+                }
+            };
+            report.expect("the next compaction");
+            run.commit(&runtime());
+        });
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_compaction_held_in_the_engine() {
+        bounded(|| {
+            let mut run = Run::new("held-compaction");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // Reached once the run's token is cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            commits.open();
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            run.assert_left_open();
+            pause.release();
+
+            assert_stopped(running);
+            assert_shut_down(shutdown, &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn writes_queued_behind_a_compaction_are_cancelled_and_do_not_hold_shutdown() {
+        bounded(|| {
+            let run = Run::new("queued-behind");
+            let (pause, running) = held_compaction(&run);
+            let write = run.write();
+            let service = Arc::clone(&run.service);
+            let mut index: Pin<Box<dyn Future<Output = Result<(), String>>>> =
+                Box::pin(async move {
+                    let mut lane = None;
+                    service
+                        .execute_query(
+                            QueryMode::Write,
+                            "CREATE INDEX ON :L(name)".to_owned(),
+                            HashMap::new(),
+                            None,
+                            &mut lane,
+                        )
+                        .await
+                        .map(drop)
+                        .map_err(|error| format!("{error:?}"))
+                });
+            assert!(poll_once(&mut index).is_pending());
+
+            let shutdown = shut_down(&run.service);
+            // Both end while the run still holds the lane.
+            let write = runtime().block_on(write);
+            assert!(
+                matches!(write, Err(ServerWriteError::Cancelled)),
+                "{write:?}"
+            );
+            let index = runtime().block_on(index).expect_err("cancelled");
+            assert!(index.contains("Cancelled"), "{index}");
+            pause.release();
+
+            assert_stopped(running);
+            assert_shut_down(shutdown, &[]);
+        });
+    }
+
+    #[test]
+    fn a_cancellation_skipped_at_its_step_is_made_before_the_wait() {
+        bounded(|| {
+            let mut run = Run::new("late-cancel");
+            run.commit(&runtime());
+            run.fail(DurableOp::Cancel);
+            let commits = run.hold(DurableOp::Commits, false);
+            let (pause, running) = held_compaction(&run);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            pause.release();
+            commits.open();
+
+            assert_stopped(running);
+            let report = assert_shut_down(shutdown, &[ShutdownStep::CancelWork]);
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(operation.outcome, OperationOutcome::Stopped);
+        });
+    }
+
+    #[test]
+    fn a_wait_that_unwound_is_made_by_the_next_step() {
+        bounded(|| {
+            let run = Run::new("unwound-wait");
+            run.commit(&runtime());
+            run.fail(DurableOp::Commits);
+            let (pause, running) = held_compaction(&run);
+
+            let shutdown = shut_down(&run.service);
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            run.assert_left_open();
+            pause.release();
+
+            assert_stopped(running);
+            assert_shut_down(shutdown, &[ShutdownStep::FinishCommits]);
+        });
+    }
+
+    #[test]
+    fn a_late_close_waits_for_the_compaction() {
+        bounded(|| {
+            let run = Run::new("late-compaction");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // One for each step that would make the wait.
+            run.shut_down_unfinished(DurableOp::Commits, 5);
+            run.assert_left_open();
+
+            let service = Arc::clone(&run.service);
+            let (late_tx, late) = mpsc::channel();
+            std::thread::spawn(move || late_tx.send(service.close_after_settlement()));
+            assert!(late.recv_timeout(DEADLINE).is_err(), "it did not wait");
+            run.assert_left_open();
+            pause.release();
+
+            let late = late.recv_timeout(BOUND).expect("the late close returns");
+            let LateCloseStatus::Ran(late) = late else {
+                panic!("{late:?}");
+            };
+            assert_eq!(late.release_status(), RELEASED);
+            assert_stopped(running);
+            run.assert_closed_late();
+        });
+    }
+
+    #[test]
+    fn a_panicking_compaction_is_reported_and_the_next_is_admitted() {
+        bounded(|| {
+            let run = Run::new("panicked-compaction");
+            *run.service.operator().before_run.lock().unwrap() =
+                Some(Box::new(|| panic!("injected operation panic")));
+
+            let result = runtime().block_on(run.service.compact());
+
+            assert!(
+                matches!(result, Err(CompactionError::Panicked)),
+                "{result:?}"
+            );
+            runtime()
+                .block_on(run.service.compact())
+                .expect("the next compaction");
+            assert_shut_down(shut_down(&run.service), &[]);
+        });
+    }
+
+    /// The lines of the operation events of this process, from every thread.
+    static OPERATION_EVENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Makes the subscriber panic on each of them.
+    static OPERATION_EVENTS_PANIC: AtomicBool = AtomicBool::new(false);
+
+    struct OperationEvents;
+
+    impl tracing::Subscriber for OperationEvents {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "grax_server::operation"
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            OPERATION_EVENTS.lock().unwrap().push(line.0);
+            assert!(!OPERATION_EVENTS_PANIC.load(Ordering::SeqCst), "{MARKER}");
+        }
+    }
+
+    fn panicked_compaction_with_events() {
+        tracing::subscriber::set_global_default(OperationEvents).expect("the only subscriber");
+        let run = Run::new("logged-panic");
+        *run.service.operator().before_run.lock().unwrap() = Some(Box::new(|| panic!("{MARKER}")));
+
+        let result = runtime().block_on(run.service.compact());
+
+        assert!(
+            matches!(result, Err(CompactionError::Panicked)),
+            "{result:?}"
+        );
+        let lines = OPERATION_EVENTS.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("operation_panicked")
+                && lines[0].contains("hosted.rs:")
+                && !lines[0].contains(MARKER),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_panicked_compaction_is_logged_once_and_the_hook_says_nothing() {
+        if let Some(lines) = in_child(
+            "hosted::tests::a_panicked_compaction_is_logged_once_and_the_hook_says_nothing",
+            panicked_compaction_with_events,
+        ) {
+            assert_eq!(lines, Vec::<String>::new());
+        }
+    }
+
+    fn panicked_compaction_with_a_panicking_subscriber() {
+        OPERATION_EVENTS_PANIC.store(true, Ordering::SeqCst);
+        tracing::subscriber::set_global_default(OperationEvents).expect("the only subscriber");
+        let run = Run::new("panicking-subscriber");
+        *run.service.operator().before_run.lock().unwrap() = Some(Box::new(|| panic!("{MARKER}")));
+
+        let result = runtime().block_on(run.service.compact());
+
+        assert!(
+            matches!(result, Err(CompactionError::Panicked)),
+            "{result:?}"
+        );
+        assert_eq!(OPERATION_EVENTS.lock().unwrap().len(), 1);
+        runtime()
+            .block_on(run.service.compact())
+            .expect("the next compaction");
+        assert_shut_down(shut_down(&run.service), &[]);
+    }
+
+    #[test]
+    fn a_subscriber_that_panics_on_the_operation_event_harms_nothing() {
+        if let Some(lines) = in_child(
+            "hosted::tests::a_subscriber_that_panics_on_the_operation_event_harms_nothing",
+            panicked_compaction_with_a_panicking_subscriber,
+        ) {
+            assert_eq!(lines, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_compaction_that_panics_during_shutdown_still_lets_it_close() {
+        bounded(|| {
+            let mut run = Run::new("panicked-at-shutdown");
+            let held = TestGate::new();
+            run.release.1.push(Arc::clone(&held));
+            let gate = Arc::clone(&held);
+            *run.service.operator().before_run.lock().unwrap() = Some(Box::new(move || {
+                gate.enter();
+                panic!("injected operation panic");
+            }));
+            let mut running = compaction(&run.service);
+            assert!(poll_once(&mut running).is_pending());
+            held.wait_until_arrived();
+
+            let shutdown = shut_down(&run.service);
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            held.open();
+
+            let result = runtime().block_on(running);
+            assert!(
+                matches!(result, Err(CompactionError::Panicked)),
+                "{result:?}"
+            );
+            assert_shut_down(shutdown, &[]);
+            run.assert_released();
+        });
+    }
+
+    /// The report of a shutdown that completed, and what it says of the operation it found.
+    fn operation_reported(
+        shutdown: Receiver<ShutdownReport>,
+    ) -> (ShutdownReport, OperationAtShutdown) {
+        let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+        assert_eq!(report.step_outcomes(), steps_except(&[]));
+        let operation = report.operation_at_shutdown().expect("an operation");
+        assert_eq!(operation.kind, OperationKind::Compaction);
+        (report, operation)
+    }
+
+    /// A compaction held on its thread before storage is called, to be refused or to panic.
+    fn compaction_held_before_the_engine(
+        run: &mut Run,
+        panics: bool,
+    ) -> (Arc<TestGate>, Compaction) {
+        let held = TestGate::new();
+        run.release.1.push(Arc::clone(&held));
+        let gate = Arc::clone(&held);
+        *run.service.operator().before_run.lock().unwrap() = Some(Box::new(move || {
+            gate.enter();
+            assert!(!panics, "injected operation panic");
+        }));
+        let mut running = compaction(&run.service);
+        assert!(poll_once(&mut running).is_pending());
+        held.wait_until_arrived();
+        (held, running)
+    }
+
+    #[test]
+    fn the_shutdown_report_says_how_long_it_waited_for_a_stopped_compaction() {
+        bounded(|| {
+            let mut run = Run::new("reported-stopped");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            let commits = run.hold(DurableOp::Commits, false);
+            // Reached once the thread has been joined.
+            let later = run.hold(DurableOp::Scheduler, false);
+
+            let started = Instant::now();
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            commits.open();
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            pause.release();
+            later.wait_until_arrived();
+            let joined = started.elapsed();
+            // Time that is no part of the wait.
+            assert!(shutdown.recv_timeout(DEADLINE).is_err(), "not held");
+            later.open();
+
+            assert_stopped(running);
+            let (_, operation) = operation_reported(shutdown);
+            assert_eq!(operation.outcome, OperationOutcome::Stopped);
+            assert!(
+                operation.waited >= DEADLINE && operation.waited <= joined,
+                "{:?} of {joined:?}",
+                operation.waited
+            );
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_that_a_compaction_past_its_work_completed() {
+        bounded(|| {
+            let mut run = Run::new("reported-completed");
+            run.commit(&runtime());
+            let pause = run
+                .release
+                .0
+                .arm_maintenance_pause(MaintenancePoint::AfterLaneRelease);
+            let mut running = compaction(&run.service);
+            assert!(poll_once(&mut running).is_pending());
+            assert!(pause.wait_until_paused(BOUND), "the run did not arrive");
+            let commits = run.hold(DurableOp::Commits, false);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            commits.open();
+            pause.release();
+
+            let report = runtime().block_on(running).expect("a report");
+            assert!(matches!(report.end, MaintenanceEnd::Completed(_)));
+            let (_, operation) = operation_reported(shutdown);
+            assert_eq!(operation.outcome, OperationOutcome::Completed);
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_that_a_compaction_was_refused_or_panicked() {
+        bounded(|| {
+            for (panics, outcome) in [
+                (false, OperationOutcome::Refused),
+                (true, OperationOutcome::Panicked),
+            ] {
+                let mut run = Run::new("reported-no-report");
+                let (held, running) = compaction_held_before_the_engine(&mut run, panics);
+                let commits = run.hold(DurableOp::Commits, false);
+
+                let shutdown = shut_down(&run.service);
+                commits.wait_until_arrived();
+                commits.open();
+                held.open();
+
+                runtime().block_on(running).expect_err("no report");
+                assert_eq!(operation_reported(shutdown).1.outcome, outcome);
+            }
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_that_a_compaction_had_not_ended() {
+        bounded(|| {
+            let mut run = Run::new("reported-unfinished");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // One for each step that would make the wait, the first held after the cancellation.
+            let commits = run.hold(DurableOp::Commits, true);
+            for _ in 0..4 {
+                run.fail(DurableOp::Commits);
+            }
+
+            let started = Instant::now();
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            assert!(shutdown.recv_timeout(DEADLINE).is_err(), "not held");
+            commits.open();
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+
+            assert_eq!(report.durable_work_settled(), Some(false));
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(operation.outcome, OperationOutcome::Unfinished);
+            assert!(
+                operation.waited >= DEADLINE && operation.waited <= started.elapsed(),
+                "{:?}",
+                operation.waited
+            );
+            pause.release();
+            assert_stopped(running);
+            assert!(matches!(
+                run.service.close_after_settlement(),
+                LateCloseStatus::Ran(_)
+            ));
+            // The published report stands.
+            assert_eq!(run.report().operation_at_shutdown(), Some(operation));
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_nothing_of_a_compaction_it_never_cancelled() {
+        bounded(|| {
+            let run = Run::new("reported-uncancelled");
+            run.commit(&runtime());
+            let (pause, mut running) = held_compaction(&run);
+
+            // One for each step that would make the cancellation.
+            let report = run.shut_down_unfinished(DurableOp::Cancel, 6);
+
+            assert_eq!(report.operation_at_shutdown(), None);
+            assert!(poll_once(&mut running).is_pending(), "the run ended");
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            assert!(matches!(
+                run.service.close_after_settlement(),
+                LateCloseStatus::Ran(_)
+            ));
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_nothing_of_a_compaction_that_had_ended() {
+        bounded(|| {
+            let run = Run::new("reported-none");
+            runtime()
+                .block_on(run.service.compact())
+                .expect("a compaction");
+
+            let report = shut_down(&run.service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+
+            assert_eq!(report.operation_at_shutdown(), None);
+        });
+    }
+
     #[test]
     fn an_unjoined_scheduler_stops_everything_after_it() {
         bounded(|| {
@@ -1968,5 +3014,396 @@ mod tests {
         );
         assert_eq!(report.durable_work_settled(), Some(true));
         run.assert_released();
+    }
+
+    /// Close after settlement on another thread, so that a call that never returns fails the test.
+    fn late_close(service: &Arc<ExecutionService>) -> Receiver<LateCloseStatus> {
+        let service = Arc::clone(service);
+        let (status_tx, status) = mpsc::channel();
+        std::thread::spawn(move || {
+            let status = service.close_after_settlement();
+            drop(service);
+            status_tx.send(status)
+        });
+        status
+    }
+
+    fn returned(service: &Arc<ExecutionService>) -> LateCloseStatus {
+        late_close(service)
+            .recv_timeout(BOUND)
+            .expect("the late close returns")
+    }
+
+    fn ran(status: LateCloseStatus) -> LateClose {
+        match status {
+            LateCloseStatus::Ran(late) => late,
+            other => panic!("the late close did not run: {other:?}"),
+        }
+    }
+
+    impl Run {
+        /// Shut down with `count` faults in `op`, enough to leave the durable work unfinished.
+        fn shut_down_unfinished(&self, op: DurableOp, count: usize) -> ShutdownReport {
+            for _ in 0..count {
+                self.fail(op);
+            }
+            let report = shut_down(&self.service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+            assert_eq!(report.durable_work_settled(), Some(false));
+            assert_eq!(report.release_status(), Some(ReleaseStatus::NotCompleted));
+            report
+        }
+
+        fn late_log_closes(&self) -> usize {
+            let runs = self.lifecycle().durable_runs();
+            runs.iter().filter(|&&op| op == DurableOp::LateLogs).count()
+        }
+
+        fn assert_closed_late(&self) {
+            assert!(self.service.db_cell().is_released());
+            assert!(self.service.read_executor_db_cell().is_released());
+            assert!(!self.claim.is_active(), "the claim is held");
+            drop(Database::open(&self.path).expect("the database is closed"));
+        }
+    }
+
+    const CLOSED_LOGS: LogOutcomes = LogOutcomes {
+        service: LogOutcome::Completed,
+        host: LogOutcome::Absent,
+    };
+
+    /// The drain-limit events seen since the last call.
+    fn drain_waits(events: &Receiver<TestEvent>) -> usize {
+        events
+            .try_iter()
+            .filter(|event| matches!(event, TestEvent::ReaderDrainBounded(_)))
+            .count()
+    }
+
+    #[test]
+    fn a_log_step_that_unwound_leaves_both_logs_for_the_late_close() {
+        bounded(|| {
+            let mut run = Run::new("late-logs");
+            let sinks = MemoryGovernor::new(256 << 20);
+            run.service
+                .adopt_host_log(host_log(&sinks))
+                .expect("adopted");
+            let held = sinks.in_use_by(MemoryOwner::Logging);
+            assert!(held > 0);
+
+            // `JoinWriter`, then `JoinLog` running it first.
+            let report = run.shut_down_unfinished(DurableOp::Writer, 2);
+
+            assert_eq!(
+                report.step_outcomes(),
+                steps_except(&[
+                    (ShutdownStep::JoinWriter, PANICKED),
+                    (ShutdownStep::JoinLog, PANICKED),
+                    UNRELEASED,
+                ])
+            );
+            assert_eq!(report.log_outcomes(), None);
+            assert_eq!(sinks.in_use_by(MemoryOwner::Logging), held);
+            run.assert_left_open();
+
+            // Finishing the work first leaves the late close still to do.
+            assert!(run.service.finish_durable_work());
+            run.assert_left_open();
+
+            let close = run.hold(DurableOp::Close, false);
+            let status = late_close(&run.service);
+            close.wait_until_arrived();
+            // Both logs are closed by the time the database is.
+            assert!(run.log_closed.load(Ordering::SeqCst), "service log open");
+            assert_eq!(sinks.in_use_by(MemoryOwner::Logging), 0);
+            close.open();
+            let late = ran(status.recv_timeout(BOUND).expect("the late close returns"));
+
+            let both = LogOutcomes {
+                service: LogOutcome::Completed,
+                host: LogOutcome::Completed,
+            };
+            assert_eq!(late.log_outcomes(), Some(both));
+            assert_eq!(late.reader_drain(), None);
+            assert_eq!(late.release_status(), RELEASED);
+            assert_eq!(late.close_detail(), None);
+            assert_eq!(run.report(), report, "the report is as published");
+            run.assert_closed_late();
+        });
+    }
+
+    #[test]
+    fn a_drain_that_never_waited_runs_before_the_logs() {
+        bounded(|| {
+            const WAIT: Duration = Duration::from_secs(3);
+            for (op, faults, waited) in [
+                (DurableOp::Scheduler, 4, false),
+                (DurableOp::Writer, 2, true),
+            ] {
+                let run = Run::start_with(
+                    "late-drain",
+                    WriterHook::default(),
+                    grax_storage::FaultPlan::new(),
+                    reader_drain(WAIT),
+                );
+                let runtime = runtime();
+                let hold = run.service.hold_reads_until_dropped();
+                let _context = runtime.enter();
+                let mut read = Box::pin(
+                    run.service
+                        .execute_read("RETURN 1".to_owned(), HashMap::new()),
+                );
+                assert!(poll_once(&mut read).is_pending());
+                while hold.parked() != 1 {
+                    std::thread::yield_now();
+                }
+                run.shut_down_unfinished(op, faults);
+                assert_eq!(drain_waits(&run.events), usize::from(waited));
+
+                let started = Instant::now();
+                let status = late_close(&run.service);
+                if !waited {
+                    while !matches!(
+                        run.events.recv_timeout(BOUND).expect("the late drain"),
+                        TestEvent::ReaderDrainBounded(limit) if limit == WAIT
+                    ) {}
+                    assert!(!run.log_closed.load(Ordering::SeqCst), "log closed first");
+                }
+                let late = ran(status.recv_timeout(BOUND).expect("the late close returns"));
+
+                assert_eq!(drain_waits(&run.events), 0, "a second drain");
+                if waited {
+                    assert_eq!(late.reader_drain(), None);
+                } else {
+                    assert!(started.elapsed() >= WAIT);
+                    assert_eq!(late.reader_drain(), Some(StepOutcome::TimedOut));
+                }
+                assert_eq!(late.log_outcomes(), Some(CLOSED_LOGS));
+                assert_eq!(late.release_status(), ReleaseStatus::NotCompleted);
+                assert_eq!(late.close_detail(), Some(CloseDetail::ReadersOutstanding));
+                assert_eq!(hold.parked(), 1, "the read was not interrupted");
+                assert!(matches!(
+                    run.service.take_retained_database(),
+                    Some(RetainedDatabase::Facade(_))
+                ));
+                assert!(run.service.take_retained_database().is_none(), "given once");
+                drop(hold);
+                drop(runtime.block_on(read));
+            }
+        });
+    }
+
+    #[test]
+    fn concurrent_late_closes_run_once() {
+        bounded(|| {
+            let mut run = Run::new("late-twice");
+            run.shut_down_unfinished(DurableOp::Writer, 2);
+            let close = run.hold(DurableOp::Close, false);
+
+            let first = late_close(&run.service);
+            close.wait_until_arrived();
+            let second = late_close(&run.service);
+            assert!(
+                second.recv_timeout(DEADLINE).is_err(),
+                "the second caller did not wait for the first"
+            );
+            close.open();
+
+            let first = ran(first.recv_timeout(BOUND).expect("the first returns"));
+            assert_eq!(first.release_status(), RELEASED);
+            let second = second.recv_timeout(BOUND).expect("the second returns");
+            assert_eq!(second, LateCloseStatus::Ran(first.clone()));
+            assert_eq!(returned(&run.service), LateCloseStatus::Ran(first));
+            assert_eq!(run.late_log_closes(), 1);
+        });
+    }
+
+    #[test]
+    fn a_failed_late_close_is_final() {
+        bounded(|| {
+            let spent = CloseDetail::LimitSpent {
+                step: CloseStep::Entry,
+            };
+            for (case, status, detail) in [
+                ("refused", ReleaseStatus::Refused, SHARED),
+                ("no-time", ReleaseStatus::NotCompleted, spent),
+                ("panic", ReleaseStatus::NotCompleted, CloseDetail::Panicked),
+            ] {
+                let mut options = HostedOptions::default();
+                if case == "no-time" {
+                    options.close_limits.time_limit = Duration::ZERO;
+                }
+                let plan = grax_storage::FaultPlan::new();
+                let run = Run::start_with(case, WriterHook::default(), plan.clone(), options);
+                let outside =
+                    (case == "refused").then(|| run.service.db_cell().clone_db().storage().clone());
+                run.shut_down_unfinished(DurableOp::Writer, 2);
+                if case == "panic" {
+                    plan.arm_close_panic(CloseFaultPoint::SyncLog);
+                }
+
+                let late = ran(returned(&run.service));
+
+                assert_eq!(late.release_status(), status, "{case}");
+                assert_eq!(late.close_detail(), Some(detail), "{case}");
+                assert_eq!(late.log_outcomes(), Some(CLOSED_LOGS), "{case}");
+                drop(outside);
+                // Nothing now stands in the way, and still nothing is tried again.
+                assert_eq!(returned(&run.service), LateCloseStatus::Ran(late), "{case}");
+                assert_eq!(run.late_log_closes(), 1, "{case}");
+                if case == "panic" {
+                    assert!(run.service.take_retained_database().is_none());
+                } else {
+                    run.close_retained_storage();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_step_that_unwinds_in_a_late_close_is_recorded_and_not_repeated() {
+        bounded(|| {
+            let run = Run::new("late-logs-unwind");
+            run.shut_down_unfinished(DurableOp::Writer, 2);
+            run.fail(DurableOp::LateLogs);
+            let late = ran(returned(&run.service));
+            assert_eq!(late.log_outcomes(), None);
+            assert_eq!(late.release_status(), RELEASED);
+            assert_eq!(late.close_detail(), None);
+            assert_eq!(returned(&run.service), LateCloseStatus::Ran(late));
+            assert!(!run.log_closed.load(Ordering::SeqCst), "run again");
+            run.assert_closed_late();
+
+            let run = Run::new("late-release-unwind");
+            run.shut_down_unfinished(DurableOp::Writer, 2);
+            run.fail(DurableOp::LateRelease);
+            let late = ran(returned(&run.service));
+            assert_eq!(late.log_outcomes(), Some(CLOSED_LOGS));
+            assert_eq!(late.release_status(), ReleaseStatus::NotCompleted);
+            assert_eq!(late.close_detail(), Some(CloseDetail::Panicked));
+            assert_eq!(returned(&run.service), LateCloseStatus::Ran(late));
+            assert!(!run.service.db_cell().is_released(), "run again");
+
+            // The close is done by the time of this unwind.
+            let mut run = Run::new("late-close-unwind");
+            run.shut_down_unfinished(DurableOp::Writer, 2);
+            let close = run.hold(DurableOp::Close, true);
+            let status = late_close(&run.service);
+            close.wait_until_arrived();
+            close.open();
+            let late = ran(status.recv_timeout(BOUND).expect("the late close returns"));
+            assert_eq!(late.release_status(), RELEASED);
+            assert_eq!(late.close_detail(), None);
+            assert_eq!(returned(&run.service), LateCloseStatus::Ran(late));
+            run.assert_closed_late();
+        });
+    }
+
+    #[test]
+    fn a_drain_run_late_with_no_reader_completes() {
+        bounded(|| {
+            let run = Run::new("late-drain-clean");
+            run.shut_down_unfinished(DurableOp::Scheduler, 4);
+
+            let late = ran(returned(&run.service));
+
+            assert_eq!(late.reader_drain(), Some(StepOutcome::Completed));
+            assert_eq!(late.release_status(), RELEASED);
+            run.assert_closed_late();
+        });
+    }
+
+    #[test]
+    fn a_drain_that_unwinds_in_a_late_close_does_not_stop_it() {
+        bounded(|| {
+            let run = Run::new("late-drain-unwind");
+            run.shut_down_unfinished(DurableOp::Scheduler, 4);
+            run.fail(DurableOp::LateDrain);
+
+            let late = ran(returned(&run.service));
+
+            assert_eq!(late.reader_drain(), Some(PANICKED));
+            assert_eq!(late.log_outcomes(), Some(CLOSED_LOGS));
+            assert_eq!(late.release_status(), RELEASED);
+            assert_eq!(returned(&run.service), LateCloseStatus::Ran(late));
+            assert_eq!(run.late_log_closes(), 1);
+            run.assert_closed_late();
+        });
+    }
+
+    #[test]
+    fn a_late_close_step_runs_under_the_panic_guard_and_leaves_no_location() {
+        crate::panic_hook::install_sanitizing_panic_hook();
+        assert!(contained_step(|| assert!(crate::panic_hook::guarded())));
+        assert!(!contained_step(|| panic!("inside a step")));
+        assert_eq!(take_stashed_location(), None);
+    }
+
+    #[test]
+    fn no_late_close_is_owed_or_run_early() {
+        bounded(|| {
+            // A refused release with the work finished.
+            let run = Run::new("late-not-due");
+            assert_eq!(returned(&run.service), LateCloseStatus::NotDue);
+            let outside = run.service.db_cell().clone_db().storage().clone();
+            run.shut_down_unreleased(ReleaseStatus::Refused, SHARED);
+            drop(outside);
+            assert_eq!(returned(&run.service), LateCloseStatus::NotDue);
+            run.close_retained_storage();
+
+            let cleanup = temporary("late-embedded");
+            let path = cleanup.path().expect("reserved path");
+            let db = Database::create(&path).expect("create database");
+            let _scratch = Scratch(cleanup);
+            let embedded =
+                ExecutionService::start(db, ServerConfig::default()).expect("embedded start");
+            assert_eq!(embedded.shutdown(), ShutdownResult::Stopped);
+            assert_eq!(returned(&embedded), LateCloseStatus::NotDue);
+
+            // While a shutdown is running.
+            let run = Run::new("late-early");
+            let write = run.held_commit();
+            let shutdown = shut_down(&run.service);
+            wait_until_parked(&run.events, WorkClass::Writer);
+            assert_eq!(returned(&run.service), LateCloseStatus::NotDue);
+            run.release.0.release_blocked_commit();
+            runtime().block_on(write).expect("the commit's own outcome");
+            shutdown.recv_timeout(BOUND).expect("shutdown returns");
+
+            // The join fails twice in the shutdown and once in the first late close.
+            let run = Run::new("late-unsettled");
+            run.fail(DurableOp::Writer);
+            let report = run.shut_down_unfinished(DurableOp::Writer, 2);
+            assert_eq!(returned(&run.service), LateCloseStatus::Unsettled);
+            run.assert_left_open();
+            assert_eq!(run.report(), report, "the report is as published");
+            assert_eq!(ran(returned(&run.service)).release_status(), RELEASED);
+            run.assert_closed_late();
+        });
+    }
+
+    #[test]
+    fn a_late_close_carries_the_write_that_finished_after_the_report() {
+        bounded(|| {
+            let run = Run::new("late-write");
+            let write = run.held_commit();
+            let report = run.shut_down_unfinished(DurableOp::Commits, 5);
+            let then = report.writes_at_shutdown().expect("recorded");
+            assert!(then.entries().is_empty());
+
+            let status = late_close(&run.service);
+            run.release.0.release_blocked_commit();
+            runtime().block_on(write).expect("the commit's own outcome");
+            let late = ran(status.recv_timeout(BOUND).expect("the late close returns"));
+
+            let writes = late.writes().expect("recorded");
+            assert_eq!(writes.entries().len(), 1);
+            assert_eq!(writes.entries()[0].status(), WriteStatus::Committed);
+            assert_eq!(writes.unpublished(), 0);
+            assert_eq!(late.release_status(), RELEASED);
+            assert_eq!(run.report(), report, "the report is as published");
+            run.assert_closed_late();
+        });
     }
 }

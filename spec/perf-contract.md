@@ -43,6 +43,11 @@ built on top.
 | Clean startup / post-crash recovery | seconds-scale at target DB sizes |
 | Neo4j comparison | reported per release on the workload set — **an aspirational lens, never a v1 gate.** Two narrow, real exceptions: one gate is on Grax's *own* measured adjacency-throughput floors (defer/adopt/blocked), not on beating Neo4j; another is on the *completeness* of the published comparison (every declared-publishable cell has a real number), not its outcome. Neither requires Grax to win — this row's "win or lose, published" framing (above) still holds. |
 
+**Condition on the next use of `perf-gate` and the Neo4j comparison report.** The records these read do
+not name the storage engine they were measured on. Neither is used for a new decision, claim or
+published figure until the programs that feed it record the storage engine and both `perf-gate` and the
+report refuse a record without one.
+
 ## 3. Target datasets (the benchmarks use these)
 
 - **Sizes**: small (~1e5 nodes), medium (~1e7), large (~1e8+ edges).
@@ -210,8 +215,10 @@ compared with the full cache capacity) and the resident-memory ceiling are **sof
   sample after each step. Off Linux the resident reading is a fixed injected figure, so those runs do
   not measure resident memory. A run at the default budget with real resident readings has not been
   made; a probe for it exists and has not been run. No timing is recorded.
-- **The server does not consume this state.** There is no endpoint, wire field, metric or readiness
-  policy for it; that is later work.
+- **The server consumes this state for readiness only.** Pressure, or a failure to read it, makes a
+  service not ready. After pressure it stays so until the state has been seen clear for 10 s; a
+  state that could not be read starts no such hold. No endpoint, wire field or metric carries it
+  yet.
 
 ## 5. Workloads (goals measured per workload)
 
@@ -225,4 +232,4 @@ storage amplification**, each tagged hard-floor or aspirational per §1–§2.
 Separate **in-process vs server vs protocol** overhead; **warm vs cold** cache; pinned
 Neo4j/JVM/heap/GC/config; pinned dataset **seed**; index definitions; batch sizes; client concurrency;
 hardware/storage medium. Micro-benches (`criterion`) carry saved baselines with a regression gate on
-the bench host; the macro **vs-Neo4j** report is published per release — **win or lose**.
+the bench host; the macro **vs-Neo4j** report is published per release — **win or lose** — subject to the condition in §2.

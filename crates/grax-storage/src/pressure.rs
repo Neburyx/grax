@@ -113,9 +113,9 @@ pub struct Unverified {
 /// spurious for the moment of the read; the next call recomputes. Signals overlap by design (one
 /// cause, such as write-buffer reservations charged to the cache, can raise several) and nothing
 /// is subtracted. `Normal` with a non-empty `unverified` means no signal was raised by the
-/// figures that were read, and the listed ones could not be verified. Nothing acts on this state
-/// yet; it is an observation only. The server exposes no endpoint, wire field, metric or readiness
-/// policy for it.
+/// figures that were read, and the listed ones could not be verified. It is an observation:
+/// nothing here acts on it. The server counts it as a reason not to be ready; it is on no endpoint,
+/// wire field or metric.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryPressure {
     pub state: PressureState,

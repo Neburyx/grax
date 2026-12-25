@@ -17,9 +17,12 @@ mod http;
 mod lifecycle;
 mod listener;
 mod listener_control;
+mod operator;
 mod panic_hook;
 mod query_registry;
 mod read_executor;
+pub mod readiness;
+mod request_checks;
 mod resolver;
 mod runtime_bridge;
 mod service;
@@ -62,11 +65,14 @@ pub use bootstrap::{
 pub use config::ServerConfig;
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
 pub use grax_storage::{CloseLimits, CloseStep};
-pub use host::{run_host, ExitClass, HostInput, HostRun};
+pub use host::{run_host, ExitClass, HostInput, HostRun, HostStop};
 pub use host_log::{
     HostLog, HostLogMonitor, HostLogWriter, LogAttachError, LogCloser, LogOutcome, LogOutcomes,
 };
-pub use hosted::{CloseDetail, HostedOptions, ReleaseStatus, RetainedDatabase, ShutdownDeadlines};
+pub use hosted::{
+    CloseDetail, HostedOptions, LateClose, LateCloseStatus, ReleaseStatus, RetainedDatabase,
+    ShutdownDeadlines,
+};
 // The minimal public shutdown facade: the step names, their
 // outcomes and causes, the closed terminal status, an immutable post-hoc report, and one
 // listener-free async trigger. Deliberately narrower than the internal `lifecycle`/
@@ -74,6 +80,7 @@ pub use hosted::{CloseDetail, HostedOptions, ReleaseStatus, RetainedDatabase, Sh
 // internal result/failure/barrier-outcome type, listener spawn/join wrapper, or the listener-owning
 // `shutdown_and_join` bridge is exported here — only this crate-root vocabulary and entry point.
 pub use lifecycle::{FailureCause, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome};
+pub use operator::{CompactionError, OperationAtShutdown, OperationKind, OperationOutcome};
 pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdownError};
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
 // HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, and the Slice 18 admin

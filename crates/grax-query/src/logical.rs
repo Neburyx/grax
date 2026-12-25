@@ -203,10 +203,12 @@ impl PatternGraphPlan {
                     .iter()
                     .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
         }) || self.relationships.iter().any(|e| {
-            matches!(e.rel_type, BoundRelType::Unknown(_))
-                || e.prop_filters
-                    .iter()
-                    .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
+            // A range that starts at zero matches its start node with no relationship at all.
+            !e.var_length.as_ref().is_some_and(|v| v.min == Some(0))
+                && (matches!(e.rel_type, BoundRelType::Unknown(_))
+                    || e.prop_filters
+                        .iter()
+                        .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_))))
         })
     }
 }

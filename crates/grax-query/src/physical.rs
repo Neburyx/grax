@@ -45,7 +45,7 @@ use crate::logical::{
     LogicalStatement, PatternGraphPlan, PlanStep, SeedKind, SelectionState,
 };
 use crate::optimize::{index_seek_candidate, slot_known_labels, SeekAtom, SeekSource, ValueSource};
-use crate::pattern::Direction as PatternDirection;
+use crate::pattern::{Direction as PatternDirection, VarLength};
 use crate::span::Span;
 use crate::statement::{OrderItem, ReturnItem, StatementModifier};
 
@@ -810,6 +810,15 @@ fn driving_side(
     }
 }
 
+/// The range's upper end. A type the store does not know matches no relationship, so a range that
+/// reaches this point with one (it starts at zero) stops there.
+fn longest_path(rel: &LogicalRelationship, range: &VarLength) -> Option<i64> {
+    match rel.rel_type {
+        BoundRelType::Unknown(_) => Some(0),
+        _ => range.max,
+    }
+}
+
 fn lower_expand(
     graph: &PatternGraphPlan,
     rel: &LogicalRelationship,
@@ -833,7 +842,7 @@ fn lower_expand(
             edge: rel.slot,
             edge_order,
             min: var_length.min,
-            max: var_length.max,
+            max: longest_path(rel, var_length),
             rel_type: rel.rel_type.clone(),
             direction,
             edge_prop_filters: rel.prop_filters.clone(),
@@ -915,7 +924,7 @@ fn lower_close(
             edge: rel.slot,
             edge_order,
             min: var_length.min,
-            max: var_length.max,
+            max: longest_path(rel, var_length),
             rel_type: rel.rel_type.clone(),
             direction,
             edge_prop_filters: rel.prop_filters.clone(),

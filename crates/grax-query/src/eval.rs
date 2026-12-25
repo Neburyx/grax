@@ -27,7 +27,7 @@ use std::collections::HashMap;
 
 use grax_core::cmp::{self, Trilean};
 use grax_core::{DatabaseId, NodeId, PropKeyId, Value};
-use grax_storage::{Catalog, QueryReadProduct};
+use grax_storage::{Catalog, QueryReadProduct, RefCatalog};
 use grax_traverse::{EvalCell, Frame, TraverseError};
 
 use crate::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
@@ -174,6 +174,24 @@ fn read_node_prop<R: QueryReadProduct>(
         .node(id, ctx.db)?
         .ok_or(TraverseError::Dangling("node"))?;
     Ok(snap.props.get(&prop).cloned().unwrap_or(Value::Null))
+}
+
+/// `base.key` as an expression reads it, for a caller that holds no expression. The name is looked
+/// up now, so a property that the running statement wrote for the first time is found.
+pub(crate) fn property_of<R: QueryReadProduct>(
+    base: &EvalCell,
+    key: &str,
+    view: &R,
+    db: DatabaseId,
+) -> Result<EvalCell, TraverseError> {
+    let ctx = EvalCtx {
+        view,
+        catalog: &RefCatalog::new(view),
+        params: &HashMap::new(),
+        scope: &BTreeMap::new(),
+        db,
+    };
+    read_property(base, key, &ctx)
 }
 
 fn read_property<R: QueryReadProduct>(

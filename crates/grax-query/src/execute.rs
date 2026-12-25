@@ -54,7 +54,7 @@ use crate::bind::{
     BoundRemoveClause, BoundRemoveItem, BoundSetClause, BoundSetItem, BoundValueAnchorSource,
     NodeBinding, Slot,
 };
-use crate::eval::{eval, eval_predicate, EvalCtx};
+use crate::eval::{eval, eval_predicate, property_of, EvalCtx};
 use crate::explain::render_plan_with_caps;
 use crate::logical::AggregateItem;
 use crate::optimize::{SeekAtom, SeekSource, ValueSource};
@@ -239,25 +239,29 @@ fn correlated_value<R: QueryReadProduct>(
             grax_traverse::EvalCell::Value(value) => Some(value.clone()),
             _ => None,
         },
-        BoundValueAnchorSource::OtherField { slot, field } => match frame.get(slot.0) {
-            grax_traverse::EvalCell::Value(Value::Map(values)) => values.get(field).cloned(),
-            grax_traverse::EvalCell::Map(values) => match values.get(field) {
-                Some(grax_traverse::EvalCell::Value(value)) => Some(value.clone()),
+        BoundValueAnchorSource::OtherField { slot, field } => {
+            match property_of(frame.get(slot.0), field, view, db)? {
+                grax_traverse::EvalCell::Value(value) => Some(value),
                 _ => None,
-            },
-            _ => None,
-        },
+            }
+        }
         BoundValueAnchorSource::NodeProperty { slot, property } => {
-            let BoundPropKey::Known(property) = property else {
+            let cell = frame.get(slot.0);
+            let grax_traverse::EvalCell::NodeRef(node) = cell else {
                 return Ok(None);
             };
-            let grax_traverse::EvalCell::NodeRef(node) = frame.get(slot.0) else {
-                return Ok(None);
-            };
-            let snapshot = view
-                .node(*node, db)?
-                .ok_or(TraverseError::Dangling("node"))?;
-            snapshot.props.get(property).cloned()
+            match property {
+                BoundPropKey::Known(property) => {
+                    let snapshot = view
+                        .node(*node, db)?
+                        .ok_or(TraverseError::Dangling("node"))?;
+                    snapshot.props.get(property).cloned()
+                }
+                BoundPropKey::Unknown(name) => match property_of(cell, name, view, db)? {
+                    grax_traverse::EvalCell::Value(value) => Some(value),
+                    _ => None,
+                },
+            }
         }
     };
     Ok(value.filter(|value| !matches!(value, Value::Null)))

@@ -1590,8 +1590,8 @@ pub fn drive_write_autocommit_with_fallible_entry<R>(
 /// *caller* exactly once, immediately around itself (`grax-server`'s `process_job`/`process_batch`
 /// own the `ExecutionUnitPanicGuard`/`catch_unwind` machinery — private to that crate). For a batch
 /// specifically, the caller must be the one to catch each member's own call, because only the
-/// caller knows whether other members already share the same `write` and must be told
-/// `BatchAborted` rather than have their own panic guard/log emitted redundantly.
+/// caller knows whether other members already share the same `write` and must be rolled back
+/// rather than have their own panic guard/log emitted redundantly.
 #[allow(clippy::too_many_arguments)]
 pub fn drive_write_batch_member(
     db: &Database,

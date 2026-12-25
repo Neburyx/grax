@@ -5699,6 +5699,7 @@ mod write_record_tests {
                 mute_events: true,
                 ..WriterHook::default()
             };
+            let run_again = Arc::clone(&hook.groups_run_again);
             let service = ExecutionService::start_hosted_with_writer_hook(db, config(3, 3), hook)
                 .expect("start");
             let _open_first = first.opener();
@@ -5723,6 +5724,7 @@ mod write_record_tests {
             assert_eq!(finish(a), Err(ErrorCode::OutcomeUnknown));
             assert_eq!(finish(b), Err(ErrorCode::OutcomeUnknown));
             assert_eq!(members.lock().unwrap().len(), 2, "the two shared a commit");
+            assert_eq!(run_again.load(Ordering::SeqCst), 0, "neither is run again");
             let report = shutdown.join().expect("shutdown");
             let unknown = |id: &str| AwaitedWrite {
                 request_id: Some(id.into()),

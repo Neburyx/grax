@@ -1,6 +1,9 @@
 //! Every surface that says whether the server should be given work, each read and held equal to one
 //! expected answer at one generation.
 
+// Each test binary that takes this in uses a part of it.
+#![allow(dead_code)]
+
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -21,6 +24,8 @@ use crate::support;
 /// The greatest age of a reading that still counts, as the server has it.
 const FRESHNESS: Duration = Duration::from_secs(5);
 
+const STOP_REQUESTED: &str = "store_scheduler_state{state=\"shutdown_requested\"} 1";
+
 /// The answer every surface must give, written out by the test.
 #[derive(Clone, Copy, Debug)]
 pub struct Expected {
@@ -32,7 +37,29 @@ pub struct Expected {
     pub health: StorageHealthState,
     pub observed: StorageHealthState,
     pub pressure: Option<PressureState>,
+    pub service: ServiceState,
+    /// The scheduler's state, its failed ticks in a row and whether it waits its longest.
+    pub scheduler: &'static str,
+    pub failures: u64,
+    pub at_ceiling: bool,
+    /// Whether the store was read within the freshness bound. Once the polls end, it ages.
+    pub fresh: bool,
 }
+
+/// A running service that is ready, over a sound store and an idle scheduler.
+pub const READY: Expected = Expected {
+    readiness: Readiness::Ready,
+    reasons: &[],
+    held: &[],
+    health: StorageHealthState::Healthy,
+    observed: StorageHealthState::Healthy,
+    pressure: Some(PressureState::Normal),
+    service: ServiceState::Running,
+    scheduler: "running",
+    failures: 0,
+    at_ceiling: false,
+    fresh: true,
+};
 
 const READINESS: [(Readiness, &str); 3] = [
     (Readiness::Ready, "ready"),
@@ -71,7 +98,7 @@ fn readiness_name(readiness: Readiness) -> &'static str {
     found.expect("a readiness").1
 }
 
-fn health_name(health: StorageHealthState) -> &'static str {
+pub fn health_name(health: StorageHealthState) -> &'static str {
     let found = HEALTH.iter().find(|(value, _)| *value == health);
     found.expect("a health state").1
 }
@@ -88,6 +115,17 @@ fn observed_name(observed: ObservedCondition) -> &'static str {
     match observed {
         ObservedCondition::Absent => "absent",
         ObservedCondition::Unknown => "unknown",
+    }
+}
+
+fn state_name(state: ServiceState) -> &'static str {
+    match state {
+        ServiceState::Running => "running",
+        ServiceState::Draining => "draining",
+        ServiceState::Stopping => "stopping",
+        ServiceState::Stopped => "stopped",
+        ServiceState::Failed => "failed",
+        _ => panic!("a new service state"),
     }
 }
 
@@ -175,7 +213,7 @@ async fn grpc_health(service: &Arc<ExecutionService>) -> Value {
 fn is_expected(snapshot: &ReadinessSnapshot, expected: &Expected) -> bool {
     let assessment = &snapshot.evaluation.assessment;
     let held = snapshot.evaluation.held.iter();
-    snapshot.lifecycle == ServiceState::Running
+    snapshot.lifecycle == expected.service
         && assessment.readiness == expected.readiness
         && assessment.reasons == expected.reasons
         && assessment.health == expected.health
@@ -237,7 +275,7 @@ fn check_health(
 ) {
     assert_eq!(health["generation"], snapshot.generation, "{transport}");
     let members = [
-        ("state", json!("running")),
+        ("state", json!(state_name(expected.service))),
         ("readiness", json!(readiness_name(expected.readiness))),
         ("reasons", json!(names(expected.reasons.iter().copied()))),
         ("holds", holds(expected, snapshot)),
@@ -257,14 +295,15 @@ fn check_health(
     let errors = &storage["background_errors"];
     assert_eq!(*errors, background_errors, "{transport}");
     let age = storage["observed_age_ms"].as_u64().expect("an age");
-    assert!(u128::from(age) < FRESHNESS.as_millis(), "{transport} {age}");
+    let young = u128::from(age) < FRESHNESS.as_millis();
+    assert_eq!(young, expected.fresh, "{transport}: read {age} ms ago");
 }
 
 /// The families of `GET /metrics` that are read from the readiness answer.
 const FROM_THE_ANSWER: [&str; 9] = [
     "store_readiness",
     "store_service_state",
-    "store_memory_pressure",
+    "store_memory_pressure{",
     "store_observed_storage_health",
     "store_health_state",
     "store_background_errors",
@@ -273,7 +312,7 @@ const FROM_THE_ANSWER: [&str; 9] = [
     "store_scheduler_backoff_at_ceiling",
 ];
 
-/// Every sample those families must have, for a scheduler that runs and has not failed.
+/// Every sample those families must have.
 fn samples(
     expected: &Expected,
     snapshot: &ReadinessSnapshot,
@@ -293,7 +332,7 @@ fn samples(
     }
     for state in ["running", "draining", "stopping", "stopped", "failed"] {
         let series = format!("store_service_state{{state=\"{state}\"}}");
-        flag(series, state == "running");
+        flag(series, state == state_name(expected.service));
     }
     for state in ["clear", "pressured", "unknown"] {
         let series = format!("store_memory_pressure{{state=\"{state}\"}}");
@@ -307,7 +346,7 @@ fn samples(
     }
     for state in ["running", "shutdown_requested", "stopped", "panicked"] {
         let series = format!("store_scheduler_state{{state=\"{state}\"}}");
-        flag(series, state == "running");
+        flag(series, state == expected.scheduler);
     }
     for (reason, observed) in expected.held {
         for of in ["absent", "unknown"] {
@@ -331,8 +370,10 @@ fn samples(
         snapshot.generation
     ));
     wanted.insert(format!("store_background_errors {background_errors}"));
-    wanted.insert("store_scheduler_consecutive_failures 0".to_owned());
-    wanted.insert("store_scheduler_backoff_at_ceiling 0".to_owned());
+    let failures = expected.failures;
+    wanted.insert(format!("store_scheduler_consecutive_failures {failures}"));
+    let at_ceiling = u8::from(expected.at_ceiling);
+    wanted.insert(format!("store_scheduler_backoff_at_ceiling {at_ceiling}"));
     wanted
 }
 
@@ -354,10 +395,8 @@ fn check_metrics(
         .lines()
         .find_map(|line| line.strip_prefix("store_sample_age_seconds{group=\"health\"} "))
         .expect("an age of the health figures");
-    assert!(
-        age.parse::<f64>().unwrap() < FRESHNESS.as_secs_f64(),
-        "{age}"
-    );
+    let young = age.parse::<f64>().unwrap() < FRESHNESS.as_secs_f64();
+    assert_eq!(young, expected.fresh, "read {age} s ago");
 }
 
 /// Whether the last logged change says what is expected. The generation is not part of this: it also
@@ -371,6 +410,39 @@ fn is_told(line: &str, expected: &Expected) -> bool {
         && field(line, "held") == held
 }
 
+/// A service that drains with its scheduler already stopped, which is a reason only while it runs,
+/// as its last logged line says it.
+pub const DRAINING: Expected = Expected {
+    readiness: Readiness::NotReady,
+    reasons: &[Reason::Draining],
+    service: ServiceState::Draining,
+    scheduler: "stopped",
+    ..READY
+};
+
+/// What is left once the polls of a shut-down service have aged: nothing read of the store counts.
+pub const fn ended(state: ServiceState, reasons: &'static [Reason]) -> Expected {
+    Expected {
+        reasons,
+        health: StorageHealthState::Unknown,
+        pressure: None,
+        service: state,
+        fresh: false,
+        ..DRAINING
+    }
+}
+
+/// A service that drains once its last poll has aged.
+pub const DRAINING_AGED: Expected = ended(
+    ServiceState::Draining,
+    &[Reason::Draining, Reason::StorageUnknown],
+);
+
+/// Whether a line is the one a shutdown writes, with the last poll still fresh or already aged.
+fn says_draining(line: &str) -> bool {
+    is_told(line, &DRAINING) || is_told(line, &DRAINING_AGED)
+}
+
 /// What the generation of the logged change is held to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Line {
@@ -378,6 +450,10 @@ enum Line {
     AtTheAnswer,
     /// The answer has risen since without a line, as a hold counts down or a later poll reads more.
     NotAbove,
+    /// A shutdown's one line, which says that the service drains.
+    Drain,
+    /// No line is written after that one, also for the states after draining.
+    AfterDrain,
 }
 
 /// One service and its log, walked from condition to condition.
@@ -386,6 +462,8 @@ pub struct Walk<'a> {
     log: &'a Log,
     /// The generation at which the condition before was compared.
     last: u64,
+    /// The line that said `draining`, once a drain was compared.
+    drained: Option<String>,
 }
 
 impl<'a> Walk<'a> {
@@ -394,62 +472,101 @@ impl<'a> Walk<'a> {
             service,
             log,
             last: 0,
+            drained: None,
         }
     }
 
     /// Holds every surface to `expected`, the logged change at the generation of the others.
     pub async fn same(&mut self, expected: Expected) {
-        self.all_say(expected, Line::AtTheAnswer).await;
+        self.all_say(&[expected], Line::AtTheAnswer).await;
     }
 
     /// Holds every surface to `expected`, the logged change at a generation no higher than the
     /// others'.
     pub async fn not_above(&mut self, expected: Expected) {
-        self.all_say(expected, Line::NotAbove).await;
+        self.all_say(&[expected], Line::NotAbove).await;
     }
 
-    /// Waits for one round in which the service gives `expected`, the last logged change says so
-    /// and the generation is the same before and after every surface was asked; then holds each
-    /// surface to it. A round that a change cut through compares nothing and is taken again. The
-    /// logged change is always a later one than the condition before was compared at.
-    async fn all_say(&mut self, expected: Expected, at: Line) {
+    /// Holds every surface to a draining service: each round to `fresh` or `aged`, whichever the
+    /// service then gives, as the last poll ages while nothing follows it.
+    pub async fn draining(&mut self, fresh: Expected, aged: Expected) {
+        self.all_say(&[fresh, aged], Line::Drain).await;
+    }
+
+    /// Holds every surface to `expected`, a state after draining, for which no line is written.
+    pub async fn after_draining(&mut self, expected: Expected) {
+        self.all_say(&[expected], Line::AfterDrain).await;
+    }
+
+    /// Waits for one round in which the service gives one of `answers`, the last logged change
+    /// says so and the generation is the same before and after every surface was asked; then holds
+    /// each surface to that answer. A round that a change cut through compares nothing and is taken
+    /// again. The logged change is a later one than the condition before was compared at, except
+    /// after draining, where it is still the draining one.
+    async fn all_say(&mut self, answers: &[Expected], at: Line) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let before = self.service.readiness();
+            let found = answers.iter().find(|answer| is_expected(&before, answer));
             let line = self.log.changes().pop();
-            if let Some(line) = line.filter(|line| is_told(line, &expected)) {
+            if let (Some(expected), Some(line)) = (found, line) {
                 let told: u64 = field(&line, "generation").parse().unwrap();
-                if told > self.last && is_expected(&before, &expected) {
+                let said = match (at, &self.drained) {
+                    (Line::AfterDrain, Some(drained)) => {
+                        assert_eq!(&line, drained, "a line after draining");
+                        true
+                    }
+                    // A line written once the poll had aged says nothing of a fresh answer.
+                    (Line::Drain | Line::AfterDrain, _) => {
+                        let fresh_over_aged = expected.fresh && is_told(&line, &DRAINING_AGED);
+                        says_draining(&line) && !fresh_over_aged && told > self.last
+                    }
+                    _ => is_told(&line, expected) && told > self.last,
+                };
+                if said {
                     let health = ok(self.service, "/health").await;
                     let http: Value = serde_json::from_str(&health).unwrap();
                     let grpc = grpc_health(self.service).await;
                     let metrics = ok(self.service, "/metrics").await;
                     let (status, ready) = get(self.service, "/ready").await;
-                    if self.service.readiness().generation == before.generation {
+                    // A stop is asked for before it is done, and only the metrics tell the two apart.
+                    let stopping = expected.scheduler == "stopped"
+                        && metrics.lines().any(|line| line == STOP_REQUESTED);
+                    if !stopping && self.service.readiness().generation == before.generation {
                         let errors = before
                             .last_reading
                             .and_then(|last| last.background_errors)
                             .expect("a count of background errors");
-                        check_health("HTTP", &http, &expected, &before, errors);
-                        check_health("gRPC", &grpc, &expected, &before, errors);
-                        check_metrics(&metrics, &expected, &before, errors);
-                        check_ready(status, &ready, &expected, &before);
+                        check_health("HTTP", &http, expected, &before, errors);
+                        check_health("gRPC", &grpc, expected, &before, errors);
+                        check_metrics(&metrics, expected, &before, errors);
+                        check_ready(status, &ready, expected, &before);
                         assert_eq!(field(&line, "engine_identity"), "rocksdb");
                         match at {
                             Line::AtTheAnswer => assert_eq!(told, before.generation, "{line}"),
-                            Line::NotAbove => assert!(told <= before.generation, "{line}"),
+                            Line::NotAbove | Line::Drain | Line::AfterDrain => {
+                                assert!(told <= before.generation, "{line}")
+                            }
+                        }
+                        if at == Line::Drain {
+                            self.drained = Some(line);
                         }
                         self.last = before.generation;
                         return;
                     }
                 }
             }
-            assert!(
-                Instant::now() < deadline,
-                "after {}: {expected:?}\n{before:?}\n{:?}",
-                self.last,
-                self.log.changes().last()
-            );
+            if Instant::now() >= deadline {
+                let (_, metrics) = get(self.service, "/metrics").await;
+                let scheduler = metrics.lines().find(|line| {
+                    line.starts_with("store_scheduler_state{") && line.ends_with(" 1")
+                });
+                panic!(
+                    "after {}: {answers:?}\n{before:?}\n{:?}\n{scheduler:?}",
+                    self.last,
+                    self.log.changes().last()
+                );
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }

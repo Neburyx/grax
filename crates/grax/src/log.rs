@@ -142,6 +142,17 @@ pub enum TracingInitError {
 
 const TRUNCATION_MARKER: &[u8] = b"...[grax:truncated]\n";
 
+/// Reads the number of events a [`LogSink`] has dropped.
+#[derive(Clone, Debug, Default)]
+pub struct DroppedEvents(Arc<AtomicU64>);
+
+impl DroppedEvents {
+    /// Events dropped so far: its channel was full, or the sink had closed.
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// A non-blocking log sink: a bounded channel drained by a dedicated writer thread.
 pub struct LogSink {
     tx: Arc<SyncSender<Vec<u8>>>,
@@ -212,6 +223,11 @@ impl LogSink {
     /// Number of events dropped due to channel saturation.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The drop count, readable after the sink has been handed elsewhere.
+    pub fn dropped_events(&self) -> DroppedEvents {
+        DroppedEvents(Arc::clone(&self.dropped))
     }
 
     /// A cloneable writer that only **enqueues** (no write I/O on the calling thread). Suitable for
@@ -646,6 +662,14 @@ mod phase5_tests {
             sink.dropped() > 0,
             "some events must be dropped on saturation"
         );
+        let handle = sink.dropped_events();
+        assert_eq!(handle.count(), sink.dropped());
+        w.write_all(&[0; 8]).unwrap();
+        for _ in 0..1000 {
+            w.write_all(b"event").unwrap();
+        }
+        // The same counter, not a copy of it.
+        assert_eq!(handle.count(), sink.dropped());
     }
 
     #[test]

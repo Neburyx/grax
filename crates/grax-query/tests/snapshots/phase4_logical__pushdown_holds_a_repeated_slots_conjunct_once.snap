@@ -115,6 +115,7 @@ LogicalParsedStatement {
                                         start: 16,
                                         end: 27,
                                     },
+                                    clause: 0,
                                 },
                                 LogicalRelationship {
                                     slot: None,
@@ -135,6 +136,7 @@ LogicalParsedStatement {
                                         start: 37,
                                         end: 48,
                                     },
+                                    clause: 0,
                                 },
                             ],
                             order: [],

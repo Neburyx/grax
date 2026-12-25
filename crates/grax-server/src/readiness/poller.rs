@@ -374,6 +374,36 @@ thread_local! {
     static PLANTED_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static PLANTED_SPAWN_FAILURE: std::cell::Cell<Option<Spawned>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Have the next poller started on this thread fail to start the named one of its two threads.
+#[cfg(test)]
+pub(crate) fn plant_spawn_failure(thread: Spawned) {
+    PLANTED_SPAWN_FAILURE.set(Some(thread));
+}
+
+/// The threads of a poller, in the order they are started.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Spawned {
+    Probe,
+    Publisher,
+}
+
+/// The planted failure to start `thread`, if there is one. Always `Ok` outside tests.
+fn planted_spawn(thread: Spawned) -> std::io::Result<()> {
+    #[cfg(test)]
+    if PLANTED_SPAWN_FAILURE.get() == Some(thread) {
+        PLANTED_SPAWN_FAILURE.set(None);
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    let _ = thread;
+    Ok(())
+}
+
 /// Run `hook` inside each poll, while it holds the database, and give the join `limit`.
 #[cfg(test)]
 pub(crate) fn plant_poll_hook(hook: impl FnMut() + Send + 'static, limit: Duration) {
@@ -469,6 +499,7 @@ impl Poller {
 
         let (shared, results, probing) =
             (Arc::clone(&self.shared), events.clone(), running.clone());
+        planted_spawn(Spawned::Probe)?;
         let probe_thread = std::thread::Builder::new()
             .name("grax-readiness-probe".to_owned())
             .spawn(move || {
@@ -491,12 +522,29 @@ impl Poller {
         let (seen, first) = watch::channel(());
         let _ = self.first.set(first);
         let shared = Arc::clone(&self.shared);
-        let watch_thread = std::thread::Builder::new()
-            .name("grax-readiness".to_owned())
-            .spawn(move || {
-                let _running = running;
-                publish(&shared, &received, &ask, &mut live, seen);
-            })?;
+        let publishing = move || {
+            let _running = running;
+            publish(&shared, &received, &ask, &mut live, seen);
+        };
+        let spawned = match planted_spawn(Spawned::Publisher) {
+            Ok(()) => std::thread::Builder::new()
+                .name("grax-readiness".to_owned())
+                .spawn(publishing),
+            // As a refused spawn does: the closure goes, and what it owns with it.
+            Err(error) => {
+                drop(publishing);
+                Err(error)
+            }
+        };
+        let watch_thread = match spawned {
+            Ok(thread) => thread,
+            Err(error) => {
+                // `ask` went with the closure, so the probe thread ends. It holds the database
+                // until then, which the caller is about to close.
+                let _ = probe_thread.join();
+                return Err(error);
+            }
+        };
 
         self.threads
             .started(events, ended, [probe_thread, watch_thread]);

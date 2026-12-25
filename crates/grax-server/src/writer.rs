@@ -55,7 +55,6 @@ use grax::{
     drive_write_autocommit_with_fallible_entry, drive_write_batch_member, ActiveServiceGuard,
     CollectedResultSet, Database, Error as GraxError,
 };
-use grax_core::resultcell::value_extra_bytes;
 use grax_core::{
     CancelSubscription, CancellationToken, Deadline, ErrorCode, MemoryGovernor, MemoryOwner,
     Reservation, ResourceLimit, StatementFailure, StatementOutcome, Value,
@@ -70,6 +69,7 @@ use grax_wire::WireTerminalReason;
 use tokio::sync::oneshot;
 
 use crate::lifecycle::{HandoffError, Lifecycle, SubmissionGuard, WorkHandoff, WorkRegistration};
+use crate::param_bytes::param_bytes;
 use crate::query_registry::{QueryRegistration, QueryTerminalClaimResult, QueryTerminalOutcome};
 use crate::resolver::{NameTableError, OwnedEntityNames, ResolvedStatementOutcome};
 use crate::ServerConfig;
@@ -1196,12 +1196,7 @@ impl ChargedParams {
         governor: &MemoryGovernor,
         params: HashMap<String, Value>,
     ) -> Result<Self, ResourceLimit> {
-        let bytes = params.iter().fold(0usize, |total, (name, value)| {
-            total
-                .saturating_add(size_of::<(String, Value)>())
-                .saturating_add(name.len())
-                .saturating_add(value_extra_bytes(value))
-        });
+        let bytes = param_bytes(&params);
         let charge = governor.try_reserve(MemoryOwner::Query, bytes)?;
         Ok(Self {
             params,

@@ -8,20 +8,21 @@ use grax_storage::{IndexJobId, MemoryClassName};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 use super::catalogue::{Group, Kind, Signal, Unit, METRICS};
+use super::operator::{self, OperatorMetrics, RequestOutcome};
 use super::registry::{header, sample, Reading, Reason, Registry};
 use super::scheduler::{self, SchedulerReport};
 use crate::readiness::{HeldCondition, ObservedCondition, Reason as Served};
-use crate::{ExecutionService, ServerConfig};
+use crate::{ExecutionService, OperationKind, ServerConfig};
 
 /// One parsed sample: name, labels unescaped, value.
 #[derive(Debug, Clone)]
-struct Sample {
+pub(super) struct Sample {
     name: String,
-    labels: BTreeMap<String, String>,
-    value: f64,
+    pub(super) labels: BTreeMap<String, String>,
+    pub(super) value: f64,
 }
 
-struct Exposition {
+pub(super) struct Exposition {
     types: BTreeMap<String, String>,
     helps: BTreeMap<String, String>,
     samples: Vec<Sample>,
@@ -80,7 +81,7 @@ fn parse_sample(line: &str) -> Sample {
 
 /// Parses `text`, holding it to the format: each metric's HELP and TYPE once and before its
 /// samples, its samples together, and no series twice.
-fn parse(text: &str) -> Exposition {
+pub(super) fn parse(text: &str) -> Exposition {
     assert!(text.ends_with('\n'));
     let mut found = Exposition {
         types: BTreeMap::new(),
@@ -117,7 +118,7 @@ fn parse(text: &str) -> Exposition {
 }
 
 impl Exposition {
-    fn named(&self, name: &str) -> Vec<&Sample> {
+    pub(super) fn named(&self, name: &str) -> Vec<&Sample> {
         self.samples
             .iter()
             .filter(|sample| sample.name == name)
@@ -204,6 +205,8 @@ fn distinct(signal: Signal) -> u64 {
         }
         Signal::HoldRemaining(reason) => 680 + u64::from(reason == Served::MemoryPressure),
         Signal::ResidentOverCeiling => 690,
+        Signal::PressureRaised(kind) => 520 + kind as u64,
+        Signal::DroppedLogRecords => 509,
     }
 }
 
@@ -418,6 +421,11 @@ fn every_series_shows_the_value_published_for_it() {
         "store_readiness_hold_remaining_seconds{condition=\"stalled\"} 680",
         "store_readiness_hold_remaining_seconds{condition=\"memory_pressure\"} 681",
         "store_resident_over_memory_ceiling 690",
+        "store_memory_pressure_raised{bound=\"governed\"} 520",
+        "store_memory_pressure_raised{bound=\"write_buffers\"} 521",
+        "store_memory_pressure_raised{bound=\"cache\"} 522",
+        "store_memory_pressure_raised{bound=\"pinned\"} 523",
+        "store_log_records_dropped_total 509",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -523,6 +531,25 @@ fn names_say_their_type_and_unit_and_no_engine() {
     for text in [filled, Registry::new().render(start)] {
         names_no_engine(&text);
     }
+
+    let operations = OperatorMetrics::default();
+    for kind in [OperationKind::Compaction, OperationKind::Backup] {
+        operations.started(kind);
+        operations.ended(kind, RequestOutcome::Succeeded, Duration::from_millis(1500));
+    }
+    let mut text = String::new();
+    operations.write(&mut text);
+    names_no_engine(&text);
+    let found = parse(&text);
+    assert_eq!(found.types.len(), operator::NAMES.len());
+    for (name, kind) in &found.types {
+        assert!(operator::NAMES.contains(&name.as_str()), "{name}");
+        assert!(name.starts_with("store_"), "{name}");
+        assert_eq!(name.ends_with("_total"), kind == "counter", "{name}");
+    }
+    let durations = found.named("store_operator_last_duration_seconds");
+    assert_eq!(durations.len(), 2);
+    assert_eq!(durations[0].value, 1.5);
 }
 
 /// The one place an engine may be named is the label of `store_engine_info`.

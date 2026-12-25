@@ -56,16 +56,19 @@ fn holds_database(close: Option<grax_server::ReleaseStatus>) -> bool {
     close.is_some_and(|status| !matches!(status, ReleaseStatus::Released { .. }))
 }
 
-// Not in a module: the thread policy scan wants a binary root that declares none.
-#[cfg(unix)]
-#[test]
-fn only_a_database_that_was_not_released_is_held() {
+#[cfg(all(test, unix))]
+mod tests {
     use grax_server::ReleaseStatus;
 
-    assert!(!holds_database(None));
-    for overran in [false, true] {
-        assert!(!holds_database(Some(ReleaseStatus::Released { overran })));
+    use super::holds_database;
+
+    #[test]
+    fn only_a_database_that_was_not_released_is_held() {
+        assert!(!holds_database(None));
+        for overran in [false, true] {
+            assert!(!holds_database(Some(ReleaseStatus::Released { overran })));
+        }
+        assert!(holds_database(Some(ReleaseStatus::Refused)));
+        assert!(holds_database(Some(ReleaseStatus::NotCompleted)));
     }
-    assert!(holds_database(Some(ReleaseStatus::Refused)));
-    assert!(holds_database(Some(ReleaseStatus::NotCompleted)));
 }

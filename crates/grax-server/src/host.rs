@@ -50,6 +50,7 @@ mod watchdog;
 #[cfg(all(test, unix))]
 mod watchdog_tests;
 
+pub(crate) use args::surface_names;
 pub use stop::HostStop;
 
 use std::ffi::OsString;
@@ -63,8 +64,9 @@ use std::sync::Arc;
 use grax_storage::{DatabaseTargetKind, EngineIdentity, RecordedEngine};
 
 use crate::bootstrap::{
-    classify_bootstrap, BootstrapOverride, BootstrapRefusal, BootstrapResolutionContext,
-    BootstrapValidationError, BootstrapValueSource, ValidatedBootstrapPlan,
+    classify_bootstrap, BootstrapConfigKey, BootstrapOverride, BootstrapRefusal,
+    BootstrapResolutionContext, BootstrapValidationError, BootstrapValueSource,
+    ValidatedBootstrapPlan,
 };
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, LateClose, ReleaseStatus, RetainedDatabase};
@@ -363,16 +365,16 @@ impl HostRun {
 /// digest, both addresses, the store's health at its first check and, for a database that was
 /// opened, what the open measured. A second request changes nothing, and the shutdown of a service
 /// says so once. For a run that started a service, after the shutdown and the late close where one
-/// ran, the error stream gets each step, each listener's and each log's end, each write the
-/// shutdown waited for with the id of its request, what became of the database, `event=failed`
-/// where the shutdown or a panic is what failed the run or the signal thread panicked (a failure of
-/// the start or of serving is said before the shutdown; every such line ends with the store's
-/// health as last observed, `unknown` before the first check) and, last, `event=exit` with the
-/// class, the shutdown's result and the release. A run that started no service gets no
-/// `event=exit`. An address that cannot be bound ends the run as a listener bind failure, and
-/// nothing stays bound. The shutdown waits for the requests of the listeners at most
-/// `shutdown.transport_join_ms`, and one still being served then ends the run as a failed shutdown
-/// step.
+/// ran, the error stream gets each step, each listener's end, the operation the shutdown found
+/// running if there was one, each log's end, each write the shutdown waited for with the id of its
+/// request, what became of the database, `event=failed` where the shutdown or a panic is what
+/// failed the run or the signal thread panicked (a failure of the start or of serving is said
+/// before the shutdown; every such line ends with the store's health as last observed, `unknown`
+/// before the first check) and, last, `event=exit` with the class, the shutdown's result and the
+/// release. A run that started no service gets no `event=exit`. An address that cannot be bound
+/// ends the run as a listener bind failure, and nothing stays bound. The shutdown waits for the
+/// requests of the listeners at most `shutdown.transport_join_ms`, and one still being served then
+/// ends the run as a failed shutdown step.
 ///
 /// Once the database is open the process log is installed over the configured stream. The host then
 /// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream
@@ -394,10 +396,10 @@ impl HostRun {
 ///
 /// A run that would be clean or a failed shutdown step is task panicked if a thread or task of the
 /// server panicked between the start of the run and the stop being decided, or if the signal thread
-/// or the log's writer panicked at any time. A panic inside a read's or a write's execution, which is
-/// caught there and answered with an error, does not count. A panic in the shutdown's coordinator
-/// or its steps keeps the run a failed shutdown step, and every other class is kept whatever
-/// panicked.
+/// or the log's writer panicked at any time. A panic inside the execution of a read, a write, a
+/// compaction or a backup, which is caught there and answered with an error, does not count. A
+/// panic in the shutdown's coordinator or its steps keeps the run a failed shutdown step, and every
+/// other class is kept whatever panicked.
 ///
 /// If the shutdown coordinator panics twice, the logs and the database can be left unclosed though
 /// the work is finished: the run then ends as a failed shutdown step and keeps the service, and
@@ -1147,6 +1149,14 @@ fn refused(error: BootstrapValidationError) -> Failure {
         BootstrapValidationError::Listener(error) => Failure::new("listener", error),
         BootstrapValidationError::Logging(error) => Failure::new("logging", error),
         error @ BootstrapValidationError::DeadlinePolicy => Failure::new("deadline_policy", error),
+        error @ BootstrapValidationError::DefaultDeadlineAboveMaximum => {
+            Failure::new("deadline_policy", error)
+                .with_key(Some(BootstrapConfigKey::QueryDefaultDeadlineMs.label()))
+                .with_field(
+                    "maximum_key",
+                    Some(BootstrapConfigKey::QueryMaxDeadlineMs.label()),
+                )
+        }
     }
 }
 

@@ -787,7 +787,8 @@ scans `prop_index`.
 
 ## Operator documents
 
-The documents of the two operator operations, compaction and backup. No route serves them yet. They are
+The documents of the two operator operations, compaction and backup. `POST /admin/compaction` and
+`POST /admin/backup` serve them ("Operator routes"). They are
 JSON only, with no protobuf form. Each starts with `format_version` and is decoded strictly: the version
 first, then no member but the document's own. An absent member is omitted, never `null`. A 64-bit member
 is a JSON integer, read exactly.
@@ -814,6 +815,29 @@ The request is `{"format_version":3}`. The report:
 it reaches its limit of passes. Ask again, or read the figures. `already_compact` says that the first pass
 left the table files as it found them; it does not prove that nothing was left to compact. `stopped` with
 `files_changed` `unknown` shows neither that files changed nor that they did not.
+
+### Backup
+
+The request is `{"format_version":3,"label":"nightly-1"}`. The label is any string here: which labels are
+taken is the server's rule, and another answers `invalid_label`. The report:
+
+```json
+{"format_version":3,"database_id":"00000000000000000000000000001234","commit_seq":42,"schema_version":5,"size_bytes":1048576,"method":"online","shares_files":true,"files_linked":7,"files_copied":2,"new_table_file_observed":false,"elapsed_ms":40,"lane_held_ms":3}
+```
+
+- `database_id` is 32 lowercase hexadecimal characters, as in a cell.
+- `commit_seq` is the last commit the backup holds, `schema_version` the store's schema.
+- `method` is `online`.
+- `size_bytes` is what the backup's files hold, linked files counted in full, so not the new space it took.
+- `files_linked` counts the files that are hard links to files of the live store, for which no bytes were
+  written. `files_copied` counts the files that are not linked, the lock file included.
+- `shares_files` is `files_linked > 0`: when the backup was made, it shared files with the live store or
+  another backup, so it is no independent copy.
+- `elapsed_ms` is the whole call and `lane_held_ms` how long the backup itself held the write lane, both
+  in whole milliseconds. A write can wait longer: it may have queued before.
+- `new_table_file_observed` says that a table file which was not there when the checkpoint began appeared
+  in the store during it. The backup need not have caused it.
+- Neither the label nor any path is in the report.
 
 ### Refusal
 
@@ -842,6 +866,42 @@ removed by hand, and until then the same label answers `destination_exists`. A s
 confirming that its attempt is abandoned (`durability.md`). `cancelled` for a backup says that no backup
 was made, and `shutting_down` that nothing was started.
 
+### Operator routes
+
+| Route | Request | Success |
+|---|---|---|
+| `POST /admin/compaction` | the compaction request | 200, the compaction report |
+| `POST /admin/backup` | the backup request | 200, the backup report |
+
+The answer is sent when the run has ended; a caller that goes away does not stop it. A compaction
+that was stopped answers 200 with `"end":"stopped"`, so 200 does not mean that the compaction
+completed. The server's response-size limit does not apply; its request-size limit does.
+
+The routes are open only on the server's own HTTP listener, opened without `allow_insecure_remote`.
+There is no authentication: whoever reaches that listener can use them. Past the checks of "Request
+headers", a request is judged in this order, and nothing is started for one that is refused here,
+which gets an error response:
+
+| Case | Status | `code` |
+|---|---|---|
+| The route is not open (the body is not read) | 403 | `NOT_PERMITTED` |
+| Body over the request-size limit | 413 | `REQUEST_TOO_LARGE` |
+| Body unreadable or not a JSON object, or `format_version` absent or not a valid number | 400 | `CODEC_ERROR` |
+| Another `format_version`, whatever the other members | 400 | `UNSUPPORTED_VERSION` |
+| A member the request does not have, or a backup request whose `label` is absent or not a string | 400 | `CODEC_ERROR` |
+
+A method other than `POST` is answered 405 with no body. A request that gets no report is then
+answered with the refusal document:
+
+| `refusal` | Status |
+|---|---|
+| `invalid_label` | 400 |
+| `not_configured`, `already_running`, `destination_exists` | 409 |
+| `busy_scheduler`, `busy_writer`, `busy_reads`, `write_queue_full` | 429 |
+| `limit_reached` | 504 |
+| `cancelled`, `shutting_down` | 503 |
+| `failed` | the status of its `code` |
+
 ## Error responses
 
 An error response has `format_version`, `code`, and `message`. It is what a request turned away
@@ -849,7 +909,8 @@ before admission gets. **Most failures of `POST /query` come after admission** a
 `message` under `body` instead, or a `reason` and no code (see "Failed requests"). The exception is a
 `PROFILE` that fails while running and has a partial plan to send, which also gets this form, with
 `partial_plan` (see "Partial PROFILE failures"). Every other route
-uses this form for all its failures. It is always sent as `application/json`, also when `ndjson`
+uses this form for all its failures, except the two `/admin` routes: a request of theirs that gets
+past the checks but no report is answered with the refusal document ("Operator routes"). It is always sent as `application/json`, also when `ndjson`
 framing was asked for.
 
 ```json
@@ -938,8 +999,9 @@ After a failure that shows the store can no longer write (for instance a full di
 reported by the engine), the store refuses every later write until it is opened again. A refused
 write, `PROFILE` write or index change, whichever route sent it, is answered with
 `STORAGE_UNAVAILABLE` (HTTP 503, gRPC `Unavailable`): "The store cannot accept writes. This request
-was not applied." The request whose failure caused this is not a refusal and keeps that failure's own
-code; it may or may not have been saved.
+was not applied." The request whose failure caused this is not a refusal. It keeps that failure's own
+code, or is answered `OUTCOME_UNKNOWN` ([below](#unknown-outcomes)) when the failure came from the
+storage engine's commit and does not prove that nothing was written; do not take it as not saved.
 
 Repeating a refused request is of no use until the server has been restarted, and a client must not
 repeat it on the status alone: 503 is also sent for conditions that pass. After the restart it is safe
@@ -1104,7 +1166,10 @@ control plus the existing bounded engine channel. If a single row cannot fit its
 the stream ends with a `ResponseBufferOverflow` Status. A slow consumer stalls downstream polling; the
 already-bounded engine channel then applies the existing slow-client timeout/reclamation. A
 connection whose socket takes nothing for that timeout while the server has bytes for it is closed,
-with every call on it, over HTTP as over gRPC. Client
+with every call on it, over HTTP as over gRPC. While a listener is stopping, the limit on a blocked
+write is that timeout or a quarter of the transport join deadline, whichever is less, and a gRPC
+connection with no call the server is still working on, on which nothing moves for as long, is closed
+too. Client
 disconnect (body drop) drops the stream, which drops the read handle, cancels the producer, and
 releases its snapshot/permit/reservations. The effective normalized request deadline (from HTTP input,
 gRPC metadata/protobuf input, or server default) bounds BOTH the wait for

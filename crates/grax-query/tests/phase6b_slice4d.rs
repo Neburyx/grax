@@ -630,6 +630,16 @@ fn sequence_admission_failure(case: &UnwindCase, config: DriveConfig<'_>) -> Opt
             code: ErrorCode::ResourceLimit,
         });
     }
+    // A writing statement refuses a property taken from a number where a reading one finds nothing.
+    if is_write(case.consumer)
+        && case.value_shape == UnwindValueShape::NonMapFieldBase
+        && matches!(sequence_mode(case), SequenceMode::ExplicitEmpty)
+    {
+        return Some(Terminal::Error {
+            stage: FailureStage::Execute,
+            code: ErrorCode::TypeError,
+        });
+    }
     None
 }
 

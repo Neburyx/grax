@@ -5,13 +5,6 @@ use std::collections::BTreeMap;
 
 use crate::*;
 
-/// Where one relationship may not be used twice.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Unique {
-    Part,
-    Clause,
-}
-
 #[derive(Clone)]
 pub struct Row {
     pub nodes: [Option<usize>; 5],
@@ -53,6 +46,7 @@ impl Graph {
                 (l != V::Null && r != V::Null).then(|| (l == r) == (*op == "="))
             }
             Cond::HasLabel(v, label) => Some(node(*v)?.labels.contains(label)),
+            Cond::HasType(r, ty) => Some(self.rels[*row.rels.get(r)?].as_ref()?.ty == *ty),
             Cond::NotNull(v, key) => Some(node(*v)?.props.contains_key(key)),
             Cond::Not(c) => self.holds(row, c).map(|b| !b),
             Cond::Either(a, b) => match (self.holds(row, a), self.holds(row, b)) {
@@ -207,23 +201,12 @@ impl Graph {
     /// its end. `Err` is a refused `DELETE`. `reverse` takes the rows in the other order, to find
     /// statements whose outcome depends on it.
     pub fn evaluate(&mut self, stmt: &Stmt, reverse: bool) -> Result<(Vec<Vec<V>>, bool), ()> {
-        self.evaluate_as(Unique::Clause, stmt, reverse)
-    }
-
-    pub fn evaluate_as(
-        &mut self,
-        unique: Unique,
-        stmt: &Stmt,
-        reverse: bool,
-    ) -> Result<(Vec<Vec<V>>, bool), ()> {
         let mut rows = vec![Row::default()];
         for part in &stmt.parts {
             for clause in &part.clauses {
                 let mut next = Vec::new();
                 for row in &mut rows {
-                    if unique == Unique::Clause {
-                        row.used.clear();
-                    }
+                    row.used.clear();
                     self.match_clause(row, clause, &mut next);
                 }
                 rows = next;

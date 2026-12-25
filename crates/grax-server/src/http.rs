@@ -3,7 +3,8 @@
 //! all routed through the one unified engine entry point), `POST /query/cancel` owner control,
 //! `GET /health` (Slice 14e), `GET /ready`, and the Slice 18 admin routes — `POST`/`DELETE`/`GET /indexes`,
 //! `GET /index-jobs/{id}`, and `GET /schema` — whose wire boundary lives in the sibling `admin`
-//! module.
+//! module, and `POST /admin/compaction` and `POST /admin/backup`, whose handlers are in
+//! `operator_routes`.
 //!
 //! **One engine contract, wire-agnostic; the adapter is genuinely thin.** `ExecutionService` takes
 //! and returns only native `grax_core`/`grax-server` types; the `POST /query` `grax-wire` types
@@ -300,6 +301,7 @@ pub(crate) struct AppState {
     service: Arc<ExecutionService>,
     max_response_bytes: usize,
     max_request_bytes: usize,
+    operator_routes: bool,
 }
 
 impl AppState {
@@ -317,6 +319,11 @@ impl AppState {
     /// The buffered-response byte cap for this router.
     pub(crate) fn max_response_bytes(&self) -> usize {
         self.max_response_bytes
+    }
+
+    /// Whether this router answers the operator's requests.
+    pub(crate) fn operator_routes(&self) -> bool {
+        self.operator_routes
     }
 }
 
@@ -591,6 +598,7 @@ pub struct HttpAdapter {
     service: Arc<ExecutionService>,
     max_response_bytes: usize,
     max_request_bytes: usize,
+    operator_routes: bool,
 }
 
 impl HttpAdapter {
@@ -605,7 +613,15 @@ impl HttpAdapter {
             service,
             max_response_bytes,
             max_request_bytes,
+            operator_routes: false,
         }
+    }
+
+    /// Answer the operator's requests, or refuse them. Only for a listener that accepts loopback
+    /// connections alone: there is no authentication.
+    pub(crate) fn open_operator_routes(mut self, open: bool) -> Self {
+        self.operator_routes = open;
+        self
     }
 
     /// The shared, already-started [`ExecutionService`] this adapter wraps (Phase 5 Slice 19.3,
@@ -626,8 +642,12 @@ impl HttpAdapter {
     /// to `max_response_bytes`. The fixed-shape `POST /query/cancel` acknowledgement, `GET /health`,
     /// `GET /ready`, `GET /metrics` and bounded-by-construction error envelopes are exempt from that
     /// response cap. The transport surface is `POST /query`, `POST /query/cancel`, `GET /health`,
-    /// `GET /ready`, `GET /metrics`, and the Slice 18 admin routes
-    /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`).
+    /// `GET /ready`, `GET /metrics`, the Slice 18 admin routes
+    /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`) and the operator's
+    /// `POST /admin/compaction` and `POST /admin/backup`. Those two are refused as not permitted,
+    /// their bodies unread, unless the server's own listener built the router and accepts loopback
+    /// connections alone; code that builds its own router calls [`ExecutionService::compact`] and
+    /// [`ExecutionService::backup`]. Their answers are exempt from the response cap too.
     ///
     /// # Panics
     /// Panics if `max_response_bytes < grax_wire::MIN_RESPONSE_BYTES` (Slice 14a, Design Decision D5) —
@@ -646,6 +666,7 @@ impl HttpAdapter {
             service: self.service,
             max_response_bytes: self.max_response_bytes,
             max_request_bytes: self.max_request_bytes,
+            operator_routes: self.operator_routes,
         };
         Router::new()
             .route("/query", post(handle_query))
@@ -664,6 +685,11 @@ impl HttpAdapter {
             .route("/index-jobs/{id}", get(crate::admin::handle_get_index_job))
             // Phase 5 Slice 18.2: the read-only schema enumeration.
             .route("/schema", get(crate::admin::handle_get_schema))
+            .route(
+                "/admin/compaction",
+                post(crate::operator_routes::handle_compaction),
+            )
+            .route("/admin/backup", post(crate::operator_routes::handle_backup))
             .layer(crate::request_checks::layer(&state.service))
             .with_state(state)
     }
@@ -707,7 +733,12 @@ async fn handle_cancel_inner(
 /// # Panics
 /// Panics if `max_response_bytes < grax_wire::MIN_RESPONSE_BYTES` (see [`HttpAdapter::into_router`]).
 pub fn router(service: Arc<ExecutionService>, max_response_bytes: usize) -> Router {
-    router_with_request_limit(service, max_response_bytes, DEFAULT_MAX_REQUEST_BYTES)
+    router_with_request_limit(
+        service,
+        max_response_bytes,
+        DEFAULT_MAX_REQUEST_BYTES,
+        false,
+    )
 }
 
 /// Build the router with the HTTP-listener-owned request limit. Kept crate-private so the stable
@@ -717,8 +748,11 @@ pub(crate) fn router_with_request_limit(
     service: Arc<ExecutionService>,
     max_response_bytes: usize,
     max_request_bytes: usize,
+    operator_routes: bool,
 ) -> Router {
-    HttpAdapter::new(service, max_response_bytes, max_request_bytes).into_router()
+    HttpAdapter::new(service, max_response_bytes, max_request_bytes)
+        .open_operator_routes(operator_routes)
+        .into_router()
 }
 
 /// `GET /health` (Phase 5 Slice 14e): report the service lifecycle state plus its live introspection

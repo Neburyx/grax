@@ -164,6 +164,16 @@ const READINESS_MEMBERS: [&str; 5] = [
     "generation",
 ];
 
+/// Every member list of this file, for `accepted_members`.
+#[rustfmt::skip]
+pub(crate) const MEMBER_LISTS: [&[&str]; 22] = [
+    &REQUEST_MEMBERS, &CANCEL_MEMBERS, &ERROR_MEMBERS, &ENVELOPE_MEMBERS, &TERMINAL_RECORD_MEMBERS,
+    &HEADER_MEMBERS, &ROW_MEMBERS, &ROWS_MEMBERS, &DDL_MEMBERS, &PLAN_MEMBERS, &COMMITTED_MEMBERS,
+    &INDEX_DDL_MEMBERS, &INDEX_JOB_MEMBERS, &INDEX_LIST_MEMBERS, &DESCRIPTOR_MEMBERS,
+    &SCHEMA_MEMBERS, &ADVERTISEMENT_MEMBERS, &CAPABILITY_ENTRY_MEMBERS, &STORAGE_HEALTH_MEMBERS,
+    &HOLD_MEMBERS, &HEALTH_MEMBERS, &READINESS_MEMBERS,
+];
+
 /// Encodes `value` as canonical JSON.
 pub fn to_json<T: Serialize>(value: &T) -> Result<String, WireError> {
     serde_json::to_string(value).map_err(wire_error)
@@ -883,7 +893,10 @@ fn reasons_member(
 }
 
 /// Fixed text: serde's integer error would echo the number.
-fn u32_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<u32, WireError> {
+pub(crate) fn u32_member(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<u32, WireError> {
     serde_json::from_str(member(members, name)?.get())
         .map_err(|_| WireError::Codec(format!("member `{name}` must be a u32")))
 }

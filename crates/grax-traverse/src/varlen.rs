@@ -61,7 +61,7 @@ struct Walk<S> {
 /// For each input row, emits every path of `min..=max` relationships (in `direction`, optionally of
 /// one type) starting at the node in `from`, depth-first and in pre-order: a path is emitted before
 /// its extensions. `to` is bound to the path's end and `path_slot` to the path, its edges in walk
-/// order from `from`. A relationship already bound in the current uniqueness scope, or already on
+/// order from `from`. A relationship its clause has already bound, or already on
 /// the path, is examined but not walked (ADR-040). Only paths whose end the target accepts are
 /// emitted (the zero-hop row included); every other end is still walked through.
 ///
@@ -85,6 +85,7 @@ pub struct VarLengthExpand<'t, P, T: Topology + ?Sized> {
     /// No maximum was written: `max` is the cap, and a path that would go past it is an error.
     unbounded: bool,
     walk: Option<Walk<Counted<T::Neighbors<'t>>>>,
+    clause: u32,
 }
 
 impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
@@ -116,7 +117,15 @@ impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
             target: Some(target),
             unbounded: false,
             walk: None,
+            clause: 0,
         }
+    }
+
+    /// The `MATCH` clause this expansion belongs to (0 unless set): it skips only relationships
+    /// that clause has bound.
+    pub fn in_clause(mut self, clause: u32) -> Self {
+        self.clause = clause;
+        self
     }
 
     /// For a pattern with no written maximum, `max` being the cap: `Cap("max_path_len")` when a
@@ -129,7 +138,7 @@ impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
     /// Whether a relationship not yet on the trail leaves `node`.
     fn goes_on(&self, node: NodeId, frame: &Frame) -> Result<bool, TraverseError> {
         for rel in cursor::adjacent(self.topology, node, self.direction, self.rel_type)? {
-            if !frame.edge_in_scope(rel?.edge) {
+            if !frame.edge_in_scope(rel?.edge, self.clause) {
                 return Ok(true);
             }
         }
@@ -291,10 +300,10 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for VarLengthExpand<'_, P
             match stream.next() {
                 Some(Ok(rel)) => {
                     ctx.profile().record_work(self.id, 1);
-                    if frame.edge_in_scope(rel.edge) {
+                    if frame.edge_in_scope(rel.edge, self.clause) {
                         continue;
                     }
-                    frame.push_edge(rel.edge);
+                    frame.push_edge(rel.edge, self.clause);
                     walk.edges.push(rel.edge);
                     walk.nodes.push(rel.other);
                     if walk.edges.len() >= self.min && accepts(&self.target, rel.other, walk.goal) {
@@ -310,5 +319,62 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for VarLengthExpand<'_, P
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use grax_core::MemoryGovernor;
+
+    use super::*;
+    use crate::cell::EvalCell;
+    use crate::exec::Caps;
+    use crate::profile::NoProfile;
+    use crate::scan::NodesByIds;
+    use crate::test_ops::over_graph;
+
+    /// An unbounded walk at its cap goes on by a relationship that another clause has bound.
+    #[test]
+    fn the_cap_counts_a_relationship_that_another_clause_bound() {
+        over_graph("varlen-cap-clause", 3, |g| {
+            let governor = MemoryGovernor::new(1 << 20);
+            let caps = Caps {
+                max_path_len: 1,
+                ..Caps::default()
+            };
+            let ctx: ExecCtx<'_, NoProfile> = ExecCtx::new(&NoProfile, &governor, caps);
+            // The only relationship leaving the node at the end of the walk's one step.
+            let onward = cursor::adjacent(&g.topo, g.nodes[1], Direction::Outgoing, None)
+                .expect("adjacent")
+                .next()
+                .expect("one relationship")
+                .expect("read")
+                .edge;
+            let input = Box::new(NodesByIds::new(OpId(0), vec![g.nodes[0]], 0));
+            let mut walk = VarLengthExpand::new(
+                OpId(1),
+                input,
+                &g.topo,
+                0,
+                1,
+                2,
+                Direction::Outgoing,
+                None,
+                1,
+                1,
+                VarTarget::Any,
+            )
+            .in_clause(1)
+            .unbounded();
+            let mut frame = Frame::new(3, 8);
+            frame.push_edge(onward, 0);
+            assert!(walk.next(&mut frame, &ctx).expect("the first path"));
+            let second = walk.next(&mut frame, &ctx);
+            assert!(
+                matches!(second, Err(TraverseError::Cap("max_path_len"))),
+                "{second:?}"
+            );
+            assert!(matches!(frame.get(1), EvalCell::NodeRef(_)));
+        });
     }
 }

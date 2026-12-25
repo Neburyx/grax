@@ -261,6 +261,8 @@ pub enum PhysicalOp {
         /// drives the scan and the rest land in `residual_labels`), a non-seed target has no
         /// driving label at all — so *all* its required labels are residual and live here.
         to_labels: Vec<LabelId>,
+        /// The `MATCH` clause it belongs to, within which it uses a relationship once.
+        clause: u32,
         span: Span,
     },
     /// Fixed-length, both endpoints already bound when scheduled (a cycle/repeated-variable
@@ -285,6 +287,8 @@ pub enum PhysicalOp {
         to_pushed_where: Vec<Expr>,
         /// See [`Self::Expand::to_labels`] — same semantics for a closing step's target.
         to_labels: Vec<LabelId>,
+        /// The `MATCH` clause it belongs to, within which it uses a relationship once.
+        clause: u32,
         span: Span,
     },
     /// Variable-length, either target shape (`VarTarget::Any`/`Node`/`Set` — "`VarLengthExpandInto`"
@@ -316,6 +320,8 @@ pub enum PhysicalOp {
         to_pushed_where: Vec<Expr>,
         /// See [`Self::Expand::to_labels`] — same semantics for a variable-length step's terminal.
         to_labels: Vec<LabelId>,
+        /// The `MATCH` clause it belongs to, within which it uses a relationship once.
+        clause: u32,
         span: Span,
     },
 }
@@ -852,6 +858,7 @@ fn lower_expand(
             to_pushed_where,
             to_labels,
             span: rel.span,
+            clause: rel.clause,
         };
     }
     PhysicalOp::Expand {
@@ -867,6 +874,7 @@ fn lower_expand(
         to_pushed_where,
         to_labels,
         span: rel.span,
+        clause: rel.clause,
     }
 }
 
@@ -934,6 +942,7 @@ fn lower_close(
             to_pushed_where,
             to_labels,
             span: rel.span,
+            clause: rel.clause,
         };
     }
     PhysicalOp::ExpandInto {
@@ -949,6 +958,7 @@ fn lower_close(
         to_pushed_where,
         to_labels,
         span: rel.span,
+        clause: rel.clause,
     }
 }
 

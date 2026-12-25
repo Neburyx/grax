@@ -1964,6 +1964,7 @@ mod index_seek_candidate_tests {
             from: Slot(from),
             to: Slot(to),
             span: Span::new(0, 0),
+            clause: 0,
         }
     }
 

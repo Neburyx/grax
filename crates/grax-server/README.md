@@ -254,12 +254,12 @@ fingerprint):
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `max_read_concurrency` | `usize` | `8` | The semaphore bound on concurrent `spawn_blocking` read executions. Must not exceed the database's `max_open_read_txns`. This many query budgets must fit the memory ceiling together with the store cache, the fixed floors and one write (`max_write_bytes`), or the start is refused. |
-| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued plus actively executing — enforced by the bounded FIFO admission gate. A read past it is refused as busy; one within it waits for an execution slot. A waiting read reserves only its batch-channel slots, no query budget. Its parameters stay in memory and are not counted against the ceiling, for up to this many reads. |
+| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued plus actively executing — enforced by the bounded FIFO admission gate. A read past it is refused as busy; one within it waits for an execution slot. A waiting read reserves its batch-channel slots and the estimated size of its parameters, no query budget. |
 | `min_per_query_budget` | `usize` | `16 MiB` | Memory reserved for each read while it holds an execution slot; if it does not fit then, the read is refused (resource limit). It is a reservation only: the memory a query's operators ask for is taken from the ceiling besides it, so the start check does not guarantee a write its room while reads run. |
 | `max_write_queue_depth` | `usize` | `256` | The bound on queued writes on the single writer lane. |
 | `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
 | `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. Must not be zero. |
-| `slow_client_timeout` | `Duration` | `30s` | The timeout that reclaims a read slot from a slow/stalled client. Must not be zero. |
+| `slow_client_timeout` | `Duration` | `30s` | How long a connection may take nothing while there is something to send before it is closed, and how long a read may keep its row channel full before it is cancelled. Must not be zero. |
 | `max_write_batch_size` | `usize` | `32` | The most queued plain writes committed as one; `1` turns this off. |
 | `max_retained_queries` | `usize` | `100,000` | The most finished queries remembered, so that a retry with the same handle is not run again. |
 | `default_query_deadline` | `Duration` | `30s` | The deadline of a query that asks for none. |
@@ -421,9 +421,9 @@ already past its commit point, so a committed write can never be falsely reporte
 
 The single writer lane is one dedicated `grax-writer` thread draining a bounded FIFO submission
 queue (`max_write_queue_depth`) — never `spawn_blocking`, since a durable commit's fsync must
-never run on an async runtime worker. A queued write's parameters are charged to the memory ceiling,
-and a request whose parameters do not fit is refused with `ResourceLimit`. Every read runs against
-its own MVCC snapshot.
+never run on an async runtime worker. The estimated size of a queued write's parameters,
+and of a read's while it waits and runs, is charged to the memory ceiling; a request whose parameters
+do not fit is refused with `ResourceLimit`. Every read runs against its own MVCC snapshot.
 
 Read admission has two independent bounds: `max_inflight_reads` caps **total** in-flight reads —
 queued **plus** actively executing, together — while `max_read_concurrency` caps only **actively
@@ -460,6 +460,17 @@ immediately, but the `spawn_blocking` producer is not force-abortable — it kee
 permit and snapshot until it observes the cancellation at its next checkpoint and unwinds, so that
 release is **eventual**, not instantaneous. Either way, no lock and no manual ticket table are
 involved.
+
+The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
+is something to send, with every call on it. The limit is on what the socket accepts, not on what the
+client reads: the socket accepts more only once the client has made room for it, which TCP reports in
+steps, so a client must still keep up a minimum rate, which depends on the buffers in between. The row
+channel has a limit of its own: a read whose channel stays full for `slow_client_timeout` is cancelled
+even though its connection is kept, so a client that takes longer than that over one batch of large
+rows loses the read (at 256 KiB/s, a batch of 8 MiB at the default 30 s).
+
+A stopping gRPC listener also closes a connection that has no call left and on which nothing has
+moved for `slow_client_timeout` or a quarter of the transport join deadline, whichever is less.
 
 ## Lifecycle
 

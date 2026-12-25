@@ -31,14 +31,16 @@
 //! channel-slot reservation release and `read_queue_depth` decrements — and tokio removes the cancelled waiter, so
 //! the next FIFO waiter proceeds. No lock, no manual ticket table.
 
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use grax_core::{MemoryGovernor, MemoryOwner, Reservation};
+use grax_core::{MemoryGovernor, MemoryOwner, Reservation, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::read_executor::{ServerReadError, ServerReadMessage};
+use crate::writer::ChargedParams;
 
 /// The bounded FIFO read-admission gate: the total-inflight semaphore, the queue-depth counter, and the
 /// governor + per-query floor it charges when a read starts to execute. Owned by
@@ -130,6 +132,14 @@ impl AdmissionGate {
             governor,
             min_per_query_budget,
         }
+    }
+
+    /// Charge an admitted read's parameters, for it to hold until it ends.
+    pub(crate) fn charge_params(
+        &self,
+        params: HashMap<String, Value>,
+    ) -> Result<ChargedParams, ServerReadError> {
+        ChargedParams::new(&self.governor, params).map_err(ServerReadError::Resource)
     }
 
     /// The live `read_queue_depth` (admitted, no execution permit yet).

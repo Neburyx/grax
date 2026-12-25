@@ -31,7 +31,7 @@ use grax_wire::proto::{
     wire_effective_deadline_to_proto, wire_error_code_to_proto, wire_health_to_proto,
     wire_plan_document_to_proto_checked, wire_query_handle_to_proto, wire_schema_to_proto,
     wire_terminal_envelope_to_proto, AdminRequest, CancelRequest, CancelResponse, ErrorCode,
-    ErrorDetail, ExecutionMode, HealthResponse, IndexJobState, Parameter, QueryHandle,
+    ErrorDetail, ExecutionMode, HealthResponse, IndexJobState, ListValue, Parameter, QueryHandle,
     RequestedDeadline, Row, RowBatch, Rows, RunHeader, RunRequest, SchemaResponse, ServiceState,
     TerminalEnvelope, TerminalStats, Value,
 };
@@ -121,7 +121,7 @@ const _: () = {
     let _ = (WIRE_VERSION, fixtures_all_cases);
     let _ = PhantomData::<(AdminRequest, CancelRequest, CancelResponse)>;
     let _ = PhantomData::<(ErrorCode, ErrorDetail, ExecutionMode)>;
-    let _ = PhantomData::<(HealthResponse, IndexJobState, Parameter, Row)>;
+    let _ = PhantomData::<(HealthResponse, IndexJobState, ListValue, Parameter, Row)>;
     let _ = PhantomData::<(QueryHandle, RequestedDeadline, RowBatch, Rows)>;
     let _ = PhantomData::<(RunHeader, RunRequest, SchemaResponse, Value)>;
     let _ = PhantomData::<(ServiceState, TerminalEnvelope, TerminalStats)>;

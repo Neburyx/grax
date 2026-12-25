@@ -347,6 +347,8 @@ pub(crate) enum RemoteMutationFailure {
 pub(crate) enum StatementFailure {
     Execution(grax::Error),
     Rendering(grax_cli::RenderError),
+    /// A statement that commits on its own did so, and its result then failed to render.
+    CommittedNotShown(grax_cli::RenderError),
     /// Phase 6 Slice 5, sub-slice 5b, Story 6: a remote connection's own transport/protocol/
     /// classification failure -- deliberately a bare `String`, not a `grax::Error` (nothing over a
     /// remote connection ever produced one) and not `RenderError` (nothing failed to render;
@@ -398,6 +400,9 @@ pub(crate) enum StatementFailure {
     OutcomeUnknown,
 }
 
+/// The start of the diagnostic for a write that was saved and cannot be shown.
+const COMMITTED_NOT_SHOWN: &str = "the change was committed, but its result could not be shown";
+
 /// The bare diagnostic text for a [`StatementFailure`], independent of its own source statement
 /// text. Used by every test that needs a `StatementFailure`-shaped diagnostic message (collapsing
 /// what were 18 independently duplicated inline matches, plus 2 more `WorkerOutcome`-shaped ones,
@@ -409,6 +414,9 @@ pub(crate) fn diagnostic_message(failure: &StatementFailure) -> String {
     match failure {
         StatementFailure::Execution(error) => error.to_string(),
         StatementFailure::Rendering(error) => format!("failed to render result: {error}"),
+        StatementFailure::CommittedNotShown(error) => {
+            format!("{COMMITTED_NOT_SHOWN}: failed to render result: {error}")
+        }
         StatementFailure::Remote(message) => message.clone(),
         StatementFailure::RemotePartialProfile { message, .. } => message.clone(),
         StatementFailure::RemoteMutation(RemoteMutationFailure::DefinitelyNotApplied(reason)) => {
@@ -451,6 +459,7 @@ fn remote_partial_plan(
         )) => failure.partial_plan.as_ref().map(|plan| (plan, *elapsed)),
         StatementFailure::Execution(_)
         | StatementFailure::Rendering(_)
+        | StatementFailure::CommittedNotShown(_)
         | StatementFailure::Remote(_)
         | StatementFailure::RemoteMutation(
             RemoteMutationFailure::DefinitelyNotApplied(_)
@@ -1241,10 +1250,16 @@ pub(crate) enum LineOutcome {
 /// statements later succeed or whether the stream reaches a clean EOF or `:quit`. `or` is a
 /// monotonic three-way precedence lattice, `OutcomeUnknown > Occurred > None`, and nothing in this
 /// story ever resets it to a lower precedence within the same accumulation scope.
+///
+/// The exit codes of a run that is not interactive: 0 success, 1 failure, 2 the outcome of a write
+/// is unknown, 3 a write was committed but its result could not be shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RecoverableFailure {
     None,
     Occurred,
+    /// A write was saved and its result could not be shown: exit code 3, so that a script does not
+    /// read it as a write to repeat. Outranks `Occurred` for that reason.
+    CommittedNotShown,
     /// A classified remote mutation whose actual application state cannot be determined (AC6). Two
     /// production sources feed it via `recoverable_failure_for`: `StatementFailure::OutcomeUnknown`
     /// and `RemoteMutation(ProtocolOrConsumer(..))`. Outranks `Occurred`: an uncertain outcome is a
@@ -1253,11 +1268,12 @@ pub(crate) enum RecoverableFailure {
 }
 
 impl RecoverableFailure {
-    /// Monotonic three-way precedence OR: `OutcomeUnknown > Occurred > None`.
+    /// Monotonic precedence OR: `OutcomeUnknown > CommittedNotShown > Occurred > None`.
     pub(crate) fn or(self, other: Self) -> Self {
         use RecoverableFailure::*;
         match (self, other) {
             (OutcomeUnknown, _) | (_, OutcomeUnknown) => OutcomeUnknown,
+            (CommittedNotShown, _) | (_, CommittedNotShown) => CommittedNotShown,
             (Occurred, _) | (_, Occurred) => Occurred,
             (None, None) => None,
         }
@@ -1282,10 +1298,13 @@ impl RecoverableFailure {
         match self {
             Self::None => code,
             Self::Occurred => ExitCode::FAILURE,
+            Self::CommittedNotShown => ExitCode::from(EXIT_COMMITTED_NOT_SHOWN),
             Self::OutcomeUnknown => ExitCode::from(2),
         }
     }
 }
+
+const EXIT_COMMITTED_NOT_SHOWN: u8 = 3;
 
 /// Maps a statement's failure to its contribution to a run's accumulated [`RecoverableFailure`]
 /// (Phase 6 Slice 5, sub-slice 5c, Story 16, AC6).
@@ -1305,6 +1324,7 @@ impl RecoverableFailure {
 /// contract.
 pub(crate) fn recoverable_failure_for(failure: &StatementFailure) -> RecoverableFailure {
     match failure {
+        StatementFailure::CommittedNotShown(_) => RecoverableFailure::CommittedNotShown,
         StatementFailure::Execution(_)
         | StatementFailure::Rendering(_)
         | StatementFailure::Remote(_)
@@ -1874,9 +1894,7 @@ pub(crate) fn dispatch_line(
                     session.out,
                 ) {
                     Ok(failure) => LineOutcome::Continue(failure),
-                    Err(code) => {
-                        LineOutcome::Leave(LeaveReason::Other, code, RecoverableFailure::Occurred)
-                    }
+                    Err((code, failure)) => LineOutcome::Leave(LeaveReason::Other, code, failure),
                 };
             }
             Some(_) => {
@@ -2177,8 +2195,9 @@ fn dispatch_pending_statements(
                         session.out,
                     ) {
                         Ok(failure) => line_failure = line_failure.or(failure),
-                        Err(code) => {
-                            return LineOutcome::Leave(LeaveReason::Other, code, line_failure);
+                        Err((code, failure)) => {
+                            let failure = line_failure.or(failure);
+                            return LineOutcome::Leave(LeaveReason::Other, code, failure);
                         }
                     }
                 }
@@ -2600,7 +2619,7 @@ fn finalize_idle_statement(
     source: SourceContext<'_>,
     timing: grax_cli::TimingSelection,
     out: &mut dyn OutputSink,
-) -> Result<RecoverableFailure, ExitCode> {
+) -> Result<RecoverableFailure, (ExitCode, RecoverableFailure)> {
     // Store in the caller-owned slot, then immediately take and join. The slot is always empty
     // here (serial dispatch, no previous handle escapes this call), so store never displaces an
     // existing handle. The take_and_join call is always Some: we just stored.
@@ -2617,8 +2636,20 @@ fn finalize_idle_statement(
             diagnostics,
         })) => {
             if let Err(io_error) = write_rendered_table(out, &rendered) {
-                out.write_line_err(&format!("error: failed to write result: {io_error}"));
-                return Err(ExitCode::FAILURE);
+                // The statement succeeded, so anything but a read has committed.
+                let wrote = grax_query::parse_statement(executable)
+                    .is_ok_and(|parsed| parsed.class() != grax_query::StatementClass::Read);
+                let message = format!("failed to write result: {io_error}");
+                return Err(if wrote {
+                    out.write_line_err(&format!("error: {COMMITTED_NOT_SHOWN}: {message}"));
+                    (
+                        ExitCode::from(EXIT_COMMITTED_NOT_SHOWN),
+                        RecoverableFailure::CommittedNotShown,
+                    )
+                } else {
+                    out.write_line_err(&format!("error: {message}"));
+                    (ExitCode::FAILURE, RecoverableFailure::Occurred)
+                });
             }
             report_success_diagnostics(&diagnostics, executable, source, out);
             Ok(RecoverableFailure::None)
@@ -2640,7 +2671,7 @@ fn finalize_idle_statement(
                 "error: execution worker panicked: {}",
                 panic_message(panic)
             ));
-            Err(ExitCode::FAILURE)
+            Err((ExitCode::FAILURE, RecoverableFailure::Occurred))
         }
     }
 }

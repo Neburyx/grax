@@ -10,7 +10,7 @@ on macOS that sync does not flush the drive's own cache.
 
 `main` is a pre-release line. Grax is not yet production-qualified. A closed database can be copied on Apple,
 Linux and Android platforms, and an open one can be backed up (`Database::backup`); writers wait while the checkpoint is made and inspected, and resume before publication.
-These are library calls: the `grax-server` binary has no request for either.
+The `grax-server` binary takes an online backup for `POST /admin/backup`; it has no request for a copy.
 
 ## Key properties
 
@@ -158,7 +158,7 @@ and [`aggregate-semantics.md`](spec/aggregate-semantics.md).
 
 | What | Where |
 |---|---|
-| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /ready`, `GET /metrics`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) |
+| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /ready`, `GET /metrics`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`, `POST /admin/compaction`, `POST /admin/backup`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) |
 | JSON and protobuf contract, value encoding, errors | [`spec/wire-format.md`](spec/wire-format.md) |
 | gRPC service `Grax` (exactly four RPCs: `Run`, `Schema`, `Health`, `Cancel`) | [`crates/grax-server/proto/grax.proto`](crates/grax-server/proto/grax.proto) |
 | In-process Rust API (`Database`, `Session`, `ReadTxn`, `WriteTxn`) | [`crates/grax/README.md`](crates/grax/README.md) |

@@ -9,7 +9,7 @@ use grax_index::PropIndex;
 use grax_query::{
     bind_statement, execute, execute_write_and_commit, lower_physical, lower_statement,
     parse_statement, push_down_filters, select_naive_seed_and_order, select_seed_and_order,
-    BoundStatement, ResultSet, Slot,
+    BindError, BoundStatement, ResultSet, Slot,
 };
 use grax_storage::{Database, SegmentOutcome, StoreGraphStats};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
@@ -22,6 +22,30 @@ use proptest::test_runner::{Config, TestRunner};
 enum Planner {
     Cost,
     Naive,
+}
+
+/// Whether the cost planner builds a set of bound nodes to join `src`.
+fn builds_a_set(db: &Database, src: &str) -> bool {
+    let parsed = parse_statement(src).expect("must parse");
+    let catalog = db.catalog().unwrap();
+    let bound = bind_statement(&parsed, &catalog).expect("must bind");
+    let logical = lower_statement(&bound);
+    let (scopes, carried): (Vec<BTreeMap<String, Slot>>, Vec<BTreeSet<Slot>>) =
+        match &bound.statement {
+            BoundStatement::Query(q) => q
+                .segments
+                .iter()
+                .map(|s| (s.scope.clone(), s.carried.clone()))
+                .unzip(),
+            _ => (Vec::new(), Vec::new()),
+        };
+    let pushed = push_down_filters(logical, &scopes);
+    let view = db.snapshot_read().unwrap();
+    let stats = StoreGraphStats::new(&view);
+    let index = PropIndex::new(&view);
+    let seeded =
+        select_seed_and_order(pushed, &carried, &stats, &catalog, &index).expect("plan ok");
+    format!("{:?}", lower_physical(seeded, &index)).contains("BuildSet")
 }
 
 fn run(db: &Database, src: &str, planner: Planner) -> ResultSet {
@@ -274,6 +298,7 @@ fn clauses_anchored_by_two_indexed_values_may_share_a_relationship() {
             [second, second],
         ]
     );
+    assert!(builds_a_set(db, anchored));
     // No node variable is shared: a carried value anchors the later clause.
     let rebound = "MATCH (a:N {k: 0})-[r]->(b) WITH r, 1 AS to \
                    MATCH (c:N {k: to})<-[r]-(d) RETURN id(r)";
@@ -281,6 +306,33 @@ fn clauses_anchored_by_two_indexed_values_may_share_a_relationship() {
         rows_of(&run(db, rebound, Planner::Cost)),
         [[first], [second]]
     );
+    drop(borrowed);
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_variable_length_variable_named_in_a_later_clause_is_refused() {
+    let (owned, _) = keyed_graph("clause-rebind-variable-length");
+    let borrowed = owned.borrow();
+    let catalog = borrowed.handle().catalog().unwrap();
+    let first = "MATCH (a)-[r:R*1..2]->(b)";
+    for later in [
+        "MATCH (a)-[r]->(c)",
+        "MATCH (a)-[r*1..2]->(c)",
+        "WITH a, r MATCH (a)-[r]->(c)",
+        "WITH a, r MATCH (a)-[r*1..2]->(c)",
+        "WITH a, r AS s MATCH (a)-[s]->(c)",
+        "WITH a, r AS s MATCH (a)-[s*1..2]->(c)",
+    ] {
+        let src = format!("{first} {later} RETURN a");
+        let parsed = parse_statement(&src).expect("must parse");
+        let res = bind_statement(&parsed, &catalog);
+        assert!(
+            matches!(res, Err(BindError::VariableAlreadyBound { .. })),
+            "{src}: {res:?}"
+        );
+    }
+    drop(catalog);
     drop(borrowed);
     owned.close().unwrap();
 }

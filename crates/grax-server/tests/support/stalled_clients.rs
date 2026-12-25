@@ -171,6 +171,11 @@ pub fn frame(kind: u8, flags: u8, stream: u8, body: &[u8]) -> Vec<u8> {
     [&head[..], body].concat()
 }
 
+/// The `INITIAL_WINDOW_SIZE` setting.
+fn initial_window(window: u32) -> Vec<u8> {
+    [&4u16.to_be_bytes()[..], &window.to_be_bytes()].concat()
+}
+
 fn preface() -> Vec<u8> {
     let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
     bytes.extend(frame(SETTINGS, 0, 0, &[]));
@@ -179,6 +184,11 @@ fn preface() -> Vec<u8> {
 
 /// A `Run` call on the protocol's initial flow-control windows.
 pub fn send_grpc(address: SocketAddr) -> TcpStream {
+    send_grpc_with_window(address, None)
+}
+
+/// As [`send_grpc`], with another initial window for the call.
+fn send_grpc_with_window(address: SocketAddr, window: Option<u32>) -> TcpStream {
     let mut block = Vec::new();
     for (name, value) in [
         (":method", "POST"),
@@ -206,6 +216,9 @@ pub fn send_grpc(address: SocketAddr) -> TcpStream {
     let message = [&[0][..], &length, &request].concat();
 
     let mut bytes = preface();
+    if let Some(window) = window {
+        bytes.extend(frame(SETTINGS, 0, 0, &initial_window(window)));
+    }
     bytes.extend(frame(HEADERS, END_HEADERS, 1, &block));
     bytes.extend(frame(DATA, END_STREAM, 1, &message));
     let mut stream = connect(address);
@@ -241,8 +254,9 @@ pub fn grant(stream: &mut TcpStream, bytes: u32) {
 
 /// Let the server send this much more of the one call before it is granted any.
 pub fn widen(stream: &mut TcpStream, window: u32) {
-    let initial = [&4u16.to_be_bytes()[..], &window.to_be_bytes()].concat();
-    stream.write_all(&frame(SETTINGS, 0, 0, &initial)).unwrap();
+    stream
+        .write_all(&frame(SETTINGS, 0, 0, &initial_window(window)))
+        .unwrap();
     stream
         .write_all(&frame(WINDOW_UPDATE, 0, 0, &window.to_be_bytes()))
         .unwrap();
@@ -289,6 +303,16 @@ pub fn read_grpc_rows(stream: &mut TcpStream, pace: Pace) -> Option<u64> {
         Some(WireTerminalBody::Clean { stats }) => Some(stats.rows_returned),
         _ => None,
     }
+}
+
+/// A `Run` call that grants the server no window at all, read up to the response headers.
+pub fn send_grpc_without_window(address: SocketAddr) -> TcpStream {
+    let mut stream = send_grpc_with_window(address, Some(0));
+    while !matches!(
+        read_frame(&mut stream).expect("a response"),
+        (HEADERS, _, 1, _)
+    ) {}
+    stream
 }
 
 /// The HTTP/2 preface of a client that makes no call.

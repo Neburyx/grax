@@ -55,7 +55,9 @@ use crate::explain::render_plan_with_caps;
 use crate::outcome::{result_set_into_rows_outcome, result_set_into_write_outcome};
 use crate::parser::{parse_statement, ParseError};
 use crate::physical::PhysicalParsedStatement;
-use crate::prepare::{prepare_statement_with_product, PrepareError, PreparedStatement};
+use crate::prepare::{
+    prepare_statement_with_product, prepare_write_statement, PrepareError, PreparedStatement,
+};
 use crate::profile::ProfileOutcome;
 use crate::querylog::{log_query, QueryLogCtx};
 use crate::statement::{ParsedStatement, StatementClass, StatementModifier};
@@ -216,10 +218,8 @@ pub fn dispatch_parsed_statement<'db>(
             // Open the WriteTxn BEFORE bind/plan and prepare through its own-view (ADR-065), even if
             // this statement interns nothing while preparing. The same transaction is retained.
             let txn = db.begin_write().map_err(DispatchError::Storage)?;
-            let prepared = {
-                let local = txn.local_read();
-                prepare_statement_with_product(&parsed, &local).map_err(DispatchError::Prepare)?
-            };
+            let prepared =
+                prepare_write_statement(&parsed, &txn).map_err(DispatchError::Prepare)?;
             Ok(DispatchedStatement {
                 db,
                 inner: DispatchedInner::Write { txn, prepared },

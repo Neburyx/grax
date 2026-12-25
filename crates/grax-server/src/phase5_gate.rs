@@ -9700,8 +9700,8 @@ async fn write_coalescing_a_member_cancelled_after_dequeue_but_before_its_own_tu
 
 /// `GET /ready` does not wait for a poll: with the engine poll hung it answers at once, and says
 /// that the server is not ready once the last reading is too old.
-// Two workers: a handler that blocked would hold one, and the timeout still fires on the other.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Each request runs on its own thread, so a handler that blocked would leave this one to see it.
+#[tokio::test(flavor = "current_thread")]
 async fn readiness_answers_while_the_store_poll_hangs() {
     let (release, held) = std::sync::mpsc::channel::<()>();
     let mut polls = 0;
@@ -9727,18 +9727,26 @@ async fn readiness_answers_while_the_store_poll_hangs() {
             .uri("/ready")
             .body(Body::empty())
             .expect("build request");
-        let response = tokio::time::timeout(
-            Duration::from_secs(1),
-            tokio::spawn(tower::ServiceExt::oneshot(app.clone(), request)),
-        )
-        .await
-        .expect("answers without the poll")
-        .expect("the request's task")
-        .expect("router responds");
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
+        let (answer, answered) = std::sync::mpsc::channel();
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let _ = answer.send(runtime.block_on(async {
+                let response = tower::ServiceExt::oneshot(app, request)
+                    .await
+                    .expect("router responds");
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                (status, bytes)
+            }));
+        });
+        let (status, bytes) = answered
+            .recv_timeout(Duration::from_secs(1))
+            .expect("answers without the poll");
         (
             status,
             grax_wire::decode_readiness_response(&bytes).expect("decode readiness"),

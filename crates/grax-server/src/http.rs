@@ -1,7 +1,7 @@
 //! The thin `axum` HTTP adapter (Phase 5 Slices 13b/14/18) over the shared, wire-agnostic
 //! [`ExecutionService`]: `POST /query` (read/write/auto, including index DDL and `EXPLAIN`/`PROFILE`,
 //! all routed through the one unified engine entry point), `POST /query/cancel` owner control,
-//! `GET /health` (Slice 14e), and the Slice 18 admin routes — `POST`/`DELETE`/`GET /indexes`,
+//! `GET /health` (Slice 14e), `GET /ready`, and the Slice 18 admin routes — `POST`/`DELETE`/`GET /indexes`,
 //! `GET /index-jobs/{id}`, and `GET /schema` — whose wire boundary lives in the sibling `admin`
 //! module.
 //!
@@ -59,9 +59,9 @@ use grax_wire::{
     decode_request, encode_buffered_json, encode_buffered_json_value, encode_ndjson_record_capped,
     to_json, BufferedRowsWriter, WireCancelResponse, WireEffectiveDeadline, WireError,
     WireErrorCode, WireExecutionMode, WireFramingPreference, WireHealthResponse, WireNdjsonHeader,
-    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireResponse, WireResponseBody,
-    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats,
-    MIN_RESPONSE_BYTES, WIRE_VERSION,
+    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireReadiness, WireResponse,
+    WireResponseBody, WireTerminalBody, WireTerminalEnvelope, WireTerminalReason,
+    WireTerminalStats, MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 
 use crate::capabilities::{
@@ -624,9 +624,9 @@ impl HttpAdapter {
     /// Consume this adapter into the axum [`Router`] (Phase 5 Slice 19.3), bounding every buffered
     /// query and admin-success response (a write, an incrementally-drained read, or an admin GET body)
     /// to `max_response_bytes`. The fixed-shape `POST /query/cancel` acknowledgement, `GET /health`,
-    /// `GET /metrics` and bounded-by-construction error envelopes are exempt from that response cap.
-    /// The transport surface is `POST /query`, `POST /query/cancel`, `GET /health`, `GET /metrics`,
-    /// and the Slice 18 admin routes
+    /// `GET /ready`, `GET /metrics` and bounded-by-construction error envelopes are exempt from that
+    /// response cap. The transport surface is `POST /query`, `POST /query/cancel`, `GET /health`,
+    /// `GET /ready`, `GET /metrics`, and the Slice 18 admin routes
     /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`).
     ///
     /// # Panics
@@ -651,6 +651,7 @@ impl HttpAdapter {
             .route("/query", post(handle_query))
             .route("/query/cancel", post(handle_cancel))
             .route("/health", get(handle_health))
+            .route("/ready", get(handle_ready))
             .route("/metrics", crate::metrics::route())
             // Phase 5 Slice 18.1: the committing index-DDL convenience wrappers + the job status read.
             // Phase 5 Slice 18.2 adds the read-only `GET /indexes` enumeration on the same route.
@@ -742,6 +743,29 @@ async fn handle_health(State(state): State<AppState>) -> Response {
     let start = std::time::Instant::now();
     let result = health_response(&state);
     finalize_with_correlation(&request_id, "GET /health", "none", start, result)
+}
+
+/// The longest `GET /ready` document: every reason, both holds and the largest numbers fit.
+const MAX_READINESS_RESPONSE_ENCODED_BYTES: usize = 2 * 1024;
+
+/// `GET /ready`: whether to send the server work, with 503 when not. It reads one readiness
+/// snapshot and nothing else, so it calls no engine and answers where `/health` cannot.
+async fn handle_ready(State(state): State<AppState>) -> Response {
+    let request_id = state.service().next_request_id();
+    let start = std::time::Instant::now();
+    let result = ready_response(&state);
+    finalize_with_correlation(&request_id, "GET /ready", "none", start, result)
+}
+
+fn ready_response(state: &AppState) -> Result<Response, HttpAdapterError> {
+    let document = crate::admin::readiness_document(&state.service().readiness());
+    let status = match document.readiness {
+        WireReadiness::Ready | WireReadiness::Degraded => StatusCode::OK,
+        WireReadiness::NotReady => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let body = encode_buffered_json_value(&document, MAX_READINESS_RESPONSE_ENCODED_BYTES)
+        .map_err(HttpAdapterError::Encode)?;
+    Ok(json_response(status, body))
 }
 
 /// Build the `/health` response beneath its server-owned complete-health ceiling. This dedicated cap
@@ -6034,5 +6058,50 @@ mod phase5_tests {
             )
         );
         assert!(!fallback_error_body().contains("partial_plan"));
+    }
+}
+
+#[cfg(test)]
+mod readiness_size_tests {
+    use grax_wire::{
+        to_json, WireConditionObserved, WireReadiness, WireReadinessHold, WireReadinessReason as R,
+        WireReadinessResponse, WIRE_VERSION,
+    };
+
+    #[test]
+    fn the_longest_readiness_document_is_within_its_limit() {
+        let hold = |reason| WireReadinessHold {
+            reason,
+            condition_observed: WireConditionObserved::Unknown,
+            remaining_ms: u64::MAX,
+        };
+        let longest = WireReadinessResponse {
+            format_version: WIRE_VERSION,
+            readiness: WireReadiness::NotReady,
+            reasons: vec![
+                R::LifecycleFailed,
+                R::Stopped,
+                R::Stopping,
+                R::Draining,
+                R::StorageFailed,
+                R::WriteUnavailable,
+                R::WriteCheckFailing,
+                R::ReadCheckFailing,
+                R::StorageUnknown,
+                R::Maintenance,
+                R::WriterStopped,
+                R::SchedulerStopped,
+                R::Stalled,
+                R::MemoryPressure,
+                R::SchedulerFailing,
+            ],
+            holds: vec![hold(R::Stalled), hold(R::MemoryPressure)],
+            generation: u64::MAX,
+        };
+        let length = to_json(&longest).expect("encode").len();
+        assert!(
+            length <= super::MAX_READINESS_RESPONSE_ENCODED_BYTES,
+            "{length}"
+        );
     }
 }

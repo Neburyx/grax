@@ -422,11 +422,15 @@ fn a_held_write_and_a_held_read_stop_neither_the_samples_nor_a_scrape() {
     let shown = render_when(&sampler, |shown| {
         ages.iter().all(|age| shown.contains_key(age))
     });
-    // Recovery and health are not the sampler's to read.
+    // Recovery, health and the readiness answer are not the sampler's to read.
     let pushed = [
         "store_recovery_",
         "store_health_state",
         "store_background_errors",
+        "store_readiness",
+        "store_service_state",
+        "store_memory_pressure",
+        "store_observed_storage_health",
     ];
     assert!(!shown.keys().any(|series| {
         series.starts_with("store_metric_unavailable")

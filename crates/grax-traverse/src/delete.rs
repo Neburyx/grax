@@ -877,7 +877,8 @@ mod tests {
         assert!(run.rows.is_empty());
         let limit = ResourceLimit {
             owner: MemoryOwner::DetachStaging,
-            requested: 8,
+            // The first relationship id's table: 4 buckets of an 8-byte id and a control byte.
+            requested: 36,
             in_use: cap - 7,
             cap,
         };

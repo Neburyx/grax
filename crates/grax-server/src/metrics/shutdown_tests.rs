@@ -264,3 +264,76 @@ fn a_host_run_with_a_blocked_sample_exits_as_not_released() {
         },
     );
 }
+
+/// The watchdog ends a process that does not end by itself once the close has returned. The wait
+/// for the sample is part of the close, so its limit, the longer one here, runs out first.
+#[cfg(unix)]
+#[test]
+fn the_exit_watchdog_starts_only_after_the_wait_for_a_blocked_sample() {
+    const CHILD: &str = "GRAX_METRICS_WATCHDOG_ROOT";
+    const TEST: &str =
+        "metrics::shutdown_tests::the_exit_watchdog_starts_only_after_the_wait_for_a_blocked_sample";
+    const JOIN: Duration = Duration::from_secs(8);
+    /// What the watchdog adds to the teardown limit.
+    const MARGIN: Duration = Duration::from_secs(5);
+    if let Some(root) = std::env::var_os(CHILD) {
+        return watched_run(root.into(), JOIN);
+    }
+    let authority = temporary("sampler-watchdog");
+    let root = authority.path().unwrap().parent().unwrap().join("fixture");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let started = Instant::now();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([TEST, "--exact", "--nocapture"])
+        .env(CHILD, &root)
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+
+    let shown = String::from_utf8_lossy(&child.stdout);
+    assert!(shown.contains("the run returned"), "{shown}");
+    let forced = i32::from(ExitClass::ShutdownStepFailed.code());
+    assert_eq!(child.status.code(), Some(forced), "{shown}");
+    assert!(
+        took >= JOIN + MARGIN && took < JOIN + MARGIN * 4,
+        "{took:?}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A host run with a sample that never returns, in a process that then stays.
+#[cfg(unix)]
+fn watched_run(root: std::path::PathBuf, join: Duration) {
+    let stop = HostStop::new();
+    let asking = stop.clone();
+    let (asked, was_asked) = mpsc::channel();
+    let (_sample, hook) = stuck(move || {
+        let _ = asked.send(Instant::now());
+        asking.request();
+    });
+    plant_sample_hook(hook, join);
+    let settings = [
+        "server.listen=127.0.0.1:0",
+        "server.grpc_listen=127.0.0.1:0",
+        "shutdown.runtime_teardown_ms=100",
+    ];
+    let settings = settings.map(|setting| ["--set".into(), setting.into()]);
+    let input = HostInput::new(
+        settings.concat(),
+        Vec::new(),
+        Some(root),
+        Box::new(io::sink()),
+        Box::new(io::sink()),
+    );
+
+    let run = run_host(input.with_stop(stop).with_exit_watchdog());
+
+    let waited = was_asked.try_recv().unwrap().elapsed();
+    assert!(waited >= join && waited < join * 7 / 4, "{waited:?}");
+    assert_eq!(run.close_detail(), Some(CloseDetail::ReadersOutstanding));
+    println!("the run returned");
+    // Not an ordinary end: only the watchdog gives the parent its code.
+    std::thread::sleep(Duration::from_secs(60));
+    panic!("nothing ended the process");
+}

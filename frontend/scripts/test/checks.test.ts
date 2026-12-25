@@ -290,6 +290,7 @@ it('asks for every spec file to be listed, and for those that must be there', ()
     'states-app',
     'stop',
     'stream',
+    'tabs',
   ];
   const both = names.map((name) => `${name}.spec.ts`);
   expect(specProblems(both, both)).toEqual([]);

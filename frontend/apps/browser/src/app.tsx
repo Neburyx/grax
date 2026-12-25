@@ -18,6 +18,7 @@ import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
 import { DownloadDialog } from './views/download.tsx';
 import { Drawer } from './views/drawer.tsx';
+import { stopLayout } from './views/graph-view.tsx';
 import { HistoryPanel } from './views/history-panel.tsx';
 import { SavedPanel } from './views/saved-panel.tsx';
 import { SchemaPanel } from './views/schema-panel.tsx';
@@ -162,6 +163,8 @@ export function App({ controller }: { controller: Controller }) {
   useLayoutEffect(() => {
     if (newest <= seen.current) return;
     seen.current = newest;
+    // A drawing's layout does not go on beside a new run.
+    stopLayout();
     if (feed.current) bring(feed.current, at);
   }, [newest, at]);
   const answer = (statement: string | undefined) => {

@@ -74,12 +74,11 @@ blocked in an uninterruptible disk call ends only when that call returns, even w
 `storage.backup_root`, the directory that backups go under, is also set in the configuration file only,
 with no default. It must be an existing directory that is not a symlink, outside the database
 directory; a relative path is resolved like `database.path`. Otherwise the server refuses to start,
-naming the key and not the path. The binary
-answers `POST /admin/compaction` (below), but has no request that takes a backup: no HTTP route,
-gRPC call or command does. Code that starts its own service reads the setting from
-`ValidatedBootstrapPlan::backup_root` and gives it to a hosted service with
-`ExecutionService::adopt_backup_root`. Backups are taken under it as described in "Hosted shutdown".
-Only Rust code can take a backup or a copy, so with this binary the setting alone does nothing.
+naming the key and not the path. The binary takes
+backups under it for `POST /admin/backup` (below), which without it answers `not_configured`. Code
+that starts its own service reads the setting from `ValidatedBootstrapPlan::backup_root` and gives it
+to a hosted service with `ExecutionService::adopt_backup_root`. Backups are taken under it as
+described in "Hosted shutdown".
 
 ```toml
 config_version = 1
@@ -257,7 +256,7 @@ fingerprint):
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `max_read_concurrency` | `usize` | `8` | The semaphore bound on concurrent `spawn_blocking` read executions. Must not exceed the database's `max_open_read_txns`. This many query budgets must fit the memory ceiling together with the store cache, the fixed floors and one write (`max_write_bytes`), or the start is refused. |
-| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued plus actively executing — enforced by the bounded FIFO admission gate. A read past it is refused as busy; one within it waits for an execution slot. A waiting read reserves its batch-channel slots and the estimated size of its parameters, no query budget. |
+| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued, actively executing, or holding a buffered answer not yet sent — enforced by the bounded FIFO admission gate. A read past it is refused as busy; one within it waits for an execution slot. A waiting read reserves its batch-channel slots and the estimated size of its parameters, no query budget. |
 | `min_per_query_budget` | `usize` | `16 MiB` | Memory reserved for each read while it holds an execution slot; if it does not fit then, the read is refused (resource limit). It is a reservation only: the memory a query's operators ask for is taken from the ceiling besides it, so the start check does not guarantee a write its room while reads run. |
 | `max_write_queue_depth` | `usize` | `256` | The bound on queued writes on the single writer lane. |
 | `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
@@ -286,16 +285,18 @@ convenience `router` wrapper) build the complete route surface:
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
 | `POST` | `/admin/compaction` | Compact the database and answer with the report when the run has ended (below) |
+| `POST` | `/admin/backup` | Back the database up and answer with the report when the backup has ended (below) |
 
-`/admin/compaction` answers only on the server's own HTTP listener, and only if that listener was
+The two `/admin` routes answer only on the server's own HTTP listener, and only if that listener was
 opened without `allow_insecure_remote`; otherwise, and on a router built with `router` or
 `HttpAdapter`, the answer is `403` with code `NOT_PERMITTED`. **There is no authentication:** whoever
-reaches the listener can compact, so forwarding its port, by a proxy or a tunnel, exposes the
-operation to everyone who can reach the forwarder. The request is `{"format_version":3}`, within the
-request-size limit. The documents and statuses are in `spec/wire-format.md`, "Operator documents".
-The server sets no time limit on the request, and a caller that goes away does not stop the run.
-It does what `ExecutionService::compact` does ("Hosted shutdown"): new reads are refused and writes
-wait while it holds the write lane, and a service that was not started hosted refuses it.
+reaches the listener can compact and back up, so forwarding its port, by a proxy or a tunnel, exposes
+both to everyone who can reach the forwarder. The requests are `{"format_version":3}` and
+`{"format_version":3,"label":"nightly-1"}`, within the request-size limit: a label and never a path.
+The documents and statuses are in `spec/wire-format.md`, "Operator documents". The server sets no
+time limit on either request, and a caller that goes away does not stop the run. They do what
+`ExecutionService::compact` and `backup` do ("Hosted shutdown"), and a service that was not started
+hosted refuses them.
 
 A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
 `:authority`. A server on another machine is reached by its IP address. A request with an `Origin`
@@ -442,7 +443,7 @@ lists of small maps is many times their size on the wire, so several such reques
 `ResourceLimit`. Every read runs against its own MVCC snapshot.
 
 Read admission has two independent bounds: `max_inflight_reads` caps **total** in-flight reads —
-queued **plus** actively executing, together — while `max_read_concurrency` caps only **actively
+queued, actively executing, and those whose buffered answer has not been sent yet, together — while `max_read_concurrency` caps only **actively
 executing** reads (the execution semaphore). `AdmissionGate::admit` runs, in order: acquire an
 inflight-permit (`NoPermits` → `AdmissionFull`) → reserve the batch-channel-slot bytes under
 `MemoryOwner::OutputChannel`. Queue-full is checked before any memory is charged; any later failure
@@ -467,6 +468,9 @@ independently-tracked budgets.
 | `active_writes()` | Writes currently in flight (0 or 1 — the lane is serial by construction). |
 | `read_queue_depth()` | Reads admitted (holding an inflight slot) but not yet holding an execution permit, including the FIFO front waiter. |
 
+A buffered answer that is waiting to be sent is in neither count: of these, only `reserved_bytes()`
+shows it.
+
 A slow or disconnected client is reclaimed, never left holding a resource indefinitely, though
 reclamation timing differs by where in the lifecycle the read is: `slow_client_timeout` reclaims a
 stalled read's execution slot; a read cancelled **while still queued** (not yet holding an
@@ -475,7 +479,10 @@ next FIFO waiter proceeds right away; a dropped handle on an **active** read can
 immediately, but the `spawn_blocking` producer is not force-abortable — it keeps its execution
 permit and snapshot until it observes the cancellation at its next checkpoint and unwinds, so that
 release is **eventual**, not instantaneous. Either way, no lock and no manual ticket table are
-involved.
+involved. A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes,
+until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`. One
+case has no limit: over HTTP/2 on the HTTP port, a client that grants no flow-control window gives the
+server nothing to write, so the answer and its slot stay held for as long as it keeps the connection.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the
@@ -493,8 +500,20 @@ channel has a limit of its own: a read whose channel stays full for `slow_client
 even though its connection is kept, so a client that takes longer than that over one batch of large
 rows loses the read (at 256 KiB/s, a batch of 8 MiB at the default 30 s).
 
-A stopping gRPC listener also closes a connection that has no call left and on which nothing has
-moved for `slow_client_timeout` or a quarter of the transport join deadline, whichever is less.
+Once a listener is stopping, the limit on a blocked write becomes `slow_client_timeout` or a quarter
+of the transport join deadline, whichever is less, and gRPC gains a second bound: a connection with
+no call the server is still working on, on which nothing moves for that long, is failed. A call whose
+client makes no room for its response does not count. The row channel's limit does not change.
+
+So the slowest client that is not cut is faster while stopping. At the defaults the bound is 7.5 s
+instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and
+220 KiB/s with a macOS client, from the same loopback measurements. Over gRPC the client must also
+return flow-control credit within the bound: with hyper's 2 MiB window, returned in 1 MiB steps, a
+client below about 140 KiB/s is cut part-way.
+
+The second bound is the gRPC listener's alone. The HTTP listener also speaks HTTP/2 and counts no
+calls there, so a client that is silent on such a connection can hold its shutdown until the join
+deadline.
 
 ## Lifecycle
 

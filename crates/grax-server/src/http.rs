@@ -3,7 +3,8 @@
 //! all routed through the one unified engine entry point), `POST /query/cancel` owner control,
 //! `GET /health` (Slice 14e), `GET /ready`, and the Slice 18 admin routes — `POST`/`DELETE`/`GET /indexes`,
 //! `GET /index-jobs/{id}`, and `GET /schema` — whose wire boundary lives in the sibling `admin`
-//! module, and `POST /admin/compaction`, whose handler is in `operator_routes`.
+//! module, and `POST /admin/compaction` and `POST /admin/backup`, whose handlers are in
+//! `operator_routes`.
 //!
 //! **One engine contract, wire-agnostic; the adapter is genuinely thin.** `ExecutionService` takes
 //! and returns only native `grax_core`/`grax-server` types; the `POST /query` `grax-wire` types
@@ -53,7 +54,10 @@ use axum::Router;
 use bytes::{Bytes, BytesMut};
 use http_body::{Body as HttpBody, Frame};
 
-use grax_core::{CancellationToken, Deadline, ErrorCode, StatementFailure, StatementOutcome};
+use grax_core::{
+    CancellationToken, Deadline, ErrorCode, MemoryOwner, Reservation, StatementFailure,
+    StatementOutcome,
+};
 use grax_wire::{
     convert_failure, convert_outcome, convert_value, convert_wire_params, decode_cancel_request,
     decode_request, encode_buffered_json, encode_buffered_json_value, encode_ndjson_record_capped,
@@ -64,6 +68,7 @@ use grax_wire::{
     WireTerminalStats, MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 
+use crate::admission::AdmissionLease;
 use crate::capabilities::{
     CapabilitySnapshotFailureCode, CapabilitySnapshotState, MAX_HEALTH_RESPONSE_ENCODED_BYTES,
 };
@@ -72,7 +77,7 @@ use crate::lifecycle::ShutdownResult;
 use crate::query_registry::{QueryHandle, QueryTerminalOutcome};
 use crate::read_executor::ServerReadBatch;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome, ServerAdminError};
-use crate::{ExecutionService, QueryMode, ServerQueryError};
+use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadError};
 
 /// The exhaustive `grax_core::ErrorCode` → HTTP `StatusCode` mapping (Phase 5 Slice 14a, Design
 /// Decision D2). No wildcard arm: a future 37th `ErrorCode` variant must be classified here to
@@ -642,11 +647,11 @@ impl HttpAdapter {
     /// `GET /ready`, `GET /metrics` and bounded-by-construction error envelopes are exempt from that
     /// response cap. The transport surface is `POST /query`, `POST /query/cancel`, `GET /health`,
     /// `GET /ready`, `GET /metrics`, the Slice 18 admin routes
-    /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`) and
-    /// `POST /admin/compaction`. That last one is refused as not permitted, its body unread,
-    /// unless the server's own listener built the router and accepts loopback connections alone;
-    /// code that builds its own router calls [`ExecutionService::compact`]. Its answer is exempt
-    /// from the response cap too.
+    /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`) and the operator's
+    /// `POST /admin/compaction` and `POST /admin/backup`. Those two are refused as not permitted,
+    /// their bodies unread, unless the server's own listener built the router and accepts loopback
+    /// connections alone; code that builds its own router calls [`ExecutionService::compact`] and
+    /// [`ExecutionService::backup`]. Their answers are exempt from the response cap too.
     ///
     /// # Panics
     /// Panics if `max_response_bytes < grax_wire::MIN_RESPONSE_BYTES` (Slice 14a, Design Decision D5) —
@@ -688,6 +693,7 @@ impl HttpAdapter {
                 "/admin/compaction",
                 post(crate::operator_routes::handle_compaction),
             )
+            .route("/admin/backup", post(crate::operator_routes::handle_backup))
             .layer(crate::request_checks::layer(&state.service))
             .with_state(state)
     }
@@ -1267,13 +1273,29 @@ async fn handle_query_inner(
                             // first (AC10) is projected with zero rows: buffered JSON is atomic and
                             // its accumulated rows are discarded unsent.
                             let finished = writer.finish();
-                            let claimed = match &finished {
-                                Ok(_) => QueryTerminalOutcome::Clean,
-                                Err(e) => QueryTerminalOutcome::Error(e.code()),
+                            // The answer is memory held until the client has taken it.
+                            let charged = finished
+                                .as_ref()
+                                .ok()
+                                .map(|bytes| {
+                                    state
+                                        .service
+                                        .governor()
+                                        .try_reserve(MemoryOwner::OutputChannel, bytes.capacity())
+                                        .map_err(ServerReadError::Resource)
+                                })
+                                .transpose();
+                            let claimed = match (&finished, &charged) {
+                                (Err(e), _) => QueryTerminalOutcome::Error(e.code()),
+                                (_, Err(e)) => QueryTerminalOutcome::Error(e.code()),
+                                _ => QueryTerminalOutcome::Clean,
                             };
                             let winner = handle.finalize_buffered(claimed);
+                            // An answer there is no room to hold fails the read like any other
+                            // failure of the statement.
                             if let Some(winner) = winner.filter(|winner| {
-                                *winner != claimed && *winner != QueryTerminalOutcome::Clean
+                                *winner != QueryTerminalOutcome::Clean
+                                    && (*winner != claimed || charged.is_err())
                             }) {
                                 let effective_deadline = handle.effective_deadline();
                                 drop(handle);
@@ -1292,10 +1314,10 @@ async fn handle_query_inner(
                                     code_out,
                                 );
                             }
-                            return match finished {
-                                Ok(bytes) => Ok(json_response(StatusCode::OK, bytes)),
-                                Err(e) => Err(HttpAdapterError::Encode(e)),
-                            };
+                            let bytes = finished.map_err(HttpAdapterError::Encode)?;
+                            let charge = charged
+                                .map_err(|e| HttpAdapterError::Query(ServerQueryError::Read(e)))?;
+                            return Ok(held_json_response(bytes, handle.take_lease(), charge));
                         }
                         Err(e) => {
                             // An admitted read that failed always owes a truthful terminal, even on
@@ -1632,6 +1654,31 @@ fn write_batch_rows(
 /// path ([`error_response`]) passes the exhaustively-mapped status from [`HttpAdapterError::status`].
 pub(crate) fn json_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+}
+
+/// A buffered read's answer, which keeps the read's admission and the charge for its own bytes until
+/// the transport has sent it or dropped it: until then it is memory the read still holds.
+fn held_json_response(
+    bytes: Vec<u8>,
+    lease: Option<AdmissionLease>,
+    charge: Option<Reservation>,
+) -> Response {
+    struct Held {
+        bytes: Vec<u8>,
+        _lease: Option<AdmissionLease>,
+        _charge: Option<Reservation>,
+    }
+    impl AsRef<[u8]> for Held {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    let held = Bytes::from_owner(Held {
+        bytes,
+        _lease: lease,
+        _charge: charge,
+    });
+    ([(header::CONTENT_TYPE, "application/json")], held).into_response()
 }
 
 /// One already-capped NDJSON response record (the non-read outcome path).

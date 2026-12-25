@@ -1190,8 +1190,8 @@ wait for an execution permit (a read still QUEUED behind saturated permits) and 
 wait: an expiry in either stage yields `DeadlineExceeded` and reclaims admission (the wait is
 cancelled; a still-running background producer retains its admission until it actually finishes). An
 expiry during streaming ends the stream with a terminal message of reason `deadline` and gRPC status
-OK: the rows received are partial, so a client must always read the terminal before treating them as
-complete.
+OK (unless the client had stopped taking it): the rows received are partial, so a client must always
+read the terminal before treating them as complete.
 
 A non-read result is exactly one terminal `RowBatch` carrying the echoed query handle plus
 `write_result`, `ddl_result`, `plan`, or `committed`, bounded by

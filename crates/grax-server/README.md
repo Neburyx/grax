@@ -93,10 +93,10 @@ The exit numbers, with the name the `event=failed` and `event=exit` lines give t
 | `0` | `clean` | nothing failed |
 | `2` | `configuration_invalid` | the arguments, environment, file or settings were refused |
 | `3` | `storage_refused` | the database could not be opened or created, or its store had failed |
-| `4` | `service_refused` | the service could not be started, or a resource or memory limit refused |
+| `4` | `service_refused` | the service could not be started, or a resource or memory limit refused; see below |
 | `5` | `listener_bind_failure` | an address could not be bound |
 | `6` | `task_panicked` | a task or thread panicked |
-| `7` | `shutdown_step_failed` | the shutdown ran with a failed step |
+| `7` | `shutdown_step_failed` | the shutdown ran with a failed step; see below |
 
 The details follow. It exits with `0` when the configuration is valid and the database was opened or created and
 released, or when a stop came before it was opened, and with `2` when the configuration is refused.
@@ -335,7 +335,7 @@ actually passed to `serve_grpc`:
 
 | RPC | Shape | Purpose |
 |---|---|---|
-| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch. A read cut off by its deadline or by cancel still ends with status OK: read the terminal before treating the rows as complete |
+| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch. A read cut off by its deadline or by cancel once it is streaming still ends with status OK: read the terminal before treating the rows as complete. Cut off before its first columns, it ends with `DEADLINE_EXCEEDED` or `CANCELLED` |
 | `Schema` | unary | Enumerate the database schema |
 | `Health` | unary | Service health/introspection |
 | `Cancel` | unary | Cancel a query |
@@ -471,7 +471,7 @@ a second publishes the answer, which itself calls no engine:
   A reading that failed starts no hold.
 
 A passing poll does not prove that every row can be read or that the next write will succeed: one
-bad block or a single bad file is not detected. The poll sends an empty write only when there is a reason for doubt. The check does not change how the
+bad block or a single bad file may go undetected. The poll sends an empty write only when there is a reason for doubt. The check does not change how the
 database is closed.
 
 Dropping a service that was not shut down can block for up to one second while a poll ends, and as
@@ -514,7 +514,7 @@ read is slow. No new read starts once a shutdown has closed admission.
 | `store_wal_bytes`, `store_physical_bytes`, `store_disk_free_bytes` | log size, directory size, free disk space |
 | `store_index_generations`, `store_index_jobs` | index generations by state, index job records by kind and status |
 | `store_index_cleanup_backlog_generations`, `store_index_cleanup_backlog_entries` | failed and dropped index generations still to be removed, and their entries |
-| `store_index_unreadable_rows` | index rows that could not be read |
+| `store_index_unreadable_rows` | index catalog rows, job records and entry counts that could not be read |
 
 ## Ordered shutdown
 

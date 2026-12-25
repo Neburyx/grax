@@ -162,8 +162,9 @@ well-defined — "not indexable" restricts *index keys*, not *ordering*.
 
 ## 5. The cross-type total order (for `Value`)
 
-`ORDER BY`, `min`/`max`, and comparisons need a total order over **all** `Value` kinds, not just
-within one type. The **fixed variant-tag order** is (`Null` is the **maximum**):
+`ORDER BY` and `min`/`max` need a total order over **all** `Value` kinds, not just within one type.
+`<`, `<=`, `>`, `>=` do not use it: they give `NULL` unless both sides are numbers or both are
+strings. The **fixed variant-tag order** is (`Null` is the **maximum**):
 
 ```
 Bool  <  Number  <  String  <  Bytes  <  List  <  Map  <  Null

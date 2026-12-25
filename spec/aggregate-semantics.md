@@ -43,8 +43,8 @@ which counts **rows** and so counts a row even when a projected value is `NULL`.
 ## 4. `sum` (type promotion + overflow) and `avg`
 
 - **`sum`**:
-  - **All non-null inputs are `Int`** → accumulate in **checked `i64`**; on overflow, the aggregate
-    **errors with `ArithmeticOverflow`** (correctness-first: no silent wraparound, no silent
+  - **All non-null inputs are `Int`** → the sum is exact, and the aggregate **errors with
+    `ArithmeticOverflow`** only if the final total is outside `i64` (no silent wraparound, no silent
     precision loss). Result type `Int`.
   - **Any non-null input is `Float`** → accumulate in `f64`; result type `Float`. `NaN` propagates
     (a running `f64` sum that sees a `NaN` input yields `NaN`); `±Inf` follow IEEE-754.
@@ -61,14 +61,9 @@ which counts **rows** and so counts a row even when a projected value is `NULL`.
   type-error is a conscious future option, not a v1 obligation (like the `sum`-overflow note below, a
   stricter response can be added later without changing any currently-correct result).
 
-> The pinned choice is **checked-error for exact `Int` `sum`** rather than saturate or
-> promote-to-float, because a silently-wrong total is the worst outcome for a database. `avg` is
+> The pinned choice is **an error for an exact `Int` `sum` that does not fit** rather than saturate
+> or promote-to-float, because a silently-wrong total is the worst outcome for a database. `avg` is
 > inherently floating and so uses `f64`.
->
-> *Future (door left open):* the overflow response could later **widen** to `i128`/decimal
-> accumulation (keeping exactness without erroring) rather than error — a strictly more permissive
-> change, so it would not break existing correct results. v1 errors; widening is a conscious future
-> option, not a re-litigation.
 
 ## 5. `min` / `max`
 
@@ -108,4 +103,4 @@ each), exactly as in `group.json`.
 Per-function cases: empty, all-null, null-elimination, `count(*)` vs `count(expr)`, mixed `Int`/
 `Float` `sum`/`avg` with the promotion rule, `Int` `sum` overflow (`ArithmeticOverflow`), `NaN`
 propagation through `sum`/`avg`, `min`/`max` over `NaN`/mixed-type/entity, and `collect` skipping
-`NULL`. Consumed by `phase4_gate::aggregate_semantics_matches_spec`.
+`NULL`. Consumed by `phase4_agg::aggregate_semantics_matches_spec`.

@@ -46,23 +46,23 @@ fn probe_path() -> Result<PathBuf, Box<dyn Error>> {
     let _program = args.next();
     let path = PathBuf::from(
         args.next()
-            .ok_or("usage: <probe> /ins/rocksdb-spike-<id>")?,
+            .ok_or("usage: <probe> /bench/rocksdb-spike-<id>")?,
     );
     if args.next().is_some() {
-        return Err("usage: <probe> /ins/rocksdb-spike-<id>".into());
+        return Err("usage: <probe> /bench/rocksdb-spike-<id>".into());
     }
     if path.exists() {
         return Err("probe path already exists".into());
     }
     let parent = path.parent().ok_or("probe path has no parent")?;
     let canonical_parent = parent.canonicalize()?;
-    // The frozen Linux evidence host's local instance store is /ins (sub-slice 1a's manifest).
+    // The frozen Linux evidence host's local instance store is mounted here (sub-slice 1a's manifest).
     // That requirement has no equivalent on the macOS development environment, which is not a
     // frozen evidence host and carries no such storage contract, so it falls back to the OS temp
     // directory there.
     if cfg!(target_os = "linux") {
-        if !canonical_parent.starts_with(Path::new("/ins")) {
-            return Err("probe path must be on the /ins local instance store".into());
+        if !canonical_parent.starts_with(Path::new("/bench")) {
+            return Err("probe path must be on the /bench local instance store".into());
         }
     } else {
         let system_temp = std::env::temp_dir().canonicalize()?;

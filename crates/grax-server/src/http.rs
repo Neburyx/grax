@@ -130,6 +130,7 @@ pub fn http_status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::ArithmeticOverflow
         | ErrorCode::CapacityError
         | ErrorCode::SchedulerPanicked
+        | ErrorCode::OutcomeUnknown
         | ErrorCode::InvalidConfiguration
         | ErrorCode::UnsupportedFile
         | ErrorCode::IoError
@@ -612,8 +613,9 @@ impl HttpAdapter {
     /// Consume this adapter into the axum [`Router`] (Phase 5 Slice 19.3), bounding every buffered
     /// query and admin-success response (a write, an incrementally-drained read, or an admin GET body)
     /// to `max_response_bytes`. The fixed-shape `POST /query/cancel` acknowledgement, `GET /health`,
-    /// and bounded-by-construction error envelopes are exempt from that response cap. The transport
-    /// surface is `POST /query`, `POST /query/cancel`, `GET /health`, and the Slice 18 admin routes
+    /// `GET /metrics` and bounded-by-construction error envelopes are exempt from that response cap.
+    /// The transport surface is `POST /query`, `POST /query/cancel`, `GET /health`, `GET /metrics`,
+    /// and the Slice 18 admin routes
     /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`).
     ///
     /// # Panics
@@ -745,9 +747,13 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         }
     };
     let identity = grax::build_identity();
+    // One reading: the service state and everything read with it cannot disagree.
+    let snapshot = svc.readiness();
+    let (storage_health, memory_pressure) = crate::admin::health_storage_to_wire(&snapshot);
+    let (lifecycle, readiness, reasons) = crate::admin::health_readiness_to_wire(&snapshot);
     let health = WireHealthResponse {
         format_version: WIRE_VERSION,
-        state: crate::admin::health_service_state_to_wire(svc.state()),
+        state: lifecycle,
         active_reads: svc.active_reads() as u64,
         active_writes: svc.active_writes() as u64,
         read_queue_depth: svc.read_queue_depth() as u64,
@@ -758,6 +764,12 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         storage_engine: identity.storage_engine.persisted_name().to_owned(),
         schema_version: identity.schema_version,
         build_version: identity.build_version.to_owned(),
+        storage_health,
+        memory_pressure,
+        readiness,
+        reasons,
+        generation: snapshot.generation,
+        holds: crate::admin::health_holds_to_wire(&snapshot),
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;

@@ -1,5 +1,8 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { boundaryBreaches } from '../boundaries.ts';
+import { WORKSPACE } from '../repository.ts';
 
 const count = async (path: string, source: string) => (await boundaryBreaches(path, source)).length;
 
@@ -103,10 +106,163 @@ describe('what the check cannot read', () => {
     [wire, 'const row = data[key]; rows[0]; const { [key]: value } = data;'],
     [client, 'window[method];'],
     [wire, '/// <reference path="other.d.ts" />'],
-    [client, '/// <reference types="node" />'],
     [wire, "reader.require(':'); options.fetch(); const { WebSocket } = kinds;"],
     ['packages/wire/test/a.ts', "import 'node:fs'; new URL('../../../../x', import.meta.url);"],
   ])('is allowed in %s: %s', async (path, source) => {
     expect(await count(path, source)).toBe(0);
+  });
+});
+
+describe('applications and the packages for them', () => {
+  const app = 'apps/browser/src/a.tsx';
+  const language = 'packages/language/src/a.ts';
+  const client = 'packages/client/src/a.ts';
+
+  it.each([
+    'window.fetch("/");',
+    'self.WebSocket;',
+    'globalThis["EventSource"];',
+    'navigator.sendBeacon("/");',
+    'new window.XMLHttpRequest();',
+    'const { fetch: get } = globalThis;',
+    'window[method];',
+  ])('make no request: %s', async (source) => {
+    expect(await count(app, source)).toBe(1);
+    expect(await count(language, source)).toBe(1);
+  });
+
+  it.each([
+    "import 'vite';",
+    "import '@playwright/test';",
+    "import 'node:fs';",
+    "import 'vitest';",
+    "import '@grax/client/src/index.ts';",
+    "import '../../../../packages/client/src/index.ts';",
+    'await import(name);',
+    "import.meta.glob('./**');",
+    '/// <reference types="node" />',
+  ])('may not: %s', async (source) => {
+    expect(await count(app, source)).toBe(1);
+    expect(await count(language, source)).toBe(1);
+  });
+
+  it.each([
+    ['packages/language/src/a.ts', "import 'react';"],
+    ['packages/language/src/a.ts', "import '@grax/client';"],
+    ['apps/other/src/a.ts', "import 'react';"],
+    ['apps/browser/index.html', '<script type="module" src="/src/main.tsx"></script>'],
+    ['apps/browser/index.html', '<script type="module" src="vite"></script>'],
+    ['apps/browser/index.html', '<script>go()</script>'],
+    [client, "import 'vite';"],
+    [client, "import 'node:fs';"],
+    [client, "import 'react';"],
+    [client, "import '@grax/client';"],
+    [client, '/// <reference types="node" />'],
+  ])('refuses in %s: %s', async (path, source) => {
+    expect(await count(path, source)).toBe(1);
+  });
+
+  it.each([
+    [app, "import '@grax/client'; import '@grax/language'; import '@grax/wire';"],
+    [app, "import 'react'; import 'react-dom/client'; import 'react/jsx-runtime';"],
+    [app, "import '@codemirror/commands'; export const a = <p>a</p>;"],
+    [language, "import '@codemirror/state'; import '@codemirror/view'; import './b.ts';"],
+    ['apps/browser/index.html', '<script type="module" src="./src/main.tsx"></script>'],
+    ['apps/browser/test/a.test.ts', "import 'vitest'; import 'node:fs'; import '../src/a.ts';"],
+    [client, "import '@grax/wire'; fetch; window.fetch('/query');"],
+    ['packages/client/test/a.test.ts', "import 'vitest'; import '@grax/wire';"],
+  ])('is allowed in %s: %s', async (path, source) => {
+    expect(await count(path, source)).toBe(0);
+  });
+
+  it.each([
+    "window.parent.fetch('/health');",
+    "parent.fetch('/health');",
+    "top.fetch('/health');",
+    "window.opener.fetch('/health');",
+    'frames.fetch;',
+    "document.defaultView?.fetch('/health');",
+    'new frame.contentWindow.WebSocket(url);',
+    'const { fetch: get } = window.top;',
+  ])('make no request by way of another window: %s', async (source) => {
+    expect(await count(app, source)).toBe(1);
+    expect(await count(language, source)).toBe(1);
+  });
+
+  const sheet = 'apps/browser/src/theme/a.css';
+  const page = 'apps/browser/index.html';
+
+  it.each([
+    [sheet, "@import '../../../../packages/language/src/theme.css';"],
+    [sheet, '@import url(../../../../packages/language/src/theme.css);'],
+    [sheet, '@IMPORT"@codemirror/view";'],
+    [sheet, "@import 'other.css';"],
+    [sheet, 'a { b: url("../../../x.png") }'],
+    [sheet, 'a { b: url( /x.png ) }'],
+    [sheet, "a { b: url('./%2e%2e/x.png') }"],
+    [sheet, 'a { b: url(data:,x) }'],
+    [sheet, "a { b: image-set('./a.png' 1x) }"],
+    [sheet, ".a { compose-with: b from '../../../../packages/language/src/b.css'; }"],
+    [page, '<link rel="stylesheet" href="../../packages/language/src/a.css">'],
+    [page, '<link href="./&#46;&#46;/a.css" rel="stylesheet">'],
+    [page, "<link rel=stylesheet href='./a.css'>"],
+    [page, '<style>@import "x";</style>'],
+    [
+      page,
+      '<script type="module" src="./&#46;&#46;/&#46;&#46;/packages/client/src/index.ts"></script>',
+    ],
+    [page, '<script type="module" src="./%2e%2e/%2e%2e/a.ts"></script>'],
+    ['apps/browser/src/a.ts', "import '../../../packages/language/src/theme.css';"],
+    ['apps/browser/src/a.ts', "import 'vite/client.css';"],
+    ['apps/shared.tsx', "import 'vite';"],
+    ['apps/shared.tsx', ''],
+    ['packages/a.ts', ''],
+    ['packages/other/src/a.ts', 'export const a = 1;'],
+    ['apps/other/src/a.css', ''],
+    ['apps/browser/src/a.ts', "import '../node_modules/@grax/client/src/outcome.ts';"],
+    ['apps/browser/src/a.ts', "new URL('../Node_Modules/x.js', import.meta.url);"],
+    [sheet, "@import '../../node_modules/@grax/language/src/a.css';"],
+    [page, '<script type="module" src="./node_modules/@grax/client/src/index.ts"></script>'],
+    [page, '<link rel="preload" as="style" href="../../packages/language/src/theme.css">'],
+    [page, '<link rel="modulepreload" href="./&#46;&#46;/a.ts">'],
+    [page, '<link rel="icon" href="/a.png">'],
+    [page, '<link rel="anything" HREF="../../a.css">'],
+    [
+      page,
+      '<link rel="stylesheet" media="(width > 600px)" href="../../packages/language/src/theme.css">',
+    ],
+    [page, '<script data-a=">" src="../../packages/client/src/index.ts"></script>'],
+    [page, '<div title=">"><img src="./a.png">'],
+    [page, '<link href="./a.css'],
+    [
+      'apps/browser/test/a.test.ts',
+      "new URL('../../../../frontend/node_modules/@grax/client/src/outcome.ts', import.meta.url);",
+    ],
+    [page, '<img src="../../x.png">'],
+    [page, '<video poster="./a.png">'],
+    [sheet, '@value palette: "../../../packages/language/src/theme.module.css";'],
+    [sheet, ':import("./b.css") { a: b; }'],
+    [sheet, ':export { a: b; }'],
+    [sheet, '.a { composes: b from global; }'],
+  ])('refuses the reference or the place in %s: %s', async (path, source) => {
+    expect(await count(path, source)).toBe(1);
+  });
+
+  it.each([
+    [sheet, "@import './b.css'; @import url('../b.css'); a { b: url(./a.woff2); c: url(#g) }"],
+    [sheet, "/* @import 'vite'; */ a { content: 'from here' } @keyframes k { from { a: 1 } }"],
+    [page, '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>a</title></head>'],
+    [page, '<body><div id="root"></div><link rel="stylesheet" href="./src/a.css"></body></html>'],
+    ['apps/browser/src/a.ts', "import './a.css'; import '@codemirror/view/a.css';"],
+  ])('allows the reference in %s: %s', async (path, source) => {
+    expect(await count(path, source)).toBe(0);
+  });
+
+  it('have a bare request name refused by the linter, as wire and the test page have', () => {
+    // With no application there is no file for the linter to refuse; its list is what is held.
+    const { overrides } = JSON.parse(readFileSync(join(WORKSPACE, 'biome.json'), 'utf8'));
+    expect(overrides.map(({ includes }: { includes: string[] }) => includes)).toEqual([
+      ['packages/**', '!packages/client/**', 'apps/**', 'test-page/**'],
+    ]);
   });
 });

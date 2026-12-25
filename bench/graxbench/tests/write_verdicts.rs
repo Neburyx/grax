@@ -5,7 +5,11 @@ use std::{path::Path, process::Command};
 
 #[test]
 fn write_verdicts_hold_on_planted_records() {
-    for file in ["test_write_rows.py", "test_write_flags.py"] {
+    for file in [
+        "test_write_rows.py",
+        "test_write_flags.py",
+        "test_write_runs.py",
+    ] {
         let tests = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../py")
             .join(file);

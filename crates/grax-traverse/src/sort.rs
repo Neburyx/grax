@@ -190,7 +190,7 @@ mod tests {
     use crate::cursor::live_cursors;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
-    use crate::frame::Frame;
+    use crate::frame::{Frame, TrailEdge};
     use crate::order::tests::{depth_shapes, is_depth_cap};
     use crate::pipe::ProjectFn;
     use crate::profile::{CollectProfile, ProfileSink};
@@ -257,7 +257,7 @@ mod tests {
                     frame.pop_edge();
                 }
                 for e in 0..=self.k {
-                    frame.push_edge(EdgeId((self.k * 10 + e) as u64));
+                    frame.push_edge(EdgeId((self.k * 10 + e) as u64), 0);
                 }
                 frame.set_scope_base(self.k);
             }
@@ -551,7 +551,7 @@ mod tests {
                 + 2 * size_of::<ResultCell>()
                 + 2 * text.len()
                 + 2 * path
-                + (k + 1) * size_of::<EdgeId>()
+                + (k + 1) * size_of::<TrailEdge>()
         };
         (
             rows,

@@ -84,8 +84,11 @@ impl Fixture {
         );
         let root = cleanup.path().unwrap().parent().unwrap().join("fixture");
         std::fs::create_dir_all(&root).unwrap();
-        // One second is the shortest the close can be given.
-        let config = "config_version = 1\n[storage]\nclose_time_limit_ms = 1000\n";
+        // One second is the shortest the close can be given. The teardown limit is far above
+        // [`END`], so that a server ended by its watchdog, which waits that long and 5 s more, is
+        // not taken for one that ended by itself.
+        let config = "config_version = 1\n[storage]\nclose_time_limit_ms = 1000\n\
+                      [shutdown]\nruntime_teardown_ms = 60000\n";
         std::fs::write(root.join("grax.toml"), config).unwrap();
         Self { root, cleanup }
     }

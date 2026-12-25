@@ -4278,8 +4278,10 @@ where
     /// the grouped output columns survive — so each `ORDER BY` key must resolve to one of those
     /// columns (by output alias, or by matching a grouping-key/aggregate item's expression, e.g.
     /// `ORDER BY count(*)` or `ORDER BY a.city`); it then reads the already-computed output slot. A
-    /// key that references neither (a dropped pre-aggregation variable) is surfaced as
-    /// [`ExecError::Unsupported`], never silently ordered by `NULL`.
+    /// key that reads a renamed variable (`b AS a ... ORDER BY a.k`) does not match by expression,
+    /// because the items are written in the old names. It, and a key matching no column, is
+    /// evaluated against the output columns where they hold all its names. A key that fits neither
+    /// is surfaced as [`ExecError::Unsupported`], never silently ordered by `NULL`.
     fn compile_order_by(
         &mut self,
         group: usize,
@@ -4292,14 +4294,43 @@ where
         } = input
         {
             let columns = self.aggregate_output_columns(agg_items);
+            let output_scope: BTreeMap<String, Slot> = columns
+                .iter()
+                .filter_map(|(expr, alias, slot)| match (alias, &expr.kind) {
+                    (Some(name), _) | (None, ExprKind::Variable(name)) => {
+                        Some((name.clone(), Slot(*slot)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let moved = |name: &str| {
+                renames(
+                    columns.iter().map(|(e, alias, _)| (alias.as_deref(), e)),
+                    name,
+                )
+            };
             items
                 .iter()
                 .map(|it| {
-                    let slot = match_projected(&it.expr, &columns).ok_or(ExecError::Unsupported(
-                        "ORDER BY after aggregation must reference a grouping key or aggregate result",
-                    ))?;
+                    // The identical item, unless a name in the key was handed to another variable.
+                    // Any other key is read in the new names.
+                    let item = match_projected(&it.expr, &columns);
+                    let new_names = (item.is_none() || reads_name(&it.expr, &moved))
+                        && !crate::logical::expr_contains_aggregate(&it.expr)
+                        && !reads_name(&it.expr, &|name| !output_scope.contains_key(name));
+                    let key = match item {
+                        _ if new_names => {
+                            self.project_fn_scoped(it.expr.clone(), output_scope.clone())
+                        }
+                        Some(slot) => slot_read_fn(slot),
+                        None => {
+                            return Err(ExecError::Unsupported(
+                                "ORDER BY after aggregation must reference a grouping key or aggregate result",
+                            ))
+                        }
+                    };
                     Ok(SortColumn {
-                        key: slot_read_fn(slot),
+                        key,
                         descending: it.descending,
                     })
                 })
@@ -4321,8 +4352,12 @@ where
                             "aggregate in ORDER BY without a matching RETURN/WITH aggregate",
                         ));
                     }
+                    let key = match self.hidden_item_slot(input, &it.expr) {
+                        Some(slot) => slot_read_fn(slot),
+                        None => self.project_fn_scoped(it.expr.clone(), order_scope.clone()),
+                    };
                     Ok(SortColumn {
-                        key: self.project_fn_scoped(it.expr.clone(), order_scope.clone()),
+                        key,
                         descending: it.descending,
                     })
                 })
@@ -4330,6 +4365,29 @@ where
         };
         let id = self.fresh_id_for(group);
         Ok(self.maybe_timed(id, Box::new(Sort::new(id, child, cols, self.db))))
+    }
+
+    /// The slot of the projected item written exactly as `key`, where a computed item's alias hides
+    /// a name `key` reads (`a.k AS a ... ORDER BY a.k`). A name handed to another variable
+    /// (`b AS a`) keeps its new meaning.
+    fn hidden_item_slot(&self, input: &PhysicalPlan, key: &Expr) -> Option<usize> {
+        let PhysicalPlan::Projection { items, .. } = input else {
+            return None;
+        };
+        let names = || items.iter().map(|i| (i.alias.as_deref(), &i.expr));
+        let hidden = |name: &str| {
+            names()
+                .any(|(alias, e)| alias == Some(name) && !matches!(e.kind, ExprKind::Variable(_)))
+        };
+        if !reads_name(key, &hidden) || reads_name(key, &|name| renames(names(), name)) {
+            return None;
+        }
+        let at = items.iter().position(|i| expr_struct_eq(&i.expr, key))?;
+        if self.terminal {
+            self.outputs.get(at).copied()
+        } else {
+            target_slot(&items[at], self.next_scope?)
+        }
     }
 
     /// The scope a *projection's* `ORDER BY` keys resolve against: the live pattern variables
@@ -4479,6 +4537,34 @@ fn agg_target_slot(item: &AggregateItem, next_scope: &BTreeMap<String, Slot>) ->
 /// to an already-computed aggregate output column (no re-evaluation, no scope).
 fn slot_read_fn<'a>(slot: usize) -> ProjectFn<'a> {
     Box::new(move |frame: &Frame| Ok(frame.get(slot).clone()))
+}
+
+/// Whether an `(alias, expression)` item hands `name` to another variable, as `b AS a` does to `a`.
+fn renames<'e>(mut items: impl Iterator<Item = (Option<&'e str>, &'e Expr)>, name: &str) -> bool {
+    items.any(|(alias, expr)| {
+        alias == Some(name) && matches!(&expr.kind, ExprKind::Variable(old) if old != name)
+    })
+}
+
+/// Whether `expr` reads a variable `name` accepts, outside its aggregate calls (whose arguments
+/// read the rows before grouping).
+fn reads_name(expr: &Expr, name: &dyn Fn(&str) -> bool) -> bool {
+    let reads = |e: &Expr| reads_name(e, name);
+    match &expr.kind {
+        ExprKind::Variable(v) => name(v),
+        ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Wildcard => false,
+        ExprKind::PropertyAccess(base, _) | ExprKind::LabelTest(base, _) => reads(base),
+        ExprKind::ListLiteral(items) => items.iter().any(reads),
+        ExprKind::FunctionCall { args, .. } => {
+            // Aggregate calls do not nest, so this call is one if only it, not an argument, is.
+            let is_aggregate = crate::logical::expr_contains_aggregate(expr)
+                && !args.iter().any(crate::logical::expr_contains_aggregate);
+            !is_aggregate && args.iter().any(reads)
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::IsNull { expr, .. } => reads(expr),
+        ExprKind::Binary { lhs, rhs, .. } => reads(lhs) || reads(rhs),
+        ExprKind::InList { expr, list } => reads(expr) || reads(list),
+    }
 }
 
 /// Resolve an `ORDER BY` key against an aggregate's output columns `(expr, alias, slot)`: a bare

@@ -303,11 +303,16 @@ item   := expr [AS ident]        order := expr [ASC | DESC]
   parameter); binding rejects a variable or an aggregate call in them. [oC]
 - In `WITH` the `WHERE` comes last, after `ORDER BY`, `SKIP`, `LIMIT`. [oC]
 - Order direction defaults to ascending. [oC]
+- `ORDER BY` reads the names its clause introduces. A sort key written exactly as an item sorts by
+  that item's value, also where an alias reuses a name in it (`a.k AS a ... ORDER BY a.k`). Where a
+  variable is renamed onto a name (`b AS a`), a key reads the new variable if the clause projects
+  all its names. After an aggregate, any other key may read only the names the clause projects.
 - `RETURN *`, `WITH *` and the spellings `ASCENDING`/`DESCENDING` of openCypher are not accepted.
   [Grax decision (§9.11)]
 
 ### 5.5 CREATE, SET, REMOVE, DELETE
 
+- Matching, by label or property, a node that the same statement deleted earlier is an error.
 - `CREATE path (',' path)*`: at least one path. [oC] When `CREATE` is followed by `INDEX` it is the index
   DDL of 5.7 instead.
 - `SET item (',' item)*`: at least one item; each item is one of: `var.key = expr`; `var:L1:L2...`;

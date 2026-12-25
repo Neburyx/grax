@@ -494,3 +494,222 @@ fn write_statement_limits_trip_cleanly_during_name_interning() {
     drop(borrowed);
     owned.close().unwrap();
 }
+
+// ================================================================================================
+// `ORDER BY` reads the names a projection introduces, also after an aggregate.
+// ================================================================================================
+
+/// `(k1 {w:1})-[{w:2}]->(k20)` and `(k2 {w:2})-[{w:1}]->(k10)`.
+fn with_two_pairs(tag: &str, check: impl FnOnce(&Database)) {
+    with_db(tag, |db, _| {
+        let w = db.begin_write().unwrap();
+        let p = w.intern_label("P").unwrap();
+        let r = w.intern_reltype("R").unwrap();
+        let k = w.intern_propkey("k").unwrap();
+        let weight = w.intern_propkey("w").unwrap();
+        w.intern_propkey("hit").unwrap();
+        for (from, from_w, edge_w, to) in [(1, 1, 2, 20), (2, 2, 1, 10)] {
+            let a = w
+                .create_node(
+                    vec![p],
+                    props(&[(k, Value::Int(from)), (weight, Value::Int(from_w))]),
+                )
+                .unwrap();
+            let b = w
+                .create_node(vec![p], props(&[(k, Value::Int(to))]))
+                .unwrap();
+            w.create_edge(a, b, r, props(&[(weight, Value::Int(edge_w))]))
+                .unwrap();
+        }
+        w.commit().unwrap();
+        check(db);
+    });
+}
+
+fn int_rows(rs: &ResultSet) -> Vec<Vec<i64>> {
+    rs.rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| match cell {
+                    ResultCell::Value(Value::Int(n)) => *n,
+                    other => panic!("expected Int, got {other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+const RENAMED: &str = "MATCH (a:P)-[:R]->(b:P) WITH b AS a, a.k AS x, count(*) AS c \
+                       ORDER BY a.k";
+
+#[test]
+fn order_by_after_aggregate_reads_the_new_names() {
+    with_two_pairs("order-renamed-read", |db| {
+        let rows = |src: &str| int_rows(&run(db, src));
+        assert_eq!(
+            rows(&format!("{RENAMED} LIMIT 1 RETURN a.k, x")),
+            vec![vec![10, 2]]
+        );
+        assert_eq!(
+            rows(&format!("{RENAMED} SKIP 1 LIMIT 1 RETURN a.k, x")),
+            vec![vec![20, 1]]
+        );
+        assert_eq!(
+            rows(&format!("{RENAMED} DESC WHERE x > 0 RETURN a.k")),
+            vec![vec![20], vec![10]]
+        );
+        assert_eq!(
+            rows(
+                "MATCH (a:P)-[:R]->(b:P) RETURN a.k AS y, b.k AS z, count(*) AS c \
+                 ORDER BY y + z"
+            ),
+            vec![vec![2, 10, 1], vec![1, 20, 1]]
+        );
+        assert_eq!(
+            rows("MATCH (a:P)-[:R]->(b:P) WITH b AS a, a AS b, count(*) AS c ORDER BY a.k RETURN b.k"),
+            vec![vec![2], vec![1]]
+        );
+        let rs = run(
+            db,
+            "MATCH (a:P)-[:R]->(b:P) RETURN b AS a, a.k AS x, count(*) AS c ORDER BY a.k",
+        );
+        let xs: Vec<i64> = rs
+            .rows
+            .iter()
+            .map(|row| match &row[1] {
+                ResultCell::Value(Value::Int(n)) => *n,
+                other => panic!("expected Int, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(xs, vec![2, 1]);
+        assert_eq!(
+            rows(
+                "MATCH (a:P)-[:R]->(b:P) WITH DISTINCT b AS a, a.k AS x, count(a) AS c \
+                 ORDER BY count(a), a.k RETURN x"
+            ),
+            vec![vec![2], vec![1]]
+        );
+    });
+}
+
+#[test]
+fn a_projection_without_aggregate_and_a_following_where_read_the_new_names() {
+    with_two_pairs("order-renamed-control", |db| {
+        let rows = |src: &str| int_rows(&run(db, src));
+        for distinct in ["", "DISTINCT "] {
+            assert_eq!(
+                rows(&format!(
+                    "MATCH (a:P)-[:R]->(b:P) WITH {distinct}b AS a, a.k AS x \
+                     ORDER BY a.k LIMIT 1 RETURN a.k, x"
+                )),
+                vec![vec![10, 2]]
+            );
+        }
+        assert_eq!(
+            rows("MATCH (a:P)-[:R]->(b:P) WITH b AS a, a.k AS x WHERE a.k = 10 RETURN x"),
+            vec![vec![2]]
+        );
+        assert_eq!(
+            rows(&format!("{RENAMED} WHERE a.k = 10 RETURN x")),
+            vec![vec![2]]
+        );
+        assert!(rows(&format!("{RENAMED} LIMIT 1 WHERE a.k = 20 RETURN x")).is_empty());
+    });
+}
+
+#[test]
+fn set_after_a_sorted_aggregate_marks_the_first_by_the_new_name() {
+    with_two_pairs("order-renamed-set", |db| {
+        run_write(db, &format!("{RENAMED} LIMIT 1 SET a.hit = true"));
+        let rs = run(db, "MATCH (n:P) WHERE n.hit = true RETURN n.k");
+        assert_eq!(int_rows(&rs), vec![vec![10]]);
+    });
+}
+
+#[test]
+fn delete_after_a_sorted_aggregate_removes_the_first_by_the_new_name() {
+    with_two_pairs("order-renamed-delete", |db| {
+        run_write(
+            db,
+            "MATCH (a:P)-[r:R]->(:P) WITH r AS a, a.w AS x, count(*) AS c \
+             ORDER BY a.w LIMIT 1 DELETE a",
+        );
+        let rs = run(db, "MATCH (:P)-[r:R]->(:P) RETURN r.w");
+        assert_eq!(int_rows(&rs), vec![vec![2]]);
+    });
+}
+
+#[test]
+fn detach_delete_after_a_sorted_aggregate_removes_the_first_by_the_new_name() {
+    with_two_pairs("order-renamed-detach", |db| {
+        run_write(db, &format!("{RENAMED} LIMIT 1 DETACH DELETE a"));
+        let mut left = int_rows(&run(db, "MATCH (n:P) RETURN n.k"));
+        left.sort();
+        assert_eq!(left, vec![vec![1], vec![2], vec![20]]);
+    });
+}
+
+#[test]
+fn an_aggregating_sort_key_that_mixes_old_and_new_names_is_refused() {
+    with_two_pairs("order-renamed-mixed", |db| {
+        for src in [
+            "MATCH (a:P)-[:R]->(b:P) WITH b AS a, count(*) AS c \
+             ORDER BY a.k + count(*) LIMIT 1 DETACH DELETE a",
+            "MATCH (a:P)-[:R]->(b:P) RETURN b AS a, a.k AS y, count(*) AS c \
+             ORDER BY a.k + b.k",
+        ] {
+            let res = run_write_res(db, src);
+            assert!(matches!(res, Err(ExecError::Unsupported(_))), "{res:?}");
+        }
+        assert_eq!(int_rows(&run(db, "MATCH (n:P) RETURN n.k")).len(), 4);
+    });
+}
+
+#[test]
+fn a_sort_key_written_as_an_item_sorts_by_that_item_where_its_alias_reuses_a_name() {
+    with_two_pairs("order-item-key", |db| {
+        let first = |src: &str| {
+            let rs = run(db, src);
+            rs.rows
+                .iter()
+                .map(|row| match &row[0] {
+                    ResultCell::Value(Value::Int(n)) => *n,
+                    other => panic!("expected Int, got {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        for count in ["", ", count(*) AS c"] {
+            let src = format!("MATCH (a:P)-[:R]->(:P) RETURN a.k AS a{count} ORDER BY a.k DESC");
+            assert_eq!(first(&src), vec![2, 1], "{src}");
+            let src = format!(
+                "MATCH (a:P)-[:R]->(:P) RETURN a.k AS y, a.w AS a{count} ORDER BY a.k DESC"
+            );
+            assert_eq!(first(&src), vec![2, 1], "{src}");
+        }
+        assert_eq!(
+            first(
+                "MATCH (a:P)-[:R]->(b:P) RETURN a.k + b.k AS y, b AS a, count(*) AS c \
+                 ORDER BY a.k + b.k"
+            ),
+            vec![12, 21]
+        );
+    });
+}
+
+#[test]
+fn a_limit_before_a_write_sorts_by_the_item_whose_alias_reuses_a_name() {
+    for count in ["", ", count(*) AS c"] {
+        with_two_pairs("order-item-limit", |db| {
+            run_write(
+                db,
+                &format!(
+                    "MATCH (a:P)-[:R]->(:P) WITH a.k AS a{count} ORDER BY a.k DESC LIMIT 1 \
+                     CREATE (:P {{k: a + 100}})"
+                ),
+            );
+            let rs = run(db, "MATCH (n:P) WHERE n.k > 100 RETURN n.k");
+            assert_eq!(int_rows(&rs), vec![vec![102]], "{count}");
+        });
+    }
+}

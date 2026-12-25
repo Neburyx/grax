@@ -33,6 +33,10 @@ The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`,
 `GRAX_LOGGING_`, `GRAX_QUERY_`, `GRAX_SHUTDOWN_` or `GRAX_STORAGE_` is refused.
 The command line overrides the environment, which overrides the file.
 
+`query.default_deadline_ms` is 30000 and `query.max_deadline_ms` 300000 by default. A maximum set
+below 30000 lowers the default with it, unless the default is set as well; a default set above the
+maximum is refused.
+
 `storage.close_time_limit_ms`, how long a database close may take before it is refused, is set in
 the configuration file only: 30000 by default, from 1000 to 3600000. A close first writes the data
 still held in memory to the database's table files, so it takes longer the more unsaved data there
@@ -210,9 +214,9 @@ fingerprint):
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `max_read_concurrency` | `usize` | `8` | The semaphore bound on concurrent `spawn_blocking` read executions. Must not exceed the database's `max_open_read_txns`. |
-| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued plus actively executing — enforced by the bounded FIFO admission gate. |
-| `min_per_query_budget` | `usize` | `16 MiB` | The per-query memory budget, in bytes. |
+| `max_read_concurrency` | `usize` | `8` | The semaphore bound on concurrent `spawn_blocking` read executions. Must not exceed the database's `max_open_read_txns`. This many query budgets must fit the memory ceiling together with the store cache, the fixed floors and one write (`max_write_bytes`), or the start is refused. |
+| `max_inflight_reads` | `usize` | `256` | The bound on TOTAL in-flight reads — queued plus actively executing — enforced by the bounded FIFO admission gate. A read past it is refused as busy; one within it waits for an execution slot. A waiting read reserves only its batch-channel slots, no query budget. Its parameters stay in memory and are not counted against the ceiling, for up to this many reads. |
+| `min_per_query_budget` | `usize` | `16 MiB` | Memory reserved for each read while it holds an execution slot; if it does not fit then, the read is refused (resource limit). It is a reservation only: the memory a query's operators ask for is taken from the ceiling besides it, so the start check does not guarantee a write its room while reads run. |
 | `max_write_queue_depth` | `usize` | `256` | The bound on queued writes on the single writer lane. |
 | `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
 | `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. |
@@ -337,10 +341,13 @@ never run on an async runtime worker. Every read runs against its own MVCC snaps
 Read admission has two independent bounds: `max_inflight_reads` caps **total** in-flight reads —
 queued **plus** actively executing, together — while `max_read_concurrency` caps only **actively
 executing** reads (the execution semaphore). `AdmissionGate::admit` runs, in order: acquire an
-inflight-permit (`NoPermits` → `AdmissionFull`) → reserve `min_per_query_budget` under
-`MemoryOwner::Query` → reserve the batch-channel-slot bytes under `MemoryOwner::OutputChannel`.
-Queue-full is checked before any memory is charged; any later failure rolls back every
-already-acquired piece via RAII. Streamed row batches flow over a per-query bounded channel
+inflight-permit (`NoPermits` → `AdmissionFull`) → reserve the batch-channel-slot bytes under
+`MemoryOwner::OutputChannel`. Queue-full is checked before any memory is charged; any later failure
+rolls back every already-acquired piece via RAII. `min_per_query_budget` is reserved under
+`MemoryOwner::Query` only when the read gets its execution permit, and is given back with it: a
+waiting read and a finished result that has not been read yet hold none. The one exception is an
+admin read (such as a schema listing), whose reservation stays with its result until the response is
+encoded. Streamed row batches flow over a per-query bounded channel
 (`batch_channel_capacity`).
 
 All memory bounds share one `MemoryGovernor` (defined in `grax-core`, one pointer-identical
@@ -355,12 +362,12 @@ independently-tracked budgets.
 | `reserved_bytes()` | Currently-reserved bytes across the shared governor. |
 | `active_reads()` | Reads currently holding an execution permit. |
 | `active_writes()` | Writes currently in flight (0 or 1 — the lane is serial by construction). |
-| `read_queue_depth()` | Reads admitted (holding an inflight slot + memory) but not yet holding an execution permit, including the FIFO front waiter. |
+| `read_queue_depth()` | Reads admitted (holding an inflight slot) but not yet holding an execution permit, including the FIFO front waiter. |
 
 A slow or disconnected client is reclaimed, never left holding a resource indefinitely, though
 reclamation timing differs by where in the lifecycle the read is: `slow_client_timeout` reclaims a
 stalled read's execution slot; a read cancelled **while still queued** (not yet holding an
-execution permit) releases its inflight permit and both memory reservations immediately, and the
+execution permit) releases its inflight permit and channel-slot reservation immediately, and the
 next FIFO waiter proceeds right away; a dropped handle on an **active** read cancels its token
 immediately, but the `spawn_blocking` producer is not force-abortable — it keeps its execution
 permit and snapshot until it observes the cancellation at its next checkpoint and unwinds, so that

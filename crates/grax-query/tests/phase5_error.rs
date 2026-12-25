@@ -1163,7 +1163,7 @@ mod phase5_error {
             other => panic!("expected BindError::Storage(StorageError::Busy), got {other:?}"),
         }
 
-        let cases: [(&str, &BindError, BindVariantTag, ErrorCode, Vec<String>); 12] = [
+        let cases: [(&str, &BindError, BindVariantTag, ErrorCode, Vec<String>); 11] = [
             (
                 "UndefinedVariable",
                 &undefined_variable,
@@ -2357,7 +2357,9 @@ mod phase5_error {
         match err {
             ExecError::UnknownParameter(_) => ExecVariantTag::UnknownParameter,
             ExecError::InvalidSkipLimit(_) => ExecVariantTag::InvalidSkipLimit,
-            ExecError::Unsupported(_) | ExecError::HiddenSortName(_) => ExecVariantTag::Unsupported,
+            ExecError::Unsupported(_)
+            | ExecError::MissingIndex(_)
+            | ExecError::HiddenSortName(_) => ExecVariantTag::Unsupported,
             ExecError::DdlRequiresAutoCommit => ExecVariantTag::DdlRequiresAutoCommit,
             ExecError::Traverse(_) => ExecVariantTag::Traverse,
             ExecError::Storage(_) => ExecVariantTag::Storage,

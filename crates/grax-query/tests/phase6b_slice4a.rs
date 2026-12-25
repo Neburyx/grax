@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use grax_core::{ErrorCode, MemoryGovernor, PropMap, ResultCell, Value};
+use grax_core::{MemoryGovernor, PropMap, ResultCell, Value};
 use grax_index::PropIndex;
 use grax_query::{
     bind_statement, execute, execute_profile, execute_write_and_commit, lower_physical,

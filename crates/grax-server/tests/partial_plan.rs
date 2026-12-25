@@ -20,8 +20,9 @@ use tower::ServiceExt as _;
 
 const OMITTED: &str = "x-grax-partial-plan";
 
-/// What a client on default settings takes of headers or trailers.
-const CLIENT_HEADER_LIMIT: usize = 16 * 1024;
+/// The least that a common client takes of headers or trailers on default settings: gRPC core and
+/// grpc-java stop at 8 KiB, counted with 32 bytes for each field.
+const CLIENT_HEADER_LIMIT: usize = 8 * 1024;
 
 struct Server {
     service: Arc<ExecutionService>,
@@ -49,13 +50,23 @@ impl Server {
         statement: &str,
         response_limit: usize,
     ) -> (StatusCode, HeaderMap, String) {
+        self.post_framed(statement, response_limit, WireFramingPreference::Json)
+            .await
+    }
+
+    async fn post_framed(
+        &self,
+        statement: &str,
+        response_limit: usize,
+        framing: WireFramingPreference,
+    ) -> (StatusCode, HeaderMap, String) {
         let request = WireRequest {
             query_handle: handle(),
             requested_deadline: None,
             statement: statement.to_owned(),
             params: BTreeMap::new(),
             mode: WireExecutionMode::Write,
-            framing: WireFramingPreference::Json,
+            framing,
             format_version: WIRE_VERSION,
         };
         let request = Request::builder()
@@ -152,7 +163,7 @@ async fn a_large_partial_plan_is_left_out_of_the_grpc_error_and_said_so() {
         let trailers = server.run(&failing_profile(literals)).await;
         let size = header_list_size(&trailers);
         assert!(
-            size < CLIENT_HEADER_LIMIT * 3 / 4,
+            size < CLIENT_HEADER_LIMIT,
             "{literals} literals: trailers of {size} bytes"
         );
         let (status, detail) = detail(&trailers);
@@ -164,6 +175,42 @@ async fn a_large_partial_plan_is_left_out_of_the_grpc_error_and_said_so() {
             "{literals} literals"
         );
     }
+}
+
+#[tokio::test]
+async fn the_largest_partial_plan_that_is_sent_fits_the_smallest_client_limit() {
+    let server = Server::start("partial-plan-grpc-limit").await;
+    let mut largest = None;
+    for literals in 1..200 {
+        let trailers = server.run(&failing_profile(literals)).await;
+        let (status, detail) = detail(&trailers);
+        if detail.partial_plan.is_none() {
+            break;
+        }
+        largest = Some((header_list_size(&trailers), status.details().len()));
+    }
+    let (block, details) = largest.expect("some plan is sent");
+    assert!(
+        details > 3500,
+        "a plan near the limit: details of {details} bytes"
+    );
+    assert!(block < CLIENT_HEADER_LIMIT, "trailers of {block} bytes");
+}
+
+#[tokio::test]
+async fn a_failed_profile_under_ndjson_framing_is_a_json_error_with_its_plan() {
+    let server = Server::start("partial-plan-http-ndjson").await;
+    let (status, headers, body) = server
+        .post_framed(
+            &failing_profile(3),
+            1024 * 1024,
+            WireFramingPreference::Ndjson,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    let error = decode_error_response(body.as_bytes()).expect("an error response");
+    assert!(error.partial_plan.is_some(), "{body}");
 }
 
 #[tokio::test]

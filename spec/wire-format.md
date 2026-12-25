@@ -797,7 +797,9 @@ was made, and `shutting_down` that nothing was started.
 
 An error response has `format_version`, `code`, and `message`. It is what a request turned away
 before admission gets. **Most failures of `POST /query` come after admission** and carry `code` and
-`message` under `body` instead, or a `reason` and no code (see "Failed requests"). Every other route
+`message` under `body` instead, or a `reason` and no code (see "Failed requests"). The exception is a
+`PROFILE` that fails while running and has a partial plan to send, which also gets this form, with
+`partial_plan` (see "Partial PROFILE failures"). Every other route
 uses this form for all its failures. It is always sent as `application/json`, also when `ndjson`
 framing was asked for.
 
@@ -932,11 +934,13 @@ arrive; the plan is optional detail that is never a result by itself.
   `handle` or `effective_deadline`, and is `application/json` under either framing. A failure with a
   `reason` (deadline, cancellation, administrative termination) stays a terminal object and carries
   no plan.
-- gRPC sends it in the error details when the encoded `ErrorDetail` is at most 6144 bytes. The
-  details travel base64-encoded in the trailers, which a client on default settings caps at 16 KiB.
+- gRPC sends it in the error details when the encoded `ErrorDetail` is at most 4096 bytes. The
+  details travel base64-encoded in the trailers, and gRPC core and grpc-java take 8 KiB of metadata
+  on default settings, counting 32 bytes for each field.
 
-A plan that is not sent, for its size, its depth (over `MAX_NESTING_DEPTH`) or because the answer is
-a `reason`, is marked by `x-grax-partial-plan: omitted`, an HTTP response header and a gRPC trailer.
+When the server had a plan and left it out, for its size, its depth (over `MAX_NESTING_DEPTH`) or
+because the answer is a `reason`, the answer is marked by `x-grax-partial-plan: omitted`, an HTTP
+response header and a gRPC trailer.
 A client treats an absent `partial_plan` as "no annotated plan is available", never as a different
 failure. The shape of an error response with a plan:
 

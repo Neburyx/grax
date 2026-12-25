@@ -190,9 +190,9 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
 }
 
 /// The largest encoded `ErrorDetail`. It travels base64-encoded, a third larger, in the trailers,
-/// and a client on default settings takes 16 KiB of them; past four times that it closes the
-/// connection.
-const MAX_ERROR_DETAIL_BYTES: usize = 6 * 1024;
+/// and gRPC core and grpc-java take 8 KiB of metadata on default settings, counting 32 bytes for
+/// each field.
+const MAX_ERROR_DETAIL_BYTES: usize = 4 * 1024;
 
 /// Build a sanitized [`Status`] for a typed Grax failure (decision D8).
 ///
@@ -276,7 +276,9 @@ fn status_for_query_error(error: ServerQueryError, code: ErrorCode, request_id: 
 /// over HTTP: a deadline that passed in the writer's queue refuses the commit as `Cancelled`.
 fn dispatch_error_code(registration: &QueryRegistration, error: &ServerQueryError) -> ErrorCode {
     match registration.terminal_outcome() {
-        Some(winner) if registration.was_admitted() => crate::http::admitted_error_code(winner),
+        Some(winner) if registration.was_admitted() => {
+            crate::http::admitted_error_code(crate::http::failed_winner(winner, error.code()))
+        }
         _ => error.code(),
     }
 }
@@ -2594,7 +2596,33 @@ mod phase5_tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test]
+    async fn a_clean_terminal_leaves_a_failed_dispatch_its_own_code() {
+        let db = TemporaryDatabase::create("clean-winner-failed-dispatch");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let registration = service
+            .register_query(
+                QueryHandle::from_wire(WireQueryHandle::from_bytes([53; 16])),
+                CancellationToken::new(),
+            )
+            .expect("register");
+        registration.mark_admitted(None);
+        registration.claim_terminal(QueryTerminalOutcome::Clean);
+
+        let error = crate::ServerQueryError::Control(ErrorCode::DeadlineExceeded);
+        assert_eq!(
+            dispatch_error_code(&registration, &error),
+            ErrorCode::DeadlineExceeded
+        );
+    }
+
+    #[tokio::test]
     async fn never_polled_run_stream_records_disconnect_without_starting_execution() {
         let db = TemporaryDatabase::create("never-polled-disconnect");
         let service = ExecutionService::start_with_test_hooks(

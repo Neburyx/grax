@@ -38,8 +38,8 @@ use grax_wire::{
     convert_outcome, decode_index_ddl_request, encode_buffered_json, encode_buffered_json_value,
     WireConditionObserved, WireError, WireIndexDescriptor, WireIndexJob, WireIndexJobState,
     WireIndexList, WireIndexState, WireJobKind, WireMemoryPressure, WireReadiness,
-    WireReadinessHold, WireReadinessReason, WireResponse, WireResponseBody, WireSchemaResponse,
-    WireServiceState, WireStorageHealth, WireStorageHealthState, WIRE_VERSION,
+    WireReadinessHold, WireReadinessReason, WireReadinessResponse, WireResponse, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStorageHealth, WireStorageHealthState, WIRE_VERSION,
 };
 
 use crate::http::{
@@ -88,6 +88,19 @@ pub(crate) fn health_readiness_to_wire(
             .map(reason_to_wire)
             .collect(),
     )
+}
+
+/// The `GET /ready` document: the readiness members of a health answer, mapped by the same
+/// functions.
+pub(crate) fn readiness_document(snapshot: &ReadinessSnapshot) -> WireReadinessResponse {
+    let (_, readiness, reasons) = health_readiness_to_wire(snapshot);
+    WireReadinessResponse {
+        format_version: WIRE_VERSION,
+        readiness,
+        reasons,
+        holds: health_holds_to_wire(snapshot),
+        generation: snapshot.generation,
+    }
 }
 
 /// The held conditions of a health answer, from the same snapshot as its reasons.

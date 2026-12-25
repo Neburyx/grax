@@ -608,6 +608,12 @@
   {
     "encoding": "json",
     "family": "control",
+    "id": "control.unsupported_version_readiness_response",
+    "path": "control/unsupported_version_readiness_response.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
     "id": "control.unsupported_version_request",
     "path": "control/unsupported_version_request.json"
   },
@@ -1168,6 +1174,12 @@
     "family": "health",
     "id": "health.capability_populated.protobuf",
     "path": "health/capability_populated.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "health",
+    "id": "health.readiness_populated",
+    "path": "health/readiness_populated.json"
   },
   {
     "encoding": "json",

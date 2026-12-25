@@ -43,10 +43,20 @@ pub struct Holds {
     pressure: Hold,
 }
 
+/// What the latest observation says about a condition that is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservedCondition {
+    /// The observation is current and shows the condition gone.
+    Absent,
+    /// The condition could not be read, or the observation is too old to show that it has gone.
+    Unknown,
+}
+
 /// A condition that was last seen to be clear and still counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeldCondition {
     pub reason: Reason,
+    pub observed: ObservedCondition,
     /// How much longer it must be seen to be clear.
     pub remaining: Duration,
 }
@@ -144,13 +154,11 @@ pub fn assess_over_time(
         Some(PressureState::Pressure) => Seen::Present,
         None => Seen::Unread,
     };
+    let stall = stall_seen(observation).at_age(fresh);
+    let pressure = pressure.at_age(fresh);
     let holds = Holds {
-        stall: holds
-            .stall
-            .after(stall_seen(observation).at_age(fresh), taken_at, limits),
-        pressure: holds
-            .pressure
-            .after(pressure.at_age(fresh), taken_at, limits),
+        stall: holds.stall.after(stall, taken_at, limits),
+        pressure: holds.pressure.after(pressure, taken_at, limits),
     };
     let current = if fresh {
         *observation
@@ -160,15 +168,20 @@ pub fn assess_over_time(
 
     let mut assessment = assess(&current);
     let mut held = Vec::new();
-    for (reason, hold) in [
-        (Reason::Stalled, holds.stall),
-        (Reason::MemoryPressure, holds.pressure),
+    for (reason, hold, seen) in [
+        (Reason::Stalled, holds.stall, stall),
+        (Reason::MemoryPressure, holds.pressure, pressure),
     ] {
         match hold {
             Hold::Released => continue,
             Hold::Active => {}
             Hold::Held { clear_for, .. } => held.push(HeldCondition {
                 reason,
+                // A condition that is seen is active and not held.
+                observed: match seen {
+                    Seen::Clear => ObservedCondition::Absent,
+                    Seen::Present | Seen::Unread => ObservedCondition::Unknown,
+                },
                 remaining: limits.hold.saturating_sub(clear_for),
             }),
         }

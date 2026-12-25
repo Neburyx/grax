@@ -20,7 +20,8 @@ const PROTO: &str = include_str!("../../grax-server/proto/grax.proto");
 const SPEC: &str = include_str!("../../../spec/wire-format.md");
 
 /// Criterion 1-ii's completeness counts: enum values per enum and arms per oneof.
-const ENUM_VALUES: [(&str, usize); 9] = [
+const ENUM_VALUES: [(&str, usize); 10] = [
+    ("ConditionObserved", 3),
     ("ErrorCode", 42),
     ("ExecutionMode", 4),
     ("IndexJobState", 7),
@@ -746,9 +747,9 @@ fn proto_tag_numbers_match_descriptor_contract() {
     let rust = rust_table();
 
     for (side, descriptor) in [("grax.proto", &proto), ("Rust", &rust)] {
-        assert_eq!(descriptor.messages.len(), 42, "{side}: messages");
+        assert_eq!(descriptor.messages.len(), 43, "{side}: messages");
         let fields: usize = descriptor.messages.values().map(Vec::len).sum();
-        assert_eq!(fields, 126, "{side}: fields");
+        assert_eq!(fields, 130, "{side}: fields");
         let enums: Vec<(&str, usize)> = descriptor
             .enums
             .iter()
@@ -1328,6 +1329,16 @@ fn exhaustive_instances() -> Vec<(&'static str, Vec<u8>)> {
                 readiness: 1,
                 reasons: vec![1],
                 generation: 7,
+                holds: vec![d()],
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "ReadinessHold",
+            ReadinessHold {
+                reason: 1,
+                condition_observed: 1,
+                remaining_ms: 7,
             }
             .encode_to_vec(),
         ),
@@ -1535,6 +1546,10 @@ fn per_field_instances() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         field!(HealthResponse, readiness, 1),
         field!(HealthResponse, reasons, vec![1]),
         field!(HealthResponse, generation, 7),
+        field!(HealthResponse, holds, vec![d()]),
+        field!(ReadinessHold, reason, 1),
+        field!(ReadinessHold, condition_observed, 1),
+        field!(ReadinessHold, remaining_ms, 7),
         field!(StorageHealth, state, 1),
         field!(StorageHealth, observed_state, Some(1)),
         field!(StorageHealth, observed_age_ms, Some(7)),
@@ -1560,8 +1575,8 @@ fn encode_leg_exhaustive_mode_matches_the_descriptor() {
     let instances = exhaustive_instances();
     assert_eq!(
         instances.len(),
-        60,
-        "39 messages plus 21 oneof-arm instances"
+        61,
+        "40 messages plus 21 oneof-arm instances"
     );
     let covered: BTreeSet<&str> = instances.iter().map(|(name, _)| *name).collect();
     let parsed: BTreeSet<&str> = proto.messages.keys().map(String::as_str).collect();
@@ -1598,8 +1613,8 @@ fn encode_leg_per_field_mode_sets_exactly_one_key() {
         .iter()
         .flat_map(|(m, fields)| fields.iter().map(move |f| (m.as_str(), f.name.as_str())))
         .collect();
-    assert_eq!(parsed.len(), 126);
-    assert_eq!(instances.len(), 126, "one row per field");
+    assert_eq!(parsed.len(), 130);
+    assert_eq!(instances.len(), 130, "one row per field");
     assert_eq!(
         covered, parsed,
         "the setters cover exactly the parsed fields"

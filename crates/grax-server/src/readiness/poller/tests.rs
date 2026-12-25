@@ -226,7 +226,7 @@ fn the_write_check_is_asked_only_on_doubt_and_until_it_passes() {
 
 #[test]
 fn a_hold_counting_down_is_not_a_change_to_log() {
-    use crate::readiness::{Assessment, HeldCondition};
+    use crate::readiness::{Assessment, HeldCondition, ObservedCondition};
 
     let evaluation = |held: Option<u64>| Evaluation {
         assessment: Assessment {
@@ -237,6 +237,7 @@ fn a_hold_counting_down_is_not_a_change_to_log() {
         held: held
             .map(|seconds| HeldCondition {
                 reason: Reason::Stalled,
+                observed: ObservedCondition::Absent,
                 remaining: Duration::from_secs(seconds),
             })
             .into_iter()

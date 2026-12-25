@@ -767,9 +767,9 @@ pub(super) const METRICS: &[Metric] = &[
             pressure!("cache", CacheUsage),
             pressure!("pinned", PinnedUsage),
         ],
-        "1 while usage has reached the threshold of this bound of the memory pressure \
-         classification: the governor's ceiling, the write-buffer limit, or the cache capacity for \
-         the cache and for its pinned bytes. Sampled, so it can lag the health route.",
+        "1 while usage is at (governed) or above (the others) this database's configured share of \
+         the bound: the governor's ceiling, the write-buffer limit, or the cache capacity for the \
+         cache and for its pinned bytes. Sampled, so it can lag the health route.",
     ),
     Metric {
         name: "store_log_records_dropped_total",

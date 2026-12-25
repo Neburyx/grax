@@ -385,6 +385,8 @@ fn the_log_s_dropped_records_are_read_at_each_render() {
     };
     let governor = MemoryGovernor::new(64 * 1024 * 1024);
     let sink = LogSink::with_writer(&governor, config, Held(held)).unwrap();
+    // Dropped before the sink, which joins the thread this holds.
+    let release = release;
     let registry = Registry::new();
     let series = "store_log_records_dropped_total";
     let gap = unavailable(series, "", "not_sampled");

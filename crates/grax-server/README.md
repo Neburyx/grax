@@ -561,7 +561,7 @@ shutdown has closed admission.
 | `store_process_resident_bytes`, `store_process_resident_peak_bytes` | resident memory of the whole process, on Linux only |
 | `store_open_reads`, `store_open_reads_max`, `store_oldest_read_age_seconds`, `store_oldest_snapshot_age_seconds` | reads open and their limit, and the age of the oldest read and engine snapshot |
 | `store_recovery_open_seconds`, `store_recovery_log_bytes_before_open` | how long the open took, and the log bytes there before it (not what was replayed) |
-| `store_memory_pressure_raised` | 1 for each bound of memory pressure that is raised: governed, write buffers, cache, pinned |
+| `store_memory_pressure_raised` | 1 for each bound of memory pressure whose usage is at (governed) or above (the others) the database's configured share of it: governed, write buffers, cache, pinned |
 | `store_log_records_dropped_total` | log records dropped because the log's queue was full or closed |
 | `store_health_state`, `store_background_errors` | 1 for the current health state, and the engine's count of background errors since open |
 | `store_scheduler_state`, `store_scheduler_consecutive_failures`, `store_scheduler_backoff_at_ceiling` | the index scheduler's state, its failed ticks in a row and whether it retries at its longest interval |

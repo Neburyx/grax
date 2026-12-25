@@ -651,10 +651,10 @@ the write lane.
     on-disk footprint is still to be measured.
 - **Reads after many deletes** — after many deletes, a read can be slower until the engine has
   rewritten its files in the background, because it steps over the removed entries. Results stay
-  correct. A maintenance compaction (`Database::maintain` in the storage library; the server and the
-  REPL have no command for it) clears them, once no older read still needs them. Where it only moves
-  a table file to the bottom level, the removed entries in it are cleared in the background after a
-  later read has finished. Deletes not yet committed in your own transaction are stepped over too, so a
+  correct. A maintenance compaction (`Database::maintain` in the storage library,
+  `POST /admin/compaction` on the server; the REPL has no command for it) clears them, once no older
+  read still needs them. Where it only moves a table file to the bottom level, the removed entries in
+  it are cleared in the background after a later read has finished. Deletes not yet committed in your own transaction are stepped over too, so a
   very large job is faster split into several transactions.
 - **Migration** — ordinary `open` returns **`MigrationRequired`** for an old supported Grax schema
   (never an automatic surprise). A migration command is planned and does not exist.

@@ -507,6 +507,32 @@ values waiting in the output channel retain their memory-governor charge. Encode
 the independent capped serialization buffers and the non-allocating cell counter described above.
 There is no additional cumulative counter joining these mechanisms.
 
+## Readiness route
+
+`GET /ready` says whether to send the server work. It answers 200 for `ready` and `degraded` and 503
+for `not_ready`, always with the document below. A 503 here carries that document, not an error
+response.
+
+| Member | Value |
+|---|---|
+| `format_version` | the wire version |
+| `readiness` | as on `Health` (see "Readiness") |
+| `reasons` | as on `Health` |
+| `holds` | as on `Health`, empty when nothing is held (see "Held conditions") |
+| `generation` | as on `Health` |
+
+All five are required, in this order. The document is read from one readiness snapshot, so within a
+`generation` it and a `Health` answer agree in full in `readiness`, `reasons` and `holds`,
+`remaining_ms` included. The route reads nothing else and calls no storage
+engine: it does not wait for a reading, and a store that no longer answers is listed as
+`storage_unknown` once its last reading is too old. The document is at most 2 KiB, and
+`max_response_bytes` does not apply to it.
+
+A missing, unknown, `null` or wrong-type member, another version, and everything that refuses
+`reasons`, `holds` or the answer they give on `Health` refuse the whole document.
+
+There is no protobuf form and no gRPC call: `Health` carries the same values.
+
 ## Request headers
 
 What a client must send for the server to serve a request. The rules are checked in the order of

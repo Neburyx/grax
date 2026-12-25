@@ -1651,6 +1651,11 @@ impl ExecutionService {
         self.poller.snapshot()
     }
 
+    #[cfg(test)]
+    pub(crate) fn snapshots_asked(&self) -> u64 {
+        self.poller.snapshots_asked()
+    }
+
     /// The service's one shutdown coordinator (Phase 5 Slice 20.2-S3a). Tests use it directly to
     /// inspect barriers/state on the exact coordinator the service holds. In the normal (non-test)
     /// library target it also has a real production caller: `crate::runtime_bridge::shutdown`

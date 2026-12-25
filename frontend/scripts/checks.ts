@@ -196,6 +196,7 @@ export const REQUIRED_CASES: Record<string, number> = {
   'packages/client/test/limits.test.ts': 65,
   'packages/client/test/lines.test.ts': 11,
   'packages/client/test/outcome.test.ts': 76,
+  'packages/client/test/request.test.ts': 13,
   'packages/client/test/schema.test.ts': 46,
   'packages/client/test/slots.test.ts': 25,
   'packages/client/test/stop.test.ts': 111,

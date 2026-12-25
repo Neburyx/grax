@@ -2,7 +2,10 @@ import { posix } from 'node:path';
 import { EDGES } from './policy.ts';
 import { bare, literalText, markupTags, type Node, propertyName, syntaxNodes } from './source.ts';
 
-const REQUEST_APIS = new Set(['fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'sendBeacon']);
+const REQUEST_APIS = new Set([
+  ...['fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'sendBeacon'],
+  ...['WebTransport', 'fetchLater', 'importScripts'],
+]);
 /** The global objects, and the ways from one window to another. */
 const GLOBAL_OBJECTS = new Set([
   ...['window', 'self', 'globalThis', 'navigator'],
@@ -71,7 +74,9 @@ export async function boundaryBreaches(path: string, source: string): Promise<st
   if (!own) return [];
   const isWire = own === 'packages/wire';
   const isTest = path.startsWith(`${own}/test/`);
-  const mayRequest = own === 'packages/client';
+  // In the client one file makes requests; its tests stand in for the server.
+  const mayRequest =
+    path === 'packages/client/src/request.ts' || (own === 'packages/client' && isTest);
   const breaches: string[] = [];
   const breach = (what: string) => breaches.push(`${path}: ${what}`);
 

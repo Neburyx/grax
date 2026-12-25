@@ -125,6 +125,29 @@ fn claim_terminal(
     }
 }
 
+/// A rendering failure after a statement that commits on its own says nothing about the commit, so
+/// it is reported as one that happened.
+fn mark_committed(
+    outcome: WorkerOutcome,
+    engine_ok: bool,
+    class: grax_query::StatementClass,
+) -> WorkerOutcome {
+    match outcome {
+        WorkerOutcome::Failed(StatementDiagnostic {
+            failure: StatementFailure::Rendering(error),
+            source,
+            elapsed,
+        }) if engine_ok && class != grax_query::StatementClass::Read => {
+            WorkerOutcome::Failed(StatementDiagnostic {
+                failure: StatementFailure::CommittedNotShown(error),
+                source,
+                elapsed,
+            })
+        }
+        other => other,
+    }
+}
+
 /// Spawn one statement's execution onto a joinable worker thread. `database` and `control` are both
 /// cloned into the worker (each cheap -- `Arc`-backed); a fresh `Session` is constructed there (see this
 /// module's top doc). The worker's own first action is transitioning `generation` to `Running`, before
@@ -311,11 +334,13 @@ fn capture_engine_outcome(outcome: &WorkerOutcome) -> CapturedEngineOutcome {
                 execution_error_code: Some(e.code()),
                 was_rendered: false,
             },
-            StatementFailure::Rendering(_) => CapturedEngineOutcome {
-                is_exact_typed_cancellation: false,
-                execution_error_code: None,
-                was_rendered: false,
-            },
+            StatementFailure::Rendering(_) | StatementFailure::CommittedNotShown(_) => {
+                CapturedEngineOutcome {
+                    is_exact_typed_cancellation: false,
+                    execution_error_code: None,
+                    was_rendered: false,
+                }
+            }
             StatementFailure::Remote(_) => CapturedEngineOutcome {
                 is_exact_typed_cancellation: false,
                 execution_error_code: None,
@@ -548,7 +573,7 @@ fn run_controlled_and_render(
             false,
         ),
     };
-    (outcome, engine_ok, class)
+    (mark_committed(outcome, engine_ok, class), engine_ok, class)
 }
 
 /// Phase 6 Slice 4d, Stories 6-9: `Session::run_statement_controlled`'s `Read`/`Write`/`Ddl` arms
@@ -758,7 +783,7 @@ fn run_unwind_rows_and_render_with_renderer(
             false,
         ),
     };
-    (outcome, engine_ok, class)
+    (mark_committed(outcome, engine_ok, class), engine_ok, class)
 }
 
 /// The row-list sibling of [`spawn_execution_write_worker_with_pre_publish_hook`]: fires

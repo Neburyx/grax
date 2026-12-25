@@ -2,6 +2,9 @@
 import { MultiDirectedGraph } from 'graphology';
 import forceAtlas2 from 'graphology-layout-forceatlas2';
 import type { Position } from './graph.ts';
+import { type Room, SPREAD_MOST, spread, type Written } from './spread.ts';
+
+export type { Room };
 
 /** No more than this many iterations, in steps of `STEP`. */
 export const ITERATIONS = 800;
@@ -9,16 +12,13 @@ export const STEP = 50;
 /** A step that moves no node by this share of the drawing's width is the last. */
 export const SETTLED = 0.005;
 
-/** The room that the settled drawing is to fill, in pixels of the screen. */
-export type Room = { width: number; height: number };
-
 /** `done` iterations are behind the positions given. */
 export type LayoutRequest = {
   nodes: (Position & { id: string })[];
   edges: [source: string, target: string][];
   done: number;
   /** With `room`: how wide each node's name and each relationship's type are written, in pixels. */
-  room?: Room & { names: number[]; types: number[] };
+  room?: Room & Written;
 };
 /** Positions are in the order of the request's nodes. */
 export type LayoutStep = { positions: Position[]; done: number; final: boolean };
@@ -47,132 +47,6 @@ function moved(before: Position[], after: Position[]): number {
     furthest = Math.max(furthest, Math.hypot(dx, dy));
   }
   return furthest;
-}
-
-/** More nodes than this are drawn small, and left where the layout has them. */
-export const SPREAD_MOST = 150;
-/** A node's circle, and its name below it: as `draw.ts` draws them. */
-export const RADIUS = 19;
-const NAME_DOWN = 30;
-const NAME_HALF_HIGH = 7;
-const GAP = 8;
-/** A line that carries a type is at least this much longer than the type: the circles and head. */
-const TYPE_ROOM = 2 * RADIUS + 34;
-/** The most that one direction is stretched more than the other. */
-export const STRETCH = 3;
-/** Rounds of pushing apart; after `HELD` of them the room and the types give way. */
-const ROUNDS = 1200;
-const HELD = 600;
-
-/** The longer axis of the points laid along the x axis, about their middle. */
-function level(points: Position[]): Position[] {
-  const mean = (of: (at: Position) => number) =>
-    points.reduce((sum, at) => sum + of(at), 0) / points.length;
-  const [mx, my] = [mean(({ x }) => x), mean(({ y }) => y)];
-  const [xx, yy, xy] = [
-    mean(({ x }) => (x - mx) ** 2),
-    mean(({ y }) => (y - my) ** 2),
-    mean(({ x, y }) => (x - mx) * (y - my)),
-  ];
-  const angle = -Math.atan2(2 * xy, xx - yy) / 2;
-  const [cos, sin] = [Math.cos(angle), Math.sin(angle)];
-  return points.map(({ x, y }) => ({
-    x: (x - mx) * cos - (y - my) * sin,
-    y: (x - mx) * sin + (y - my) * cos,
-  }));
-}
-
-const extent = (values: number[]) => {
-  const [low, high] = [Math.min(...values), Math.max(...values)];
-  return { middle: (low + high) / 2, size: high - low };
-};
-
-/** Stretches about the middle to fill the room, one direction no more than `STRETCH` the other. */
-function fill(points: Position[], room: Room, grow: boolean): void {
-  const x = extent(points.map((at) => at.x));
-  const y = extent(points.map((at) => at.y));
-  let across = x.size > 0 ? room.width / x.size : Number.POSITIVE_INFINITY;
-  let down = y.size > 0 ? room.height / y.size : Number.POSITIVE_INFINITY;
-  const least = Math.min(across, down);
-  if (!Number.isFinite(least)) return;
-  across = Math.min(across, least * STRETCH);
-  down = Math.min(down, least * STRETCH);
-  // Once nodes are apart it only grows, which brings no two nearer.
-  if (grow) [across, down] = [Math.max(1, across), Math.max(1, down)];
-  for (const at of points) {
-    at.x = (at.x - x.middle) * across;
-    at.y = (at.y - y.middle) * down;
-  }
-}
-
-/**
- * Pure: the settled positions, in pixels about the middle of the room, stretched to its shape, with
- * no circle or name on another, and lines long enough for their types where there is room.
- */
-export function spread(
-  positions: Position[],
-  edges: [number, number][],
-  { width, height, names, types }: NonNullable<LayoutRequest['room']>,
-): Position[] {
-  const points = level(positions);
-  fill(points, { width, height }, false);
-  /** Moves the two apart by `by` along the unit step from one to the other. */
-  const part = (a: Position, b: Position, dx: number, dy: number, by: number) => {
-    a.x -= (dx * by) / 2;
-    a.y -= (dy * by) / 2;
-    b.x += (dx * by) / 2;
-    b.y += (dy * by) / 2;
-  };
-  /** Pushes two boxes apart the shorter way, where they overlap. */
-  const boxes = (a: Position, b: Position, dx: number, dy: number, wide: number, high: number) => {
-    const [ox, oy] = [wide - Math.abs(dx), high - Math.abs(dy)];
-    if (ox <= 0 || oy <= 0) return false;
-    if (oy <= ox) part(a, b, 0, dy < 0 ? -1 : 1, oy);
-    else part(a, b, dx < 0 ? -1 : 1, 0, ox);
-    return true;
-  };
-  /** At least `far` between the middles of two nodes. */
-  const radial = (i: number, j: number, far: number) => {
-    const [a, b] = [points[i] as Position, points[j] as Position];
-    const distance = Math.hypot(b.x - a.x, b.y - a.y);
-    if (distance >= far - 0.01) return false;
-    // Two in one place part in a direction of their own.
-    const [dx, dy] = distance
-      ? [(b.x - a.x) / distance, (b.y - a.y) / distance]
-      : [Math.cos(i + j), Math.sin(i + j)];
-    part(a, b, dx, dy, far - distance);
-    return true;
-  };
-  for (let round = 0; round < ROUNDS; round++) {
-    let moved = false;
-    if (round < HELD) {
-      for (const [at, [source, target]] of edges.entries()) {
-        const need = (types[at] ?? 0) + TYPE_ROOM;
-        if (source !== target && radial(source, target, need)) moved = true;
-      }
-    }
-    for (const [i, a] of points.entries()) {
-      for (let j = i + 1; j < points.length; j++) {
-        const b = points[j] as Position;
-        if (radial(i, j, 2 * RADIUS + GAP)) moved = true;
-        const [wa, wb] = [(names[i] ?? 0) / 2, (names[j] ?? 0) / 2];
-        const high = RADIUS + NAME_HALF_HIGH + 2;
-        // The name of each on the circle of the other, then on the other's name.
-        if (boxes(a, b, b.x - a.x, b.y - a.y + NAME_DOWN, wa + RADIUS + 2, high)) moved = true;
-        if (boxes(a, b, b.x - a.x, b.y - a.y - NAME_DOWN, wb + RADIUS + 2, high)) moved = true;
-        if (boxes(a, b, b.x - a.x, b.y - a.y, wa + wb + 4, 2 * NAME_HALF_HIGH + 2)) moved = true;
-      }
-    }
-    if (round < HELD) {
-      for (const at of points) {
-        at.x = Math.max(-width / 2, Math.min(width / 2, at.x));
-        at.y = Math.max(-height / 2, Math.min(height / 2, at.y));
-      }
-    }
-    if (!moved) break;
-  }
-  fill(points, { width, height }, true);
-  return points;
 }
 
 export function arrange(request: LayoutRequest, post: (step: LayoutStep) => void): void {

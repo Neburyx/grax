@@ -14,6 +14,7 @@ import {
   loadLayout,
   type Marked,
   type Picked,
+  roomOf,
   type View,
 } from '@grax/graph-view';
 import {
@@ -218,6 +219,8 @@ const graphs = new WeakMap<Table, Marked>();
 const arrangements = new WeakMap<Table, Arrangement>();
 const cameras = new WeakMap<Table, CameraState>();
 const chosenOf = new WeakMap<Table, Picked | undefined>();
+/** The room each arrangement was last made for. */
+const rooms = new WeakMap<Table, { width: number; height: number }>();
 /** Of each drawing that is being prepared or arranged, what stops that. */
 const running = new Set<() => void>();
 
@@ -402,7 +405,10 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
         const note = countsNote(drawn) || drawn.nodes.some((node) => !node.entity);
         const insets = { top: 60, right: 76, bottom: note ? 84 : 48, left: 52 };
         const settled = view;
-        if (arrangement.settled) settled.frame(insets);
+        const room = roomOf(container.clientWidth, container.clientHeight, insets);
+        const fit = () => settled.frame(insets, rooms.get(table) ?? room);
+        if (arrangement.settled) fit();
+        else rooms.set(table, room);
         halt = startLayout(
           view.drawing,
           arrangement,
@@ -410,13 +416,10 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
             running.delete(onRun);
             setArranging(false);
             setUnarranged(!ok);
-            if (ok) settled.frame(insets);
+            if (ok) fit();
           },
           undefined,
-          {
-            width: container.clientWidth - insets.left - insets.right,
-            height: container.clientHeight - insets.top - insets.bottom,
-          },
+          room,
         );
         if (halt) setArranging(true);
         else running.delete(onRun);

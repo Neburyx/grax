@@ -1,5 +1,6 @@
 /* The drawing of a result. The sheet draws what is behind the canvas. */
 .graph {
+  container-type: inline-size;
   position: relative;
   margin-top: 8px;
   border: 1px solid var(--line);
@@ -321,4 +322,12 @@
 .graph-quiet {
   margin: 8px 0 0;
   color: var(--text-2);
+}
+
+/* A narrow card is taller, so that a drawing beside its panel has room. */
+@container (max-width: 879px) {
+  .graph-stage,
+  .graph-panel {
+    height: 520px;
+  }
 }

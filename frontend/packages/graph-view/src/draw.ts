@@ -6,6 +6,7 @@ import { layerFill, layerPlain, pathCurved, pathLine, pathLoop } from 'sigma/ren
 import type { CameraState } from 'sigma/types';
 import { type Colours, type Drawing, mapGraph, type Position } from './graph.ts';
 import type { Drawn } from './limits.ts';
+import { type Insets, type Room, roomOf, SPREAD_MOST, spread, written } from './spread.ts';
 import { wheelGuard } from './wheel.ts';
 
 export type { CameraState };
@@ -44,7 +45,7 @@ export type View = {
   /** The whole drawing again. */
   fit: () => void;
   /** Makes the first fit of a settled drawing lie inside these insets of its box, in pixels. */
-  frame: (insets: { top: number; right: number; bottom: number; left: number }) => void;
+  frame: (insets: Insets, made: Room) => void;
   /** Moves the view by these shares of the drawing's width and height. */
   pan: (right: number, down: number) => void;
   /** Where the reader has zoomed and panned to, to be given to a later drawing. */
@@ -52,6 +53,11 @@ export type View = {
   /** Gives back the context and everything that was put into the container. */
   kill: () => void;
 };
+
+/** A box whose width or height has changed by this share is spread for again. */
+const CHANGED = 0.1;
+/** How long nodes take to their new places, in milliseconds. */
+const GLIDE = 300;
 
 /** In pixels at the first fit, as the approved drawing has them. */
 const RADIUS = 19;
@@ -63,9 +69,6 @@ const EDGE_WIDTH = 1.75;
 const HEAD = { length: 18 / EDGE_WIDTH, width: 20 / EDGE_WIDTH };
 /** Smaller than this on screen, a node has no letters and no name, and no line a type. */
 const LEGIBLE = 9;
-/** How far out a single loop reaches, in radii of its node: the library's own. */
-const LOOP = 4;
-
 const chevron = {
   name: 'chevron',
   length: HEAD.length,
@@ -229,9 +232,9 @@ function write(
     let along = { x: 0, y: 0 };
     let slack = 0;
     if (edge.source === edge.target) {
-      const reach = radius * (data.loopRadius ?? LOOP) * Math.SQRT1_2;
+      // Beyond the loop, which leaves its node up and to the right.
       const { x, y } = at(edge.source);
-      middle = { x: x + reach, y: y - reach };
+      middle = { x: x + 1.4 * radius + text / 2, y: y - 1.6 * radius };
     } else {
       const from = framed(edge.source);
       const to = framed(edge.target);
@@ -469,40 +472,119 @@ export function draw(
   };
   container.addEventListener('wheel', zoom, { passive: false });
 
-  const frame: View['frame'] = (insets) => {
-    framed = insets;
-    const { top, right, bottom, left } = insets;
+  /** The settled places, as the layout left them for the box it was made for. */
+  let settled: Map<string, Position> | undefined;
+  let framed: { insets: Insets; made: Room } | undefined;
+  let gliding = 0;
+  let box: [number, number, number, number] | undefined;
+
+  /** Moves the chosen node into sight, where the reader's own view has it outside. */
+  const keepChosen = () => {
+    const chosen = stress.chosen?.kind === 'node' && stress.chosen.id;
+    const data = chosen && renderer.getNodeDisplayData(chosen);
+    if (!data) return;
+    const { x, y } = renderer.framedGraphToViewport(data);
+    const { width, height } = renderer.getDimensions();
+    const inside = x > RADIUS && y > RADIUS && x < width - RADIUS && y < height - 2 * RADIUS;
+    if (!inside) pan(x / width - 0.5, y / height - 0.5);
+  };
+
+  /** Puts the places and the box of the graph they are seen in, `share` of the way to them. */
+  const step = (
+    from: Map<string, Position>,
+    to: Map<string, Position>,
+    boxes: [number[], number[]],
+    share: number,
+  ) => {
+    const between = (a: number, b: number) => a + (b - a) * share;
+    const [x0 = 0, x1 = 0, y0 = 0, y1 = 0] = (boxes[1] as number[]).map((end, at) =>
+      between(boxes[0][at] as number, end),
+    );
+    box = [x0, x1, y0, y1];
+    renderer.setCustomBBox({ x: [x0, x1], y: [y0, y1] });
+    drawing.updateEachNodeAttributes((id, attributes) => {
+      const [a, b] = [from.get(id), to.get(id)];
+      if (a && b) Object.assign(attributes, { x: between(a.x, b.x), y: between(a.y, b.y) });
+      return attributes;
+    });
+    renderer.refresh();
+  };
+
+  const frame: View['frame'] = (insets, made) => {
+    framed = { insets, made };
+    const { x, y, ratio } = renderer.getCamera().getState();
+    // A reader who has zoomed or moved keeps their view.
+    if (Math.abs(x - 0.5) > 1e-6 || Math.abs(y - 0.5) > 1e-6 || Math.abs(ratio - 1) > 1e-6) {
+      return keepChosen();
+    }
     const { clientWidth: width, clientHeight: height } = container;
-    const nodes = drawing.mapNodes((_id, at) => at);
-    const xs = nodes.map((at) => at.x);
-    const ys = nodes.map((at) => at.y);
-    const [wide, high] = [width - left - right, height - top - bottom];
+    const places = () =>
+      new Map(drawing.mapNodes((id, at): [string, Position] => [id, { x: at.x, y: at.y }]));
+    settled ??= places();
+    const room = roomOf(width, height, insets);
+    const changed =
+      Math.abs(room.width / made.width - 1) > CHANGED ||
+      Math.abs(room.height / made.height - 1) > CHANGED;
+    let to = settled;
+    if (changed && drawing.order > 1 && drawing.order <= SPREAD_MOST) {
+      const ids = drawing.nodes();
+      const index = new Map(ids.map((id, at) => [id, at]));
+      const ends = drawing.mapEdges((_id, _a, source, target): [number, number] => [
+        index.get(source) as number,
+        index.get(target) as number,
+      ]);
+      const moved = spread(
+        ids.map((id) => ({ ...(settled?.get(id) as Position) })),
+        ends,
+        {
+          ...room,
+          ...written(
+            drawing.mapNodes((_id, { label }) => label),
+            drawing.mapEdges((_id, { label }) => label),
+          ),
+        },
+      );
+      to = new Map(ids.map((id, at) => [id, moved[at] as Position]));
+    }
+    const xs = [...to.values()].map((at) => at.x);
+    const ys = [...to.values()].map((at) => at.y);
     const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
     const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
     // Units of the graph in one pixel: one, unless the drawing is larger than the room.
-    const scale = Math.max(1, (x1 - x0) / wide, (y1 - y0) / high);
-    const from = (x0 + x1) / 2 - (left + wide / 2) * scale;
-    const upper = (y0 + y1) / 2 + (top + high / 2) * scale;
+    const scale = Math.max(1, (x1 - x0) / room.width, (y1 - y0) / room.height);
+    const spare = (width - room.width - insets.left - insets.right) / 2;
+    const first = (x0 + x1) / 2 - (insets.left + spare + room.width / 2) * scale;
+    const upper = (y0 + y1) / 2 + (insets.top + room.height / 2) * scale;
+    const next = [first, first + width * scale, upper - height * scale, upper];
     renderer.setSetting('stagePadding', 0);
-    renderer.setCustomBBox({
-      x: [from, from + width * scale],
-      y: [upper - height * scale, upper],
-    });
     drawing.updateEachNodeAttributes((_id, attributes) =>
       Object.assign(attributes, { size: size / scale }),
     );
-    renderer.refresh();
+    cancelAnimationFrame(gliding);
+    const from = places();
+    const before = box;
+    if (!before || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      step(from, to, [next, next], 1);
+      return keepChosen();
+    }
+    const began = performance.now();
+    const glide = () => {
+      const share = Math.min(1, (performance.now() - began) / GLIDE);
+      step(from, to, [before, next], share * (2 - share));
+      if (share < 1) gliding = requestAnimationFrame(glide);
+      else keepChosen();
+    };
+    glide();
   };
 
   // The library hears the window alone, and a drawer narrows the container without it. Refitted as
   // at a layout step: by the camera being left alone, so that a reader's own zoom is kept.
-  let framed: Parameters<View['frame']>[0] | undefined;
   const sized = new ResizeObserver(() => {
     // Not while there is no box, which the library refuses.
     if (container.clientWidth === 0 || container.clientHeight === 0) return;
     renderer.resize();
     // A settled drawing is fitted to its new box, its circles smaller where it has less room.
-    if (framed) frame(framed);
+    if (framed) frame(framed.insets, framed.made);
     renderer.refresh();
   });
   sized.observe(container);
@@ -512,6 +594,7 @@ export function draw(
     if (!live) return;
     live = false;
     sized.disconnect();
+    cancelAnimationFrame(gliding);
     container.removeEventListener('wheel', zoom);
     for (const type of touches) container.removeEventListener(type, touch);
     sheet.remove();

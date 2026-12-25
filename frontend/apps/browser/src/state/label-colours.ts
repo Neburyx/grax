@@ -1,18 +1,29 @@
 /**
- * The colour of a label, by its name alone: the same in the Schema drawer, on the nodes and in a
- * legend, in every result and after a reload.
+ * The colour of a label: one table for the page, read by the Schema drawer, the nodes, the legend
+ * and the panel. A label gets the next colour the first time the page meets it, and keeps it while
+ * the page lives, so a colour that is shown never changes.
  */
 
-/** How many colours there are: `--graph-n1` to `--graph-n6`. */
-const COLOURS = 6;
+/** `--graph-n1` to `--graph-n6` in the order they are given: blue, gold, green, red, pink, purple. */
+const ORDER = [1, 3, 2, 4, 5, 6];
 
-/** 1 to 6 by the name; 0, the grey, for no label. Two labels may share a colour. */
+const given = new Map<string, number>();
+
+/** 1 to 6; 0, the grey, for no label. Colours repeat once there are more labels than colours. */
 export function labelSlot(label: string | undefined): number {
   if (label === undefined) return 0;
-  // FNV-1a, over the UTF-16 units.
-  let hash = 0x811c9dc5;
-  for (let at = 0; at < label.length; at++) {
-    hash = Math.imul(hash ^ label.charCodeAt(at), 0x01000193) >>> 0;
+  let slot = given.get(label);
+  if (slot === undefined) {
+    slot = ORDER[given.size % ORDER.length] as number;
+    given.set(label, slot);
   }
-  return (hash % COLOURS) + 1;
+  return slot;
+}
+
+/**
+ * The database's labels in the server's order, when the Schema list arrives: those not met yet get
+ * their colours in that order, so that a reload gives the same ones.
+ */
+export function feedLabels(labels: readonly string[]): void {
+  for (const label of labels) labelSlot(label);
 }

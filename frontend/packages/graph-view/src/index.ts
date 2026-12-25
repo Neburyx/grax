@@ -23,6 +23,7 @@ export {
   type NodeCell,
 } from './model.ts';
 export type { Arrangement } from './run.ts';
+export { roomOf } from './spread.ts';
 export const loadDrawing = () => import('./draw.ts');
 export const loadMapping = () => import('./graph.ts');
 export const loadLayout = () => import('./run.ts');

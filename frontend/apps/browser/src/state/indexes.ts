@@ -120,7 +120,8 @@ export async function drop({ label, property }: Target): Promise<void> {
     default:
       note(target, { ...target, state: 'unknown', after: asked });
   }
-  await read();
+  // As after a finished job, below.
+  clock.refresh();
 }
 
 // Through the clock, as Refresh is, so that "Read at" says when what is shown was read.

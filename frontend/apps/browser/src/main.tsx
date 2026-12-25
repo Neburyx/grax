@@ -24,7 +24,6 @@ import './styles/history.css';
 import './styles/saved.css';
 import './styles/pin.css';
 import './styles/admin.css';
-import './styles/admin-schema.css';
 import './styles/admin-indexes.css';
 import './styles/index-create.css';
 import './styles/admin-overview.css';

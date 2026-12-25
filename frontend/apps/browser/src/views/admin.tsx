@@ -5,13 +5,12 @@
 import { type ComponentType, useEffect, useRef } from 'react';
 import { AdminIndexes } from './admin-indexes.tsx';
 import { AdminOverview } from './admin-overview.tsx';
-import { AdminSchema } from './admin-schema.tsx';
 import { Fresh } from './fresh.tsx';
 import { Icon, type IconName } from './icon.tsx';
 import { IndexCreate } from './index-create.tsx';
 import { Stale } from './stale.tsx';
 
-export type AdminPage = 'overview' | 'schema' | 'indexes';
+export type AdminPage = 'overview' | 'indexes';
 
 const Indexes = () => (
   <>
@@ -25,12 +24,6 @@ const PAGES: Record<
   { title: string; icon: IconName; lead?: string; Body: ComponentType }
 > = {
   overview: { title: 'Overview', icon: 'gauge', Body: AdminOverview },
-  schema: {
-    title: 'Schema',
-    icon: 'schema',
-    lead: 'Every name the database has used. Names stay listed after their last use, and the server keeps no counts.',
-    Body: AdminSchema,
-  },
   indexes: {
     title: 'Indexes',
     icon: 'index',

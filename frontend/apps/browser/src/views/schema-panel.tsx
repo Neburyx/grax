@@ -17,13 +17,26 @@ import { DbText } from './db-text.tsx';
 import { DrawerActions } from './drawer.tsx';
 import { IconButton } from './icon.tsx';
 
-/** A listed name draws no more than this. What a press inserts is the whole of it. */
+/** A listed name draws no more than this. What a press writes holds the whole of it. */
 const DRAWN = 200;
+
+/**
+ * The statement that a press of a label or of a relationship type puts in the editor. Only for a
+ * `writable` name: the language has no quoting, so another would make it mean something else.
+ */
+const nodesOf = (label: string) => `MATCH (n:${label}) RETURN n LIMIT 25`;
+const relationshipsOf = (type: string) => `MATCH (a)-[r:${type}]->(b) RETURN a, r, b LIMIT 25`;
+
+const queryFor = (name: string) => `Write a query for ${name}`;
+const atCursor = (name: string) => `Write ${name} at the cursor`;
 
 interface ListProps {
   title: string;
   names: readonly string[];
-  insert: EditorHandle['insert'];
+  /** What a press of a name does. */
+  write: (name: string) => void;
+  /** What a chip is called, and says on hover: what its press does. */
+  says: (name: string) => string;
   /** Each name in its label's colour. */
   coloured?: boolean;
   /** For each button that a new list may take away. */
@@ -31,7 +44,7 @@ interface ListProps {
 }
 
 /** One kind of name, a page of them at a time: there may be tens of thousands. */
-function Names({ title, names, insert, coloured, leaving }: ListProps) {
+function Names({ title, names, write, says, coloured, leaving }: ListProps) {
   const [from, setFrom] = useState(0);
   // A list that got shorter under a later page shows its last one.
   const last = Math.max(0, Math.floor((names.length - 1) / COLUMNS) * COLUMNS);
@@ -78,13 +91,15 @@ function Names({ title, names, insert, coloured, leaving }: ListProps) {
                 <Chip
                   ref={leaving}
                   slot={coloured ? labelSlot(name) : undefined}
-                  // The second of a pair would write the name twice, and would take the focus from
+                  aria-label={says(name.slice(0, DRAWN))}
+                  title={says(name.slice(0, DRAWN))}
+                  // The second of a pair would write a second time, and would take the focus from
                   // the editor, which the first gave it.
                   onMouseDown={(event) => {
                     if (event.detail > 1) event.preventDefault();
                   }}
                   onClick={({ detail }) => {
-                    if (detail <= 1) insert(name);
+                    if (detail <= 1) write(name);
                   }}
                 >
                   <DbText text={name} limit={DRAWN} />
@@ -105,7 +120,7 @@ function Names({ title, names, insert, coloured, leaving }: ListProps) {
 }
 
 /** What the Schema drawer holds: the names the database has used. */
-export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
+export function SchemaPanel({ put, insert }: Pick<EditorHandle, 'put' | 'insert'>) {
   // The third of each is what a drawing to text reads.
   const schema = useSyncExternalStore(subscribe, get, get);
   const stale = useSyncExternalStore(subscribe, isStale, isStale);
@@ -175,17 +190,26 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
       </div>
       {schema.state === 'read' && (
         <>
-          <Names title="Labels" names={schema.labels} insert={insert} leaving={leaving} coloured />
+          <Names
+            title="Labels"
+            names={schema.labels}
+            write={(name) => put(nodesOf(name))}
+            says={queryFor}
+            leaving={leaving}
+            coloured
+          />
           <Names
             title="Relationship types"
             names={schema.relationshipTypes}
-            insert={insert}
+            write={(name) => put(relationshipsOf(name))}
+            says={queryFor}
             leaving={leaving}
           />
           <Names
             title="Property keys"
             names={schema.propertyKeys}
-            insert={insert}
+            write={insert}
+            says={atCursor}
             leaving={leaving}
           />
           <p className="drawer-foot">Names stay listed after their last use.</p>

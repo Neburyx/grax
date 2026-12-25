@@ -155,11 +155,6 @@
   gap: 0 44px;
 }
 
-.admin .cols.three {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0 32px;
-}
-
 /* Words */
 .admin .mono {
   font-family: var(--mono);
@@ -409,8 +404,7 @@
 }
 
 @media (max-width: 640px) {
-  .admin .cols,
-  .admin .cols.three {
+  .admin .cols {
     grid-template-columns: minmax(0, 1fr);
   }
 }

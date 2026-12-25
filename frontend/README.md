@@ -23,12 +23,14 @@ A pnpm workspace with one application and three packages:
   `Enter` takes one and `Escape` closes the list. A name that a statement cannot write as it stands,
   a keyword included, is not offered. Highlighting and completion are off above 100,000 characters.
   `Parameters` gives a statement typed values, which are held in the page only and never stored.
-  Three drawers open beside the page. **Schema** lists those names, writes a chosen one at the
-  cursor and reads them again on `Refresh`. **History** lists the statements sent since the page was
-  loaded, at most 200 of them and 1 MiB of text, and is not stored. **Saved** lists the statements
-  kept with `Save`, at most 200 and 1 MiB. Choosing a statement puts it in the editor and does not
-  run it. **Clear local data**, in Saved, asks first, then deletes the saved statements, the history
-  and whatever else is stored for this address and port; the database is not touched.
+  Three drawers open beside the page. **Schema** lists those names and reads them again on
+  `Refresh`. A chosen label or relationship type puts a query for it in the place of the editor's
+  text, not run, which one undo takes back; a chosen property key is written at the cursor.
+  **History** lists the statements sent since the page was loaded, at most 200 of them and 1 MiB of
+  text, and is not stored. **Saved** lists the statements kept with `Save`, at most 200 and 1 MiB.
+  Choosing a statement puts it in the editor and does not run it. **Clear local data**, in Saved,
+  asks first, then deletes the saved statements, the history and whatever else is stored for this
+  address and port; the database is not touched.
   What is stored in the browser: saved statements, with their names and without parameter values, in
   `localStorage`, for this address and port; the theme and the Read-only choice in `sessionStorage`,
   for this tab. Saved text can be read by anyone who can open that browser profile.

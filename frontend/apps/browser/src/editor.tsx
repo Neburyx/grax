@@ -10,8 +10,10 @@ import { drawSelection, EditorView, keymap, lineNumbers, placeholder } from '@co
 import { DEFAULT_DEADLINE_MS } from '@grax/client';
 import { completion, controls, highlight, LIMIT, theme } from '@grax/language';
 import { type RefObject, useEffect, useRef } from 'react';
+import { recall } from './recall.ts';
 import { FULL } from './state/controller.ts';
 import type { Prefix } from './state/explain.ts';
+import { get as runs } from './state/history.ts';
 import { names } from './state/schema.ts';
 import { Icon } from './views/icon.tsx';
 import { Params } from './views/params.tsx';
@@ -77,6 +79,7 @@ const extensions = [
   history(),
   // Above the keys: while it offers, `Enter` is its own.
   completion(names),
+  recall(runs),
   keys,
   highlight,
   controls,

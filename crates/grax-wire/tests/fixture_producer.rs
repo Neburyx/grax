@@ -620,7 +620,12 @@ fn every_error_code_has_a_json_case_and_a_twin() {
     let codes = every_error_code();
     assert_eq!(codes.len(), 42);
     let cases = all_cases();
-    let expected = expected_ids("error", codes.iter().map(|code| (error_name(*code), true)));
+    let mut names: Vec<String> = codes
+        .iter()
+        .map(|code| error_name(*code).to_owned())
+        .collect();
+    names.push("deadline_exceeded_with_partial_plan".to_owned());
+    let expected = expected_ids("error", names.iter().map(|name| (name.as_str(), true)));
     assert_eq!(
         family_ids(&cases, FixtureFamily::Error),
         expected.iter().map(String::as_str).collect(),
@@ -809,7 +814,7 @@ type BodyKind = fn(&row_batch::Body) -> bool;
 fn response_and_ndjson_cases_decode_with_their_twins() {
     let cases = all_cases();
     // (name, the twin's body kind; `None` for `rows`, which is never unary)
-    let twins: [(&str, Option<BodyKind>); 5] = [
+    let twins: [(&str, Option<BodyKind>); 6] = [
         (
             "committed",
             Some(|b| matches!(b, row_batch::Body::Committed(_))),
@@ -820,6 +825,10 @@ fn response_and_ndjson_cases_decode_with_their_twins() {
         (
             "write",
             Some(|b| matches!(b, row_batch::Body::WriteResult(_))),
+        ),
+        (
+            "plan_with_args",
+            Some(|b| matches!(b, row_batch::Body::Plan(_))),
         ),
     ];
     let expected = expected_ids(
@@ -900,7 +909,7 @@ fn health_and_admin_cases_decode_with_their_twins() {
         expected.iter().map(String::as_str).collect()
     );
     // (name, decoder); only the schema has a `grax.v1` message, so only it has a twin.
-    let admin: [(&str, Decodes); 11] = [
+    let admin: [(&str, Decodes); 12] = [
         ("backup_request", |b| decode_backup_request(b).is_ok()),
         ("backup_report", |b| decode_backup_report(b).is_ok()),
         ("compaction_request", |b| {
@@ -920,6 +929,7 @@ fn health_and_admin_cases_decode_with_their_twins() {
         }),
         ("index_ddl_request", |b| decode_index_ddl_request(b).is_ok()),
         ("index_job", |b| decode_index_job(b).is_ok()),
+        ("index_job_failed", |b| decode_index_job(b).is_ok()),
         ("index_list", |b| decode_index_list(b).is_ok()),
         ("schema", |b| decode_schema_response(b).is_ok()),
     ];
@@ -1729,6 +1739,7 @@ fn producer_covers_every_family_twin_and_pinned_id() {
         "admin.operation_refusal_failed",
         "admin.index_ddl_request",
         "admin.index_job",
+        "admin.index_job_failed",
         "admin.index_list",
         "control.deadline_requested",
         "response.rows",

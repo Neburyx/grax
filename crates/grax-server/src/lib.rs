@@ -69,6 +69,15 @@ pub use bootstrap::{
     ValidatedBootstrapPlan, ValidatedDatabasePath, SCHEMA_V1_VALUE_KEYS,
 };
 pub use config::ServerConfig;
+
+/// Every name of the configuration, the environment and the command line, for the check of the
+/// public surface.
+#[doc(hidden)]
+pub fn configuration_surface_names() -> Vec<String> {
+    let mut names = bootstrap::configuration_names();
+    names.extend(host::surface_names().into_iter().map(str::to_owned));
+    names
+}
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
 pub use grax_storage::{CloseLimits, CloseStep};
 pub use host::{run_host, ExitClass, HostInput, HostRun, HostStop};

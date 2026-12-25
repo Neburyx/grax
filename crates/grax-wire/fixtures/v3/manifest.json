@@ -44,6 +44,12 @@
   {
     "encoding": "json",
     "family": "admin",
+    "id": "admin.index_job_failed",
+    "path": "admin/index_job_failed.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
     "id": "admin.index_list",
     "path": "admin/index_list.json"
   },
@@ -794,6 +800,18 @@
   {
     "encoding": "json",
     "family": "error",
+    "id": "error.deadline_exceeded_with_partial_plan",
+    "path": "error/deadline_exceeded_with_partial_plan.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.deadline_exceeded_with_partial_plan.protobuf",
+    "path": "error/deadline_exceeded_with_partial_plan.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
     "id": "error.edge_not_found",
     "path": "error/edge_not_found.json"
   },
@@ -1348,6 +1366,18 @@
     "family": "response",
     "id": "response.plan.protobuf",
     "path": "response/plan.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "response",
+    "id": "response.plan_with_args",
+    "path": "response/plan_with_args.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "response",
+    "id": "response.plan_with_args.protobuf",
+    "path": "response/plan_with_args.pb"
   },
   {
     "encoding": "json",

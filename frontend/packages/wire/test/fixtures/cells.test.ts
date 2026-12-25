@@ -120,6 +120,20 @@ const RESPONSES: Record<string, WireResponse> = {
     kind: 'plan',
     plan: { segments: [operator(0n, 'Create', '294750', operator(1n, 'Unit', '458'))] },
   }),
+  'response.plan_with_args': answer({
+    kind: 'plan',
+    plan: {
+      segments: [
+        {
+          id: 0n,
+          name: 'NodeByLabelScan',
+          args: [{ name: 'label', value: 'Person' }],
+          children: [],
+          profile: null,
+        },
+      ],
+    },
+  }),
   'response.rows': table('rows', 'n'),
   'response.write': table('write', 'created'),
 };
@@ -198,7 +212,7 @@ describe('fixture cells', () => {
     expect(partitionProblems(entries, corpusFiles(), HANDLED, NOT_DECODED_BY_THE_BROWSER)).toEqual(
       [],
     );
-    expect(HANDLED).toHaveLength(139);
+    expect(HANDLED).toHaveLength(142);
   });
 
   it.each(NOT_DECODED_BY_THE_BROWSER)('leaves %s unread', (id) => {

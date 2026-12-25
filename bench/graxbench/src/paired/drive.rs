@@ -4,9 +4,10 @@
 
 use std::{
     collections::BTreeSet,
-    io::{BufRead, Write},
+    fs,
+    io::{self, BufRead, Write},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
     time::UNIX_EPOCH,
 };
@@ -453,10 +454,67 @@ pub(super) fn runs(range: Range<u64>, size: u64) -> impl Iterator<Item = Range<u
         .map(move |from| from..end.min(from.saturating_add(size)))
 }
 
-/// Makes the base store at `path`, which must not exist, closed with nothing left unflushed.
+/// The file beside a store that says what `load` built it with. It is outside the store, so that no
+/// run changes it or counts it; a copy of the store that is to be verified takes it along.
+pub(super) fn loaded_with_beside(store: &Path) -> Outcome<PathBuf> {
+    let mut name = store.file_name().ok_or("a store with no name")?.to_owned();
+    name.push(".loaded");
+    Ok(store.with_file_name(name))
+}
+
+/// Makes the base store at `path`, which must not exist, closed with nothing left unflushed, and
+/// beside it the record of what it was built with.
 pub fn load(path: &Path, settings: &Requested, input: &Input) -> Outcome<()> {
+    let beside = loaded_with_beside(path)?;
+    match beside.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => return Err(format!("{}: exists", beside.display()).into()),
+    }
     let database = fill(path, settings, input)?;
-    Ok(arm::close(database, arm::CLOSE_LIMIT)?)
+    arm::close(database, arm::CLOSE_LIMIT)?;
+    keep_loaded_with(path, settings, input)
+}
+
+fn keep_loaded_with(path: &Path, settings: &Requested, input: &Input) -> Outcome<()> {
+    let kept = record::LoadedWith {
+        settings: *settings,
+        input: input.clone(),
+    };
+    let mut file = fs::File::create_new(loaded_with_beside(path)?)?;
+    file.write_all(serde_json::to_string(&kept)?.as_bytes())?;
+    Ok(file.sync_all()?)
+}
+
+/// Refuses a store whose record of what it was built with is missing, cannot be read, or says
+/// something else than the run asks for.
+fn hold_loaded_with(path: &Path, run: &Run) -> Outcome<()> {
+    let beside = loaded_with_beside(path)?;
+    let kept: record::LoadedWith = fs::read_to_string(&beside)
+        .map_err(|error| error.to_string())
+        .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()))
+        .map_err(|why| {
+            format!(
+                "no record of what the base was loaded with, {}: {why}",
+                beside.display()
+            )
+        })?;
+    let cell = &run.cell;
+    if kept.settings != cell.settings {
+        return Err(format!(
+            "the base was loaded with other settings than the run's: {:?}, not {:?}",
+            kept.settings, cell.settings
+        )
+        .into());
+    }
+    if kept.input != cell.input {
+        return Err(format!(
+            "the base was loaded from another input than the run's: {:?}, not {:?}",
+            kept.input, cell.input
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// The base store, still open.
@@ -579,6 +637,10 @@ impl BaseCheck {
             repetition: run.repetition,
             expected_sha256: sha256_hex(serde_json::to_string(expected)?.as_bytes()),
             base: expected.base,
+            loaded_with: Some(record::LoadedWith {
+                settings: run.cell.settings,
+                input: run.cell.input.clone(),
+            }),
             when: BASE_CHECKED.into(),
         })
     }
@@ -587,6 +649,8 @@ impl BaseCheck {
 /// Checks a base store against the input. It reads the whole store, so it belongs before the
 /// caches are dropped and before the process that is measured, which is given what it returns.
 pub fn verify(path: &Path, run: &Run, expected: &Expected) -> Outcome<BaseCheck> {
+    // Before the store is opened, which changes its files.
+    hold_loaded_with(path, run)?;
     let nodes = expected.input.stream()?.nodes();
     let database = arm::open(path, &run.cell.settings)?;
     let own = expected.input.own_commits();
@@ -1227,7 +1291,100 @@ pub(in crate::paired) mod tests {
         let scratch = Scratch::new("prefix-short");
         let short = on_prefix(Payload::OneProperty, 499, Vec::new());
         let store = loaded(&scratch, &short);
-        assert!(verify(&store, &self::asked(&cell), &expected(&cell)).is_err());
+        let refused = verify(&store, &self::asked(&short), &expected(&cell));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("restored base"), "{refused}");
+    }
+
+    /// A stream's base and the prefix's, each with its cell.
+    fn bases() -> [Cell; 2] {
+        [
+            cell(false),
+            on_prefix(Payload::OneProperty, 500, Vec::new()),
+        ]
+    }
+
+    /// What `verify` says of `store` for a run of `cell`, which refuses it without opening it.
+    fn refused_base(store: &Path, cell: &Cell, expected: &Expected) -> String {
+        let before = compaction::store_mark(store).unwrap();
+        let refused = verify(store, &self::asked(cell), expected);
+        assert_eq!(compaction::store_mark(store).unwrap(), before);
+        refused.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_base_without_the_record_of_its_load_is_refused() {
+        for cell in bases() {
+            let scratch = Scratch::new("no-load-record");
+            let store = loaded(&scratch, &cell);
+            let expected = expected(&cell);
+            let beside = loaded_with_beside(&store).unwrap();
+            assert_eq!(beside.parent(), store.parent());
+            let kept = fs::read_to_string(&beside).unwrap();
+            verify(&store, &self::asked(&cell), &expected).unwrap();
+            // Cut short, and then not there at all.
+            fs::write(&beside, &kept[..kept.len() / 2]).unwrap();
+            let refused = refused_base(&store, &cell, &expected);
+            assert!(refused.contains("no record of what"), "{refused}");
+            fs::remove_file(&beside).unwrap();
+            let refused = refused_base(&store, &cell, &expected);
+            assert!(refused.contains("no record of what"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_base_loaded_with_other_settings_than_the_run_s_is_refused() {
+        let changes: [fn(&mut Requested); 4] = [
+            |settings| settings.store_cache_bytes += 1 << 20,
+            |settings| settings.total_ceiling_bytes += 1 << 20,
+            |settings| settings.write_buffer_percent += 1,
+            |settings| settings.log_flush_trigger_bytes += 1 << 20,
+        ];
+        for cell in bases() {
+            let scratch = Scratch::new("other-settings");
+            let store = loaded(&scratch, &cell);
+            let expected = expected(&cell);
+            for change in changes {
+                let mut other = cell.clone();
+                change(&mut other.settings);
+                let refused = refused_base(&store, &other, &expected);
+                assert!(refused.contains("other settings"), "{refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_base_loaded_from_another_input_than_the_run_s_is_refused() {
+        // What shapes a store and not its rows, so that reading the rows would not tell of it.
+        let changes: [fn(&mut Input); 2] = [
+            |input| input.nodes_per_commit += 1,
+            |input| input.edges_per_commit += 1,
+        ];
+        for cell in bases() {
+            let scratch = Scratch::new("other-input");
+            let store = loaded(&scratch, &cell);
+            let expected = expected(&cell);
+            for change in changes {
+                let mut other = cell.clone();
+                change(&mut other.input);
+                let refused = refused_base(&store, &other, &expected);
+                assert!(refused.contains("another input"), "{refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_load_where_the_record_of_another_stands_makes_no_store() {
+        for cell in bases() {
+            let scratch = Scratch::new("record-stands");
+            let store = scratch.0.join("store");
+            let beside = loaded_with_beside(&store).unwrap();
+            fs::write(&beside, "another").unwrap();
+            let refused = load(&store, &cell.settings, &cell.input).unwrap_err();
+            assert!(refused.to_string().ends_with("exists"), "{refused}");
+            assert!(!store.exists());
+            assert_eq!(fs::read_to_string(&beside).unwrap(), "another");
+        }
     }
 
     pub(in crate::paired) fn asked(cell: &Cell) -> Run {
@@ -1267,6 +1424,11 @@ pub(in crate::paired) mod tests {
         let path = loaded(&scratch, &cell);
         let expected = expected(&cell);
         let made = verify(&path, &self::asked(&cell), &expected).unwrap();
+        let loaded_with = record::LoadedWith {
+            settings: cell.settings,
+            input: cell.input.clone(),
+        };
+        assert_eq!(made.loaded_with, Some(loaded_with));
         assert_eq!(
             made,
             BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()
@@ -1852,6 +2014,7 @@ pub(in crate::paired) mod tests {
         // its log tells of no recovery, and only the count shows that there was no such open.
         let path = scratch.0.join("dropped");
         drop(fill(&path, &cell.settings, &cell.input).unwrap());
+        keep_loaded_with(&path, &cell.settings, &cell.input).unwrap();
         engine_log::reopened_clean(&path, 0).unwrap();
         assert!(engine_log::reopened_clean(&path, 1).is_err());
         // The next open has the log to replay.
@@ -1990,6 +2153,7 @@ pub(in crate::paired) mod tests {
         // A base dropped where `load` closes, so that the run's open has its log to replay.
         let path = scratch.0.join("store");
         drop(fill(&path, &cell.settings, &cell.input).unwrap());
+        keep_loaded_with(&path, &cell.settings, &cell.input).unwrap();
         let mut clock = || Duration::ZERO;
         let record = measure(&path, &cell, &expected, &mut clock).unwrap();
         let measured = |value| Figure::Measured { value };

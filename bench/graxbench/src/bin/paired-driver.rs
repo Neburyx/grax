@@ -406,6 +406,8 @@ mod tests {
         fs::remove_dir_all(&store)
             .or_else(|_| fs::remove_file(&store))
             .unwrap();
+        // The record of the load that made it goes with it.
+        fs::remove_file(format!("{store}.loaded")).unwrap();
         load().unwrap();
         child(&check, "ended", false);
         let whole = fs::read_to_string(published).unwrap();

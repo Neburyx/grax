@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::{
     disk,
-    drive::WritePath,
+    drive::{Input, WritePath},
     engine_log,
     engine_records::EngineRecords,
     identity::{is_sha256, Host},
@@ -22,7 +22,7 @@ use super::{
     memory::{self, Pressure, ENGINE_FIGURES},
     quiesce,
     second::Base,
-    settings::SettingRecord,
+    settings::{Requested, SettingRecord},
     Outcome,
 };
 
@@ -264,6 +264,23 @@ pub struct SkippedLookup {
     pub skipped: String,
 }
 
+/// What `load` built a base store with: the settings and the input it was given. The rows of a
+/// store say neither how it was written nor what the engine was set to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadedWith {
+    pub settings: Requested,
+    pub input: Input,
+}
+
+impl LoadedWith {
+    /// Whether these are the settings and the input a record's cell states.
+    fn is_as_asked_by(&self, cell: &Value) -> bool {
+        serde_json::to_value(self.settings).is_ok_and(|held| held == cell["settings"])
+            && serde_json::to_value(&self.input).is_ok_and(|held| held == cell["input"])
+    }
+}
+
 /// That a base store held what its input leaves, as `verify` read it. That opens the store and so
 /// changes its files, and reads it whole: it is done once, before the process of the run. It says
 /// nothing of what any cache holds.
@@ -278,6 +295,9 @@ pub struct BaseCheck {
     pub expected_sha256: String,
     /// What the store was read to hold.
     pub base: Base,
+    /// What `load` kept beside the store of how it built it, which is what the run asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_with: Option<LoadedWith>,
     /// When it was checked, and what that does not claim.
     pub when: String,
 }
@@ -589,6 +609,15 @@ impl Record {
                         && check.when == BASE_CHECKED
                 }),
                 "no check of this arm's base, for this run, at the point a base is checked",
+            ),
+            (
+                self.base_check.as_ref().is_some_and(|check| {
+                    check
+                        .loaded_with
+                        .as_ref()
+                        .is_some_and(|loaded| loaded.is_as_asked_by(&self.cell))
+                }),
+                "the base was not loaded with the cell's settings from its input",
             ),
             (
                 self.warm_up.is_some() == warm,
@@ -958,7 +987,7 @@ pub(in crate::paired) mod tests {
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 60] = [
+        let breaks: [Break; 63] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -1028,6 +1057,16 @@ pub(in crate::paired) mod tests {
             |r| r.base_check.as_mut().unwrap().when = "after eviction".into(),
             |r| r.base_check.as_mut().unwrap().repetition += 1,
             |r| r.base_check.as_mut().unwrap().session = "another".into(),
+            |r| r.base_check.as_mut().unwrap().loaded_with = None,
+            |r| {
+                let check = r.base_check.as_mut().unwrap();
+                let loaded = check.loaded_with.as_mut().unwrap();
+                loaded.settings.write_buffer_percent += 1;
+            },
+            |r| {
+                let check = r.base_check.as_mut().unwrap();
+                check.loaded_with.as_mut().unwrap().input.edges_per_commit += 1;
+            },
             |r| r.store_mark = None,
             |r| drop(r.phases[0].figures.remove(TENTHS[19])),
             |r| {

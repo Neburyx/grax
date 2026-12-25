@@ -438,7 +438,7 @@ fn connection_panic() {
     let ([address, _], stop, run, error) = serving(&fixture, &["--set", "logging.filter=warn"]);
     assert_eq!(health(address), "", "it did not panic");
     stop.request();
-    assert_eq!(run.join().unwrap().exit_class(), ExitClass::Clean);
+    assert_task_panicked(run.join().unwrap(), &error);
     let lines = error.lines().join("\n");
     assert!(!lines.contains(MARKER), "{lines}");
 }
@@ -472,9 +472,23 @@ fn grpc_call_panic() {
     let ([_, grpc], stop, run, error) = serving(&fixture, &["--set", "logging.filter=warn"]);
     assert!(h2::health(grpc).is_empty(), "it did not panic");
     stop.request();
-    assert_eq!(run.join().unwrap().exit_class(), ExitClass::Clean);
+    assert_task_panicked(run.join().unwrap(), &error);
     let lines = error.lines().join("\n");
     assert!(!lines.contains(MARKER), "{lines}");
+}
+
+/// A run that was stopped cleanly after a task of it had panicked.
+fn assert_task_panicked(run: HostRun, error: &Captured) {
+    let lines = error.lines();
+    assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{lines:?}");
+    assert_eq!(
+        lines[lines.len() - 3..],
+        [
+            "event=database_close status=released",
+            "event=failed exit=task_panicked detail=panic source=thread health=healthy",
+            "event=exit exit=task_panicked result=clean release=released",
+        ]
+    );
 }
 
 /// An error stream that refuses the address line holding this text.

@@ -4,7 +4,7 @@
 //! read as exact.
 
 use grax::StorageHealthState;
-use grax_storage::{IndexState, JobKind, JobStatus, MemoryClassName};
+use grax_storage::{IndexState, JobKind, JobStatus, MemoryClassName, PressureKind};
 
 /// The label value naming the engine. It is the one place the engine is named.
 pub(super) const ENGINE: &str = "rocksdb";
@@ -37,16 +37,19 @@ pub(super) enum Group {
     Recovery,
     /// What the service's own polls of the store found.
     Health,
+    /// What the server's log counts.
+    Log,
 }
 
 impl Group {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Engine,
         Self::Files,
         Self::Index,
         Self::Process,
         Self::Recovery,
         Self::Health,
+        Self::Log,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -57,6 +60,7 @@ impl Group {
             Self::Process => "process",
             Self::Recovery => "recovery",
             Self::Health => "health",
+            Self::Log => "log",
         }
     }
 }
@@ -118,6 +122,9 @@ pub(super) enum Signal {
     /// One while the store's health is this one.
     HealthState(StorageHealthState),
     BackgroundErrors,
+    /// One while this bound of the memory pressure classification is raised.
+    PressureRaised(PressureKind),
+    DroppedLogRecords,
 }
 
 impl Signal {
@@ -137,7 +144,8 @@ impl Signal {
             | Self::GovernorInUse
             | Self::GovernorPeak
             | Self::QueryReserved
-            | Self::QueryReservedPeak => false,
+            | Self::QueryReservedPeak
+            | Self::PressureRaised(_) => false,
             _ => true,
         }
     }
@@ -278,6 +286,15 @@ macro_rules! health {
         Series {
             labels: &[("state", $text)],
             signal: Signal::HealthState(StorageHealthState::$state),
+        }
+    };
+}
+
+macro_rules! pressure {
+    ($text:literal, $kind:ident) => {
+        Series {
+            labels: &[("bound", $text)],
+            signal: Signal::PressureRaised(PressureKind::$kind),
         }
     };
 }
@@ -740,4 +757,27 @@ pub(super) const METRICS: &[Metric] = &[
         "The engine's count of background errors since open, on the default keyspace only. It is \
          not a health state. It keeps its last value when the polls stop: see the group's age.",
     ),
+    engine(
+        "store_memory_pressure_raised",
+        Unit::Count,
+        Kind::Gauge,
+        &[
+            pressure!("governed", GovernedUsage),
+            pressure!("write_buffers", WriteBufferUsage),
+            pressure!("cache", CacheUsage),
+            pressure!("pinned", PinnedUsage),
+        ],
+        "1 while usage has reached the threshold of this bound of the memory pressure \
+         classification: the governor's ceiling, the write-buffer limit, or the cache capacity for \
+         the cache and for its pinned bytes. Sampled, so it can lag the health route.",
+    ),
+    Metric {
+        name: "store_log_records_dropped_total",
+        unit: Unit::Count,
+        kind: Kind::Counter,
+        help: "Records the server's log dropped, its queue being full or closed, since the log was \
+               installed. Only a server that installed the log reports it.",
+        group: Group::Log,
+        series: single!(DroppedLogRecords),
+    },
 ];

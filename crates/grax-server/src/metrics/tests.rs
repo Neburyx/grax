@@ -187,6 +187,8 @@ fn distinct(signal: Signal) -> u64 {
         Signal::RecoveryLogBytes => 507,
         Signal::HealthState(state) => 510 + state as u64,
         Signal::BackgroundErrors => 508,
+        Signal::PressureRaised(kind) => 520 + kind as u64,
+        Signal::DroppedLogRecords => 509,
     }
 }
 
@@ -362,6 +364,11 @@ fn every_series_shows_the_value_published_for_it() {
         "store_health_state{state=\"write_unavailable\"} 513",
         "store_health_state{state=\"failed\"} 514",
         "store_background_errors 508",
+        "store_memory_pressure_raised{bound=\"governed\"} 520",
+        "store_memory_pressure_raised{bound=\"write_buffers\"} 521",
+        "store_memory_pressure_raised{bound=\"cache\"} 522",
+        "store_memory_pressure_raised{bound=\"pinned\"} 523",
+        "store_log_records_dropped_total 509",
     ]
     .into_iter()
     .map(str::to_owned)

@@ -82,7 +82,7 @@ fn publish_accounting(
 ) -> BTreeMap<String, String> {
     let now = Instant::now();
     let signals = store.store_signals();
-    publish_engine(registry, now, &signals, &accounting, store.governor());
+    publish_engine(registry, now, &signals, &accounting, store);
     lines(&registry.render(now))
 }
 
@@ -371,7 +371,7 @@ fn a_read_in_which_every_fallible_figure_failed_keeps_the_old_age() {
         start + Duration::from_secs(9),
         &storage.store_signals(),
         &Ok(accounting),
-        storage.governor(),
+        storage,
     );
 
     let shown = lines(&registry.render(start + Duration::from_secs(10)));

@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::Request;
+use grax::log::{DroppedEvents, LogConfig, LogSink};
 use grax::{Database, StorageHealthState};
+use grax_core::MemoryGovernor;
 use grax_storage::{
     Availability, Database as StorageDatabase, FaultPlan, Figure, FigureAnswer, FigureProperty,
-    MeasurementAvailability, StorageError,
+    MeasurementAvailability, MemoryAccounting, StorageError,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use http_body_util::BodyExt;
@@ -18,7 +20,7 @@ use tower::ServiceExt;
 
 use super::catalogue::{Group, UNIMPLEMENTED};
 use super::registry::{Reading, Reason, Registry};
-use super::sampler::{publish_recovery, sample, snapshot_age};
+use super::sampler::{publish_engine, publish_recovery, sample, snapshot_age};
 use crate::readiness::{plant_poll_hook, ReadinessSnapshot};
 use crate::{router, ExecutionService, ServerConfig};
 
@@ -322,6 +324,84 @@ async fn when_the_polls_hang_a_scrape_answers_unknown_and_keeps_the_last_count()
     crate::shutdown(service).await.unwrap();
 }
 
+#[test]
+fn each_memory_pressure_bound_shows_as_raised_on_its_own() {
+    let owned = store("pressure-bounds", &FaultPlan::new());
+    let storage = owned.handle();
+    let bounds = ["governed", "write_buffers", "cache", "pinned"];
+    let series = |bound| format!("store_memory_pressure_raised{{bound=\"{bound}\"}}");
+    let shown = |accounting: Result<MemoryAccounting, StorageError>| {
+        let registry = Registry::new();
+        let signals = storage.store_signals();
+        publish_engine(&registry, Instant::now(), &signals, &accounting, storage);
+        rendered(&registry, Instant::now())
+    };
+    let raisers: [fn(&mut MemoryAccounting); 4] = [
+        |found| found.governor_in_use = found.governor_ceiling,
+        |found| {
+            let buffers = &mut found.engine.write_buffers;
+            buffers.usage = buffers.configured_limit + 1;
+        },
+        |found| {
+            let cache = &mut found.engine.shared_cache;
+            cache.usage = cache.configured_capacity + 1;
+        },
+        |found| {
+            let cache = &mut found.engine.shared_cache;
+            cache.pinned_usage = cache.configured_capacity;
+        },
+    ];
+    for (raised, raise) in bounds.iter().zip(raisers) {
+        let mut accounting = storage.memory_accounting().unwrap();
+        raise(&mut accounting);
+        let shown = shown(Ok(accounting));
+        for bound in bounds {
+            let wanted = if bound == *raised { "1" } else { "0" };
+            assert_eq!(shown[&series(bound)], wanted, "{raised}: {bound}");
+        }
+    }
+    let shown = shown(Err(StorageError::Io("injected".to_owned())));
+    let lost = unavailable("store_memory_pressure_raised", "bound=cache", "read_failed");
+    assert!(shown.contains_key(&lost));
+    assert!(!shown.contains_key(&series("cache")));
+}
+
+#[test]
+fn the_log_s_dropped_records_are_read_at_each_render() {
+    struct Held(mpsc::Receiver<()>);
+    impl std::io::Write for Held {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (release, held) = mpsc::channel();
+    let config = LogConfig {
+        channel_capacity: 1,
+        max_log_event_bytes: 64,
+    };
+    let governor = MemoryGovernor::new(64 * 1024 * 1024);
+    let sink = LogSink::with_writer(&governor, config, Held(held)).unwrap();
+    let registry = Registry::new();
+    let series = "store_log_records_dropped_total";
+    let gap = unavailable(series, "", "not_sampled");
+    assert!(rendered(&registry, Instant::now()).contains_key(&gap));
+
+    let _ = registry.log_dropped.set(sink.dropped_events());
+    assert_eq!(rendered(&registry, Instant::now())[series], "0");
+    let mut writer = sink.writer();
+    for _ in 0..10 {
+        std::io::Write::write_all(&mut writer, b"event").unwrap();
+    }
+    assert!(sink.dropped() >= 8);
+    let shown = rendered(&registry, Instant::now());
+    assert_eq!(shown[series], sink.dropped().to_string());
+    drop((release, writer));
+}
+
 /// One row for each signal wanted of the store: the series that carry it, each written whole, or
 /// the gap it is listed as, after `gap:`. A memory class has its bound, use and high water.
 const WANTED: &[(&str, &[&str])] = &[
@@ -432,6 +512,16 @@ const WANTED: &[(&str, &[&str])] = &[
     ),
     ("engine peaks", &["gap:exact_engine_memory_peak"]),
     (
+        "which memory pressure bound is raised",
+        &[
+            "store_memory_pressure_raised{bound=\"governed\"}",
+            "store_memory_pressure_raised{bound=\"write_buffers\"}",
+            "store_memory_pressure_raised{bound=\"cache\"}",
+            "store_memory_pressure_raised{bound=\"pinned\"}",
+        ],
+    ),
+    ("log records dropped", &["store_log_records_dropped_total"]),
+    (
         "class: shared cache",
         &[
             "store_memory_class_info{class=\"shared_cache\",kind=\"capacity\"}",
@@ -497,6 +587,7 @@ const WANTED: &[(&str, &[&str])] = &[
 #[tokio::test]
 async fn every_signal_wanted_of_the_store_has_a_value_or_is_a_listed_gap() {
     let (_database, service) = service("completeness").await;
+    service.sampler().watch_log(DroppedEvents::default());
     service.record_recovery(
         Duration::from_millis(3),
         MeasurementAvailability::Available(0),

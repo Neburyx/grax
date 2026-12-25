@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use grax::log::{BoundedLogController, BoundedLogJoinError, LogSink};
+use grax::log::{BoundedLogController, BoundedLogJoinError, DroppedEvents, LogSink};
 
 use crate::lifecycle::ShutdownActionError;
 
@@ -203,9 +203,11 @@ impl LogCloser {
     /// caller without limit, and `init_tracing_explicit_with_writer` does that itself when it
     /// refuses to install.
     pub fn attach(self, sink: LogSink, monitor: HostLogMonitor) -> Result<HostLog, LogAttachError> {
+        let dropped = sink.dropped_events();
         match self.closer.hand(sink) {
             Ok(closing) => Ok(HostLog {
                 closing,
+                dropped,
                 monitor,
                 outcome: None,
             }),
@@ -224,11 +226,16 @@ impl LogCloser {
 #[must_use = "dropping a host log closes it"]
 pub struct HostLog {
     closing: Closing<()>,
+    dropped: DroppedEvents,
     monitor: HostLogMonitor,
     outcome: Option<LogOutcome>,
 }
 
 impl HostLog {
+    pub(crate) fn dropped_events(&self) -> DroppedEvents {
+        self.dropped.clone()
+    }
+
     /// Stop the sink, write what it has queued, and wait at most `limit` for that.
     ///
     /// Events are dropped once the sink has stopped, and nothing logged after this call is

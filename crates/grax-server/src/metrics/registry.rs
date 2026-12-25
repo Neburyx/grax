@@ -1,8 +1,10 @@
 //! The last reading of every series, and its rendering as text.
 
 use std::fmt::Write as _;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+use grax::log::DroppedEvents;
 
 use super::catalogue::{Group, Kind, Metric, Signal, ENGINE, METRICS, UNIMPLEMENTED};
 use super::memory::HighWater;
@@ -61,6 +63,8 @@ pub(super) struct Registry {
     samples: Mutex<[Sample; Group::ALL.len()]>,
     /// Kept here to outlast each read.
     pub(super) high_water: HighWater,
+    /// Read at each render.
+    pub(super) log_dropped: OnceLock<DroppedEvents>,
 }
 
 fn series_of(group: Group) -> impl Iterator<Item = Signal> {
@@ -78,6 +82,7 @@ fn index(group: Group) -> usize {
         Group::Process => 3,
         Group::Recovery => 4,
         Group::Health => 5,
+        Group::Log => 6,
     }
 }
 
@@ -85,6 +90,7 @@ impl Registry {
     pub(super) fn new() -> Self {
         Self {
             high_water: HighWater::default(),
+            log_dropped: OnceLock::new(),
             samples: Mutex::new(Group::ALL.map(|group| {
                 Sample {
                     observed: None,
@@ -198,6 +204,11 @@ impl Registry {
             }
         }
 
+        if let Some(dropped) = self.log_dropped.get() {
+            ages[index(Group::Log)] = Some(Duration::ZERO);
+            readings[index(Group::Log)] = vec![Reading::Value(dropped.count())].into_iter();
+        }
+
         let mut out = String::new();
         let mut unavailable = Vec::new();
         let mut partial = Vec::new();
@@ -298,7 +309,12 @@ fn answered(group: Group, readiness: &ReadinessSnapshot) -> Option<(Instant, Vec
             });
             Some((last.observed_at, readings.collect()))
         }
-        Group::Engine | Group::Files | Group::Index | Group::Process | Group::Recovery => None,
+        Group::Engine
+        | Group::Files
+        | Group::Index
+        | Group::Process
+        | Group::Recovery
+        | Group::Log => None,
     }
 }
 

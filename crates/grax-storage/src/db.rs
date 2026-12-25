@@ -3481,10 +3481,12 @@ impl Database {
     /// longer raises a signal. A figure that could not be read is listed in `unverified`, never
     /// counted as clear. See [`crate::MemoryPressure`] for what the result does not show.
     pub fn memory_pressure(&self) -> Result<crate::MemoryPressure, StorageError> {
-        Ok(crate::pressure::classify(
-            &self.core.thresholds,
-            &self.memory_accounting()?,
-        ))
+        Ok(self.classify_pressure(&self.memory_accounting()?))
+    }
+
+    /// [`Database::memory_pressure`] of an accounting already read.
+    pub fn classify_pressure(&self, accounting: &crate::MemoryAccounting) -> crate::MemoryPressure {
+        crate::pressure::classify(&self.core.thresholds, accounting)
     }
 
     /// [`Database::memory_pressure`] with one engine property's answer replaced, as

@@ -3785,8 +3785,13 @@ mod phase5_tests {
     #[tokio::test]
     async fn the_listener_requires_an_ip_or_localhost_and_no_origin() {
         let db = TemporaryDatabase::create("request-checks");
-        let service =
-            ExecutionService::start(db.clone(), ServerConfig::default()).expect("service starts");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("service starts");
         let join = spawn_grpc_listener(service.clone(), GrpcConfig::default())
             .await
             .expect("gRPC binds");
@@ -3892,7 +3897,10 @@ mod phase5_tests {
 
         drop(registration);
         crate::shutdown(service).await.expect("shutdown runs");
-        join.join().await.expect("the listener ends");
+        join.join()
+            .await
+            .expect("the listener task ends")
+            .expect("the listener served");
     }
 
     /// The expected successful Run sequence for a trivial literal read (versioned header, clean

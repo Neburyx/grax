@@ -207,7 +207,14 @@ export const Card = memo(function Card(props: Props) {
       ),
     };
     if (!graph) return [rows, json];
-    const draw = () => <GraphView id={id} table={table} count={count ?? 0} />;
+    const head = (
+      <>
+        <DbStatement text={statement} limit={DRAWN} name={`Statement of result ${id}`} />
+        <EndMark mark={mark} />
+        <Summary entry={entry} />
+      </>
+    );
+    const draw = () => <GraphView id={id} table={table} count={count ?? 0} head={head} />;
     return [{ view: 'graph', draw }, rows, json];
   };
   const said = end?.said ?? [];

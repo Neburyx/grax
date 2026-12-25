@@ -19,6 +19,7 @@ import {
 } from '@grax/graph-view';
 import {
   type KeyboardEvent,
+  type ReactNode,
   type RefObject,
   useEffect,
   useLayoutEffect,
@@ -35,6 +36,7 @@ import { goneOf, type Hidden, hanging, hiddenCount, hide, NOTHING, only } from '
 import { GraphLegend, type LegendEntry } from './graph-legend.tsx';
 import { join, type Seat, type State } from './graph-live.ts';
 import { GraphMenu, type Item } from './graph-menu.tsx';
+import { Icon, type IconName } from './icon.tsx';
 import '../styles/graph.css';
 
 /** A caption on the canvas is no longer than this. */
@@ -57,21 +59,34 @@ const ZOOM = 1.5;
 const PAN = 0.2;
 
 /** The box of buttons on a drawing, each with its picture and the keys that do the same. */
-const CONTROLS: { name: string; keys: string[]; icon: string; act: (view: View) => void }[] = [
-  {
-    name: 'Zoom in',
-    keys: ['+', '='],
-    icon: 'M8 3.5v9M3.5 8h9',
-    act: (view) => view.zoom(1 / ZOOM),
-  },
-  { name: 'Zoom out', keys: ['-'], icon: 'M3.5 8h9', act: (view) => view.zoom(ZOOM) },
-  {
-    name: 'Fit to view',
-    keys: ['0'],
-    icon: 'M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3',
-    act: (view) => view.fit(),
-  },
+const CONTROLS: { name: string; keys: string[]; icon: IconName; act: (view: View) => void }[] = [
+  { name: 'Zoom in', keys: ['+', '='], icon: 'plus', act: (view) => view.zoom(1 / ZOOM) },
+  { name: 'Zoom out', keys: ['-'], icon: 'minus', act: (view) => view.zoom(ZOOM) },
+  { name: 'Fit to view', keys: ['0'], icon: 'fit', act: (view) => view.fit() },
 ];
+
+const WHOLE = 'The whole graph is in view';
+const FILL = 'Fill the window';
+const LEAVE = 'Leave the full window';
+
+/** Makes all of the page but `element` and what holds it inert, and returns what undoes that. */
+function alone(element: Element): () => void {
+  const made: Element[] = [];
+  for (
+    let each = element;
+    each !== document.body && each.parentElement;
+    each = each.parentElement
+  ) {
+    for (const other of each.parentElement.children) {
+      if (other === each || other.hasAttribute('inert')) continue;
+      other.setAttribute('inert', '');
+      made.push(other);
+    }
+  }
+  return () => {
+    for (const other of made) other.removeAttribute('inert');
+  };
+}
 
 /** What a key does on the focused drawing: the buttons' keys, and the arrows move it. */
 const KEYS = new Map<string, (view: View) => void>([
@@ -265,6 +280,8 @@ const hiddenOf = new WeakMap<Table, Hidden>();
 const rooms = new WeakMap<Table, { width: number; height: number }>();
 /** Of each drawing that is being prepared or arranged, what stops that. */
 const running = new Set<() => void>();
+/** Of each drawing that fills the window, what puts it back. */
+const filling = new Set<() => void>();
 
 /** Whether the first `count` rows of an ended result have anything to draw. */
 export function offersGraph(table: Table, count: number): boolean {
@@ -276,8 +293,12 @@ export function offersGraph(table: Table, count: number): boolean {
   return has;
 }
 
-/** Stops every preparation, and every layout: its drawing keeps where it had got to. */
+/**
+ * Stops every preparation, and every layout: its drawing keeps where it had got to. Nothing goes on
+ * filling the window.
+ */
 export function stopLayout(): void {
+  for (const leave of filling) leave();
   for (const stop of running) stop();
 }
 
@@ -324,7 +345,15 @@ interface RestProps {
   onDraw: () => void;
 }
 
-export function GraphView({ id, table, count }: { id: number; table: Table; count: number }) {
+interface Props {
+  id: number;
+  table: Table;
+  count: number;
+  /** The result's statement and end, for the line at the top of the full window. */
+  head?: ReactNode;
+}
+
+export function GraphView({ id, table, count, head }: Props) {
   const box = useRef<HTMLElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const seat = useRef<Seat>(undefined);
@@ -358,6 +387,34 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
     const to = open ? box.current?.querySelector<HTMLElement>('.graph-panel') : opener.current;
     to?.focus({ preventScroll: true });
   }, [open]);
+  const [full, setFull] = useState(false);
+  /** Whether "Fit to view" would leave the view as it is. */
+  const [fits, setFits] = useState(true);
+  const filler = useRef<HTMLButtonElement>(null);
+  const fill = () => {
+    if (full) return setFull(false);
+    // Its room in the feed is kept, so that nothing behind it moves.
+    const place = box.current?.parentElement;
+    if (place) place.style.minHeight = `${place.offsetHeight}px`;
+    setFull(true);
+  };
+  const fills = full && !broken;
+  useLayoutEffect(() => {
+    const section = box.current;
+    if (!fills || !section) return;
+    const restore = alone(section);
+    const back = () => setFull(false);
+    filling.add(back);
+    return () => {
+      filling.delete(back);
+      restore();
+      section.parentElement?.style.removeProperty('min-height');
+      const at = document.activeElement;
+      if (at === document.body || section.contains(at)) {
+        filler.current?.focus({ preventScroll: true });
+      }
+    };
+  }, [fills]);
   const [hidden, setHidden] = useState(() => hiddenOf.get(table) ?? NOTHING);
   /** What was last done to the drawing, read out. */
   const [told, setTold] = useState('');
@@ -398,7 +455,13 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
           off: hiddenNow === 0 ? 'Nothing is hidden' : undefined,
           act: () => change(NOTHING),
         },
-        { name: 'Fit to view', icon: 'fit', act: () => shown.current?.fit() },
+        {
+          name: 'Fit to view',
+          icon: 'fit',
+          off: fits ? WHOLE : undefined,
+          act: () => shown.current?.fit(),
+        },
+        { name: full ? LEAVE : FILL, icon: full ? 'unfill' : 'fill', act: fill },
       ];
     }
     const { id } = target;
@@ -481,6 +544,7 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
         }
         setName(undefined);
         setArranging(false);
+        setFits(true);
       };
       const cannot = (why: string) => {
         setBroken(why);
@@ -527,6 +591,7 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
           cameras.get(table),
           (next) => picker.current(next),
           (target, x, y) => asker.current(target, x, y),
+          setFits,
         );
         view.choose(chosenOf.get(table));
         view.hide(goneOf(drawn, hiddenOf.get(table) ?? NOTHING));
@@ -584,7 +649,8 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     const target = event.target as HTMLElement;
     // The view of a whole value closes itself.
-    if (event.key === 'Escape' && picked && !target.closest('.details')) {
+    if (event.key === 'Escape' && !target.closest('.details')) {
+      if (!picked) return full ? setFull(false) : undefined;
       pick(undefined);
       // What had the focus in the panel is gone with what it was of.
       if (target !== stage.current && target.closest('.graph-panel')) stage.current?.focus();
@@ -634,6 +700,22 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
       })),
       idOnly: counts.idOnly.nodes,
     };
+  const chip = hiddenNow > 0 && (
+    <div className="graph-hidden">
+      {hiddenNow.toLocaleString('en-US')} hidden ·
+      <button
+        type="button"
+        className="graph-show"
+        aria-label={`Show all: result ${id}`}
+        onClick={() => {
+          change(NOTHING);
+          stage.current?.focus({ preventScroll: true });
+        }}
+      >
+        Show all
+      </button>
+    </div>
+  );
   const says = !name
     ? 'Preparing the drawing.'
     : arranging
@@ -642,7 +724,22 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
   const resting = state === 'waiting' ? WAITING : state === 'stopped' ? STOPPED : LOST;
   const said = broken ?? (state === 'live' ? says || '' : state === 'off' ? '' : resting);
   return (
-    <section ref={box} tabIndex={-1} className="graph" aria-label={`Graph of result ${id}`}>
+    <section
+      ref={box}
+      tabIndex={-1}
+      className={fills ? 'graph graph-full' : 'graph'}
+      role={fills ? 'dialog' : undefined}
+      aria-label={`Graph of result ${id}`}
+      onKeyDown={press}
+    >
+      {fills && (
+        // The card's own rules for a statement hold here too.
+        <div className="head graph-top">
+          {head}
+          {note && <span>{note}</span>}
+          {chip}
+        </div>
+      )}
       {/* There before what it says, so that a change is read out; politely. */}
       <p
         role="status"
@@ -670,8 +767,7 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
       {!broken && (
         <>
           {drawn?.pathsOnly && <p className="graph-hint">{PATHS_ONLY}</p>}
-          {/* biome-ignore lint/a11y/noStaticElementInteractions: the keys of what it holds. */}
-          <div className="graph-body" onKeyDown={press}>
+          <div className="graph-body">
             <div className="graph-frame">
               <div
                 ref={stage}
@@ -687,7 +783,13 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
               {allHidden && state === 'live' && (
                 <div className="graph-rest">
                   <p>Everything is hidden.</p>
-                  <button type="button" onClick={() => change(NOTHING)}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      change(NOTHING);
+                      stage.current?.focus({ preventScroll: true });
+                    }}
+                  >
                     Show all
                   </button>
                 </div>
@@ -695,48 +797,43 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
               {state !== 'live' && state !== 'off' && (
                 <Rest id={id} state={state} box={box} onDraw={() => seat.current?.press()} />
               )}
-              {(note || byId || hiddenNow > 0) && (
+              {((!full && (note || hiddenNow > 0)) || byId) && (
                 <div className="graph-foot">
-                  {(note || byId) && (
+                  {((!full && note) || byId) && (
                     <div className="graph-note">
-                      {note && <p>{note}</p>}
+                      {!full && note && <p>{note}</p>}
                       {byId && <p>{byId}</p>}
                     </div>
                   )}
-                  {hiddenNow > 0 && (
-                    <div className="graph-hidden">
-                      {hiddenNow.toLocaleString('en-US')} hidden ·
-                      <button
-                        type="button"
-                        className="graph-show"
-                        aria-label={`Show all: result ${id}`}
-                        onClick={() => {
-                          change(NOTHING);
-                          stage.current?.focus({ preventScroll: true });
-                        }}
-                      >
-                        Show all
-                      </button>
-                    </div>
-                  )}
+                  {!full && chip}
                 </div>
               )}
               {/* There while the drawing is not, so that nothing comes and goes. */}
               <div className="graph-zoom">
-                {CONTROLS.map(({ name: does, keys, icon, act }) => (
-                  <button
-                    key={does}
-                    type="button"
-                    aria-label={`${does}: result ${id}`}
-                    title={`${does} (${keys[0]} on the drawing)`}
-                    aria-disabled={!name}
-                    onClick={() => shown.current && act(shown.current)}
-                  >
-                    <svg viewBox="0 0 16 16" aria-hidden="true">
-                      <path d={icon} />
-                    </svg>
-                  </button>
-                ))}
+                {CONTROLS.map(({ name: does, keys, icon, act }) => {
+                  const whole = icon === 'fit' && !!name && fits;
+                  return (
+                    <button
+                      key={does}
+                      type="button"
+                      aria-label={`${does}: result ${id}`}
+                      title={whole ? WHOLE : `${does} (${keys[0]} on the drawing)`}
+                      aria-disabled={!name || whole}
+                      onClick={() => shown.current && act(shown.current)}
+                    >
+                      <Icon name={icon} />
+                    </button>
+                  );
+                })}
+                <button
+                  ref={filler}
+                  type="button"
+                  aria-label={`${full ? LEAVE : FILL}: result ${id}`}
+                  title={full ? `${LEAVE} (Escape)` : FILL}
+                  onClick={fill}
+                >
+                  <Icon name={full ? 'unfill' : 'fill'} />
+                </button>
               </div>
               {!open && (
                 <button

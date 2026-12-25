@@ -183,6 +183,13 @@
   color: var(--text);
 }
 
+.graph-zoom button[aria-disabled="true"] {
+  background: transparent;
+  color: var(--text-2);
+  opacity: 0.4;
+  cursor: default;
+}
+
 .graph-zoom svg {
   width: 16px;
   height: 16px;
@@ -448,4 +455,78 @@
   color: var(--accent-text);
   font: inherit;
   font-weight: 600;
+}
+
+/* Over all of the page but the menu, with its room in the feed kept by script. */
+.graph-full {
+  position: fixed;
+  z-index: 50;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.graph-top {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.card .graph-top pre {
+  margin: 0;
+}
+
+.graph-top .graph-hidden {
+  padding: 2px 9px;
+}
+
+.graph-full .graph-body {
+  flex: 1 0 200px;
+  min-height: 0;
+}
+
+.graph-full .graph-frame {
+  display: flex;
+  flex-direction: column;
+}
+
+.graph-full .graph-stage {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 220px;
+}
+
+.graph-full .graph-panel {
+  height: auto;
+  min-height: 0;
+}
+
+@media (max-width: 640px) {
+  .graph-full .graph-panel {
+    max-height: 35vh;
+  }
+}
+
+/* The chips and the note stand under the drawing: the zoom box stays on it, clear of them. */
+@container (max-width: 420px) {
+  .graph-full .graph-body {
+    flex-basis: auto;
+  }
+
+  .graph-full .graph-zoom {
+    position: absolute;
+    top: 44px;
+    bottom: auto;
+  }
 }

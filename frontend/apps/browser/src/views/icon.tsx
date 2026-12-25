@@ -74,7 +74,16 @@ const ICONS = {
   center: <path d="M8 2v3M8 11v3M2 8h3M11 8h3M8 6.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z" />,
   copy: <path d="M5.5 5.5h8v8h-8zM10.5 3v-.5h-8v8H3" />,
   minus: <path d="M3.5 8h9" />,
-  fit: <path d="M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3" />,
+  // A frame with all that is in it: not corners, which mean the full window.
+  fit: (
+    <>
+      <rect x="2" y="2" width="12" height="12" rx="2" />
+      <circle cx="8" cy="8" r="2" />
+      <path d="M8 2v2.5M8 14v-2.5M2 8h2.5M14 8h-2.5" />
+    </>
+  ),
+  fill: <path d="M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3" />,
+  unfill: <path d="M5.5 2.5v3h-3M13.5 5.5h-3v-3M10.5 13.5v-3h3M2.5 10.5h3v3" />,
   params: (
     <path d="M10.5 4.8C9.8 3.8 8.8 3.5 8 3.5c-1.5 0-2.5.8-2.5 2 0 2.8 5 1.7 5 4.5 0 1.3-1.1 2-2.5 2-1.2 0-2.2-.5-2.8-1.5M8 2v12" />
   ),

@@ -354,6 +354,8 @@ function scroller(element: Element): Element | null {
   for (let each = element.parentElement; each; each = each.parentElement) {
     const scrolls = /auto|scroll/.test(getComputedStyle(each).overflowY);
     if (scrolls && each.scrollHeight > each.clientHeight) return each;
+    // What fills the window leaves the page behind it where it is.
+    if (getComputedStyle(each).position === 'fixed') return null;
   }
   return document.scrollingElement;
 }
@@ -409,6 +411,8 @@ export function draw(
   camera?: CameraState,
   picked?: (next: Picked | undefined) => void,
   asked?: Asked,
+  /** Told whenever it changes whether "fit" would leave the view as it is. */
+  fitting?: (fits: boolean) => void,
 ): View {
   let now = paint();
   const stress: Stress = {};
@@ -477,9 +481,42 @@ export function draw(
   const sheet = container.appendChild(document.createElement('canvas'));
   sheet.className = 'graph-marks';
   const held = measured(sheet.getContext('2d') as CanvasRenderingContext2D, drawn);
-  renderer.on('afterRender', () =>
-    write(sheet, renderer as unknown as Sigma, drawn, now, stress, held),
-  );
+  /** Where "fit" takes the camera: whole, the drawing is fitted as it was first. */
+  const fitted = (): CameraState => {
+    const whole = { x: 0.5, y: 0.5, ratio: 1, angle: 0 };
+    const shown = drawing.filterNodes(
+      (id) => renderer.getNodeDisplayData(id)?.visibility !== 'hidden',
+    );
+    if (shown.length === 0 || shown.length === drawing.order) return whole;
+    const places = shown.map((id) =>
+      renderer.framedGraphToViewport(renderer.getNodeDisplayData(id) as Position),
+    );
+    const xs = places.map((at) => at.x);
+    const ys = places.map((at) => at.y);
+    const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
+    const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
+    const { width, height } = renderer.getDimensions();
+    const { x, y } = renderer.viewportToFramedGraph({ x: (x0 + x1) / 2, y: (y0 + y1) / 2 });
+    // With room around for names and boxes, and not so close that a node fills the box.
+    const grow = Math.max((x1 - x0) / (width - 160), (y1 - y0) / (height - 150));
+    const ratio = Math.max(0.6, renderer.getCamera().getState().ratio * grow);
+    return { x, y, ratio, angle: 0 };
+  };
+  let fits = true;
+  const told = () => {
+    const at = renderer.getCamera().getState();
+    const to = fitted();
+    const now = (['x', 'y', 'ratio', 'angle'] as const).every(
+      (key) => Math.abs(at[key] - to[key]) < 1e-4,
+    );
+    if (now === fits) return;
+    fits = now;
+    fitting?.(now);
+  };
+  renderer.on('afterRender', () => {
+    write(sheet, renderer as unknown as Sigma, drawn, now, stress, held);
+    told();
+  });
   renderer.refresh();
 
   /** Painted again for what stands out now. */
@@ -759,28 +796,7 @@ export function draw(
       paintOn(drawing, inks, drawn, now, stress);
     },
     zoom: (by) => cameraNow().setState({ ratio: cameraNow().getState().ratio * by }),
-    fit: () => {
-      const shown = drawing.filterNodes(
-        (id) => renderer.getNodeDisplayData(id)?.visibility !== 'hidden',
-      );
-      // Whole, the drawing is fitted as it was first.
-      if (shown.length === 0 || shown.length === drawing.order) {
-        return cameraNow().setState({ x: 0.5, y: 0.5, ratio: 1, angle: 0 });
-      }
-      const places = shown.map((id) =>
-        renderer.framedGraphToViewport(renderer.getNodeDisplayData(id) as Position),
-      );
-      const xs = places.map((at) => at.x);
-      const ys = places.map((at) => at.y);
-      const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
-      const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
-      const { width, height } = renderer.getDimensions();
-      const middle = renderer.viewportToFramedGraph({ x: (x0 + x1) / 2, y: (y0 + y1) / 2 });
-      // With room around for names and boxes, and not so close that a node fills the box.
-      const grow = Math.max((x1 - x0) / (width - 160), (y1 - y0) / (height - 150));
-      const ratio = Math.max(0.6, cameraNow().getState().ratio * grow);
-      cameraNow().setState({ x: middle.x, y: middle.y, ratio });
-    },
+    fit: () => cameraNow().setState(fitted()),
     hide: (gone) => {
       drawing.updateEachNodeAttributes((id, attributes) =>
         Object.assign(attributes, { visibility: gone.nodes.has(id) ? 'hidden' : 'visible' }),

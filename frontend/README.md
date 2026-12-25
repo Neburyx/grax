@@ -47,12 +47,17 @@ three drawings are kept at once; one scrolled away is drawn again as it was left
 
 A wheel zooms the drawing about the pointer, and a scroll of the page that began outside it goes on
 over it. A drag moves it, with one finger too; two fingers scroll the page. The box at the lower
-right zooms in, zooms out and fits. On the focused drawing `+`, `-` and `0` do the same, the arrows
-move it, `Enter` and `Shift+Enter` step through the nodes, and `Escape` gives up the choice.
+right zooms in, zooms out, fits, and fills the window. **Fit to view** is off while the whole graph is
+in view. On the focused drawing `+`, `-` and `0` do the first three, the arrows move it, `Enter` and
+`Shift+Enter` step through the nodes, and `Escape` gives up the choice.
+
+**Fill the window** gives the drawing, with its panel, the whole window of the page (not the whole
+screen), under one line with the statement and how it ended. The rest of the page takes no focus
+until **Leave the full window** or `Escape` brings the drawing back; a new run does so too.
 
 A right click, a long press, the Menu key or `Shift+F10` opens a menu for a node, a relationship or
 the drawing: hide it, hide the neighbours that hang on it alone, show only it and its neighbours,
-centre it, copy its id or its properties as JSON, show all again, or fit. `Delete` hides the chosen
+centre it, copy its id or its properties as JSON, show all again, fit, or fill the window. `Delete` hides the chosen
 one. Hiding changes the drawing alone, never the database, the table, the JSON view or a download;
 what is hidden is counted beside the drawing, with **Show all**, and lasts as long as the result's card.
 

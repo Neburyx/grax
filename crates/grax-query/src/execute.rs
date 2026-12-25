@@ -4564,7 +4564,8 @@ fn is_projection_tail(plan: &PhysicalPlan) -> bool {
 }
 
 /// `actual = eval(value)` under predicate equality — the residual test for an inline pattern
-/// property. A non-scalar value (an entity/container) is a definite mismatch.
+/// property. A scalar or list value is compared as in `WHERE`; only an entity, path or map is a
+/// definite mismatch.
 fn prop_matches<R: QueryReadProduct>(
     actual: &Value,
     value: &Expr,

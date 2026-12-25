@@ -153,6 +153,18 @@ fn a_path_longer_than_the_limit_is_an_error() {
 }
 
 #[test]
+fn a_used_relationship_at_the_limit_is_not_an_error() {
+    with_db(|db| {
+        chain(db, 63);
+        run(
+            db,
+            "MATCH (a:P {k: 63}), (b:P {k: 0}) CREATE (a)-[:NEXT]->(b)",
+        );
+        assert_eq!(count(db, "MATCH (a:P {k: 0})-[:NEXT*]->(b) RETURN b"), 64);
+    });
+}
+
+#[test]
 fn an_inline_map_may_read_another_variable_of_the_pattern() {
     with_db(|db| {
         run(

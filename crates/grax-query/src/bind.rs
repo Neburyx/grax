@@ -1004,8 +1004,15 @@ impl<'c, C: Catalog> Binder<'c, C> {
                     continue;
                 }
                 let owner = *slot.get_or_insert_with(|| self.fresh_slot());
-                let name = match working.by_name.iter().find(|(_, &(s, _))| s == owner) {
-                    Some((name, _)) => name.clone(),
+                let named = working
+                    .by_name
+                    .iter()
+                    .filter(|(_, &(s, _))| s == owner)
+                    .map(|(name, _)| name)
+                    .min()
+                    .cloned();
+                let name = match named {
+                    Some(name) => name,
                     None => {
                         let name = format!(" {}", owner.0);
                         working.by_name.insert(name.clone(), (owner, kind));

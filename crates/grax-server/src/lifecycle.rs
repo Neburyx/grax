@@ -1459,6 +1459,19 @@ impl ShutdownCoordinator {
         panic!("injected coordinator panic at {point:?}");
     }
 
+    /// Let `step` do its work and then report that it failed. Only before shutdown has begun.
+    #[cfg(test)]
+    pub(crate) fn fail_step_for_test(&self, step: ShutdownStep) {
+        let mut run = lock_run(&self.inner);
+        let actions = run.actions.as_mut().expect("shutdown has not begun");
+        let slot = actions.slot(step);
+        let mut real = slot.take().expect("every step has its action");
+        *slot = Some(Box::new(move || {
+            real()?;
+            Err(ShutdownActionError::new("injected"))
+        }));
+    }
+
     /// Replace exactly one action slot of an already-built, otherwise-real coordinator (Phase 5
     /// Slice 20.2-S3x) — a test-only seam letting a fixture substitute ONE production D7 closure
     /// (e.g. the permanent 20.2 `JoinLog` no-op, or the resource-free `CancelWork` no-op) while every

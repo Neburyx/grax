@@ -47,7 +47,7 @@ describe('flat error', () => {
       refuses(decodeErrorResponse, flat({ message }), 'non-canonical-message');
     }
     refuses(decodeErrorResponse, flat({ message: 'null' }), 'invalid-member');
-    expect(ERROR_CODES).toHaveLength(41);
+    expect(ERROR_CODES).toHaveLength(42);
   });
 
   it('has none of the members of a terminal error', () => {

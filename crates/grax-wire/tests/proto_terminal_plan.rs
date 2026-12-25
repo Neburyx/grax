@@ -219,7 +219,7 @@ fn terminal_rejects_missing_members_and_unknown_enums() {
         assert_eq!(reason(raw, None), Err(WireError::UnknownEnum), "{raw}");
     }
 
-    for raw in [ErrorCode::Unspecified as i32, 42, -1] {
+    for raw in [ErrorCode::Unspecified as i32, 43, -1] {
         let mut terminal = clean_proto();
         terminal.body = Some(terminal_envelope::Body::Error(proto::TerminalError {
             code: raw,

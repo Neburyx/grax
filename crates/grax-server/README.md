@@ -47,9 +47,9 @@ blocked in an uninterruptible disk call ends only when that call returns, even w
 `storage.backup_root`, the directory that backups go under, is also set in the configuration file only,
 with no default. It must be an existing directory that is not a symlink, outside the database
 directory; a relative path is resolved like `database.path`. Otherwise the server refuses to start,
-naming the key and not the path. The server takes no backups yet. A program that starts its own
-service reads the setting from `ValidatedBootstrapPlan::backup_root` and gives it to a hosted service
-with `ExecutionService::adopt_backup_root`.
+naming the key and not the path. Code that starts its own service reads the setting from
+`ValidatedBootstrapPlan::backup_root` and gives it to a hosted service with
+`ExecutionService::adopt_backup_root`. Backups are taken under it as described in "Hosted shutdown".
 
 ```toml
 config_version = 1
@@ -471,9 +471,26 @@ lane new reads are refused and writes wait, and readiness still answers ready. A
 and waits for it, without limit, before anything is closed; a step of the run already in the engine
 finishes first. A service started with `ExecutionService::start` refuses it.
 
-If a shutdown found a compaction running, `ShutdownReport::operation_at_shutdown` gives how long it
-waited from the cancellation and how the run ended, or that it had not ended. The wait includes
-storage's reading of figures; the time of the step that could not be interrupted is not measured.
+`service.backup("label").await` backs the database up into a new directory of that name under the
+backup root, while the service goes on serving it. The label is 1 to 64 of the ASCII letters and
+digits, `.`, `_` and `-`, with no leading dot and no `..`. Anything already there, a link included,
+is refused and left as it was, and so is a request with no backup root. One operation runs at a
+time, so a backup and a compaction refuse each other. The backup refuses no write; writes wait while
+it holds the write lane, and one that waits long can reach its deadline or find the queue full. On
+the database's own device that is for the engine's checkpoint; on another, or where the filesystem
+cannot link, for as long as every file takes to copy. Index building pauses for the whole backup. By
+default storage limits a backup to one hour, checked between its steps, so a step under way can take
+it past that. A shutdown cancels a backup and waits for it, without limit: the engine's checkpoint
+is not interrupted, and a backup that is already being published completes. A cancelled backup
+leaves no destination. A failed one can keep a directory beside it or at the destination; the
+error's source says what is known, and what is kept is removed by hand. A panic inside storage can
+leave a `.grax-copy-dir-*` directory beside the destination or, after the rename, a complete
+destination, and neither the caller nor the log is told of it.
+
+If a shutdown found a compaction or a backup running, `ShutdownReport::operation_at_shutdown` gives
+how long it waited from the cancellation and how the operation ended, or that it had not ended. The
+wait includes a compaction's reading of figures; the time of the step that could not be interrupted
+is not measured.
 
 `clean()` is true only if the report is `Stopped` and every listener given to the call stopped.
 What a run that could not finish leaves:

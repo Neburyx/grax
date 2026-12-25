@@ -82,6 +82,7 @@ pub(crate) enum WorkKind {
     PlainWrite,
     DispatchWrite,
     Compaction,
+    Backup,
 }
 
 impl WorkKind {
@@ -92,7 +93,7 @@ impl WorkKind {
                 WorkClass::Reader
             }
             WorkKind::PlainWrite | WorkKind::DispatchWrite => WorkClass::Writer,
-            WorkKind::Compaction => WorkClass::Operator,
+            WorkKind::Compaction | WorkKind::Backup => WorkClass::Operator,
         }
     }
 }
@@ -994,15 +995,16 @@ pub struct ShutdownReport {
 }
 
 impl ShutdownReport {
-    /// The operation, such as [`ExecutionService::compact`](crate::ExecutionService::compact),
+    /// The operation, [`ExecutionService::compact`](crate::ExecutionService::compact) or
+    /// [`ExecutionService::backup`](crate::ExecutionService::backup),
     /// that was running when shutdown came to cancel it, as of when the report was made: how long
     /// shutdown waited for it, and how it ended. `None` if none was running then: one that ended
     /// after admission closed but before the cancellation is not reported. `None` also if shutdown
     /// never got to cancel, in which case [`ShutdownReport::durable_work_settled`] is
     /// `Some(false)` and the operation may still be running.
     ///
-    /// The wait includes storage's reading of figures, and the time of the step which could not be
-    /// interrupted is not measured.
+    /// The wait includes a compaction's reading of figures, and the time of the step which could
+    /// not be interrupted is not measured.
     pub fn operation_at_shutdown(&self) -> Option<OperationAtShutdown> {
         self.operation_at_shutdown.as_deref().copied()
     }
@@ -1455,6 +1457,19 @@ impl ShutdownCoordinator {
             gate.enter();
         }
         panic!("injected coordinator panic at {point:?}");
+    }
+
+    /// Let `step` do its work and then report that it failed. Only before shutdown has begun.
+    #[cfg(test)]
+    pub(crate) fn fail_step_for_test(&self, step: ShutdownStep) {
+        let mut run = lock_run(&self.inner);
+        let actions = run.actions.as_mut().expect("shutdown has not begun");
+        let slot = actions.slot(step);
+        let mut real = slot.take().expect("every step has its action");
+        *slot = Some(Box::new(move || {
+            real()?;
+            Err(ShutdownActionError::new("injected"))
+        }));
     }
 
     /// Replace exactly one action slot of an already-built, otherwise-real coordinator (Phase 5

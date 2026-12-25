@@ -715,4 +715,9 @@ pub struct WireHealthResponse {
     pub config_fingerprint: u64,
     #[serde(default)]
     pub capabilities: WireCapabilityAdvertisement,
+    /// The engine of the server's build.
+    pub storage_engine: String,
+    /// The storage schema version of the server's build.
+    pub schema_version: u32,
+    pub build_version: String,
 }

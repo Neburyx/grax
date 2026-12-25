@@ -117,6 +117,9 @@ fn health(state: WireServiceState) -> WireHealthResponse {
         scheduler_id: 7,
         config_fingerprint: u64::MAX,
         capabilities: baseline(),
+        storage_engine: "e".to_owned(),
+        schema_version: 1,
+        build_version: "v".to_owned(),
     }
 }
 
@@ -358,6 +361,45 @@ fn health_shape_round_trips_and_is_stamped() {
     assert_eq!(
         response.capabilities.as_ref().map(|c| c.format_version),
         Some(WIRE_VERSION.0)
+    );
+}
+
+/// Protobuf cannot tell an absent member from an empty string or a zero, so both are refused.
+#[test]
+fn health_identity_members_are_bounded() {
+    let valid = proto::wire_health_to_proto(&health(WireServiceState::Running));
+    let decode = |change: &dyn Fn(&mut proto::HealthResponse)| {
+        let mut message = valid.clone();
+        change(&mut message);
+        proto::proto_health_to_wire(&through_bytes(&message))
+    };
+
+    let longest = "a".repeat(64);
+    let decoded = decode(&|m| {
+        m.storage_engine = longest.clone();
+        m.schema_version = u32::MAX;
+        m.build_version = longest.clone();
+    })
+    .expect("the bounds themselves are values");
+    assert_eq!(decoded.storage_engine, longest);
+    assert_eq!(decoded.schema_version, u32::MAX);
+    assert_eq!(decoded.build_version, longest);
+
+    for bad in [String::new(), "a".repeat(65)] {
+        assert_eq!(
+            decode(&|m| m.storage_engine = bad.clone()),
+            Err(WireError::InvalidMetadata),
+            "storage_engine: {bad:?}"
+        );
+        assert_eq!(
+            decode(&|m| m.build_version = bad.clone()),
+            Err(WireError::InvalidMetadata),
+            "build_version: {bad:?}"
+        );
+    }
+    assert_eq!(
+        decode(&|m| m.schema_version = 0),
+        Err(WireError::InvalidMetadata)
     );
 }
 

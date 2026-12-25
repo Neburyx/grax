@@ -33,6 +33,9 @@ const health = (capabilities: Capability[]): Health => ({
   schedulerId: 7n,
   configFingerprint: 3735928559n,
   capabilities,
+  storageEngine: 'rocksdb',
+  schemaVersion: 5n,
+  buildVersion: '0.1.0',
 });
 const atTheEntryLimit = Array.from({ length: 64 }, (_, at) => `cap.fixture.${at}`)
   .sort()

@@ -396,7 +396,7 @@ fn all_wire_codes() -> Vec<WireErrorCode> {
         .collect();
     let distinct: std::collections::BTreeSet<String> =
         codes.iter().map(|code| format!("{code:?}")).collect();
-    assert_eq!((codes.len(), distinct.len()), (39, 39), "{codes:?}");
+    assert_eq!((codes.len(), distinct.len()), (41, 41), "{codes:?}");
     codes
 }
 

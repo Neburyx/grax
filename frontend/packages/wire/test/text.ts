@@ -46,6 +46,9 @@ export const HEALTH: Change = {
   reserved_bytes: '0',
   scheduler_id: '0',
   config_fingerprint: '0',
+  storage_engine: '"e"',
+  schema_version: '1',
+  build_version: '"v"',
 };
 export const JOB: Change = {
   job_id: '0',

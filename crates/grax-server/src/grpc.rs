@@ -167,6 +167,9 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
         // Transient unavailability (distinct from client-retryable `Busy`).
         ErrorCode::DatabaseBusy => Code::Unavailable,
         ErrorCode::IoError => Code::Unavailable,
+        ErrorCode::StorageUnavailable => Code::Unavailable,
+        // Refused for who asked or how the request was addressed.
+        ErrorCode::NotPermitted => Code::PermissionDenied,
         // Not found.
         ErrorCode::NodeNotFound => Code::NotFound,
         ErrorCode::EdgeNotFound => Code::NotFound,
@@ -1555,6 +1558,7 @@ impl GrpcAdapter {
         }
         let svc = &self.service;
         let capabilities = svc.capability_snapshot_state().advertisement()?.clone();
+        let identity = grax::build_identity();
         let wire = WireHealthResponse {
             format_version: WIRE_VERSION,
             // Delegates to the one shared, wildcard-free projection (`admin::health_service_state_to_wire`,
@@ -1569,6 +1573,9 @@ impl GrpcAdapter {
             scheduler_id: svc.scheduler_id(),
             config_fingerprint: svc.config_fingerprint(),
             capabilities,
+            storage_engine: identity.storage_engine.persisted_name().to_owned(),
+            schema_version: identity.schema_version,
+            build_version: identity.build_version.to_owned(),
         };
         let response = proto::wire_health_to_proto(&wire);
         if proto::message_encoded_len(&response) > MAX_HEALTH_RESPONSE_ENCODED_BYTES {
@@ -4525,6 +4532,7 @@ mod phase5_tests {
         let app = HttpAdapter::new(service, 1_000_000, crate::http::DEFAULT_MAX_REQUEST_BYTES)
             .into_router();
         let request = http::Request::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri("/health")
             .body(axum::body::Body::empty())

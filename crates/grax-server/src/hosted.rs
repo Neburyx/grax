@@ -790,18 +790,23 @@ mod tests {
         ShutdownStatus, ShutdownStep, StepOutcome, TestEvent, TestGate, WorkClass, WorkKind,
     };
     use crate::panic_hook::tests::{in_child, MARKER};
+    use crate::read_executor::phase5_tests::quiesced_scheduler_config;
     use crate::read_executor::TestHook;
-    use crate::writer::WriterHook;
-    use crate::{CompactionError, ExecutionService, QueryMode, ServerConfig};
+    use crate::readiness::{plant_poll_hook, Reason};
+    use crate::writer::{Latch, WriterHook};
+    use crate::{BackupError, CompactionError, ExecutionService, QueryMode, ServerConfig};
     use crate::{HostLog, HostLogWriter, LogCloser};
     use crate::{LogOutcome, LogOutcomes};
     use crate::{OperationAtShutdown, OperationKind, OperationOutcome};
     use crate::{ServerWriteError, WriteStatus};
     use grax::log::{BoundedLogController, LogConfig, LogSink};
-    use grax::{Database, MaintenanceEnd, MaintenanceError, MaintenanceReport};
+    use grax::StorageHealthState;
+    use grax::{Database, MaintenanceCause, MaintenanceEnd, MaintenanceError};
+    use grax::{MaintenanceLimits, MaintenanceReport};
     use grax_core::{ActiveServiceClaim, CancellationToken, MemoryGovernor, MemoryOwner};
     use grax_storage::{path_is_claimed_for_test, CloseFaultPoint, IndexScheduler, StorageError};
     use grax_storage::{MaintenancePause, MaintenancePoint};
+    use grax_storage::{StoreReadCheck, StoreWriteCheck};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::collections::HashMap;
     use std::fmt::Debug;
@@ -1285,12 +1290,24 @@ mod tests {
             plan: grax_storage::FaultPlan,
             options: HostedOptions,
         ) -> Run {
+            let scheduler = grax::SchedulerConfig::default();
+            Run::start_scheduled(tag, writer_hook, plan, options, scheduler)
+        }
+
+        fn start_scheduled(
+            tag: &str,
+            writer_hook: WriterHook,
+            plan: grax_storage::FaultPlan,
+            options: HostedOptions,
+            scheduler: grax::SchedulerConfig,
+        ) -> Run {
             let cleanup = temporary(tag);
             let path = cleanup.path().expect("reserved path");
             let storage =
                 grax_storage::Database::create_with_fault_plan_for_test(&path, plan.clone())
                     .expect("create gated storage");
-            let db = Database::from_storage_for_test(storage).expect("wrap gated database");
+            let db = Database::from_storage_with_scheduler_config_for_test(storage, scheduler)
+                .expect("wrap gated database");
             let claim = db.storage().serving_claim().clone();
             let log_closed = Arc::new(AtomicBool::new(false));
             let controller = BoundedLogController::with_writer(
@@ -2258,6 +2275,193 @@ mod tests {
         }
     }
 
+    /// The generation and the reasons of the answer now.
+    fn answer(service: &ExecutionService) -> (u64, Vec<Reason>) {
+        let snapshot = service.readiness();
+        (snapshot.generation, snapshot.evaluation.assessment.reasons)
+    }
+
+    /// The answer once the first poll is part of it, which is ready.
+    fn ready(service: &ExecutionService) -> u64 {
+        runtime().block_on(service.first_observation());
+        let (generation, reasons) = answer(service);
+        assert_eq!(reasons, []);
+        generation
+    }
+
+    #[test]
+    fn readiness_says_maintenance_while_an_engine_step_is_held() {
+        bounded(|| {
+            let run = Run::new("ready-maintenance");
+            let before = ready(&run.service);
+            let (pause, running) = held_compaction(&run);
+
+            let (during, reasons) = answer(&run.service);
+            assert_eq!(reasons, [Reason::Maintenance]);
+            assert!(during > before);
+            // What the poll asks the engine says nothing of the run.
+            let db = run.service.db_cell().clone_db();
+            assert!(matches!(db.can_accept_write(), StoreWriteCheck::Passed));
+            assert!(matches!(db.can_read(), StoreReadCheck::Passed));
+            assert_eq!(db.storage_health().state, StorageHealthState::Healthy);
+            drop(db);
+
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            let (after, reasons) = answer(&run.service);
+            assert_eq!(reasons, []);
+            assert!(after > during);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_stuck_engine_poll_does_not_hide_maintenance() {
+        bounded(|| {
+            let stuck = TestGate::new();
+            let armed = Arc::new(AtomicBool::new(false));
+            let (gate, block) = (Arc::clone(&stuck), Arc::clone(&armed));
+            plant_poll_hook(
+                move || {
+                    if block.swap(false, Ordering::SeqCst) {
+                        gate.enter();
+                    }
+                },
+                BOUND,
+            );
+            let mut run = Run::new("ready-stuck-poll");
+            run.release.1.push(Arc::clone(&stuck));
+            ready(&run.service);
+            armed.store(true, Ordering::SeqCst);
+            stuck.wait_until_arrived();
+
+            let (pause, running) = held_compaction(&run);
+
+            assert!(answer(&run.service).1.contains(&Reason::Maintenance));
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            assert!(!answer(&run.service).1.contains(&Reason::Maintenance));
+            stuck.open();
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_compaction_waiting_for_the_write_lane_is_no_reason() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("ready-queued");
+            ready(&run.service);
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let mut running = compaction(&run.service);
+            assert!(poll_once(&mut running).is_pending());
+            wait_for_the_lane(&run);
+
+            assert_eq!(answer(&run.service).1, []);
+
+            latch.0.open();
+            runtime().block_on(write).expect("written");
+            runtime().block_on(running).expect("a report");
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_backup_adds_no_reason() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("ready-backup");
+            let _root = rooted(&run, "ready");
+            ready(&run.service);
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+
+            assert_eq!(answer(&run.service).1, []);
+
+            latch.0.open();
+            runtime().block_on(write).expect("written");
+            backed.recv_timeout(BOUND).expect("a result").expect("ok");
+            assert_eq!(answer(&run.service).1, []);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn maintenance_leaves_when_the_wait_for_open_reads_times_out() {
+        bounded(|| {
+            // The scheduler ticks once and waits, so no tick is what the run gives up on.
+            let run = Run::start_scheduled(
+                "ready-timeout",
+                WriterHook::default(),
+                grax_storage::FaultPlan::new(),
+                HostedOptions::default(),
+                quiesced_scheduler_config(),
+            );
+            ready(&run.service);
+            let db = run.service.db_cell().clone_db();
+            let watchdog = Instant::now() + BOUND;
+            while db.scheduler_idle_waits() == 0 {
+                assert!(Instant::now() < watchdog, "the scheduler never went idle");
+                std::thread::yield_now();
+            }
+            let read = db.begin_read().expect("a read");
+            let pause = run
+                .release
+                .0
+                .arm_maintenance_pause(MaintenancePoint::ReadsClosed);
+            let maintained = db.clone();
+            let running = std::thread::spawn(move || {
+                let limits = MaintenanceLimits {
+                    drain_timeout: Duration::ZERO,
+                    ..MaintenanceLimits::default()
+                };
+                maintained.maintain_with_cancel(limits, &CancellationToken::new())
+            });
+            assert!(pause.wait_until_paused(BOUND), "the run did not arrive");
+            assert_eq!(answer(&run.service).1, [Reason::Maintenance]);
+
+            pause.release();
+
+            let refused = running.join().expect("the run");
+            assert!(
+                matches!(
+                    &refused,
+                    Err(MaintenanceError::Busy(busy)) if busy.cause == MaintenanceCause::ReadsOpen
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(answer(&run.service).1, []);
+            drop(read);
+            drop(db);
+        });
+    }
+
+    #[test]
+    fn a_shutdown_that_finds_reads_refused_keeps_the_reason() {
+        bounded(|| {
+            let mut run = Run::new("ready-shutdown");
+            ready(&run.service);
+            let (pause, running) = held_compaction(&run);
+            // Reached once the storage is sealed and the run cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            assert!(answer(&run.service).1.contains(&Reason::Maintenance));
+            commits.open();
+            pause.release();
+            assert_stopped(running);
+            assert_shut_down(shutdown, &[]);
+
+            assert!(run.service.db_cell().is_released());
+            assert!(answer(&run.service).1.contains(&Reason::Maintenance));
+        });
+    }
+
     #[test]
     fn a_compaction_that_panics_during_shutdown_still_lets_it_close() {
         bounded(|| {
@@ -2476,6 +2680,322 @@ mod tests {
 
             assert_eq!(report.operation_at_shutdown(), None);
         });
+    }
+
+    /// A directory for backups, outside any database, removed on drop.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(tag: &str) -> Root {
+            let base = std::env::temp_dir()
+                .canonicalize()
+                .expect("temporary directory");
+            let path = base.join(format!("grax-hosted-root-{tag}-{}", std::process::id()));
+            std::fs::create_dir(&path).expect("create the root");
+            Root(path)
+        }
+
+        /// The names in it.
+        fn names(&self) -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = std::fs::read_dir(&self.0)
+                .expect("read the root")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn rooted(run: &Run, tag: &str) -> Root {
+        let root = Root::new(tag);
+        run.service
+            .adopt_backup_root(root.0.clone())
+            .expect("adopt the root");
+        root
+    }
+
+    /// Opens a writer's latch on drop, so that a failing test ends.
+    struct Opened(Arc<Latch>);
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// A hosted service whose writer stops with the write lane held until the latch is opened.
+    fn held_writer(tag: &str) -> (Run, Opened, Receiver<()>) {
+        let (arrived_tx, arrived) = mpsc::channel();
+        let latch = Arc::new(Latch::new(arrived_tx));
+        let hook = WriterHook {
+            pre_drive_latch: Some(Arc::clone(&latch)),
+            ..WriterHook::default()
+        };
+        let run = Run::start(tag, hook, grax_storage::FaultPlan::new());
+        (run, Opened(latch), arrived)
+    }
+
+    /// Start a backup labelled `a` on a thread and wait until it queues for the write lane.
+    fn queued_backup(run: &Run) -> Receiver<Result<grax::BackupReport, BackupError>> {
+        let service = Arc::clone(&run.service);
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let backed = runtime().block_on(service.backup("a"));
+            // Before the result is out, so that the caller holds the only service left.
+            drop(service);
+            done.send(backed)
+        });
+        wait_for_the_lane(run);
+        result
+    }
+
+    /// Wait until something queues for the write lane.
+    fn wait_for_the_lane(run: &Run) {
+        let watchdog = Instant::now() + BOUND;
+        // Each look gives its handle back, so that none holds the database at a release.
+        while run
+            .service
+            .db_cell()
+            .clone_db()
+            .storage()
+            .write_gate_waiters()
+            .foreground
+            == 0
+        {
+            assert!(Instant::now() < watchdog, "nothing queued for the lane");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The nodes and the last commit of a backup, opened as a store.
+    fn opened(path: &std::path::Path) -> (u64, u64) {
+        let store = grax_storage::Database::open(path).expect("open the backup");
+        (
+            store.node_count().expect("count"),
+            store.commit_seq().expect("sequence"),
+        )
+    }
+
+    #[test]
+    fn a_backup_holds_the_writes_before_its_cut_and_none_after() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-cut");
+            let root = rooted(&run, "cut");
+            let first = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+            let second = run.write();
+            latch.0.open();
+
+            let report = backed.recv_timeout(BOUND).expect("a result").expect("ok");
+            runtime().block_on(first).expect("the first write");
+            runtime().block_on(second).expect("the second write");
+            assert_eq!(opened(&root.0.join("a")), (1, report.commit_seq));
+            runtime()
+                .block_on(run.service.backup("b"))
+                .expect("a later backup");
+            assert_eq!(opened(&root.0.join("b")).0, 2);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_backup_and_a_compaction_refuse_each_other() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-slot");
+            let _root = rooted(&run, "slot");
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+
+            let compaction = runtime().block_on(run.service.compact());
+            assert!(
+                matches!(compaction, Err(CompactionError::AlreadyRunning)),
+                "{compaction:?}"
+            );
+            let second = runtime().block_on(run.service.backup("b"));
+            assert!(
+                matches!(second, Err(BackupError::AlreadyRunning)),
+                "{second:?}"
+            );
+            latch.0.open();
+            backed.recv_timeout(BOUND).expect("a result").expect("ok");
+            runtime().block_on(write).expect("the write");
+
+            let (pause, running) = held_compaction(&run);
+            let during = runtime().block_on(run.service.backup("c"));
+            assert!(
+                matches!(during, Err(BackupError::AlreadyRunning)),
+                "{during:?}"
+            );
+            pause.release();
+            runtime().block_on(running).expect("the compaction");
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn shutdown_cancels_a_backup_and_says_so() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-shutdown");
+            let root = rooted(&run, "shutdown");
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+
+            let shutdown = shut_down(&run.service);
+            // The writer still holds the lane: only the cancellation ends the wait for it.
+            let result = backed.recv_timeout(BOUND).expect("a result");
+            assert!(matches!(result, Err(BackupError::Cancelled)), "{result:?}");
+            latch.0.open();
+            drop(runtime().block_on(write));
+
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+            assert_eq!(report.step_outcomes(), steps_except(&[]));
+            assert_eq!(report.release_status(), Some(RELEASED));
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(
+                (operation.kind, operation.outcome),
+                (OperationKind::Backup, OperationOutcome::Stopped)
+            );
+            assert_eq!(root.names(), Vec::<std::ffi::OsString>::new());
+            let after = runtime().block_on(run.service.backup("a"));
+            assert!(matches!(after, Err(BackupError::ShuttingDown)), "{after:?}");
+        });
+    }
+
+    #[test]
+    fn a_backup_leaves_whatever_is_at_its_destination() {
+        bounded(|| {
+            let run = Run::new("backup-exists");
+            let root = rooted(&run, "exists");
+            let outside = Root::new("exists-outside");
+            std::fs::create_dir(root.0.join("directory")).expect("directory");
+            std::fs::write(root.0.join("directory/kept"), "kept").expect("write");
+            std::fs::write(root.0.join("file"), "kept").expect("write");
+            let links = [
+                ("outward", outside.0.clone()),
+                ("database", run.path.clone()),
+                ("dangling", outside.0.join("missing")),
+            ];
+            for (label, target) in &links {
+                std::os::unix::fs::symlink(target, root.0.join(label)).expect("symlink");
+            }
+            let before = root.names();
+
+            for label in ["directory", "file", "outward", "database", "dangling"] {
+                let refused = runtime().block_on(run.service.backup(label));
+                assert!(
+                    matches!(refused, Err(BackupError::DestinationExists)),
+                    "{label}: {refused:?}"
+                );
+            }
+
+            assert_eq!(root.names(), before);
+            for path in ["directory/kept", "file"] {
+                let kept = std::fs::read_to_string(root.0.join(path)).expect("read");
+                assert_eq!(kept, "kept", "{path}");
+            }
+            for (label, target) in &links {
+                assert_eq!(
+                    &std::fs::read_link(root.0.join(label)).expect("link"),
+                    target
+                );
+            }
+            assert_eq!(outside.names(), Vec::<std::ffi::OsString>::new());
+            run.commit(&runtime());
+        });
+    }
+
+    #[test]
+    fn a_backup_needs_a_hosted_service_a_root_and_a_valid_label() {
+        bounded(|| {
+            let run = Run::new("backup-refused");
+            let none = runtime().block_on(run.service.backup("a"));
+            assert!(matches!(none, Err(BackupError::NoBackupRoot)), "{none:?}");
+
+            let root = rooted(&run, "refused");
+            for label in ["", ".", "..", "a/b", "../a"] {
+                let refused = runtime().block_on(run.service.backup(label));
+                assert!(
+                    matches!(refused, Err(BackupError::InvalidLabel)),
+                    "{label:?}: {refused:?}"
+                );
+            }
+            assert_eq!(root.names(), Vec::<std::ffi::OsString>::new());
+
+            let cleanup = temporary("unhosted-backup");
+            let db = Database::create(cleanup.path().expect("reserved path")).expect("create");
+            let service = ExecutionService::start(db, ServerConfig::default()).expect("start");
+            let unhosted = runtime().block_on(service.backup("a"));
+            assert!(
+                matches!(unhosted, Err(BackupError::NotHosted)),
+                "{unhosted:?}"
+            );
+            drop(service);
+            drop(Scratch(cleanup));
+        });
+    }
+
+    #[test]
+    fn a_failed_backup_keeps_paths_out_of_its_message() {
+        bounded(|| {
+            let run = Run::new("backup-failed");
+            let root = rooted(&run, "failed");
+            std::fs::remove_dir(&root.0).expect("remove the root");
+
+            let failed = runtime().block_on(run.service.backup("a"));
+
+            let Err(error @ BackupError::Failed(_)) = failed else {
+                panic!("{failed:?}");
+            };
+            let under = std::error::Error::source(&error).expect("a source");
+            let path = root.0.display().to_string();
+            assert!(under.to_string().contains(&path), "{under}");
+            assert_eq!(error.to_string(), "the backup failed");
+        });
+    }
+
+    #[test]
+    fn a_panicking_backup_is_contained() {
+        let test = "hosted::tests::a_panicking_backup_is_contained";
+        let Some(lines) = in_child(test, || {
+            bounded(|| {
+                tracing::subscriber::set_global_default(OperationEvents)
+                    .expect("the only subscriber");
+                let run = Run::new("backup-panic");
+                let _root = rooted(&run, "panic");
+                *run.service.operator().before_run.lock().unwrap() =
+                    Some(Box::new(|| panic!("{MARKER}")));
+
+                let result = runtime().block_on(run.service.backup("a"));
+
+                assert!(matches!(result, Err(BackupError::Panicked)), "{result:?}");
+                let events = OPERATION_EVENTS.lock().unwrap().clone();
+                assert!(
+                    events.len() == 1 && events[0].contains("operation=\"backup\""),
+                    "{events:?}"
+                );
+                run.commit(&runtime());
+                runtime()
+                    .block_on(run.service.backup("a"))
+                    .expect("the next backup");
+                assert_shut_down(shut_down(&run.service), &[]);
+                run.assert_released();
+            });
+        }) else {
+            return;
+        };
+        // The hook says nothing: no thread of the server is said to have panicked.
+        assert_eq!(lines, Vec::<String>::new());
     }
 
     #[test]

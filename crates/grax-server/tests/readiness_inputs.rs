@@ -23,6 +23,7 @@ fn observe(database: &Database) -> Observation {
         }),
         write_check: WriteCheckOutcome::Passed,
         read_check: ReadCheckOutcome::Passed,
+        maintenance: database.reads_held_by_maintenance(),
         scheduler: database.scheduler_state(),
         scheduler_ticks: database.scheduler_observation(),
         memory_pressure: database

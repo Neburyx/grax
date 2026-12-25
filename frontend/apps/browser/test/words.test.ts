@@ -315,6 +315,7 @@ const CODES: Record<Exclude<ErrorCode, 'DEADLINE_EXCEEDED'>, string> = {
   INVALID_ARGUMENT: no('INVALID_ARGUMENT'),
   BUSY: no('BUSY'),
   IO_ERROR: no('IO_ERROR'),
+  STORAGE_UNAVAILABLE: no('STORAGE_UNAVAILABLE'),
   CORRUPTION: no('CORRUPTION'),
   INTERNAL_ERROR: no('INTERNAL_ERROR'),
   CODEC_ERROR: no('CODEC_ERROR'),
@@ -330,6 +331,7 @@ const CODES: Record<Exclude<ErrorCode, 'DEADLINE_EXCEEDED'>, string> = {
   UNSUPPORTED_FILE: no('UNSUPPORTED_FILE'),
   MIGRATION_REQUIRED: no('MIGRATION_REQUIRED'),
   INDEX_JOB_NOT_FOUND: no('INDEX_JOB_NOT_FOUND'),
+  NOT_PERMITTED: no('NOT_PERMITTED'),
 };
 
 const REASONS: Record<Exclude<TerminalReason, 'deadline'>, string> = {

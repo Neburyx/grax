@@ -268,10 +268,12 @@ fn core_index(code: ErrorCode) -> usize {
         ErrorCode::InternalError => 36,
         ErrorCode::ResponseBufferOverflow => 37,
         ErrorCode::SchedulerStopped => 38,
+        ErrorCode::StorageUnavailable => 39,
+        ErrorCode::NotPermitted => 40,
     }
 }
 
-const CORE_CODES: [ErrorCode; 39] = [
+const CORE_CODES: [ErrorCode; 41] = [
     ErrorCode::SyntaxError,
     ErrorCode::UnsupportedStatement,
     ErrorCode::UnsupportedVersion,
@@ -311,6 +313,8 @@ const CORE_CODES: [ErrorCode; 39] = [
     ErrorCode::InternalError,
     ErrorCode::ResponseBufferOverflow,
     ErrorCode::SchedulerStopped,
+    ErrorCode::StorageUnavailable,
+    ErrorCode::NotPermitted,
 ];
 
 #[test]

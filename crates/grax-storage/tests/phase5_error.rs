@@ -14,7 +14,7 @@ mod phase5_error {
         CommitOutcome, IndexJobId, MaintenanceProgress, SchedulerJoinError, StorageError,
     };
 
-    /// Exhaustively matches all 39 `ErrorCode` variants with no wildcard and returns a unique static
+    /// Exhaustively matches all 41 `ErrorCode` variants with no wildcard and returns a unique static
     /// tag — adding a variant breaks this until it is consciously handled.
     fn tag(code: ErrorCode) -> &'static str {
         match code {
@@ -57,10 +57,12 @@ mod phase5_error {
             ErrorCode::InternalError => "InternalError",
             ErrorCode::ResponseBufferOverflow => "ResponseBufferOverflow",
             ErrorCode::SchedulerStopped => "SchedulerStopped",
+            ErrorCode::StorageUnavailable => "StorageUnavailable",
+            ErrorCode::NotPermitted => "NotPermitted",
         }
     }
 
-    const ALL_CODES: [ErrorCode; 39] = [
+    const ALL_CODES: [ErrorCode; 41] = [
         ErrorCode::SyntaxError,
         ErrorCode::UnsupportedStatement,
         ErrorCode::UnsupportedVersion,
@@ -100,6 +102,8 @@ mod phase5_error {
         ErrorCode::InternalError,
         ErrorCode::ResponseBufferOverflow,
         ErrorCode::SchedulerStopped,
+        ErrorCode::StorageUnavailable,
+        ErrorCode::NotPermitted,
     ];
 
     #[test]
@@ -115,8 +119,8 @@ mod phase5_error {
         }
         assert_eq!(
             seen.len(),
-            39,
-            "all 39 ErrorCode variants must be exercised"
+            41,
+            "all 41 ErrorCode variants must be exercised"
         );
 
         // ---- 2: every public_message is non-empty and stable across repeated calls -------------------

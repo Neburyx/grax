@@ -1173,6 +1173,8 @@ mod phase5_statement {
             ErrorCode::InternalError => "InternalError",
             ErrorCode::ResponseBufferOverflow => "ResponseBufferOverflow",
             ErrorCode::SchedulerStopped => "SchedulerStopped",
+            ErrorCode::StorageUnavailable => "StorageUnavailable",
+            ErrorCode::NotPermitted => "NotPermitted",
         }
     }
 
@@ -1262,9 +1264,9 @@ mod phase5_statement {
     #[test]
     fn error_code_variants_are_exhaustive_and_stable() {
         // ================================================================================================
-        // Part A: exhaustive 39-code proof.
+        // Part A: exhaustive 40-code proof.
         // ================================================================================================
-        let all_codes: [ErrorCode; 39] = [
+        let all_codes: [ErrorCode; 41] = [
             ErrorCode::SyntaxError,
             ErrorCode::UnsupportedStatement,
             ErrorCode::UnsupportedVersion,
@@ -1304,18 +1306,20 @@ mod phase5_statement {
             ErrorCode::InternalError,
             ErrorCode::ResponseBufferOverflow,
             ErrorCode::SchedulerStopped,
+            ErrorCode::StorageUnavailable,
+            ErrorCode::NotPermitted,
         ];
         assert_eq!(
             all_codes.len(),
-            39,
-            "the taxonomy must have exactly 39 codes"
+            41,
+            "the taxonomy must have exactly 41 codes"
         );
 
         let tags: HashSet<&'static str> = all_codes.iter().map(|c| error_code_tag(*c)).collect();
         assert_eq!(
         tags.len(),
-        39,
-        "all 39 tags must be pairwise unique -- a duplicate/missing entry would collapse this set"
+        41,
+        "all 41 tags must be pairwise unique -- a duplicate/missing entry would collapse this set"
     );
 
         for code in all_codes {

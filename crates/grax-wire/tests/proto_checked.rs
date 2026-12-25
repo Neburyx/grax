@@ -327,6 +327,9 @@ fn encoded_len_helpers_equal_prost() {
         scheduler_id: 3,
         config_fingerprint: 4,
         capabilities: WireCapabilityAdvertisement::default(),
+        storage_engine: "e".to_owned(),
+        schema_version: 1,
+        build_version: "v".to_owned(),
     });
     let advertisement =
         proto::wire_capability_advertisement_to_proto(&WireCapabilityAdvertisement::default());

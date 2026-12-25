@@ -76,6 +76,16 @@ class UnknownOutcome(RuntimeError):
     """A response was lost, so the statement may or may not have run."""
 
 
+def _error_code(text):
+    """The `code` of a failed answer, or None where it has none. A request turned away carries it at
+    the top; an admitted statement that failed carries it in the `body` of its terminal."""
+    try:
+        document = json.loads(text)
+        return document.get("code") or document["body"]["code"]
+    except (ValueError, AttributeError, KeyError, TypeError):
+        return None
+
+
 def send(host, port, statement, mode="auto", retries=6):
     """POST one statement. Returns the decoded JSON body dict. Retries transient failures.
 
@@ -86,6 +96,8 @@ def send(host, port, statement, mode="auto", retries=6):
       * 429/503 (the statement was not applied): send it again under a new handle, because the
         refused one is already used up. Not after a lost response: the earlier attempt may be the
         one still running.
+      * STORAGE_UNAVAILABLE, a 503: the store takes no writes until a restart, so never send it
+        again. After a lost response it raises UnknownOutcome.
     """
     def new_body():
         return json.dumps({
@@ -116,6 +128,10 @@ def send(host, port, statement, mode="auto", retries=6):
         if resp.status == 200:
             return json.loads(data)
         text = data.decode("utf-8", "replace")
+        if resp.status == 503 and _error_code(text) == "STORAGE_UNAVAILABLE":
+            if lost:
+                raise UnknownOutcome(f"response lost and the store takes no writes; check before repeating\n  stmt: {statement[:200]}")
+            raise RuntimeError(f"HTTP 503: {text}\n  stmt: {statement[:200]}")
         if resp.status in (429, 503):  # writer lane momentarily saturated — back off and retry
             last = f"HTTP {resp.status}: {text}"
             if not lost:
@@ -123,7 +139,7 @@ def send(host, port, statement, mode="auto", retries=6):
             _drop_conn()
             time.sleep(0.02 * (attempt + 1))
             continue
-        if lost and resp.status == 400 and json.loads(data).get("code") == "INVALID_ARGUMENT":
+        if lost and resp.status == 400 and _error_code(text) == "INVALID_ARGUMENT":
             raise UnknownOutcome(f"response lost and the resend was refused; not sent again\n  stmt: {statement[:200]}")
         raise RuntimeError(f"HTTP {resp.status}: {text}\n  stmt: {statement[:200]}")
     if lost:

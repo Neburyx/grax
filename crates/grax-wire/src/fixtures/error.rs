@@ -62,6 +62,8 @@ pub(super) fn cases() -> Vec<FixtureCase> {
         InternalError,
         ResponseBufferOverflow,
         SchedulerStopped,
+        StorageUnavailable,
+        NotPermitted,
     );
     let mut cases = Vec::new();
     for code in codes {

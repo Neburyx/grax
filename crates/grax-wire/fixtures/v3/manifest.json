@@ -884,6 +884,18 @@
   {
     "encoding": "json",
     "family": "error",
+    "id": "error.not_permitted",
+    "path": "error/not_permitted.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.not_permitted.protobuf",
+    "path": "error/not_permitted.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
     "id": "error.request_too_large",
     "path": "error/request_too_large.json"
   },
@@ -952,6 +964,18 @@
     "family": "error",
     "id": "error.scheduler_stopped.protobuf",
     "path": "error/scheduler_stopped.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.storage_unavailable",
+    "path": "error/storage_unavailable.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.storage_unavailable.protobuf",
+    "path": "error/storage_unavailable.pb"
   },
   {
     "encoding": "json",

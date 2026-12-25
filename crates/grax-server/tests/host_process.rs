@@ -2,23 +2,24 @@
 //! row read back after it is stopped and started again.
 #![cfg(unix)]
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::proto::{self, row_batch, value};
-use grax_wire::{WireQueryHandle, WIRE_VERSION};
+use grax_wire::WIRE_VERSION;
 use prost::Message;
 
 #[path = "support/h2.rs"]
 mod h2;
+#[path = "support/query.rs"]
+mod query;
 #[path = "support/stop.rs"]
 mod stop;
 
-const BOUND: Duration = Duration::from_secs(20);
+use query::{handle, http};
+
 const NAME: &str = "Ada";
 
 struct Fixture {
@@ -133,32 +134,6 @@ fn the_identity_is_the_same_on_standard_error_in_the_log_and_in_the_report() {
     }
 }
 
-/// A handle of its own for each call: the server takes one with every query.
-fn handle(call: u8) -> String {
-    WireQueryHandle::from_bytes([call; 16]).as_str().to_owned()
-}
-
-/// The body answered to `statement` over HTTP.
-fn http(address: SocketAddr, statement: &str, mode: &str) -> String {
-    let handle = handle(1);
-    let body = format!(
-        r#"{{"query_handle":"{handle}","statement":{statement:?},"params":{{}},"mode":"{mode}","framing":"json","format_version":{}}}"#,
-        WIRE_VERSION.0
-    );
-    let mut stream = TcpStream::connect_timeout(&address, BOUND).unwrap();
-    stream.set_read_timeout(Some(BOUND)).unwrap();
-    let length = body.len();
-    let request = format!(
-        "POST /query HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
-         Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-    );
-    stream.write_all(request.as_bytes()).unwrap();
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).unwrap();
-    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-    answer
-}
-
 /// The strings in the rows answered to `statement` over gRPC.
 fn grpc(address: SocketAddr, statement: &str) -> Vec<String> {
     let request = proto::RunRequest {
@@ -199,7 +174,7 @@ fn a_run_over_the_database_the_first_one_created_serves_what_was_committed() {
 
     let (_, first) = run(&fixture.root, &[], |text| {
         let write = format!("CREATE (:Person {{name: \"{NAME}\"}})");
-        http(socket(text, "http"), &write, "write");
+        http(socket(text, "http"), 1, &write, "write");
     });
     let report = event(&first, "startup_report");
     assert_eq!(field(report, "database").as_deref(), Some("created"));
@@ -209,7 +184,7 @@ fn a_run_over_the_database_the_first_one_created_serves_what_was_committed() {
     }
 
     let (_, second) = run(&fixture.root, &[], |text| {
-        let answer = http(socket(text, "http"), READ, "read");
+        let answer = http(socket(text, "http"), 1, READ, "read");
         assert!(
             answer.contains(&format!(r#""rows":[["{NAME}"]]"#)),
             "{answer}"

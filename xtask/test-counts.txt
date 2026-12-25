@@ -1,0 +1,4 @@
+# Tests run by each gate stage, per package or test file. The gate fails if a count is lower.
+# Written from a gate log by `cargo xtask test-counts update <log>`; do not edit by hand.
+# Lines: `platform <os>`, then `<stage> <name> <tests>`; `unfilled` before the first update.
+unfilled

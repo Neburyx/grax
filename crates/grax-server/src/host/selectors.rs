@@ -4,18 +4,24 @@
 //! probe says it on the error stream as it acts, and one that arms a failure inside another part
 //! says it there as it arms. One that refuses a line wraps both streams, as the log may be on the
 //! output, and says it on the stream it refuses the line on.
+//!
+//! Besides these failures of a start, a name can hold the server's work (see `holds`) or fail the
+//! HTTP listener: while it serves, or as it is joined at the shutdown.
 
 use std::any::Any;
 use std::ffi::OsString;
+use std::hint::black_box;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use grax_core::MemoryOwner;
 use grax_storage::{arm_scheduler_start_fault_for_test, SchedulerStartFault};
 
-use super::{logging::SharedStream, Diagnostics, Failure, Probes};
+use super::{holds, logging::SharedStream, Diagnostics, Failure, Probes};
+use crate::listener::ListenerFault;
 
-pub(super) const VARIABLE: &str = "GRAX_HOST_SELECTOR";
+use super::seam_texts::SERVING_NAMES;
+pub(super) use super::seam_texts::{NAMES, SELECTOR_VARIABLE as VARIABLE};
 
 #[derive(Clone, Copy)]
 enum Selector {
@@ -31,23 +37,9 @@ enum Selector {
     ServicePanic,
     HandoverPanic,
     ServingPanic,
+    Listener(ListenerFault),
+    Hold(holds::Wanted),
 }
-
-pub(super) const NAMES: [&str; 13] = [
-    "scheduler-fail",
-    "scheduler-panic",
-    "facade-refused",
-    "facade-panic",
-    "log-refused",
-    "identity-line",
-    "grpc-line",
-    "report-line",
-    "service-claimed",
-    "service-capacity",
-    "service-panic",
-    "handover-panic",
-    "serving-panic",
-];
 
 /// In the order of [`NAMES`].
 const SELECTORS: [Selector; NAMES.len()] = [
@@ -65,6 +57,24 @@ const SELECTORS: [Selector; NAMES.len()] = [
     Selector::HandoverPanic,
     Selector::ServingPanic,
 ];
+
+/// In the order of [`SERVING_NAMES`].
+const SERVING: [Selector; SERVING_NAMES.len()] = [
+    Selector::Listener(ListenerFault::Panic),
+    Selector::Listener(ListenerFault::FailAtJoin),
+    holding(true, false, false),
+    holding(false, true, false),
+    holding(false, false, true),
+    holding(true, true, false),
+];
+
+const fn holding(read: bool, commit: bool, maintenance: bool) -> Selector {
+    Selector::Hold(holds::Wanted {
+        read,
+        commit,
+        maintenance,
+    })
+}
 
 /// What a selector holds so that a later step fails, until the database is closed.
 type Held = Arc<Mutex<Option<Box<dyn Any + Send>>>>;
@@ -116,7 +126,7 @@ pub(super) fn arm(
 ) -> Result<(), Failure> {
     let mut values = environment
         .iter()
-        .filter(|(key, _)| key == VARIABLE)
+        .filter(|(key, _)| key == black_box(VARIABLE))
         .map(|(_, value)| value);
     let value = match (values.next(), values.next()) {
         (None, _) => return Ok(()),
@@ -126,6 +136,7 @@ pub(super) fn arm(
     let (name, selector) = NAMES
         .into_iter()
         .zip(SELECTORS)
+        .chain(SERVING_NAMES.into_iter().zip(SERVING))
         .find(|(name, _)| value == name)
         .ok_or_else(|| Failure::new("selector", "unknown"))?;
 
@@ -210,6 +221,19 @@ pub(super) fn arm(
                 said.say();
                 panic!("selected panic before the handover");
             }));
+        }
+        Selector::Listener(fault) => {
+            said.say();
+            // For the bind, which this thread makes.
+            crate::listener::arm_fault(fault);
+        }
+        Selector::Hold(wanted) => {
+            let directory = environment
+                .iter()
+                .find(|(key, _)| key == black_box(holds::DIRECTORY))
+                .ok_or_else(|| Failure::new("selector", "no_hold_directory"))?;
+            said.say();
+            holds::arm(wanted, directory.1.clone().into(), probes);
         }
         Selector::ServingPanic => {
             probes.serving = Some(Box::new(move |_| {

@@ -167,7 +167,52 @@ fn admin_cases(cases: &mut Vec<FixtureCase>) {
         property_keys: vec!["name".to_owned(), "age".to_owned()],
     };
     cases.push(json_case(Admin, "schema", &schema));
+    operator_cases(cases);
     // The only Admin document a `grax.v1` message carries.
     let twin = proto::wire_schema_to_proto(&schema);
     cases.push(protobuf_case(Admin, "schema", &twin));
+}
+
+/// The documents of the operator operations: JSON only.
+fn operator_cases(cases: &mut Vec<FixtureCase>) {
+    use crate::{
+        WireBusyAges, WireCompactionEnd, WireCompactionReport, WireCompactionRequest,
+        WireCompactionWork, WireErrorCode, WireFigure, WireFilesChanged, WireObservedAge,
+        WireOperationRefusal,
+    };
+    use FixtureFamily::Admin;
+    cases.push(json_case(
+        Admin,
+        "compaction_request",
+        &WireCompactionRequest,
+    ));
+    let completed = WireCompactionReport {
+        run_end: WireCompactionEnd::Completed {
+            work: WireCompactionWork::Performed,
+        },
+        waited_ms: 12,
+        duration_ms: 9_007_199_254_740_993,
+        reclaimable_figure: WireFigure::Available { bytes: 4096 },
+        pending_figure: WireFigure::Unavailable,
+        headroom_figure: WireFigure::Failed,
+    };
+    cases.push(json_case(Admin, "compaction_report_completed", &completed));
+    let stopped = WireCompactionReport {
+        run_end: WireCompactionEnd::Stopped {
+            files_changed: WireFilesChanged::Unknown,
+        },
+        ..completed
+    };
+    cases.push(json_case(Admin, "compaction_report_stopped", &stopped));
+    let busy = WireOperationRefusal::BusyReads(WireBusyAges {
+        writer_age: WireObservedAge::Absent,
+        oldest_read_age: WireObservedAge::Present {
+            age_ms: 9_007_199_254_740_993,
+        },
+    });
+    cases.push(json_case(Admin, "operation_refusal_busy_reads", &busy));
+    let failed = WireOperationRefusal::Failed {
+        code: WireErrorCode::IoError,
+    };
+    cases.push(json_case(Admin, "operation_refusal_failed", &failed));
 }

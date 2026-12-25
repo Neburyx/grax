@@ -82,6 +82,8 @@ pub struct VarLengthExpand<'t, P, T: Topology + ?Sized> {
     min: usize,
     max: usize,
     target: Option<VarTarget>,
+    /// No maximum was written: `max` is the cap, and a path that would go past it is an error.
+    unbounded: bool,
     walk: Option<Walk<Counted<T::Neighbors<'t>>>>,
     clause: u32,
 }
@@ -113,6 +115,7 @@ impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
             min,
             max,
             target: Some(target),
+            unbounded: false,
             walk: None,
             clause: 0,
         }
@@ -125,10 +128,30 @@ impl<'t, P, T: Topology + ?Sized> VarLengthExpand<'t, P, T> {
         self
     }
 
+    /// For a pattern with no written maximum, `max` being the cap: `Cap("max_path_len")` when a
+    /// walk could go on past `max` relationships, or `min` is above it.
+    pub fn unbounded(mut self) -> Self {
+        self.unbounded = true;
+        self
+    }
+
+    /// Whether a relationship not yet on the trail leaves `node`.
+    fn goes_on(&self, node: NodeId, frame: &Frame) -> Result<bool, TraverseError> {
+        for rel in cursor::adjacent(self.topology, node, self.direction, self.rel_type)? {
+            if !frame.edge_in_scope(rel?.edge, self.clause) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The first poll: the cap, then the stack. `Ok(false)` when no path can be emitted.
     fn start(&mut self, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         check_path_len(self.max, ctx.caps())?;
         if self.min > self.max {
+            if self.unbounded {
+                return Err(TraverseError::Cap("max_path_len"));
+            }
             return Ok(false);
         }
         let bytes = stack_bytes::<Counted<T::Neighbors<'t>>>(self.max)
@@ -250,6 +273,19 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for VarLengthExpand<'_, P
             }
             if walk.streams.len() < walk.nodes.len() {
                 if walk.edges.len() == self.max {
+                    if self.unbounded {
+                        match self.goes_on(top, frame) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                let error = TraverseError::Cap("max_path_len");
+                                return Err(self.fuse(frame, error));
+                            }
+                            Err(e) => return Err(self.fuse(frame, e)),
+                        }
+                    }
+                    let Some(walk) = self.walk.as_mut() else {
+                        continue;
+                    };
                     backtrack(walk, frame);
                     continue;
                 }

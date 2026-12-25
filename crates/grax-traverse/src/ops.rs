@@ -6,7 +6,7 @@ use grax_topology::Topology;
 use crate::cell::EvalCell;
 use crate::cursor::{self, Counted};
 use crate::error::TraverseError;
-use crate::exec::{ExecCtx, OpId, Operator};
+use crate::exec::{ExecCtx, OpId, Operator, Pace};
 use crate::frame::Frame;
 use crate::profile::ProfileSink;
 
@@ -28,6 +28,7 @@ pub struct Expand<'t, P, T: Topology + ?Sized> {
     stream: Option<Counted<T::Neighbors<'t>>>,
     pushed: bool,
     clause: u32,
+    pace: Pace,
 }
 
 impl<'t, P, T: Topology + ?Sized> Expand<'t, P, T> {
@@ -54,6 +55,7 @@ impl<'t, P, T: Topology + ?Sized> Expand<'t, P, T> {
             stream: None,
             pushed: false,
             clause: 0,
+            pace: Pace::default(),
         }
     }
 
@@ -79,6 +81,11 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for Expand<'_, P, T> {
             frame.pop_edge();
         }
         loop {
+            if self.input.is_some() {
+                if let Err(e) = self.pace.turn(ctx) {
+                    return Err(self.fuse(e));
+                }
+            }
             if let Some(stream) = self.stream.as_mut() {
                 match stream.next() {
                     Some(Ok(rel)) => {

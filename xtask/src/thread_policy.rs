@@ -531,12 +531,13 @@ mod tests {
                 "grax-readiness",
                 "grax-readiness-probe",
                 "grax-signals",
+                "grax-test-holds",
                 "grax-watchdog",
             ]
         );
 
         // The REPL is exempt from the scan above, and every thread it starts but the address
-        // lookup runs or renders a statement.
+        // lookup and the admin deadline runs or renders a statement.
         let mut files = Vec::new();
         sources(&root, "crates/grax-cli/src", &mut files).expect("the sources are listed");
         let mut cli = Scan::default();
@@ -555,7 +556,7 @@ mod tests {
             .collect();
         assert!(unnamed.is_empty(), "{unnamed:?}");
         let unsized_names: Vec<_> = cli.unsized_names.iter().map(String::as_str).collect();
-        assert_eq!(unsized_names, ["grax-resolve"]);
+        assert_eq!(unsized_names, ["grax-admin-deadline", "grax-resolve"]);
         assert!(cli.sized.contains("grax-main") && cli.sized.contains("grax-statement"));
     }
 
@@ -601,6 +602,7 @@ mod tests {
                 "grax-readiness-probe",
                 "grax-signals",
                 "grax-stream-producer",
+                "grax-test-holds",
                 "grax-watchdog",
                 "grax-writer",
             ]

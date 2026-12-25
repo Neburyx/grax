@@ -33,7 +33,7 @@ function expected(bytes: Uint8Array) {
 it('splits every JSON and NDJSON fixture of the server the same, wherever it is cut', () => {
   const files = corpusFiles().filter((path) => /\.(nd)?json$/.test(path));
   // The single documents and the streams; a fixture that is not found must not pass unnoticed.
-  expect(files).toHaveLength(137);
+  expect(files).toHaveLength(145);
   expect(files.filter((path) => path.endsWith('.ndjson'))).toHaveLength(8);
   for (const file of files) {
     const bytes = readFileSync(join(ROOT, file));

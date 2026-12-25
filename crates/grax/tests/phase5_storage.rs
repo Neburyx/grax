@@ -24,8 +24,8 @@ mod phase5_storage {
 
     use grax_core::{EdgeId, LabelId, PropMap, RelTypeId};
     use grax_storage::{
-        Database, ReadTxn, SnapshotLease, SnapshotRead, StorageError, TraversalScanProduct,
-        WriteLimits,
+        Availability, Database, ReadTxn, SnapshotLease, SnapshotRead, StorageError,
+        TraversalScanProduct, WriteLimits,
     };
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryConstructionError,
@@ -580,6 +580,7 @@ mod phase5_storage {
         let stop = Arc::new(AtomicBool::new(false));
         let max_seen = Arc::new(AtomicU64::new(0));
         let busy_seen = Arc::new(AtomicU64::new(0));
+        let engine_max_seen = Arc::new(AtomicU64::new(0));
         let start = Arc::new(Barrier::new(THREADS + 1)); // workers + monitor start together
 
         // Monitor: the precise measure. `open_read_txn_count` is an at-every-instant upper bound on open
@@ -589,6 +590,7 @@ mod phase5_storage {
             let db = Arc::clone(&db);
             let stop = Arc::clone(&stop);
             let max_seen = Arc::clone(&max_seen);
+            let engine_max_seen = Arc::clone(&engine_max_seen);
             let start = Arc::clone(&start);
             thread::spawn(move || {
                 start.wait();
@@ -599,6 +601,13 @@ mod phase5_storage {
                         c <= CAP,
                         "registry reported {c} concurrent snapshots > cap {CAP}"
                     );
+                    // The registry's count is the one that enforces the cap, so ask the engine too.
+                    let Ok(Availability::Available(held)) = db.store_signals().snapshot_count
+                    else {
+                        panic!("the engine must count its snapshots");
+                    };
+                    engine_max_seen.fetch_max(held, Ordering::Relaxed);
+                    assert!(held <= CAP, "the engine holds {held} snapshots > cap {CAP}");
                 }
             })
         };
@@ -647,6 +656,10 @@ mod phase5_storage {
         assert!(
             max_seen.load(Ordering::Relaxed) >= 1,
             "monitor must have observed at least one open snapshot"
+        );
+        assert!(
+            engine_max_seen.load(Ordering::Relaxed) >= 1,
+            "monitor must have observed at least one engine snapshot"
         );
         assert!(
             busy_seen.load(Ordering::Relaxed) > 0,

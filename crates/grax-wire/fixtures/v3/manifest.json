@@ -2,6 +2,24 @@
   {
     "encoding": "json",
     "family": "admin",
+    "id": "admin.compaction_report_completed",
+    "path": "admin/compaction_report_completed.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.compaction_report_stopped",
+    "path": "admin/compaction_report_stopped.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.compaction_request",
+    "path": "admin/compaction_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
     "id": "admin.index_ddl_request",
     "path": "admin/index_ddl_request.json"
   },
@@ -16,6 +34,18 @@
     "family": "admin",
     "id": "admin.index_list",
     "path": "admin/index_list.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.operation_refusal_busy_reads",
+    "path": "admin/operation_refusal_busy_reads.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.operation_refusal_failed",
+    "path": "admin/operation_refusal_failed.json"
   },
   {
     "encoding": "json",
@@ -506,6 +536,18 @@
   {
     "encoding": "json",
     "family": "control",
+    "id": "control.unsupported_version_compaction_report",
+    "path": "control/unsupported_version_compaction_report.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_compaction_request",
+    "path": "control/unsupported_version_compaction_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
     "id": "control.unsupported_version_error_response",
     "path": "control/unsupported_version_error_response.json"
   },
@@ -556,6 +598,12 @@
     "family": "control",
     "id": "control.unsupported_version_ndjson_terminal",
     "path": "control/unsupported_version_ndjson_terminal.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_operation_refusal",
+    "path": "control/unsupported_version_operation_refusal.json"
   },
   {
     "encoding": "json",

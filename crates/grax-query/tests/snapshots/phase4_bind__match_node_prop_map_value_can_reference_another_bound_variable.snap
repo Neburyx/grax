@@ -17,6 +17,59 @@ BoundParsedStatement {
                                 end: 52,
                             },
                         },
+                        BoundMatchClause {
+                            where_clause: Some(
+                                Expr {
+                                    kind: Binary {
+                                        op: Eq,
+                                        lhs: Expr {
+                                            kind: PropertyAccess(
+                                                Expr {
+                                                    kind: Variable(
+                                                        "b",
+                                                    ),
+                                                    span: Span {
+                                                        start: 44,
+                                                        end: 50,
+                                                    },
+                                                },
+                                                "name",
+                                            ),
+                                            span: Span {
+                                                start: 44,
+                                                end: 50,
+                                            },
+                                        },
+                                        rhs: Expr {
+                                            kind: PropertyAccess(
+                                                Expr {
+                                                    kind: Variable(
+                                                        "a",
+                                                    ),
+                                                    span: Span {
+                                                        start: 44,
+                                                        end: 45,
+                                                    },
+                                                },
+                                                "name",
+                                            ),
+                                            span: Span {
+                                                start: 44,
+                                                end: 50,
+                                            },
+                                        },
+                                    },
+                                    span: Span {
+                                        start: 44,
+                                        end: 50,
+                                    },
+                                },
+                            ),
+                            span: Span {
+                                start: 44,
+                                end: 50,
+                            },
+                        },
                     ],
                     pattern: BoundPatternGraph {
                         nodes: [
@@ -44,31 +97,7 @@ BoundParsedStatement {
                                         LabelId(1),
                                     ),
                                 ],
-                                props: [
-                                    (
-                                        Known(
-                                            PropKeyId(1),
-                                        ),
-                                        Expr {
-                                            kind: PropertyAccess(
-                                                Expr {
-                                                    kind: Variable(
-                                                        "a",
-                                                    ),
-                                                    span: Span {
-                                                        start: 44,
-                                                        end: 45,
-                                                    },
-                                                },
-                                                "name",
-                                            ),
-                                            span: Span {
-                                                start: 44,
-                                                end: 50,
-                                            },
-                                        },
-                                    ),
-                                ],
+                                props: [],
                                 span: Span {
                                     start: 27,
                                     end: 52,

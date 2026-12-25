@@ -34,6 +34,7 @@ use grax_storage::{Catalog, StorageError};
 
 use crate::ast::{BinaryOp, Expr, ExprKind};
 use crate::logical::first_aggregate;
+use crate::optimize::collect_variable_names;
 use crate::pattern::{Direction, NodePattern, PatternPath, RelPattern, VarLength};
 use crate::span::Span;
 use crate::statement::{
@@ -273,6 +274,9 @@ impl BoundPatternGraph {
     /// that scan (there is no logical plan yet); it only needs to make the fact
     /// machine-checkable, which a plain `Option`-typed resolution already does — this method
     /// just names the derived condition.
+    ///
+    /// A relationship whose range starts at zero is not counted: it matches its start node with no
+    /// relationship, whatever it names.
     pub fn has_unknown_name(&self) -> bool {
         self.nodes.iter().any(|n| {
             n.labels.iter().any(|l| matches!(l, BoundLabel::Unknown(_)))
@@ -280,10 +284,12 @@ impl BoundPatternGraph {
                     .iter()
                     .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
         }) || self.edges.iter().any(|e| {
-            matches!(e.rel_type, BoundRelType::Unknown(_))
-                || e.props
-                    .iter()
-                    .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
+            // A range that starts at zero matches its start node with no relationship at all.
+            !e.var_length.as_ref().is_some_and(|v| v.min == Some(0))
+                && (matches!(e.rel_type, BoundRelType::Unknown(_))
+                    || e.props
+                        .iter()
+                        .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_))))
         })
     }
 }
@@ -980,7 +986,98 @@ impl<'c, C: Catalog> Binder<'c, C> {
             });
         }
 
+        for predicate in self.defer_cross_references(&mut graph, &mut working, scope)? {
+            bound_matches.push(BoundMatchClause {
+                span: predicate.span,
+                where_clause: Some(predicate),
+            });
+        }
+
         Ok((bound_matches, graph, working, owned_where_clauses))
+    }
+
+    /// An inline property entry is checked where its node or relationship is first produced. One
+    /// that reads another variable this part's pattern binds may run before that variable is
+    /// bound, so it is taken out of `graph` and returned as a `WHERE` predicate, which runs after
+    /// the whole pattern. An unnamed element gets a name no statement can write. A
+    /// variable-length relationship's map is left alone (it is refused later).
+    fn defer_cross_references(
+        &mut self,
+        graph: &mut BoundPatternGraph,
+        working: &mut Scope,
+        incoming: &Scope,
+    ) -> Result<Vec<Expr>, BindError> {
+        let carried: HashSet<Slot> = incoming.by_name.values().map(|&(slot, _)| slot).collect();
+        let local: HashSet<Slot> = graph
+            .nodes
+            .iter()
+            .map(|n| n.slot)
+            .chain(graph.edges.iter().filter_map(|e| e.slot))
+            .filter(|slot| !carried.contains(slot))
+            .collect();
+        let mut predicates = Vec::new();
+        let mut node_slots: Vec<Option<Slot>> = graph.nodes.iter().map(|n| Some(n.slot)).collect();
+        let elements = graph
+            .nodes
+            .iter_mut()
+            .zip(&mut node_slots)
+            .map(|(n, slot)| (slot, ScopeKind::Node, &mut n.props))
+            .chain(
+                graph
+                    .edges
+                    .iter_mut()
+                    .filter(|e| e.var_length.is_none())
+                    .map(|e| (&mut e.slot, ScopeKind::Edge, &mut e.props)),
+            );
+        for (slot, kind, props) in elements {
+            let mut kept = Vec::with_capacity(props.len());
+            for (key, value) in std::mem::take(props) {
+                let mut names = std::collections::HashSet::new();
+                collect_variable_names(&value, &mut names);
+                let reads_another = names.iter().any(|name| {
+                    working
+                        .by_name
+                        .get(name)
+                        .is_some_and(|&(read, _)| local.contains(&read) && Some(read) != *slot)
+                });
+                if !reads_another {
+                    kept.push((key, value));
+                    continue;
+                }
+                let owner = *slot.get_or_insert_with(|| self.fresh_slot());
+                let named = working
+                    .by_name
+                    .iter()
+                    .filter(|(_, &(s, _))| s == owner)
+                    .map(|(name, _)| name)
+                    .min()
+                    .cloned();
+                let name = match named {
+                    Some(name) => name,
+                    None => {
+                        let name = format!(" {}", owner.0);
+                        working.by_name.insert(name.clone(), (owner, kind));
+                        name
+                    }
+                };
+                let key = match key {
+                    BoundPropKey::Known(id) => self.catalog.propkey_name(id)?.unwrap_or_default(),
+                    BoundPropKey::Unknown(name) => name,
+                };
+                let span = value.span;
+                let expr = |kind| Expr { kind, span };
+                predicates.push(expr(ExprKind::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: Box::new(expr(ExprKind::PropertyAccess(
+                        Box::new(expr(ExprKind::Variable(name))),
+                        key,
+                    ))),
+                    rhs: Box::new(value),
+                }));
+            }
+            *props = kept;
+        }
+        Ok(predicates)
     }
 
     /// Core-P6B ADR-082 clause 3: folds this part's own `MATCH`-origin node/edge identities into the
@@ -1181,10 +1278,13 @@ impl<'c, C: Catalog> Binder<'c, C> {
         c: &CreateClause,
         scope: &mut Scope,
     ) -> Result<BoundCreateClause, BindError> {
+        // A property map reads only what was bound before the clause: the entities the clause
+        // creates do not exist when their maps are evaluated.
+        let before = scope.clone();
         let patterns = c
             .patterns
             .iter()
-            .map(|p| self.bind_create_path(p, scope))
+            .map(|p| self.bind_create_path(p, &before, scope))
             .collect::<Result<_, _>>()?;
         Ok(BoundCreateClause {
             patterns,
@@ -1195,9 +1295,10 @@ impl<'c, C: Catalog> Binder<'c, C> {
     fn bind_create_path(
         &mut self,
         path: &PatternPath,
+        before: &Scope,
         scope: &mut Scope,
     ) -> Result<BoundCreatePath, BindError> {
-        let start = self.bind_create_node(&path.start, scope)?;
+        let start = self.bind_create_node(&path.start, before, scope)?;
         let mut steps = Vec::with_capacity(path.steps.len());
         for (rel, node) in &path.steps {
             if rel.var_length.is_some() {
@@ -1205,7 +1306,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             }
             let slot = self.bind_rel_variable(rel.variable.as_deref(), rel.span, scope)?;
             let rel_type = self.resolve_reltype_opt(rel.rel_type.as_deref())?;
-            let props = self.resolve_props(&rel.props, scope)?;
+            let props = self.resolve_props(&rel.props, before)?;
             let bound_edge = BoundCreateEdge {
                 slot,
                 rel_type,
@@ -1213,7 +1314,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 props,
                 span: rel.span,
             };
-            let bound_node = self.bind_create_node(node, scope)?;
+            let bound_node = self.bind_create_node(node, before, scope)?;
             steps.push((bound_edge, bound_node));
         }
         Ok(BoundCreatePath {
@@ -1226,6 +1327,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
     fn bind_create_node(
         &mut self,
         node: &NodePattern,
+        before: &Scope,
         scope: &mut Scope,
     ) -> Result<BoundCreateNode, BindError> {
         let has_shape = !node.labels.is_empty() || !node.props.is_empty();
@@ -1270,7 +1372,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             .iter()
             .map(|l| self.resolve_label(l))
             .collect::<Result<_, _>>()?;
-        let props = self.resolve_props(&node.props, scope)?;
+        let props = self.resolve_props(&node.props, before)?;
         Ok(BoundCreateNode {
             binding,
             labels,

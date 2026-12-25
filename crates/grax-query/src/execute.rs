@@ -54,7 +54,7 @@ use crate::bind::{
     BoundRemoveClause, BoundRemoveItem, BoundSetClause, BoundSetItem, BoundValueAnchorSource,
     NodeBinding, Slot,
 };
-use crate::eval::{eval, eval_predicate, EvalCtx};
+use crate::eval::{eval, eval_predicate, pred_eq_cell, property_of, EvalCtx};
 use crate::explain::render_plan_with_caps;
 use crate::logical::AggregateItem;
 use crate::optimize::{SeekAtom, SeekSource, ValueSource};
@@ -150,6 +150,13 @@ pub enum ExecError {
     /// A plan shape a later slice owns (see this module's top doc).
     #[error("unsupported in this slice: {0}")]
     Unsupported(&'static str),
+    /// A sort key takes a property, label or function result from a name that a computed item of
+    /// the same clause hides (`a.k AS a ... ORDER BY a.k + 1`), and is not written as an item.
+    #[error(
+        "ORDER BY reads '{0}', which this clause gives a computed value: write the sort key \
+         exactly as an item, or give that item another alias"
+    )]
+    HiddenSortName(String),
     /// `CREATE INDEX`/`DROP INDEX` was attempted through a `WriteTxn`-mediated entrypoint
     /// (`execute_write`/`execute_write_and_commit`) instead of [`crate::execute_ddl`]. V1
     /// index DDL is auto-commit only —
@@ -175,7 +182,9 @@ impl ExecError {
         match self {
             ExecError::UnknownParameter(_) => grax_core::ErrorCode::UnknownParameter,
             ExecError::InvalidSkipLimit(_) => grax_core::ErrorCode::InvalidArgument,
-            ExecError::Unsupported(_) => grax_core::ErrorCode::UnsupportedStatement,
+            ExecError::Unsupported(_) | ExecError::HiddenSortName(_) => {
+                grax_core::ErrorCode::UnsupportedStatement
+            }
             ExecError::DdlRequiresAutoCommit => grax_core::ErrorCode::DdlRequiresAutoCommit,
             ExecError::Traverse(source) => source.code(),
             ExecError::Storage(source) => source.code(),
@@ -239,25 +248,29 @@ fn correlated_value<R: QueryReadProduct>(
             grax_traverse::EvalCell::Value(value) => Some(value.clone()),
             _ => None,
         },
-        BoundValueAnchorSource::OtherField { slot, field } => match frame.get(slot.0) {
-            grax_traverse::EvalCell::Value(Value::Map(values)) => values.get(field).cloned(),
-            grax_traverse::EvalCell::Map(values) => match values.get(field) {
-                Some(grax_traverse::EvalCell::Value(value)) => Some(value.clone()),
+        BoundValueAnchorSource::OtherField { slot, field } => {
+            match property_of(frame.get(slot.0), field, view, db)? {
+                grax_traverse::EvalCell::Value(value) => Some(value),
                 _ => None,
-            },
-            _ => None,
-        },
+            }
+        }
         BoundValueAnchorSource::NodeProperty { slot, property } => {
-            let BoundPropKey::Known(property) = property else {
+            let cell = frame.get(slot.0);
+            let grax_traverse::EvalCell::NodeRef(node) = cell else {
                 return Ok(None);
             };
-            let grax_traverse::EvalCell::NodeRef(node) = frame.get(slot.0) else {
-                return Ok(None);
-            };
-            let snapshot = view
-                .node(*node, db)?
-                .ok_or(TraverseError::Dangling("node"))?;
-            snapshot.props.get(property).cloned()
+            match property {
+                BoundPropKey::Known(property) => {
+                    let snapshot = view
+                        .node(*node, db)?
+                        .ok_or(TraverseError::Dangling("node"))?;
+                    snapshot.props.get(property).cloned()
+                }
+                BoundPropKey::Unknown(name) => match property_of(cell, name, view, db)? {
+                    grax_traverse::EvalCell::Value(value) => Some(value),
+                    _ => None,
+                },
+            }
         }
     };
     Ok(value.filter(|value| !matches!(value, Value::Null)))
@@ -2044,6 +2057,7 @@ where
         rel_count: 0,
         incoming: None,
         writes: Vec::new(),
+        writing: query.segments.iter().any(plan_writes),
         cur_scope: &EMPTY_SCOPE,
         next_scope: None,
         terminal: false,
@@ -2710,6 +2724,8 @@ where
     incoming: Option<BoxedOp<'t, P>>,
     /// Every write clause compiled so far, in clause order. See [`Compiler::write_clause`].
     writes: Vec<WriteClause<'t, P>>,
+    /// Whether the statement has a write clause, in any part.
+    writing: bool,
     cur_scope: &'t BTreeMap<String, Slot>,
     next_scope: Option<&'t BTreeMap<String, Slot>>,
     terminal: bool,
@@ -3198,25 +3214,24 @@ where
                     } => VarTarget::Set(self.build_set(group, *key, *selected, seek)?),
                 };
                 let id = self.fresh_id_for(group);
-                let op: BoxedOp<'t, P> = self.maybe_timed(
+                let mut walk = VarLengthExpand::new(
                     id,
-                    Box::new(
-                        VarLengthExpand::new(
-                            id,
-                            child,
-                            self.topology,
-                            from.0,
-                            to.0,
-                            path_slot,
-                            *direction,
-                            rel_ty(rel_type),
-                            vmin,
-                            vmax,
-                            var_target,
-                        )
-                        .in_clause(*clause),
-                    ),
-                );
+                    child,
+                    self.topology,
+                    from.0,
+                    to.0,
+                    path_slot,
+                    *direction,
+                    rel_ty(rel_type),
+                    vmin,
+                    vmax,
+                    var_target,
+                )
+                .in_clause(*clause);
+                if max.is_none() {
+                    walk = walk.unbounded();
+                }
+                let op: BoxedOp<'t, P> = self.maybe_timed(id, Box::new(walk));
                 let checks = self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
                 let op = self.wrap_checks(group, op, checks);
                 let Some(edge_slot) = edge else {
@@ -3679,6 +3694,7 @@ where
                 params,
                 scope,
                 db,
+                strict: false,
             };
             for c in &checks {
                 let ok = match c {
@@ -3726,6 +3742,7 @@ where
                 params,
                 scope,
                 db,
+                strict: false,
             };
             Ok(eval_predicate(&predicate, frame, &ectx)? == Trilean::True)
         })
@@ -3770,7 +3787,7 @@ where
                         continue; // pass-through: same slot on both sides
                     }
                 }
-                proj_items.push((target, self.project_fn(item.expr.clone())));
+                proj_items.push((target, self.carried_fn(item.expr.clone())));
             }
             if proj_items.is_empty() {
                 return Ok(child);
@@ -3781,6 +3798,16 @@ where
     }
 
     fn project_fn(&self, expr: Expr) -> ProjectFn<'t> {
+        self.eval_fn(expr, false)
+    }
+
+    /// [`Compiler::project_fn`] for a value a later part or a write clause takes: in a writing
+    /// statement one that cannot be computed is an error.
+    fn carried_fn(&self, expr: Expr) -> ProjectFn<'t> {
+        self.eval_fn(expr, self.writing)
+    }
+
+    fn eval_fn(&self, expr: Expr, strict: bool) -> ProjectFn<'t> {
         let view = self.view;
         let catalog = self.catalog;
         let params = self.params;
@@ -3793,6 +3820,7 @@ where
                 params,
                 scope,
                 db,
+                strict,
             };
             eval(&expr, frame, &ectx)
         })
@@ -3813,6 +3841,7 @@ where
                 params,
                 scope: &scope,
                 db,
+                strict: false,
             };
             eval(&expr, frame, &ectx)
         })
@@ -3889,8 +3918,13 @@ where
                     out_slot: slot,
                 });
             } else {
+                let key = if self.terminal {
+                    self.project_fn(item.expr.clone())
+                } else {
+                    self.carried_fn(item.expr.clone())
+                };
                 groups.push(GroupColumn {
-                    key: self.project_fn(item.expr.clone()),
+                    key,
                     out_slot: slot,
                 });
             }
@@ -3944,7 +3978,12 @@ where
         if crate::logical::expr_contains_aggregate(arg) {
             return Err(ExecError::Unsupported("nested aggregate"));
         }
-        Ok((kind, Some(self.project_fn(arg.clone()))))
+        let arg = if self.terminal {
+            self.project_fn(arg.clone())
+        } else {
+            self.carried_fn(arg.clone())
+        };
+        Ok((kind, Some(arg)))
     }
 
     /// The write handle a write-clause compile step needs. `None` (a plain [`execute`] call given a
@@ -4034,7 +4073,7 @@ where
     ) -> Result<Vec<(PropKeyId, ProjectFn<'t>)>, ExecError> {
         props
             .iter()
-            .map(|(k, v)| Ok((self.resolve_prop_key(k)?, self.project_fn(v.clone()))))
+            .map(|(k, v)| Ok((self.resolve_prop_key(k)?, self.carried_fn(v.clone()))))
             .collect()
     }
 
@@ -4181,7 +4220,7 @@ where
             } => SetItemSpec::Property {
                 slot: slot.0,
                 key: self.resolve_prop_key(key)?,
-                value: self.project_fn(value.clone()),
+                value: self.carried_fn(value.clone()),
             },
             BoundSetItem::Label { slot, labels, .. } => {
                 let mut ids = Vec::with_capacity(labels.len());
@@ -4273,7 +4312,7 @@ where
         let items: Vec<ProjectFn<'t>> = clause
             .items
             .iter()
-            .map(|expr| self.project_fn(expr.clone()))
+            .map(|expr| self.carried_fn(expr.clone()))
             .collect();
 
         let id = self.fresh_id_for(group);
@@ -4294,7 +4333,8 @@ where
     /// key that reads a renamed variable (`b AS a ... ORDER BY a.k`) does not match by expression,
     /// because the items are written in the old names. It, and a key matching no column, is
     /// evaluated against the output columns where they hold all its names. A key that fits neither
-    /// is surfaced as [`ExecError::Unsupported`], never silently ordered by `NULL`.
+    /// is surfaced as [`ExecError::Unsupported`], never silently ordered by `NULL`; nor is a key
+    /// that reads a hidden name, which [`Self::refuse_hidden_sort_name`] rejects first.
     fn compile_order_by(
         &mut self,
         group: usize,
@@ -4302,6 +4342,7 @@ where
         input: &PhysicalPlan,
         items: &[OrderItem],
     ) -> Result<BoxedOp<'t, P>, ExecError> {
+        self.refuse_hidden_sort_name(input, items)?;
         let cols: Vec<SortColumn<'t>> = if let PhysicalPlan::Aggregate {
             items: agg_items, ..
         } = input
@@ -4322,24 +4363,15 @@ where
                     name,
                 )
             };
-            // A computed alias that hides an incoming variable: `a.k AS a`.
-            let hidden = |name: &str| {
-                self.cur_scope.contains_key(name)
-                    && columns.iter().any(|(e, alias, _)| {
-                        alias.as_deref() == Some(name) && !matches!(e.kind, ExprKind::Variable(_))
-                    })
-            };
             items
                 .iter()
                 .map(|it| {
                     // The identical item, unless a name in the key was handed to another variable.
-                    // Any other key is read in the new names, except that it may take nothing from
-                    // a hidden variable's new value, which would read as `NULL`.
+                    // Any other key is read in the new names.
                     let item = match_projected(&it.expr, &columns);
                     let new_names = (item.is_none() || reads_name(&it.expr, &moved))
                         && !crate::logical::expr_contains_aggregate(&it.expr)
-                        && !reads_name(&it.expr, &|name| !output_scope.contains_key(name))
-                        && !takes_from(&it.expr, &hidden);
+                        && !reads_name(&it.expr, &|name| !output_scope.contains_key(name));
                     let key = match item {
                         _ if new_names => {
                             self.project_fn_scoped(it.expr.clone(), output_scope.clone())
@@ -4387,6 +4419,46 @@ where
         };
         let id = self.fresh_id_for(group);
         Ok(self.maybe_timed(id, Box::new(Sort::new(id, child, cols, self.db))))
+    }
+
+    /// Refuse a sort key that takes a property, label or function result from a name a computed
+    /// item of this clause hides: the name holds the item's value there, and the read would be
+    /// `NULL`. A key written exactly as an item sorts by that item instead, unless it also reads a
+    /// name handed to another variable, which puts the whole key in the new names.
+    fn refuse_hidden_sort_name(
+        &self,
+        input: &PhysicalPlan,
+        keys: &[OrderItem],
+    ) -> Result<(), ExecError> {
+        let names: Vec<(Option<&str>, &Expr)> = match input {
+            PhysicalPlan::Projection { items, .. } => items
+                .iter()
+                .map(|i| (i.alias.as_deref(), &i.expr))
+                .collect(),
+            PhysicalPlan::Aggregate { items, .. } => items
+                .iter()
+                .map(|i| (i.alias.as_deref(), &i.expr))
+                .collect(),
+            _ => return Ok(()),
+        };
+        let moved = |name: &str| renames(names.iter().copied(), name);
+        for key in keys {
+            let as_item = names.iter().any(|(_, e)| expr_struct_eq(e, &key.expr))
+                && !reads_name(&key.expr, &moved);
+            if as_item {
+                continue;
+            }
+            let taken = names.iter().find_map(|&(alias, e)| {
+                let alias = alias.filter(|a| {
+                    !matches!(e.kind, ExprKind::Variable(_)) && self.cur_scope.contains_key(*a)
+                })?;
+                takes_from(&key.expr, &|name| name == alias).then_some(alias)
+            });
+            if let Some(name) = taken {
+                return Err(ExecError::HiddenSortName(name.to_owned()));
+            }
+        }
+        Ok(())
     }
 
     /// The slot of the projected item written exactly as `key`, where a computed item's alias hides
@@ -4462,12 +4534,30 @@ where
             params: self.params,
             scope: &EMPTY_SCOPE,
             db: self.db,
+            strict: false,
         };
         match eval(expr, &frame, &ectx)? {
             grax_traverse::EvalCell::Value(Value::Int(n)) if n >= 0 => Ok(n as u64),
             grax_traverse::EvalCell::Value(v) => Err(ExecError::InvalidSkipLimit(v)),
             _ => Err(ExecError::InvalidSkipLimit(Value::Null)),
         }
+    }
+}
+
+/// Whether `plan` has a write clause.
+fn plan_writes(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Scan(_) => false,
+        PhysicalPlan::Create { .. }
+        | PhysicalPlan::SetProp { .. }
+        | PhysicalPlan::Remove { .. }
+        | PhysicalPlan::Delete { .. } => true,
+        PhysicalPlan::Selection { input, .. }
+        | PhysicalPlan::Projection { input, .. }
+        | PhysicalPlan::Aggregate { input, .. }
+        | PhysicalPlan::OrderBy { input, .. }
+        | PhysicalPlan::Skip { input, .. }
+        | PhysicalPlan::Limit { input, .. } => plan_writes(input),
     }
 }
 
@@ -4484,7 +4574,8 @@ fn is_projection_tail(plan: &PhysicalPlan) -> bool {
 }
 
 /// `actual = eval(value)` under predicate equality — the residual test for an inline pattern
-/// property. A non-scalar value (an entity/container) is a definite mismatch.
+/// property. A scalar or list value is compared as in `WHERE`; only an entity, path or map is a
+/// definite mismatch.
 fn prop_matches<R: QueryReadProduct>(
     actual: &Value,
     value: &Expr,
@@ -4493,6 +4584,10 @@ fn prop_matches<R: QueryReadProduct>(
 ) -> Result<bool, TraverseError> {
     match eval(value, frame, ectx)? {
         grax_traverse::EvalCell::Value(v) => Ok(cmp::pred_eq(actual, &v) == Trilean::True),
+        list @ grax_traverse::EvalCell::List(_) => {
+            let actual = grax_traverse::EvalCell::Value(actual.clone());
+            Ok(pred_eq_cell(&actual, &list) == Trilean::True)
+        }
         _ => Ok(false),
     }
 }
@@ -4500,8 +4595,9 @@ fn prop_matches<R: QueryReadProduct>(
 fn rel_ty(rt: &BoundRelType) -> Option<RelTypeId> {
     match rt {
         BoundRelType::Known(id) => Some(*id),
-        // `Any` matches every type; `Unknown` is short-circuited to `EmptyScan` before lowering, so
-        // it is unreachable here — treated as untyped defensively rather than panicking.
+        // `Any` matches every type. `Unknown` reaches here only on a range that starts at zero, and
+        // is read as untyped: that is safe only because `physical::longest_path` caps the range at
+        // zero, so no relationship is followed. Any other unknown name makes an `EmptyScan`.
         BoundRelType::Any | BoundRelType::Unknown(_) => None,
     }
 }

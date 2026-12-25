@@ -299,23 +299,26 @@ export function testFileProblems(
   ];
 }
 
-/** The JSON cases of the server's wire corpus, each of which one test decodes or refuses. */
-export const CORPUS_CASES = 137;
+/**
+ * The JSON cases of the server's wire corpus, each of which one test decodes, refuses, or names as
+ * one the browser does not read.
+ */
+export const CORPUS_CASES = 145;
 const CORPUS_TEST =
-  /\/test\/fixtures\/cells\.test\.ts: fixture cells > (?:decodes (\S+)|refuses (\S+) as \S+)$/;
+  /\/test\/fixtures\/cells\.test\.ts: fixture cells > (?:decodes (\S+)|refuses (\S+) as \S+|leaves (\S+) unread)$/;
 
 export function corpusProblems(ids: string[], results: TestResult[]): string[] {
   const decoded = results
     .filter(({ status }) => status === 'passed')
     .map(({ name }) => CORPUS_TEST.exec(name))
-    .map((found) => found?.[1] ?? found?.[2]);
+    .map((found) => found?.[1] ?? found?.[2] ?? found?.[3]);
   return [
     ...(ids.length === CORPUS_CASES
       ? []
       : [`the corpus has ${ids.length} JSON cases, not ${CORPUS_CASES}`]),
     ...ids
       .filter((id) => decoded.filter((other) => other === id).length !== 1)
-      .map((id) => `not decoded or refused once: ${id}`),
+      .map((id) => `not decoded, refused or left once: ${id}`),
   ];
 }
 

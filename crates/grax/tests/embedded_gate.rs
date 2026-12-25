@@ -286,7 +286,11 @@ mod embedded_gate {
         let err = db
             .session()
             .run("MATCH (p:Person) WHERE p.name = 'Ada' DELETE p", params! {});
-        assert!(err.is_err(), "deleting a node with edges must fail");
+        assert_eq!(
+            err.err().map(|e| e.code()),
+            Some(grax_core::ErrorCode::NodeHasEdges),
+            "deleting a node with edges must fail"
+        );
         assert_eq!(
             person_count(db),
             3,
@@ -520,7 +524,11 @@ mod embedded_gate {
             .unwrap();
         // Ada has an edge → plain DELETE fails, poisoning the facade transaction.
         let err = tx.run("MATCH (p:Person) WHERE p.name = 'Ada' DELETE p", params! {});
-        assert!(err.is_err(), "the failing statement must error");
+        assert_eq!(
+            err.err().map(|e| e.code()),
+            Some(grax_core::ErrorCode::NodeHasEdges),
+            "the failing statement must error"
+        );
 
         // A further run refuses with RollbackOnly (not a fresh execution).
         let after = tx.run("CREATE (:Person {name: 'Late'})", params! {});
@@ -657,7 +665,16 @@ mod embedded_gate {
             "MATCH (p:Person) CREATE (x:Ghost {ok: 1})-[:KNOWS]->(y:Ghost {bad: p})",
             params! {},
         );
-        assert!(err.is_err(), "the partial write must fail");
+        assert!(
+            matches!(
+                err,
+                Err(grax::Error::Exec(grax_query::ExecError::Traverse(
+                    grax_traverse::TraverseError::NotAPropertyValue(_)
+                )))
+            ),
+            "the partial write must fail on the node used as a value, got {:?}",
+            err.err()
+        );
 
         let ghosts = db
             .session()
@@ -2243,7 +2260,11 @@ mod embedded_gate {
             // ...then an ordinary EXECUTION error poisons the txn: Ada has an outgoing :KNOWS edge, so a
             // plain (non-detach) DELETE fails.
             let err = tx.run("MATCH (p:Person) WHERE p.name = 'Ada' DELETE p", params! {});
-            assert!(err.is_err(), "deleting an edge-bearing node must error");
+            assert_eq!(
+                err.err().map(|e| e.code()),
+                Some(grax_core::ErrorCode::NodeHasEdges),
+                "deleting an edge-bearing node must error"
+            );
 
             // Clause 1 — a further `run` refuses with RollbackOnly (never a fresh execution).
             let after = tx.run("CREATE (:Person {name: 'Late'})", params! {});
@@ -2271,7 +2292,11 @@ mod embedded_gate {
             tx2.run("CREATE (:Person {name: 'Zoe', age: 20})", params! {})
                 .unwrap();
             let err2 = tx2.run("MATCH (p:Person) WHERE p.name = 'Ada' DELETE p", params! {});
-            assert!(err2.is_err(), "deleting an edge-bearing node must error");
+            assert_eq!(
+                err2.err().map(|e| e.code()),
+                Some(grax_core::ErrorCode::NodeHasEdges),
+                "deleting an edge-bearing node must error"
+            );
 
             // Clause 3 — `rollback()` is PERMITTED on a poisoned txn: it consumes the txn and returns
             // cleanly (no RollbackOnly refusal, no panic), discarding the pre-error CREATE. This is the

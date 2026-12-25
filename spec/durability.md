@@ -243,9 +243,18 @@ reported open and refuses nothing; only backup's space preflight enforces.
 - The dedicated server writer may opportunistically drain up to `max_write_batch_size` already-
   queued plain writes into one physical `WriteTxn` and one `Immediate` commit. Default `32`; `1`
   disables coalescing. The drain never waits for a timer and never includes dispatch/DDL jobs.
+- A group takes no further member once it has run for 50 ms, has used a quarter of
+  `max_write_mutations` or `max_write_bytes`, or a member that has run, or the next one while it
+  is still live, has less left before its deadline than twice the time the group has taken (50 ms
+  at most). A member that has run and was cancelled ends it too. It commits, and the drained members it did not run go first in the next one, in the
+  order they arrived.
+- A queued write's parameters are charged to the memory ceiling before it is queued, and the charge
+  is held until the job is dropped. A request whose parameters do not fit is refused with
+  `ResourceLimit`.
 - Each request keeps its own terminal result, cancellation/deadline token, registration, and
   bounded response. No success is published before the shared physical commit returns.
-- A write never fails because of a neighbour's limits or errors. A poisoning or mutation-bearing
+- A write never fails because of a neighbour's limits or errors (queued parameters count against
+  the shared memory ceiling, as other requests' memory does). A poisoning or mutation-bearing
   statement failure (a crossed write limit or a memory refusal included), a panic, or a late
   cancellation, deadline or control failure rolls back the shared transaction. Since nothing was
   committed, the unanswered members then run again one at a time, in order, each with its own

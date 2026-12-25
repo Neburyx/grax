@@ -1169,11 +1169,13 @@ control plus the existing bounded engine channel. If a single row cannot fit its
 the stream ends with a `ResponseBufferOverflow` Status. A slow consumer stalls downstream polling; the
 already-bounded engine channel then applies the existing slow-client timeout/reclamation. A
 connection whose socket takes nothing for that timeout while the server has bytes for it is closed,
-with every call on it, over HTTP as over gRPC. While a listener is stopping, the limit on a blocked
-write is that timeout or a quarter of the transport join deadline, whichever is less, and a gRPC
-connection with no call the server is still working on, on which nothing moves for as long, is closed
-too. Client
-disconnect (body drop) drops the stream, which drops the read handle, cancels the producer, and
+with every call on it, over HTTP as over gRPC. So is, on the HTTP port, an HTTP/2 connection with
+calls that all wait for their client, of which the client takes nothing for that timeout. While a
+listener is stopping, the limit on a blocked write is that timeout or a quarter of the transport
+join deadline, whichever is less, and a connection with no call the server is still working on, on
+which nothing moves for as long, is closed too (on the HTTP port, pings and window updates of an
+HTTP/2 connection that has calls do not count as moving). Client disconnect (body drop) drops the
+stream, which drops the read handle, cancels the producer, and
 releases its snapshot/permit/reservations. The effective normalized request deadline (from HTTP input,
 gRPC metadata/protobuf input, or server default) bounds BOTH the wait for
 an execution permit (a read still QUEUED behind saturated permits) and the first-columns wait: an

@@ -471,18 +471,25 @@ independently-tracked budgets.
 A buffered answer that is waiting to be sent is in neither count: of these, only `reserved_bytes()`
 shows it.
 
-A slow or disconnected client is reclaimed, never left holding a resource indefinitely, though
-reclamation timing differs by where in the lifecycle the read is: `slow_client_timeout` reclaims a
-stalled read's execution slot; a read cancelled **while still queued** (not yet holding an
-execution permit) releases its inflight permit and channel-slot reservation immediately, and the
-next FIFO waiter proceeds right away; a dropped handle on an **active** read cancels its token
-immediately, but the `spawn_blocking` producer is not force-abortable — it keeps its execution
-permit and snapshot until it observes the cancellation at its next checkpoint and unwinds, so that
-release is **eventual**, not instantaneous. Either way, no lock and no manual ticket table are
-involved. A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes,
-until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`. One
-case has no limit: over HTTP/2 on the HTTP port, a client that grants no flow-control window gives the
-server nothing to write, so the answer and its slot stay held for as long as it keeps the connection.
+A slow or disconnected client is reclaimed, never left holding a resource indefinitely (except over
+gRPC: a call whose client takes none of its response keeps its inflight slot and the batches queued
+for it, with their memory, for as long as its connection lasts), though reclamation timing differs
+by where in the lifecycle the read is: `slow_client_timeout` reclaims a stalled read's execution
+slot; a read cancelled **while still queued** (not yet holding an execution permit) releases its
+inflight permit and channel-slot reservation immediately, and the next FIFO waiter proceeds right
+away; a dropped handle on an **active** read cancels its token immediately, but the `spawn_blocking`
+producer is not force-abortable — it keeps its execution permit and snapshot until it observes the
+cancellation at its next checkpoint and unwinds, so that release is **eventual**, not instantaneous.
+Either way, no lock and no manual ticket table are involved. A read's buffered JSON answer keeps its
+inflight slot, and the charge for its own bytes, until it is sent; an answer that does not fit the
+memory ceiling is refused with `ResourceLimit`.
+
+Over HTTP/2 the HTTP listener also closes a connection on which every call waits for its client and
+the client takes nothing of any of them for `slow_client_timeout`, so that an answer it holds is
+given back. A connection with no call stays open, and one with a call the server is still working on,
+or whose request body is still arriving, is not closed for this. The client must return flow-control
+credit within the limit: with a 2 MiB window, returned in halves, that is about 35 KiB/s at the
+default.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the
@@ -501,19 +508,18 @@ even though its connection is kept, so a client that takes longer than that over
 rows loses the read (at 256 KiB/s, a batch of 8 MiB at the default 30 s).
 
 Once a listener is stopping, the limit on a blocked write becomes `slow_client_timeout` or a quarter
-of the transport join deadline, whichever is less, and gRPC gains a second bound: a connection with
-no call the server is still working on, on which nothing moves for that long, is failed. A call whose
-client makes no room for its response does not count. The row channel's limit does not change.
+of the transport join deadline, whichever is less, and each listener gains a second bound: a
+connection with no call the server is still working on, on which nothing moves for that long, is
+failed (over HTTP/2 on the HTTP port, while it has calls, only what is taken of their answers
+counts: pings and window updates do not). A request is a call from its head on, so one whose body is
+still arriving counts; a call whose client makes no room for its response does not. The row
+channel's limit does not change.
 
 So the slowest client that is not cut is faster while stopping. At the defaults the bound is 7.5 s
-instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and
-220 KiB/s with a macOS client, from the same loopback measurements. Over gRPC the client must also
-return flow-control credit within the bound: with hyper's 2 MiB window, returned in 1 MiB steps, a
-client below about 140 KiB/s is cut part-way.
-
-The second bound is the gRPC listener's alone. The HTTP listener also speaks HTTP/2 and counts no
-calls there, so a client that is silent on such a connection can hold its shutdown until the join
-deadline.
+instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and 220
+KiB/s with a macOS client, from the same loopback measurements. Over gRPC, and over HTTP/2 on the
+HTTP port, the client must also return flow-control credit within the bound: with hyper's 2 MiB
+window, returned in 1 MiB steps, a client below about 140 KiB/s is cut part-way.
 
 ## Lifecycle
 

@@ -694,6 +694,7 @@ impl HttpAdapter {
                 post(crate::operator_routes::handle_compaction),
             )
             .route("/admin/backup", post(crate::operator_routes::handle_backup))
+            .layer(axum::middleware::from_fn(crate::write_limit::count_call))
             .layer(crate::request_checks::layer(&state.service))
             .with_state(state)
     }

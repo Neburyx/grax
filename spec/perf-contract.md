@@ -91,6 +91,9 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
   partly cleaned index generations, the key a cleanup resumes after: one key each, no longer than an
   encoded value's `prop_index` key (the index key bound plus 16 bytes). It is retained state, not
   staging, and is not charged.
+- **Open adjacency cursors are not charged.** An open adjacency cursor's memory (4,096 nominal bytes
+  per cursor) is not charged; it follows the number of open cursors, not the amount of data. A known
+  limit: the governor is not connected to the topology.
 - **Variable-length traversal is `O(depth)` on both storage backings.**
   `VarLengthExpand`'s resumable DFS holds one neighbor cursor per current-path node, so its resident
   state scales with **path depth, not the enumerated-path count** (DFS, never a BFS frontier). On the

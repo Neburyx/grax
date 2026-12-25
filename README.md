@@ -70,6 +70,11 @@ It takes two optional positional arguments after `--`: a database path (a direct
 `grax.db`, created if missing) and a bind address (default `127.0.0.1:8080`). The example serves HTTP only and binds loopback
 only; it rejects non-loopback addresses.
 
+Warning: until the server checks where a request comes from, do not run it on a machine where you also
+browse web pages you do not trust, and do not keep data in it that you cannot lose. Listening on
+127.0.0.1 only does not change this. This applies to both the example server and the `grax-server`
+binary.
+
 In a second terminal, connect with the REPL
 ([`crates/grax-cli/src/main.rs`](crates/grax-cli/src/main.rs)). This starts an interactive session:
 
@@ -99,8 +104,8 @@ bash scripts/grax-query.sh 'MATCH (p:Person) RETURN p.name AS name, p.age AS age
 bash scripts/grax-query.sh --health
 ```
 
-The example server has no authentication or TLS. gRPC is provided by the `grax-server` library
-(`serve_grpc`); the example does not serve it.
+The example server has no authentication or TLS. See the warning under Quick start above. gRPC is
+provided by the `grax-server` library (`serve_grpc`); the example does not serve it.
 
 ## Query language
 

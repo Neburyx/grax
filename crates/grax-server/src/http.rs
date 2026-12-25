@@ -646,6 +646,7 @@ impl HttpAdapter {
             .route("/index-jobs/{id}", get(crate::admin::handle_get_index_job))
             // Phase 5 Slice 18.2: the read-only schema enumeration.
             .route("/schema", get(crate::admin::handle_get_schema))
+            .layer(crate::request_checks::layer(&state.service))
             .with_state(state)
     }
 }
@@ -792,6 +793,8 @@ pub(crate) enum HttpAdapterError {
     /// → `InvalidArgument`/400 (a structured-field validation error, decision D1). Distinct input
     /// surface from the statement path's `SyntaxError`.
     InvalidArgument,
+    /// A request that needs a JSON content type has none → `InvalidArgument`/415.
+    UnsupportedMediaType,
     /// The immutable service capability snapshot failed construction before transport projection.
     Capability(CapabilitySnapshotFailureCode),
     /// A structurally-impossible internal state (decision D1) → `InternalError`/500 — e.g. a
@@ -803,8 +806,8 @@ pub(crate) enum HttpAdapterError {
 impl HttpAdapterError {
     /// The stable, transport-neutral classification of this error — exhaustive, no wildcard. Used
     /// only for the response BODY's sanitized message text; the HTTP STATUS comes from
-    /// [`HttpAdapterError::status`] instead (Slice 14a, Design Decision D2b — two adapter-native
-    /// request-input variants need a fixed `400` regardless of their `code()`).
+    /// [`HttpAdapterError::status`] instead (Slice 14a, Design Decision D2b — some adapter-native
+    /// request-input variants have a status of their own, whatever their `code()` maps to).
     fn code(&self) -> ErrorCode {
         match self {
             HttpAdapterError::BodyRead => ErrorCode::CodecError,
@@ -815,9 +818,9 @@ impl HttpAdapterError {
             HttpAdapterError::Encode(e) => e.code(),
             HttpAdapterError::Admin(e) => e.code(),
             HttpAdapterError::AdminNotFound => ErrorCode::IndexJobNotFound,
-            HttpAdapterError::InvalidPathId | HttpAdapterError::InvalidArgument => {
-                ErrorCode::InvalidArgument
-            }
+            HttpAdapterError::InvalidPathId
+            | HttpAdapterError::InvalidArgument
+            | HttpAdapterError::UnsupportedMediaType => ErrorCode::InvalidArgument,
             HttpAdapterError::Capability(code) => code.error_code(),
             HttpAdapterError::Internal => ErrorCode::InternalError,
         }
@@ -830,12 +833,14 @@ impl HttpAdapterError {
     /// Bad Request` regardless of the `ErrorCode` their [`HttpAdapterError::code`] happens to reuse
     /// for message purposes (both surface as `ErrorCode::CodecError`, which maps to `500` at the
     /// core-code level per D2, because that core code's real meaning is a storage-side codec
-    /// failure — not "you sent invalid JSON"). Every other variant derives its status from
-    /// [`http_status_for`] of its `code()` (a `Query`/`Encode` failure gets its true,
+    /// failure — not "you sent invalid JSON"). [`HttpAdapterError::UnsupportedMediaType`] is `415
+    /// Unsupported Media Type`, though its `code()` is `InvalidArgument`. Every other variant
+    /// derives its status from [`http_status_for`] of its `code()` (a `Query`/`Encode` failure gets its true,
     /// exhaustively-mapped status).
     fn status(&self) -> StatusCode {
         match self {
             HttpAdapterError::BodyRead | HttpAdapterError::Decode(_) => StatusCode::BAD_REQUEST,
+            HttpAdapterError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             HttpAdapterError::RequestTooLarge
             | HttpAdapterError::Query(_)
             | HttpAdapterError::Control(_)
@@ -2608,7 +2613,7 @@ mod phase5_tests {
             assert!(response.headers().contains_key("x-request-id"));
             assert_eq!(
                 response_bytes(response).await,
-                Bytes::from_static(br#"{"format_version":2}"#)
+                Bytes::from_static(br#"{"format_version":3}"#)
             );
         }
 
@@ -3037,7 +3042,7 @@ mod phase5_tests {
             "params": {},
             "mode": "read",
             "framing": "json",
-            "format_version": 2
+            "format_version": 3
         })
         .to_string();
         let malformed_http = app
@@ -3078,7 +3083,7 @@ mod phase5_tests {
             "params": {},
             "mode": "read",
             "framing": "json",
-            "format_version": 2
+            "format_version": 3
         })
         .to_string();
         let noncanonical_http = app
@@ -3752,7 +3757,7 @@ mod phase5_tests {
             let handle = WireQueryHandle::from_bytes([index as u8 + 20; 16]);
             let before = service.query_registry_counts_for_test();
             let raw = format!(
-                r#"{{"query_handle":"{}","requested_deadline":{payload},"statement":"RETURN 1 AS n","params":{{}},"mode":"read","framing":"json","format_version":2}}"#,
+                r#"{{"query_handle":"{}","requested_deadline":{payload},"statement":"RETURN 1 AS n","params":{{}},"mode":"read","framing":"json","format_version":3}}"#,
                 handle.as_str()
             );
             let response = app

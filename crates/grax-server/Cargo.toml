@@ -60,6 +60,8 @@ rustix.workspace = true
 # unified on for this crate's own test and bench targets by the self dev-dependency below, so no
 # gate stage or command line names it.
 occupier-hold = []
+# Test seam: `GRAX_HOST_SELECTOR` names a failure of the start. Unified on as `occupier-hold` is.
+host-selectors = []
 
 [build-dependencies]
 # Deterministic build-time codegen of the server-only Tower service module from `proto/grax.proto`.
@@ -87,9 +89,9 @@ http-body-util.workspace = true
 # Unifies the `fault-injection` feature on for this crate's own test targets (`service.rs` and
 # `phase5_gate.rs` arm the neutral `FaultPlan` seam on a storage handle), under a `--workspace` build.
 grax-storage = { path = "../grax-storage", default-features = false, features = ["fault-injection"] }
-# Unifies the `occupier-hold` feature on for this crate's own test and bench targets. It takes no
+# Unifies the `occupier-hold` and `host-selectors` features on for this crate's own test and bench targets. It takes no
 # default; a normal build never sees it.
-grax-server = { path = ".", default-features = false, features = ["occupier-hold"] }
+grax-server = { path = ".", default-features = false, features = ["host-selectors", "occupier-hold"] }
 # Test-only (Slice 13b): `tower::ServiceExt::oneshot` drives the `axum::Router` in-process, with no
 # socket bind. Never a production dependency (Slice 13b builds only the `Router`, not a served
 # binary).

@@ -99,7 +99,7 @@ print(json.dumps({
     "params": params,
     "mode": os.environ["GRAX_MODE"],
     "framing": os.environ["GRAX_FRAMING"],
-    "format_version": 2,
+    "format_version": 3,
 }))
 PY
 )"

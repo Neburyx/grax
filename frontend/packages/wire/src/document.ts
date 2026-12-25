@@ -3,7 +3,7 @@ import { WireError } from './error.ts';
 import { type Node, readDocument, stringOf } from './reader.ts';
 
 /** The one wire version that is read. */
-const VERSION = 2n;
+export const VERSION = 3n;
 export const U32_MAX = (1n << 32n) - 1n;
 export const U64_MAX = (1n << 64n) - 1n;
 

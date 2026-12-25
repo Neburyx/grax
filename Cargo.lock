@@ -842,6 +842,7 @@ dependencies = [
  "rocksdb-spike-workload",
  "rustix",
  "serde",
+ "syn 2.0.119",
  "thiserror",
 ]
 

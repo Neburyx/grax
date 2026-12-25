@@ -12,8 +12,8 @@ const MOST_ROWS = 10_000;
 const MOST_BYTES = 52_428_800;
 const MAX_RECORD = 1_048_576;
 /** 54 bytes, the newline included. */
-const HEADER = '{"kind":"header","format_version":2,"columns":["é"]}\n';
-const meta = `"format_version":2,"handle":"${HANDLE}"`;
+const HEADER = '{"kind":"header","format_version":3,"columns":["é"]}\n';
+const meta = `"format_version":3,"handle":"${HANDLE}"`;
 const clean = (rows: number) =>
   `{"kind":"terminal",${meta},"body":{"kind":"clean","stats":{"rows_returned":${rows}}}}\n`;
 
@@ -58,7 +58,7 @@ function answer(pieces: Uint8Array[]) {
   vi.stubGlobal('fetch', async (url: string, { signal }: { signal: AbortSignal }) => {
     if (url === '/query/cancel') {
       read.cancels++;
-      return new Response('{"format_version":2}');
+      return new Response('{"format_version":3}');
     }
     read.signal = signal;
     return new Response(body);

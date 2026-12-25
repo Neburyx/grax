@@ -3,6 +3,7 @@
  * for its form or size is refused here, naming only the kind of fault.
  */
 import { BASE64, type Cell, deeper, MAX_BYTES as MAX_CELL, RESERVED } from './cells.ts';
+import { VERSION } from './document.ts';
 import { WireError, type WireErrorKind } from './error.ts';
 import { utf8Length } from './health.ts';
 
@@ -263,13 +264,13 @@ function requestText(request: StatementRequest): string {
   if (!['json', 'ndjson'].includes(framing)) throw invalid();
   // Only `null` and nothing mean no deadline: anything else is taken for one, and judged.
   const deadline = requestedDeadline == null ? 'null' : encodeRequestedDeadline(requestedDeadline);
-  const body = `{"query_handle":${handle(request.queryHandle)},"requested_deadline":${deadline},"statement":${quoted(statement, MAX_BODY)},"params":${paramsOf(params)},"mode":"${mode}","framing":"${framing}","format_version":2}`;
+  const body = `{"query_handle":${handle(request.queryHandle)},"requested_deadline":${deadline},"statement":${quoted(statement, MAX_BODY)},"params":${paramsOf(params)},"mode":"${mode}","framing":"${framing}","format_version":${VERSION}}`;
   if (utf8Length(body) > MAX_BODY) throw tooLarge();
   return body;
 }
 
 export function encodeCancelRequest(queryHandle: string): string {
-  return `{"format_version":2,"handle":${handle(queryHandle)},"control":{"reserved":{}}}`;
+  return `{"format_version":${VERSION},"handle":${handle(queryHandle)},"control":{"reserved":{}}}`;
 }
 
 /** A label or a property as the server takes it for an index. */
@@ -284,7 +285,7 @@ function identifier(value: unknown): string {
 export function encodeIndexDdlRequest(request: { label: string; property: string }): string {
   return encoding(() => {
     const { label, property } = request;
-    const body = `{"label":${identifier(label)},"property":${identifier(property)},"format_version":2}`;
+    const body = `{"label":${identifier(label)},"property":${identifier(property)},"format_version":${VERSION}}`;
     // Only ASCII, so a unit is a byte.
     if (body.length > MAX_BODY) throw tooLarge();
     return body;

@@ -280,7 +280,7 @@ describe('the wait after Stop', () => {
   const unfit: [string, string, object][] = [
     ['rows that the terminal does not count', header + row + clean, { failure: 'malformed' }],
     ['a stream with no terminal', header, { failure: 'malformed' }],
-    ['a document cut short', '{"format_version":2,', { failure: 'malformed' }],
+    ['a document cut short', '{"format_version":3,', { failure: 'malformed' }],
   ];
 
   it.each([...answered, ...unfit])(

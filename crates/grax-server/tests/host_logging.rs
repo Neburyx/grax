@@ -204,8 +204,11 @@ fn lines(written: &Mutex<Vec<u8>>) -> Vec<String> {
 
 const RELEASED: &str = "event=database_close status=released";
 
+const FAILED_RESULT: &str =
+    "event=exit exit=shutdown_step_failed result=failed_steps release=released";
+
 fn failed_log(outcome: &str) -> String {
-    format!("event=failed exit=shutdown_step_failed detail=log_close log={outcome}")
+    format!("event=failed exit=shutdown_step_failed detail=log_close log={outcome} health=healthy")
 }
 
 /// A run over streams of which only the error stream's log flush is special.
@@ -236,7 +239,7 @@ fn a_subscriber_already_installed_refuses_the_service() {
                 lines,
                 [
                     "event=starting",
-                    "event=failed exit=service_refused detail=logging error=AlreadyInitialized",
+                    "event=failed exit=service_refused detail=logging error=AlreadyInitialized health=unknown",
                     RELEASED,
                 ]
             );
@@ -257,10 +260,14 @@ fn a_log_writer_that_panics_writes_nothing_and_fails_the_run() {
             }));
             let fixture = Fixture::new();
             let (run, lines) = run_with_log_flush(&fixture, &[], Box::new(|| panic!("{SECRET}")));
-            assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
+            assert_eq!(run.exit_class(), ExitClass::TaskPanicked);
             assert_eq!(
-                lines[lines.len() - 2..],
-                [RELEASED.to_owned(), failed_log("panicked")]
+                lines[lines.len() - 3..],
+                [
+                    RELEASED,
+                    "event=failed exit=task_panicked detail=log_close log=panicked health=healthy",
+                    "event=exit exit=task_panicked result=failed_steps release=released",
+                ]
             );
             assert_eq!(EARLIER.load(Ordering::SeqCst), 0);
             fixture.assert_released();
@@ -283,8 +290,12 @@ fn a_log_writer_that_errors_fails_a_successful_run_and_keeps_a_failed_class() {
             if case == 0 {
                 assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
                 assert_eq!(
-                    lines[lines.len() - 2..],
-                    [RELEASED.to_owned(), failed_log("failed")]
+                    lines[lines.len() - 3..],
+                    [
+                        RELEASED.to_owned(),
+                        failed_log("failed"),
+                        FAILED_RESULT.to_owned()
+                    ]
                 );
                 // Said after the log was closed: not a required line.
                 let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();
@@ -296,7 +307,7 @@ fn a_log_writer_that_errors_fails_a_successful_run_and_keeps_a_failed_class() {
                 assert_eq!(
                     lines[3..],
                     [
-                        "event=failed exit=service_refused detail=logging error=Other",
+                        "event=failed exit=service_refused detail=logging error=Other health=unknown",
                         RELEASED,
                     ]
                 );
@@ -333,7 +344,7 @@ fn a_blocked_log_writer_times_out_and_the_run_returns() {
             );
             // The writer is still inside the stream: the lines after the close are dropped.
             assert!(
-                lines.last().unwrap().starts_with("event=listening "),
+                lines.last().unwrap().starts_with("event=startup_report "),
                 "{lines:?}"
             );
             fixture.assert_released();
@@ -356,7 +367,7 @@ fn a_log_to_standard_output_uses_the_output_stream() {
         assert_eq!(on_output.load(Ordering::SeqCst), 1);
         assert_eq!(on_error.load(Ordering::SeqCst), 0);
         let logged = lines(&written);
-        assert_eq!(logged.len(), 4, "{logged:?}");
+        assert_eq!(logged.len(), 5, "{logged:?}");
         assert_eq!(logged[0], "event=identity");
         assert!(logged[1].starts_with("event=readiness "), "{logged:?}");
         assert!(logged[2].starts_with("event=listening "), "{logged:?}");
@@ -443,7 +454,10 @@ fn the_identity_reaches_the_log_and_standard_error_whatever_the_filter() {
             let identity: Vec<_> = error
                 .lines()
                 .filter(|line| line.contains("run_id"))
-                .filter(|line| !line.contains("listening") && !line.contains("readiness"))
+                .filter(|line| {
+                    let said = ["listening", "readiness", "startup_report"];
+                    !said.iter().any(|said| line.contains(said))
+                })
                 .collect();
             assert_eq!(identity.len(), 1, "{error}");
             let id = run_id(identity[0]);
@@ -457,7 +471,7 @@ fn the_identity_reaches_the_log_and_standard_error_whatever_the_filter() {
             assert_eq!(error.lines().nth(1), Some(expected.as_str()), "{error}");
             if destination == "stdout" {
                 let logged: Vec<_> = output.lines().collect();
-                assert_eq!(logged.len(), 4, "{output}");
+                assert_eq!(logged.len(), 5, "{output}");
                 assert_eq!(logged[0], expected);
                 assert!(logged[1].contains("readiness"), "{output}");
                 assert!(logged[2].contains("listening"), "{output}");

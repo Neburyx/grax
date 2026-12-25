@@ -486,6 +486,7 @@ mod tests {
                 "grax-log-closer",
                 "grax-log-writer",
                 "grax-metrics-sample",
+                "grax-operator",
                 "grax-readiness",
                 "grax-readiness-probe",
                 "grax-signals",

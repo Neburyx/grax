@@ -2832,17 +2832,20 @@ mod phase5_tests {
         let adapter = GrpcAdapter::new(service, GrpcConfig::default());
         let expired = Ok(Some(Deadline::after(Duration::ZERO)));
 
-        let unsupported = proto::CancelRequest {
-            format_version: WIRE_VERSION.0 + 1,
-            handle: None,
-            control: None,
-        };
-        assert_eq!(
-            adapter
-                .cancel_inner(&unsupported, expired)
-                .expect_err("unsupported version wins"),
-            ErrorCode::UnsupportedVersion
-        );
+        for format_version in [WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1] {
+            let unsupported = proto::CancelRequest {
+                format_version,
+                handle: None,
+                control: None,
+            };
+            assert_eq!(
+                adapter
+                    .cancel_inner(&unsupported, expired)
+                    .expect_err("unsupported version wins"),
+                ErrorCode::UnsupportedVersion,
+                "{format_version}"
+            );
+        }
 
         let malformed = proto::CancelRequest {
             format_version: WIRE_VERSION.0,

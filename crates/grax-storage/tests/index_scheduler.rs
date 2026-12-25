@@ -288,12 +288,19 @@ fn scheduler_close_leaves_no_leaked_gate_and_a_subsequent_write_still_works() {
     let db = owned.handle();
     let label = LabelId(1);
     let prop = PropKeyId(1);
-    for i in 0..50u64 {
-        let mut props = Props::new();
-        props.insert(prop, Value::Int(i as i64));
-        db.create_node(vec![label], props).unwrap();
-    }
-    db.create_index(label, prop).unwrap();
+    // Many more segments than the worker can run before the close below reaches it.
+    let w = db.begin_write().unwrap();
+    w.ingest(|b| {
+        for i in 0..5_000u64 {
+            let mut props = Props::new();
+            props.insert(prop, Value::Int(i as i64));
+            b.create_node(vec![label], props)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    w.commit().unwrap();
+    let job = db.create_index(label, prop).unwrap();
 
     let scheduler = IndexScheduler::spawn_with_config(db.clone(), fast_config()).unwrap();
     assert!(wait_until(
@@ -302,6 +309,13 @@ fn scheduler_close_leaves_no_leaked_gate_and_a_subsequent_write_still_works() {
     ));
     scheduler.close();
 
+    let view = db.snapshot_read().unwrap();
+    assert_ne!(
+        view.index_job(job.get()).unwrap().unwrap().status,
+        JobStatus::Online,
+        "the close must have interrupted the build"
+    );
+    drop(view);
     assert!(
         !db.write_txn_active(),
         "close must not leave a write handle registered"

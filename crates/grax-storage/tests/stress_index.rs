@@ -731,7 +731,7 @@ fn stress_index_concurrent_ddl_races() {
         let unexpected = unexpected.clone();
         let busy_retries = busy_retries.clone();
         handles.push(thread::spawn(move || {
-            for _ in 0..ITERS {
+            for iter in 0..ITERS {
                 match db.create_index(LabelId(0), PropKeyId(0)) {
                     Ok(job) => {
                         ok_create.fetch_add(1, Ordering::Relaxed);
@@ -753,6 +753,10 @@ fn stress_index_concurrent_ddl_races() {
                         already.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(e) => unexpected.lock().unwrap().push(format!("create: {e}")),
+                }
+                // No thread drops after its last create, so the race ends with an index.
+                if iter + 1 == ITERS {
+                    break;
                 }
                 match db.drop_index(LabelId(0), PropKeyId(0)) {
                     Ok(job) => {
@@ -793,7 +797,7 @@ fn stress_index_concurrent_ddl_races() {
          segment attempts refused as busy and retried: {}\n\
          unexpected errors: {}",
         elapsed.as_secs_f64(),
-        (THREADS * ITERS * 2) as f64 / elapsed.as_secs_f64(),
+        (THREADS * (ITERS * 2 - 1)) as f64 / elapsed.as_secs_f64(),
         ok_create.load(Ordering::Relaxed),
         already.load(Ordering::Relaxed),
         ok_drop.load(Ordering::Relaxed),
@@ -807,34 +811,35 @@ fn stress_index_concurrent_ddl_races() {
     );
     drop(unexpected);
 
-    // Every transition has one winner: the successful creates and drops differ by exactly the
-    // definition that is left, and the threads did meet each other.
+    // Every transition has one winner: each successful create but the last was dropped once, and
+    // the threads did meet each other.
     assert!(already.load(Ordering::Relaxed) > 0, "no create lost a race");
     assert!(notfound.load(Ordering::Relaxed) > 0, "no drop lost a race");
-    let view = db.snapshot_read().unwrap();
-    let left = view.index_definition(0, 0).unwrap().and_then(|(id, gen)| {
-        let row = view.index_catalog(id.get(), gen.get()).unwrap().unwrap();
-        (row.state != IndexState::Dropping).then_some(row.state)
-    });
     assert_eq!(
-        ok_create.load(Ordering::Relaxed) as i64 - ok_drop.load(Ordering::Relaxed) as i64,
-        i64::from(left.is_some()),
-        "creates minus drops must match the definition left behind ({left:?})"
+        ok_create.load(Ordering::Relaxed) - ok_drop.load(Ordering::Relaxed),
+        1,
+        "creates minus drops must be the one index left behind"
     );
-    db.verify_consistency_for_test().unwrap();
-    if left == Some(IndexState::Online) {
-        let key = IndexKey {
-            label: LabelId(0),
-            prop: PropKeyId(0),
-        };
-        let all = Predicate::Range {
-            lo: Bound::Unbounded,
-            hi: Bound::Unbounded,
-        };
-        let seek = prop_seek(&view, key, &all, None).unwrap().expect("Online");
-        assert_eq!(seek.map(Result::unwrap).count(), 2_000);
-    }
+    let view = db.snapshot_read().unwrap();
+    let (id, gen) = view.index_definition(0, 0).unwrap().expect("an index");
+    let row = view.index_catalog(id.get(), gen.get()).unwrap().unwrap();
+    assert_eq!(row.state, IndexState::Online);
+    let key = IndexKey {
+        label: LabelId(0),
+        prop: PropKeyId(0),
+    };
+    let all = Predicate::Range {
+        lo: Bound::Unbounded,
+        hi: Bound::Unbounded,
+    };
+    let seek = prop_seek(&view, key, &all, None).unwrap().expect("Online");
+    assert_eq!(
+        seek.map(Result::unwrap).count(),
+        2_000,
+        "the raced build left entries out"
+    );
     drop(view);
+    db.verify_consistency_for_test().unwrap();
 
     // settle to a known terminal state, then confirm the race left no dangling mapping/leak.
     match db.drop_index(LabelId(0), PropKeyId(0)) {

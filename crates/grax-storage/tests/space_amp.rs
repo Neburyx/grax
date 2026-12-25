@@ -7,8 +7,9 @@
 //! **Finding (decomposition of file/logical):** `= framing(stored/logical) × slack(file/stored)`.
 //! History, measured on redb, which this engine replaced: framing ≈ **1.06×** and slack ≈ **3.96×**,
 //! the slack being free space its compaction did not return to the OS. Those figures do not describe
-//! the current engine. The **layout gate** asserts on framing (≤3×); the file-size figure is reported
-//! and guarded only by a loose regression tripwire.
+//! the current engine. Framing is asserted (≤3×) for the engine's overhead; the layout is bounded in
+//! bytes per edge and per index entry. The file-size figure is reported and guarded only by a loose
+//! regression tripwire.
 #![cfg(unix)]
 
 use grax_core::{LabelId, PropKeyId};
@@ -63,7 +64,8 @@ fn print_report(tag: &str, r: &SpaceReport, stored: u64, file_len: u64) -> (f64,
 /// the ≤3× perf-contract §2 figure. The logical size already counts every B and E row, so extra
 /// rows raise both sides; the per-edge and per-entry limits below bound the layout itself.
 const FRAMING_GATE: f64 = 3.0;
-/// The most adjacency, pair and degree-counter bytes one edge of a chain may take.
+/// The most adjacency, pair and degree-counter bytes one edge of a chain may take. The report
+/// counts these rows at fixed widths, so the limit catches extra rows, not wider ones.
 const CHAIN_BYTES_PER_EDGE: f64 = 140.0;
 /// The same for a supernode, whose leaves hold one degree counter each.
 const SUPERNODE_BYTES_PER_EDGE: f64 = 120.0;

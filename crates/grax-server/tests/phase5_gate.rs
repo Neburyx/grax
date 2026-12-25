@@ -63,9 +63,9 @@ mod phase5_gate {
         WireFramingPreference, WireHealthResponse, WireIndexDdlRequest, WireIndexJob,
         WireIndexJobState, WireIndexList, WireIndexState, WireJobKind, WireNdjsonHeader,
         WireNdjsonRecord, WireNdjsonRow, WirePlanArg, WirePlanDocument, WirePlanNode,
-        WirePlanProfile, WireRequest, WireResponse, WireResponseBody, WireSchemaResponse,
-        WireServiceState, WireTerminalBody, WireTerminalEnvelope, WireVersion, MAX_NESTING_DEPTH,
-        MAX_VALUE_BYTES, MIN_RESPONSE_BYTES, WIRE_VERSION,
+        WirePlanProfile, WireReadinessReason, WireRequest, WireResponse, WireResponseBody,
+        WireSchemaResponse, WireServiceState, WireTerminalBody, WireTerminalEnvelope, WireVersion,
+        MAX_NESTING_DEPTH, MAX_VALUE_BYTES, MIN_RESPONSE_BYTES, WIRE_VERSION,
     };
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Level, Metadata, Subscriber};
@@ -358,6 +358,21 @@ mod phase5_gate {
             "native state mismatch (post-HTTP)"
         );
         assert_eq!(health.state, expected_wire, "HTTP /health state mismatch");
+        // The state and the reasons are of one reading.
+        let lifecycle_reason = match expected_wire {
+            WireServiceState::Running => None,
+            WireServiceState::Draining => Some(WireReadinessReason::Draining),
+            WireServiceState::Stopping => Some(WireReadinessReason::Stopping),
+            WireServiceState::Stopped => Some(WireReadinessReason::Stopped),
+            WireServiceState::Failed => Some(WireReadinessReason::LifecycleFailed),
+        };
+        let listed = |reasons: &[WireReadinessReason]| {
+            reasons
+                .first()
+                .copied()
+                .filter(|first| *first <= WireReadinessReason::Draining)
+        };
+        assert_eq!(listed(&health.reasons), lifecycle_reason, "HTTP reasons");
 
         let out = support::grpc::call_message(
             grpc_adapter.clone(),
@@ -387,6 +402,8 @@ mod phase5_gate {
             health.state, expected_proto as i32,
             "gRPC Health state mismatch"
         );
+        let health = proto::proto_health_to_wire(&health).expect("decode gRPC health");
+        assert_eq!(listed(&health.reasons), lifecycle_reason, "gRPC reasons");
     }
 
     /// Bounded-poll `svc`'s public native state until it reports `want` (Phase 5 Slice 20.2-S4f),
@@ -5564,6 +5581,9 @@ mod phase5_gate {
                 ("build_version", 12, Type::String, None),
                 ("storage_health", 13, Type::Message, None),
                 ("memory_pressure", 14, Type::Enum, None),
+                ("readiness", 15, Type::Enum, None),
+                ("reasons", 16, Type::Enum, None),
+                ("generation", 17, Type::Uint64, None),
             ],
         );
         assert_field_type_name("HealthResponse", "storage_health", ".grax.v1.StorageHealth");
@@ -5618,6 +5638,8 @@ mod phase5_gate {
                 "ServiceState",
                 "StorageHealthState",
                 "MemoryPressure",
+                "Readiness",
+                "ReadinessReason",
                 "ErrorCode",
                 "TerminalReason"
             ]),
@@ -5673,6 +5695,36 @@ mod phase5_gate {
                 ("MEMORY_PRESSURE_CLEAR", 1),
                 ("MEMORY_PRESSURE_PRESSURED", 2),
                 ("MEMORY_PRESSURE_UNKNOWN", 3),
+            ],
+        );
+        assert_enum(
+            "Readiness",
+            &[
+                ("READINESS_UNSPECIFIED", 0),
+                ("READINESS_READY", 1),
+                ("READINESS_DEGRADED", 2),
+                ("READINESS_NOT_READY", 3),
+            ],
+        );
+        assert_enum(
+            "ReadinessReason",
+            &[
+                ("READINESS_REASON_UNSPECIFIED", 0),
+                ("READINESS_REASON_LIFECYCLE_FAILED", 1),
+                ("READINESS_REASON_STOPPED", 2),
+                ("READINESS_REASON_STOPPING", 3),
+                ("READINESS_REASON_DRAINING", 4),
+                ("READINESS_REASON_STORAGE_FAILED", 5),
+                ("READINESS_REASON_WRITE_UNAVAILABLE", 6),
+                ("READINESS_REASON_WRITE_CHECK_FAILING", 7),
+                ("READINESS_REASON_READ_CHECK_FAILING", 8),
+                ("READINESS_REASON_STORAGE_UNKNOWN", 9),
+                ("READINESS_REASON_WRITER_STOPPED", 10),
+                ("READINESS_REASON_SCHEDULER_STOPPED", 11),
+                ("READINESS_REASON_STALLED", 12),
+                ("READINESS_REASON_MEMORY_PRESSURE", 13),
+                ("READINESS_REASON_SCHEDULER_FAILING", 14),
+                ("READINESS_REASON_MAINTENANCE", 15),
             ],
         );
         assert_enum(

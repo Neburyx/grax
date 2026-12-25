@@ -37,15 +37,16 @@ use grax_query::validate_identifier;
 use grax_wire::{
     convert_outcome, decode_index_ddl_request, encode_buffered_json, encode_buffered_json_value,
     WireError, WireIndexDescriptor, WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState,
-    WireJobKind, WireMemoryPressure, WireResponse, WireResponseBody, WireSchemaResponse,
-    WireServiceState, WireStorageHealth, WireStorageHealthState, WIRE_VERSION,
+    WireJobKind, WireMemoryPressure, WireReadiness, WireReadinessReason, WireResponse,
+    WireResponseBody, WireSchemaResponse, WireServiceState, WireStorageHealth,
+    WireStorageHealthState, WIRE_VERSION,
 };
 
 use crate::http::{
     collect_request_body, committed_fallback_for, finalize_with_correlation, json_response,
     AppState, HttpAdapterError,
 };
-use crate::readiness::ReadinessSnapshot;
+use crate::readiness::{Readiness, ReadinessSnapshot, Reason};
 use crate::service::{IndexDescriptorView, IndexJobView, ResolvedQueryOutcome, ServiceState};
 use crate::QueryMode;
 
@@ -69,6 +70,51 @@ pub(crate) fn health_service_state_to_wire(state: ServiceState) -> WireServiceSt
         ServiceState::Stopping => WireServiceState::Stopping,
         ServiceState::Stopped => WireServiceState::Stopped,
         ServiceState::Failed => WireServiceState::Failed,
+    }
+}
+
+/// The service state, readiness answer and reasons of a health answer, from one snapshot.
+pub(crate) fn health_readiness_to_wire(
+    snapshot: &ReadinessSnapshot,
+) -> (WireServiceState, WireReadiness, Vec<WireReadinessReason>) {
+    let assessment = &snapshot.evaluation.assessment;
+    (
+        health_service_state_to_wire(snapshot.lifecycle),
+        readiness_to_wire(assessment.readiness),
+        assessment
+            .reasons
+            .iter()
+            .copied()
+            .map(reason_to_wire)
+            .collect(),
+    )
+}
+
+fn readiness_to_wire(readiness: Readiness) -> WireReadiness {
+    match readiness {
+        Readiness::Ready => WireReadiness::Ready,
+        Readiness::Degraded => WireReadiness::Degraded,
+        Readiness::NotReady => WireReadiness::NotReady,
+    }
+}
+
+fn reason_to_wire(reason: Reason) -> WireReadinessReason {
+    match reason {
+        Reason::LifecycleFailed => WireReadinessReason::LifecycleFailed,
+        Reason::Stopped => WireReadinessReason::Stopped,
+        Reason::Stopping => WireReadinessReason::Stopping,
+        Reason::Draining => WireReadinessReason::Draining,
+        Reason::StorageFailed => WireReadinessReason::StorageFailed,
+        Reason::WriteUnavailable => WireReadinessReason::WriteUnavailable,
+        Reason::WriteCheckFailing => WireReadinessReason::WriteCheckFailing,
+        Reason::ReadCheckFailing => WireReadinessReason::ReadCheckFailing,
+        Reason::StorageUnknown => WireReadinessReason::StorageUnknown,
+        Reason::Maintenance => WireReadinessReason::Maintenance,
+        Reason::WriterStopped => WireReadinessReason::WriterStopped,
+        Reason::SchedulerStopped => WireReadinessReason::SchedulerStopped,
+        Reason::Stalled => WireReadinessReason::Stalled,
+        Reason::MemoryPressure => WireReadinessReason::MemoryPressure,
+        Reason::SchedulerFailing => WireReadinessReason::SchedulerFailing,
     }
 }
 
@@ -396,5 +442,42 @@ mod phase5_tests {
             index_state_to_wire(grax_storage::IndexState::Dropping),
             WireIndexState::Dropping
         );
+    }
+}
+
+#[cfg(test)]
+mod readiness_wire_tests {
+    use super::{readiness_to_wire, reason_to_wire, Readiness, Reason};
+
+    fn json(value: impl serde::Serialize) -> String {
+        serde_json::to_string(&value).unwrap()
+    }
+
+    #[test]
+    fn every_reason_and_answer_keeps_its_name_on_the_wire() {
+        let reasons = [
+            Reason::LifecycleFailed,
+            Reason::Stopped,
+            Reason::Stopping,
+            Reason::Draining,
+            Reason::StorageFailed,
+            Reason::WriteUnavailable,
+            Reason::WriteCheckFailing,
+            Reason::ReadCheckFailing,
+            Reason::StorageUnknown,
+            Reason::Maintenance,
+            Reason::WriterStopped,
+            Reason::SchedulerStopped,
+            Reason::Stalled,
+            Reason::MemoryPressure,
+            Reason::SchedulerFailing,
+        ];
+        assert!(reasons.windows(2).all(|pair| pair[0] < pair[1]));
+        for reason in reasons {
+            assert_eq!(json(reason_to_wire(reason)), json(reason.as_str()));
+        }
+        for readiness in [Readiness::Ready, Readiness::Degraded, Readiness::NotReady] {
+            assert_eq!(json(readiness_to_wire(readiness)), json(readiness.as_str()));
+        }
     }
 }

@@ -302,6 +302,29 @@ broken pairing. In protobuf an unspecified or unknown enum number refuses it, an
 in every member of the two but `observed_age_ms`, which is computed for each answer. `observed_state` and
 `background_errors` never change for one reading.
 
+### Readiness
+
+After the storage members come `readiness` (field 15), `reasons` (field 16) and `generation` (field 17),
+all required.
+
+| Member | JSON | Protobuf | Value |
+|---|---|---|---|
+| `readiness` | string | enum `Readiness` | `ready`, `degraded` or `not_ready` |
+| `reasons` | array of strings | repeated enum `ReadinessReason` | every condition that holds, most severe first |
+| `generation` | integer | `uint64` | a 64-bit number; a reader keeps it exact |
+
+The reasons, most severe first: `lifecycle_failed`, `stopped`, `stopping`, `draining`, `storage_failed`,
+`write_unavailable`, `write_check_failing`, `read_check_failing`, `storage_unknown`, `maintenance`,
+`writer_stopped`, `scheduler_stopped`, `stalled`, `memory_pressure`, `scheduler_failing`. `maintenance` holds
+while a compaction refuses new reads; nothing produces `writer_stopped` yet. In protobuf `maintenance` is number 15: the numbers of
+the enum do not give the order. The list is in this order with none twice, and it gives the answer: an empty list is `ready`,
+`scheduler_failing` alone is `degraded` (the server still takes work), and anything else is `not_ready`.
+A list out of order, a repeat or an answer the list does not give refuses the whole document, as does an
+unknown value or, in protobuf, an unspecified one.
+
+`state`, the two storage members and these three are read from one snapshot. Answers of one `generation`
+are equal in all of them except `observed_age_ms`. The counters of the answer are not part of it.
+
 ### Capability advertisement
 
 The `GET /health` response (and its gRPC `HealthResponse` mirror) carries a `capabilities` field: a
@@ -325,7 +348,7 @@ operator inventories.
 
 Entry count and per-entry metadata size are bounded by `grax-wire`'s `MAX_CAPABILITY_*` constants.
 `grax-server` additionally caps the canonical JSON and protobuf advertisement encodings at 32 KiB,
-and caps the complete health encoding at that advertisement ceiling plus 1 KiB of fixed-envelope
+and caps the complete health encoding at that advertisement ceiling plus 2 KiB of fixed-envelope
 allowance. Malformed, duplicate, conflicting, or oversized snapshots fail health with a sanitized
 stable error rather than emitting an ambiguous or oversized success. HTTP `/health` remains exempt
 from the unrelated `HttpConfig::max_response_bytes`; gRPC retains its configured whole-message cap

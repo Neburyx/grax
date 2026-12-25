@@ -51,6 +51,9 @@ export const HEALTH: Change = {
   build_version: '"v"',
   storage_health: '{"state":"healthy"}',
   memory_pressure: '"clear"',
+  readiness: '"ready"',
+  reasons: '[]',
+  generation: '1',
 };
 export const JOB: Change = {
   job_id: '0',

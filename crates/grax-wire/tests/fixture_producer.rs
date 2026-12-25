@@ -877,7 +877,7 @@ fn response_and_ndjson_cases_decode_with_their_twins() {
 
 /// Tier-3 `health/capability_populated.json`, the whole file; copied from `HEALTH_FIXTURE` in
 /// `tests/health_capabilities.rs`.
-const HEALTH_POPULATED: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown","observed_state":"stalled","observed_age_ms":9007199254740993,"background_errors":9007199254740993},"memory_pressure":"pressured"}"#;
+const HEALTH_POPULATED: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown","observed_state":"stalled","observed_age_ms":9007199254740993,"background_errors":9007199254740993},"memory_pressure":"pressured","readiness":"not_ready","reasons":["storage_unknown","maintenance","stalled","memory_pressure"],"generation":9007199254740993}"#;
 
 type Decodes = fn(&[u8]) -> bool;
 
@@ -910,7 +910,7 @@ fn health_and_admin_cases_decode_with_their_twins() {
     let literals = [
         (
             "health.capability_default",
-            r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown"},"memory_pressure":"unknown"}"#,
+            r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown"},"memory_pressure":"unknown","readiness":"not_ready","reasons":["storage_unknown","memory_pressure"],"generation":1}"#,
         ),
         ("health.capability_populated", HEALTH_POPULATED),
         (
@@ -970,7 +970,7 @@ fn health_and_admin_cases_decode_with_their_twins() {
 
 #[test]
 fn health_capability_populated_is_the_tier_three_file() {
-    assert_eq!(HEALTH_POPULATED.len(), 524, "the whole file");
+    assert_eq!(HEALTH_POPULATED.len(), 650, "the whole file");
     let cases = all_cases();
     assert_eq!(
         case(&cases, "health.capability_populated").bytes,

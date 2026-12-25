@@ -10,17 +10,17 @@ use std::convert::Infallible;
 use grax_core::{DatabaseId, EdgeId, NodeId};
 
 use crate::cell::deeper;
-use crate::codec::{check_health_identity, check_storage_health};
+use crate::codec::{check_health_identity, check_readiness, check_storage_health};
 use crate::plan::{canonical_time_coarse, NON_CANONICAL_TIME_COARSE};
 use crate::{
     WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
     WireCapabilityId, WireCapabilityMetadata, WireCell, WireControlMetadata, WireEdge,
     WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireHealthResponse,
     WireIndexJobState, WireMemoryPressure, WireNode, WirePath, WirePlanArg, WirePlanDocument,
-    WirePlanNode, WirePlanProfile, WireQueryHandle, WireResponseBody, WireSchemaResponse,
-    WireServiceState, WireStorageHealth, WireStorageHealthState, WireTerminalBody,
-    WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
-    MAX_CAPABILITY_ENTRIES, MAX_VALUE_BYTES,
+    WirePlanNode, WirePlanProfile, WireQueryHandle, WireReadiness, WireReadinessReason,
+    WireResponseBody, WireSchemaResponse, WireServiceState, WireStorageHealth,
+    WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope, WireTerminalReason,
+    WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_VALUE_BYTES,
 };
 
 /// A statement-execution request (server-streaming `Run`).
@@ -514,6 +514,44 @@ pub struct HealthResponse {
     pub storage_health: Option<StorageHealth>,
     #[prost(enumeration = "MemoryPressure", tag = "14")]
     pub memory_pressure: i32,
+    #[prost(enumeration = "Readiness", tag = "15")]
+    pub readiness: i32,
+    #[prost(enumeration = "ReadinessReason", repeated, tag = "16")]
+    pub reasons: Vec<i32>,
+    #[prost(uint64, tag = "17")]
+    pub generation: u64,
+}
+
+/// Whether the server should be given work; `Unspecified` (0) is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum Readiness {
+    Unspecified = 0,
+    Ready = 1,
+    Degraded = 2,
+    NotReady = 3,
+}
+
+/// A condition against readiness, most severe first; `Unspecified` (0) is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum ReadinessReason {
+    Unspecified = 0,
+    LifecycleFailed = 1,
+    Stopped = 2,
+    Stopping = 3,
+    Draining = 4,
+    StorageFailed = 5,
+    WriteUnavailable = 6,
+    WriteCheckFailing = 7,
+    ReadCheckFailing = 8,
+    StorageUnknown = 9,
+    WriterStopped = 10,
+    SchedulerStopped = 11,
+    Stalled = 12,
+    MemoryPressure = 13,
+    SchedulerFailing = 14,
+    Maintenance = 15,
 }
 
 /// The `storage_health` member of [`HealthResponse`].
@@ -985,6 +1023,71 @@ pub fn wire_health_to_proto(health: &WireHealthResponse) -> HealthResponse {
         build_version: health.build_version.clone(),
         storage_health: Some(wire_storage_health_to_proto(&health.storage_health)),
         memory_pressure: wire_memory_pressure_to_proto(health.memory_pressure) as i32,
+        readiness: wire_readiness_to_proto(health.readiness) as i32,
+        reasons: health
+            .reasons
+            .iter()
+            .map(|&reason| wire_reason_to_proto(reason) as i32)
+            .collect(),
+        generation: health.generation,
+    }
+}
+
+fn wire_readiness_to_proto(readiness: WireReadiness) -> Readiness {
+    match readiness {
+        WireReadiness::Ready => Readiness::Ready,
+        WireReadiness::Degraded => Readiness::Degraded,
+        WireReadiness::NotReady => Readiness::NotReady,
+    }
+}
+
+fn proto_readiness_to_wire(readiness: i32) -> Result<WireReadiness, WireError> {
+    match Readiness::try_from(readiness).map_err(|_| WireError::UnknownEnum)? {
+        Readiness::Unspecified => Err(WireError::UnknownEnum),
+        Readiness::Ready => Ok(WireReadiness::Ready),
+        Readiness::Degraded => Ok(WireReadiness::Degraded),
+        Readiness::NotReady => Ok(WireReadiness::NotReady),
+    }
+}
+
+fn wire_reason_to_proto(reason: WireReadinessReason) -> ReadinessReason {
+    match reason {
+        WireReadinessReason::LifecycleFailed => ReadinessReason::LifecycleFailed,
+        WireReadinessReason::Stopped => ReadinessReason::Stopped,
+        WireReadinessReason::Stopping => ReadinessReason::Stopping,
+        WireReadinessReason::Draining => ReadinessReason::Draining,
+        WireReadinessReason::StorageFailed => ReadinessReason::StorageFailed,
+        WireReadinessReason::WriteUnavailable => ReadinessReason::WriteUnavailable,
+        WireReadinessReason::WriteCheckFailing => ReadinessReason::WriteCheckFailing,
+        WireReadinessReason::ReadCheckFailing => ReadinessReason::ReadCheckFailing,
+        WireReadinessReason::StorageUnknown => ReadinessReason::StorageUnknown,
+        WireReadinessReason::Maintenance => ReadinessReason::Maintenance,
+        WireReadinessReason::WriterStopped => ReadinessReason::WriterStopped,
+        WireReadinessReason::SchedulerStopped => ReadinessReason::SchedulerStopped,
+        WireReadinessReason::Stalled => ReadinessReason::Stalled,
+        WireReadinessReason::MemoryPressure => ReadinessReason::MemoryPressure,
+        WireReadinessReason::SchedulerFailing => ReadinessReason::SchedulerFailing,
+    }
+}
+
+fn proto_reason_to_wire(reason: i32) -> Result<WireReadinessReason, WireError> {
+    match ReadinessReason::try_from(reason).map_err(|_| WireError::UnknownEnum)? {
+        ReadinessReason::Unspecified => Err(WireError::UnknownEnum),
+        ReadinessReason::LifecycleFailed => Ok(WireReadinessReason::LifecycleFailed),
+        ReadinessReason::Stopped => Ok(WireReadinessReason::Stopped),
+        ReadinessReason::Stopping => Ok(WireReadinessReason::Stopping),
+        ReadinessReason::Draining => Ok(WireReadinessReason::Draining),
+        ReadinessReason::StorageFailed => Ok(WireReadinessReason::StorageFailed),
+        ReadinessReason::WriteUnavailable => Ok(WireReadinessReason::WriteUnavailable),
+        ReadinessReason::WriteCheckFailing => Ok(WireReadinessReason::WriteCheckFailing),
+        ReadinessReason::ReadCheckFailing => Ok(WireReadinessReason::ReadCheckFailing),
+        ReadinessReason::StorageUnknown => Ok(WireReadinessReason::StorageUnknown),
+        ReadinessReason::Maintenance => Ok(WireReadinessReason::Maintenance),
+        ReadinessReason::WriterStopped => Ok(WireReadinessReason::WriterStopped),
+        ReadinessReason::SchedulerStopped => Ok(WireReadinessReason::SchedulerStopped),
+        ReadinessReason::Stalled => Ok(WireReadinessReason::Stalled),
+        ReadinessReason::MemoryPressure => Ok(WireReadinessReason::MemoryPressure),
+        ReadinessReason::SchedulerFailing => Ok(WireReadinessReason::SchedulerFailing),
     }
 }
 
@@ -1080,8 +1183,16 @@ pub fn proto_health_to_wire(health: &HealthResponse) -> Result<WireHealthRespons
                 .ok_or(WireError::InvalidEnvelope)?,
         )?,
         memory_pressure: proto_memory_pressure_to_wire(health.memory_pressure)?,
+        readiness: proto_readiness_to_wire(health.readiness)?,
+        reasons: health
+            .reasons
+            .iter()
+            .map(|&reason| proto_reason_to_wire(reason))
+            .collect::<Result<_, _>>()?,
+        generation: health.generation,
     };
     check_health_identity(&health)?;
+    check_readiness(&health)?;
     Ok(health)
 }
 

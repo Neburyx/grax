@@ -13,9 +13,9 @@ use crate::{
     WireCancelRequest, WireCapabilityAdvertisement, WireCapabilityEntry, WireControlMetadata,
     WireEffectiveDeadline, WireError, WireErrorResponse, WireHealthResponse, WireIndexDdlRequest,
     WireIndexDescriptor, WireIndexJob, WireIndexList, WireNdjsonHeader, WireNdjsonRecord,
-    WireNdjsonRow, WireQueryHandle, WireRequest, WireRequestedDeadline, WireResponse,
-    WireResponseBody, WireSchemaResponse, WireStats, WireStorageHealth, WireTerminalEnvelope,
-    WireVersion, MAX_CAPABILITY_ENTRIES,
+    WireNdjsonRow, WireQueryHandle, WireReadiness, WireReadinessReason, WireRequest,
+    WireRequestedDeadline, WireResponse, WireResponseBody, WireSchemaResponse, WireStats,
+    WireStorageHealth, WireTerminalEnvelope, WireVersion, MAX_CAPABILITY_ENTRIES,
 };
 
 /// The marker for a value outside the native value model.
@@ -132,7 +132,7 @@ const STORAGE_HEALTH_MEMBERS: [&str; 4] = [
     "background_errors",
 ];
 
-const HEALTH_MEMBERS: [&str; 14] = [
+const HEALTH_MEMBERS: [&str; 17] = [
     "format_version",
     "state",
     "active_reads",
@@ -147,6 +147,9 @@ const HEALTH_MEMBERS: [&str; 14] = [
     "build_version",
     "storage_health",
     "memory_pressure",
+    "readiness",
+    "reasons",
+    "generation",
 ];
 
 /// Encodes `value` as canonical JSON.
@@ -622,8 +625,12 @@ pub fn decode_health_response(bytes: &[u8]) -> Result<WireHealthResponse, WireEr
         build_version: string_member(&members, "build_version")?,
         storage_health: storage_health_member(member(&members, "storage_health")?.get())?,
         memory_pressure: enum_member(&members, "memory_pressure")?,
+        readiness: enum_member(&members, "readiness")?,
+        reasons: serde_json::from_str(member(&members, "reasons")?.get()).map_err(wire_error)?,
+        generation: u64_member(&members, "generation")?,
     };
     check_health_identity(&health)?;
+    check_readiness(&health)?;
     Ok(health)
 }
 
@@ -649,6 +656,21 @@ fn storage_health_member(text: &str) -> Result<WireStorageHealth, WireError> {
     };
     check_storage_health(&health)?;
     Ok(health)
+}
+
+/// The reasons are in order, none twice, and they give the readiness answer.
+pub(crate) fn check_readiness(health: &WireHealthResponse) -> Result<(), WireError> {
+    let given = match health.reasons.as_slice() {
+        [] => WireReadiness::Ready,
+        [WireReadinessReason::SchedulerFailing] => WireReadiness::Degraded,
+        _ => WireReadiness::NotReady,
+    };
+    let ordered = health.reasons.windows(2).all(|pair| pair[0] < pair[1]);
+    if ordered && health.readiness == given {
+        Ok(())
+    } else {
+        Err(WireError::InvalidMetadata)
+    }
 }
 
 /// What a poll read comes together: the state with its age, and the count only with them.

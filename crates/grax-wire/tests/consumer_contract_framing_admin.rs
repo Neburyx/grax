@@ -26,11 +26,12 @@ use grax_wire::{
     WireError, WireFramingPreference, WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor,
     WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind,
     WireMemoryPressure, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle,
-    WireResponse, WireResponseBody, WireSchemaResponse, WireServiceState, WireStats,
-    WireStorageHealth, WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope,
-    WireTerminalReason, WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES,
-    MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
-    MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH, MIN_RESPONSE_BYTES, WIRE_VERSION,
+    WireReadiness, WireReadinessReason, WireResponse, WireResponseBody, WireSchemaResponse,
+    WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState, WireTerminalBody,
+    WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
+    MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
+    MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH,
+    MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 
 const OVERFLOW: WireError = WireError::ResponseBufferOverflow;
@@ -1381,7 +1382,7 @@ fn admin_gate_read_shapes() {
 /// `capabilities.rs:19-24`.
 const MAX_HEALTH_CAPABILITY_ENTRIES: usize = MAX_CAPABILITY_ENTRIES;
 const MAX_HEALTH_CAPABILITY_ENCODED_BYTES: usize = 32 * 1024;
-const MAX_HEALTH_RESPONSE_ENCODED_BYTES: usize = MAX_HEALTH_CAPABILITY_ENCODED_BYTES + 1024;
+const MAX_HEALTH_RESPONSE_ENCODED_BYTES: usize = MAX_HEALTH_CAPABILITY_ENCODED_BYTES + 2048;
 
 /// The S3a baseline, in the `(id, metadata)` table shape of `tests/phase5_gate.rs:143-168`
 /// (`capabilities.rs:26-60` holds the same facts as `CapabilityFact` constants).
@@ -1861,6 +1862,9 @@ struct Service {
     identity: BuildIdentity,
     storage_health: WireStorageHealth,
     memory_pressure: WireMemoryPressure,
+    readiness: WireReadiness,
+    reasons: Vec<WireReadinessReason>,
+    generation: u64,
 }
 
 /// The members of a health answer's storage block, as a reader takes them.
@@ -1905,6 +1909,9 @@ fn service(matrix: &CoreCapabilitySnapshot) -> Service {
             background_errors: None,
         },
         memory_pressure: WireMemoryPressure::Clear,
+        readiness: WireReadiness::Ready,
+        reasons: Vec::new(),
+        generation: 1,
     }
 }
 
@@ -1932,6 +1939,9 @@ fn health_response(svc: &Service) -> Result<Response, HttpAdapterError> {
         build_version: svc.identity.build_version.to_owned(),
         storage_health: svc.storage_health,
         memory_pressure: svc.memory_pressure,
+        readiness: svc.readiness,
+        reasons: svc.reasons.clone(),
+        generation: svc.generation,
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;
@@ -1956,6 +1966,9 @@ fn grpc_health_response(svc: &Service) -> Result<WireHealthResponse, ErrorCode> 
         build_version: svc.identity.build_version.to_owned(),
         storage_health: svc.storage_health,
         memory_pressure: svc.memory_pressure,
+        readiness: svc.readiness,
+        reasons: svc.reasons.clone(),
+        generation: svc.generation,
     })
 }
 

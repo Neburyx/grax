@@ -10,9 +10,9 @@ use grax_wire::proto::{self, row_batch};
 use grax_wire::{
     WireCapabilityAdvertisement, WireCell, WireEdge, WireError, WireErrorCode, WireHealthResponse,
     WireIndexJobState, WireMemoryPressure, WireNode, WirePath, WirePlanArg, WirePlanDocument,
-    WirePlanNode, WirePlanProfile, WireQueryHandle, WireResponseBody, WireSchemaResponse,
-    WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState, WireVersion,
-    MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
+    WirePlanNode, WirePlanProfile, WireQueryHandle, WireReadiness, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState,
+    WireVersion, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
 };
 use proptest::prelude::*;
 use prost::Message;
@@ -338,6 +338,9 @@ fn encoded_len_helpers_equal_prost() {
             background_errors: None,
         },
         memory_pressure: WireMemoryPressure::Clear,
+        readiness: WireReadiness::Ready,
+        reasons: Vec::new(),
+        generation: 1,
     });
     let advertisement =
         proto::wire_capability_advertisement_to_proto(&WireCapabilityAdvertisement::default());

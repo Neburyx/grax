@@ -42,6 +42,8 @@ pub struct ReadinessSnapshot {
     /// Rises whenever the evaluation differs from the one before, the time left of a hold included,
     /// or the last reading says something else; the time of a reading alone does not raise it.
     pub generation: u64,
+    /// The service state the evaluation was made from.
+    pub lifecycle: ServiceState,
     pub evaluation: Evaluation,
     /// What the latest poll read, `None` until a poll has ended.
     pub last_reading: Option<LastReading>,
@@ -229,6 +231,7 @@ impl Shared {
         state.holds = holds;
         let mut snapshot = ReadinessSnapshot {
             generation: 1,
+            lifecycle: observation.lifecycle,
             evaluation,
             last_reading,
             reading_is_current: limits.is_current(taken_at, now),

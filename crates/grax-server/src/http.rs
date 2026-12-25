@@ -745,10 +745,13 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         }
     };
     let identity = grax::build_identity();
-    let (storage_health, memory_pressure) = crate::admin::health_storage_to_wire(&svc.readiness());
+    // One reading: the service state and everything read with it cannot disagree.
+    let snapshot = svc.readiness();
+    let (storage_health, memory_pressure) = crate::admin::health_storage_to_wire(&snapshot);
+    let (lifecycle, readiness, reasons) = crate::admin::health_readiness_to_wire(&snapshot);
     let health = WireHealthResponse {
         format_version: WIRE_VERSION,
-        state: crate::admin::health_service_state_to_wire(svc.state()),
+        state: lifecycle,
         active_reads: svc.active_reads() as u64,
         active_writes: svc.active_writes() as u64,
         read_queue_depth: svc.read_queue_depth() as u64,
@@ -761,6 +764,9 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         build_version: identity.build_version.to_owned(),
         storage_health,
         memory_pressure,
+        readiness,
+        reasons,
+        generation: snapshot.generation,
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;

@@ -10,9 +10,9 @@ use grax_wire::proto::{self, ServiceState};
 use grax_wire::{
     WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
     WireCapabilityId, WireCapabilityMetadata, WireControlMetadata, WireError, WireHealthResponse,
-    WireMemoryPressure, WireQueryHandle, WireSchemaResponse, WireServiceState, WireStorageHealth,
-    WireStorageHealthState, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES,
-    MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
+    WireMemoryPressure, WireQueryHandle, WireReadiness, WireSchemaResponse, WireServiceState,
+    WireStorageHealth, WireStorageHealthState, WireVersion, MAX_CAPABILITY_ENTRIES,
+    MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
     MAX_CAPABILITY_METADATA_VALUE_BYTES, WIRE_VERSION,
 };
 use prost::Message;
@@ -128,6 +128,9 @@ fn health(state: WireServiceState) -> WireHealthResponse {
             background_errors: None,
         },
         memory_pressure: WireMemoryPressure::Clear,
+        readiness: WireReadiness::Ready,
+        reasons: Vec::new(),
+        generation: 1,
     }
 }
 
@@ -409,6 +412,46 @@ fn health_identity_members_are_bounded() {
         decode(&|m| m.schema_version = 0),
         Err(WireError::InvalidMetadata)
     );
+}
+
+#[test]
+fn health_readiness_members_are_strict() {
+    use proto::{Readiness, ReadinessReason as Reason};
+    let valid = proto::wire_health_to_proto(&health(WireServiceState::Running));
+    let decode = |readiness: i32, reasons: &[i32]| {
+        let mut message = valid.clone();
+        message.readiness = readiness;
+        message.reasons = reasons.to_vec();
+        proto::proto_health_to_wire(&through_bytes(&message))
+    };
+    let (ready, degraded, not_ready) = (
+        Readiness::Ready as i32,
+        Readiness::Degraded as i32,
+        Readiness::NotReady as i32,
+    );
+    let stalled = Reason::Stalled as i32;
+    let failing = Reason::SchedulerFailing as i32;
+
+    assert!(decode(ready, &[]).is_ok());
+    assert!(decode(degraded, &[failing]).is_ok());
+    assert!(decode(not_ready, &[stalled, failing]).is_ok());
+    for (readiness, reasons) in [
+        (not_ready, vec![failing, stalled]),
+        (not_ready, vec![stalled, stalled]),
+        (ready, vec![stalled]),
+        (degraded, vec![]),
+        (not_ready, vec![failing]),
+    ] {
+        assert_eq!(
+            decode(readiness, &reasons),
+            Err(WireError::InvalidMetadata),
+            "{readiness} {reasons:?}"
+        );
+    }
+    for bad in [0, 99] {
+        assert_eq!(decode(bad, &[]), Err(WireError::UnknownEnum));
+        assert_eq!(decode(not_ready, &[bad]), Err(WireError::UnknownEnum));
+    }
 }
 
 #[test]

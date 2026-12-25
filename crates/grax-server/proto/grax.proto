@@ -365,6 +365,38 @@ message HealthResponse {
   // How the store is, and whether memory is under pressure. Both are required.
   StorageHealth storage_health = 13;
   MemoryPressure memory_pressure = 14;
+  // Whether to give the server work, every condition against it (most severe first, none twice),
+  // and a number that is equal only for equal answers.
+  Readiness readiness = 15;
+  repeated ReadinessReason reasons = 16;
+  uint64 generation = 17;
+}
+
+enum Readiness {
+  READINESS_UNSPECIFIED = 0;
+  READINESS_READY = 1;
+  READINESS_DEGRADED = 2;
+  READINESS_NOT_READY = 3;
+}
+
+enum ReadinessReason {
+  READINESS_REASON_UNSPECIFIED = 0;
+  READINESS_REASON_LIFECYCLE_FAILED = 1;
+  READINESS_REASON_STOPPED = 2;
+  READINESS_REASON_STOPPING = 3;
+  READINESS_REASON_DRAINING = 4;
+  READINESS_REASON_STORAGE_FAILED = 5;
+  READINESS_REASON_WRITE_UNAVAILABLE = 6;
+  READINESS_REASON_WRITE_CHECK_FAILING = 7;
+  READINESS_REASON_READ_CHECK_FAILING = 8;
+  READINESS_REASON_STORAGE_UNKNOWN = 9;
+  READINESS_REASON_WRITER_STOPPED = 10;
+  READINESS_REASON_SCHEDULER_STOPPED = 11;
+  READINESS_REASON_STALLED = 12;
+  READINESS_REASON_MEMORY_PRESSURE = 13;
+  READINESS_REASON_SCHEDULER_FAILING = 14;
+  // Ranks after STORAGE_UNKNOWN and before WRITER_STOPPED; the number is not the rank.
+  READINESS_REASON_MAINTENANCE = 15;
 }
 
 message StorageHealth {

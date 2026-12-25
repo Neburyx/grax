@@ -25,6 +25,26 @@ export const STORAGE_HEALTH_STATES = [
 ] as const;
 export const MEMORY_PRESSURES = ['clear', 'pressured', 'unknown'] as const;
 
+export const READINESS_STATES = ['ready', 'degraded', 'not_ready'] as const;
+/** Most severe first: a list of reasons is in this order. */
+export const READINESS_REASONS = [
+  'lifecycle_failed',
+  'stopped',
+  'stopping',
+  'draining',
+  'storage_failed',
+  'write_unavailable',
+  'write_check_failing',
+  'read_check_failing',
+  'storage_unknown',
+  'maintenance',
+  'writer_stopped',
+  'scheduler_stopped',
+  'stalled',
+  'memory_pressure',
+  'scheduler_failing',
+] as const;
+
 const LIMITS = {
   entries: 64,
   idBytes: 128,
@@ -46,6 +66,8 @@ export type StorageHealth = {
   backgroundErrors?: bigint;
 };
 
+export type ReadinessReason = (typeof READINESS_REASONS)[number];
+
 export type Health = {
   state: (typeof SERVICE_STATES)[number];
   activeReads: bigint;
@@ -60,6 +82,10 @@ export type Health = {
   buildVersion: string;
   storageHealth: StorageHealth;
   memoryPressure: (typeof MEMORY_PRESSURES)[number];
+  readiness: (typeof READINESS_STATES)[number];
+  reasons: ReadinessReason[];
+  /** Answers of one generation say the same. */
+  generation: bigint;
 };
 
 const refuse = () => new WireError('invalid-metadata');
@@ -140,6 +166,18 @@ function storageHealthOf(text: string, node: Node): StorageHealth {
   return health;
 }
 
+/** The answer and its reasons; the reasons are in order, none twice, and give the answer. */
+function verdictOf(text: string, answer: Node, list: Node) {
+  const readiness = known(text, answer, READINESS_STATES);
+  const reasons = itemsOf(list).map((each) => known(text, each, READINESS_REASONS));
+  const ranks = reasons.map((reason) => READINESS_REASONS.indexOf(reason));
+  if (ranks.some((rank, at) => at > 0 && rank <= (ranks[at - 1] ?? -1))) throw refuse();
+  const degraded = reasons.length === 1 && reasons[0] === 'scheduler_failing';
+  const given = reasons.length === 0 ? 'ready' : degraded ? 'degraded' : 'not_ready';
+  if (readiness !== given) throw refuse();
+  return { readiness, reasons };
+}
+
 export function decodeHealth(text: string): Health {
   const members = versioned(
     text,
@@ -156,6 +194,9 @@ export function decodeHealth(text: string): Health {
     'build_version',
     'storage_health',
     'memory_pressure',
+    'readiness',
+    'reasons',
+    'generation',
   );
   const u64 = (name: string) => unsigned(text, member(members, name), U64_MAX);
   // Before the health fields, so that a newer advertisement is reported as such whatever they hold.
@@ -187,5 +228,7 @@ export function decodeHealth(text: string): Health {
     buildVersion: identity('build_version'),
     storageHealth: storageHealthOf(text, member(members, 'storage_health')),
     memoryPressure: known(text, member(members, 'memory_pressure'), MEMORY_PRESSURES),
+    ...verdictOf(text, member(members, 'readiness'), member(members, 'reasons')),
+    generation: u64('generation'),
   };
 }

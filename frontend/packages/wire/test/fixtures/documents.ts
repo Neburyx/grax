@@ -28,6 +28,8 @@ const health = (
   capabilities: Capability[],
   storageHealth: Health['storageHealth'],
   memoryPressure: Health['memoryPressure'],
+  reasons: Health['reasons'],
+  generation: bigint,
 ): Health => ({
   state: 'running',
   activeReads: 1n,
@@ -42,8 +44,17 @@ const health = (
   buildVersion: '0.1.0',
   storageHealth,
   memoryPressure,
+  readiness: 'not_ready',
+  reasons,
+  generation,
 });
-const unread = health([], { state: 'unknown' }, 'unknown');
+const unread = health(
+  [],
+  { state: 'unknown' },
+  'unknown',
+  ['storage_unknown', 'memory_pressure'],
+  1n,
+);
 // Both numbers are above 2^53.
 const stale = health(
   [fixtureCapability],
@@ -54,6 +65,8 @@ const stale = health(
     backgroundErrors: 9007199254740993n,
   },
   'pressured',
+  ['storage_unknown', 'maintenance', 'stalled', 'memory_pressure'],
+  9007199254740993n,
 );
 const atTheEntryLimit = Array.from({ length: 64 }, (_, at) => `cap.fixture.${at}`)
   .sort()

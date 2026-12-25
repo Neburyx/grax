@@ -10,9 +10,10 @@ use grax_wire::{
     decode_index_job, decode_index_list, decode_request, decode_response, decode_schema_response,
     decode_terminal_envelope, from_json, to_json, WireCapabilityAdvertisement, WireCapabilityEntry,
     WireCapabilityId, WireCapabilityMetadata, WireError, WireHealthResponse, WireMemoryPressure,
-    WireServiceState, WireStorageHealth, WireStorageHealthState, WireVersion,
-    MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
-    MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES,
+    WireReadiness, WireReadinessReason, WireServiceState, WireStorageHealth,
+    WireStorageHealthState, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES,
+    MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
+    MAX_CAPABILITY_METADATA_VALUE_BYTES,
 };
 use serde_json::Value;
 
@@ -57,7 +58,7 @@ const BASELINE_JSON: &str = concat!(
 );
 
 /// Tier-3 fixture `crates/grax-wire/fixtures/v3/health/capability_populated.json`.
-const HEALTH_FIXTURE: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown","observed_state":"stalled","observed_age_ms":9007199254740993,"background_errors":9007199254740993},"memory_pressure":"pressured"}"#;
+const HEALTH_FIXTURE: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown","observed_state":"stalled","observed_age_ms":9007199254740993,"background_errors":9007199254740993},"memory_pressure":"pressured","readiness":"not_ready","reasons":["storage_unknown","maintenance","stalled","memory_pressure"],"generation":9007199254740993}"#;
 
 const EMPTY_ADVERTISEMENT: &str = r#"{"format_version":3,"entries":[]}"#;
 
@@ -105,7 +106,7 @@ fn advertisement_json(entries: &[String]) -> String {
 /// (`None` omits it).
 fn health_json(version: u32, capabilities: Option<&str>) -> String {
     let mut text = format!(
-        r#"{{"format_version":{version},"state":"running","active_reads":0,"active_writes":0,"read_queue_depth":0,"reserved_bytes":0,"scheduler_id":0,"config_fingerprint":0,"storage_engine":"e","schema_version":1,"build_version":"v","storage_health":{{"state":"healthy"}},"memory_pressure":"clear""#
+        r#"{{"format_version":{version},"state":"running","active_reads":0,"active_writes":0,"read_queue_depth":0,"reserved_bytes":0,"scheduler_id":0,"config_fingerprint":0,"storage_engine":"e","schema_version":1,"build_version":"v","storage_health":{{"state":"healthy"}},"memory_pressure":"clear","readiness":"ready","reasons":[],"generation":1"#
     );
     if let Some(capabilities) = capabilities {
         text.push_str(&format!(r#","capabilities":{capabilities}"#));
@@ -138,6 +139,9 @@ fn health(
             background_errors: None,
         },
         memory_pressure: WireMemoryPressure::Clear,
+        readiness: WireReadiness::Ready,
+        reasons: Vec::new(),
+        generation: 1,
     }
 }
 
@@ -583,6 +587,14 @@ fn health_fixture_and_states() {
             background_errors: Some(9_007_199_254_740_993),
         },
         memory_pressure: WireMemoryPressure::Pressured,
+        readiness: WireReadiness::NotReady,
+        reasons: vec![
+            WireReadinessReason::StorageUnknown,
+            WireReadinessReason::Maintenance,
+            WireReadinessReason::Stalled,
+            WireReadinessReason::MemoryPressure,
+        ],
+        generation: 9_007_199_254_740_993,
     };
     assert_eq!(to_json(&fixture).expect("encode"), HEALTH_FIXTURE);
     assert!(HEALTH_FIXTURE.contains(r#""state":"running""#));
@@ -706,6 +718,9 @@ fn decode_health_response_checks_versions() {
         "build_version",
         "storage_health",
         "memory_pressure",
+        "readiness",
+        "reasons",
+        "generation",
     ] {
         let value: Value = serde_json::from_str(&full).expect("json");
         let mut object = value.as_object().expect("object").clone();
@@ -739,7 +754,7 @@ fn decode_health_response_checks_versions() {
         );
     }
     let members_reversed = format!(
-        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":3,"build_version":"v","schema_version":1,"storage_engine":"e","storage_health":{{"state":"healthy"}},"memory_pressure":"clear"}}"#
+        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":3,"build_version":"v","schema_version":1,"storage_engine":"e","storage_health":{{"state":"healthy"}},"memory_pressure":"clear","readiness":"ready","reasons":[],"generation":1}}"#
     );
     assert_eq!(decode(&members_reversed), Ok(absent));
 }
@@ -797,6 +812,71 @@ fn health_identity_members_are_bounded() {
 }
 
 /// `storage_health` and `memory_pressure`, one fault at a time.
+/// `readiness`, `reasons` and `generation`, one fault at a time.
+#[test]
+fn health_readiness_members_are_strict() {
+    let full = health_json(WIRE_VERSION.0, None);
+    let decode = |old: &str, new: String| {
+        assert!(full.contains(old), "{old}");
+        decode_health_response(full.replacen(old, &new, 1).as_bytes())
+    };
+    let verdict = r#""readiness":"ready","reasons":[]"#;
+    let with = |readiness: &str, reasons: &str| {
+        decode(
+            verdict,
+            format!(r#""readiness":{readiness},"reasons":{reasons}"#),
+        )
+    };
+
+    for (readiness, reasons) in [
+        (r#""ready""#, "[]"),
+        (r#""degraded""#, r#"["scheduler_failing"]"#),
+        (r#""not_ready""#, r#"["stalled"]"#),
+        (r#""not_ready""#, r#"["stalled","scheduler_failing"]"#),
+        (
+            r#""not_ready""#,
+            r#"["lifecycle_failed","stopped","stopping","draining","storage_failed","write_unavailable","write_check_failing","read_check_failing","storage_unknown","maintenance","writer_stopped","scheduler_stopped","stalled","memory_pressure","scheduler_failing"]"#,
+        ),
+    ] {
+        assert!(with(readiness, reasons).is_ok(), "{readiness} {reasons}");
+    }
+    // Out of order, repeated, or an answer the list does not give.
+    for (readiness, reasons) in [
+        (r#""not_ready""#, r#"["memory_pressure","stalled"]"#),
+        (r#""not_ready""#, r#"["stalled","stalled"]"#),
+        (r#""not_ready""#, "[]"),
+        (r#""degraded""#, "[]"),
+        (r#""ready""#, r#"["scheduler_failing"]"#),
+        (r#""not_ready""#, r#"["scheduler_failing"]"#),
+        (r#""ready""#, r#"["draining"]"#),
+        (r#""degraded""#, r#"["stalled","scheduler_failing"]"#),
+    ] {
+        assert_eq!(
+            with(readiness, reasons),
+            Err(WireError::InvalidMetadata),
+            "{readiness} {reasons}"
+        );
+    }
+    for (readiness, reasons) in [
+        ("null", "[]"),
+        (r#""Ready""#, "[]"),
+        ("true", "[]"),
+        (r#""ready""#, "null"),
+        (r#""ready""#, r#""stalled""#),
+        (r#""not_ready""#, "[null]"),
+        (r#""not_ready""#, r#"["compacting"]"#),
+    ] {
+        assert!(
+            matches!(with(readiness, reasons), Err(WireError::Codec(_))),
+            "{readiness} {reasons}"
+        );
+    }
+    for bad in ["null", "-1", r#""1""#, "1.5"] {
+        let changed = decode(r#""generation":1"#, format!(r#""generation":{bad}"#));
+        assert!(matches!(changed, Err(WireError::Codec(_))), "{bad}");
+    }
+}
+
 #[test]
 fn health_storage_members_are_strict() {
     let full = health_json(WIRE_VERSION.0, None);

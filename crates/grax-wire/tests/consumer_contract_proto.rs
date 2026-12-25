@@ -16,9 +16,10 @@ use grax_wire::{
     convert_wire_params, to_json, WireCancelRequest, WireCancelResponse,
     WireCapabilityAdvertisement, WireCell, WireControlMetadata, WireEffectiveDeadline, WireError,
     WireErrorCode, WireExecutionMode, WireHealthResponse, WireIndexJobState, WireMemoryPressure,
-    WirePlanDocument, WirePlanNode, WireQueryHandle, WireResponseBody, WireSchemaResponse,
-    WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState, WireTerminalBody,
-    WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion, WIRE_VERSION,
+    WirePlanDocument, WirePlanNode, WireQueryHandle, WireReadiness, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState,
+    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
+    WIRE_VERSION,
 };
 use prost::bytes::Bytes;
 use prost::Message;
@@ -452,6 +453,9 @@ fn health() -> WireHealthResponse {
             background_errors: None,
         },
         memory_pressure: WireMemoryPressure::Clear,
+        readiness: WireReadiness::Ready,
+        reasons: Vec::new(),
+        generation: 1,
     }
 }
 

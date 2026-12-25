@@ -36,10 +36,10 @@ pub use dto::{
     WireErrorResponse, WireExecutionMode, WireFramingPreference, WireHealthResponse,
     WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState, WireIndexList,
     WireIndexState, WireJobKind, WireMemoryPressure, WireNdjsonHeader, WireNdjsonRecord,
-    WireNdjsonRow, WireQueryHandle, WireRequest, WireRequestedDeadline, WireResponse,
-    WireResponseBody, WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth,
-    WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope, WireTerminalReason,
-    WireTerminalStats,
+    WireNdjsonRow, WireQueryHandle, WireReadiness, WireReadinessReason, WireRequest,
+    WireRequestedDeadline, WireResponse, WireResponseBody, WireSchemaResponse, WireServiceState,
+    WireStats, WireStorageHealth, WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope,
+    WireTerminalReason, WireTerminalStats,
 };
 pub use error::{WireError, WireErrorCode};
 pub use fixtures::all_cases;

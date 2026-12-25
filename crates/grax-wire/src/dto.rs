@@ -734,6 +734,37 @@ pub struct WireStorageHealth {
     pub background_errors: Option<u64>,
 }
 
+/// Whether the server should be given work; `Degraded` still should.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireReadiness {
+    Ready,
+    Degraded,
+    NotReady,
+}
+
+/// A condition that holds against readiness. A lesser value is more severe, and a list of them is
+/// in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireReadinessReason {
+    LifecycleFailed,
+    Stopped,
+    Stopping,
+    Draining,
+    StorageFailed,
+    WriteUnavailable,
+    WriteCheckFailing,
+    ReadCheckFailing,
+    StorageUnknown,
+    Maintenance,
+    WriterStopped,
+    SchedulerStopped,
+    Stalled,
+    MemoryPressure,
+    SchedulerFailing,
+}
+
 /// The `GET /health` response; field order is the wire key order. Always encodes `CURRENT`;
 /// [`crate::decode_health_response`] is the strict decoder. The derived decode is lax except for
 /// the advertisement, so `"capabilities":null` is refused on both paths.
@@ -757,4 +788,9 @@ pub struct WireHealthResponse {
     pub build_version: String,
     pub storage_health: WireStorageHealth,
     pub memory_pressure: WireMemoryPressure,
+    pub readiness: WireReadiness,
+    /// Every condition that holds, most severe first.
+    pub reasons: Vec<WireReadinessReason>,
+    /// Answers of one generation say the same.
+    pub generation: u64,
 }

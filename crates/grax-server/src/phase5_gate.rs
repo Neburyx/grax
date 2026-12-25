@@ -201,10 +201,13 @@ async fn live_capability_health_is_shared_ordered_v2_and_http_generic_cap_exempt
     assert!(proto::message_encoded_len(&grpc_health) <= MAX_HEALTH_RESPONSE_ENCODED_BYTES);
     let grpc_health = proto::proto_health_to_wire(&grpc_health).expect("decode gRPC health");
     // The store is polled beside this, and each answer computes its own age of the reading, so what
-    // comes from that reading is not compared here.
+    // comes from the readiness snapshot is not compared here.
     let grpc_health = WireHealthResponse {
         storage_health: http_health.storage_health,
         memory_pressure: http_health.memory_pressure,
+        readiness: http_health.readiness,
+        reasons: http_health.reasons.clone(),
+        generation: http_health.generation,
         ..grpc_health
     };
     assert_eq!(http_health, grpc_health);

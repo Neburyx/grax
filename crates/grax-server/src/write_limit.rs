@@ -65,6 +65,8 @@ struct Connection {
     last_served: Mutex<Option<Instant>>,
     last_write: Mutex<Option<Instant>>,
     closed: AtomicBool,
+    /// Set once the connection has seen its listener stopping: only then does it look at its calls.
+    stopping: AtomicBool,
     /// The task driving the connection.
     task: Mutex<Option<Waker>>,
 }

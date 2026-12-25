@@ -42,8 +42,9 @@ const ENDED_GRACE: Duration = Duration::from_secs(1);
 const SHORTEST_TICK: Duration = Duration::from_millis(5);
 const LONGEST_TICK: Duration = Duration::from_millis(250);
 
-/// The most of a gRPC response handed to the HTTP/2 stack at once.
-const PIECE: usize = 16 * 1024;
+/// The most of an HTTP/2 response handed to its stack at once: the next piece is asked for only once
+/// the client has made room, which is how one that is taking the response is seen to.
+pub(crate) const PIECE: usize = 16 * 1024;
 
 /// The state behind one streamed response.
 pub(crate) trait StreamedRead: Send + 'static {

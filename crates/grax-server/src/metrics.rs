@@ -1,12 +1,16 @@
 //! `GET /metrics`: the registry of the store's metrics and its text exposition.
 //!
-//! A scrape renders what the registry holds. It reads nothing from the engine and waits on nothing
-//! but the registry's own short lock, so it answers in every service state. The service's
-//! [`Sampler`] fills the registry.
+//! A scrape takes the service's readiness answer, as `GET /health` does, and renders it with what
+//! the registry holds. It reads nothing from the engine and waits on no read of it, so it answers
+//! in every service state. The service's [`Sampler`] fills the registry, apart from recovery,
+//! which the host writes once; health is not stored.
 
 mod catalogue;
 #[cfg(test)]
+mod completeness_tests;
+#[cfg(test)]
 mod index_tests;
+mod memory;
 mod registry;
 mod sampler;
 #[cfg(test)]
@@ -39,7 +43,8 @@ pub(crate) fn route() -> MethodRouter<AppState> {
     get(|State(state): State<AppState>| async move {
         let request_id = state.service().next_request_id();
         let start = Instant::now();
-        let body = state.service().sampler().render(start);
+        let service = state.service();
+        let body = service.sampler().scrape(start, &service.readiness());
         let response = ([(header::CONTENT_TYPE, CONTENT_TYPE)], body).into_response();
         finalize_with_correlation(&request_id, "GET /metrics", "none", start, Ok(response))
     })

@@ -282,8 +282,16 @@ fn engine_kind(kind: FaultStatusKind) -> ErrorKind {
 
 #[cfg(any(test, feature = "fault-injection"))]
 impl RocksDatabaseOwner {
-    /// The one fault past the engine's commit: it has applied, and the caller is told it failed.
+    /// The faults past the engine's commit: it has applied, and the caller is told it failed, or
+    /// gets no result at all.
     pub(super) fn after_commit(&self) -> Result<(), StorageError> {
+        if self
+            .faults
+            .as_ref()
+            .is_some_and(FaultPlan::take_after_commit_panic)
+        {
+            panic!("injected panic after the commit applied (neutral fault plan)");
+        }
         let armed = self
             .faults
             .as_ref()

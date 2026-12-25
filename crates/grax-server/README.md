@@ -382,7 +382,8 @@ fsync begins, it is never interrupted:
 The mapping from any terminal candidate to a recorded status is total: `Ok(_) → Committed`, an error
 with the code `OUTCOME_UNKNOWN` → `Unknown`, and any other error → `Failed(error.code())`.
 **`OUTCOME_UNKNOWN`** (HTTP 500, gRPC `Unknown`) is answered when the storage engine's own commit
-returned an error that does not prove nothing was written: the change may or may not have been
+returned an error that does not prove nothing was written, or when the write's execution stopped
+unexpectedly after that commit had begun: the change may or may not have been
 stored, so read the data back before you repeat the request
 ([wire format, "Unknown outcomes"](../../spec/wire-format.md#unknown-outcomes)). A client that loses
 the connection before an answer arrives is in the same position (ADR-037).
@@ -496,16 +497,30 @@ until the poll returns.
 
 `GET /metrics` on the HTTP listener answers with the store's figures as plain text, in the
 Prometheus text format (version `0.0.4`). Like every route it has no authentication. It covers the
-store only: there are no figures about requests or queries.
+store and the server's process: there are no figures about requests or their latency.
 
-A scrape returns what was last read and never calls the engine. A thread of its own reads the
-engine's figures every 10 s, the figures from a walk of the database directory every 60 s and, once
-a first scrape has asked, the index figures every 30 s, so a value can be that old, or older while a
-read is slow. No new read starts once a shutdown has closed admission.
+A scrape returns what was last read and never calls the engine. It also takes the answer to whether
+the service is ready, as `GET /health` does, for the health figures. The figures come in groups,
+refreshed as follows, so a value can be that old, or older while a read is slow:
+
+| Group | Holds | Refreshed |
+|---|---|---|
+| `engine` | what the engine reports, and memory | every 10 s |
+| `files` | a walk of the database directory | every 60 s |
+| `index` | the index catalog and job records | every 30 s, once a first scrape has asked |
+| `process` | the process's memory and the open reads | every 10 s |
+| `recovery` | what the open of the database reported | once, when the server starts; there is none for a database that start created, or for a service handed an open one |
+| `health` | the store's health and its background-error count, from a poll about once a second | at each scrape, from the latest poll and any failure recorded since |
+
+One thread reads the `engine`, `files`, `index` and `process` groups. No new read starts once a
+shutdown has closed admission.
 
 - Store figures have names starting `store_`. The `# HELP` line of each says what it leaves out;
   several are estimates.
-- `store_sample_age_seconds` gives the age of each group (`engine`, `files`, `index`).
+- `store_sample_age_seconds` gives the age of each group. The age of `recovery` is the time since
+  the open was reported, so it only grows.
+- The age of `health` is that of the latest poll. When that poll is more than 5 s old, `store_health_state`
+  turns `unknown`, unless a failure is on record; `store_background_errors` keeps its last value.
 - A series with no value is left out and listed in `store_metric_unavailable`, with the reason
   `not_sampled`, `read_failed`, `timed_out`, `unsupported_platform`, `unreadable_rows` or
   `row_budget` (one read of the index figures walks at most 100,000 rows).
@@ -528,6 +543,14 @@ read is slow. No new read starts once a shutdown has closed admission.
 | `store_index_generations`, `store_index_jobs` | index generations by state, index job records by kind and status |
 | `store_index_cleanup_backlog_generations`, `store_index_cleanup_backlog_entries` | failed and dropped index generations still to be removed, and their entries |
 | `store_index_unreadable_rows` | index catalog rows, job records and entry counts that could not be read |
+| `store_memory_class_info`, `store_memory_bound_bytes`, `store_memory_bound_reads` | each class of memory, the kind of its bound, and the bound where it has one |
+| `store_memory_used_bytes`, `store_memory_sampled_high_water_bytes`, `store_memory_peak_bytes` | the use of each class that has a figure, the largest use sampled, and the exact peak of write batches since open; classes overlap, so do not add them |
+| `store_memory_ceiling_bytes`, `store_memory_governed_bytes`, `store_memory_governed_peak_bytes`, `store_query_reserved_bytes`, `store_query_reserved_peak_bytes` | the memory governor's ceiling, what is reserved in it, and what it holds for queries |
+| `store_memtable_active_bytes`, `store_memtable_unflushed_bytes`, `store_memtable_retained_bytes` | memtable sizes, as the engine estimates them |
+| `store_process_resident_bytes`, `store_process_resident_peak_bytes` | resident memory of the whole process, on Linux only |
+| `store_open_reads`, `store_open_reads_max`, `store_oldest_read_age_seconds`, `store_oldest_snapshot_age_seconds` | reads open and their limit, and the age of the oldest read and engine snapshot |
+| `store_recovery_open_seconds`, `store_recovery_log_bytes_before_open` | how long the open took, and the log bytes there before it (not what was replayed) |
+| `store_health_state`, `store_background_errors` | 1 for the current health state, and the engine's count of background errors since open |
 
 ## Ordered shutdown
 

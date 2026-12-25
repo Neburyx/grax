@@ -910,7 +910,8 @@ repeating it." The server cannot say whether the change was stored: it may be, i
 all. A client must not repeat such a request by itself; it reads what is stored and decides.
 
 For graph writes and index changes the code is sent only when the storage engine's own commit
-returned an error that does not prove nothing was written. It covers a statement, every statement
+returned an error that does not prove nothing was written, or when the server's execution of the
+write stopped unexpectedly after that commit had begun. It covers a statement, every statement
 that shared that commit, a `PROFILE` write and an index change, on every route. A failure ahead of
 that commit keeps its own code, and so does a commit the engine turned away while validating it
 (`BUSY`). Other kinds of change that the server comes to report may send the code for other points,

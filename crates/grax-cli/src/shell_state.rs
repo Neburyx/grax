@@ -127,6 +127,9 @@ pub(crate) struct PersistentShellState {
     source_frames: Vec<SourceFrame>,
     /// Whether a database given up during the session could not be closed.
     pub(crate) close_failed: bool,
+    /// Set for piped input and `-c`, where nobody reads a refusal before the next statement runs:
+    /// a `:begin` that starts no transaction then ends the run.
+    pub(crate) stop_on_refused_begin: bool,
 }
 
 impl PersistentShellState {
@@ -137,6 +140,7 @@ impl PersistentShellState {
             input_frames: vec![grax_cli::StatementAccumulator::new()],
             source_frames: Vec::new(),
             close_failed: false,
+            stop_on_refused_begin: false,
         }
     }
 

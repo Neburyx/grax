@@ -790,6 +790,7 @@ fn run_command(
     // that happened to be the one carrying it out of that call. Neither `resume_open_sources` (scoped
     // to one residence's own call) nor a discarded per-residence local can carry it across the loop
     // boundary on its own.
+    state.stop_on_refused_begin = true;
     let mut command = Some(command);
     let mut overall_failure = RecoverableFailure::None;
     let code = run_switching_loop(target, out, |backend, out| {
@@ -1048,6 +1049,7 @@ fn run_plain_shell(
     // function's own doc comment above).
     let control = statement_control::ControlRegistry::new();
     let mut state = shell_state::PersistentShellState::new();
+    state.stop_on_refused_begin = true;
     let mut overall_failure = RecoverableFailure::None;
 
     // Phase 6 Slice 5, sub-slice 5d, Story 4: the real outer target-switching loop, reusing the same
@@ -1329,6 +1331,40 @@ fn transaction_capability_diagnostic(capable: bool) -> Option<&'static str> {
     }
 }
 
+/// The command `line` names, if it is one that takes no argument. These also accept white space
+/// around them and one closing `;`: read as anything else, a mistyped `:begin` would leave the
+/// statements after it committing one by one.
+fn bare_command(line: &str) -> Option<&'static str> {
+    let name = line.trim_start().strip_prefix(':')?.trim_end();
+    let name = name.strip_suffix(';').unwrap_or(name).trim_end();
+    ["quit", "begin", "commit", "rollback"]
+        .into_iter()
+        .find(|command| *command == name)
+}
+
+/// What follows a refused `:begin`. A terminal session carries on, since its user has read the
+/// refusal. Any other run ends here: the statements that follow were written to be part of a
+/// transaction, and without one each would commit on its own.
+fn refused_begin(session: &mut shell_state::ShellSession, source: SourceContext) -> LineOutcome {
+    if !session.state.stop_on_refused_begin {
+        return LineOutcome::Continue(RecoverableFailure::Occurred);
+    }
+    let not_run = match source.path {
+        Some(path) => format!("the rest of :source {path:?} and of the input was not run"),
+        None => "the rest of the input was not run".to_string(),
+    };
+    session.out.write_line_err(&format!(
+        "error: stopped because `:begin` did not start a transaction: {not_run}"
+    ));
+    let code = shutdown_and_exit(
+        session.control,
+        &mut session.state.slot,
+        session.backend,
+        session.out,
+    );
+    LineOutcome::Leave(LeaveReason::Other, code, RecoverableFailure::Occurred)
+}
+
 /// Handle one already-read (or, for `run_command`, one command-supplied) line identically for every
 /// caller: meta-command interception (only when the accumulator was `Fresh` before this line),
 /// feeding the accumulator, and draining every complete statement it now yields. Extracted out of
@@ -1373,7 +1409,7 @@ pub(crate) fn dispatch_line(
     // See `ControlRegistry::begin_line_dispatch` for the full rationale.
     let _line_dispatch = session.control.begin_line_dispatch();
     if session.state.current_frame().state() == grax_cli::AccumulatorState::Fresh {
-        match line.strip_prefix(':') {
+        match bare_command(line).or_else(|| line.strip_prefix(':')) {
             Some("help") => {
                 return match write_help(session.out) {
                     Ok(()) => LineOutcome::Continue(RecoverableFailure::None),
@@ -1402,27 +1438,20 @@ pub(crate) fn dispatch_line(
                 )
             }
             Some("begin") => {
-                if let Some(message) =
+                let refusal = if let Some(message) =
                     transaction_capability_diagnostic(session.backend.transaction_capable())
                 {
-                    session.out.write_line_err(&format!("error: {message}"));
-                    return LineOutcome::Continue(RecoverableFailure::Occurred);
-                }
-                if session.backend.transaction_is_active() {
-                    session
-                        .out
-                        .write_line_err("error: :begin: a transaction is already active");
-                    return LineOutcome::Continue(RecoverableFailure::Occurred);
-                }
-                return match session.backend.begin_transaction() {
-                    Ok(()) => LineOutcome::Continue(RecoverableFailure::None),
-                    Err(error) => {
-                        session
-                            .out
-                            .write_line_err(&format!("error: :begin failed: {error}"));
-                        LineOutcome::Continue(RecoverableFailure::Occurred)
+                    message.to_string()
+                } else if session.backend.transaction_is_active() {
+                    ":begin: a transaction is already active".to_string()
+                } else {
+                    match session.backend.begin_transaction() {
+                        Ok(()) => return LineOutcome::Continue(RecoverableFailure::None),
+                        Err(error) => format!(":begin failed: {error}"),
                     }
                 };
+                session.out.write_line_err(&format!("error: {refusal}"));
+                return refused_begin(session, source);
             }
             Some("commit") => {
                 if let Some(message) =

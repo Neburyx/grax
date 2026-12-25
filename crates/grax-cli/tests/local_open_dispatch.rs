@@ -2614,7 +2614,7 @@ fn connect_inside_sourced_file_resumes_remaining_lines_on_the_new_target() {
 /// comment's own narrative): a recoverable failure produced *while resuming* after one switch must
 /// survive being combined with a *second*, later switch, not just a plain exit. The exact sequence:
 /// the first `:connect` (to an unreachable target) itself produces no failure at all; only afterward,
-/// while `resume_open_sources` resumes the inner file's own next line, does `:begin` return its
+/// while `resume_open_sources` resumes the inner file's own next line, does `:commit` return its
 /// capability error before any network I/O -- and `resume_open_sources` combines that failure
 /// with the *second* `:connect` (to a real loopback server) it then reaches in the very same call,
 /// producing one `Leave(Switch(..), ..., Occurred)`. `run_command`'s own outer loop previously had no
@@ -2647,11 +2647,11 @@ fn command_switch_preserves_a_resumed_failure_across_a_later_switch() {
     let (final_url, handle) = start_single_read_loopback_server(&response);
 
     // RFC 5737 TEST-NET-2: guaranteed non-routable. Neither `RemoteBackend::new` (Story 3, a pure
-    // string check) nor `RemoteBackend::begin_transaction` (a hardcoded `Err`, checked only after
+    // string check) nor `RemoteBackend::commit_transaction` (a hardcoded `Err`, checked only after
     // `dispatch_line`'s own capability gate already refused it) ever attempts to dial this address --
     // it is chosen defensively, not because any current code path could reach it.
     let inner_path = tmp("connect-nested-switch-failure-inner");
-    std::fs::write(&inner_path, ":connect http://198.51.100.1\n:begin\n").unwrap();
+    std::fs::write(&inner_path, ":connect http://198.51.100.1\n:commit\n").unwrap();
 
     let outer_path = tmp("connect-nested-switch-failure-outer");
     std::fs::write(
@@ -2672,7 +2672,7 @@ fn command_switch_preserves_a_resumed_failure_across_a_later_switch() {
 
     assert!(
         !output.status.success(),
-        "expected the resumed :begin capability failure to survive the second, later switch, got \
+        "expected the resumed :commit capability failure to survive the second, later switch, got \
          status {:?}, stderr {:?}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
@@ -2719,7 +2719,7 @@ fn remote_transaction_control_is_refused_with_the_exact_approved_message_and_the
 
     let output = run_grax_with_stdin(
         &["connect", &url],
-        b":begin\n:commit\n:rollback\nRETURN 1;\n:quit\n",
+        b":commit\n:rollback\nRETURN 1;\n:begin\n:quit\n",
     );
 
     // Non-zero because each of the three refused commands is a recoverable failure
@@ -2740,11 +2740,13 @@ fn remote_transaction_control_is_refused_with_the_exact_approved_message_and_the
     // do carry one but are never reached here) and no other diagnostic interleaved -- one line per
     // refused command, in order, and nothing else.
     let approved_line = "error: transactions require embedded mode (`grax open`)\n";
-    let expected_stderr = approved_line.repeat(3);
+    let expected_stderr = approved_line.repeat(3)
+        + "error: stopped because `:begin` did not start a transaction: the rest of the input was \
+         not run\n";
     assert_eq!(
         output.stderr,
         expected_stderr.as_bytes(),
-        "expected stderr to be exactly the approved message repeated three times, got: {:?}",
+        "expected the approved message three times, then the stop at `:begin`, got: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
 
@@ -7271,16 +7273,10 @@ fn transaction_control_issued_inside_source_affects_the_shared_session_transacti
     let _ = std::fs::remove_file(&script_path);
 }
 
-/// Phase 6 Slice 4c, Story 1 (AC6): a nested `:begin` (issued while a transaction is already active)
-/// does not replace the original transaction -- proven by creating an uncommitted marker before the
-/// nested `:begin` attempt, confirming it is still visible immediately afterward (a silent
-/// replacement would have lost it), and confirming a later `:rollback` still discards it, proving the
-/// slot held one genuine, rollback-controlled transaction throughout, not a corrupted or duplicated
-/// one. This is the stronger identity proof the in-process
-/// `dispatch_line_nested_begin_is_rejected_without_replacing_the_transaction_slot` test cannot make
-/// on its own, since it has no way to inspect rendered content.
+/// A nested `:begin` in piped input ends the run, and the transaction it was issued in is
+/// discarded: nothing after it runs and nothing written before it is saved.
 #[test]
-fn nested_begin_does_not_replace_or_lose_the_original_transactions_writes() {
+fn nested_begin_ends_a_piped_run_and_saves_nothing() {
     let (path_authority, path) = seeded_person_knows_fixture("txn-nested-begin-identity");
 
     let output = run_grax_with_stdin(
@@ -7292,35 +7288,23 @@ fn nested_begin_does_not_replace_or_lose_the_original_transactions_writes() {
     assert!(!output.status.success());
     let mut expected_stderr =
         expected_unbound_create_warning("CREATE (p:Person {name: 'Judy'}) RETURN p");
-    expected_stderr.extend_from_slice(b"error: :begin: a transaction is already active\n");
+    expected_stderr.extend_from_slice(
+        b"error: :begin: a transaction is already active\n\
+          error: stopped because `:begin` did not start a transaction: the rest of the input was \
+          not run\n",
+    );
     assert_eq!(output.stderr, expected_stderr);
 
     let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
-    let table = "p\n(:Person {name:\"Judy\"})\n\nRows: 1 | Elapsed: ";
-    assert!(stdout.starts_with(table), "unexpected stdout: {stdout:?}");
-    let after_first_elapsed = &stdout[table.len()..];
-    let split_at = after_first_elapsed
-        .find('\n')
-        .expect("expected a newline after the first statement's elapsed time");
-    let after_first_table = &after_first_elapsed[split_at + 1..];
-    assert!(
-        after_first_table.starts_with(table),
-        "expected the marker created before the rejected nested :begin to still be visible \
-         through the same transaction afterward, got: {after_first_table:?}"
-    );
+    assert_eq!(stdout.matches("Rows: ").count(), 1, "{stdout:?}");
 
     let reopened = run_grax_with_stdin(
         &["open", path.to_str().unwrap()],
         b"MATCH (p:Person) WHERE p.name = 'Judy' RETURN p;\n",
     );
     assert!(reopened.status.success());
-    assert_eq!(reopened.stderr, b"");
     let reopened_stdout = String::from_utf8(reopened.stdout).expect("stdout should be valid UTF-8");
-    assert!(
-        !reopened_stdout.contains("Judy"),
-        "expected the final :rollback to still discard the marker, proving the slot held one \
-         genuine transaction throughout, got: {reopened_stdout:?}"
-    );
+    assert!(!reopened_stdout.contains("Judy"), "{reopened_stdout:?}");
 
     path_authority.checked_cleanup().unwrap();
 }

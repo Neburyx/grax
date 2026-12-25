@@ -672,7 +672,7 @@ fn row_to_wire_cells_matches_the_consumer_shape() {
 
 fn row_batch_with(cell: &WireCell) -> RowBatch {
     RowBatch {
-        format_version: 2,
+        format_version: grax_wire::WIRE_VERSION.0,
         handle: None,
         body: Some(proto::row_batch::Body::Rows(proto::Rows {
             rows: vec![proto::Row {

@@ -1,1 +1,0 @@
-*The operation was cancelled before commit.

@@ -1,15 +1,29 @@
 /** No page of another origin can hold the page in a frame. */
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { expect } from '@playwright/test';
+import { expect, type Page, test } from '@playwright/test';
 import { createServer as createVite } from 'vite';
 import { watch } from '../scripts/browser.ts';
+import { APP } from '../scripts/outputs.ts';
 import { WORKSPACE } from '../scripts/repository.ts';
 import { closing } from './closing.ts';
-import { test } from './served.ts';
+import { staticServer } from './static-server.ts';
 
-test('neither server lets another origin frame the page', async ({ page, site }) => {
+/** The application shows itself: what a frame of another origin must not. */
+async function shows(page: Page, address: string) {
+  await page.goto(address);
+  await expect(page.locator('html[data-ready]')).toBeAttached({ timeout: 60_000 });
+  await expect(page.getByRole('textbox', { name: 'Statement' })).toBeVisible();
+  // One editor, though the development server has mounted it, cleared it and mounted it again.
+  await expect(page.locator('.cm-editor')).toHaveCount(1);
+}
+
+test('neither server lets another origin frame the application', async ({ page }) => {
+  // Room for both pages of the control, the development server's first load among them.
+  test.setTimeout(150_000);
   await closing(async ({ listen, later }) => {
+    const site = await staticServer(APP);
+    later(() => site.close());
     const serve = (body: (url: string) => string) =>
       listen((request, response) => {
         response.writeHead(200, { 'Content-Type': 'text/html' }).end(body(request.url ?? ''));
@@ -35,6 +49,14 @@ test('neither server lets another origin frame the page', async ({ page, site })
 
     // The documents and the report, and nothing they would ask for if their scripts ran.
     const documents = [plain, built, dev].flatMap((address) => [framing(address), address]);
+    // The control: unframed, both servers' pages are the application. A page of its own, so that
+    // nothing of it is among what follows.
+    const unframed = await page.context().browser()?.newPage();
+    if (!unframed) throw new Error('no browser');
+    later(() => unframed.close());
+    await shows(unframed, built);
+    await shows(unframed, dev);
+    await unframed.close();
     site.log.length = 0;
     site.violations.length = 0;
     const { load, settled } = await watch(page.context(), framer, (method, { href }) =>
@@ -42,6 +64,7 @@ test('neither server lets another origin frame the page', async ({ page, site })
     );
     const errors = () => load.errors.map((error) => error.trim()).sort();
     const form = page.frameLocator('iframe').locator('form');
+    const root = page.frameLocator('iframe').locator('#root');
 
     // The control: a page that may be framed is.
     await page.goto(framing(plain));
@@ -77,12 +100,15 @@ test('neither server lets another origin frame the page', async ({ page, site })
       ],
     ] as const) {
       // By itself the address has the form; its HTML is read without running it.
-      expect(await (await fetch(address)).text()).toContain('<form');
+      expect(await (await fetch(address)).text()).toContain('id="root"');
       await page.goto(framing(address));
       // Only once the browser has said that it refused is an empty frame a proof.
       refused.push(...proof);
       await expect.poll(errors).toEqual(refused.toSorted());
-      await expect(form).toHaveCount(0);
+      await expect(root).toHaveCount(0);
+      const framed = page.frameLocator('iframe');
+      await expect(framed.getByRole('textbox')).toHaveCount(0);
+      await expect(framed.locator('html[data-ready]')).toHaveCount(0);
     }
 
     await settled();

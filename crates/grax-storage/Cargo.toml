@@ -38,6 +38,7 @@ grax-index = { path = "../grax-index", default-features = false }
 grax-topology = { path = "../grax-topology", default-features = false }
 proptest.workspace = true
 criterion.workspace = true
+syn.workspace = true
 # Self-reference (mirrors grax-query's identical self-dependency-style enabling of
 # grax-traverse/control-test): unifies `fault-injection` on for this crate's own `tests/*.rs`
 # integration targets under `cargo nextest run --workspace`, with no xtask/CI wiring needed.

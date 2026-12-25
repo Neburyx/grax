@@ -9,9 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    logging, open, report, report_failure, serve, startup_readiness, startup_report,
-    stopped_in_start, Diagnostics, ExitClass, Failure, HostRun, HostStop, KeptService, Probes,
-    StoppedService,
+    after_panics, logging, open, report, report_failure, reported_panics, serve, startup_readiness,
+    startup_report, stopped_in_start, supervision, Diagnostics, ExitClass, Failure, HostRun,
+    HostStop, KeptService, Panics, Probes, StoppedService,
 };
 use crate::bootstrap::ValidatedBootstrapPlan;
 use crate::host_log::LogOutcome;
@@ -35,11 +35,21 @@ pub(super) enum Served {
     Stopped(Box<Stopped>),
 }
 
+/// What the start of a run hands to its service.
+pub(super) struct Begun<'a> {
+    pub(super) plan: &'a ValidatedBootstrapPlan,
+    pub(super) state: &'static str,
+    /// The panics reported when the run began.
+    pub(super) panics_before: usize,
+}
+
 /// A service that has been shut down.
 pub(super) struct Stopped {
     service: Arc<ExecutionService>,
     /// The class of a failure that came before the report was read; it has been said.
     failed: Option<ExitClass>,
+    /// A thread of Grax's own panicked between the run's start and the stop being decided.
+    panicked: bool,
     report: ShutdownReport,
     late: Option<LateClose>,
     listeners: Listeners,
@@ -73,26 +83,31 @@ impl Listeners {
 /// Start the service on the host's runtime, serve it until `stop` is raised and shut it down there.
 #[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
 pub(super) fn serve(
-    plan: &ValidatedBootstrapPlan,
-    state: &'static str,
+    begun: Begun<'_>,
     stop_request: &HostStop,
     holder: &mut open::Holder,
     log: &mut Option<logging::Logging>,
     diagnostics: &mut Diagnostics,
     probes: &mut Probes,
 ) -> Served {
+    let Begun {
+        plan,
+        state,
+        panics_before,
+    } = begun;
     let slots = plan.server_config().max_read_concurrency;
     let teardown = plan.shutdown_limits().runtime_teardown();
     // Outside every unwind boundary: a service that was started is shut down whatever happens.
     let mut service = None;
     let mut listeners = Listeners::default();
     let mut failed = None;
+    let mut panicked = false;
     let first = serve::run(slots, teardown, async {
         #[cfg(test)]
         if probes.no_service {
             return Ok(None);
         }
-        let started = start(plan, holder)?;
+        let started = start(plan, holder, probes)?;
         let started = service.insert(started);
         let open = holder.open_report.take();
         holder.let_go();
@@ -133,12 +148,26 @@ pub(super) fn serve(
             work(Arc::clone(started)).await;
         }
         match listening {
-            Ok(()) => stop_request.requested().await,
+            Ok(()) => {
+                let (http, grpc) = (&mut listeners.http.listener, &mut listeners.grpc.listener);
+                let ended =
+                    supervision::stop_or_listener_end(stop_request, http.as_mut(), grpc.as_mut());
+                if let Some(failure) = ended.await {
+                    diagnostics.observe_again(started);
+                    failed = Some(report_failure(diagnostics, failure));
+                }
+            }
             // The cause is said first: the shutdown may have to wait.
             Err(failure) => {
                 diagnostics.observe_again(started);
                 failed = Some(report_failure(diagnostics, failure));
             }
+        }
+        // The stop is decided. What panics from here on is the shutdown's own.
+        panicked = reported_panics() != panics_before;
+        // Told now: the watchdog can start its limit before the run has its class.
+        if panicked && matches!(failed, None | Some(ExitClass::ShutdownStepFailed)) {
+            diagnostics.watchdog.class(ExitClass::TaskPanicked);
         }
         #[cfg(test)]
         if let Some(probe) = probes.stopping.take() {
@@ -195,6 +224,7 @@ pub(super) fn serve(
     Served::Stopped(Box::new(Stopped {
         service,
         failed,
+        panicked,
         report,
         late,
         listeners,
@@ -305,9 +335,11 @@ async fn stop_until_reported(
 }
 
 /// A hosted service over a share of the facade, with the plan's limits.
+#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
 fn start(
     plan: &ValidatedBootstrapPlan,
     holder: &open::Holder,
+    probes: &mut Probes,
 ) -> Result<Arc<ExecutionService>, Failure> {
     let database = holder
         .facade()
@@ -318,13 +350,26 @@ fn start(
     options.deadlines.transport_join = limits.transport_join();
     options.deadlines.log_join = limits.log_join();
     options.close_limits.time_limit = plan.close_time_limit();
-    let service = ExecutionService::start_hosted(database, plan.server_config(), options).map_err(
-        |error| Failure {
-            class: ExitClass::ServiceRefused,
-            detail: "service",
-            fields: format!("error={}", open::variant(&error)),
-        },
-    )?;
+    #[cfg(test)]
+    let started = match probes.hooks.take() {
+        Some((read, write)) => ExecutionService::start_hooked(
+            database,
+            plan.server_config(),
+            read,
+            write,
+            crate::lifecycle::Lifecycle::new(),
+            Some(options),
+            None,
+        ),
+        None => ExecutionService::start_hosted(database, plan.server_config(), options),
+    };
+    #[cfg(not(test))]
+    let started = ExecutionService::start_hosted(database, plan.server_config(), options);
+    let service = started.map_err(|error| Failure {
+        class: ExitClass::ServiceRefused,
+        detail: "service",
+        fields: format!("error={}", open::variant(&error)),
+    })?;
     if let Some(root) = plan.backup_root() {
         // A service just started hosted, with no root yet, takes it.
         let _ = service.adopt_backup_root(root.to_path_buf());
@@ -373,6 +418,8 @@ async fn stop(
     } else {
         None
     };
+    // The close has returned or will not run, and no durable work or late close is left.
+    diagnostics.watchdog.arm();
     Some((report, late))
 }
 
@@ -383,10 +430,16 @@ fn log_unfinished(logs: Option<LogOutcomes>) -> bool {
 
 impl Stopped {
     /// Say what became of the database, decide the class and leave in `run` what is still held.
-    pub(super) fn conclude(self, diagnostics: &mut Diagnostics, run: &mut HostRun) {
+    pub(super) fn conclude(
+        self,
+        signals_panicked: bool,
+        diagnostics: &mut Diagnostics,
+        run: &mut HostRun,
+    ) {
         let Self {
             service,
             failed,
+            panicked,
             report,
             late,
             listeners,
@@ -402,6 +455,15 @@ impl Stopped {
         };
         let logs = report::log_outcomes(&report, late.as_ref());
         diagnostics.abandoned = log_unfinished(logs);
+        let panics = Panics {
+            signals: signals_panicked,
+            log: logs.is_some_and(|logs| logs.host == LogOutcome::Panicked),
+            threads: panicked,
+        };
+        // Told before the shutdown's lines, which may block.
+        if panics.replaces(failed.unwrap_or(ExitClass::Clean)) {
+            diagnostics.watchdog.class(ExitClass::TaskPanicked);
+        }
         // The shutdown stopped before the step that closes the database.
         let not_run = late.is_none()
             && report
@@ -450,18 +512,21 @@ impl Stopped {
         } else {
             None
         };
+        let mut raised = false;
         run.exit_class = match (failed, failure) {
             (Some(class), _) => class,
-            (None, Some((detail, fields))) => report_failure(
-                diagnostics,
-                Failure {
+            (None, Some((detail, fields))) => {
+                raised = panics.replaces(ExitClass::ShutdownStepFailed);
+                let failure = Failure {
                     class: ExitClass::ShutdownStepFailed,
                     detail,
                     fields,
-                },
-            ),
+                };
+                report_failure(diagnostics, panics.raise(failure))
+            }
             (None, None) => ExitClass::Clean,
         };
+        run.exit_class = after_panics(run.exit_class, raised, panics, diagnostics);
         let result = report::result(&report, late.as_ref(), &bound);
         let exit = report::exit_line(run.exit_class, result, status);
         let _ = diagnostics.write(format_args!("{exit}"));

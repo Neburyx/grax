@@ -333,7 +333,10 @@ describe('forwarder', { timeout: 30_000 }, () => {
     let upstreamEnded: Promise<unknown> | undefined;
     const { port } = await guarded((incoming, response) => {
       upstreamEnded = new Promise((done) => incoming.socket.once('close', done));
-      incoming.once('data', () => response.writeHead(413).end('full'));
+      // Open after its answer: the upstream does not end while the body is still arriving.
+      incoming.once('data', () =>
+        response.writeHead(413, { connection: 'keep-alive' }).end('full'),
+      );
     }, SENDING);
     expect(await sending(port)).toMatch(/^HTTP\/1\.1 413 [\s\S]*full/);
     await upstreamEnded;

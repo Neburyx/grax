@@ -173,6 +173,7 @@ async fn live_capability_health_is_shared_ordered_v2_and_http_generic_cap_exempt
         .into_router()
         .oneshot(
             HttpRequest::builder()
+                .header("host", "localhost")
                 .method("GET")
                 .uri("/health")
                 .body(Body::empty())
@@ -236,6 +237,7 @@ async fn health_capability_failure_is_sanitized_correlated_and_transport_consist
     .into_router()
     .oneshot(
         HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri("/health")
             .body(Body::empty())
@@ -311,6 +313,7 @@ async fn health_capability_encoded_overflow_is_bounded_and_transport_consistent(
     .into_router()
     .oneshot(
         HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri("/health")
             .body(Body::empty())
@@ -509,6 +512,7 @@ fn next_query_handle() -> grax_wire::WireQueryHandle {
 async fn post_query(app: axum::Router, request: &WireRequest) -> (StatusCode, Vec<u8>) {
     let body = to_json(request).expect("encode wire request");
     let request = HttpRequest::builder()
+        .header("host", "localhost")
         .method("POST")
         .uri("/query")
         .header(header::CONTENT_TYPE, "application/json")
@@ -2720,6 +2724,7 @@ async fn writer_lane_preserves_fifo_and_accounting_across_mixed_plainwrite_and_d
 /// `GET /index-jobs/{id}` against an in-crate router, returning the status and raw body bytes.
 async fn get_index_job(app: axum::Router, id: u32) -> (StatusCode, Vec<u8>) {
     let request = HttpRequest::builder()
+        .header("host", "localhost")
         .method("GET")
         .uri(format!("/index-jobs/{id}"))
         .body(Body::empty())
@@ -2895,6 +2900,7 @@ fn server_admin_error_code_and_status_are_exhaustively_pinned() {
 /// GET `uri` against an in-crate router, returning the status and raw body bytes.
 async fn get_admin(app: axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
     let request = HttpRequest::builder()
+        .header("host", "localhost")
         .method("GET")
         .uri(uri)
         .body(Body::empty())

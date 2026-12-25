@@ -280,7 +280,7 @@ describe('the wait after Stop', () => {
   const unfit: [string, string, object][] = [
     ['rows that the terminal does not count', header + row + clean, { failure: 'malformed' }],
     ['a stream with no terminal', header, { failure: 'malformed' }],
-    ['a document cut short', '{"format_version":2,', { failure: 'malformed' }],
+    ['a document cut short', '{"format_version":3,', { failure: 'malformed' }],
   ];
 
   it.each([...answered, ...unfit])(
@@ -748,49 +748,58 @@ describe('the drop', () => {
     expect(made.ends()).toStrictEqual([overdue]);
   });
 
-  /**
-   * When Stop was asked, by the page's clock, and when the worker heard of it, both from the
-   * statement's start; and until when the worker was then busy.
-   */
-  it.each<[string, number, number, 'stopped' | 'overdue', number, number?]>([
-    ['Stop first', 1_000, 1_000, 'stopped', 1],
-    ['the drop first', 24_000, 24_000, 'overdue', 1],
-    ['both at once', 23_000, 23_000, 'stopped', 1],
-    ['Stop first, both past when heard', 1_000, 26_000, 'stopped', 1],
-    ['both at once, both past when heard', 23_000, 27_000, 'stopped', 1],
-    ['the drop first, both past when heard', 24_000, 27_000, 'overdue', 0],
-    ['Stop asked after the drop is due', 25_500, 25_500, 'overdue', 0],
-    // Its clock is 10 s ahead: Stop counts from when it was heard, and is due at 24,000.
-    ['Stop first, its clock ahead, both past when seen', 32_000, 22_000, 'stopped', 1, 35_000],
-  ])('and the wait after Stop: %s', async (_, asked, heard, failure, cancels, busy) => {
-    const made = await dropped(unanswered, unanswered);
-    const sent = clock.now();
-    // Heard late, no timer has run: the clock alone says that the instants have passed.
-    if (heard > asked) clock.jump(heard);
-    else await pass(heard);
-    made.stop(sent + asked);
-    const end = Math.max(heard, Math.min(Math.min(asked, heard) + 2_000, 25_000));
-    if (busy) {
-      // No timer runs meanwhile; the first to run after it finds both past.
-      clock.jump(busy - heard);
-      await pass(2_000);
-    } else if (end > heard) {
-      await pass(end - heard - 1);
-      expect(made.ends()).toEqual([]);
-      await pass(1);
-    } else await pass();
-    expect(made.ends()).toStrictEqual([{ kind: 'failure', failure, status: null }]);
-    expect(made.cancels()).toHaveLength(cancels);
-    // A cancel that was sent is left to its own bound, whichever instant ended the statement.
-    const sentStill = () => [made.cancels()[0]?.[1].signal.aborted, made.over()];
-    if (cancels > 0) {
-      expect(sentStill()).toEqual([false, false]);
-      await pass(999);
-      expect(sentStill()).toEqual([false, false]);
-      await pass(1);
-      expect(sentStill()).toEqual([true, true]);
-    }
-    expect([made.over(), vi.getTimerCount()]).toEqual([true, 0]);
+  describe.each<[string, number]>([
+    ['20 s', 20_000],
+    ["a read's 300 s", 300_000],
+  ])('with a deadline of %s', (_, ms) => {
+    /**
+     * When Stop was asked, by the page's clock, and when the worker heard of it, both from the
+     * statement's start; and until when the worker was then busy.
+     */
+    it.each<[string, number, number, 'stopped' | 'overdue', number, number?]>([
+      ['Stop first', 1_000, 1_000, 'stopped', 1],
+      ['the drop first', 24_000, 24_000, 'overdue', 1],
+      ['both at once', 23_000, 23_000, 'stopped', 1],
+      ['Stop first, both past when heard', 1_000, 26_000, 'stopped', 1],
+      ['both at once, both past when heard', 23_000, 27_000, 'stopped', 1],
+      ['the drop first, both past when heard', 24_000, 27_000, 'overdue', 0],
+      ['Stop asked after the drop is due', 25_500, 25_500, 'overdue', 0],
+      // Its clock is 10 s ahead: Stop counts from when it was heard, and is due at 24,000.
+      ['Stop first, its clock ahead, both past when seen', 32_000, 22_000, 'stopped', 1, 35_000],
+    ])('and the wait after Stop: %s', async (_, askedAt, heardAt, failure, cancels, busyAt) => {
+      // What the table places near the drop of 20 s is as near to this one.
+      const later = (at: number) => (at < 20_000 ? at : at + ms - 20_000);
+      const [asked, heard] = [later(askedAt), later(heardAt)];
+      const busy = busyAt && later(busyAt);
+      const made = await dropped(unanswered, unanswered, ms);
+      const sent = clock.now();
+      // Heard late, no timer has run: the clock alone says that the instants have passed.
+      if (heard > asked) clock.jump(heard);
+      else await pass(heard);
+      made.stop(sent + asked);
+      const end = Math.max(heard, Math.min(Math.min(asked, heard) + 2_000, ms + 5_000));
+      if (busy) {
+        // No timer runs meanwhile; the first to run after it finds both past.
+        clock.jump(busy - heard);
+        await pass(2_000);
+      } else if (end > heard) {
+        await pass(end - heard - 1);
+        expect(made.ends()).toEqual([]);
+        await pass(1);
+      } else await pass();
+      expect(made.ends()).toStrictEqual([{ kind: 'failure', failure, status: null }]);
+      expect(made.cancels()).toHaveLength(cancels);
+      // A cancel that was sent is left to its own bound, whichever instant ended the statement.
+      const sentStill = () => [made.cancels()[0]?.[1].signal.aborted, made.over()];
+      if (cancels > 0) {
+        expect(sentStill()).toEqual([false, false]);
+        await pass(999);
+        expect(sentStill()).toEqual([false, false]);
+        await pass(1);
+        expect(sentStill()).toEqual([true, true]);
+      }
+      expect([made.over(), vi.getTimerCount()]).toEqual([true, 0]);
+    });
   });
 
   it('sends no cancel for a Stop that finds its verdict written', async () => {
@@ -817,5 +826,39 @@ describe('the drop', () => {
       state: 'unknown',
     });
     expect([made.calls.length, made.seen]).toStrictEqual([1, { released: {} }]);
+  });
+
+  it.each<[string, Answer, number | null, number]>([
+    ['before any headers', unanswered, null, 0],
+    ['with a row kept', fed(header + row).answer, 200, 1],
+  ])('comes for a read at 305 s, %s: it failed', async (_, statement, status, batches) => {
+    let rows = 0;
+    const asked = clock.now();
+    const made = await connected(unanswered, { statement, rows: () => rows++ });
+    expect(made.run.deadlineMs).toBe(300_000);
+    await pass(304_999 - (clock.now() - asked));
+    expect(made.calls[0]?.[1].signal.aborted).toBe(false);
+    await pass(1);
+    expect(made.calls[0]?.[1].signal.aborted).toBe(true);
+    await made.delivered();
+    expect(await made.run.done).toStrictEqual({
+      kind: 'failure',
+      failure: 'overdue',
+      status,
+      state: 'failed',
+    });
+    // No cancel goes out, and the place is free.
+    expect([rows, made.calls.length, made.seen]).toStrictEqual([batches, 1, { released: {} }]);
+  });
+
+  it('leaves a read that Stop gave up on just before it as stopped', async () => {
+    const made = await connected(unanswered, { statement: unanswered });
+    await pass(302_000);
+    made.run.stop();
+    await made.delivered();
+    await pass(2_000);
+    expect(await made.run.done).toMatchObject({ failure: 'stopped', state: 'stopped' });
+    await pass(1_000);
+    expect(made.seen).toStrictEqual({ released: {} });
   });
 });

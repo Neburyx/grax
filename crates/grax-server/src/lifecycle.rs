@@ -33,6 +33,7 @@ use crate::host_log::{HostedLogs, LogOutcomes};
 use crate::hosted::{
     CloseDetail, DurableWork, LateCloseStatus, LateCloser, Release, ReleaseStatus, RetainedDatabase,
 };
+use crate::operator::OperationAtShutdown;
 use crate::writer::{WriteRecord, WritesAtShutdown};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,6 +65,9 @@ pub(crate) enum LifecycleState {
 pub(crate) enum WorkClass {
     Reader,
     Writer,
+    /// An operation and the request that asks for one. Shutdown joins the operation's thread and
+    /// then drains this class, which also covers a request with no thread yet.
+    Operator,
 }
 
 /// The five lifecycle-relevant execution shapes an admitted unit of work may take (Phase 5 Slice
@@ -77,6 +81,8 @@ pub(crate) enum WorkKind {
     AdminProjection,
     PlainWrite,
     DispatchWrite,
+    Compaction,
+    Backup,
 }
 
 impl WorkKind {
@@ -87,6 +93,7 @@ impl WorkKind {
                 WorkClass::Reader
             }
             WorkKind::PlainWrite | WorkKind::DispatchWrite => WorkClass::Writer,
+            WorkKind::Compaction | WorkKind::Backup => WorkClass::Operator,
         }
     }
 }
@@ -983,9 +990,25 @@ pub struct ShutdownReport {
     steps_finished_late: Option<Vec<ShutdownStep>>,
     release_status: Option<ReleaseStatus>,
     log_outcomes: Option<LogOutcomes>,
+    /// Boxed to keep a report small enough to be handed back inside an error.
+    operation_at_shutdown: Option<Box<OperationAtShutdown>>,
 }
 
 impl ShutdownReport {
+    /// The operation, [`ExecutionService::compact`](crate::ExecutionService::compact) or
+    /// [`ExecutionService::backup`](crate::ExecutionService::backup),
+    /// that was running when shutdown came to cancel it, as of when the report was made: how long
+    /// shutdown waited for it, and how it ended. `None` if none was running then: one that ended
+    /// after admission closed but before the cancellation is not reported. `None` also if shutdown
+    /// never got to cancel, in which case [`ShutdownReport::durable_work_settled`] is
+    /// `Some(false)` and the operation may still be running.
+    ///
+    /// The wait includes a compaction's reading of figures, and the time of the step which could
+    /// not be interrupted is not measured.
+    pub fn operation_at_shutdown(&self) -> Option<OperationAtShutdown> {
+        self.operation_at_shutdown.as_deref().copied()
+    }
+
     /// What became of each log, as of when the report was made: a log that timed out is still being
     /// closed. `None` for a service started with
     /// [`ExecutionService::start`](crate::ExecutionService::start), and if the log step did not
@@ -1161,6 +1184,7 @@ struct ShutdownRun {
     late_close: Option<Arc<LateCloser>>,
     /// Read from them as the result is published.
     log_outcomes: Option<LogOutcomes>,
+    operation_at_shutdown: Option<OperationAtShutdown>,
     /// Steps that ended with their own durable work not done.
     missed: Vec<ShutdownStep>,
     /// Read from it as the result is published, like `steps_finished_late`.
@@ -1255,6 +1279,7 @@ impl ShutdownCoordinator {
                     logs: None,
                     late_close: None,
                     log_outcomes: None,
+                    operation_at_shutdown: None,
                     missed: Vec::new(),
                     durable_work_settled: None,
                     steps_finished_late: None,
@@ -1386,6 +1411,7 @@ impl ShutdownCoordinator {
             steps_finished_late: run.steps_finished_late.clone(),
             release_status: run.release_status,
             log_outcomes: run.log_outcomes,
+            operation_at_shutdown: run.operation_at_shutdown.map(Box::new),
         }
     }
 
@@ -1677,6 +1703,9 @@ impl ShutdownCoordinator {
             (run.durable.clone(), run.missed.clone())
         };
         let settled = durable.as_ref().map(|durable| durable.settled());
+        let operation = durable
+            .as_ref()
+            .and_then(|durable| durable.operation_at_shutdown());
         let release = lock_run(&self.inner).release.clone();
         let release_status = release.map(|release| release.status());
         let logs = lock_run(&self.inner).logs.clone();
@@ -1694,6 +1723,7 @@ impl ShutdownCoordinator {
             run.release_status = release_status;
             run.log_outcomes = log_outcomes;
             run.writes_at_shutdown = writes;
+            run.operation_at_shutdown = operation;
             #[cfg(test)]
             if let Some(gate) = run.publish_hold.take() {
                 gate.enter();
@@ -3336,6 +3366,7 @@ mod phase5_tests {
                     steps_finished_late: None,
                     release_status: None,
                     log_outcomes: None,
+                    operation_at_shutdown: None,
                 };
                 let expected = (result, report);
 
@@ -3533,6 +3564,7 @@ mod phase5_tests {
                 steps_finished_late: None,
                 release_status: None,
                 log_outcomes: None,
+                operation_at_shutdown: None,
             };
 
             assert!(leader.is_err(), "the second unwind reaches the leader");

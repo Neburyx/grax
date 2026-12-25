@@ -4,7 +4,7 @@ import { cpus, loadavg, release, totalmem, type } from 'node:os';
 import { join } from 'node:path';
 import { expect, type Page, test } from '@playwright/test';
 import { FULL_SIZE_ALLOWED } from '../scripts/checks.ts';
-import { REPOSITORY } from '../scripts/repository.ts';
+import { HARNESS, OUTPUT } from '../scripts/outputs.ts';
 import {
   bigStream,
   CASES,
@@ -19,8 +19,6 @@ import {
 import { closing } from './closing.ts';
 import { loadPage } from './served.ts';
 import { staticServer } from './static-server.ts';
-
-const OUTPUT = join(REPOSITORY, 'target/frontend');
 
 /** Stands for the database server: every statement gets the stream, and its making is timed. */
 const serving =
@@ -170,7 +168,7 @@ for (const { size, rows, bytes, tag } of CASES) {
             sourceMs = ms;
           }),
         );
-        const served = await staticServer(join(OUTPUT, 'dist'), upstream);
+        const served = await staticServer(HARNESS, upstream);
         later(() => served.close());
         const stamp = await watchMessages(page);
         const asked = await loadPage(page, { ...served, database: upstream });
@@ -230,7 +228,7 @@ for (const { size, rows, bytes, tag } of CASES) {
 
 test('a run that is not sent ends the measurement as a failure', async ({ page }) => {
   await closing(async ({ later }) => {
-    const served = await staticServer(join(OUTPUT, 'dist'));
+    const served = await staticServer(HARNESS);
     later(() => served.close());
     await page.goto(served.origin);
     await page.locator('html[data-ready]').waitFor({ state: 'attached' });

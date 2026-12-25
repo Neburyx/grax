@@ -1,0 +1,101 @@
+/* Colours and type, light and dark: by the system's scheme, or as chosen for the tab. */
+:root {
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --ground: #f2f4f8;
+  --surface: #ffffff;
+  --hover: #edeff5;
+  --line: #dde1e8;
+  --control: #838b99;
+  --text: #252932;
+  --text-2: #525b6a;
+  --accent: #5264a7;
+  --on-accent: #ffffff;
+  --focus: #5264a7;
+  --tok-keyword: #46568b;
+  --tok-string: #2b6447;
+  --tok-number: #8a4b08;
+  --tok-parameter: #8a2f72;
+  --tok-mark: #a3262a;
+  --accent-text: #46568b;
+  --accent-soft: #eaedf7;
+  --ok: #295c3d;
+  --ok-bg: #eaf5ee;
+  --warn: #7a4b00;
+  --warn-bg: #fdf3dc;
+  --warn-line: #c27a17;
+  --fail: #992933;
+  --fail-bg: #fbecee;
+  --fail-line: #c6303e;
+  --unk: #6b2a78;
+  --unk-bg: #f6ebf9;
+  --unk-line: #8e3fa0;
+  color-scheme: light;
+}
+
+/* The dark values twice, held equal by a test: the system's choice, unless one is made here. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ground: #12151a;
+    --surface: #1b1e25;
+    --hover: #2a2f3a;
+    --line: #333a47;
+    --control: #7f899b;
+    --text: #e7eaf0;
+    --text-2: #abb4c3;
+    --accent: #5b6db3;
+    --on-accent: #ffffff;
+    --focus: #a3b1ee;
+    --tok-keyword: #b3bef0;
+    --tok-string: #8fd3a8;
+    --tok-number: #f0b679;
+    --tok-parameter: #eba3d3;
+    --tok-mark: #ff9b9b;
+    --accent-text: #b3bef0;
+    --accent-soft: #2a3150;
+    --ok: #8fd3a8;
+    --ok-bg: #1c2f25;
+    --warn: #f2be73;
+    --warn-bg: #342a1a;
+    --warn-line: #c98a35;
+    --fail: #f6a9b0;
+    --fail-bg: #3b2126;
+    --fail-line: #db6470;
+    --unk: #e0aeee;
+    --unk-bg: #35223c;
+    --unk-line: #b06cc4;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --ground: #12151a;
+  --surface: #1b1e25;
+  --hover: #2a2f3a;
+  --line: #333a47;
+  --control: #7f899b;
+  --text: #e7eaf0;
+  --text-2: #abb4c3;
+  --accent: #5b6db3;
+  --on-accent: #ffffff;
+  --focus: #a3b1ee;
+  --tok-keyword: #b3bef0;
+  --tok-string: #8fd3a8;
+  --tok-number: #f0b679;
+  --tok-parameter: #eba3d3;
+  --tok-mark: #ff9b9b;
+  --accent-text: #b3bef0;
+  --accent-soft: #2a3150;
+  --ok: #8fd3a8;
+  --ok-bg: #1c2f25;
+  --warn: #f2be73;
+  --warn-bg: #342a1a;
+  --warn-line: #c98a35;
+  --fail: #f6a9b0;
+  --fail-bg: #3b2126;
+  --fail-line: #db6470;
+  --unk: #e0aeee;
+  --unk-bg: #35223c;
+  --unk-line: #b06cc4;
+  color-scheme: dark;
+}

@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{contained, printable_location, run_host, ExitClass, HostInput};
+use super::{
+    after_panics, contained, logging, printable_location, run_host, Diagnostics, ExitClass,
+    Failure, HostInput, Panics,
+};
 use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
@@ -201,4 +204,77 @@ fn a_startup_panic_is_contained_and_leaves_other_panics_alone() {
     assert!(output.status.success(), "{shown}");
     assert!(shown.contains("1 passed"), "the test did not run: {shown}");
     assert!(!shown.contains(SECRET), "{shown}");
+}
+
+#[test]
+fn a_panic_replaces_only_a_clean_class_and_a_failed_step() {
+    use ExitClass::{
+        Clean, ConfigurationInvalid, ListenerBindFailure, ServiceRefused, ShutdownStepFailed,
+        StorageRefused, TaskPanicked,
+    };
+
+    let none = Panics::default();
+    let signals = Panics {
+        signals: true,
+        ..none
+    };
+    let log = Panics { log: true, ..none };
+    let threads = Panics {
+        threads: true,
+        ..none
+    };
+    let every = Panics {
+        signals: true,
+        log: true,
+        threads: true,
+    };
+    // The line names the first of these that happened.
+    let sources = [
+        (none, ""),
+        (signals, "detail=signals thread=grax-signals"),
+        (log, "detail=log_close log=panicked"),
+        (threads, "detail=panic source=thread"),
+        (every, "detail=signals thread=grax-signals"),
+    ];
+    for (class, after) in [
+        (Clean, TaskPanicked),
+        (ConfigurationInvalid, ConfigurationInvalid),
+        (StorageRefused, StorageRefused),
+        (ServiceRefused, ServiceRefused),
+        (ListenerBindFailure, ListenerBindFailure),
+        (TaskPanicked, TaskPanicked),
+        (ShutdownStepFailed, TaskPanicked),
+    ] {
+        for (panics, said_of_it) in sources {
+            let error = Captured::default();
+            let mut diagnostics = Diagnostics {
+                stream: logging::SharedStream::new(Box::new(error.clone())),
+                abandoned: false,
+                required: None,
+                engine: "rocksdb",
+                health: None,
+                watchdog: super::watchdog::Watchdog::default(),
+            };
+
+            let decided = after_panics(class, false, panics, &mut diagnostics);
+
+            let expected = if panics.any() { after } else { class };
+            assert_eq!(decided, expected, "{class:?} {panics:?}");
+            let line =
+                format!(
+                "engine_identity=rocksdb event=failed exit=task_panicked {said_of_it} health=unknown\n"
+            );
+            let said = String::from_utf8(error.0.lock().unwrap().clone()).unwrap();
+            let changed = decided != class;
+            assert_eq!(
+                said,
+                if changed { line.as_str() } else { "" },
+                "{class:?} {panics:?}"
+            );
+            // A failure not yet said takes the same class, and keeps its own words.
+            let failure = panics.raise(Failure::new("shutdown", "x").with_class(class));
+            assert_eq!(failure.class, expected, "{class:?} {panics:?}");
+            assert_eq!(failure.detail, "shutdown");
+        }
+    }
 }

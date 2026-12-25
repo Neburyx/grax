@@ -12,12 +12,14 @@ use crate::{
     WireConditionObserved, WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor,
     WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind,
     WireMemoryPressure, WireReadiness, WireReadinessHold, WireReadinessReason as Reason,
-    WireSchemaResponse, WireServiceState, WireStorageHealth, WireStorageHealthState, WireVersion,
+    WireReadinessResponse, WireSchemaResponse, WireServiceState, WireStorageHealth,
+    WireStorageHealthState, WireVersion,
 };
 
 pub(super) fn cases() -> Vec<FixtureCase> {
     let mut cases = Vec::new();
     health_cases(&mut cases);
+    readiness_cases(&mut cases);
     admin_cases(&mut cases);
     cases
 }
@@ -125,6 +127,34 @@ fn health_cases(cases: &mut Vec<FixtureCase>) {
         let twin = proto::wire_health_to_proto(&health);
         cases.push(protobuf_case(FixtureFamily::Health, name, &twin));
     }
+}
+
+/// The `GET /ready` document; it has no `grax.v1` message.
+fn readiness_cases(cases: &mut Vec<FixtureCase>) {
+    let hold = |reason, condition_observed, remaining_ms| WireReadinessHold {
+        reason,
+        condition_observed,
+        remaining_ms,
+    };
+    let document = WireReadinessResponse {
+        format_version: WireVersion::CURRENT,
+        readiness: WireReadiness::NotReady,
+        reasons: vec![Reason::Maintenance, Reason::Stalled, Reason::MemoryPressure],
+        holds: vec![
+            hold(
+                Reason::Stalled,
+                WireConditionObserved::Absent,
+                9_007_199_254_740_993,
+            ),
+            hold(Reason::MemoryPressure, WireConditionObserved::Unknown, 4000),
+        ],
+        generation: 9_007_199_254_740_993,
+    };
+    cases.push(json_case(
+        FixtureFamily::Health,
+        "readiness_populated",
+        &document,
+    ));
 }
 
 /// The spec examples (spec :384, :425, :486, :517) byte for byte.

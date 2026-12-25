@@ -54,7 +54,7 @@ use crate::bind::{
     BoundRemoveClause, BoundRemoveItem, BoundSetClause, BoundSetItem, BoundValueAnchorSource,
     NodeBinding, Slot,
 };
-use crate::eval::{eval, eval_predicate, property_of, EvalCtx};
+use crate::eval::{eval, eval_predicate, pred_eq_cell, property_of, EvalCtx};
 use crate::explain::render_plan_with_caps;
 use crate::logical::AggregateItem;
 use crate::optimize::{SeekAtom, SeekSource, ValueSource};
@@ -2057,6 +2057,7 @@ where
         rel_count: 0,
         incoming: None,
         writes: Vec::new(),
+        writing: query.segments.iter().any(plan_writes),
         cur_scope: &EMPTY_SCOPE,
         next_scope: None,
         terminal: false,
@@ -2723,6 +2724,8 @@ where
     incoming: Option<BoxedOp<'t, P>>,
     /// Every write clause compiled so far, in clause order. See [`Compiler::write_clause`].
     writes: Vec<WriteClause<'t, P>>,
+    /// Whether the statement has a write clause, in any part.
+    writing: bool,
     cur_scope: &'t BTreeMap<String, Slot>,
     next_scope: Option<&'t BTreeMap<String, Slot>>,
     terminal: bool,
@@ -3202,22 +3205,23 @@ where
                     } => VarTarget::Set(self.build_set(group, *key, *selected, seek)?),
                 };
                 let id = self.fresh_id_for(group);
-                let op: BoxedOp<'t, P> = self.maybe_timed(
+                let mut walk = VarLengthExpand::new(
                     id,
-                    Box::new(VarLengthExpand::new(
-                        id,
-                        child,
-                        self.topology,
-                        from.0,
-                        to.0,
-                        path_slot,
-                        *direction,
-                        rel_ty(rel_type),
-                        vmin,
-                        vmax,
-                        var_target,
-                    )),
+                    child,
+                    self.topology,
+                    from.0,
+                    to.0,
+                    path_slot,
+                    *direction,
+                    rel_ty(rel_type),
+                    vmin,
+                    vmax,
+                    var_target,
                 );
+                if max.is_none() {
+                    walk = walk.unbounded();
+                }
+                let op: BoxedOp<'t, P> = self.maybe_timed(id, Box::new(walk));
                 let checks = self.node_checks(to.0, to_labels, to_prop_filters, to_pushed_where);
                 let op = self.wrap_checks(group, op, checks);
                 let Some(edge_slot) = edge else {
@@ -3680,6 +3684,7 @@ where
                 params,
                 scope,
                 db,
+                strict: false,
             };
             for c in &checks {
                 let ok = match c {
@@ -3727,6 +3732,7 @@ where
                 params,
                 scope,
                 db,
+                strict: false,
             };
             Ok(eval_predicate(&predicate, frame, &ectx)? == Trilean::True)
         })
@@ -3771,7 +3777,7 @@ where
                         continue; // pass-through: same slot on both sides
                     }
                 }
-                proj_items.push((target, self.project_fn(item.expr.clone())));
+                proj_items.push((target, self.carried_fn(item.expr.clone())));
             }
             if proj_items.is_empty() {
                 return Ok(child);
@@ -3782,6 +3788,16 @@ where
     }
 
     fn project_fn(&self, expr: Expr) -> ProjectFn<'t> {
+        self.eval_fn(expr, false)
+    }
+
+    /// [`Compiler::project_fn`] for a value a later part or a write clause takes: in a writing
+    /// statement one that cannot be computed is an error.
+    fn carried_fn(&self, expr: Expr) -> ProjectFn<'t> {
+        self.eval_fn(expr, self.writing)
+    }
+
+    fn eval_fn(&self, expr: Expr, strict: bool) -> ProjectFn<'t> {
         let view = self.view;
         let catalog = self.catalog;
         let params = self.params;
@@ -3794,6 +3810,7 @@ where
                 params,
                 scope,
                 db,
+                strict,
             };
             eval(&expr, frame, &ectx)
         })
@@ -3814,6 +3831,7 @@ where
                 params,
                 scope: &scope,
                 db,
+                strict: false,
             };
             eval(&expr, frame, &ectx)
         })
@@ -3890,8 +3908,13 @@ where
                     out_slot: slot,
                 });
             } else {
+                let key = if self.terminal {
+                    self.project_fn(item.expr.clone())
+                } else {
+                    self.carried_fn(item.expr.clone())
+                };
                 groups.push(GroupColumn {
-                    key: self.project_fn(item.expr.clone()),
+                    key,
                     out_slot: slot,
                 });
             }
@@ -3945,7 +3968,12 @@ where
         if crate::logical::expr_contains_aggregate(arg) {
             return Err(ExecError::Unsupported("nested aggregate"));
         }
-        Ok((kind, Some(self.project_fn(arg.clone()))))
+        let arg = if self.terminal {
+            self.project_fn(arg.clone())
+        } else {
+            self.carried_fn(arg.clone())
+        };
+        Ok((kind, Some(arg)))
     }
 
     /// The write handle a write-clause compile step needs. `None` (a plain [`execute`] call given a
@@ -4035,7 +4063,7 @@ where
     ) -> Result<Vec<(PropKeyId, ProjectFn<'t>)>, ExecError> {
         props
             .iter()
-            .map(|(k, v)| Ok((self.resolve_prop_key(k)?, self.project_fn(v.clone()))))
+            .map(|(k, v)| Ok((self.resolve_prop_key(k)?, self.carried_fn(v.clone()))))
             .collect()
     }
 
@@ -4182,7 +4210,7 @@ where
             } => SetItemSpec::Property {
                 slot: slot.0,
                 key: self.resolve_prop_key(key)?,
-                value: self.project_fn(value.clone()),
+                value: self.carried_fn(value.clone()),
             },
             BoundSetItem::Label { slot, labels, .. } => {
                 let mut ids = Vec::with_capacity(labels.len());
@@ -4274,7 +4302,7 @@ where
         let items: Vec<ProjectFn<'t>> = clause
             .items
             .iter()
-            .map(|expr| self.project_fn(expr.clone()))
+            .map(|expr| self.carried_fn(expr.clone()))
             .collect();
 
         let id = self.fresh_id_for(group);
@@ -4496,12 +4524,30 @@ where
             params: self.params,
             scope: &EMPTY_SCOPE,
             db: self.db,
+            strict: false,
         };
         match eval(expr, &frame, &ectx)? {
             grax_traverse::EvalCell::Value(Value::Int(n)) if n >= 0 => Ok(n as u64),
             grax_traverse::EvalCell::Value(v) => Err(ExecError::InvalidSkipLimit(v)),
             _ => Err(ExecError::InvalidSkipLimit(Value::Null)),
         }
+    }
+}
+
+/// Whether `plan` has a write clause.
+fn plan_writes(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Scan(_) => false,
+        PhysicalPlan::Create { .. }
+        | PhysicalPlan::SetProp { .. }
+        | PhysicalPlan::Remove { .. }
+        | PhysicalPlan::Delete { .. } => true,
+        PhysicalPlan::Selection { input, .. }
+        | PhysicalPlan::Projection { input, .. }
+        | PhysicalPlan::Aggregate { input, .. }
+        | PhysicalPlan::OrderBy { input, .. }
+        | PhysicalPlan::Skip { input, .. }
+        | PhysicalPlan::Limit { input, .. } => plan_writes(input),
     }
 }
 
@@ -4518,7 +4564,8 @@ fn is_projection_tail(plan: &PhysicalPlan) -> bool {
 }
 
 /// `actual = eval(value)` under predicate equality — the residual test for an inline pattern
-/// property. A non-scalar value (an entity/container) is a definite mismatch.
+/// property. A scalar or list value is compared as in `WHERE`; only an entity, path or map is a
+/// definite mismatch.
 fn prop_matches<R: QueryReadProduct>(
     actual: &Value,
     value: &Expr,
@@ -4527,6 +4574,10 @@ fn prop_matches<R: QueryReadProduct>(
 ) -> Result<bool, TraverseError> {
     match eval(value, frame, ectx)? {
         grax_traverse::EvalCell::Value(v) => Ok(cmp::pred_eq(actual, &v) == Trilean::True),
+        list @ grax_traverse::EvalCell::List(_) => {
+            let actual = grax_traverse::EvalCell::Value(actual.clone());
+            Ok(pred_eq_cell(&actual, &list) == Trilean::True)
+        }
         _ => Ok(false),
     }
 }

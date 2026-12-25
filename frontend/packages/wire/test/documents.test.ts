@@ -10,13 +10,24 @@ import {
   decodeIndexJob,
   decodeIndexList,
   decodeQueryHandle,
+  decodeReadiness,
   decodeRequestedDeadline,
   decodeSchema,
   ERROR_CODES,
   WireError,
   type WireErrorKind,
 } from '../src/index.ts';
-import { type Change, FLAT, HEALTH, JOB, OVER_U64, object, SCHEMA, U64 } from './text.ts';
+import {
+  type Change,
+  FLAT,
+  HEALTH,
+  JOB,
+  OVER_U64,
+  object,
+  READINESS,
+  SCHEMA,
+  U64,
+} from './text.ts';
 
 const versioned = (members: Change, change: Change = {}) =>
   object({ format_version: '3', ...members, ...change });
@@ -67,6 +78,30 @@ describe('flat error', () => {
     let deep = operator('');
     for (let level = 0; level < 65; level++) deep = operator('', deep);
     refuses(decodeErrorResponse, flat({ partial_plan: plan(deep) }), 'nesting-too-deep');
+  });
+});
+
+describe('readiness', () => {
+  const readiness = (change: Change) => versioned(READINESS, change);
+
+  it('needs every member, and reads a generation above 2^53 exactly', () => {
+    without(READINESS, decodeReadiness);
+    refuses(decodeReadiness, readiness({ state: '"running"' }), 'unknown-member');
+    expect(decodeReadiness(readiness({ generation: U64 })).generation).toBe(BigInt(U64));
+    for (const value of [OVER_U64, '-1', '1.0', '"1"', 'null']) {
+      refuses(decodeReadiness, readiness({ generation: value }), 'invalid-member');
+    }
+  });
+
+  it('refuses what health refuses of the reasons and the holds', () => {
+    const stalled = '{"reason":"stalled","condition_observed":"absent","remaining_ms":1}';
+    const held = (holds: string) =>
+      readiness({ readiness: '"not_ready"', reasons: '["stalled"]', holds });
+    expect(decodeReadiness(held(`[${stalled}]`)).holds).toHaveLength(1);
+    refuses(decodeReadiness, held(`[${stalled.replace('1}', '0}')}]`), 'invalid-metadata');
+    refuses(decodeReadiness, readiness({ holds: `[${stalled}]` }), 'invalid-metadata');
+    refuses(decodeReadiness, readiness({ readiness: '"not_ready"' }), 'invalid-metadata');
+    refuses(decodeReadiness, readiness({ reasons: '["compacting"]' }), 'invalid-member');
   });
 });
 

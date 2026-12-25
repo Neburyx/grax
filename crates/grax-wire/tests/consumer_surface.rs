@@ -39,25 +39,26 @@ use grax_wire::{
     all_cases, consume_json_failure, consume_json_ndjson_read, consume_json_response,
     consume_proto_failure, consume_proto_run, convert_failure, convert_outcome, convert_value,
     convert_wire_params, decode_cancel_request, decode_error_response, decode_health_response,
-    decode_index_ddl_request, decode_index_job, decode_index_list, decode_request, decode_response,
-    decode_schema_response, decode_terminal_envelope, encode_buffered_json,
-    encode_buffered_json_value, encode_ndjson_record, encode_ndjson_record_capped,
-    fold_terminal_envelope, from_json, proto, to_json, BufferedRowsWriter, ConsumerError,
-    ConsumerFailure, ConsumerOutcome, ConsumerTerminal, EntityNameResolver, ReadOutcome,
-    ReadStreamViolation, TerminalFoldOutcome, WireCancelRequest, WireCancelResponse,
-    WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata,
-    WireCell, WireConditionObserved, WireControlMetadata, WireEdge, WireEffectiveDeadline,
-    WireError, WireErrorCode, WireErrorResponse, WireExecutionMode, WireFramingPreference,
-    WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState,
-    WireIndexList, WireIndexState, WireJobKind, WireMemoryPressure, WireNdjsonHeader,
-    WireNdjsonRecord, WireNdjsonRow, WireNode, WirePath, WirePlanArg, WirePlanDocument,
-    WirePlanNode, WirePlanProfile, WireQueryHandle, WireReadiness, WireReadinessHold,
-    WireReadinessReason, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
-    WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState,
-    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
-    MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
-    MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH,
-    MAX_VALUE_BYTES, MIN_RESPONSE_BYTES, WIRE_VERSION,
+    decode_index_ddl_request, decode_index_job, decode_index_list, decode_readiness_response,
+    decode_request, decode_response, decode_schema_response, decode_terminal_envelope,
+    encode_buffered_json, encode_buffered_json_value, encode_ndjson_record,
+    encode_ndjson_record_capped, fold_terminal_envelope, from_json, proto, to_json,
+    BufferedRowsWriter, ConsumerError, ConsumerFailure, ConsumerOutcome, ConsumerTerminal,
+    EntityNameResolver, ReadOutcome, ReadStreamViolation, TerminalFoldOutcome, WireCancelRequest,
+    WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId,
+    WireCapabilityMetadata, WireCell, WireConditionObserved, WireControlMetadata, WireEdge,
+    WireEffectiveDeadline, WireError, WireErrorCode, WireErrorResponse, WireExecutionMode,
+    WireFramingPreference, WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor,
+    WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind,
+    WireMemoryPressure, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireNode, WirePath,
+    WirePlanArg, WirePlanDocument, WirePlanNode, WirePlanProfile, WireQueryHandle, WireReadiness,
+    WireReadinessHold, WireReadinessReason, WireReadinessResponse, WireRequest,
+    WireRequestedDeadline, WireResponse, WireResponseBody, WireSchemaResponse, WireServiceState,
+    WireStats, WireStorageHealth, WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope,
+    WireTerminalReason, WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES,
+    MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
+    MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, MIN_RESPONSE_BYTES,
+    WIRE_VERSION,
 };
 
 /// Every imported name used: types through `PhantomData`,
@@ -96,6 +97,10 @@ const _: () = {
     let _ = PhantomData::<(FixtureFamily, proto::RowBatch)>;
     let _ = (decode_cancel_request, decode_error_response);
     let _ = (decode_health_response, decode_index_ddl_request);
+    let _ = (
+        decode_readiness_response,
+        PhantomData::<WireReadinessResponse>,
+    );
     let _ = (decode_index_job, decode_index_list, decode_request);
     let _ = (decode_response, decode_schema_response);
     let _ = (decode_terminal_envelope, from_json::<WireCell>);
@@ -210,6 +215,7 @@ const INVENTORY_MEMBERS: &str = "
 392 field WireHealthResponse storage_health memory_pressure
 392 field WireHealthResponse readiness reasons generation holds
 392 field WireReadinessHold reason condition_observed remaining_ms
+392 field WireReadinessResponse format_version readiness reasons holds generation
 392 field WireStorageHealth state observed_state observed_age_ms background_errors
 397 assoc WireCapabilityAdvertisement new
 398 method WireCapabilityAdvertisement entries
@@ -949,8 +955,8 @@ fn inventory_members_are_candidates() {
         }
     }
     assert_eq!(
-        count, 132,
-        "inventory §1 names 132 methods, functions and fields"
+        count, 137,
+        "inventory §1 names 137 methods, functions and fields"
     );
     for row in rows(EXCLUDED_TRAIT_IMPLS) {
         let [line, ty, items @ ..] = &row[..] else {

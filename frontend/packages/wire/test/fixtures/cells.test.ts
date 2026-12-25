@@ -198,7 +198,7 @@ describe('fixture cells', () => {
     expect(partitionProblems(entries, corpusFiles(), HANDLED, NOT_DECODED_BY_THE_BROWSER)).toEqual(
       [],
     );
-    expect(HANDLED).toHaveLength(137);
+    expect(HANDLED).toHaveLength(139);
   });
 
   it.each(NOT_DECODED_BY_THE_BROWSER)('leaves %s unread', (id) => {

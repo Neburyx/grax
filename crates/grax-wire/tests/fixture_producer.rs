@@ -14,13 +14,13 @@ use grax_wire::{
     consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,
     consume_proto_run, consume_proto_terminal, decode_cancel_request, decode_error_response,
     decode_health_response, decode_index_ddl_request, decode_index_job, decode_index_list,
-    decode_request, decode_response, decode_schema_response, decode_terminal_envelope,
-    fold_terminal_envelope, from_json, to_json, ConsumerFailure, ConsumerOutcome, ConsumerTerminal,
-    ReadOutcome, TerminalFoldOutcome, WireCancelResponse, WireCapabilityAdvertisement, WireCell,
-    WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireFramingPreference,
-    WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequestedDeadline,
-    WireResponseBody, WireStats, WireTerminalBody, WireTerminalReason, WireValue, WireVersion,
-    MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
+    decode_readiness_response, decode_request, decode_response, decode_schema_response,
+    decode_terminal_envelope, fold_terminal_envelope, from_json, to_json, ConsumerFailure,
+    ConsumerOutcome, ConsumerTerminal, ReadOutcome, TerminalFoldOutcome, WireCancelResponse,
+    WireCapabilityAdvertisement, WireCell, WireEffectiveDeadline, WireError, WireErrorCode,
+    WireExecutionMode, WireFramingPreference, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow,
+    WireQueryHandle, WireRequestedDeadline, WireResponseBody, WireStats, WireTerminalBody,
+    WireTerminalReason, WireValue, WireVersion, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
 };
 use grax_wire::{decode_backup_report, decode_backup_request};
 use grax_wire::{decode_compaction_report, decode_compaction_request, decode_operation_refusal};
@@ -888,7 +888,13 @@ type Decodes = fn(&[u8]) -> bool;
 fn health_and_admin_cases_decode_with_their_twins() {
     let cases = all_cases();
     let health = [("capability_default", 0), ("capability_populated", 1)];
-    let expected = expected_ids("health", health.iter().map(|(name, _)| (*name, true)));
+    let expected = expected_ids(
+        "health",
+        health
+            .iter()
+            .map(|(name, _)| (*name, true))
+            .chain([("readiness_populated", false)]),
+    );
     assert_eq!(
         family_ids(&cases, FixtureFamily::Health),
         expected.iter().map(String::as_str).collect()
@@ -949,6 +955,10 @@ fn health_and_admin_cases_decode_with_their_twins() {
         (
             "admin.compaction_report_stopped",
             r#"{"format_version":3,"end":"stopped","files_changed":"unknown","waited_ms":12,"duration_ms":9007199254740993,"reclaimable_estimate_bytes":{"status":"available","bytes":4096},"pending_compaction_bytes":{"status":"unavailable"},"disk_headroom_bytes":{"status":"failed"},"cancellation":"before_each_step"}"#,
+        ),
+        (
+            "health.readiness_populated",
+            r#"{"format_version":3,"readiness":"not_ready","reasons":["maintenance","stalled","memory_pressure"],"holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":9007199254740993},{"reason":"memory_pressure","condition_observed":"unknown","remaining_ms":4000}],"generation":9007199254740993}"#,
         ),
         (
             "admin.operation_refusal_busy_reads",
@@ -1311,7 +1321,7 @@ type Refuses = fn(&[u8]) -> Result<(), String>;
 
 /// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
 /// refuses a version other than `CURRENT`.
-const JSON_VERSIONED: [(&str, &str, Refuses); 18] = [
+const JSON_VERSIONED: [(&str, &str, Refuses); 19] = [
     ("request", "request.mode_read", |b| {
         refusal(decode_request(b))
     }),
@@ -1334,6 +1344,9 @@ const JSON_VERSIONED: [(&str, &str, Refuses); 18] = [
     ),
     ("health_response", "health.capability_populated", |b| {
         refusal(decode_health_response(b))
+    }),
+    ("readiness_response", "health.readiness_populated", |b| {
+        refusal(decode_readiness_response(b))
     }),
     ("index_ddl_request", "admin.index_ddl_request", |b| {
         refusal(decode_index_ddl_request(b))
@@ -1708,6 +1721,7 @@ fn producer_covers_every_family_twin_and_pinned_id() {
     let twinless = [
         "admin.backup_request",
         "admin.backup_report",
+        "health.readiness_populated",
         "admin.compaction_request",
         "admin.compaction_report_completed",
         "admin.compaction_report_stopped",

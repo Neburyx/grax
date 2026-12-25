@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, Mutex,
 };
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
@@ -251,6 +251,49 @@ fn a_hold_counting_down_is_not_a_change_to_log() {
         LogKey::of(&evaluation(Some(9))),
         LogKey::of(&evaluation(None)),
         "active and held differ"
+    );
+}
+
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn each_line_names_the_generation_of_the_answer_it_tells_of() {
+    let log = Lines::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let poller = Poller::new(lifecycle(), Duration::from_secs(1));
+    tracing::subscriber::with_default(subscriber, || {
+        for maintenance in [false, true] {
+            poller.shared.state().maintenance = maintenance;
+            poller.shared.publish_change(false);
+            let generation = poller.snapshot().generation;
+            let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let line = logged.lines().last().unwrap();
+            assert!(
+                line.contains(&format!(" generation={generation} ")),
+                "{line}"
+            );
+        }
+    });
+    assert_eq!(poller.snapshot().generation, 2);
+    assert_eq!(
+        log.0.lock().unwrap().split(|byte| *byte == b'\n').count(),
+        3
     );
 }
 

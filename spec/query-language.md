@@ -252,7 +252,11 @@ path         := node_pattern ( rel_pattern node_pattern )*
   an optional property map, always inside brackets. [oC, subset Grax decision (§9.4)]
 - Direction comes from the arrowheads: `-[..]->` outgoing, `<-[..]-` incoming, `-[..]-` either (no
   arrowhead). [oC] Both heads (`<-[..]->`) are rejected in Grax v1. [Grax decision (§9.3)]
-- Variable length: `*` (unbounded), `*N` (exactly N: minimum and maximum both N), `*N..M`, `*N..`, `*..M`.
+- One variable-length relationship covers at most 64 relationships. A written maximum or minimum above 64 is
+  refused with a resource limit error. With no written maximum, the match fails with the same error if the
+  search reaches 64 relationships and an unused relationship continues from there, even if no longer path
+  would match the rest of the pattern. [Grax decision]
+- Variable length: `*` (no written bounds), `*N` (exactly N: minimum and maximum both N), `*N..M`, `*N..`, `*..M`.
   The bounds written are recorded as written; the absence of a bound is "not written", not a default.
   [oC; the range grammar is openCypher's `RangeLiteral`]
 - A range whose minimum is 0 matches its start node as the end node with no relationship, also when the store holds no
@@ -330,7 +334,8 @@ item   := expr [AS ident]        order := expr [ASC | DESC]
 
 ### 5.5 CREATE, SET, REMOVE, DELETE
 
-- `CREATE path (',' path)*`: at least one path. [oC] When `CREATE` is followed by `INDEX` it is the index
+- `CREATE path (',' path)*`: at least one path. A property map reads only what was bound before the clause: a name
+  the same clause creates is an undefined variable. [oC] When `CREATE` is followed by `INDEX` it is the index
   DDL of 5.7 instead.
 - `SET item (',' item)*`: at least one item; each item is one of: `var.key = expr`; `var:L1:L2...`;
   `var = { key: expr, ... }` (replace all properties); `var += { key: expr, ... }` (merge properties).
@@ -416,9 +421,10 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
 - The scalar functions are `id`, `labels`, `type`, `keys`, `properties` and `coalesce`; the aggregates
   are `count`, `collect`, `sum`, `avg`, `min` and `max`. Names are case-sensitive; another name is an
   unknown-function error, and `*` as the argument of any name but `count` is an invalid query. A scalar function other than `coalesce` given the wrong number of arguments yields
-  `NULL`.
+  `NULL`, except where a writing statement fails instead (`value-semantics.md` §2).
 - `+` adds two numbers. With a string on one side and a string, number or boolean on the other it
-  joins their text. Other operands, lists among them, and integer overflow yield `NULL`.
+  joins their text. Other operands, lists among them, and integer overflow yield `NULL`; in a
+  write clause or a `WITH` item of a writing statement the statement fails instead (`value-semantics.md` §2).
 - Returning a list that `collect` built copies it, so it needs about twice the list's size of the
   statement's memory budget.
 - The variable of a variable-length relationship is a list of relationships.

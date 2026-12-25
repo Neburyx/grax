@@ -237,16 +237,33 @@ pub(super) fn sample(registry: &Registry, store: &Database, group: Group, began:
         }
         Group::Index => publish_index(registry, store.index_summary(INDEX_ROW_BUDGET), began),
         Group::Process => {
-            registry.publish(group, began, |signal| process_reading(store, signal));
+            // Read once, so that the figure and its comparison with the ceiling agree.
+            let resident = reading(&resident_size());
+            let cap = store.governor().cap();
+            registry.publish(group, began, |signal| {
+                process_reading(store, resident, cap, signal)
+            });
         }
         // Not sampled.
-        Group::Recovery | Group::Health => {}
+        Group::Recovery | Group::Health | Group::Readiness => {}
     }
 }
 
-fn process_reading(store: &Database, signal: Signal) -> Reading {
+/// Whether a resident size that was read is above `ceiling`. One that was not read stays so.
+pub(super) fn over_ceiling(resident: Reading, ceiling: usize) -> Reading {
+    match resident {
+        Reading::Value(bytes) => {
+            let ceiling = u64::try_from(ceiling).unwrap_or(u64::MAX);
+            Reading::Value(u64::from(bytes > ceiling))
+        }
+        unread => unread,
+    }
+}
+
+fn process_reading(store: &Database, resident: Reading, cap: usize, signal: Signal) -> Reading {
     match signal {
-        Signal::ResidentBytes => reading(&resident_size()),
+        Signal::ResidentBytes => resident,
+        Signal::ResidentOverCeiling => over_ceiling(resident, cap),
         Signal::PeakResidentBytes => reading(&ConformanceSample::peak_resident_size()),
         Signal::OpenReads => Reading::Value(store.open_read_txn_count()),
         Signal::OpenReadsMax => Reading::Value(store.max_open_read_txns()),
@@ -402,7 +419,16 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         | Signal::RecoveryOpenTime
         | Signal::RecoveryLogBytes
         | Signal::HealthState(_)
-        | Signal::BackgroundErrors => Reading::Unavailable(Reason::NotSampled),
+        | Signal::BackgroundErrors
+        | Signal::ReadinessIs(_)
+        | Signal::ReasonHolds(_)
+        | Signal::ReadinessGeneration
+        | Signal::ServiceStateIs(_)
+        | Signal::PressureIs(_)
+        | Signal::ObservedHealth(_)
+        | Signal::HoldObserved(..)
+        | Signal::HoldRemaining(_)
+        | Signal::ResidentOverCeiling => Reading::Unavailable(Reason::NotSampled),
         // Read by `memory_reading`.
         Signal::ClassInfo(_)
         | Signal::ClassBound(_)
@@ -473,6 +499,15 @@ fn file_reading(signals: &StoreFileSignals, signal: Signal) -> Reading {
         | Signal::RecoveryOpenTime
         | Signal::RecoveryLogBytes
         | Signal::HealthState(_)
-        | Signal::BackgroundErrors => Reading::Unavailable(Reason::NotSampled),
+        | Signal::BackgroundErrors
+        | Signal::ReadinessIs(_)
+        | Signal::ReasonHolds(_)
+        | Signal::ReadinessGeneration
+        | Signal::ServiceStateIs(_)
+        | Signal::PressureIs(_)
+        | Signal::ObservedHealth(_)
+        | Signal::HoldObserved(..)
+        | Signal::HoldRemaining(_)
+        | Signal::ResidentOverCeiling => Reading::Unavailable(Reason::NotSampled),
     }
 }

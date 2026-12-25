@@ -85,6 +85,25 @@ const OVERFLOW: Expected = Expected {
     grpc: tonic::Code::ResourceExhausted,
 };
 
+/// The shapes of a failed HTTP answer. A terminal carries the handle of its request.
+#[derive(Clone, Copy)]
+enum Shape<'a> {
+    /// The error document: a request turned away, or an answer that could not be encoded.
+    Document,
+    /// The terminal of an admitted statement, as a JSON answer.
+    Terminal(&'a WireQueryHandle),
+    /// The same terminal as the only record of a stream.
+    Record(&'a WireQueryHandle),
+}
+
+/// The shape of an admitted statement's failure under `framing`.
+fn admitted(framing: WireFramingPreference, handle: &WireQueryHandle) -> Shape<'_> {
+    match framing {
+        WireFramingPreference::Json => Shape::Terminal(handle),
+        WireFramingPreference::Ndjson => Shape::Record(handle),
+    }
+}
+
 struct Served {
     /// Set until the store is closed, as `app` is.
     service: Option<Arc<ExecutionService>>,
@@ -205,12 +224,17 @@ impl Served {
         (status, body, handle, cut)
     }
 
-    async fn grpc_with(&self, statement: &str, config: GrpcConfig) -> grpc::GrpcOutcome {
+    async fn grpc_with(
+        &self,
+        statement: &str,
+        handle: &WireQueryHandle,
+        config: GrpcConfig,
+    ) -> grpc::GrpcOutcome {
         let request = proto::RunRequest {
             format_version: WIRE_VERSION.0,
             statement: statement.to_owned(),
             mode: proto::ExecutionMode::Auto as i32,
-            query_handle: Some(proto::wire_query_handle_to_proto(&handle())),
+            query_handle: Some(proto::wire_query_handle_to_proto(handle)),
             ..Default::default()
         };
         let adapter = GrpcAdapter::new(Arc::clone(self.service()), config);
@@ -218,7 +242,8 @@ impl Served {
     }
 
     async fn grpc(&self, statement: &str) -> grpc::GrpcOutcome {
-        self.grpc_with(statement, GrpcConfig::default()).await
+        self.grpc_with(statement, &handle(), GrpcConfig::default())
+            .await
     }
 
     fn assert_redacted(&self, what: &str, answer: &[u8]) {
@@ -232,37 +257,41 @@ impl Served {
         }
     }
 
-    /// The whole of a failed HTTP answer that delivered no row: the error document of a request
-    /// turned away before admission, or the terminal of an admitted statement, which a stream
-    /// sends as a record, after its header if it has one.
-    fn assert_http(&self, what: &str, status: StatusCode, body: &str, expected: Expected) {
+    /// The whole of a failed HTTP answer that delivered no row, in the one shape expected of it.
+    fn assert_http(
+        &self,
+        what: &str,
+        status: StatusCode,
+        body: &str,
+        expected: Expected,
+        shape: Shape<'_>,
+    ) {
         assert_eq!(status, expected.http, "{what}: {body}");
         self.assert_redacted(what, body.as_bytes());
-        if let Ok(error) = decode_error_response(body.as_bytes()) {
-            let whole = WireErrorResponse {
-                format_version: WIRE_VERSION,
-                code: expected.code,
-                message: expected.message.to_owned(),
-                partial_plan: None,
-            };
-            assert_eq!(error, whole, "{what}");
-            return;
-        }
-        let terminal = decode_terminal_envelope(body.as_bytes()).unwrap_or_else(|_| {
-            let mut records: Vec<WireNdjsonRecord> = body
-                .lines()
-                .map(|line| from_json(line).unwrap_or_else(|e| panic!("{what}: {e:?}: {line}")))
-                .collect();
-            let Some(WireNdjsonRecord::Terminal(terminal)) = records.pop() else {
-                panic!("{what}: no terminal: {body}");
-            };
-            assert!(
-                matches!(records.as_slice(), [] | [WireNdjsonRecord::Header(_)]),
-                "{what}: {body}"
-            );
-            terminal
-        });
+        let (handle, terminal) = match shape {
+            Shape::Document => {
+                let whole = WireErrorResponse {
+                    format_version: WIRE_VERSION,
+                    code: expected.code,
+                    message: expected.message.to_owned(),
+                    partial_plan: None,
+                };
+                let error = decode_error_response(body.as_bytes());
+                assert_eq!(error, Ok(whole), "{what}: {body}");
+                return;
+            }
+            Shape::Terminal(handle) => (handle, decode_terminal_envelope(body.as_bytes())),
+            Shape::Record(handle) => {
+                let record = body.strip_suffix('\n').expect("a whole record");
+                match from_json(record) {
+                    Ok(WireNdjsonRecord::Terminal(terminal)) => (handle, Ok(terminal)),
+                    other => panic!("{what}: not one terminal record: {other:?}: {body}"),
+                }
+            }
+        };
+        let terminal = terminal.unwrap_or_else(|e| panic!("{what}: {e:?}: {body}"));
         assert_eq!(terminal.format_version, WIRE_VERSION, "{what}");
+        assert_eq!(terminal.handle.as_ref(), Some(handle), "{what}");
         assert_eq!(
             terminal.body,
             WireTerminalBody::Error {
@@ -346,8 +375,9 @@ async fn a_write_over_the_limit_is_refused_and_writes_nothing() {
     let before = served.nodes();
 
     for framing in [WireFramingPreference::Json, WireFramingPreference::Ndjson] {
-        let (status, body, _) = served.http(&create(8), framing).await;
-        served.assert_http("HTTP write", status, &body, WRITE_TOO_LARGE);
+        let (status, body, handle) = served.http(&create(8), framing).await;
+        let shape = admitted(framing, &handle);
+        served.assert_http("HTTP write", status, &body, WRITE_TOO_LARGE, shape);
         assert_eq!(served.nodes(), before);
     }
     let outcome = served.grpc(&create(8)).await;
@@ -380,12 +410,12 @@ async fn a_request_over_the_size_cap_is_refused_and_writes_nothing() {
             WireFramingPreference::Json,
         )
         .await;
-    served.assert_http("HTTP", status, &body, REQUEST_TOO_LARGE);
+    served.assert_http("HTTP", status, &body, REQUEST_TOO_LARGE, Shape::Document);
     let small = GrpcConfig {
         max_request_bytes: 1024,
         ..GrpcConfig::default()
     };
-    let outcome = served.grpc_with(&create(100), small).await;
+    let outcome = served.grpc_with(&create(100), &handle(), small).await;
     served.assert_grpc("gRPC", &outcome, REQUEST_TOO_LARGE);
 
     assert_eq!(served.nodes(), before);
@@ -413,8 +443,9 @@ async fn a_read_beyond_the_admission_cap_is_busy() {
         .await
         .expect("the first read is admitted");
     for framing in [WireFramingPreference::Json, WireFramingPreference::Ndjson] {
-        let (status, body, _) = served.http(&statement, framing).await;
-        served.assert_http("HTTP read", status, &body, BUSY);
+        let (status, body, handle) = served.http(&statement, framing).await;
+        let shape = admitted(framing, &handle);
+        served.assert_http("HTTP read", status, &body, BUSY, shape);
     }
     let outcome = served.grpc(&statement).await;
     served.assert_grpc("gRPC read", &outcome, BUSY);
@@ -456,8 +487,9 @@ async fn a_write_beyond_the_full_queue_is_busy_and_writes_nothing() {
     assert!(poll_once(&mut second));
 
     for framing in [WireFramingPreference::Json, WireFramingPreference::Ndjson] {
-        let (status, body, _) = served.http(&create(1), framing).await;
-        served.assert_http("HTTP write", status, &body, BUSY);
+        let (status, body, handle) = served.http(&create(1), framing).await;
+        let shape = admitted(framing, &handle);
+        served.assert_http("HTTP write", status, &body, BUSY, shape);
     }
     let outcome = served.grpc(&create(1)).await;
     served.assert_grpc("gRPC write", &outcome, BUSY);
@@ -497,14 +529,16 @@ fn large_row(label: &str) -> (Served, String) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_buffered_read_that_fails_late_answers_only_the_error_over_http() {
-    for ((served, statement), expected) in [
-        (deep_row("limit-deep"), RESOURCE_LIMIT),
-        (large_row("limit-large"), OVERFLOW),
-    ] {
-        let (status, body, _) = served.http(&statement, WireFramingPreference::Json).await;
-        served.assert_http(expected.message, status, &body, expected);
-        served.assert_still_serves().await;
-    }
+    let (served, statement) = deep_row("limit-deep");
+    let (status, body, handle) = served.http(&statement, WireFramingPreference::Json).await;
+    let shape = Shape::Terminal(&handle);
+    served.assert_http("engine", status, &body, RESOURCE_LIMIT, shape);
+    served.assert_still_serves().await;
+
+    let (served, statement) = large_row("limit-large");
+    let (status, body, _) = served.http(&statement, WireFramingPreference::Json).await;
+    served.assert_http("cap", status, &body, OVERFLOW, Shape::Document);
+    served.assert_still_serves().await;
 }
 
 /// The header and the rows of a stream, and its terminal if it has one.
@@ -574,7 +608,10 @@ async fn a_stream_that_fails_after_rows_says_so_over_grpc() {
         (large_row("limit-grpc-large"), OVERFLOW),
     ] {
         let what = expected.message;
-        let outcome = served.grpc(&statement).await;
+        let handle = handle();
+        let outcome = served
+            .grpc_with(&statement, &handle, GrpcConfig::default())
+            .await;
         let mut batches = outcome.decode_all::<proto::RowBatch>();
         for message in &outcome.messages {
             served.assert_redacted(what, message);
@@ -593,6 +630,8 @@ async fn a_stream_that_fails_after_rows_says_so_over_grpc() {
                 panic!("{what}: the stream has no terminal");
             };
             assert_eq!(terminal.format_version, WIRE_VERSION.0, "{what}");
+            let sent = proto::wire_query_handle_to_proto(&handle);
+            assert_eq!(terminal.handle, Some(sent), "{what}");
             let Some(proto::terminal_envelope::Body::Error(error)) = terminal.body else {
                 panic!("{what}: not an error terminal");
             };
@@ -613,7 +652,12 @@ async fn a_stream_that_fails_after_rows_says_so_over_grpc() {
                 other => panic!("{what}: unexpected message: {other:?}"),
             })
             .sum();
-        assert!(rows > 0 && rows <= ROWS as usize, "{what}: {rows}");
+        // The engine fails the batch that holds the last row; a row over the cap stops at itself.
+        let most = match expected.code {
+            WireErrorCode::ResponseBufferOverflow => ROWS as usize,
+            _ => ROWS as usize - 1,
+        };
+        assert!(rows > 0 && rows <= most, "{what}: {rows}");
         served.assert_still_serves().await;
     }
 }
@@ -631,8 +675,9 @@ async fn a_write_that_meets_a_resource_limit_writes_nothing() {
     let statement = format!("MATCH (i:Item) CREATE (:Copy {{m: '{MARKER}'}}) RETURN i.v");
 
     for framing in [WireFramingPreference::Json, WireFramingPreference::Ndjson] {
-        let (status, body, _) = served.http(&statement, framing).await;
-        served.assert_http("HTTP write", status, &body, RESOURCE_LIMIT);
+        let (status, body, handle) = served.http(&statement, framing).await;
+        let shape = admitted(framing, &handle);
+        served.assert_http("HTTP write", status, &body, RESOURCE_LIMIT, shape);
         assert_eq!(served.nodes(), before);
     }
     let outcome = served.grpc(&statement).await;

@@ -654,16 +654,16 @@ fn compute_order(
         }
 
         // Greedy walk: repeatedly schedule the lowest-scoring not-yet-scheduled edge eligible right
-        // now -- either a closing edge (both endpoints in `bound`) or a fresh one incident to
-        // `driveable` (not just `bound`, per the `Build`-anchor note above).
+        // now -- one incident to `driveable` (not just `bound`, per the `Build`-anchor note above).
+        // It closes when both its endpoints are in `bound`, and expands otherwise.
         let mut remaining = component_edges;
         while !remaining.is_empty() {
             let mut ranked = Vec::with_capacity(remaining.len());
             for &rel_idx in &remaining {
                 let rel = &graph.relationships[rel_idx];
-                let both_bound = bound.contains(&rel.from) && bound.contains(&rel.to);
-                let expand_eligible = driveable.contains(&rel.from) || driveable.contains(&rel.to);
-                if both_bound || expand_eligible {
+                // One end must be driveable: a `Build` anchor has no value until a hop from a
+                // driveable end closes on it.
+                if driveable.contains(&rel.from) || driveable.contains(&rel.to) {
                     ranked.push((edge_rank(graph, rel_idx, &bound, stats)?, rel_idx));
                 }
             }
@@ -942,9 +942,9 @@ fn populate_value_anchor_selection(
             let mut ranked = Vec::with_capacity(component_edges.len());
             for &rel_index in &component_edges {
                 let rel = &graph.relationships[rel_index];
-                let both_bound = bound.contains(&rel.from) && bound.contains(&rel.to);
-                let expand_eligible = driveable.contains(&rel.from) || driveable.contains(&rel.to);
-                if both_bound || expand_eligible {
+                // One end must be driveable: a `Build` anchor has no value until a hop from a
+                // driveable end closes on it.
+                if driveable.contains(&rel.from) || driveable.contains(&rel.to) {
                     ranked.push((edge_rank(graph, rel_index, &bound, stats)?, rel_index));
                 }
             }

@@ -704,7 +704,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::path::PathBuf::from(format!(
-            "/ins/rocksdb-redb-baseline-unit-{label}-{}-{nonce}.redb",
+            "/bench/rocksdb-redb-baseline-unit-{label}-{}-{nonce}.redb",
             std::process::id()
         ))
     }

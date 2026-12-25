@@ -5,6 +5,8 @@
 //! [`Sampler`] fills the registry.
 
 mod catalogue;
+#[cfg(test)]
+mod index_tests;
 mod registry;
 mod sampler;
 #[cfg(test)]

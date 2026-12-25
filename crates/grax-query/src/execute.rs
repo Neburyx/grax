@@ -2984,13 +2984,14 @@ where
             PhysicalOp::ResidualFilter {
                 child,
                 slot,
+                labels,
                 prop_filters,
                 pushed_where,
                 ..
             } => {
                 let group = self.begin_node();
                 let child = self.compile_op(child)?;
-                let checks = self.node_checks(slot.0, &[], prop_filters, pushed_where);
+                let checks = self.node_checks(slot.0, labels, prop_filters, pushed_where);
                 Ok(self.wrap_checks(group, child, checks))
             }
             PhysicalOp::AllNodesScan {

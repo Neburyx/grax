@@ -287,7 +287,7 @@ own optional `WHERE`. [oC] Whether the comma-separated paths are connected is a 
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` (`{key: r.s}`, or the same
 equality in `WHERE`) needs an online index on that label and property. Without one the statement is
-refused when it is prepared (`UNSUPPORTED_STATEMENT`). Create the index first and wait until it is
+refused when it is run (`UNSUPPORTED_STATEMENT`). Create the index first and wait until it is
 `online`.
 
 ### 5.3 UNWIND
@@ -302,8 +302,8 @@ expressions are admitted is a later (binding) decision, [ADR-083], not a parse r
 
 The source that runs is a parameter (`UNWIND $list AS x`), or a property of a name from an earlier
 `UNWIND` (`UNWIND r.key AS y`). A list literal or any other expression is refused
-(`UNSUPPORTED_STATEMENT`). An `UNWIND` takes a list of at most 1,000,000 items, and a statement's
-`UNWIND`s yield at most 1,000,000 rows in all.
+(`UNSUPPORTED_STATEMENT`). An `UNWIND` takes a list of at most 1,000,000 items, each `UNWIND` yields
+at most 1,000,000 rows in all, and a statement with an `UNWIND` returns at most 1,000,000 rows.
 
 ### 5.4 WITH and RETURN
 
@@ -400,11 +400,11 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
 
 | Written | Refused as |
 |---|---|
-| a variable-length relationship with a property map | unsupported statement |
+| a variable-length relationship with a property map (a property name the store has never seen gives no rows instead) | unsupported statement |
 | a variable-length relationship in `CREATE` | invalid query |
 | `CREATE` with a relationship that has no direction or no type | unsupported statement |
 | an aggregate call inside a larger expression, such as `count(*) + 1` | unsupported statement |
-| after aggregation, an `ORDER BY` key that reads something the clause does not return | unsupported statement |
+| in `RETURN`, after aggregation, an `ORDER BY` key that reads something not returned (after `WITH`, a name it does not carry is an undefined variable) | unsupported statement |
 | `WITH a.x` without `AS` | invalid query |
 | `PROFILE` before `CREATE INDEX` or `DROP INDEX` | unsupported statement |
 

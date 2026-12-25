@@ -58,8 +58,8 @@ which counts **rows** and so counts a row even when a projected value is `NULL`.
   list, …) is **skipped**, exactly like a `NULL` (§1); it does not error. This keeps aggregation
   total, consistent with the read evaluator's type-mismatch-→-`NULL` rule (a `sum` over an all-string
   column is therefore `Int 0`, an `avg` is `NULL`). This is the v1 choice; the Cypher runtime
-  type-error is a conscious future option, not a v1 obligation (like the `sum`-overflow note below, a
-  stricter response can be added later without changing any currently-correct result).
+  type-error is a conscious future option, not a v1 obligation; a
+  stricter response can be added later without changing any currently-correct result.
 
 > The pinned choice is **an error for an exact `Int` `sum` that does not fit** rather than saturate
 > or promote-to-float, because a silently-wrong total is the worst outcome for a database. `avg` is

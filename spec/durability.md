@@ -297,10 +297,10 @@ reported open and refuses nothing; only backup's space preflight enforces.
   work goes on; any other failure ends the tick, a corruption reported by the engine included.
   `IndexScheduler::failures` lists at most sixteen failing or
   refused subjects, with their error codes and counts, and says when the list left one out.
-- **A store error while a failed build's data is reclaimed.** Each scheduler tick reclaims the data
-  of failed index builds before it runs any job. An engine error there that is not a resource refusal
-  ends the tick. While the error stays (for example, because the store's own files are damaged), no
-  further index is built or removed; the store has to be repaired or restored from a backup. After
+- **A store error while failed builds are retired.** Each scheduler tick retires failed index builds,
+  whose data is cleaned later, before it runs any job. An engine error there that is not a resource
+  refusal ends the tick. While the error stays (for example, because the store's own files are
+  damaged), no further index is built or removed; the store has to be restored from a backup. After
   repeated failures `/health` lists `scheduler_failing`. The scheduler's failure does not by itself
   stop reads or writes.
 - **Unreadable catalog rows.** A catalog row whose value cannot be decoded, or whose key is not

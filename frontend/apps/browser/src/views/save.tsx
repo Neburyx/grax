@@ -64,7 +64,9 @@ export function Save({ text }: { text: () => string }) {
       >
         Save
       </button>
-      <p role="status">{said}</p>
+      <p className="save-said" role="status">
+        {said}
+      </p>
       <Dialog
         open={statement !== undefined}
         title="Save statement"

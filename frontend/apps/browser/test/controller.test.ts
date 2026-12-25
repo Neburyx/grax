@@ -779,7 +779,7 @@ describe('the places left for later controls', () => {
         handle: { current: null },
       }),
     );
-    expect(drawn).toContain('[params][save &quot;&quot;]<p id="busy"');
+    expect(drawn).toContain('[save &quot;&quot;][params]<p id="busy"');
   });
 
   it('are on an ended card, before the offer of Read-only, and not on a running one', () => {

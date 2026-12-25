@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useRef } from 'react';
+import { type MouseEvent, type ReactNode, useEffect, useId, useRef } from 'react';
 
 interface Props {
   open: boolean;
@@ -9,6 +9,14 @@ interface Props {
   said: ReactNode;
   /** Its controls. */
   children: ReactNode;
+}
+
+/**
+ * The second press of a double click on what opened a dialog lands in the dialog, and would take the
+ * focus from where it starts. Not in a field, where it selects a word.
+ */
+export function holdFocus(event: MouseEvent) {
+  if (event.detail > 1 && !(event.target instanceof HTMLInputElement)) event.preventDefault();
 }
 
 /** A modal dialog. Closing it gives the focus back to where it was. */
@@ -25,6 +33,7 @@ export function Dialog({ open, title, onClose, said, children }: Props) {
       ref={dialog}
       aria-labelledby={heading}
       aria-describedby={describes}
+      onMouseDown={holdFocus}
       // `Esc`, after which the element closes itself.
       onCancel={onClose}
       // A browser may close it with no `cancel`. The event comes late: it says nothing of a dialog

@@ -118,6 +118,9 @@ async function offersNoRepeat(page: Page, count: number) {
   await expect(page.getByRole('button', { name: /again|retry|resend|repeat/i })).toHaveCount(0);
 }
 
+/** The Run button under the editor: a dialog mounted beside it has buttons of the same class. */
+const RUN = '.top > .actions > button.run';
+
 /** Folds the one result by the keyboard: what it says stays, its view goes, and comes back. */
 async function folds(page: Page, mark: string, ...said: string[]) {
   const fold = button(page, 'Fold result 1');
@@ -1553,7 +1556,7 @@ test('an answer in another version asks for a reload, and nothing more is sent',
   await picture(page, 'reload', [
     ['.stale p', '--text'],
     ['.stale button', '--text'],
-    ['.top button.run', '--text-2'],
+    [RUN, '--text-2'],
   ]);
   await panel(page).getByRole('button', { name: 'Reload' }).click();
   await expect(panel(page)).toHaveCount(0);
@@ -1682,11 +1685,11 @@ test('the console is pictured, and what it says can be read', async ({
     ['.card h2', '--text'],
     ['.card p', '--text'],
     ['.card pre', '--text-2'],
-    ['.top button.run', '--on-accent'],
+    [RUN, '--on-accent'],
   ];
   await picture(page, 'empty', [
     ['.empty p', '--text-2'],
-    ['.top button.run', '--on-accent'],
+    [RUN, '--on-accent'],
   ]);
   between.set('hold');
   await write(page, "MATCH (p:Person {name: 'Ada'}) RETURN p");
@@ -1695,13 +1698,13 @@ test('the console is pictured, and what it says can be read', async ({
   await picture(page, 'running', [
     ['.card h2', '--text'],
     ['.card button', '--text'],
-    ['.top button.run', '--on-accent'],
+    [RUN, '--on-accent'],
   ]);
   await run(page).click();
   await run(page).click();
   await picture(page, 'three', [
     ['#busy', '--text-2'],
-    ['.top button.run', '--text-2'],
+    [RUN, '--text-2'],
   ]);
   // The worker is not told, so that the card stays stopping for as long as the pictures take: the
   // client's own wait would end it after 2 s.
@@ -1745,9 +1748,9 @@ test('the console is pictured, and what it says can be read', async ({
   await write(page, 'PROFILE MATCH (n) RETURN n');
   await run(page).click();
   await picture(page, 'confirm', [
-    ['dialog h2', '--text'],
-    ['dialog p', '--text'],
-    ['dialog button.run', '--on-accent'],
+    ['dialog[open] h2', '--text'],
+    ['dialog[open] p', '--text'],
+    ['dialog[open] button.run', '--on-accent'],
   ]);
 });
 

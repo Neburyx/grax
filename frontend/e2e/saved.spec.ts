@@ -160,6 +160,40 @@ test('deletes one at a time, and keeps the focus in the drawer', async ({ page, 
   await expect(said(page)).toHaveText([NONE, kept(0)]);
 });
 
+test('keeps the focus by when another tab deletes the focused entry', async ({ page, app }) => {
+  const one: [string, string] = ['one', 'RETURN 1'];
+  const two: [string, string] = ['two', 'RETURN 2'];
+  const three: [string, string] = ['three', 'RETURN 3'];
+  const other = await page.context().newPage();
+  await other.goto(app.origin);
+  await expect(other.locator('html[data-ready]')).toHaveCount(1);
+  await leave(page, listOf(one, two, three));
+  await opener(page).click();
+  const remove = (name: string) => page.getByRole('button', { name: `Delete ${name}` });
+  // Drawn three, two, one. The middle one goes: the one below takes its place.
+  await entries(page).nth(1).focus();
+  await leave(other, listOf(one, three));
+  await expect(entries(page)).toHaveCount(2);
+  await expect(entries(page).nth(1)).toBeFocused();
+  // The last one: the one above.
+  await leave(other, listOf(three));
+  await expect(entries(page)).toHaveCount(1);
+  await expect(entries(page)).toBeFocused();
+  // The only one: the drawer.
+  await leave(other, listOf());
+  await expect(drawer(page)).toBeFocused();
+  // The same from a Delete button, which keeps to its kind.
+  await leave(other, listOf(one, two, three));
+  await remove('two').focus();
+  await leave(other, listOf(one, three));
+  await expect(remove('one')).toBeFocused();
+  await leave(other, listOf(three));
+  await expect(remove('three')).toBeFocused();
+  await leave(other, listOf());
+  await expect(drawer(page)).toBeFocused();
+  await other.close();
+});
+
 test('says that the store is blocked, and saves nothing', async ({ page, app: _ }) => {
   await page.addInitScript(() => {
     Object.defineProperty(window, 'localStorage', {
@@ -260,8 +294,15 @@ for (const scheme of ['light', 'dark'] as const) {
     await write(page, 'RETURN 1');
     await saving(page).click();
     await readable(page, [
-      ['dialog[open] > div > p', '--text-2'],
+      ['dialog[open] > div > p', '--text'],
       ['.saved-name', '--text'],
     ]);
+    await page.keyboard.press('Escape');
+    // The heading of the dialog opened from the drawer is not spaced as the drawer's own is.
+    await drawer(page).getByRole('button', { name: 'Clear local data' }).click();
+    await expect(page.getByRole('heading', { name: 'Clear local data?' })).toHaveCSS(
+      'margin-bottom',
+      '6px',
+    );
   });
 }

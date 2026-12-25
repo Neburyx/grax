@@ -404,9 +404,12 @@ already past its commit point, so a committed write can never be falsely reporte
 
 ## Known limits of cancel and deadlines
 
-- A `PROFILE` statement or an index statement (`CREATE INDEX`, `DROP INDEX`) that has started is not
-  stopped by cancel or by its deadline. It keeps its read slot, or the single writer, until it ends:
-  a long `PROFILE` of a write holds up every other write, and a shutdown waits for it.
+- A `PROFILE` statement that has started is not stopped by cancel or by its deadline. It keeps its
+  read slot, or the single writer, until it ends: a long `PROFILE` of a write holds up every other
+  write, and a shutdown waits for it.
+- An index statement (`CREATE INDEX`, `DROP INDEX`) that the writer has taken up is not stopped by a
+  query cancel. Its deadline or a shutdown still refuses it until its commit begins, and nothing is
+  then stored.
 - A write waiting in the queue is not answered when its deadline passes. The answer comes when the
   writer reaches it, and the expired write is then not applied.
 - A statement is parsed on the one thread that also serves every request. While a very large one is
@@ -634,10 +637,10 @@ compaction or backup is refused as cancelled and no index-building tick starts u
 
 `service.compact().await` compacts the database while the service goes on serving it. It runs one at
 a time, on a thread of its own, and goes on if the caller stops waiting. While it holds the write
-lane new reads are refused and writes wait. A shutdown cancels it and waits for it, without limit,
-before anything is closed; a step of the run already in the engine finishes first. Index building
-pauses for the whole run. A service started
-with `ExecutionService::start` refuses it.
+lane new reads are refused and writes wait, `CREATE INDEX` and `DROP INDEX` among them. A shutdown
+cancels it and waits for it, without limit, before anything is closed; a step of the run already in
+the engine finishes first. Index building pauses for the whole run. A service started with
+`ExecutionService::start` refuses it.
 
 While new reads are refused for a compaction, readiness answers `not ready` with `maintenance`. The
 wait for the write lane does not count, and a backup adds no reason. A hosted service's shutdown

@@ -2608,15 +2608,19 @@ impl Database {
         label: &str,
         prop: &str,
     ) -> Result<IndexRegistration, StorageError> {
-        let w = self.begin_write()?;
-        let registration = w.create_index_named_impl(label, prop)?;
-        // `registration` is captured from the write view above but is NOT visible to any caller until
-        // `commit()` returns `Ok`: a failed commit propagates via `?` here and drops it unread, so no
-        // job id or record ever escapes a non-durable transaction. The scheduler wake that
-        // `apply_create_index` flagged fires from inside `commit()` at the commit boundary — never
-        // here, and never before durable commit.
-        w.commit()?;
-        Ok(registration)
+        IndexStatement(self.begin_write()?).create(label, prop)
+    }
+
+    /// Takes the write lane for one `CREATE INDEX` or `DROP INDEX` that `cancel` or `deadline` can
+    /// refuse, both while it waits and before it commits, as [`Database::begin_write_controlled`]
+    /// does. The statement is planned through [`IndexStatement::view`] and then committed by it.
+    pub fn begin_index_statement(
+        &self,
+        cancel: &CancellationToken,
+        deadline: Option<Deadline>,
+    ) -> Result<IndexStatement<'_>, StorageError> {
+        self.begin_write_controlled(cancel, deadline)
+            .map(IndexStatement)
     }
 
     /// `DROP INDEX` on `(label, prop)` (P3 scope item 6, ADR-060): withdraws the logical mapping,
@@ -2676,12 +2680,7 @@ impl Database {
         label: &str,
         prop: &str,
     ) -> Result<IndexRegistration, StorageError> {
-        let w = self.begin_write()?;
-        let label_id = w.intern_label(label)?;
-        let prop_id = w.intern_propkey(prop)?;
-        let registration = w.drop_index_registered_impl(label_id, prop_id)?;
-        w.commit()?;
-        Ok(registration)
+        IndexStatement(self.begin_write()?).drop_index(label, prop)
     }
 
     /// Run one bounded segment of `job_id`'s backfill (`Create`) or cleanup (`Drop`) work (P3 scope
@@ -4774,6 +4773,35 @@ impl Batch<'_, '_> {
 }
 
 // ---- explicit write transaction -----------------------------------------------------------
+
+/// The write lane held for one index statement: nothing else can be written through it, so the
+/// statement commits alone. Dropping it releases the lane and stores nothing.
+pub struct IndexStatement<'db>(WriteTxn<'db>);
+
+impl IndexStatement<'_> {
+    /// The store as the statement finds it.
+    pub fn view(&self) -> LocalRead<'_> {
+        self.0.local_read()
+    }
+
+    /// [`Database::create_index_named`], in this transaction, which it commits.
+    pub fn create(self, label: &str, prop: &str) -> Result<IndexRegistration, StorageError> {
+        let registration = self.0.create_index_named_impl(label, prop)?;
+        // Not visible to any caller until `commit()` returns `Ok`: a failed commit drops it unread.
+        // The scheduler wake fires from inside `commit()`, never before the durable commit.
+        self.0.commit()?;
+        Ok(registration)
+    }
+
+    /// [`Database::drop_index_named`], in this transaction, which it commits.
+    pub fn drop_index(self, label: &str, prop: &str) -> Result<IndexRegistration, StorageError> {
+        let label_id = self.0.intern_label(label)?;
+        let prop_id = self.0.intern_propkey(prop)?;
+        let registration = self.0.drop_index_registered_impl(label_id, prop_id)?;
+        self.0.commit()?;
+        Ok(registration)
+    }
+}
 
 /// The names a transaction interned, each with its id and its place in the order of first
 /// interning.

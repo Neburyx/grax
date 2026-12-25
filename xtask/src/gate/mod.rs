@@ -231,9 +231,12 @@ pub const CHILD_ENV: [(&str, &str); 4] = [
     ("LC_ALL", "C"),
 ];
 
-/// Of the variables named, those that carry a test-runner or build-profile setting from outside the
-/// gate, such as `NEXTEST_RETRIES`, which passes a test that failed first. Kept: the test thread
-/// count and the debug-info level, which the build machines set and which change no result.
+/// Of the variables named, those that carry a test-runner, build-profile or compiler-flag setting
+/// from outside the gate, such as `NEXTEST_RETRIES`, which passes a test that failed first. The
+/// binary removes them from its own environment, which every child inherits; the coverage stage
+/// sets its own `RUSTFLAGS`. Kept: the test thread count and the debug-info level, which the build
+/// machines set and which change no result. Only variables are covered, not what a personal
+/// `~/.cargo` configuration file sets.
 pub fn outside_settings(names: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     names
         .into_iter()
@@ -241,16 +244,13 @@ pub fn outside_settings(names: impl IntoIterator<Item = OsString>) -> Vec<OsStri
             let name = name.to_string_lossy();
             let runner = name.starts_with("NEXTEST_") && name != "NEXTEST_TEST_THREADS";
             let profile = name.starts_with("CARGO_PROFILE_") && !name.ends_with("_DEBUG");
-            runner || profile
+            let flags = matches!(
+                &*name,
+                "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
+            ) || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"));
+            runner || profile || flags
         })
         .collect()
-}
-
-/// Removes [`outside_settings`] from what `command` inherits.
-fn drop_outside_settings(command: &mut Command, inherited: impl IntoIterator<Item = OsString>) {
-    for name in outside_settings(inherited) {
-        command.env_remove(name);
-    }
 }
 
 fn command(program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
@@ -266,7 +266,6 @@ fn cargo() -> Command {
     );
     // `TRYBUILD=overwrite` would bless drifted UI fixtures into the tree instead of failing.
     cargo.env_remove("TRYBUILD");
-    drop_outside_settings(&mut cargo, std::env::vars_os().map(|(name, _)| name));
     cargo
 }
 
@@ -762,33 +761,6 @@ mod tests {
         ] {
             assert!(pinned.contains(&key), "{key}");
         }
-    }
-
-    #[test]
-    fn a_child_does_not_inherit_outside_test_or_profile_settings() {
-        let removed = [
-            "NEXTEST_RETRIES",
-            "NEXTEST_PROFILE",
-            "NEXTEST_FLAKY_RESULT",
-            "NEXTEST_RUN_IGNORED",
-            "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
-            "CARGO_PROFILE_DEV_OVERFLOW_CHECKS",
-        ];
-        let kept = [
-            "NEXTEST_TEST_THREADS",
-            "CARGO_PROFILE_DEV_DEBUG",
-            "CARGO_PROFILE_TEST_DEBUG",
-            "CARGO_BUILD_JOBS",
-            "PATH",
-        ];
-        let inherited = removed.iter().chain(&kept).map(OsString::from);
-        let mut child = Command::new("cargo");
-        drop_outside_settings(&mut child, inherited);
-        let envs: Vec<_> = child.get_envs().collect();
-        for name in removed {
-            assert!(envs.contains(&(std::ffi::OsStr::new(name), None)), "{name}");
-        }
-        assert_eq!(envs.len(), removed.len(), "{envs:?}");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The Python tests, which no cargo leg runs. They use the standard library only.
 
 use std::path::Path;
+use std::process::Stdio;
 
 /// The test files, relative to the workspace root. Each is run as a script, so a missing file fails.
 pub const TEST_FILES: [&str; 2] = ["bench/py/test_claim_sweep.py", "scripts/test_grax_load.py"];
@@ -26,6 +27,34 @@ pub fn check_version(printed: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The count in unittest's `Ran N tests in ...` line, if there is one.
+fn tests_run(stderr: &str) -> Option<u64> {
+    stderr.lines().rev().find_map(|line| {
+        let (count, rest) = line.strip_prefix("Ran ")?.split_once(' ')?;
+        (rest.starts_with("test ") || rest.starts_with("tests ")).then(|| count.parse().ok())?
+    })
+}
+
+/// Runs one test file, echoing what it prints. It passes only if it exits 0 and reports at least
+/// one test: a file that has lost its call to `unittest.main` exits 0 having run nothing.
+fn run_file(python: &str, root: &Path, file: &str) -> Result<(), String> {
+    let output = super::command(python, root)
+        .args(["-B", file])
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("cannot run `{python} {file}`: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    eprint!("{stderr}");
+    if !output.status.success() {
+        return Err(format!("{file} failed"));
+    }
+    match tests_run(&stderr) {
+        Some(1..) => Ok(()),
+        _ => Err(format!("{file} ran no tests")),
+    }
+}
+
 /// Checks `python`'s version, then runs every file of [`TEST_FILES`] under `root`.
 pub fn run(python: &str, root: &Path) -> Result<(), String> {
     // `-B` keeps `__pycache__` out of the tree.
@@ -42,21 +71,15 @@ pub fn run(python: &str, root: &Path) -> Result<(), String> {
         ));
     }
     check_version(&String::from_utf8_lossy(&probe.stdout))?;
-    let mut failed = Vec::new();
-    for file in TEST_FILES {
-        let status = interpreter()
-            .args(["-B", file])
-            .status()
-            .map_err(cannot_run)?;
-        if !status.success() {
-            failed.push(file);
-        }
-    }
+    let failed: Vec<String> = TEST_FILES
+        .iter()
+        .filter_map(|file| run_file(python, root, file).err())
+        .collect();
     if failed.is_empty() {
         println!("gate: python-tests: {} files pass", TEST_FILES.len());
         Ok(())
     } else {
-        Err(format!("Python tests failed in {}", failed.join(", ")))
+        Err(format!("Python tests failed: {}", failed.join("; ")))
     }
 }
 
@@ -78,6 +101,41 @@ mod tests {
         for garbled in ["", "3", "three.nine"] {
             assert!(check_version(garbled).is_err(), "{garbled}");
         }
+    }
+
+    #[test]
+    fn a_file_passes_only_if_it_succeeds_and_runs_a_test() {
+        let root = std::env::temp_dir().join(format!("xtask-python-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let case = |name: &str, body: &str, main: bool| {
+            let main = if main { "unittest.main()\n" } else { "" };
+            let source = format!("import unittest\nclass T(unittest.TestCase):\n{body}\n{main}");
+            std::fs::write(root.join(name), source).unwrap();
+            run_file("python3", &root, name)
+        };
+        let passing = "    def test_a(self): pass";
+        assert_eq!(case("passes.py", passing, true), Ok(()));
+        let failing = "    def test_a(self): self.fail()";
+        assert_eq!(
+            case("fails.py", failing, true),
+            Err("fails.py failed".to_owned())
+        );
+        // Python 3.12 and later exit non-zero for an empty run; earlier versions exit 0.
+        let error = case("empty.py", "    pass", true).unwrap_err();
+        assert!(error.starts_with("empty.py "), "{error}");
+        assert_eq!(
+            case("cut.py", passing, false),
+            Err("cut.py ran no tests".to_owned())
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_count_of_tests_run_is_read_from_the_report() {
+        assert_eq!(tests_run("..\nRan 2 tests in 0.1s\n\nOK\n"), Some(2));
+        assert_eq!(tests_run("Ran 1 test in 0.1s\n"), Some(1));
+        assert_eq!(tests_run("Ran 0 tests in 0.0s\n"), Some(0));
+        assert_eq!(tests_run("Ran the server\nOK\n"), None);
     }
 
     #[test]

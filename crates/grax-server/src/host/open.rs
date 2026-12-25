@@ -29,6 +29,11 @@ pub(super) struct Holder {
 }
 
 impl Holder {
+    /// Whether there is a database still to be closed.
+    pub(super) fn holds_database(&self) -> bool {
+        self.database.is_some()
+    }
+
     /// The facade, once it is built.
     pub(super) fn facade(&self) -> Option<Database> {
         match &self.database.as_ref()?.0 {
@@ -413,6 +418,8 @@ pub(super) fn close_held(
         settlement_retried: settlement.retried,
         worker_panicked: settlement.worker_panicked,
     };
+    // The close has returned, so what blocks from here on may be ended by force.
+    diagnostics.watchdog.arm();
     // A notice: the class is decided by what happened, not by whether it can be said.
     let _ = diagnostics.write(format_args!("{}", release.line()));
     Some(release)

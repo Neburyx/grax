@@ -12,7 +12,8 @@ fn main() {
             Box::new(std::io::stdout()),
             Box::new(std::io::stderr()),
         )
-        .with_signals();
+        .with_signals()
+        .with_exit_watchdog();
         let run = grax_server::run_host(input);
         // `run` is still held, so what it retained is not closed by a drop on the way out.
         let code = i32::from(run.exit_class().code());

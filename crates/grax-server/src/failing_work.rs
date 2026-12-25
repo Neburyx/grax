@@ -3,12 +3,17 @@
 
 use grax::{ErrorCode, FailureSubject, SchedulerFailures};
 
-/// The stable name of an error code, as the wire spells it.
+/// The name of an error code, spelled as the wire spells it: the variant's words in capitals,
+/// joined by underscores.
 pub(crate) fn code_name(code: ErrorCode) -> String {
-    match serde_json::to_value(grax_wire::WireErrorCode::from(code)) {
-        Ok(serde_json::Value::String(name)) => name,
-        _ => "INTERNAL_ERROR".to_owned(),
+    let mut name = String::new();
+    for letter in format!("{code:?}").chars() {
+        if letter.is_ascii_uppercase() && !name.is_empty() {
+            name.push('_');
+        }
+        name.push(letter.to_ascii_uppercase());
     }
+    name
 }
 
 /// The kind of a subject, from a closed set.

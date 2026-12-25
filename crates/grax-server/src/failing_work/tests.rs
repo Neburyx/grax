@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use grax::{ErrorCode, FailureSubject, RowKey, SchedulerFailure, SchedulerFailures};
 use grax_storage::{Generation, IndexId, IndexJobId};
 
-use super::{kind_name, FailingWork};
+use super::{code_name, kind_name, FailingWork};
 
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
@@ -47,6 +47,21 @@ fn noted(failing: &mut FailingWork, entries: &[(FailureSubject, ErrorCode)]) -> 
 
 fn job(id: u32) -> FailureSubject {
     FailureSubject::Job(IndexJobId(id))
+}
+
+#[test]
+fn a_code_is_named_as_the_wire_names_it() {
+    for code in [
+        ErrorCode::Busy,
+        ErrorCode::IoError,
+        ErrorCode::WriteTooLarge,
+        ErrorCode::DdlRequiresAutoCommit,
+        ErrorCode::IndexEncodingError,
+        ErrorCode::StorageUnavailable,
+    ] {
+        let wire = serde_json::to_value(grax_wire::WireErrorCode::from(code)).unwrap();
+        assert_eq!(wire.as_str(), Some(code_name(code).as_str()));
+    }
 }
 
 #[test]

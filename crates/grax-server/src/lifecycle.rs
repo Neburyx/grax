@@ -736,8 +736,11 @@ impl Lifecycle {
     pub(crate) fn cancel_registered_work(&self) -> bool {
         let snapshot: Vec<CancellationToken> = {
             let data = lock_state(&self.inner);
+            // Newest first: a statement still queued behind another is cancelled before the one
+            // whose end would let it be picked up.
             data.work
                 .values()
+                .rev()
                 .map(|work| work.cancellation.clone())
                 .collect()
         };
@@ -2190,6 +2193,28 @@ mod phase5_tests {
             send(&tx, TestEvent::ActionCompleted(step));
             Ok(())
         })
+    }
+
+    #[test]
+    fn registered_work_is_cancelled_newest_first() {
+        let lifecycle = Lifecycle::new();
+        let cancelled = Arc::new(Mutex::new(Vec::new()));
+        let work: Vec<_> = (0..3)
+            .map(|registered| {
+                let token = CancellationToken::new();
+                let seen = Arc::clone(&cancelled);
+                let subscription = token.register(move || seen.lock().unwrap().push(registered));
+                let registration = lifecycle
+                    .register_work(WorkKind::PlainWrite, token)
+                    .expect("admitted");
+                (registration, subscription)
+            })
+            .collect();
+
+        assert!(lifecycle.cancel_registered_work());
+
+        assert_eq!(*cancelled.lock().unwrap(), [2, 1, 0]);
+        drop(work);
     }
 
     #[test]

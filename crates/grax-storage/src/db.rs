@@ -2748,7 +2748,9 @@ impl Database {
                         .record(budget.totals());
                 }
                 drop(budget);
-            })?;
+            })
+            // Maintenance reports the cause: what a failed commit left is its own to say.
+            .map_err(|failure| failure.error)?;
         }
         Ok(outcome)
     }
@@ -5563,13 +5565,15 @@ impl<'db> WriteTxn<'db> {
     /// and expiry: it is never reinterpreted as either. Certainty has a later boundary, the engine's
     /// own commit, which is the last step of that call: a failure ahead of it, inside the session or
     /// before it, changed nothing, and an error from it leaves it unknown whether the writes are
-    /// durable.
+    /// durable and is returned as [`StorageError::CommitUnknown`]. A conflict the engine reports
+    /// from validating the commit wrote nothing and is [`StorageError::Busy`].
     #[doc(hidden)]
     pub fn commit_with_fallible_entry(
         mut self,
         on_commit_entry: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<u64, StorageError> {
-        Ok(self.commit_inner(on_commit_entry)?)
+        self.commit_inner(on_commit_entry)
+            .map_err(CommitError::into_public)
     }
 
     fn commit_inner(
@@ -5669,9 +5673,11 @@ impl<'db> WriteTxn<'db> {
     /// names are published and accumulated [`CommitEffects`] are delivered. Both are
     /// best-effort/infallible and cannot turn the `Ok` into an `Err` (ADR-036/041/048). A failure ahead of the engine's
     /// commit changed nothing; an error from that commit leaves it unknown whether the writes are
-    /// durable.
+    /// durable and is returned as [`StorageError::CommitUnknown`], unless the engine reports it from
+    /// validating the commit, which writes nothing.
     pub fn commit(mut self) -> Result<u64, StorageError> {
-        Ok(self.commit_inner(|| Ok(()))?)
+        self.commit_inner(|| Ok(()))
+            .map_err(CommitError::into_public)
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -11304,7 +11310,7 @@ mod phase5_tests {
 
         let refused = Database::run_prune_admitted_phase(w, 0, scope, None)
             .map(|(deleted, _)| deleted)
-            .map_err(StorageError::from);
+            .map_err(|failure| failure.error);
 
         assert!(
             matches!(refused, Err(StorageError::Corrupt(_))),

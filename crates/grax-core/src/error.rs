@@ -125,6 +125,8 @@ pub enum ErrorCode {
     StorageUnavailable,
     /// The server refused the request for who sent it or how it was addressed. Nothing ran.
     NotPermitted,
+    /// A change may or may not have been stored: check before repeating it.
+    OutcomeUnknown,
 }
 
 impl ErrorCode {
@@ -179,6 +181,9 @@ impl ErrorCode {
                 "The store cannot accept writes. This request was not applied."
             }
             ErrorCode::NotPermitted => "This request is not permitted.",
+            ErrorCode::OutcomeUnknown => {
+                "The outcome of the change is unknown. Check before repeating it."
+            }
         }
     }
 }

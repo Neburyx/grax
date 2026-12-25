@@ -74,9 +74,12 @@ In-process callers get real, explicit, multi-statement transactions (`ReadTxn`/`
 HTTP and gRPC requests are each **independently auto-committed** — a network request has no
 continuation of a prior request's transaction, and the server exposes no remote transaction
 handle. This is consistent with the server's own commit-truth guarantee: the terminal
-`Committed`/`Failed` status is **recorded server-side independently of, and before, any attempt to
-deliver the response** — a disconnected client may never receive that response, but the recorded
-outcome is unaffected — and once fsync begins a durable commit is never interrupted.
+`Committed`/`Failed`/`Unknown` status is **recorded server-side independently of, and before, any
+attempt to deliver the response** — a disconnected client may never receive that response, but the
+recorded outcome is unaffected — and once fsync begins a durable commit is never interrupted.
+`Unknown` is answered as `OUTCOME_UNKNOWN`: the engine's commit failed without proving that nothing
+was written. In process, the same case is the error code `OutcomeUnknown`; read the data back before
+you repeat the write.
 
 ## Streaming `ResultSet`
 

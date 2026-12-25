@@ -582,6 +582,7 @@ pub enum ErrorCode {
     SchedulerStopped = 39,
     StorageUnavailable = 40,
     NotPermitted = 41,
+    OutcomeUnknown = 42,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -632,6 +633,7 @@ pub fn wire_error_code_to_proto(code: WireErrorCode) -> ErrorCode {
         WireErrorCode::SchedulerStopped => ErrorCode::SchedulerStopped,
         WireErrorCode::StorageUnavailable => ErrorCode::StorageUnavailable,
         WireErrorCode::NotPermitted => ErrorCode::NotPermitted,
+        WireErrorCode::OutcomeUnknown => ErrorCode::OutcomeUnknown,
     }
 }
 
@@ -680,6 +682,7 @@ pub fn proto_error_code_to_wire(code: ErrorCode) -> Result<WireErrorCode, WireEr
         ErrorCode::SchedulerStopped => WireErrorCode::SchedulerStopped,
         ErrorCode::StorageUnavailable => WireErrorCode::StorageUnavailable,
         ErrorCode::NotPermitted => WireErrorCode::NotPermitted,
+        ErrorCode::OutcomeUnknown => WireErrorCode::OutcomeUnknown,
     })
 }
 

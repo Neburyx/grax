@@ -74,6 +74,7 @@ const CODES: Record<ErrorCode, Row> = {
   INVALID_ARGUMENT: UNKNOWN, // crates/grax-server/src/query_registry.rs:247, :581
   BUSY: UNKNOWN, // crates/grax-server/src/query_registry.rs:246, writer.rs:208
   // A commit can report these, or they can follow one.
+  OUTCOME_UNKNOWN: UNKNOWN, // crates/grax-storage/src/kv/write.rs:32
   IO_ERROR: UNKNOWN, // crates/grax-storage/src/kv/rocks_impl/status.rs:79
   CORRUPTION: UNKNOWN, // crates/grax-storage/src/kv/rocks_impl/status.rs:105
   INTERNAL_ERROR: UNKNOWN, // crates/grax-server/src/writer.rs:203

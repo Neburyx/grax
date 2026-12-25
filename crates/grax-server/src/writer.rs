@@ -638,6 +638,8 @@ type WriterTerminalCandidate = Result<ResolvedStatementOutcome, ServerWriteError
 pub enum WriteStatus {
     Committed,
     Failed,
+    /// The commit failed without proving that nothing was written.
+    Unknown,
 }
 
 /// The outcome of one write that a hosted shutdown waited for.
@@ -659,7 +661,7 @@ impl AwaitedWrite {
         self.status
     }
 
-    /// The error code of a failed write.
+    /// The error code of a write that did not report success.
     pub fn code(&self) -> Option<ErrorCode> {
         self.code
     }
@@ -815,6 +817,9 @@ impl RecordSlot {
         let (status, code) = match publication.terminal.status {
             WriterDefinitiveStatus::Committed => (WriteStatus::Committed, None),
             WriterDefinitiveStatus::Failed(code) => (WriteStatus::Failed, Some(code)),
+            WriterDefinitiveStatus::Unknown => {
+                (WriteStatus::Unknown, Some(ErrorCode::OutcomeUnknown))
+            }
         };
         self.marker.record.append(AwaitedWrite {
             request_id: self.request_id,
@@ -825,14 +830,26 @@ impl RecordSlot {
     }
 }
 
-/// The stable success/failure classification the publisher records before any response attempt.
-/// The mapping is total: `Ok(_) -> Committed`, `Err(error) -> Failed(error.code())`. No `OutcomeUnknown`
-/// variant exists here or anywhere on the server write surface (ADR-037 reserves that value for the test
-/// client only).
+/// The stable classification the publisher records before any response attempt. The mapping is
+/// total: `Ok(_)` is `Committed`, an error with the code `OutcomeUnknown` is `Unknown`, and any
+/// other error is `Failed` with its code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WriterDefinitiveStatus {
     Committed,
     Failed(ErrorCode),
+    Unknown,
+}
+
+impl WriterDefinitiveStatus {
+    fn of<T>(candidate: &Result<T, ServerWriteError>) -> Self {
+        match candidate {
+            Ok(_) => Self::Committed,
+            Err(error) => match error.code() {
+                ErrorCode::OutcomeUnknown => Self::Unknown,
+                code => Self::Failed(code),
+            },
+        }
+    }
 }
 
 /// The one immutable internal terminal record a [`WriterTerminalPublisher`] stores independently of
@@ -981,10 +998,7 @@ impl WriterTerminalPublisher {
             | WriterJobTransition::PrecommitControl
             | WriterJobTransition::FinishDequeued
             | WriterJobTransition::FinishCommitted => {
-                let status = match &candidate {
-                    Ok(_) => WriterDefinitiveStatus::Committed,
-                    Err(error) => WriterDefinitiveStatus::Failed(error.code()),
-                };
+                let status = WriterDefinitiveStatus::of(&candidate);
                 Ok(WriterTerminalPublisher(Arc::new(
                     WriterTerminalPublisherInner {
                         state: Mutex::new(WriterTerminalPublisherState {
@@ -1315,6 +1329,7 @@ fn enqueue_definitive_write_outcome(
     let (status, code) = match terminal.status {
         WriterDefinitiveStatus::Committed => ("committed", None),
         WriterDefinitiveStatus::Failed(code) => ("failed", Some(code)),
+        WriterDefinitiveStatus::Unknown => ("unknown", Some(ErrorCode::OutcomeUnknown)),
     };
     let delivered = delivery == WriterResponseDelivery::Delivered;
     tracing::info!(
@@ -5245,6 +5260,63 @@ mod write_record_tests {
 
     fn writes(report: &ShutdownReport) -> &WritesAtShutdown {
         report.writes_at_shutdown().expect("the record was on")
+    }
+
+    #[test]
+    fn writes_whose_shared_commit_applied_and_failed_are_each_told_the_outcome_is_unknown() {
+        bounded(|| {
+            let (_scratch, db, plan) = Scratch::create("unknown-batch");
+            let first = Hold::new();
+            let before_commit = Hold::new();
+            let members = Arc::new(Mutex::new(Vec::new()));
+            let hook = WriterHook {
+                entry_latch: first.share(),
+                pre_phase2_latch: before_commit.share(),
+                all_member_handles: Some(Arc::clone(&members)),
+                mute_events: true,
+                ..WriterHook::default()
+            };
+            let service = ExecutionService::start_hosted_with_writer_hook(db, config(3, 3), hook)
+                .expect("start");
+            let _open_first = first.opener();
+            let _open_before_commit = before_commit.opener();
+
+            let alone = write(&service, "alone");
+            first.wait();
+            let (a, b) = (write(&service, "a"), write(&service, "b"));
+            first.open();
+            assert_eq!(finish(alone), Ok(()));
+            before_commit.wait();
+            plan.arm_after_commit_failure();
+            plan.arm_blocked_commit();
+            let _release = ReleaseCommit(plan.clone());
+            before_commit.open();
+            plan.wait_until_blocked_commit_arrived();
+            let record = service.write_record_for_test();
+            let shutdown = shut_down(&service);
+            wait_until_recording(&record);
+            plan.release_blocked_commit();
+
+            assert_eq!(finish(a), Err(ErrorCode::OutcomeUnknown));
+            assert_eq!(finish(b), Err(ErrorCode::OutcomeUnknown));
+            assert_eq!(members.lock().unwrap().len(), 2, "the two shared a commit");
+            let report = shutdown.join().expect("shutdown");
+            let unknown = |id: &str| AwaitedWrite {
+                request_id: Some(id.into()),
+                status: WriteStatus::Unknown,
+                code: Some(ErrorCode::OutcomeUnknown),
+                delivered: true,
+            };
+            assert_eq!(writes(&report).entries(), [unknown("a"), unknown("b")]);
+        });
+    }
+
+    fn wait_until_recording(record: &WriteRecord) {
+        let deadline = Instant::now() + BOUND;
+        while record.snapshot().is_none() {
+            assert!(Instant::now() < deadline, "the record was not turned on");
+            std::thread::yield_now();
+        }
     }
 
     #[test]

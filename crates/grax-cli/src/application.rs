@@ -1295,6 +1295,9 @@ impl RecoverableFailure {
 /// definitely failed -- even though it means only that the client could not interpret the response to a
 /// request it had already dispatched. See [`RemoteMutationFailure`]'s own doc comment.
 ///
+/// So does the code `OUTCOME_UNKNOWN`, from an embedded commit or in a server's answer: the store
+/// could not say whether the change was written.
+///
 /// Every other variant is a genuinely definitive failure and contributes `Occurred`: execution,
 /// rendering, and plain `Remote`/`RemotePartialProfile` are read-path or local failures with no
 /// commit to be uncertain about (Phase 6 Slice 6b, Story 9: a partial profiled plan changes what
@@ -1303,6 +1306,16 @@ impl RecoverableFailure {
 /// contract.
 pub(crate) fn recoverable_failure_for(failure: &StatementFailure) -> RecoverableFailure {
     match failure {
+        StatementFailure::Execution(error)
+            if error.code() == grax_core::ErrorCode::OutcomeUnknown =>
+        {
+            RecoverableFailure::OutcomeUnknown
+        }
+        StatementFailure::RemoteMutation(RemoteMutationFailure::DefinitiveServer(failure, _))
+            if failure.code == grax_wire::WireErrorCode::OutcomeUnknown =>
+        {
+            RecoverableFailure::OutcomeUnknown
+        }
         StatementFailure::Execution(_)
         | StatementFailure::Rendering(_)
         | StatementFailure::Remote(_)
@@ -1443,7 +1456,14 @@ pub(crate) fn dispatch_line(
                         session
                             .out
                             .write_line_err(&format!("error: :commit failed: {error}"));
-                        LineOutcome::Continue(RecoverableFailure::Occurred)
+                        LineOutcome::Continue(match &error {
+                            backend::BackendError::Embedded(error)
+                                if error.code() == grax_core::ErrorCode::OutcomeUnknown =>
+                            {
+                                RecoverableFailure::OutcomeUnknown
+                            }
+                            _ => RecoverableFailure::Occurred,
+                        })
                     }
                 };
             }
@@ -4151,6 +4171,25 @@ mod tests {
             StatementFailure::OutcomeUnknown,
             StatementFailure::RemoteMutation(RemoteMutationFailure::ProtocolOrConsumer(
                 "malformed envelope".to_string(),
+            )),
+            // A commit that failed without proving nothing was written, embedded or remote.
+            StatementFailure::Execution(grax::Error::Storage(
+                grax_storage::StorageError::CommitUnknown {
+                    cause: Box::new(grax_storage::StorageError::NoSpace),
+                },
+            )),
+            StatementFailure::Execution(grax::Error::DdlFailed(
+                grax_core::ErrorCode::OutcomeUnknown,
+            )),
+            StatementFailure::RemoteMutation(RemoteMutationFailure::DefinitiveServer(
+                grax_wire::ConsumerFailure {
+                    code: grax_wire::WireErrorCode::OutcomeUnknown,
+                    message: grax_core::ErrorCode::OutcomeUnknown
+                        .public_message()
+                        .to_string(),
+                    partial_plan: None,
+                },
+                std::time::Duration::ZERO,
             )),
         ];
         for failure in &undetermined {

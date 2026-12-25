@@ -103,8 +103,8 @@ produced for a mutation that has already fully happened.
 { outcome: ConsumerOutcome::Rows, reason: None, handle, effective_deadline }` (a clean completion),
 `Outcome { outcome, reason: Some(..), handle, effective_deadline }` (an early, non-error completion —
 the accumulated rows are still meaningful, tagged with which of the five reasons ended it), or
-`Failure { failure: ConsumerFailure, handle, effective_deadline }` (a decoded, definitive mid-stream
-error — never `OutcomeUnknown`). `handle`/`effective_deadline` mirror the terminal envelope's own
+`Failure { failure: ConsumerFailure, handle, effective_deadline }` (a decoded mid-stream error; a
+read changes nothing, so its outcome is never in doubt). `handle`/`effective_deadline` mirror the terminal envelope's own
 optional metadata on EVERY arm, including `Failure` (an earlier version dropped
 them on the Error path specifically) — carried through rather than discarded. Live query producers emit
 a populated effective deadline when one was snapshotted at admission, and a `Reason` or `Error` terminal
@@ -118,15 +118,14 @@ Three failure concepts are deliberately kept apart:
 | `ConsumerFailure` | The server executed and reported a sanitized error. | `grax-wire` |
 | Transport loss | The request's fate is genuinely unknown. | `grax-cli` only |
 
-**Nothing named or behaving like `OutcomeUnknown` exists on the server's production payload path**
-(ADR-049): a truncated or malformed response is "this is not a well-formed response," never "the
-outcome is unknown." A well-formed `ConsumerFailure` is likewise definitive — the server reached a
-decision and reported it. ADR-037 defines `OutcomeUnknown` as a **client-side** (SDK/CLI)
-classification — a client that dispatched a write, then lost the connection before the response
-arrived, cannot know whether the write committed; it is never something this crate or the server
-produces or serializes. `grax-cli`'s `remote_backend` is the real, production classification: it
-constructs `OutcomeUnknown` only when a send/receive genuinely never completes, never from a decoded
-response of any kind.
+A truncated or malformed response is "this is not a well-formed response," never a statement about
+what was stored (ADR-049), and nothing in this crate decides that. A well-formed `ConsumerFailure` is
+the server's own decision, reported; where the server could not tell whether a change was stored,
+that decision is the code `OUTCOME_UNKNOWN` (see "Unknown outcomes"). Apart from it, ADR-037's
+`OutcomeUnknown` is a **client-side** (SDK/CLI) classification: a client that dispatched a write,
+then lost the connection before the response arrived, cannot know whether the write committed.
+`grax-cli` makes it when a send or receive never completes, and treats an `OUTCOME_UNKNOWN` answer
+the same way.
 
 **Ownership boundary.** `grax-wire` plus `grax-server` own decoding, validation, and the sanitized
 success/failure vocabulary above. `grax-cli` owns everything downstream of a decoded
@@ -625,6 +624,7 @@ enum with an individually pinned spelling:
 | `SchedulerStopped` | `SCHEDULER_STOPPED` |
 | `StorageUnavailable` | `STORAGE_UNAVAILABLE` |
 | `NotPermitted` | `NOT_PERMITTED` |
+| `OutcomeUnknown` | `OUTCOME_UNKNOWN` |
 
 The mapping is one-to-one and exhaustive in both directions. Adding a core variant requires adding
 and pinning its wire spelling before the wire crate compiles.
@@ -658,6 +658,22 @@ server does not remember a handle
 
 `POST /indexes` and `DELETE /indexes` carry no handle at all. In each of these cases a resent copy of
 a change that was saved can be answered `STORAGE_UNAVAILABLE`, so check before repeating it.
+
+### Unknown outcomes
+
+`OUTCOME_UNKNOWN` (HTTP 500, gRPC `Unknown`): "The outcome of the change is unknown. Check before
+repeating it." The server cannot say whether the change was stored: it may be, in full, or not at
+all. A client must not repeat such a request by itself; it reads what is stored and decides.
+
+For graph writes and index changes the code is sent only when the storage engine's own commit
+returned an error that does not prove nothing was written. It covers a statement, every statement
+that shared that commit, a `PROFILE` write and an index change, on every route. A failure ahead of
+that commit keeps its own code, and so does a commit the engine turned away while validating it
+(`BUSY`). Other kinds of change that the server comes to report may send the code for other points,
+including a failure after the storage engine committed.
+
+The promise runs one way. `OUTCOME_UNKNOWN` says to check first and `STORAGE_UNAVAILABLE` says the
+request was not applied; `IO_ERROR` or `INTERNAL_ERROR` alone says neither.
 
 ADR-064 partial PROFILE failures add `partial_plan` with the exact `WirePlanDocument` shape, **when
 that document is representable**. A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather
@@ -739,7 +755,7 @@ numbers are stable:
   `edges.len() + 1 == nodes.len()`.
 - `PlanProfile.time_coarse` is a canonical decimal total-nanoseconds string (identical grammar to the
   JSON plan document), because the core duration can exceed a `uint64` of nanoseconds.
-- `ErrorCode` occupies explicit stable nonzero values `1..=41` (declaration order mirrors
+- `ErrorCode` occupies explicit stable nonzero values `1..=42` (declaration order mirrors
   `grax_core::ErrorCode`); `ERROR_CODE_UNSPECIFIED = 0` is never emitted and is rejected on decode.
   Every other enum (`ExecutionMode`, `IndexJobState`, `ServiceState`) likewise reserves `0` for
   `_UNSPECIFIED` and rejects it.
@@ -758,7 +774,7 @@ RunHeader{columns}  →  Rows{rows}*  (zero or more, each bounded)  →  Termina
 
 exactly one `header`, zero or more `rows`, then exactly one `terminal`. The terminal's `body` is
 exactly one of `TerminalStats` (a clean completion), `TerminalError{code, message}` (a sanitized
-mid-stream failure — a decoded error terminal is a definitive failure, never treated as a partial
+mid-stream failure — a decoded error terminal is a failure, never treated as a partial
 success), or `TerminalReasonBody{reason, stats}` (an early, non-error completion tagged with one of
 five reasons: deadline, cancellation, disconnect, administrative termination, or commit-critical
 completion). The server emits `TerminalError` or `TerminalReasonBody` when an admitted read's winning
@@ -826,6 +842,7 @@ returned. The settled `ErrorCode` → gRPC `Code` table (independent of the HTTP
 | DatabaseBusy | Unavailable | | MigrationRequired | FailedPrecondition |
 | SchedulerStopped | FailedPrecondition | | StorageUnavailable | Unavailable |
 | NotPermitted | PermissionDenied | | | |
+| OutcomeUnknown | Unknown | | | |
 
 Semantic separations are deliberate: `Busy` (ResourceExhausted) vs `DatabaseBusy` (Unavailable);
 `Cancelled` (Cancelled) vs `DeadlineExceeded` (DeadlineExceeded); corruption/codec (DataLoss) vs

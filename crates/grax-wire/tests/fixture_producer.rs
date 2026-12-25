@@ -587,10 +587,11 @@ fn error_name(code: WireErrorCode) -> &'static str {
         SchedulerStopped => "scheduler_stopped",
         StorageUnavailable => "storage_unavailable",
         NotPermitted => "not_permitted",
+        OutcomeUnknown => "outcome_unknown",
     }
 }
 
-/// Enumerated apart from the producer: protobuf codes 1..=41 mirror the codes in order
+/// Enumerated apart from the producer: protobuf codes 1..=42 mirror the codes in order
 /// (`grax.proto:384-386`).
 fn every_error_code() -> Vec<WireErrorCode> {
     (1..)
@@ -615,7 +616,7 @@ fn public_failure(code: WireErrorCode) -> ConsumerFailure {
 #[test]
 fn every_error_code_has_a_json_case_and_a_twin() {
     let codes = every_error_code();
-    assert_eq!(codes.len(), 41);
+    assert_eq!(codes.len(), 42);
     let cases = all_cases();
     let expected = expected_ids("error", codes.iter().map(|code| (error_name(*code), true)));
     assert_eq!(

@@ -1,7 +1,10 @@
 //! A relationship is used once within one `MATCH` clause, comma-separated paths included, and may
 //! be used again by another clause (ADR-040). Fixed cases, then generated graphs and statements of
 //! one to three clauses compared row by row with a brute-force model, under both planners.
+//!
+//! The seed is fixed. `GRAX_MODEL_SEEDS=<first>:<count>` runs other seeds for a longer run by hand.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use grax_core::{MemoryGovernor, PropMap, ResultCell, Value};
@@ -16,7 +19,7 @@ use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryD
 use grax_topology::StoreProductTopology;
 use grax_traverse::Caps;
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestRunner};
+use proptest::test_runner::{Config, RngSeed, TestRunner};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Planner {
@@ -391,6 +394,10 @@ type Clause = Vec<PathPattern>;
 
 const MAX_STEPS: usize = 6;
 
+/// A statement with more rows than this is left out: a few self-loops multiply into more rows than
+/// the statement's memory limit holds.
+const MAX_ROWS: usize = 5_000;
+
 /// One relationship step of a statement, resolved.
 struct Step {
     clause: usize,
@@ -492,6 +499,9 @@ impl Model<'_> {
     }
 
     fn step(&mut self, index: usize) {
+        if self.rows.len() > MAX_ROWS {
+            return;
+        }
         if index == self.steps.len() {
             let row = self
                 .nodes
@@ -527,6 +537,9 @@ impl Model<'_> {
             (s.clause, s.to, s.arrow, s.variable_length, s.rel)
         };
         for (edge, other) in self.hops(node, arrow) {
+            if self.rows.len() > MAX_ROWS {
+                return;
+            }
             if self.used.contains(&(clause, edge)) {
                 continue;
             }
@@ -558,7 +571,13 @@ impl Model<'_> {
     }
 }
 
-fn model(graph: &Graph, steps: &[Step], node_vars: usize, rel_vars: usize) -> Vec<Vec<i64>> {
+/// The sorted rows, or `None` past `MAX_ROWS`.
+fn model(
+    graph: &Graph,
+    steps: &[Step],
+    node_vars: usize,
+    rel_vars: usize,
+) -> Option<Vec<Vec<i64>>> {
     let mut model = Model {
         graph,
         steps,
@@ -568,8 +587,11 @@ fn model(graph: &Graph, steps: &[Step], node_vars: usize, rel_vars: usize) -> Ve
         rows: Vec::new(),
     };
     model.step(0);
+    if model.rows.len() > MAX_ROWS {
+        return None;
+    }
     model.rows.sort_unstable();
-    model.rows
+    Some(model.rows)
 }
 
 fn hop() -> impl Strategy<Value = Hop> {
@@ -600,29 +622,52 @@ fn generated_statements_match_the_model() {
         prop::collection::vec((0usize..3, 0usize..3), 1..=5),
     );
     let statements = prop::collection::vec(prop::collection::vec(clause(), 1..=3), 12);
-    let mut runner = TestRunner::new(Config {
-        cases: 40,
-        failure_persistence: None,
-        ..Config::default()
+    let longer = std::env::var("GRAX_MODEL_SEEDS").ok().map(|text| {
+        let (first, count) = text.split_once(':').expect("<first>:<count>");
+        let first: u64 = first.parse().expect("first seed");
+        first..first + count.parse::<u64>().expect("seed count")
     });
-    runner
-        .run(&(graphs, statements), |((nodes, edges), statements)| {
-            let edges: Vec<_> = edges
-                .into_iter()
-                .map(|(from, to)| (from % nodes, to % nodes))
-                .collect();
-            let g = graph("clause-model", nodes, &edges);
-            for clauses in &statements {
-                let (text, steps, node_vars, rel_vars) = statement(clauses);
-                let expected = model(&g, &steps, node_vars, rel_vars);
-                let borrowed = g.owned.borrow();
-                for planner in [Planner::Cost, Planner::Naive] {
-                    let got = rows_of(&run(borrowed.handle(), &text, planner));
-                    prop_assert_eq!(&got, &expected, "{:?} {} on {:?}", planner, text, edges);
+    let asked = Cell::new(0usize);
+    let left_out = Cell::new(0usize);
+    for seed in longer.unwrap_or(1..2) {
+        let mut runner = TestRunner::new(Config {
+            cases: 40,
+            failure_persistence: None,
+            rng_seed: RngSeed::Fixed(seed),
+            // Milliseconds; well inside the test's own time limit, so a failure is reported.
+            max_shrink_time: 30_000,
+            ..Config::default()
+        });
+        runner
+            .run(&(&graphs, &statements), |((nodes, edges), statements)| {
+                let edges: Vec<_> = edges
+                    .into_iter()
+                    .map(|(from, to)| (from % nodes, to % nodes))
+                    .collect();
+                let g = graph("clause-model", nodes, &edges);
+                for clauses in &statements {
+                    let (text, steps, node_vars, rel_vars) = statement(clauses);
+                    let Some(expected) = model(&g, &steps, node_vars, rel_vars) else {
+                        left_out.set(left_out.get() + 1);
+                        continue;
+                    };
+                    asked.set(asked.get() + 1);
+                    let borrowed = g.owned.borrow();
+                    for planner in [Planner::Cost, Planner::Naive] {
+                        let got = rows_of(&run(borrowed.handle(), &text, planner));
+                        prop_assert_eq!(&got, &expected, "{:?} {} on {:?}", planner, text, edges);
+                    }
                 }
-            }
-            g.owned.close().unwrap();
-            Ok(())
-        })
-        .unwrap();
+                g.owned.close().unwrap();
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+    let (asked, left_out) = (asked.get(), left_out.get());
+    println!("{asked} statements compared, {left_out} left out");
+    assert!(
+        left_out * 10 < asked + left_out,
+        "too many statements left out: {left_out} of {}",
+        asked + left_out
+    );
 }

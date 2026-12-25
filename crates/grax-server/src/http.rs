@@ -1743,6 +1743,7 @@ mod phase5_tests {
 
     fn json_post(uri: &str, body: String) -> Request {
         Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")
@@ -1775,6 +1776,7 @@ mod phase5_tests {
         framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         framed.extend_from_slice(&payload);
         let request = axum::http::Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .version(axum::http::Version::HTTP_2)
             .uri("/grax.v1.Grax/Cancel")
@@ -1830,6 +1832,7 @@ mod phase5_tests {
         framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         framed.extend_from_slice(&payload);
         let request = axum::http::Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .version(axum::http::Version::HTTP_2)
             .uri("/grax.v1.Grax/Run")

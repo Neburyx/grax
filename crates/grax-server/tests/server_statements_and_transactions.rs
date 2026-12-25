@@ -190,6 +190,7 @@ async fn prompt<T>(request: impl std::future::Future<Output = T>) -> T {
 
 async fn send(app: Router, method: &str, uri: &str, body: String) -> (StatusCode, Vec<u8>) {
     let request = Request::builder()
+        .header("host", "localhost")
         .method(method)
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/json")

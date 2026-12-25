@@ -4525,6 +4525,7 @@ mod phase5_tests {
         let app = HttpAdapter::new(service, 1_000_000, crate::http::DEFAULT_MAX_REQUEST_BYTES)
             .into_router();
         let request = http::Request::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri("/health")
             .body(axum::body::Body::empty())

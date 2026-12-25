@@ -45,8 +45,9 @@ pub use db::index_summary::{
 #[doc(hidden)]
 pub use db::SegmentGateForTest;
 pub use db::{
-    Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,
-    RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
+    Batch, CommitEffects, Database, EffectsSink, IndexStatement, LifecycleMeasurements,
+    MemoryConfig, ReadTxn, RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits,
+    WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
 pub use health::{StallSignal, StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck};

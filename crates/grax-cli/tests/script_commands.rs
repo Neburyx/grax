@@ -115,3 +115,73 @@ fn trailing_space_a_semicolon_and_leading_space_are_accepted() {
         authority.checked_cleanup().unwrap();
     }
 }
+
+/// Runs `input` as piped input against a new database and returns the exit code, standard error and
+/// the number of marks that were saved.
+fn piped(tag: &str, input: &str) -> (Option<i32>, String, String) {
+    let (authority, path) = database(tag);
+    let path_str = path.to_str().unwrap();
+    let output = run_grax_with_stdin(&["open", path_str], input.as_bytes());
+    let marks = count_of_marks(path_str);
+    authority.checked_cleanup().unwrap();
+    (output.status.code(), stderr(&output), marks)
+}
+
+/// Each script asks for a transaction in a way that starts none, so nothing it writes afterwards
+/// may be saved. `saved` counts the writes that came before the request.
+#[test]
+fn a_begin_that_is_not_understood_stops_piped_input() {
+    let after = "RETURN 1;\nCREATE (:Mark);\n:rollback\n";
+    for (tag, start, saved) in [
+        ("same-line", ":begin; CREATE (:Mark);", "0"),
+        ("unterminated", "CREATE (:Mark)\n:begin", "0"),
+        ("unterminated-semicolon", "CREATE (:Mark)\n:begin;", "0"),
+        ("glued", "CREATE (:Mark); :begin", "1"),
+        ("glued-semicolon", "CREATE (:Mark); :begin;", "1"),
+        ("glued-upper", "CREATE (:Mark); :BEGIN", "1"),
+        ("two-semicolons", ":begin;;", "0"),
+        ("upper", ":BEGIN", "0"),
+        ("indented-upper", "  :Begin", "0"),
+        ("extra-word", ":begin transaction", "0"),
+    ] {
+        let (code, stderr, marks) = piped(tag, &format!("{start}\n{after}"));
+        assert_eq!(code, Some(1), "{start:?}: {stderr}");
+        assert!(
+            stderr.contains("`:begin` did not start a transaction"),
+            "{start:?}: {stderr}"
+        );
+        assert_eq!(marks, saved, "{start:?}: {stderr}");
+    }
+}
+
+#[test]
+fn a_rollback_or_commit_that_is_not_understood_stops_piped_input() {
+    for (tag, end, name) in [
+        ("rollback-two", ":rollback;;", "rollback"),
+        ("rollback-upper", ":ROLLBACK", "rollback"),
+        ("commit-extra", ":commit now", "commit"),
+        ("rollback-glued", "RETURN 1; :rollback", "rollback"),
+    ] {
+        let input = format!(":begin\nCREATE (:Mark);\n{end}\n:commit\nCREATE (:Mark);\n");
+        let (code, stderr, marks) = piped(tag, &input);
+        assert_eq!(code, Some(1), "{end:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("`:{name}` was not carried out")),
+            "{end:?}: {stderr}"
+        );
+        assert_eq!(marks, "0", "{end:?}: {stderr}");
+    }
+}
+
+#[test]
+fn a_byte_order_mark_does_not_hide_the_first_command() {
+    let script = "\u{feff}:begin\nCREATE (:Mark);\n:rollback\n";
+    let (code, stderr, marks) = piped("bom-piped", script);
+    assert_eq!((code, stderr.as_str(), marks.as_str()), (Some(0), "", "0"));
+
+    let file = support::database::tmp_path("bom-script");
+    std::fs::write(&file, script).unwrap();
+    let (code, stderr, marks) = piped("bom-sourced", &format!(":source {}\n", file.display()));
+    assert_eq!((code, stderr.as_str(), marks.as_str()), (Some(0), "", "0"));
+    std::fs::remove_file(&file).unwrap();
+}

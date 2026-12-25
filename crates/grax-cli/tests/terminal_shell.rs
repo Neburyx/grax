@@ -2542,6 +2542,11 @@ fn terminal_sigint_cancels_a_sourced_statement_and_source_unwinds_cleanly() {
         "the cancelled sourced read must produce no error diagnostic, got: {intervening:?}"
     );
 
+    assert!(
+        intervening.contains("cancelled") && !intervening.contains("was not run"),
+        "nothing was left to run, got: {intervening:?}"
+    );
+
     // The shell is still usable after the source invocation unwound.
     session
         .send_line("RETURN 2;")
@@ -2637,6 +2642,135 @@ fn terminal_sigint_during_source_runs_nothing_more_of_the_script() {
     drop(session);
     authority.checked_cleanup().unwrap();
     for file in [&history_path, &outer_path, &inner_path] {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// A script sourced in a terminal stops at a `:begin` that starts no transaction, like a piped one:
+/// nobody reads the refusal before the next statement of the file runs. The session carries on.
+#[test]
+fn terminal_source_stops_at_a_begin_that_starts_no_transaction() {
+    let (authority, path) = temporary_database("source-refused-begin");
+    let history_path = tmp("source-refused-begin-history");
+    let outer_path = tmp("source-refused-begin-outer");
+    let inner_path = tmp("source-refused-begin-inner");
+    std::fs::write(
+        &outer_path,
+        format!(
+            ":source {}\nCREATE (:Mark);\n",
+            inner_path.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_grax"));
+    command.args(["open", path.to_str().unwrap()]);
+    command.env("GRAX_HISTORY_FILE", &history_path);
+    let mut session = spawn_grax_pty(command);
+    session
+        .expect("grax> ")
+        .unwrap_or_else(|e| panic!("timed out waiting for the initial prompt: {e}"));
+
+    for script in [
+        ":BEGIN\nCREATE (:Mark);\n",
+        ":begin; CREATE (:Mark);\nCREATE (:Mark);\n",
+        "CREATE (:Mark)\n:begin\nRETURN 1;\nCREATE (:Mark);\n",
+    ] {
+        std::fs::write(&inner_path, script).unwrap();
+        session
+            .send_line(format!(":source {}", outer_path.to_str().unwrap()))
+            .unwrap_or_else(|e| panic!("failed to send :source: {e}"));
+        session
+            .expect("was not run")
+            .unwrap_or_else(|e| panic!("{script:?}: the script was not stopped: {e}"));
+        session
+            .expect("grax> ")
+            .unwrap_or_else(|e| panic!("{script:?}: no prompt after the script: {e}"));
+        session
+            .send_line("MATCH (m:Mark) RETURN count(*) AS marks;")
+            .unwrap_or_else(|e| panic!("failed to send the count: {e}"));
+        session
+            .expect(Regex(r"marks\r?\n0\r?\n"))
+            .unwrap_or_else(|e| panic!("{script:?}: the script went on writing: {e}"));
+    }
+
+    session
+        .send_line(":quit")
+        .unwrap_or_else(|e| panic!("failed to send :quit: {e}"));
+    session
+        .expect(Eof)
+        .unwrap_or_else(|e| panic!("timed out waiting for exit: {e}"));
+    drop(session);
+    authority.checked_cleanup().unwrap();
+    for file in [&history_path, &outer_path, &inner_path] {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Ctrl-C while a sourced script is switching databases still stops it.
+#[test]
+fn terminal_sigint_during_a_switch_stops_the_script() {
+    let (first_authority, first) = temporary_database("sigint-switch-first");
+    let (second_authority, second) = temporary_database("sigint-switch-second");
+    let history_path = tmp("sigint-switch-history");
+    let script_path = tmp("sigint-switch-script");
+    let switches = format!(
+        ":open {}\n:open {}\n",
+        second.to_str().unwrap(),
+        first.to_str().unwrap()
+    )
+    .repeat(60);
+    std::fs::write(
+        &script_path,
+        format!("RETURN 1;\n{switches}CREATE (:Mark);\n"),
+    )
+    .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_grax"));
+    command.args(["open", first.to_str().unwrap()]);
+    command.env("GRAX_HISTORY_FILE", &history_path);
+    let mut session = spawn_grax_pty(command);
+    session
+        .expect("grax> ")
+        .unwrap_or_else(|e| panic!("timed out waiting for the initial prompt: {e}"));
+    session
+        .send_line(format!(":source {}", script_path.to_str().unwrap()))
+        .unwrap_or_else(|e| panic!("failed to send :source: {e}"));
+    session
+        .expect(Regex(r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: "))
+        .unwrap_or_else(|e| panic!("timed out waiting for the sourced landmark's result: {e}"));
+    session
+        .send("\x03")
+        .unwrap_or_else(|e| panic!("failed to send Ctrl-C during the switches: {e}"));
+    let stopped = session
+        .expect("grax> ")
+        .unwrap_or_else(|e| panic!("timed out waiting for the prompt after Ctrl-C: {e}"));
+    let stopped = String::from_utf8_lossy(stopped.before()).into_owned();
+
+    session
+        .send_line(format!(":open {}", first.to_str().unwrap()))
+        .unwrap_or_else(|e| panic!("failed to send :open: {e}"));
+    session
+        .expect("grax> ")
+        .unwrap_or_else(|e| panic!("timed out waiting for the prompt after :open: {e}"));
+    session
+        .send_line("MATCH (m:Mark) RETURN count(*) AS marks;")
+        .unwrap_or_else(|e| panic!("failed to send the count: {e}"));
+    session
+        .expect(Regex(r"marks\r?\n0\r?\n"))
+        .unwrap_or_else(|e| panic!("the script went on writing after Ctrl-C: {e}"));
+    assert!(stopped.contains("was not run"), "{stopped:?}");
+
+    session
+        .send_line(":quit")
+        .unwrap_or_else(|e| panic!("failed to send :quit: {e}"));
+    session
+        .expect(Eof)
+        .unwrap_or_else(|e| panic!("timed out waiting for exit: {e}"));
+    drop(session);
+    first_authority.checked_cleanup().unwrap();
+    second_authority.checked_cleanup().unwrap();
+    for file in [&history_path, &script_path] {
         let _ = std::fs::remove_file(file);
     }
 }

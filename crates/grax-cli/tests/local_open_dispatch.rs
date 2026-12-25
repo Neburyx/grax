@@ -7462,108 +7462,43 @@ fn incomplete_eof_with_active_transaction_never_persists() {
     path_authority.checked_cleanup().unwrap();
 }
 
-/// Phase 6 Slice 4c, Story 1 (AC6): `:begin extra` is rejected exactly like any other unrecognized
-/// meta-command, and -- critically, run against an *active* transaction holding an uncommitted
-/// marker, not an idle one -- genuinely leaves that transaction's state untouched: the exact-literal
-/// `Some("begin")` match never fires for `"begin extra"`, so it falls through to the generic
-/// unknown-command arm before ever reaching the `txn.is_some()` check, touching nothing. Proven by
-/// the marker staying visible immediately afterward and by a later real `:rollback` still discarding
-/// it (so the transaction was never corrupted, replaced, or silently committed by the rejected
-/// command).
+/// `:begin extra`, `:rollback extra` and `:commit extra` are unknown commands. In piped input each
+/// ends the run, and the open transaction is discarded.
 #[test]
-fn begin_extra_argument_is_rejected_and_leaves_the_active_transaction_intact() {
-    let (path_authority, path) = seeded_person_knows_fixture("txn-begin-extra-arg-active");
+fn a_transaction_command_with_an_argument_ends_a_piped_run_and_saves_nothing() {
+    for (command, name, failed) in [
+        (":begin extra", "begin", "did not start a transaction"),
+        (":rollback extra", "rollback", "was not carried out"),
+        (":commit extra", "commit", "was not carried out"),
+    ] {
+        let (path_authority, path) = seeded_person_knows_fixture("txn-command-extra-arg");
 
-    let output = run_grax_with_stdin(
-        &["open", path.to_str().unwrap()],
-        b":begin\nCREATE (p:Person {name: 'Karl'}) RETURN p;\n:begin extra\n\
-          MATCH (p:Person) WHERE p.name = 'Karl' RETURN p;\n:rollback\n",
-    );
+        let input =
+            format!(":begin\nCREATE (p:Person {{name: 'Karl'}}) RETURN p;\n{command}\n:commit\n");
+        let output = run_grax_with_stdin(&["open", path.to_str().unwrap()], input.as_bytes());
 
-    assert!(!output.status.success());
-    let mut expected_stderr =
-        expected_unbound_create_warning("CREATE (p:Person {name: 'Karl'}) RETURN p");
-    expected_stderr.extend_from_slice(b"error: unknown command \":begin extra\"\n");
-    assert_eq!(output.stderr, expected_stderr);
+        assert!(!output.status.success());
+        let mut expected_stderr =
+            expected_unbound_create_warning("CREATE (p:Person {name: 'Karl'}) RETURN p");
+        expected_stderr.extend_from_slice(
+            format!(
+                "error: unknown command {command:?}\nerror: stopped because `:{name}` {failed}: \
+                 the rest of the input was not run\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(output.stderr, expected_stderr, "{command}");
 
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
-    let table = "p\n(:Person {name:\"Karl\"})\n\nRows: 1 | Elapsed: ";
-    assert!(stdout.starts_with(table), "unexpected stdout: {stdout:?}");
-    let after_first_elapsed = &stdout[table.len()..];
-    let split_at = after_first_elapsed
-        .find('\n')
-        .expect("expected a newline after the first statement's elapsed time");
-    let after_first_table = &after_first_elapsed[split_at + 1..];
-    assert!(
-        after_first_table.starts_with(table),
-        "expected the marker to still be visible through the untouched transaction after the \
-         rejected :begin extra, got: {after_first_table:?}"
-    );
+        let reopened = run_grax_with_stdin(
+            &["open", path.to_str().unwrap()],
+            b"MATCH (p:Person) WHERE p.name = 'Karl' RETURN p;\n",
+        );
+        assert!(reopened.status.success());
+        let reopened_stdout = String::from_utf8(reopened.stdout).unwrap();
+        assert!(!reopened_stdout.contains("Karl"), "{reopened_stdout:?}");
 
-    let reopened = run_grax_with_stdin(
-        &["open", path.to_str().unwrap()],
-        b"MATCH (p:Person) WHERE p.name = 'Karl' RETURN p;\n",
-    );
-    assert!(reopened.status.success());
-    assert_eq!(reopened.stderr, b"");
-    let reopened_stdout = String::from_utf8(reopened.stdout).expect("stdout should be valid UTF-8");
-    assert!(
-        !reopened_stdout.contains("Karl"),
-        "expected the final :rollback to still discard the marker, got: {reopened_stdout:?}"
-    );
-
-    path_authority.checked_cleanup().unwrap();
-}
-
-/// Phase 6 Slice 4c, Story 1 (AC6): `:rollback extra` is rejected exactly like any other
-/// unrecognized meta-command, and -- run against an *active* transaction holding an uncommitted
-/// marker -- genuinely leaves it untouched: the exact-literal `Some("rollback")` match never fires
-/// for `"rollback extra"`, so the real rollback arm (and its `txn.take()`) never runs. Proven by the
-/// marker staying visible immediately afterward and by a later real `:rollback` still discarding it.
-#[test]
-fn rollback_extra_argument_is_rejected_and_leaves_the_active_transaction_intact() {
-    let (path_authority, path) = seeded_person_knows_fixture("txn-rollback-extra-arg-active");
-
-    let output = run_grax_with_stdin(
-        &["open", path.to_str().unwrap()],
-        b":begin\nCREATE (p:Person {name: 'Liam'}) RETURN p;\n:rollback extra\n\
-          MATCH (p:Person) WHERE p.name = 'Liam' RETURN p;\n:rollback\n",
-    );
-
-    assert!(!output.status.success());
-    let mut expected_stderr =
-        expected_unbound_create_warning("CREATE (p:Person {name: 'Liam'}) RETURN p");
-    expected_stderr.extend_from_slice(b"error: unknown command \":rollback extra\"\n");
-    assert_eq!(output.stderr, expected_stderr);
-
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
-    let table = "p\n(:Person {name:\"Liam\"})\n\nRows: 1 | Elapsed: ";
-    assert!(stdout.starts_with(table), "unexpected stdout: {stdout:?}");
-    let after_first_elapsed = &stdout[table.len()..];
-    let split_at = after_first_elapsed
-        .find('\n')
-        .expect("expected a newline after the first statement's elapsed time");
-    let after_first_table = &after_first_elapsed[split_at + 1..];
-    assert!(
-        after_first_table.starts_with(table),
-        "expected the marker to still be visible through the untouched transaction after the \
-         rejected :rollback extra, got: {after_first_table:?}"
-    );
-
-    let reopened = run_grax_with_stdin(
-        &["open", path.to_str().unwrap()],
-        b"MATCH (p:Person) WHERE p.name = 'Liam' RETURN p;\n",
-    );
-    assert!(reopened.status.success());
-    assert_eq!(reopened.stderr, b"");
-    let reopened_stdout = String::from_utf8(reopened.stdout).expect("stdout should be valid UTF-8");
-    assert!(
-        !reopened_stdout.contains("Liam"),
-        "expected the final, real :rollback to still discard the marker -- proving the earlier \
-         :rollback extra never actually rolled anything back -- got: {reopened_stdout:?}"
-    );
-
-    path_authority.checked_cleanup().unwrap();
+        path_authority.checked_cleanup().unwrap();
+    }
 }
 
 /// Phase 6 Slice 4c, Story 2 (AC2): `:commit` makes a single statement's write durable -- proven
@@ -8007,59 +7942,6 @@ fn idle_profile_of_a_graph_write_executes_once_and_persists_after_reopen() {
         reopened_stdout.starts_with("p\n(:Person {name:\"Sam\"})\n\nRows: 1 | Elapsed: "),
         "expected exactly one durably persisted node after reopen (a double execution would leave \
          two), got: {reopened_stdout:?}"
-    );
-
-    path_authority.checked_cleanup().unwrap();
-}
-
-/// Phase 6 Slice 4c, Story 2 (AC6): `:commit extra` is rejected exactly like any other
-/// unrecognized meta-command, and -- run against an *active* transaction holding an uncommitted
-/// marker -- genuinely leaves it untouched: the exact-literal `Some("commit")` match never fires
-/// for `"commit extra"`, so the real commit arm (and its `txn.take()`) never runs. Proven by the
-/// marker staying visible immediately afterward and by a later real `:commit` still durably
-/// persisting it (reopen-verified) -- the opposite polarity of Story 1's `:begin`/`:rollback`
-/// extra-argument tests, since a real `:commit` here must *persist* the marker, not discard it.
-#[test]
-fn commit_extra_argument_is_rejected_and_leaves_the_active_transaction_intact() {
-    let (path_authority, path) = seeded_person_knows_fixture("txn-commit-extra-arg-active");
-
-    let output = run_grax_with_stdin(
-        &["open", path.to_str().unwrap()],
-        b":begin\nCREATE (p:Person {name: 'Oscar'}) RETURN p;\n:commit extra\n\
-          MATCH (p:Person) WHERE p.name = 'Oscar' RETURN p;\n:commit\n",
-    );
-
-    assert!(!output.status.success());
-    let mut expected_stderr =
-        expected_unbound_create_warning("CREATE (p:Person {name: 'Oscar'}) RETURN p");
-    expected_stderr.extend_from_slice(b"error: unknown command \":commit extra\"\n");
-    assert_eq!(output.stderr, expected_stderr);
-
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
-    let table = "p\n(:Person {name:\"Oscar\"})\n\nRows: 1 | Elapsed: ";
-    assert!(stdout.starts_with(table), "unexpected stdout: {stdout:?}");
-    let after_first_elapsed = &stdout[table.len()..];
-    let split_at = after_first_elapsed
-        .find('\n')
-        .expect("expected a newline after the first statement's elapsed time");
-    let after_first_table = &after_first_elapsed[split_at + 1..];
-    assert!(
-        after_first_table.starts_with(table),
-        "expected the marker to still be visible through the untouched transaction after the \
-         rejected :commit extra, got: {after_first_table:?}"
-    );
-
-    let reopened = run_grax_with_stdin(
-        &["open", path.to_str().unwrap()],
-        b"MATCH (p:Person) WHERE p.name = 'Oscar' RETURN p;\n",
-    );
-    assert!(reopened.status.success());
-    assert_eq!(reopened.stderr, b"");
-    let reopened_stdout = String::from_utf8(reopened.stdout).expect("stdout should be valid UTF-8");
-    assert!(
-        reopened_stdout.contains("Oscar"),
-        "expected the final, real :commit to have durably persisted the marker -- proving the \
-         earlier :commit extra never touched it -- got: {reopened_stdout:?}"
     );
 
     path_authority.checked_cleanup().unwrap();

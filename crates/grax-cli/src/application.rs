@@ -1153,7 +1153,12 @@ fn run_plain_target(
             outcome
         } else {
             let line = match read_one_line(reader) {
-                Ok(Some(line)) => line,
+                Ok(Some(mut line)) => {
+                    if !std::mem::replace(&mut session.state.input_started, true) {
+                        line = shell_state::without_byte_order_mark(&line).to_string();
+                    }
+                    line
+                }
                 Ok(None) => {
                     return TargetResult::Exit(match session.state.current_frame().finalize() {
                         grax_cli::Finalization::Clean => {
@@ -1271,7 +1276,7 @@ pub(crate) enum LineOutcome {
 /// (`OutcomeUnknown`, Phase 6 Slice 5, sub-slice 5c, Story 16). Sub-slice 3d, Story 2: a
 /// non-interactive run's final exit status must reflect every such failure, no matter how many
 /// statements later succeed or whether the stream reaches a clean EOF or `:quit`. `or` is a
-/// monotonic three-way precedence lattice, `OutcomeUnknown > Occurred > None`, and nothing in this
+/// monotonic precedence lattice, `OutcomeUnknown > CommittedNotShown > Occurred > None`, and nothing in this
 /// story ever resets it to a lower precedence within the same accumulation scope.
 ///
 /// The exit codes of a run that is not interactive: 0 success, 1 failure, 2 the outcome of a write
@@ -1385,20 +1390,56 @@ fn bare_command(line: &str) -> Option<&'static str> {
         .find(|command| *command == name)
 }
 
-/// What follows a refused `:begin`. A terminal session carries on, since its user has read the
-/// refusal. Any other run ends here: the statements that follow were written to be part of a
-/// transaction, and without one each would commit on its own.
-fn refused_begin(session: &mut shell_state::ShellSession, source: SourceContext) -> LineOutcome {
-    if !session.state.stop_on_refused_begin {
+/// The transaction command `line` starts like, whether or not it is one the shell accepts: `:BEGIN`,
+/// `:rollback;;` and `:begin; CREATE ..` all name one.
+fn transaction_word(line: &str) -> Option<&'static str> {
+    let rest = line.trim_start().strip_prefix(':')?;
+    let word = rest
+        .split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or_default();
+    ["begin", "commit", "rollback"]
+        .into_iter()
+        .find(|command| command.eq_ignore_ascii_case(word))
+}
+
+/// Whether the statements being dispatched run with nobody reading what the shell says before the
+/// next one: piped input, `-c`, and a sourced file.
+fn is_script(session: &shell_state::ShellSession, source: SourceContext) -> bool {
+    session.state.stop_on_refused_begin || source.path.is_some()
+}
+
+/// What follows a transaction command that was not carried out. A line typed in a terminal leaves
+/// the session as it was, since its user reads the error. A script stops: what follows was written
+/// to be inside, or after, that transaction, and would commit statement by statement. A sourced file
+/// in a terminal returns to the prompt; any other run ends.
+fn stop_script(
+    session: &mut shell_state::ShellSession,
+    source: SourceContext,
+    command: &str,
+) -> LineOutcome {
+    if !is_script(session, source) {
         return LineOutcome::Continue(RecoverableFailure::Occurred);
     }
+    let failed = if command == "begin" {
+        "did not start a transaction"
+    } else {
+        "was not carried out"
+    };
     let not_run = match source.path {
-        Some(path) => format!("the rest of :source {path:?} and of the input was not run"),
+        Some(path) if session.state.stop_on_refused_begin => {
+            format!("the rest of :source {path:?} and of the input was not run")
+        }
+        Some(path) => format!("the rest of :source {path:?} was not run"),
         None => "the rest of the input was not run".to_string(),
     };
     session.out.write_line_err(&format!(
-        "error: stopped because `:begin` did not start a transaction: {not_run}"
+        "error: stopped because `:{command}` {failed}: {not_run}"
     ));
+    if !session.state.stop_on_refused_begin {
+        session.state.stop_script = true;
+        return LineOutcome::Continue(RecoverableFailure::Occurred);
+    }
     let code = shutdown_and_exit(
         session.control,
         &mut session.state.slot,
@@ -1406,6 +1447,21 @@ fn refused_begin(session: &mut shell_state::ShellSession, source: SourceContext)
         session.out,
     );
     LineOutcome::Leave(LeaveReason::Other, code, RecoverableFailure::Occurred)
+}
+
+/// [`stop_script`] for a transaction command that arrived while `pending` text was still waiting for
+/// its `;`, or right after a statement on the same line: the command was taken as query text.
+fn stop_at_misplaced_command(
+    session: &mut shell_state::ShellSession,
+    source: SourceContext,
+    command: &str,
+    pending: Option<&str>,
+) -> LineOutcome {
+    if let Some(pending) = pending {
+        source.announce_before_diagnostic(session.out);
+        report_incomplete_statement(pending, session.out);
+    }
+    stop_script(session, source, command)
 }
 
 /// Handle one already-read (or, for `run_command`, one command-supplied) line identically for every
@@ -1451,8 +1507,16 @@ pub(crate) fn dispatch_line(
     // many places; released before the shell reads again, so a press at an idle prompt stays inert.
     // See `ControlRegistry::begin_line_dispatch` for the full rationale.
     let _line_dispatch = session.control.begin_line_dispatch();
+    // A press belongs to what was started by the last line that did not come from a file.
+    if source.depth == 0 {
+        session.control.clear_cancel_request();
+    }
     if session.state.current_frame().state() == grax_cli::AccumulatorState::Fresh {
-        match bare_command(line).or_else(|| line.strip_prefix(':')) {
+        // A mistyped transaction command is taken as a command even when indented.
+        let command = bare_command(line)
+            .or_else(|| line.strip_prefix(':'))
+            .or_else(|| transaction_word(line).and_then(|_| line.trim_start().strip_prefix(':')));
+        match command {
             Some("help") => {
                 return match write_help(session.out) {
                     Ok(()) => LineOutcome::Continue(RecoverableFailure::None),
@@ -1494,7 +1558,7 @@ pub(crate) fn dispatch_line(
                     }
                 };
                 session.out.write_line_err(&format!("error: {refusal}"));
-                return refused_begin(session, source);
+                return stop_script(session, source, "begin");
             }
             Some("commit") => {
                 if let Some(message) =
@@ -1922,9 +1986,23 @@ pub(crate) fn dispatch_line(
             }
             Some(_) => {
                 report_unknown_meta_command(line, session.out);
-                return LineOutcome::Continue(RecoverableFailure::Occurred);
+                return match transaction_word(line) {
+                    Some(command) => stop_script(session, source, command),
+                    None => LineOutcome::Continue(RecoverableFailure::Occurred),
+                };
             }
             None => {}
+        }
+    }
+
+    // A `:begin` after a line that lacks its `;` would become part of that statement, and every
+    // statement after the parse error would commit on its own.
+    if is_script(session, source) && bare_command(line) == Some("begin") {
+        if let grax_cli::Finalization::Incomplete { source: pending } =
+            session.state.current_frame().finalize()
+        {
+            session.state.reset_current_frame();
+            return stop_at_misplaced_command(session, source, "begin", Some(&pending));
         }
     }
 
@@ -2105,11 +2183,25 @@ fn dispatch_pending_statements(
     let mut line_failure = RecoverableFailure::None;
     loop {
         // Ctrl-C stops a script, so the rest of a sourced line is not run either.
-        if source.path.is_some() && session.control.cancel_requested() {
+        if source.path.is_some()
+            && (session.control.cancel_requested() || session.state.stop_script)
+        {
             return LineOutcome::Continue(line_failure);
         }
         match session.state.current_frame_mut().next_statement() {
             grax_cli::NextStatement::Complete(executable) => {
+                // `CREATE ..; :begin;` on one line: the command is framed as a statement.
+                if let Some(command) = transaction_word(&executable) {
+                    if is_script(session, source) {
+                        session.state.reset_current_frame();
+                        return stop_at_misplaced_command(
+                            session,
+                            source,
+                            command,
+                            Some(&executable),
+                        );
+                    }
+                }
                 if let Err(message) = session.backend.admit_statement(&executable) {
                     source.announce_before_diagnostic(session.out);
                     session.out.write_line_err(&format!("error: {message}"));
@@ -2225,7 +2317,25 @@ fn dispatch_pending_statements(
                     }
                 }
             }
-            grax_cli::NextStatement::Pending => return LineOutcome::Continue(line_failure),
+            grax_cli::NextStatement::Pending => {
+                // `CREATE ..; :begin` on one line: the command is left waiting for a `;`.
+                if let grax_cli::Finalization::Incomplete { source: pending } =
+                    session.state.current_frame().finalize()
+                {
+                    if let Some(command) = transaction_word(&pending) {
+                        if is_script(session, source) {
+                            session.state.reset_current_frame();
+                            return stop_at_misplaced_command(
+                                session,
+                                source,
+                                command,
+                                Some(&pending),
+                            );
+                        }
+                    }
+                }
+                return LineOutcome::Continue(line_failure);
+            }
             grax_cli::NextStatement::Fault {
                 source: fault_source,
                 error,
@@ -2330,11 +2440,11 @@ fn drive_source_frame(session: &mut shell_state::ShellSession, my_frame: usize) 
         path: Some(&frame_path),
     };
 
-    let mut cancelled = false;
+    let mut stopped = false;
     loop {
         // Looked at before each line, so an enclosing file stops too once a nested one returns.
-        if session.control.cancel_requested() {
-            cancelled = true;
+        if session.control.cancel_requested() || session.state.stop_script {
+            stopped = true;
             break;
         }
         let Some(line) = session.state.source_frame_mut_at(my_frame).next_line() else {
@@ -2355,13 +2465,22 @@ fn drive_source_frame(session: &mut shell_state::ShellSession, my_frame: usize) 
     let accumulator = session.state.pop_frame();
     let popped_source = session.state.pop_source_frame();
     let mut file_failure = popped_source.failure();
-    if cancelled {
-        // Said once, by the outermost file.
+    if stopped {
+        session.state.script_left_unrun |= popped_source.has_lines_left()
+            || accumulator.finalize() != grax_cli::Finalization::Clean;
+        // Said once, by the outermost file. A refused command has said what was not run already.
         if my_frame == 0 {
-            session.out.write_line_err(&format!(
-                "cancelled: the rest of :source {:?} was not run",
-                popped_source.path()
-            ));
+            let unrun = std::mem::take(&mut session.state.script_left_unrun);
+            if !std::mem::take(&mut session.state.stop_script) {
+                session.out.write_line_err(&if unrun {
+                    format!(
+                        "cancelled: the rest of :source {:?} was not run",
+                        popped_source.path()
+                    )
+                } else {
+                    "cancelled".to_string()
+                });
+            }
         }
     } else if let grax_cli::Finalization::Incomplete {
         source: incomplete_source,

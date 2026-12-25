@@ -105,7 +105,8 @@ struct ControlState {
     latched_cancel: bool,
     /// Whether any [`ControlRegistry::cancel_running`] arrived while the current line was being
     /// dispatched, whether or not it found a statement to fire. A `:source`d script reads it to
-    /// stop. Reset when the next outermost line dispatch begins.
+    /// stop. Kept until [`ControlRegistry::clear_cancel_request`], so that a press during a change of
+    /// database, between two dispatches, still stops the script.
     cancel_requested: bool,
 }
 
@@ -224,9 +225,6 @@ impl ControlRegistry {
         let mut state = self.state.lock().unwrap();
         // `saturating_add`, not `+= 1`: an increment cannot panic under this guard (Story 1's
         // invariant), and the real bound is `MAX_SOURCE_DEPTH` anyway.
-        if state.line_dispatch_depth == 0 {
-            state.cancel_requested = false;
-        }
         state.line_dispatch_depth = state.line_dispatch_depth.saturating_add(1);
         drop(state);
         LineDispatchGuard {
@@ -234,7 +232,12 @@ impl ControlRegistry {
         }
     }
 
-    /// Whether a press arrived during the line now being dispatched.
+    /// Forget earlier presses: called for a line that did not come from a sourced file.
+    pub(crate) fn clear_cancel_request(&self) {
+        self.state.lock().unwrap().cancel_requested = false;
+    }
+
+    /// Whether a press arrived since the last [`Self::clear_cancel_request`].
     pub(crate) fn cancel_requested(&self) -> bool {
         self.state.lock().unwrap().cancel_requested
     }
@@ -528,9 +531,7 @@ impl ControlRegistry {
                 // A SIGINT here cannot cancel or detach; return false without firing any token.
                 return false;
             }
-            if state.line_dispatch_depth > 0 {
-                state.cancel_requested = true;
-            }
+            state.cancel_requested = true;
             let claimed = state.active.as_mut().and_then(|active| match active.phase {
                 Phase::Terminal | Phase::TerminalCancelled => None,
                 _ => {

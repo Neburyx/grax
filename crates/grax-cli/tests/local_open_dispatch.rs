@@ -6714,13 +6714,13 @@ fn command_statement_incomplete_value_is_reported_and_fails() {
     .unwrap();
     drop(db_owned);
 
-    let output = run_grax_null_stdin(&["open", path.to_str().unwrap(), "-c", "RETURN 1"]);
+    let output = run_grax_null_stdin(&["open", path.to_str().unwrap(), "-c", "RETURN 'abc"]);
 
     assert!(!output.status.success());
     assert_eq!(output.stdout, b"");
     assert_eq!(
         output.stderr,
-        b"error: statement incomplete at end of input: \"RETURN 1\"\n"
+        b"error: statement incomplete at end of input: \"RETURN 'abc\"\n"
     );
 
     path_authority.checked_cleanup().unwrap();

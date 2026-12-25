@@ -600,6 +600,20 @@ fn explain_or_profile_sugar_argument(command: &str) -> Option<&str> {
     None
 }
 
+/// Whether `text` is query text that only its `;` is missing from. Text that does not lex, such as
+/// an open string, is left to be reported as it stands.
+fn lacks_terminator(text: &str) -> bool {
+    !text.trim_start().starts_with(':')
+        && grax_query::lex(text).is_ok_and(|tokens| {
+            tokens
+                .iter()
+                .any(|token| token.kind != grax_query::TokenKind::Eof)
+                && tokens
+                    .iter()
+                    .all(|token| token.kind != grax_query::TokenKind::Semicolon)
+        })
+}
+
 // ================================================================================================
 // Public application-entry implementation (Phase 6 Slice 7, sub-slice 7a, Stories 1b/2b)
 // ================================================================================================
@@ -785,6 +799,15 @@ fn run_command(
             return ExitCode::FAILURE;
         }
     }
+
+    // The end of the argument ends the statement, so its `;` is optional.
+    let terminated;
+    let command = if probe_text.is_some_and(lacks_terminator) {
+        terminated = format!("{command};");
+        terminated.as_str()
+    } else {
+        command
+    };
 
     let control = statement_control::ControlRegistry::new();
     let mut state = shell_state::PersistentShellState::new();

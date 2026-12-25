@@ -9,8 +9,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use grax_core::{MemoryOwner, Reservation};
-
 use crate::error::TraverseError;
 use crate::exec::{ExecCtx, Operator};
 use crate::frame::{Frame, FrameSnapshot};
@@ -19,9 +17,7 @@ use crate::profile::ProfileSink;
 enum State {
     NotRun,
     /// The first pull's result, not yet handed to the plan: its row, or the end.
-    Held(Option<(FrameSnapshot, Reservation)>),
-    /// The held row is in the frame, charged until the next pull.
-    Replayed(Reservation),
+    Held(Option<FrameSnapshot>),
     Passing,
 }
 
@@ -37,11 +33,9 @@ impl<P: ProfileSink> Clause<'_, P> {
             return Ok(());
         }
         self.state = State::Passing;
+        // Moved, not copied: `op` keeps the row charged until it is pulled again.
         let held = if self.op.next(frame, ctx)? {
-            let reservation = ctx
-                .governor
-                .try_reserve(MemoryOwner::EagerFrontier, frame.measured_bytes()?)?;
-            Some((frame.snapshot(), reservation))
+            Some(frame.take_snapshot())
         } else {
             None
         };
@@ -55,7 +49,9 @@ impl<P: ProfileSink> Clause<'_, P> {
 pub struct WriteClause<'t, P>(Rc<RefCell<Clause<'t, P>>>);
 
 impl<'t, P> WriteClause<'t, P> {
-    /// `op` must run its whole write on its first pull.
+    /// `op` must run its whole write on its first pull, and keep the row it yields charged until
+    /// it is pulled again: the clause moves that row aside until the plan asks for it, and charges
+    /// nothing itself.
     pub fn new(op: Box<dyn Operator<P> + 't>) -> Self {
         Self(Rc::new(RefCell::new(Clause {
             op,
@@ -74,19 +70,11 @@ impl<P: ProfileSink> Operator<P> for WriteClause<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         let mut clause = self.0.borrow_mut();
         match std::mem::replace(&mut clause.state, State::Passing) {
-            State::Held(Some((snapshot, reservation))) => {
+            State::Held(Some(snapshot)) => {
                 frame.restore(snapshot);
-                clause.state = State::Replayed(reservation);
                 Ok(true)
             }
             State::Held(None) => Ok(false),
-            State::Replayed(_reservation) => {
-                let more = clause.op.next(frame, ctx)?;
-                if !more {
-                    frame.clear_slots();
-                }
-                Ok(more)
-            }
             State::NotRun | State::Passing => clause.op.next(frame, ctx),
         }
     }
@@ -176,17 +164,20 @@ mod tests {
         assert_eq!(gov.in_use(), 0);
     }
 
+    /// The row set aside for the plan is moved out of the frame, and only its buffer charges it.
     #[test]
-    fn the_row_kept_for_the_plan_is_charged() {
+    fn the_row_kept_for_the_plan_is_charged_once() {
         let gov = MemoryGovernor::new(1 << 20);
         let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
-        let write = WriteClause::new(Box::new(SingleRow::new(ID)));
-        let mut frame = Frame::new(4, 8);
+        let write = WriteClause::new(Box::new(Eager::new(ID, Box::new(OneList(true)))));
+        let mut frame = Frame::new(1, 0);
         write.0.borrow_mut().run(&mut frame, &ctx).expect("run");
-        assert_eq!(
-            gov.in_use_by(MemoryOwner::EagerFrontier),
-            frame.measured_bytes().expect("measure")
-        );
+        assert!(matches!(frame.get(0), EvalCell::Empty), "moved, not copied");
+        let kept = gov.in_use_by(MemoryOwner::EagerFrontier);
+        let mut plan = write.clone();
+        assert!(plan.next(&mut frame, &ctx).expect("row"));
+        assert_eq!(kept, frame.measured_bytes().expect("measure"));
+        drop(plan);
         drop(write);
         assert_eq!(gov.in_use(), 0);
     }
@@ -229,7 +220,7 @@ mod tests {
     fn the_replayed_row_stays_charged() {
         let gov = MemoryGovernor::new(1 << 20);
         let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
-        let mut write = WriteClause::new(Box::new(OneList(true)));
+        let mut write = WriteClause::new(Box::new(Eager::new(ID, Box::new(OneList(true)))));
         let mut frame = Frame::new(1, 0);
         write.0.borrow_mut().run(&mut frame, &ctx).expect("run");
         assert!(write.next(&mut frame, &ctx).expect("row"));
@@ -245,6 +236,37 @@ mod tests {
         for _ in 0..2 {
             assert!(!write.next(&mut frame, &ctx).expect("past the end"));
             assert!(matches!(frame.get(0), EvalCell::NodeRef(NodeId(7))));
+        }
+    }
+
+    /// Two write clauses over one large row hold two copies of it at most: the row the first one
+    /// keeps, moved into the frame for the second, and the second's buffered copy.
+    #[test]
+    fn two_clauses_hold_a_large_row_twice_at_most() {
+        let mut frame = Frame::new(1, 0);
+        frame.set_slot(
+            0,
+            EvalCell::List(vec![EvalCell::Value(Value::Int(1)); 1000]),
+        );
+        let row = frame.measured_bytes().expect("measure");
+        for cap in [2 * row, 2 * row - 1] {
+            let gov = MemoryGovernor::new(cap);
+            let ctx = ExecCtx::new(&NoProfile, &gov, Caps::default());
+            let source = Eager::new(ID, Box::new(OneList(true)));
+            let first = WriteClause::new(Box::new(source));
+            let second = WriteClause::new(Box::new(Eager::new(ID, Box::new(first.clone()))));
+            let mut root = AfterWrites::new(vec![first, second.clone()], Box::new(second));
+            let mut frame = Frame::new(1, 0);
+            let got = root.next(&mut frame, &ctx);
+            if cap < 2 * row {
+                assert!(matches!(got, Err(TraverseError::Resource(_))), "{got:?}");
+                continue;
+            }
+            assert!(got.expect("both copies fit"));
+            assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), row);
+            assert!(!root.next(&mut frame, &ctx).expect("end"));
+            assert_eq!(gov.in_use(), 0);
+            assert!(matches!(frame.get(0), EvalCell::Empty));
         }
     }
 }

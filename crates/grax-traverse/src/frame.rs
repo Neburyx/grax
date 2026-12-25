@@ -111,6 +111,18 @@ impl Frame {
         }
     }
 
+    /// [`snapshot`](Self::snapshot) without the copy: the frame is left empty until it is restored.
+    pub(crate) fn take_snapshot(&mut self) -> FrameSnapshot {
+        let empty = vec![EvalCell::Empty; self.slots.len()];
+        let trail = self.trail.clone();
+        self.trail.clear();
+        FrameSnapshot {
+            slots: std::mem::replace(&mut self.slots, empty),
+            trail,
+            scope_base: self.scope_base,
+        }
+    }
+
     /// Puts `snap` back, refilling the trail in place so its pre-sized capacity is kept.
     pub(crate) fn restore(&mut self, snap: FrameSnapshot) {
         self.slots = snap.slots;

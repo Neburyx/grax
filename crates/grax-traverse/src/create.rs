@@ -65,6 +65,8 @@ type Write = (Option<(NodeId, NodeId)>, PropMap);
 struct Buffered {
     snapshot: FrameSnapshot,
     bytes: usize,
+    /// What the properties in `writes` hold, charged until storage takes them.
+    property_bytes: usize,
     writes: Vec<Write>,
     node: Option<NodeId>,
 }
@@ -82,7 +84,8 @@ struct Buffered {
 ///
 /// When the shape is one of the two bulk-loading shapes and the context has neither a cancellation
 /// token nor a deadline, rows are taken [`CHUNK_ROWS`] at a time: the whole chunk is evaluated,
-/// held under `EagerFrontier`, staged in one `WriteTxn::ingest`, then yielded row by row. A yielded
+/// held under `EagerFrontier`, staged in one `WriteTxn::ingest` (each row's property values are
+/// released as storage takes them), then yielded row by row. A yielded
 /// row stays charged until the next pull (across a chunk boundary, until the next chunk has
 /// filled), and the pull that finds no more rows clears the frame's slots before releasing the
 /// last. Otherwise each row is staged as it is pulled.
@@ -193,15 +196,15 @@ impl<'t, P> Create<'t, P> {
             // No control is attached on this path, so only the hook runs; kept fallible regardless.
             ctx.checkpoint()?;
             let writes = self.evaluate(frame)?;
-            let bytes = writes
-                .iter()
-                .fold(frame.measured_bytes()?, |total, (_, props)| {
-                    total.saturating_add(prop_map_extra_bytes(props))
-                });
-            reservation.try_grow(bytes)?;
+            let bytes = frame.measured_bytes()?;
+            let property_bytes = writes.iter().fold(0usize, |total, (_, props)| {
+                total.saturating_add(prop_map_extra_bytes(props))
+            });
+            reservation.try_grow(bytes.saturating_add(property_bytes))?;
             self.chunk.push_back(Buffered {
                 snapshot: frame.snapshot(),
                 bytes,
+                property_bytes,
                 writes,
                 node: None,
             });
@@ -217,6 +220,7 @@ impl<'t, P> Create<'t, P> {
     fn write_chunk(&mut self) -> Result<(), TraverseError> {
         let (nodes, edges) = (&self.nodes, &self.edges);
         let chunk = &mut self.chunk;
+        let reservation = &mut self.reservation;
         // The closure's error type is `StorageError`, so an injected failure is carried out.
         let mut carried = None;
         self.write
@@ -236,6 +240,10 @@ impl<'t, P> Create<'t, P> {
                                 batch.create_edge(from, to, edges[i].rel_type, props)?;
                             }
                         }
+                    }
+                    // Storage has taken the row's properties and charges what it keeps of them.
+                    if let Some(reservation) = reservation.as_mut() {
+                        reservation.shrink(row.property_bytes);
                     }
                     if injected_failure() {
                         carried = Some(INJECTED);
@@ -928,6 +936,31 @@ mod tests {
         for _ in 0..2 {
             assert!(!op.next(&mut frame, &ctx).expect("past the end"));
             assert!(matches!(frame.get(0), EvalCell::Value(Value::Int(7))));
+        }
+        drop(op);
+        write.rollback();
+    }
+
+    #[test]
+    fn a_stored_value_is_not_charged_after_the_write_has_taken_it() {
+        let (_authority, owned) = fresh("create-consumed", WriteLimits::default());
+        let write = owned.handle().begin_write().expect("write");
+        let gov = MemoryGovernor::new(1 << 24);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let big = EvalCell::List(vec![int(1); 1000]);
+        let (probe, _) = Probe::new(vec![vec![big.clone()], vec![big]], Trip::Never);
+        let nodes = vec![node_spec(1, vec![(PropKeyId(0), slot_of(0))])];
+        let mut op = Create::new(OP, Box::new(probe), nodes, Vec::new(), &write);
+        let mut frame = Frame::new(2, 0);
+        for left in [2, 1] {
+            assert!(op.next(&mut frame, &ctx).expect("row"));
+            let row = frame.measured_bytes().expect("measure");
+            assert_eq!(
+                gov.in_use_by(MemoryOwner::EagerFrontier),
+                left * row,
+                "the frames only: storage has the values"
+            );
         }
         drop(op);
         write.rollback();

@@ -26,6 +26,8 @@ struct Entry {
     keys: Vec<ResultCell>,
     snapshot: FrameSnapshot,
     bytes: usize,
+    /// The part of `bytes` that `keys` holds, released as the row leaves.
+    key_bytes: usize,
 }
 
 /// Emits its input's rows ordered by the `SortColumn` keys.
@@ -37,10 +39,10 @@ struct Entry {
 /// past `MAX_RESULT_NESTING_DEPTH` fails the drain. Each emitted row is its input row's frame as
 /// buffered (slots, trail and scope base).
 ///
-/// Each row is charged to `MemoryOwner::Query` before it is buffered and released at the pull
-/// after the one that emits it; the pull that finds no more rows clears the frame's slots before
-/// releasing the last. The sort's scratch space is charged, as an upper bound, while the sort
-/// runs. The drain
+/// Each row is charged to `MemoryOwner::Query` before it is buffered. Its keys are released as it
+/// is emitted, the rest at the pull after; the pull that finds no more rows clears the frame's
+/// slots before releasing the last. The sort's scratch space is charged, as an upper bound, while
+/// the sort runs. The drain
 /// checks cancel and deadline before every input pull, the first included. Any error releases the
 /// input and the buffer, and every later `next` returns `Ok(false)`.
 pub struct Sort<'t, P> {
@@ -118,7 +120,11 @@ impl<P: ProfileSink> Sort<'_, P> {
             reservation.shrink(self.emitted);
         }
         frame.restore(entry.snapshot);
-        self.emitted = entry.bytes;
+        // The keys are dropped with the entry, so only the row stays charged.
+        if let Some(reservation) = self.reservation.as_mut() {
+            reservation.shrink(entry.key_bytes);
+        }
+        self.emitted = entry.bytes.saturating_sub(entry.key_bytes);
         ctx.profile().record_row(self.id);
         Ok(true)
     }
@@ -149,6 +155,7 @@ fn admit(
         keys,
         snapshot: frame.snapshot(),
         bytes,
+        key_bytes,
     });
     Ok(())
 }
@@ -546,7 +553,7 @@ mod tests {
     /// Three rows of two slots (a string and an entity key) with trails, sorted by both slots, and
     /// the bytes each is charged in arrival order: the entry, two slots and two keys, the key text
     /// twice (slot and key), the path's ids twice, and its `k + 1` trail edges.
-    fn charged_rows() -> (Vec<Vec<EvalCell>>, [usize; 3]) {
+    fn charged_rows() -> (Vec<Vec<EvalCell>>, [usize; 3], [usize; 3]) {
         let rows = vec![
             vec![s("ccc"), node(1)],
             vec![s("a"), node(2)],
@@ -561,9 +568,12 @@ mod tests {
                 + 2 * path
                 + (k + 1) * size_of::<TrailEdge>()
         };
+        // What of a row's charge is its two keys, which go as it leaves.
+        let keys = |text: &str, path: usize| 2 * size_of::<ResultCell>() + text.len() + path;
         (
             rows,
             [row(0, "ccc", 0), row(1, "a", 0), row(2, "bb", path_ids)],
+            [keys("ccc", 0), keys("a", 0), keys("bb", path_ids)],
         )
     }
 
@@ -572,11 +582,12 @@ mod tests {
         let gov = MemoryGovernor::new(1 << 20);
         let profile = CollectProfile::new(2);
         let ctx = ExecCtx::new(&profile, &gov, Caps::default());
-        let (rows, [r0, r1, r2]) = charged_rows();
+        let (rows, [r0, r1, r2], [k0, k1, k2]) = charged_rows();
         let (mut op, _, _) = sort_of(rows, true, vec![by(0, false), by(1, false)]);
         let mut frame = Frame::new(2, 8);
-        // Emitted "a" (r1), "bb" (r2), "ccc" (r0); each row's bytes are released at the next pull.
-        for left in [r0 + r1 + r2, r2 + r0, r0] {
+        // Emitted "a" (r1), "bb" (r2), "ccc" (r0); a row's keys are released as it leaves, the rest
+        // of it at the next pull.
+        for left in [r0 + r1 + r2 - k1, r2 + r0 - k2, r0 - k0] {
             assert!(op.next(&mut frame, &ctx).expect("row"));
             assert_eq!(gov.in_use_by(MemoryOwner::Query), left);
         }
@@ -591,14 +602,14 @@ mod tests {
         // At the peak the buffer and the scratch bound (`n.max(48)` entries) are held together: a
         // cap of exactly that admits the sort, one byte less refuses the scratch after every row
         // fitted. Three rows pin the 48 floor; 97 one-slot integer rows (no trail) pin the `n` term.
-        let (three, [r0, r1, r2]) = charged_rows();
+        let (three, [r0, r1, r2], [_, k1, _]) = charged_rows();
         let int_row = size_of::<Entry>() + size_of::<EvalCell>() + size_of::<ResultCell>();
         let ints: Vec<_> = (0..97).map(|x| vec![int(x)]).collect();
         let cases = [
-            (three, true, r0 + r1 + r2, 48),
-            (ints, false, 97 * int_row, 97),
+            (three, true, r0 + r1 + r2, k1, 48),
+            (ints, false, 97 * int_row, size_of::<ResultCell>(), 97),
         ];
-        for (rows, trails, held, entries) in cases {
+        for (rows, trails, held, first_keys, entries) in cases {
             let scratch = entries * size_of::<Entry>();
             let peak = held + scratch;
             let (n, width) = (rows.len(), rows[0].len());
@@ -612,7 +623,7 @@ mod tests {
                 match op.next(&mut frame, &ctx) {
                     Ok(true) if cap == peak => {
                         let held_after = gov.in_use_by(MemoryOwner::Query);
-                        assert_eq!(held_after, held, "scratch released");
+                        assert_eq!(held_after, held - first_keys, "scratch released");
                     }
                     Err(TraverseError::Resource(limit)) if cap < peak => {
                         assert_eq!(limit.owner, MemoryOwner::Query);
@@ -680,7 +691,8 @@ mod tests {
                 } else {
                     held -= row(TEXTS[order[out.len() - 1]]);
                 }
-                assert_eq!(gov.in_use(), held, "released at the next pull");
+                let keys = row(TEXTS[order[out.len()]]) - bare(TEXTS[order[out.len()]]);
+                assert_eq!(gov.in_use(), held - keys, "released at the next pull");
                 out.push(format!("{:?}", frame.get(0)));
             }
             assert_eq!(out, picked(&TEXTS.map(s), &order));
@@ -910,5 +922,21 @@ mod tests {
             assert!(!op.next(&mut frame, &ctx).expect("past the end"));
             assert!(matches!(frame.get(0), EvalCell::NodeRef(NodeId(7))));
         }
+    }
+
+    #[test]
+    fn the_keys_of_an_emitted_row_are_not_charged() {
+        let gov = MemoryGovernor::new(1 << 24);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let big = "k".repeat(100_000);
+        let (mut op, _, _) = sort_of(vec![vec![s(&big)]], false, vec![by(0, false)]);
+        let mut frame = Frame::new(1, 0);
+        assert!(op.next(&mut frame, &ctx).expect("row"));
+        assert_eq!(
+            gov.in_use_by(MemoryOwner::Query),
+            frame.measured_bytes().expect("measure") + size_of::<Entry>(),
+            "the converted key was dropped as the row left"
+        );
     }
 }

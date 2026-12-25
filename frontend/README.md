@@ -6,12 +6,28 @@ A pnpm workspace with one application and three packages:
   when asked, and says how each ended; it shows rows, as they come, in a table
   or as JSON, and plans as JSON. A `PROFILE` is asked about before it is sent. A result can be folded or closed, and its statement put
   back in the editor. It keeps 10 results, and no more than 150 MiB of streamed
-  rows.
+  rows. Up to 5 results can be pinned, listed first and kept besides those 10, within the same
+  150 MiB; a pin is refused where it would leave no room for the next run.
+  An ended result that has a table can be downloaded as CSV or JSON, with the rows the page kept.
+  In CSV a text or column name that a spreadsheet could take for a formula gets a `'` in front.
   It has a read-only switch, a time limit for one run, a request to reload where the server speaks
   another wire version, a view of a long value in parts, a light and a dark theme, and statements to
   start from.
   The editor colours a statement, marks control characters, leaves the text as typed and has undo.
-- `packages/language` (`@grax/language`): the editor's look and its colouring.
+  While a statement is typed it offers the database's labels, relationship types and property keys;
+  `Enter` takes one and `Escape` closes the list. A name that a statement cannot write as it stands,
+  a keyword included, is not offered. Highlighting and completion are off above 100,000 characters.
+  `Parameters` gives a statement typed values, which are held in the page only and never stored.
+  Three drawers open beside the page. **Schema** lists those names, writes a chosen one at the
+  cursor and reads them again on `Refresh`. **History** lists the statements sent since the page was
+  loaded, at most 200 of them and 1 MiB of text, and is not stored. **Saved** lists the statements
+  kept with `Save`, at most 200 and 1 MiB. Choosing a statement puts it in the editor and does not
+  run it. **Clear local data**, in Saved, asks first, then deletes the saved statements, the history
+  and whatever else is stored for this address and port; the database is not touched.
+  What is stored in the browser: saved statements, with their names and without parameter values, in
+  `localStorage`, for this address and port; the theme and the Read-only choice in `sessionStorage`,
+  for this tab. Saved text can be read by anyone who can open that browser profile.
+- `packages/language` (`@grax/language`): the editor's look, its colouring and its completion.
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
@@ -66,14 +82,15 @@ argument is the database folder, whatever it is):
 cargo run -p grax-server --example serve -- <folder> 127.0.0.1:8080
 ```
 
-Each serves on `http://127.0.0.1:5173` and forwards `GET /health`, `POST /query` and
-`POST /query/cancel` to a
+Each serves on `http://127.0.0.1:5173` and forwards `GET /health`, `GET /schema`, `POST /query`
+and `POST /query/cancel` to a
 database server on `127.0.0.1:8080`, for requests of its own page only. That check is development and
 test tooling: a local program can forge the headers it reads, and it does not protect the database
 server's own port.
 
-The example database server accepts a `text/plain` POST from any web page, without a preflight, on
-both routes. Until it checks this itself, do not run it with data you value while untrusted pages are open.
+The example database server refuses a POST that is not `application/json`, but it has no
+authentication. Until the server checks where a request comes from, do not run it with data you value
+while you also browse pages you do not trust.
 
 ## Gate
 
@@ -122,9 +139,10 @@ notices of what it ships in `THIRD-PARTY-NOTICES.txt`; `size` and `licences` rea
 also refuses inline code, `eval`, telemetry calls and external references in what it emits; the one
 exception to inline code is `react-dom`'s probe `setAttribute('oninput', 'return;')`. `size`
 loads the built page from a server on 127.0.0.1 that sends the database server's page headers, allows
-requests for built files only (the page must set `data-ready` on its root element when its first
-work is done), fails on any policy violation (in workers too), and limits what was loaded to 1,048,576
-bytes gzipped. Built and test output goes to `target/frontend/` in the repository root. The gate compares
+requests for built files and one `GET /schema` for each load of the page, which that server answers
+itself and which is not counted in the size (the page must set `data-ready` on its root element when
+its first work is done), fails on any policy violation (in workers too), and limits what was loaded to
+1,048,576 bytes gzipped. Built and test output goes to `target/frontend/` in the repository root. The gate compares
 the repository and the linked build folder before and after a run: a file that is new or changed there,
 outside `target/frontend/` and installed packages, fails it. It does not look elsewhere on the machine,
 such as the system's temporary folder, where the browser tests make their database.

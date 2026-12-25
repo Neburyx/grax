@@ -144,8 +144,8 @@ how many there were (`event=writes`; the list is not claimed to be complete); wh
 database; `event=failed` where the shutdown or a panic is what failed the run, or the signal thread
 panicked, a failure of the start or of serving having been said before it; and last `event=exit`,
 with the exit class, `result` for the shutdown itself and `release` for the database. A run that
-started no service gets no `event=exit`. These lines can be lost when a log did not close in time or how it closed is not
-known. A standard error that is blocked otherwise holds the exit until the limit described below
+started no service gets no `event=exit`. These lines can be lost when a log did not close in time
+or how it closed is not known. A standard error that is blocked otherwise holds the exit until the limit described below
 ends the process. If the thread that reads the signals panics, the server shuts down as for a stop
 and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure, such as a
 listener that panicked, the class is already decided and no `detail=signals` line is added. That

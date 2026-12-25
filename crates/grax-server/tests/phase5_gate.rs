@@ -284,6 +284,7 @@ mod phase5_gate {
     async fn post_query_response(app: axum::Router, req: &WireRequest) -> axum::response::Response {
         let body = to_json(req).expect("encode request");
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(header::CONTENT_TYPE, "application/json")
@@ -296,6 +297,7 @@ mod phase5_gate {
     /// body tests.
     async fn post_raw(app: axum::Router, raw_body: String) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(header::CONTENT_TYPE, "application/json")
@@ -313,6 +315,7 @@ mod phase5_gate {
     /// return the response's status and raw body bytes (Phase 5 Slice 14e).
     async fn get_health(app: axum::Router) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri("/health")
             .body(Body::empty())
@@ -446,6 +449,7 @@ mod phase5_gate {
         raw_body: String,
     ) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method(method)
             .uri("/indexes")
             .header(header::CONTENT_TYPE, "application/json")
@@ -476,6 +480,7 @@ mod phase5_gate {
     /// `GET /index-jobs/{raw_id}` (a raw segment, so a malformed id can be exercised too).
     async fn get_index_job_raw(app: axum::Router, raw_id: &str) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri(format!("/index-jobs/{raw_id}"))
             .body(Body::empty())
@@ -507,6 +512,7 @@ mod phase5_gate {
     /// `GET` a URI-less admin route (`/indexes` or `/schema`) and return status + raw body.
     async fn get_admin(app: axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri(uri)
             .body(Body::empty())
@@ -8193,6 +8199,7 @@ mod phase5_gate {
             polls_after_envelope: polls_after_envelope.clone(),
         };
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .version(axum::http::Version::HTTP_2)
             .uri("/grax.v1.Grax/Run")
@@ -10774,6 +10781,7 @@ mod phase5_gate {
             body: Body,
         ) -> (StatusCode, String) {
             let request = HttpRequest::builder()
+                .header("host", "localhost")
                 .method(method)
                 .uri(uri)
                 .header(header::CONTENT_TYPE, "application/json")

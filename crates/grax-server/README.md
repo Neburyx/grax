@@ -47,9 +47,9 @@ blocked in an uninterruptible disk call ends only when that call returns, even w
 `storage.backup_root`, the directory that backups go under, is also set in the configuration file only,
 with no default. It must be an existing directory that is not a symlink, outside the database
 directory; a relative path is resolved like `database.path`. Otherwise the server refuses to start,
-naming the key and not the path. The server takes no backups yet. A program that starts its own
-service reads the setting from `ValidatedBootstrapPlan::backup_root` and gives it to a hosted service
-with `ExecutionService::adopt_backup_root`.
+naming the key and not the path. Code that starts its own service reads the setting from
+`ValidatedBootstrapPlan::backup_root` and gives it to a hosted service with
+`ExecutionService::adopt_backup_root`. Backups are taken under it as described in "Hosted shutdown".
 
 ```toml
 config_version = 1
@@ -102,9 +102,11 @@ the run, or the signal thread panicked, a failure of the
 start or of serving having been said before it; and last `event=exit`, with the exit class, `result`
 for the shutdown itself and `release` for the database. A run that started no service gets no
 `event=exit`. These lines can be lost when a log did not close in time or how it closed is not
-known. A standard error that is blocked otherwise holds the exit. If the thread that reads the
-signals panics, the server shuts down as for a stop and exits with `6`, writing `event=failed ...
-detail=signals`. That stop waits for the panic's own line, so a blocked standard error delays it
+known. A standard error that is blocked otherwise holds the exit until the limit described below
+ends the process. If the thread that reads the signals panics, the server shuts down as for a stop
+and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure, such as a
+listener that panicked, the class is already decided and no `detail=signals` line is added. That
+stop waits for the panic's own line, so a blocked standard error delays it
 too. A database that cannot be opened or created exits with `3`, or with `4` when the refusal is a
 resource limit or the memory settings. The line of a refusal names what was detected where that is
 known: the engine, the layout finding, and in `detected_schema` the schema number the store holds. A
@@ -158,6 +160,16 @@ gave up on a stuck disk operation returns with the database still held: dropping
 returned, or an ordinary process exit, can then wait without limit, which the binary avoids as
 described above. While a call into the storage engine has not returned at all, neither the exit
 number nor a limit on how long the exit takes is guaranteed.
+
+The server does not wait for ever to end. Once the database close has returned or will not
+run, or where no database was opened, and no accepted write or late close is left, it has
+`shutdown.runtime_teardown_ms` and 5 seconds more to finish. If something still blocks, such as a
+standard error that nothing reads, the process is ended at once: nothing more is written, and the
+exit number is that of the failure already decided, or `7`. Such an end cannot be told from an
+ordinary `7`. Before that point nothing is ended by force. An output that blocks while a line of the
+start, a failure said ahead of the shutdown or a notice of a wait is written still holds the server,
+and so does a close that never returns. A second signal does nothing then, and only `kill -9` ends
+it, which loses no acknowledged commit.
 
 ## Constructing a service
 
@@ -459,9 +471,26 @@ lane new reads are refused and writes wait, and readiness still answers ready. A
 and waits for it, without limit, before anything is closed; a step of the run already in the engine
 finishes first. A service started with `ExecutionService::start` refuses it.
 
-If a shutdown found a compaction running, `ShutdownReport::operation_at_shutdown` gives how long it
-waited from the cancellation and how the run ended, or that it had not ended. The wait includes
-storage's reading of figures; the time of the step that could not be interrupted is not measured.
+`service.backup("label").await` backs the database up into a new directory of that name under the
+backup root, while the service goes on serving it. The label is 1 to 64 of the ASCII letters and
+digits, `.`, `_` and `-`, with no leading dot and no `..`. Anything already there, a link included,
+is refused and left as it was, and so is a request with no backup root. One operation runs at a
+time, so a backup and a compaction refuse each other. The backup refuses no write; writes wait while
+it holds the write lane, and one that waits long can reach its deadline or find the queue full. On
+the database's own device that is for the engine's checkpoint; on another, or where the filesystem
+cannot link, for as long as every file takes to copy. Index building pauses for the whole backup. By
+default storage limits a backup to one hour, checked between its steps, so a step under way can take
+it past that. A shutdown cancels a backup and waits for it, without limit: the engine's checkpoint
+is not interrupted, and a backup that is already being published completes. A cancelled backup
+leaves no destination. A failed one can keep a directory beside it or at the destination; the
+error's source says what is known, and what is kept is removed by hand. A panic inside storage can
+leave a `.grax-copy-dir-*` directory beside the destination or, after the rename, a complete
+destination, and neither the caller nor the log is told of it.
+
+If a shutdown found a compaction or a backup running, `ShutdownReport::operation_at_shutdown` gives
+how long it waited from the cancellation and how the operation ended, or that it had not ended. The
+wait includes a compaction's reading of figures; the time of the step that could not be interrupted
+is not measured.
 
 `clean()` is true only if the report is `Stopped` and every listener given to the call stopped.
 What a run that could not finish leaves:

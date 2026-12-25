@@ -87,7 +87,7 @@ impl Drop for SignalThread {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::ffi::OsString;
     use std::io::{self, Write};
     use std::path::PathBuf;
@@ -104,7 +104,7 @@ mod tests {
 
     /// How long the thread stays after its iterator closed, so that a run that returns without
     /// joining it is caught.
-    static LINGER_MS: AtomicU64 = AtomicU64::new(0);
+    pub(in super::super) static LINGER_MS: AtomicU64 = AtomicU64::new(0);
 
     /// Make the thread panic at its next signal, before or after it asks for the stop.
     static ARMED_BEFORE: AtomicBool = AtomicBool::new(false);

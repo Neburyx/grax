@@ -108,6 +108,10 @@ fn a_hung_poll_does_not_leave_the_last_answer_standing() {
     assert_eq!(last.memory_pressure, Some(PressureState::Normal));
     assert_eq!(ready.published_pressure(), Some(PressureState::Normal));
     assert_eq!(stale.published_pressure(), None);
+    let (health, pressure) = crate::admin::health_storage_to_wire(&stale);
+    assert!(health.observed_age_ms.expect("a poll has ended") >= 5_000);
+    assert_eq!(health.state, grax_wire::WireStorageHealthState::Unknown);
+    assert_eq!(pressure, grax_wire::WireMemoryPressure::Unknown);
     assert!(stale.generation > ready.generation);
     assert_eq!(
         polls.load(Ordering::SeqCst),

@@ -298,8 +298,9 @@ read, or a clear reading is too old to stand.
 
 A `null`, wrong-type or unknown member, or an unknown value, refuses the whole document, and so does a
 broken pairing. In protobuf an unspecified or unknown enum number refuses it, and so does an absent
-`storage_health`. Answers from one reading are equal in every member of the two but `observed_age_ms`,
-which is computed for each answer.
+`storage_health`. While a reading is current and no further failure is recorded, answers from it are equal
+in every member of the two but `observed_age_ms`, which is computed for each answer. `observed_state` and
+`background_errors` never change for one reading.
 
 ### Capability advertisement
 

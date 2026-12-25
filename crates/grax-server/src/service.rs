@@ -1598,7 +1598,8 @@ impl ExecutionService {
     }
 
     /// Whether this service should be given work, as of now. It reads what the service's own polls
-    /// of the store have seen and calls no engine, so it never blocks on one.
+    /// of the store have seen and calls no engine, so it never blocks on one. It also asks the
+    /// database itself whether reads are refused for maintenance, which calls no engine either.
     pub fn readiness(&self) -> ReadinessSnapshot {
         self.poller.snapshot()
     }
@@ -1668,8 +1669,9 @@ impl ExecutionService {
     ///
     /// The run is [`grax::Database::maintain_with_cancel`] with the default limits: new reads are
     /// refused and writes wait while it holds the write lane, and
-    /// [`ExecutionService::readiness`] still answers ready during that time. While the run waits
-    /// for the reads already open, up to 30 s, it already holds the write lane and refuses new ones.
+    /// [`ExecutionService::readiness`] answers not ready, for `maintenance`, while reads are
+    /// refused. While the run waits for the reads already open, up to 30 s, it already holds the
+    /// write lane and refuses new ones.
     ///
     /// `Ok` does not mean the compaction completed: a run cancelled after it began, by a shutdown
     /// too, gives a report whose end is [`grax::MaintenanceEnd::Stopped`].

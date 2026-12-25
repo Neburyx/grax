@@ -97,6 +97,10 @@ struct State {
     live: Option<Live>,
     /// When the poll now under way began.
     polling_since: Option<Instant>,
+    /// Whether reads were refused for maintenance when last asked. It stays once the database is
+    /// released. A hosted shutdown seals the storage, which keeps refused reads refused, so that
+    /// the reason of a run it cut short is kept; a service not started hosted seals nothing.
+    maintenance: bool,
     snapshot: Option<ReadinessSnapshot>,
 }
 
@@ -113,6 +117,8 @@ struct Shared {
     origin: Instant,
     stopped: AtomicBool,
     state: Mutex<State>,
+    /// The database of the service, once watched. Its cell may be locked under `state`.
+    database: OnceLock<DatabaseCell>,
     /// Held from an evaluation until its line is written, so that lines keep the order of what
     /// they say. Taken before `state`, and by no poll or snapshot.
     logged: Mutex<Logged>,
@@ -147,6 +153,7 @@ impl Shared {
             storage: with_recorded(polled.reading, live.and_then(|live| live.recorded.as_ref())),
             write_check: polled.write_check,
             read_check: polled.read_check,
+            maintenance: state.maintenance,
             scheduler: live.map_or(SchedulerState::Running, |live| live.scheduler),
             scheduler_ticks: live.map_or_else(Default::default, |live| live.scheduler_ticks),
             memory_pressure: polled.memory_pressure,
@@ -156,6 +163,11 @@ impl Shared {
     /// The answer now, from what has been stored and the present lifecycle.
     fn evaluate(&self) -> ReadinessSnapshot {
         let mut state = self.state();
+        // Asked here and not by a poll, which may be stuck behind the run. It calls no engine.
+        let held = self.database.get();
+        if let Some(held) = held.and_then(|db| db.peek(Database::reads_held_by_maintenance)) {
+            state.maintenance = held;
+        }
         let now = self.origin.elapsed();
         let (polled, taken_at) = state.polled.unwrap_or((Polled::NOTHING, now));
         let observation = self.observation(&state, &polled);
@@ -352,6 +364,7 @@ impl Poller {
                 origin: Instant::now(),
                 stopped: AtomicBool::new(false),
                 state: Mutex::default(),
+                database: OnceLock::new(),
                 logged: Mutex::default(),
             }),
             join_limit,
@@ -370,6 +383,7 @@ impl Poller {
         guard: ActiveServiceGuardCell,
     ) -> std::io::Result<()> {
         let live = database.clone();
+        let _ = self.shared.database.set(database.clone());
         self.start(store_probe(database, guard), move || {
             live.peek(|db| Live {
                 recorded: db.write_refusal(),

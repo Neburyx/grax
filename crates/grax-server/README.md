@@ -355,8 +355,9 @@ involved.
 
 `ExecutionService::readiness()` says whether the service should be given work: `ready`, `degraded`
 (ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds. It is
-not on the wire yet. Each change is logged as `readiness changed`; in a shutdown the last such line
-is the one that says the service is draining.
+not on the wire yet. The service looks about once a second and logs a change it finds as `readiness
+changed`, so one that comes and goes between two looks, as a short compaction can, is not logged; in
+a shutdown the last such line is the one that says the service is draining.
 
 The service polls its store about once a second. One thread of its own makes the engine calls and
 a second publishes the answer, which itself calls no engine:
@@ -447,11 +448,15 @@ without limit. `adopt_host_log` hands the service the host's own log to close be
 A hosted shutdown also seals the database for good, on every clone, a retained one included: a new
 compaction or backup is refused as cancelled and no index-building tick starts until a new open.
 
-`service.compact().await` compacts the database while the service goes on serving it. It runs one
-at a time, on a thread of its own, and goes on if the caller stops waiting. While it holds the write
-lane new reads are refused and writes wait, and readiness still answers ready. A shutdown cancels it
-and waits for it, without limit, before anything is closed; a step of the run already in the engine
-finishes first. A service started with `ExecutionService::start` refuses it.
+`service.compact().await` compacts the database while the service goes on serving it. It runs one at
+a time, on a thread of its own, and goes on if the caller stops waiting. While it holds the write
+lane new reads are refused and writes wait. A shutdown cancels it and waits for it, without limit,
+before anything is closed; a step of the run already in the engine finishes first. A service started
+with `ExecutionService::start` refuses it.
+
+While new reads are refused for a compaction, readiness answers `not ready` with `maintenance`. The
+wait for the write lane does not count, and a backup adds no reason. A hosted service's shutdown
+that finds reads refused keeps the reason.
 
 `service.backup("label").await` backs the database up into a new directory of that name under the
 backup root, while the service goes on serving it. The label is 1 to 64 of the ASCII letters and

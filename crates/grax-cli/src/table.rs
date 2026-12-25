@@ -34,13 +34,28 @@ pub fn render_table_from_storage_timed(
     timing: TimingSelection,
     tap: &crate::ObservationTap,
 ) -> Result<String, RenderError> {
-    let presentation = crate::presentation::materialize_table(result, elapsed, storage)
-        .map_err(flatten_machine_error)?;
-    tap.observe_table(&presentation);
-    Ok(crate::presentation::render_table_timed(
-        &presentation,
-        timing,
-    ))
+    shell::render_table_from_storage_timed(result, elapsed, storage, timing, tap)
+        .map(|text| text.to_string())
+}
+
+/// The shell's own form of [`render_table_from_storage_timed`]: the same table, not yet formatted,
+/// so that it can be written row by row.
+pub(crate) mod shell {
+    use super::*;
+    use crate::presentation::ResultText;
+
+    pub(crate) fn render_table_from_storage_timed(
+        result: &CollectedResultSet,
+        elapsed: Duration,
+        storage: &dyn RenderSource,
+        timing: TimingSelection,
+        tap: &crate::ObservationTap,
+    ) -> Result<ResultText, RenderError> {
+        let presentation = crate::presentation::materialize_table(result, elapsed, storage)
+            .map_err(flatten_machine_error)?;
+        tap.observe_table(&presentation);
+        Ok(ResultText::table(presentation, timing))
+    }
 }
 
 /// Default-on compatibility wrapper over [`render_table_from_storage_timed`].

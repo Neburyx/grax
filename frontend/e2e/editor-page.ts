@@ -16,6 +16,8 @@ export const test = base.extend<{ app: Server }>({
       const { load, settled } = await watch(page.context(), server.origin);
       const answer = await open(page, server.origin, load.errors);
       expect(answer?.headers()['content-security-policy']).toBe(POLICY);
+      // The read of the schema too: a case that loads the page again would break one off.
+      await settled();
       await use(server);
       // Nothing was asked for beyond the page's own files, at the load or in use.
       expect(loadProblems(server, await settled())).toEqual([]);

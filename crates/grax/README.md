@@ -1,8 +1,8 @@
 # grax
 
-`grax` is the core database library: a from-scratch, single-node, in-process Labeled Property Graph
-database. It provides `Database`/`Session`/`ReadTxn`/`WriteTxn`/`ResultSet` over one storage
-backend and exactly one shared index scheduler.
+`grax` is the library that the Grax server and the REPL are built on: a from-scratch, single-node
+Labeled Property Graph database. It is not offered as an embeddable database. It provides `Database`/`Session`/`ReadTxn`/`WriteTxn`/`ResultSet` over one
+storage backend and exactly one shared index scheduler.
 
 See [`grax-server`](../grax-server/README.md) for the HTTP/gRPC server built on top of this
 facade, and [the wire format specification](../../spec/wire-format.md) for the normative
@@ -30,11 +30,18 @@ From a `Database`, three handles are available: `session()` (stateless, auto-com
 `&self`), `begin_read()` (an owned, `Send + 'static` `ReadTxn` — one held snapshot), and
 `begin_write()` (a `WriteTxn<'_>` borrowing the `Database` — explicit, multi-statement).
 
+`create_with_limits` and `open_with_limits` set the caps on one write (`WriteLimits`);
+`create_with_scheduler_config` and `open_with_scheduler_config` set the index scheduler's options.
+
 ## Sessions and auto-commit
 
 `Session` is a cheap, stateless handle — create as many as needed. `Session::run` executes one
 statement: a read opens a **fresh** snapshot per call, and a write auto-commits — there is no
 session-pinned transaction (v1; a deferred enhancement).
+
+`Session::run_controlled` and `WriteTxn::run_controlled` also take a cancellation token and a
+deadline. `run` and `run_controlled` return rows only. `run_statement_controlled`, on both, takes the
+same arguments and is how to run `EXPLAIN` and `PROFILE` in process.
 
 ## Explicit read transactions
 
@@ -70,7 +77,7 @@ a commit opens a fresh snapshot and does observe it.
 
 ## In-process versus remote
 
-In-process callers get real, explicit, multi-statement transactions (`ReadTxn`/`WriteTxn` above).
+Callers of the library get real, explicit, multi-statement transactions (`ReadTxn`/`WriteTxn` above).
 HTTP and gRPC requests are each **independently auto-committed** — a network request has no
 continuation of a prior request's transaction, and the server exposes no remote transaction
 handle. This is consistent with the server's own commit-truth guarantee: the terminal
@@ -113,6 +120,6 @@ rs.close(); // or let it drop
 a second one. The returned handle is fully owned and `Send + 'static`, so it can move across
 threads and outlive the scope that created it.
 
-**No server shutdown or external caller forcibly invalidates an in-process snapshot owned by the
-host** — an idle `ResultSet` remains valid, holding its point-in-time view, until the host itself
+**No server shutdown or external caller forcibly invalidates a snapshot owned by the calling
+program** — an idle `ResultSet` remains valid, holding its point-in-time view, until the program itself
 calls `close()` or drops it.

@@ -169,7 +169,7 @@ export const REQUIRED_CASES: Record<string, number> = {
   'apps/browser/test/drawn.test.ts': 19,
   'apps/browser/test/history.test.ts': 24,
   'apps/browser/test/json.test.ts': 24,
-  'apps/browser/test/params.test.ts': 128,
+  'apps/browser/test/params.test.ts': 129,
   'apps/browser/test/saved.test.ts': 67,
   'apps/browser/test/schema.test.ts': 26,
   'apps/browser/test/statement.test.ts': 30,

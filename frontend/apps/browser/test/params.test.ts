@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PARAM_TYPES, type ParamRow, type ParamType, readParams } from '../src/format/params.ts';
 import * as store from '../src/state/params.ts';
-import { Value } from '../src/views/params.tsx';
+import { Params, Value } from '../src/views/params.tsx';
 
 const row = (type: ParamType, value: string, name = 'a'): ParamRow => ({ name, type, value });
 const int = (value: bigint): Cell => ({ type: 'int', value });
@@ -360,6 +360,18 @@ describe('the rows that are held', () => {
     store.change(first, { name: 'z' });
     store.remove(last);
     expect(store.getFault()).toEqual({ id: middle, field: 'value' });
+  });
+});
+
+describe('the button of the parameters', () => {
+  it('is named by what it shows, with how many there are, once', () => {
+    const drawn = () => renderToStaticMarkup(createElement(Params));
+    for (const { id } of store.get()) store.remove(id);
+    expect(drawn()).toContain('>Parameters</button>');
+    store.add();
+    store.add();
+    expect(drawn()).toContain('>Parameters 2</button>');
+    expect(drawn()).not.toMatch(/aria-label|aria-describedby|2 parameters/);
   });
 });
 

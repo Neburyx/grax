@@ -12,7 +12,7 @@ interface Names {
 const AGAIN = 'Reload this page to read the schema again.';
 const opener = (page: Page) => page.getByRole('button', { name: 'Schema', exact: true });
 const drawer = (page: Page) => page.getByRole('complementary', { name: 'Schema' });
-const refresh = (page: Page) => drawer(page).getByRole('button', { name: 'Refresh' });
+const refresh = (page: Page) => drawer(page).getByRole('button', { name: 'Refresh', exact: true });
 const list = (page: Page, name: string) => drawer(page).getByRole('list', { name, exact: true });
 const named = (page: Page, kind: string) => list(page, kind).getByRole('button');
 

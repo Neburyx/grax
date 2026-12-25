@@ -46,8 +46,23 @@ pub const CLOCK_FIGURES: [&str; 4] = [
     "close_nanos",
     "end_sampling_nanos",
 ];
+/// Said by both statements of a run without disk waits, and by neither of a run with them.
+pub const UNWAITED: &str = "the sync filter answers the engine's sync calls without running them";
 /// What each lookup that was taken must have in a measuring run.
 pub const LOOKUP_FIGURE: &str = "p99_nanos";
+/// And what one taken right after a write must have too, and no other: from the return of the last
+/// commit to just before the sample's first lookup.
+pub const GAP_FIGURE: &str = "gap_nanos";
+/// The engine's background work and backpressure as an `apply` phase's last commit returns, which
+/// each such phase of a measuring run must have.
+pub const BACKLOG_FIGURES: [&str; 6] = [
+    "backlog_running_flushes",
+    "backlog_running_compactions",
+    "backlog_pending_compaction_bytes",
+    "backlog_level0_files",
+    "backlog_write_stopped",
+    "backlog_delayed_write_rate",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -289,6 +304,9 @@ pub struct Record {
     pub byte_notes: Option<String>,
     /// What the claim that nothing was left running at the end rests on, when measuring.
     pub quiescence: Option<String>,
+    /// What makes a commit durable, and so when what the run wrote was, when measuring.
+    #[serde(default)]
+    pub persist: Option<String>,
     /// The hash of the kept copy of the engine's log, of an engine that has one.
     pub engine_log_sha256: Option<String>,
     /// Read from the engine's own files of a run whose log is kept.
@@ -362,6 +380,15 @@ fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), String> {
                 && is("quiescence_running_compactions", 0)
                 && is("quiescence_samples", quiesce::RULE.samples())),
         "the readings of a quiet engine are not the rule's",
+    )])
+}
+
+fn require_backlog(figures: &Figures, engine: &str) -> Result<(), String> {
+    require_figures(figures, &BACKLOG_FIGURES)?;
+    let measured = |name| matches!(figures.get(name), Some(Figure::Measured { .. }));
+    rules(&[(
+        engine != "rocksdb" || BACKLOG_FIGURES.into_iter().all(measured),
+        "a figure of the engine's backlog is left out",
     )])
 }
 
@@ -503,6 +530,14 @@ impl Record {
                     "a device figure of a run without disk waits, which is its runner's to read",
                 ),
                 (self.quiescence.is_some(), "no statement of quiescence"),
+                (self.persist.is_some(), "no statement of persistence"),
+                (
+                    [&self.quiescence, &self.persist]
+                        .into_iter()
+                        .flatten()
+                        .all(|said| said.contains(UNWAITED) != disk_waits),
+                    "a statement of what is durable that is not the filter state's",
+                ),
                 (
                     match self.build.engine.as_str() {
                         "rocksdb" => self.engine_log_sha256.as_deref().is_some_and(is_sha256),
@@ -565,6 +600,7 @@ impl Record {
                     if measuring {
                         require_figures(&phase.figures, &COMMIT_FIGURES)?;
                         require_figures(&phase.figures, &ENGINE_FIGURES)?;
+                        require_backlog(&phase.figures, &self.build.engine)?;
                         rules(&[(
                             read_whole(&phase.pressure),
                             "the memory pressure after an apply was not read whole",
@@ -589,6 +625,8 @@ impl Record {
                     }
                 }
                 "lookup" => {
+                    // Only a lookup that was taken right after a write has a gap.
+                    let mut after_write = false;
                     if phase.details.get("skipped").is_some() {
                         let skipped: SkippedLookup = phase.details()?;
                         rules(&[(
@@ -602,10 +640,21 @@ impl Record {
                             taken.limit.is_some() == limited,
                             "a warmed lookup of a quiet engine states its limit, and no other",
                         )])?;
+                        after_write = taken.observation == Observation::PostBurst;
                         if measuring {
                             require_figures(&phase.figures, &[LOOKUP_FIGURE])?;
                         }
                     }
+                    let gap = phase.figures.get(GAP_FIGURE);
+                    rules(&[(
+                        match gap {
+                            Some(figure) => {
+                                after_write && matches!(figure, Figure::Measured { .. })
+                            }
+                            None => !(after_write && measuring),
+                        },
+                        "a measured gap goes with a lookup taken right after a write, and no other",
+                    )])?;
                 }
                 kind => return Err(format!("no rules for a {kind} phase")),
             }
@@ -727,6 +776,14 @@ pub(in crate::paired) mod tests {
         // The device's figures are not this run's to take.
         assert!(record.check().is_err());
         disk::leave_device_to_runner(&mut record.figures);
+        // Neither statement of a run with disk waits holds for this one.
+        for waited in [&record.quiescence, &record.persist] {
+            assert!(waited.is_some());
+            assert!(record.check().is_err());
+        }
+        record.quiescence = Some(arm::quiescence(false));
+        assert!(record.check().is_err());
+        record.persist = Some(arm::persist(false));
         let text = record.write().unwrap();
         assert_eq!(Record::read(&text).unwrap(), record);
     }
@@ -744,7 +801,7 @@ pub(in crate::paired) mod tests {
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 45] = [
+        let breaks: [Break; 50] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -785,6 +842,23 @@ pub(in crate::paired) mod tests {
             },
             |r| r.byte_notes = None,
             |r| r.quiescence = None,
+            |r| r.persist = None,
+            // Each statement of a run without disk waits, on a run with them.
+            |r| r.quiescence = Some(arm::quiescence(false)),
+            |r| r.persist = Some(arm::persist(false)),
+            |r| {
+                // A gap on a lookup that did not come right after a write.
+                let gap = r.phases[1].figures[GAP_FIGURE].clone();
+                r.phases[6].figures.insert(GAP_FIGURE.into(), gap);
+            },
+            |r| {
+                let failed = Figure::Failed {
+                    reason: "unread".into(),
+                };
+                r.phases[2]
+                    .figures
+                    .insert(BACKLOG_FIGURES[0].into(), failed);
+            },
             |r| r.runs = 0,
             |r| r.engine_log_sha256 = (arm::ARM == "redb").then(|| "1".repeat(64)),
             |r| r.pressure = Some(Pressure::Inapplicable(String::new())),
@@ -868,7 +942,11 @@ pub(in crate::paired) mod tests {
         let applied = applied.map(|name| (Some(0), name));
         let waits = [None, Some(5)].into_iter();
         let waits = waits.flat_map(|at| quiesce::FIGURES.map(|name| (at, name)));
-        let phases = applied.chain([(Some(1), LOOKUP_FIGURE)]).chain(waits);
+        let backlog = BACKLOG_FIGURES.map(|name| (Some(0), name));
+        let phases = applied
+            .chain(backlog)
+            .chain([(Some(1), LOOKUP_FIGURE), (Some(1), GAP_FIGURE)])
+            .chain(waits);
         for (phase, name) in places.chain(phases) {
             let with = |figure: Option<Figure>| {
                 let mut changed = record.clone();
@@ -886,16 +964,19 @@ pub(in crate::paired) mod tests {
             assert!(with(Some(failed.clone())).is_err(), "{name}");
             assert!(with(Some(inapplicable(""))).is_err(), "{name}");
             // A part of the split cannot go missing from it, whatever the reason given.
-            let split = arm::ARM == "rocksdb"
-                && (disk::ENGINE.contains(&name)
-                    || name == "process_wchar_bytes"
-                    || quiesce::FIGURES.contains(&name));
+            let adds_up = disk::ENGINE.contains(&name) || name == "process_wchar_bytes";
+            // The gap is measured on both arms, and these on the arm that has them.
+            let whole = name == GAP_FIGURE
+                || arm::ARM == "rocksdb"
+                    && (adds_up
+                        || quiesce::FIGURES.contains(&name)
+                        || BACKLOG_FIGURES.contains(&name));
             assert_eq!(
                 with(Some(inapplicable("the engine has none"))).is_ok(),
-                !split,
+                !whole,
                 "{name}"
             );
-            if split && !quiesce::FIGURES.contains(&name) {
+            if arm::ARM == "rocksdb" && adds_up {
                 let one_more = with(Some(Figure::Measured { value: u64::MAX }));
                 assert!(one_more.is_err(), "{name}");
             }

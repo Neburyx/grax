@@ -20,7 +20,7 @@ pub const FIGURES: [&str; 8] = [
     "quiescence_level0_files",
     "quiescence_keyspace_flushes",
 ];
-const NO_BACKGROUND_WORK: &str = "the redb build reports no background work of its engine";
+pub const NO_BACKGROUND_WORK: &str = "the redb build reports no background work of its engine";
 
 /// One reading of the engine's background work. Its figures are read one after another.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

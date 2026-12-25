@@ -12,7 +12,8 @@ use grax_storage::{CommitEffects, Database, EffectsSink, MemoryConfig, StorageEr
 use crate::paired::{
     memory::{Pressure, ENGINE_FIGURES},
     quiesce::EngineWork,
-    record::{Figure, Figures},
+    quiesce::NO_BACKGROUND_WORK,
+    record::{Figure, Figures, BACKLOG_FIGURES, UNWAITED},
     settings::{confirm, write_limits, Reading, Requested, Setting},
 };
 
@@ -20,8 +21,25 @@ pub const ARM: &str = "redb";
 pub const HAS_ENGINE_LOG: bool = false;
 /// A drop has no limit; the value is the other arm's.
 pub const CLOSE_LIMIT: Duration = Duration::from_secs(1800);
-pub const QUIESCENCE: &str = "commits are durable when they return, and the build reports no \
-     background work of its engine; then a drop";
+pub fn quiescence(disk_waits: bool) -> String {
+    let durable = match disk_waits {
+        true => "commits are durable when they return".to_owned(),
+        false => format!("{UNWAITED}, so no commit is known durable when it returns"),
+    };
+    format!("{durable}, and the build reports no background work of its engine; then a drop")
+}
+
+pub fn persist(disk_waits: bool) -> String {
+    match disk_waits {
+        true => "every commit is of immediate durability, so the last commit's return is the \
+                 persist; no separate call is made"
+            .to_owned(),
+        false => format!(
+            "every commit is of immediate durability, but {UNWAITED}, so no commit is known \
+             durable at its return; no separate call is made"
+        ),
+    }
+}
 
 pub fn close(database: Database, _: Duration) -> Result<(), String> {
     drop(database);
@@ -67,6 +85,15 @@ pub fn maintain(database: &mut Database) -> Result<(), StorageError> {
 /// The tag reports no background work.
 pub fn engine_work(_: &Database) -> Result<Option<EngineWork>, String> {
     Ok(None)
+}
+
+pub fn backlog(_: &Database) -> Figures {
+    BACKLOG_FIGURES
+        .map(|name| {
+            let reason = NO_BACKGROUND_WORK.into();
+            (name.to_owned(), Figure::Inapplicable { reason })
+        })
+        .into()
 }
 
 /// redb reports no figure of its own memory and has no pressure state.

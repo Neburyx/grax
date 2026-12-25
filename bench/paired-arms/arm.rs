@@ -11,7 +11,7 @@ use grax_storage::{
 use crate::paired::{
     memory::Pressure,
     quiesce::EngineWork,
-    record::{Figure, Figures},
+    record::{Figure, Figures, BACKLOG_FIGURES, UNWAITED},
     settings::{confirm, write_limits, Reading, Requested, Setting},
 };
 
@@ -22,10 +22,31 @@ pub const HAS_ENGINE_LOG: bool = true;
 /// run uses; a close that spends it refuses the run.
 pub const CLOSE_LIMIT: Duration = Duration::from_secs(1800);
 /// What the claim that nothing was left running at a run's end rests on.
-pub const QUIESCENCE: &str = "readings 1 s apart over 10 s, each with no flush or compaction \
-     running and all with the same pending compaction bytes, flush count, table files by level and \
-     table bytes; then the engine's close, with a limit of 1800 s: the log synced, every family \
-     flushed, the flush and compaction jobs waited for";
+pub fn quiescence(disk_waits: bool) -> String {
+    let log = match disk_waits {
+        true => "the log synced".to_owned(),
+        false => format!("a sync of the log asked for, though {UNWAITED}"),
+    };
+    format!(
+        "readings 1 s apart over 10 s, each with no flush or compaction running and all with the \
+         same pending compaction bytes, flush count, table files by level and table bytes; then \
+         the engine's close, with a limit of 1800 s: {log}, every family flushed, the flush and \
+         compaction jobs waited for"
+    )
+}
+
+/// What makes a commit durable, and so when what the run wrote was.
+pub fn persist(disk_waits: bool) -> String {
+    match disk_waits {
+        true => "every commit is written with a sync of the log, so the last commit's return is \
+                 the persist; no separate call is made"
+            .to_owned(),
+        false => format!(
+            "every commit asks for a sync of the log, but {UNWAITED}, so no commit is known \
+             durable at its return; no separate call is made"
+        ),
+    }
+}
 
 pub fn close(database: Database, limit: Duration) -> Result<(), String> {
     let closed = database.close_with(CloseLimits { time_limit: limit });
@@ -120,6 +141,28 @@ pub fn engine_work(database: &Database) -> Result<Option<EngineWork>, String> {
         live_table_bytes: known("live_table_bytes", &signals.live_table_bytes)?,
         level_files,
     }))
+}
+
+/// The engine's background work and backpressure now, in the order of [`BACKLOG_FIGURES`].
+pub fn backlog(database: &Database) -> Figures {
+    let signals = database.store_signals();
+    let stopped = signals.write_stopped.map(|read| match read {
+        Availability::Available(stopped) => Availability::Available(u64::from(stopped)),
+        Availability::NotExposed(reason) => Availability::NotExposed(reason),
+    });
+    let read = [
+        &signals.running_flushes,
+        &signals.running_compactions,
+        &signals.pending_compaction_bytes,
+        &signals.level_files[0],
+        &stopped,
+        &signals.delayed_write_rate,
+    ];
+    BACKLOG_FIGURES
+        .into_iter()
+        .zip(read)
+        .map(|(name, read)| (name.to_owned(), held(read)))
+        .collect()
 }
 
 /// The engine's memory figures, its accounting rows and its pressure.
@@ -336,10 +379,13 @@ mod tests {
         let refused = close(database, Duration::ZERO);
         fs::remove_dir_all(&store).unwrap();
         assert!(refused.unwrap_err().contains("did not end"));
-        assert!(QUIESCENCE.contains(&format!("limit of {} s", CLOSE_LIMIT.as_secs())));
         let rule = crate::paired::quiesce::RULE;
         let (apart, over) = (rule.interval.as_secs(), rule.window.as_secs());
-        assert!(QUIESCENCE.contains(&format!("readings {apart} s apart over {over} s")));
+        for disk_waits in [true, false] {
+            let said = quiescence(disk_waits);
+            assert!(said.contains(&format!("limit of {} s", CLOSE_LIMIT.as_secs())));
+            assert!(said.contains(&format!("readings {apart} s apart over {over} s")));
+        }
     }
 
     #[test]

@@ -462,6 +462,7 @@ fn the_gate_does_not_pass_outside_test_or_build_settings_to_its_children() {
         "NEXTEST_RETRIES",
         "NEXTEST_FLAKY_RESULT",
         "CARGO_PROFILE_DEV_OVERFLOW_CHECKS",
+        "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_BUILD_RUSTFLAGS",

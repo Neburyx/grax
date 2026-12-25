@@ -3007,7 +3007,8 @@ pub struct ServerReadHandle {
     /// The consumer-side admission lease (Slice 10b): the inflight slot + receiver-side channel-slot
     /// share. Dropped the instant a terminal is CONSUMED (`next_batch`
     /// observing `Done`/`Err`) OR on handle drop — so admission capacity recovers on
-    /// terminal consumption, not only on handle drop (BINDING #1).
+    /// terminal consumption, not only on handle drop (BINDING #1). A buffered consumer keeps it
+    /// past the terminal and hands it to its answer (`take_lease`).
     lease: Option<AdmissionLease>,
     /// Shared with the blocking task; the handle's `Drop` claims Disconnect before cancelling it.
     cancel: CancellationToken,
@@ -3185,7 +3186,8 @@ impl ServerReadHandle {
     /// Mark the stream exhausted and RELEASE admission capacity + the row/terminal receivers on TERMINAL
     /// CONSUMPTION (Slice 10b, PR-1): dropping `lease` frees the inflight slot + receiver-side
     /// channel-slot share the instant the consumer observes the terminal — not only on
-    /// handle drop. Called only after a terminal has resolved (cancellation-safe).
+    /// handle drop. A buffered consumer's lease stays: its answer is still to be sent. Called only
+    /// after a terminal has resolved (cancellation-safe).
     fn finish(&mut self) {
         self.done = true;
         self.rx = None;

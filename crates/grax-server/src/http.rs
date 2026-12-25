@@ -1247,7 +1247,7 @@ async fn handle_query_inner(
                                     state
                                         .service
                                         .governor()
-                                        .try_reserve(MemoryOwner::OutputChannel, bytes.len())
+                                        .try_reserve(MemoryOwner::OutputChannel, bytes.capacity())
                                         .map_err(ServerReadError::Resource)
                                 })
                                 .transpose();
@@ -1257,8 +1257,11 @@ async fn handle_query_inner(
                                 _ => QueryTerminalOutcome::Clean,
                             };
                             let winner = handle.finalize_buffered(claimed);
+                            // An answer there is no room to hold fails the read like any other
+                            // failure of the statement.
                             if let Some(winner) = winner.filter(|winner| {
-                                *winner != claimed && *winner != QueryTerminalOutcome::Clean
+                                *winner != QueryTerminalOutcome::Clean
+                                    && (*winner != claimed || charged.is_err())
                             }) {
                                 let effective_deadline = handle.effective_deadline();
                                 drop(handle);

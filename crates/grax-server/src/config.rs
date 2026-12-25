@@ -106,9 +106,10 @@ pub struct ServerConfig {
     /// Slice 09: it must not exceed the database's `max_open_read_txns`, and it is a term in ADR-070's
     /// concurrency-covering memory inequality.
     pub max_read_concurrency: usize,
-    /// The bound on TOTAL in-flight reads — queued PLUS actively executing (not waiting-only): the FIFO
-    /// admission cap enforced by the bounded admission gate (Slice 10b). **Validated** intrinsically
-    /// (non-zero, within `tokio::sync::Semaphore::MAX_PERMITS`; `< max_read_concurrency` is allowed).
+    /// The bound on TOTAL in-flight reads — queued, actively executing, or holding a buffered answer
+    /// not yet sent: the FIFO admission cap enforced by the bounded admission gate (Slice 10b).
+    /// **Validated** intrinsically (non-zero, within `tokio::sync::Semaphore::MAX_PERMITS`;
+    /// `< max_read_concurrency` is allowed).
     pub max_inflight_reads: usize,
     /// The per-query memory budget, in bytes. **Validated** in Slice 09 as the multiplicand of the
     /// ADR-070 concurrency-covering term (`max_read_concurrency * min_per_query_budget`).

@@ -57,8 +57,8 @@ fn snapshot_isolation_under_concurrent_writer() {
     owned.close().unwrap();
 }
 
-/// Under a continuously-churning writer, every reader snapshot is internally consistent — the four
-/// adjacency tables + counters always agree (a torn/half-applied commit would fail
+/// Under a continuously-churning writer, every reader snapshot is internally consistent — the
+/// derived rows and counters always agree with the records (a torn/half-applied commit would fail
 /// `verify_consistency_for_test`), and `commit_seq` never goes backwards. The writer is paced by the
 /// reads: a verification scans the whole database, so a writer left to run would make each one slower
 /// than the last, without bound where an engine commits quickly. Each reader also reads until the

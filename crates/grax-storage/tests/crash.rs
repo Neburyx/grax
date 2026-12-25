@@ -237,7 +237,7 @@ fn uncommitted_multi_statement_txn_is_all_or_nothing() {
         .expect("reopen after crash");
     let db = owned.handle();
     assert_index_online(db);
-    // A torn create_edge is impossible: none of the 3 nodes / 2 edges (nor any adjacency/pair/
+    // A torn create_edge is impossible: none of the 3 nodes / 3 edges (nor any adjacency/pair/
     // degree/self-loop entry) survives an uncommitted multi-statement txn.
     assert_eq!(db.node_count().unwrap(), 0);
     assert_eq!(db.edge_count().unwrap(), 0);

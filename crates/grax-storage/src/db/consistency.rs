@@ -94,8 +94,11 @@ fn id(key: &[u8]) -> Result<u64, StorageError> {
         .map_err(|_| corrupt(format!("record key {key:?} is not an id")))
 }
 
-/// An online index, with the entries the node records call for.
-struct Online {
+/// An online or building index, with the entries the node records call for.
+struct Indexed {
+    /// Online: the stored entries and counts are exactly the expected ones. A building generation
+    /// holds only part of them.
+    online: bool,
     label: u32,
     prop: u32,
     index_id: u32,
@@ -106,8 +109,8 @@ struct Online {
     values: BTreeMap<Vec<u8>, u64>,
 }
 
-fn online_indexes(lease: &SnapshotLease) -> Result<Vec<Online>, StorageError> {
-    let mut online = Vec::new();
+fn indexed(lease: &SnapshotLease) -> Result<Vec<Indexed>, StorageError> {
+    let mut indexed = Vec::new();
     for (key, value) in rows(lease, CfId::IndexByDefinition)? {
         let key: [u8; 8] = *crate::fixed_key(CfId::IndexByDefinition, &key)?;
         let value: [u8; 8] = *crate::fixed_key(CfId::IndexByDefinition, &value)?;
@@ -115,8 +118,9 @@ fn online_indexes(lease: &SnapshotLease) -> Result<Vec<Online>, StorageError> {
         let ((label, prop), (index_id, generation)) = (split_gen(&key), split_gen(&value));
         let row = crate::read::index_catalog(lease, index_id, generation)?
             .ok_or_else(|| corrupt(format!("index ({label}, {prop}) has no catalog row")))?;
-        if row.state == IndexState::Online {
-            online.push(Online {
+        if matches!(row.state, IndexState::Online | IndexState::Building) {
+            indexed.push(Indexed {
+                online: row.state == IndexState::Online,
                 label,
                 prop,
                 index_id,
@@ -126,12 +130,12 @@ fn online_indexes(lease: &SnapshotLease) -> Result<Vec<Online>, StorageError> {
             });
         }
     }
-    Ok(online)
+    Ok(indexed)
 }
 
 /// The base-storage cross-table invariants, read through the one lease `lease`.
 pub(super) fn consistency_in(lease: &SnapshotLease) -> Result<(), StorageError> {
-    let mut online = online_indexes(lease)?;
+    let mut indexes = indexed(lease)?;
 
     let mut nodes = BTreeSet::new();
     let mut label_rows = Rows::new();
@@ -147,7 +151,7 @@ pub(super) fn consistency_in(lease: &SnapshotLease) -> Result<(), StorageError> 
             }
             *label_counts.entry(label.get()).or_default() += 1;
         }
-        for index in &mut online {
+        for index in &mut indexes {
             if !record.labels.iter().any(|label| label.get() == index.label) {
                 continue;
             }
@@ -155,9 +159,16 @@ pub(super) fn consistency_in(lease: &SnapshotLease) -> Result<(), StorageError> 
             let Some((_, value)) = prop else {
                 continue;
             };
-            let value = order_key::encode(value).map_err(|error| {
-                corrupt(format!("node {node} is under an online index: {error}"))
-            })?;
+            let value = match order_key::encode(value) {
+                Ok(value) => value,
+                Err(error) if index.online => {
+                    return Err(corrupt(format!(
+                        "node {node} is under an online index: {error}"
+                    )))
+                }
+                // The backfill fails the index when it reaches this node.
+                Err(_) => continue,
+            };
             let (index_id, generation) = (index.index_id, index.generation);
             index
                 .entries
@@ -221,22 +232,43 @@ pub(super) fn consistency_in(lease: &SnapshotLease) -> Result<(), StorageError> 
         equal(&format!("count of label {label}"), stored, expected)?;
     }
 
-    check_indexes(lease, online)
+    check_indexes(lease, indexes)
 }
 
-/// The entries and counts of each online index. A generation that is being built or removed holds
-/// part of its entries, so its content is not compared, but no entry may outlive its generation.
-fn check_indexes(lease: &SnapshotLease, online: Vec<Online>) -> Result<(), StorageError> {
+/// The entries and counts of each index. A building generation holds part of its entries, so it is
+/// only required to hold no other; one being removed or failed is not compared. No entry or count
+/// may outlive its generation.
+fn check_indexes(lease: &SnapshotLease, indexes: Vec<Indexed>) -> Result<(), StorageError> {
     let entries = rows(lease, CfId::PropIndex)?;
     let value_counts = rows(lease, CfId::StatIndexValueCount)?;
     let catalog = rows(lease, CfId::IndexCatalog)?;
-    if let Some(key) = entries
-        .keys()
-        .find(|key| key.get(..8).is_none_or(|gen| !catalog.contains_key(gen)))
-    {
-        return Err(corrupt(format!("prop_index row {key:?} has no generation")));
+    for (family, stored) in [
+        (CfId::PropIndex, &entries),
+        (CfId::StatIndexValueCount, &value_counts),
+    ] {
+        if let Some(key) = stored
+            .keys()
+            .find(|key| key.get(..8).is_none_or(|gen| !catalog.contains_key(gen)))
+        {
+            let name = family.descriptor().name;
+            return Err(corrupt(format!("{name} row {key:?} has no generation")));
+        }
     }
-    for index in online {
+    for key in catalog.keys() {
+        let key: [u8; 8] = *crate::fixed_key(CfId::IndexCatalog, key)?;
+        let (index_id, generation) = split_gen(&key);
+        let row = crate::read::index_catalog(lease, index_id, generation)?;
+        let defined = indexes
+            .iter()
+            .any(|index| (index.index_id, index.generation) == (index_id, generation));
+        if row.is_some_and(|row| row.state == IndexState::Online) && !defined {
+            return Err(corrupt(format!(
+                "generation ({index_id}, {generation}) is online with no definition"
+            )));
+        }
+    }
+    check_removed_counts(lease, &catalog)?;
+    for index in indexes {
         let generation = k_gen(index.index_id, index.generation);
         let of_generation = |all: &Rows| -> Rows {
             all.iter()
@@ -244,8 +276,19 @@ fn check_indexes(lease: &SnapshotLease, online: Vec<Online>) -> Result<(), Stora
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect()
         };
-        same_rows(CfId::PropIndex, &of_generation(&entries), &index.entries)?;
         let (label, prop) = (index.label, index.prop);
+        if !index.online {
+            if let Some(key) = of_generation(&entries)
+                .keys()
+                .find(|key| !index.entries.contains_key(*key))
+            {
+                return Err(corrupt(format!(
+                    "prop_index row {key:?} of building index ({label}, {prop}) belongs to no record"
+                )));
+            }
+            continue;
+        }
+        same_rows(CfId::PropIndex, &of_generation(&entries), &index.entries)?;
         for (family, expected) in [
             (CfId::StatIndexEntryCount, index.entries.len()),
             (CfId::StatIndexDistinctCount, index.values.len()),
@@ -263,6 +306,36 @@ fn check_indexes(lease: &SnapshotLease, online: Vec<Online>) -> Result<(), Stora
             &of_generation(&value_counts),
             &counter_rows(index.values),
         )?;
+    }
+    Ok(())
+}
+
+/// The entry and distinct counts cannot be walked, so they are read for every generation ever
+/// allocated that has no catalog row.
+fn check_removed_counts(lease: &SnapshotLease, catalog: &Rows) -> Result<(), StorageError> {
+    let allocated = crate::read::meta_u64(lease, M_NEXT_INDEX)?;
+    for index_id in 0..allocated {
+        let index_id = u32::try_from(index_id)
+            .map_err(|_| corrupt(format!("index id {index_id} is out of range")))?;
+        let next = crate::read::read_u32_optional(
+            lease,
+            CfId::IndexNextGeneration,
+            LogicalValue::U32(index_id),
+        )?;
+        for generation in 0..next.unwrap_or(0) {
+            if catalog.contains_key(k_gen(index_id, generation).as_slice()) {
+                continue;
+            }
+            for family in [CfId::StatIndexEntryCount, CfId::StatIndexDistinctCount] {
+                let stored = crate::read::index_count(lease, family, index_id, generation)?;
+                let name = family.descriptor().name;
+                equal(
+                    &format!("{name} of removed generation ({index_id}, {generation})"),
+                    stored,
+                    0,
+                )?;
+            }
+        }
     }
     Ok(())
 }

@@ -814,10 +814,9 @@ fn stress_index_concurrent_ddl_races() {
 //    being indexed (update/delete/create), a DDL thread flipping CREATE/DROP on that same
 //    (label, prop), and reader threads hammering `prop_seek` -- all racing at once for a fixed
 //    operation budget. This is `prop_oracle.rs`'s state machine's real-thread counterpart: it can't
-//    check per-step parity (too much is concurrently in flight to snapshot a "step"), but it settles
-//    to a known state afterward and checks *that* against the writer's own model of what should be
-//    alive -- the strongest correctness signal real concurrency can give without serializing
-//    everything back down to a single thread.
+//    check per-step parity (too much is concurrently in flight to snapshot a "step"), so after the
+//    DDL race it leaves one last index for the scheduler to build while the writer goes on writing,
+//    and checks what that index holds against the writer's own model of what should be alive.
 // ============================================================================================
 #[test]
 fn stress_index_scheduler_chaos_under_concurrent_writes() {
@@ -864,7 +863,7 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_writer = Arc::new(AtomicBool::new(false));
-    let writer_ops = Arc::new(AtomicU64::new(0));
+    let commits = Arc::new(AtomicU64::new(0));
     let online_seeks = Arc::new(AtomicU64::new(0));
     let key = IndexKey {
         label: LabelId(0),
@@ -873,9 +872,9 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
 
     // Writer: the sole mutator of node existence/props, so its local `model` needs no lock -- it
     // is handed back via the JoinHandle. It makes at least `WRITER_OPS` operations and goes on
-    // until the last index is online.
+    // until the last index is online. `commits` counts an operation once it has committed.
     let writer_db = db.clone();
-    let (writer_stop, ops_done) = (stop_writer.clone(), writer_ops.clone());
+    let (writer_stop, committed) = (stop_writer.clone(), commits.clone());
     let writer = thread::spawn(move || {
         let mut next_id = SEED_NODES;
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
@@ -883,7 +882,6 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
             if i >= WRITER_OPS && writer_stop.load(Ordering::Relaxed) {
                 break;
             }
-            ops_done.store(i, Ordering::Relaxed);
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
@@ -895,12 +893,14 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
                             .set_node_prop(NodeId(id), PropKeyId(0), val.clone())
                             .unwrap();
                         model.insert(id, val);
+                        committed.fetch_add(1, Ordering::Release);
                     }
                 }
                 1 if model.len() > MIN_ALIVE => {
                     if let Some((&id, _)) = model.iter().nth((rng as usize) % model.len()) {
                         writer_db.delete_node(NodeId(id)).unwrap();
                         model.remove(&id);
+                        committed.fetch_add(1, Ordering::Release);
                     }
                 }
                 _ => {
@@ -915,6 +915,7 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
                     );
                     next_id += 1;
                     model.insert(id.get(), val);
+                    committed.fetch_add(1, Ordering::Release);
                 }
             }
         }
@@ -1004,32 +1005,55 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
     let t = Instant::now();
     let (ddl_ok_create, ddl_ok_drop, ddl_patient_saw_online) = ddl.join().unwrap();
     // One more index, left in place: the scheduler backfills it while the writer goes on writing,
-    // and what those two made of it is what is compared below.
-    let ops_before_create = writer_ops.load(Ordering::Relaxed);
-    db.create_index(LabelId(0), PropKeyId(0)).unwrap();
-    let waiting = Instant::now();
+    // and what those two made of it is what is compared below. A write is known to fall inside the
+    // backfill when two more are counted while the row is still `Building` at a later watermark; a
+    // backfill that ended first is dropped and built again.
+    let building_by = Instant::now() + Duration::from_secs(60);
+    let mut builds = 0;
     loop {
-        let view = db.snapshot_read().unwrap();
-        let (id, generation) = view.index_definition(0, 0).unwrap().unwrap();
-        let row = view.index_catalog(id.get(), generation.get()).unwrap();
-        match row.map(|row| row.state) {
-            Some(IndexState::Online) => break,
-            Some(IndexState::Building) => {}
-            state => panic!("the last index ended as {state:?}"),
+        builds += 1;
+        assert!(builds <= 10, "no write fell inside a backfill");
+        db.create_index(LabelId(0), PropKeyId(0)).unwrap();
+        let mut first = None;
+        let mut raced = false;
+        loop {
+            let committed = commits.load(Ordering::Acquire);
+            let view = db.snapshot_read().unwrap();
+            let (id, generation) = view.index_definition(0, 0).unwrap().unwrap();
+            let row = view.index_catalog(id.get(), generation.get()).unwrap();
+            drop(view);
+            let row = row.expect("the last index has a catalog row");
+            match row.state {
+                IndexState::Online => break,
+                IndexState::Building => {}
+                state => panic!("the last index is {state:?}: {:?}", scheduler.failures()),
+            }
+            match (row.watermark, first) {
+                (Some(mark), None) => first = Some((mark, commits.load(Ordering::Acquire))),
+                (Some(mark), Some((earlier, base))) => {
+                    raced |= mark > earlier && committed >= base + 2;
+                }
+                (None, _) => {}
+            }
+            assert!(
+                Instant::now() < building_by,
+                "not online: {:?}",
+                scheduler.failures()
+            );
+            thread::sleep(Duration::from_millis(1));
         }
-        assert!(waiting.elapsed() < Duration::from_secs(120), "not online");
-        thread::sleep(Duration::from_millis(2));
+        if raced {
+            break;
+        }
+        db.drop_index(LabelId(0), PropKeyId(0)).unwrap();
     }
-    assert!(
-        writer_ops.load(Ordering::Relaxed) > ops_before_create,
-        "the writer must write while the last index is built"
-    );
     let seeks_before = online_seeks.load(Ordering::Relaxed);
     let waiting = Instant::now();
     while online_seeks.load(Ordering::Relaxed) == seeks_before {
         assert!(
-            waiting.elapsed() < Duration::from_secs(60),
-            "no seek met the online index"
+            waiting.elapsed() < Duration::from_secs(30),
+            "no seek met the online index: {:?}",
+            scheduler.failures()
         );
         thread::yield_now();
     }
@@ -1082,7 +1106,7 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
     let view = db.snapshot_read().unwrap();
 
     eprintln!(
-        "\n=== SCHEDULER CHAOS ({} writer ops, {DDL_TOGGLES} ddl toggles, {READERS} readers) ===\n\
+        "\n=== SCHEDULER CHAOS ({} writer commits, {DDL_TOGGLES} ddl toggles, {READERS} readers) ===\n\
          chaos wall   = {:.2}s\n\
          ddl: {ddl_ok_create} creates landed / {ddl_ok_drop} drops landed (rest raced into the\n\
               expected already-exists/not-found error) | {ddl_patient_saw_online}/{} patient\n\
@@ -1090,7 +1114,7 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
          reader seeks: {total_online} while Online / {total_offline} while not, 0 errors\n\
          final alive nodes (writer's model) = {}\n\
          rebuilt index contents (fresh seek) = {}",
-        writer_ops.load(Ordering::Relaxed) + 1,
+        commits.load(Ordering::Relaxed),
         chaos_wall.as_secs_f64(),
         DDL_TOGGLES.div_ceil(5),
         model.len(),

@@ -149,7 +149,7 @@ export function App({ controller }: { controller: Controller }) {
             handle={handle}
           />
           <p className="notice" id="long" role="status">
-            {long ? 'Highlighting is off above 100,000 characters.' : ''}
+            {long ? 'Highlighting and completion are off above 100,000 characters.' : ''}
           </p>
           <p className="notice" role="status">
             {problem || shown.refused}

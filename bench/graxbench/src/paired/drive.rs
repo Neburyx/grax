@@ -7,6 +7,8 @@ use std::{
     io::{BufRead, Write},
     ops::Range,
     path::Path,
+    sync::Arc,
+    thread,
     time::Duration,
     time::UNIX_EPOCH,
 };
@@ -25,6 +27,7 @@ use super::{
     latency::{self, Histogram},
     lookup::{check_sample, expected_answers, read_sample, Answers, Observation, Since},
     mapping, memory,
+    memory_series::{Beside, Series},
     observe::{open_observed, Sources},
     prefix,
     prepared::{Listed, Proof},
@@ -783,8 +786,10 @@ const BYTE_NOTES: &str = "process_wchar_bytes is what the process passed to writ
      readings of the engine's backlog and memory, and RocksDB's background work goes on during \
      them";
 /// Added to the notes of a run that wrote a side file.
-const SERIES_NOTE: &str = ". This run wrote a memory scenario's samples to a side file, so its \
-     write bytes hold that file's too";
+const SERIES_NOTE: &str = ". This run wrote memory samples to a side file, so its write bytes \
+     hold that file's too";
+
+const SAMPLED: &str = "the store is still being sampled";
 
 /// Said of a warmed lookup of a store seen quiet without `maintain`.
 const WARMED_BEFORE_QUIESCENCE: &str =
@@ -846,6 +851,21 @@ pub fn drive(
     mode: &Mode,
     context: Context<'_>,
     sources: Sources<'_>,
+    ended: &mut dyn FnMut() -> Outcome<()>,
+) -> Outcome<Record> {
+    // The scope holds a sampler thread, where a run has one.
+    thread::scope(|scope| driven(scope, path, run, expected, mode, context, sources, ended))
+}
+
+#[expect(clippy::too_many_arguments, reason = "`drive`'s own and the scope")]
+fn driven<'scope, 'a: 'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    path: &Path,
+    run: &Run,
+    expected: &Expected,
+    mode: &Mode,
+    context: Context<'_>,
+    sources: Sources<'a>,
     ended: &mut dyn FnMut() -> Outcome<()>,
 ) -> Outcome<Record> {
     let cell = &run.cell;
@@ -958,7 +978,8 @@ pub fn drive(
     let mut phases = Vec::new();
 
     // The fresh-open value ends here, so nothing can warm the store after a write.
-    let mut database = opened.hand_over();
+    // Shared with the sampler's thread, and the caller's alone again once that is stopped.
+    let mut database = Arc::new(opened.hand_over());
     if run_mode == RunMode::Measure {
         memory::require_engine(&database)?;
     }
@@ -973,7 +994,29 @@ pub fn drive(
     let mut reads = expected.reads.iter();
     // The clock before the run's first commit and after its last.
     let mut written: Option<(Duration, Duration)> = None;
-    for phase in &cell.phases {
+    // A measuring run with reads after a burst is sampled from before its burst to the last of them.
+    let after_burst = |phase: &Phase| {
+        matches!(phase, Phase::Read { observation, .. }
+            if *observation == read_phase::Observation::PostBurst)
+    };
+    let sampled_to = cell.phases.iter().rposition(after_burst);
+    let mut series = match (run_mode, sampled_to) {
+        (RunMode::Measure, Some(_)) => {
+            let side = run.supplied.series.as_deref();
+            let side = Path::new(side.ok_or("no side file for the run's samples")?);
+            let mut series = scenario::start(path, side, &database, sources.read)?;
+            series.boundary("burst", &database, sources.read)?;
+            let (shared, read) = (Arc::clone(&database), sources.read);
+            let take = move || Series::sampler(&shared, read)();
+            let beside = Beside::start(scope, series, "burst", scenario::INTERVAL, take);
+            Some((side, beside))
+        }
+        _ => None,
+    };
+    let mut sampled = None;
+    // What the backlog readings since the last commit took.
+    let mut read_pauses = 0;
+    for (at, phase) in cell.phases.iter().enumerate() {
         match phase.clone() {
             Phase::Apply {
                 write_path,
@@ -984,6 +1027,10 @@ pub fn drive(
                     return Err("not a phase of this input".into());
                 }
                 quiesce::step("apply");
+                read_pauses = 0;
+                if let Some((_, beside)) = &series {
+                    beside.point("burst");
+                }
                 let (mut grouping, mut returns) = (0, Vec::new());
                 let mut began = None;
                 let mut latencies = match mode {
@@ -1040,7 +1087,7 @@ pub fn drive(
             }
             Phase::Maintain {} => {
                 quiesce::step("maintain");
-                arm::maintain(&mut database)?;
+                arm::maintain(Arc::get_mut(&mut database).ok_or(SAMPLED)?)?;
                 let none = MaintainDetails {};
                 phases.push(PhaseRecord::new("maintain", &none, Figures::new())?);
             }
@@ -1127,11 +1174,28 @@ pub fn drive(
                     Mode::Check => None,
                     Mode::Measure(_) => Some(&mut *sources.clock),
                 };
-                let mut record = admitted.read(&database, phase, planned, cell.warm, clock)?;
-                if let Some(gap) = gap {
+                let since = written
+                    .filter(|_| burst && clock.is_some())
+                    .map(|span| (span.1, &mut read_pauses));
+                if let Some((_, beside)) = &series {
+                    beside.point("reads");
+                }
+                let mut record =
+                    admitted.read(&database, phase, planned, cell.warm, clock, since)?;
+                // A cell the build cannot express holds no figure.
+                if let Some(gap) = gap.filter(|_| record.details.get("not_expressible").is_none()) {
                     record.figures.insert(GAP_FIGURE.into(), nanos(gap));
                 }
                 phases.push(record);
+                // The last read that is timed after the burst: waiting for the sampler now
+                // delays none.
+                if sampled_to == Some(at) {
+                    if let Some((side, beside)) = series.take() {
+                        let mut series = beside.stop()?;
+                        series.boundary("reads-end", &database, sources.read)?;
+                        sampled = Some(scenario::sampled(side)?);
+                    }
+                }
             }
             Phase::Memory(asked) => {
                 let Held::Fixture(admitted) = &held else {
@@ -1217,7 +1281,7 @@ pub fn drive(
                         Scenario::ReleaseCompaction { .. } => {
                             let compaction = scenario::compacted(
                                 &mut series,
-                                &mut database,
+                                Arc::get_mut(&mut database).ok_or(SAMPLED)?,
                                 interval,
                                 &RULE,
                                 read,
@@ -1273,6 +1337,7 @@ pub fn drive(
         _ => None,
     };
     quiesce::step("close");
+    let database = Arc::into_inner(database).ok_or(SAMPLED)?;
     arm::close(database, arm::CLOSE_LIMIT)?;
     // The end of the run's bytes: closed, and not yet reopened.
     if let (Some(started), Some((before, mark, stopped, closing))) = (started, closing) {
@@ -1363,6 +1428,7 @@ pub fn drive(
         },
         cap_lifted: run.supplied.cap_lifted,
         store_mark: Some(store_mark),
+        series: sampled,
         figures,
         commit_interval: (run_mode == RunMode::Measure).then(|| COMMIT_INTERVAL.into()),
         end_memory_at: (run_mode == RunMode::Measure).then(|| END_MEMORY_AT.into()),
@@ -1372,7 +1438,7 @@ pub fn drive(
             let sampled = cell
                 .phases
                 .iter()
-                .any(|phase| matches!(phase, Phase::Memory(_)));
+                .any(|phase| matches!(phase, Phase::Memory(_)) || after_burst(phase));
             let series = if sampled { SERIES_NOTE } else { "" };
             format!("{BYTE_NOTES}{series}")
         }),

@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
-    thread,
+    thread::{self, Scope, ScopedJoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -32,7 +32,7 @@ mod series_arm;
 pub type Read<'a> = dyn Fn(&str) -> io::Result<String> + Sync + 'a;
 
 /// One line of the side file.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     /// Since the baseline, at the start of the sample's reading.
@@ -157,6 +157,53 @@ pub fn with_engine(mut figures: Figures, engine: Outcome<(Figures, Pressure)>) -
     (figures, Some(pressure))
 }
 
+/// A thread that takes a sample each time one is due until it is stopped. Its caller never waits
+/// for a sample but in [`Beside::stop`].
+pub struct Beside<'scope> {
+    points: mpsc::Sender<&'static str>,
+    sampler: ScopedJoinHandle<'scope, io::Result<Series>>,
+}
+
+impl<'scope> Beside<'scope> {
+    /// Samples are filed under `point` until another is named. Should the handle be dropped, the
+    /// thread ends by itself.
+    pub fn start<'env>(
+        scope: &'scope Scope<'scope, 'env>,
+        mut series: Series,
+        mut point: &'static str,
+        interval: Duration,
+        mut take: impl FnMut() -> Taken + Send + 'scope,
+    ) -> Self {
+        let (points, named) = mpsc::channel();
+        let sampler = scope.spawn(move || {
+            let mut due = Instant::now() + interval;
+            loop {
+                match named.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                    Ok(next) => point = next,
+                    Err(RecvTimeoutError::Timeout) => {
+                        due = Instant::now() + interval;
+                        let at_ms = series.now_ms();
+                        series.append(at_ms, point, take())?;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return Ok(series),
+                }
+            }
+        });
+        Beside { points, sampler }
+    }
+
+    pub fn point(&self, point: &'static str) {
+        // A sampler that has ended gives its error when it is stopped.
+        let _ = self.points.send(point);
+    }
+
+    pub fn stop(self) -> io::Result<Series> {
+        drop(self.points);
+        let joined = self.sampler.join();
+        joined.map_err(|_| io::Error::other("the sampling thread panicked"))?
+    }
+}
+
 /// Runs `work` while another thread takes a sample before it, one every `interval`, and one after
 /// it. A sample taken wholly while `work` ran is filed under `point`, any other under
 /// `point-edge`.
@@ -250,6 +297,47 @@ mod tests {
             assert!(entry.pressure.as_ref().is_some_and(Result::is_ok));
         }
         assert!(Series::start(&side, &database, &host_answers).is_err());
+        arm::close(database, arm::CLOSE_LIMIT).unwrap();
+    }
+
+    #[test]
+    fn a_sampler_beside_the_work_changes_its_point_without_making_the_caller_wait() {
+        let scratch = Scratch::new("series-beside");
+        let database = store(&scratch);
+        let side = scratch.0.join("side");
+        let series = Series::start(&side, &database, &host_answers).unwrap();
+        let lines = || entries(&side).unwrap().len();
+        let wait_for = |wanted| {
+            let began = Instant::now();
+            while lines() < wanted {
+                assert!(began.elapsed() < Duration::from_secs(60), "no sample");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let slow = Duration::from_millis(400);
+        let taking = AtomicBool::new(false);
+        let taking = &taking;
+        thread::scope(|scope| {
+            let mut sample = Series::sampler(&database, &host_answers);
+            let take = move || {
+                taking.store(true, Ordering::SeqCst);
+                thread::sleep(slow);
+                sample()
+            };
+            let beside = Beside::start(scope, series, "burst", Duration::from_millis(10), take);
+            while !taking.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            // Named while a sample is in flight.
+            let began = Instant::now();
+            beside.point("reads");
+            assert!(began.elapsed() < slow / 2);
+            wait_for(3);
+            beside.stop().unwrap();
+        });
+        let read = entries(&side).unwrap();
+        let points: Vec<_> = read.iter().map(|entry| entry.point.as_str()).collect();
+        assert_eq!(points[..3], ["baseline", "burst", "reads"]);
         arm::close(database, arm::CLOSE_LIMIT).unwrap();
     }
 

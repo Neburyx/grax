@@ -53,6 +53,7 @@ pub use gate::{authorise, covered, filter_state, Mode, Run};
 pub use identity::{identify, pair};
 pub use observe::Sources;
 pub use parity::{parity, Files};
+pub use read_phase::PLANTED;
 pub use record::publish;
 #[cfg(test)]
 pub use record::{Reached, Record};

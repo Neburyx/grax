@@ -16,13 +16,14 @@ use super::{
     drive::WritePath,
     engine_log,
     engine_records::EngineRecords,
-    fixture_run::{self, FixtureEnd, ReadDetails, Restore},
+    fixture_run::{self, FixtureEnd, NotExpressible, ReadDetails, Restore},
     identity::{is_sha256, sha256_hex, Host},
     latency::COMMIT_FIGURES,
     lookup::{Observation, Since},
     memory::{self, Pressure, ENGINE_FIGURES},
     prepared::{Listed, Proof},
-    quiesce, scenario,
+    quiesce,
+    scenario::{self, Sampled},
     second::Base,
     settings::SettingRecord,
     Outcome,
@@ -413,6 +414,9 @@ pub struct Record {
     /// The store's files as the run left them, from their names, inodes, lengths and times.
     #[serde(default)]
     pub store_mark: Option<String>,
+    /// The samples taken beside a measuring run's burst and the reads after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<Sampled>,
     pub figures: Figures,
     /// What a commit's time spans, when measuring.
     pub commit_interval: Option<String>,
@@ -505,7 +509,7 @@ pub(super) fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), 
     )])
 }
 
-fn require_backlog(figures: &Figures, engine: &str) -> Result<(), String> {
+pub(super) fn require_backlog(figures: &Figures, engine: &str) -> Result<(), String> {
     require_figures(figures, &BACKLOG_FIGURES)?;
     let measured = |name| matches!(figures.get(name), Some(Figure::Measured { .. }));
     rules(&[(
@@ -713,6 +717,7 @@ impl Record {
             ])?;
         }
         fixture_run::check_record(self)?;
+        scenario::check_sampled(self)?;
         self.check_phases(warm)
     }
 
@@ -773,6 +778,9 @@ impl Record {
                     (commits, held) = (details.commits, details.end);
                 }
                 "maintain" => phase.details::<MaintainDetails>().map(|_| ())?,
+                "read" if phase.details.get("not_expressible").is_some() => {
+                    phase.details::<NotExpressible>().map(|_| ())?
+                }
                 "read" => phase.details::<ReadDetails>().map(|_| ())?,
                 "memory" => phase.details::<scenario::Details>().map(|_| ())?,
                 "quiesce" => {

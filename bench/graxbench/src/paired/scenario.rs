@@ -24,7 +24,7 @@ use super::{
     quiesce::{await_quiescence, EngineWork, Rule},
     read_phase::{self, Planned},
     reads,
-    record::Figure,
+    record::{Figure, PhaseRecord, Record, RunMode},
     Outcome,
 };
 use crate::arm;
@@ -502,6 +502,50 @@ pub fn check(details: &Details, ran: &Ran<'_>) -> Result<(), String> {
         _ => return Err("a witness of another scenario".into()),
     }
     Ok(())
+}
+
+/// The side file of a run whose reads after a burst were timed: its hash and first line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sampled {
+    pub side_sha256: String,
+    pub baseline: Entry,
+}
+
+/// Applies the required readings to the whole side file of such a run.
+pub fn sampled(side: &Path) -> Outcome<Sampled> {
+    let bytes = fs::read(side)?;
+    let lines = entries(side)?;
+    required(&lines, arm::ARM == "rocksdb")?;
+    for point in ["burst", "reads-end"] {
+        if !lines.iter().any(|line| line.point == point) {
+            return Err(format!("the side file has no {point} line").into());
+        }
+    }
+    Ok(Sampled {
+        side_sha256: sha256_hex(&bytes),
+        baseline: lines.into_iter().next().ok_or("the side file is empty")?,
+    })
+}
+
+/// A measuring run with a read after a burst was sampled, and no other run says it was.
+pub fn check_sampled(record: &Record) -> Result<(), String> {
+    let after =
+        |phase: &PhaseRecord| phase.kind == "read" && phase.details["observation"] == "post_burst";
+    let wanted = record.mode == RunMode::Measure && record.phases.iter().any(after);
+    let Some(sampled) = &record.series else {
+        return match wanted {
+            true => Err("a measured read after a burst, and no samples".into()),
+            false => Ok(()),
+        };
+    };
+    if !wanted || !is_sha256(&sampled.side_sha256) {
+        return Err("samples that are not of a measured read after a burst".into());
+    }
+    required(
+        slice::from_ref(&sampled.baseline),
+        record.build.engine == "rocksdb",
+    )
 }
 
 /// Applies the required readings and points to the whole side file, and gives its hash and first

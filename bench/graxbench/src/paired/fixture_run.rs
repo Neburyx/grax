@@ -87,8 +87,13 @@ impl FixtureInput {
 }
 
 fn cell_named(fixture: &Fixture, name: &str) -> Outcome<reads::Cell> {
+    let planted = name == read_phase::PLANTED;
+    let of = if planted { "full-scan" } else { name };
     let mut cells = reads::cells(fixture).into_iter();
-    let cell = cells.find(|cell| cell.name == name);
+    let cell = cells.find(|cell| cell.name == of).map(|mut cell| {
+        cell.name = name.into();
+        cell
+    });
     Ok(cell.ok_or_else(|| format!("the fixture has no cell {name}"))?)
 }
 
@@ -358,7 +363,23 @@ pub struct ReadDetails {
     pub digest: String,
     /// The cell's own warm-up reads, beside the run's.
     pub warm_up: Option<WarmUpReads>,
+    /// Of a measured read right after a burst, and no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<read_phase::Window>,
 }
+
+/// A read phase of a record for a cell the build cannot express: nothing was read.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotExpressible {
+    pub cell: String,
+    pub observation: Observation,
+    pub seed: u64,
+    pub count: u64,
+    pub not_expressible: String,
+}
+
+const PLANTED_MEASURED: &str = "a planted cell is not measured";
 
 /// A run's fixture and proof, held to each other and to the copy it is to read.
 pub struct Admitted {
@@ -401,10 +422,13 @@ pub fn admit(path: &Path, run: &Run, input: &FixtureInput, mode: &Mode) -> Outco
     if let Some(why) = not_warmed(&run.cell).or_else(|| not_sampled(&run.cell)) {
         return Err(why.into());
     }
-    if run.cell.phases.iter().find_map(scenario_of).is_some() {
+    let measuring = matches!(mode, Mode::Measure(_));
+    let after_burst = |phase: &Phase| matches!(phase, Phase::Read { observation, .. } if *observation == Observation::PostBurst);
+    if run.cell.phases.iter().find_map(scenario_of).is_some()
+        || (measuring && run.cell.phases.iter().any(after_burst))
+    {
         side_file(path, run)?;
     }
-    let measuring = matches!(mode, Mode::Measure(_));
     let reads = |phase: &&Phase| {
         matches!(
             phase,
@@ -443,6 +467,9 @@ pub fn admit(path: &Path, run: &Run, input: &FixtureInput, mode: &Mode) -> Outco
             _ => None,
         };
         if let Some((cell, count)) = asked {
+            if measuring && cell == read_phase::PLANTED {
+                return Err(PLANTED_MEASURED.into());
+            }
             if measuring && cell_named(&fixture, &cell)?.count != count {
                 return Err("a measuring run reads as many as the table says".into());
             }
@@ -508,6 +535,9 @@ impl Admitted {
     /// Makes each cell's own warm-up reads.
     pub(super) fn warm(&self, opened: &mut Opened, planned: &[Planned]) -> Outcome<()> {
         for planned in planned {
+            if arm::inexpressible(&planned.cell).is_some() {
+                continue;
+            }
             opened.warm_cell(cell_named(&self.fixture, &planned.cell)?.read, planned)?;
         }
         Ok(())
@@ -525,6 +555,9 @@ impl Admitted {
         planned: &Planned,
         warm: bool,
         clock: Option<&mut dyn FnMut() -> Duration>,
+        // The last commit's return, of a measured read right after a burst.
+        // With what the readings since that commit took, added to here.
+        since: Option<(Duration, &mut u64)>,
     ) -> Outcome<PhaseRecord> {
         let Phase::Read {
             cell,
@@ -535,8 +568,26 @@ impl Admitted {
         else {
             return Err("not a read phase".into());
         };
+        if let Some(why) = arm::inexpressible(cell) {
+            let details = NotExpressible {
+                cell: cell.clone(),
+                observation: *observation,
+                seed: *seed,
+                count: *count,
+                not_expressible: why.into(),
+            };
+            return Ok(PhaseRecord::new("read", &details, Figures::new())?);
+        }
         let read = cell_named(&self.fixture, cell)?.read;
-        let p99 = read_phase::run(database, read, planned, clock)?;
+        let (p99, window) = match (clock, since) {
+            (Some(clock), Some((since, earlier))) => {
+                let made = read_phase::run_window(database, read, planned, clock, since, *earlier)?;
+                let taken = made.1.as_ref().map_or(0, read_phase::Window::reading_nanos);
+                *earlier = earlier.saturating_add(taken);
+                made
+            }
+            (clock, _) => (read_phase::run(database, read, planned, clock)?, None),
+        };
         let details = ReadDetails {
             cell: cell.clone(),
             observation: *observation,
@@ -549,6 +600,7 @@ impl Admitted {
                 seed: super::observe::WARM_UP_SEED,
                 count: planned.warm_up.len() as u64,
             }),
+            window,
         };
         let figures: Figures = p99
             .map(|p99| {
@@ -722,9 +774,12 @@ pub fn check_reads(record: &Record) -> Result<(), String> {
     let disk_waits = record.cell["disk_waits"].as_bool() == Some(true);
     let mut done = Done::default();
     let mut held = input.loaded;
+    // What the backlog readings since the last commit took.
+    let mut earlier = 0_u64;
     for phase in &record.phases {
         match phase.kind.as_str() {
             "apply" => {
+                earlier = 0;
                 let end = phase.details["end"].as_u64().unwrap_or(held);
                 done.apply(end > held);
                 held = end;
@@ -768,6 +823,25 @@ pub fn check_reads(record: &Record) -> Result<(), String> {
                 };
                 scenario::check(&details, &ran)?;
             }
+            "read" if phase.version == 1 && phase.details.get("not_expressible").is_some() => {
+                let details = NotExpressible::deserialize(&phase.details)
+                    .map_err(|error| format!("a read phase: {error}"))?;
+                of_base(details.observation, input.base)?;
+                let cell = cell_named(&fixture, &details.cell).map_err(failed)?;
+                done.read(cell.read, details.observation)?;
+                if warm && details.observation == Observation::PostBurst {
+                    return Err(WARMED_BURST.into());
+                }
+                if measuring && details.count != cell.count {
+                    return Err("a measuring run reads as many as the table says".into());
+                }
+                if details.not_expressible.is_empty() || !phase.figures.is_empty() {
+                    return Err("a cell not expressed has a reason and no figure".into());
+                }
+                if measuring && details.cell == read_phase::PLANTED {
+                    return Err(PLANTED_MEASURED.into());
+                }
+            }
             "read" if phase.version == 1 => {
                 let details = ReadDetails::deserialize(&phase.details)
                     .map_err(|error| format!("a read phase: {error}"))?;
@@ -808,6 +882,30 @@ pub fn check_reads(record: &Record) -> Result<(), String> {
                     )
                 {
                     return Err("a measured read has no p99".into());
+                }
+                let figure = |name| match phase.figures.get(name) {
+                    Some(Figure::Measured { value }) => Some(*value),
+                    _ => None,
+                };
+                match (&details.window, measuring && after_write) {
+                    (None, false) => {}
+                    (Some(window), true) => {
+                        let timed = figure(GAP_FIGURE).zip(figure(READ_FIGURE));
+                        let (gap, p99) = timed.ok_or("a window with no gap or p99")?;
+                        let engine = &record.build.engine;
+                        // A miss returns nothing: its rows are the control reads'.
+                        let rows = match cell.read {
+                            reads::Read::AbsentType { .. } => 0,
+                            _ => details.rows,
+                        };
+                        window.check(details.count, gap, p99, rows, earlier, engine)?;
+                        earlier = earlier.saturating_add(window.reading_nanos());
+                    }
+                    _ => {
+                        return Err(
+                            "a window goes with a measured read after a burst, and no other".into(),
+                        )
+                    }
                 }
             }
             _ => {}
@@ -973,6 +1071,8 @@ mod tests {
     fn measure(store: &Path, run: &Run, ended: &mut dyn FnMut() -> Outcome<()>) -> Outcome<Record> {
         let mut run = run.clone();
         keep_beside(&mut run, store);
+        let side = format!("{}-side", store.display());
+        run.supplied.series.get_or_insert(side);
         let mut now = Duration::ZERO;
         let mut clock = || {
             now += Duration::from_nanos(1);
@@ -2135,6 +2235,69 @@ mod tests {
             assert!(untold.check().is_err(), "{name}");
         }
         assert_eq!(Record::read(&record.write().unwrap()).unwrap(), record);
+        // Each read after the burst, its backlog readings and the run's samples.
+        assert!(record.series.is_some());
+        assert!(record.byte_notes.as_deref().unwrap().contains("side file"));
+        for phase in &record.phases[1..] {
+            let window = &phase.details["window"];
+            let count = phase.details["count"].as_u64().unwrap() as usize;
+            assert_eq!(window["starts_nanos"].as_array().unwrap().len(), count);
+            assert_eq!(window["note"], read_phase::BACKLOG_NOTE);
+        }
+        let refused = |change: &dyn Fn(&mut Record)| {
+            let mut wrong = record.clone();
+            change(&mut wrong);
+            wrong.check().unwrap_err()
+        };
+        assert_eq!(
+            refused(&|r| r.series = None),
+            "a measured read after a burst, and no samples"
+        );
+        refused(&|r| r.series.as_mut().unwrap().side_sha256.clear());
+        refused(&|r| r.series.as_mut().unwrap().baseline.point = "reads".into());
+        assert_eq!(
+            refused(&|r| {
+                r.phases[1]
+                    .details
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("window");
+            }),
+            "a window goes with a measured read after a burst, and no other"
+        );
+        refused(&|r| r.phases[2].details["window"]["starts_nanos"][0] = json!(0));
+        refused(&|r| r.phases[2].details["window"]["pauses_nanos"] = json!(u64::MAX));
+        // The second cell counts every reading of the first, of 1 ns each by this clock.
+        let first = record.phases[1].details["window"]["backlog"].as_array();
+        let first: u64 = first.unwrap().len() as u64;
+        assert_eq!(first, 101);
+        let second = &record.phases[2].details["window"];
+        assert_eq!(second["earlier_nanos"], first);
+        assert_eq!(
+            refused(&|r| r.phases[2].details["window"]["earlier_nanos"] = json!(0)),
+            "not the time of the earlier cells' readings"
+        );
+        // A cell said to be inexpressible is still held to the table's count.
+        let unread = |count: u64| {
+            let mut wrong = record.clone();
+            wrong.cell["phases"][2]["count"] = json!(count);
+            let asked = &wrong.cell["phases"][2];
+            let details = json!({"cell": asked["cell"], "observation": asked["observation"],
+                "seed": asked["seed"], "count": count, "not_expressible": "no such read"});
+            wrong.phases[2] = PhaseRecord::new("read", &details, Figures::new()).unwrap();
+            wrong.check()
+        };
+        let count = cell_named(&fixture, "label-scan").unwrap().count;
+        unread(count).unwrap();
+        assert_eq!(
+            unread(count - 1).unwrap_err(),
+            "a measuring run reads as many as the table says"
+        );
+        let mut taken = run.clone();
+        taken.supplied.series = Some(base.proof.to_str().unwrap().into());
+        let ended = &mut || panic!("the run was not refused at its start");
+        let said = measure(&base.copy("side-taken"), &taken, ended).unwrap_err();
+        assert_eq!(said.to_string(), "the side file is there already");
         let mut ungapped = record.clone();
         ungapped.phases[2].figures.remove(GAP_FIGURE);
         assert!(ungapped.check().is_err());
@@ -2206,6 +2369,39 @@ mod tests {
             let said = measure(&base.copy(name), &run, ended).unwrap_err();
             assert_eq!(said.to_string(), OTHER_BURST);
         }
+    }
+
+    #[test]
+    fn a_cell_no_build_expresses_is_named_with_its_reason_and_never_measured() {
+        let base = Prepared::new("run-planted");
+        let phases = vec![read(read_phase::PLANTED, 1), read("full-scan", 1)];
+        for warm in [false, true] {
+            let run = asked(&cell(warm, phases.clone()), &base.proof);
+            let record = check_ok(&base.copy(&format!("warm-{warm}")), &run);
+            let planted = &record.phases[0];
+            let reason = arm::inexpressible(read_phase::PLANTED).unwrap();
+            assert_eq!(planted.details["not_expressible"], reason);
+            assert_eq!(planted.details["cell"], read_phase::PLANTED);
+            assert!(planted.details.get("rows").is_none() && planted.figures.is_empty());
+            assert!(record.phases[1].details.get("rows").is_some());
+            assert_eq!(Record::read(&record.write().unwrap()).unwrap(), record);
+            let refused = |change: fn(&mut Record)| {
+                let mut wrong = record.clone();
+                change(&mut wrong);
+                wrong.check().unwrap_err()
+            };
+            refused(|r| r.phases[0].details["not_expressible"] = json!(""));
+            refused(|r| r.phases[0].details["rows"] = json!(0));
+            refused(|r| r.phases[0].details["cell"] = json!("full-scan"));
+        }
+        let mut run = asked(
+            &cell(false, vec![read(read_phase::PLANTED, 1)]),
+            &base.proof,
+        );
+        measuring(&mut run);
+        let ended = &mut || panic!("the run was not refused at its start");
+        let said = measure(&base.copy("measured"), &run, ended).unwrap_err();
+        assert_eq!(said.to_string(), "a planted cell is not measured");
     }
 
     #[test]

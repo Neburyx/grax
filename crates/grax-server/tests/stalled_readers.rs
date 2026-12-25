@@ -426,9 +426,14 @@ async fn a_stalled_grpc_stream_is_released_and_its_connection_kept() {
     assert!(!cut);
     let last =
         proto::RowBatch::decode(*other_messages.last().expect("a message")).expect("a batch");
+    let Some(proto::row_batch::Body::Terminal(terminal)) = last.body else {
+        panic!("the other call has no terminal message");
+    };
+    let end = proto::proto_to_terminal_envelope(&terminal).expect("a terminal");
     assert!(
-        matches!(last.body, Some(proto::row_batch::Body::Terminal(_))),
-        "the other call did not finish whole"
+        matches!(&end.body, WireTerminalBody::Clean { stats } if stats.rows_returned == 100),
+        "the other call did not finish whole: {:?}",
+        end.body
     );
 
     // Given room, the released stream ends as cancelled, inside the message it was sending.

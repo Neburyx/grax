@@ -357,7 +357,7 @@ they refuse gets its request id and access line there:
 
 | RPC | Shape | Purpose |
 |---|---|---|
-| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch. A read cut off by its deadline or by cancel once it is streaming still ends with status OK: read the terminal before treating the rows as complete. Cut off before its first columns, it ends with `DEADLINE_EXCEEDED` or `CANCELLED` |
+| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch. A read cut off by its deadline or by cancel once it is streaming still ends with status OK (unless the client had stopped taking it): read the terminal before treating the rows as complete. Cut off before its first columns, it ends with `DEADLINE_EXCEEDED` or `CANCELLED` |
 | `Schema` | unary | Enumerate the database schema |
 | `Health` | unary | Service health/introspection |
 | `Cancel` | unary | Cancel a query |
@@ -476,13 +476,13 @@ timing differs by where in the lifecycle the read is. A streamed result whose ne
 has not taken for `slow_client_timeout` (over HTTP/1, a quarter as long again after the socket last
 took bytes) gives up its execution slot, inflight slot, memory and snapshot; one past its deadline
 or cancelled does so within about a second. A released gRPC stream drops what it had still to send.
-Once the client makes room, it ends with its terminal message where the release fell between two
-messages, and otherwise, part of a message having been sent, with the status `CANCELLED`
-(`DEADLINE_EXCEEDED` for a deadline) and no terminal message. It is never a complete result. A read
-handle consumed directly is cancelled when its consumer leaves the row channel full for
-`slow_client_timeout`; the HTTP and gRPC transports do not apply that limit to the reads they
-stream. A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes,
-until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`.
+Once the client makes room, it ends with its terminal message where all the server had handed over
+for sending had been sent, and otherwise with the status `CANCELLED` (`DEADLINE_EXCEEDED` for a
+deadline) and no terminal message. It is never a complete result. A read handle consumed directly is
+cancelled when its consumer leaves the row channel full for `slow_client_timeout`; the HTTP and gRPC
+transports do not apply that limit to the reads they stream. A read's buffered JSON answer keeps its
+inflight slot, and the charge for its own bytes, until it is sent; an answer that does not fit the
+memory ceiling is refused with `ResourceLimit`.
 
 A read cancelled **while still queued** (not yet holding an execution permit) releases its inflight
 permit and channel-slot reservation immediately, and the next FIFO waiter proceeds right away; a
@@ -498,13 +498,13 @@ whose request body is still arriving, is not closed for this. The client must re
 credit within the limit: with a 2 MiB window, returned in halves, that is about 35 KiB/s at the
 default.
 
-Until its connection closes, a released stream still holds a task, its stream state and at most one
-16 KiB piece of its response, with the encoder's buffer of up to one message where the release fell
-between two. Only a streamed read is released: the single answer of a gRPC write or unary call that
-is not taken, beside a call that is still served, stays held, up to the response size cap, until the
-connection closes. Each connection, on either port, has at most 200 streams open, which bounds that.
-A further call waits in the client until one ends, a `Cancel` among them: a program with that many
-results open cancels from a second connection, or drops the streams.
+Until its connection closes, a released stream still holds a task, its stream state and at most two
+16 KiB pieces of its response, with the encoder's buffer of up to one message where its last message
+had been sent whole. Only a streamed read is released: the single answer of a gRPC write or unary
+call that is not taken, beside a call that is still served, stays held, up to the response size cap,
+until the connection closes. Each connection, on either port, has at most 200 streams open, which
+bounds that. A further call waits in the client until one ends, a `Cancel` among them: a program
+with that many results open cancels from a second connection, or drops the streams.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the

@@ -13,8 +13,9 @@
 //!
 //! The HTTP/2 stack asks a body for more only once the client has made room, so nothing can be
 //! sent to a client that makes none. A released gRPC response therefore drops what it had still to
-//! send: between two messages the terminal that says why follows, and inside one the stream ends
-//! with a status instead, so it cannot end as a complete result. The connection is left to its own
+//! send: with nothing left of what it had been handed, the terminal that says why follows, and
+//! otherwise the stream ends with a status instead, so it cannot end as a complete result and no
+//! terminal counts rows that were dropped. The connection is left to its own
 //! rule, which fails it only when every call on it waits.
 //!
 //! The lock on the read is held for one synchronous poll or one release, never across an await.
@@ -357,9 +358,9 @@ impl Response {
     }
 
     /// Drop what is still to be sent, and give the body to be dropped with it where no further
-    /// message may follow: one was cut short, or what is dropped held the end of the result.
+    /// message may follow: something of what it had handed over is not sent.
     fn give_up(&mut self, released: Option<Code>) -> Option<tonic::body::Body> {
-        let ends_here = self.open > 0 || (released.is_none() && !self.rest.is_empty());
+        let ends_here = self.open > 0 || !self.rest.is_empty();
         self.rest = Bytes::new();
         self.open = 0;
         if !ends_here {

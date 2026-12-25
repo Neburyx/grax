@@ -45,7 +45,7 @@ use tokio::net::TcpListener;
 
 use crate::grpc::{spawn_grpc_listener, GrpcConfig, GrpcListenerError};
 use crate::http::{router_with_request_limit, DEFAULT_MAX_REQUEST_BYTES};
-use crate::write_limit::WriteLimitedListener;
+use crate::write_limit::{ConnectionHandle, WriteLimitedListener};
 use crate::ExecutionService;
 
 /// The dedicated HTTP-listener configuration (Design Decision D7) — separate from the transport-neutral
@@ -404,8 +404,11 @@ fn build_http_graceful(
         stopping_limit: service.stopping_limit(),
     };
     let router = router_of(service, cfg);
-    let served = axum::serve(listener, router.into_make_service())
-        .with_graceful_shutdown(async move { receiver.wait_for_stop().await }); // async move OWNS receiver (Send+'static)
+    let served = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<ConnectionHandle>(),
+    )
+    .with_graceful_shutdown(async move { receiver.wait_for_stop().await }); // async move OWNS receiver (Send+'static)
     async move { served.await.map_err(ListenerError::Io) }
 }
 
@@ -450,14 +453,17 @@ fn build_http_graceful_observed(
         stopping_limit: service.stopping_limit(),
     };
     let router = router_of(service, cfg);
-    let served =
-        axum::serve(listener, router.into_make_service()).with_graceful_shutdown(async move {
-            // async move OWNS receiver (Send+'static)
-            receiver.wait_for_stop().await;
-            if let Some(tx) = stop_observed {
-                let _ = tx.send(());
-            }
-        });
+    let served = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<ConnectionHandle>(),
+    )
+    .with_graceful_shutdown(async move {
+        // async move OWNS receiver (Send+'static)
+        receiver.wait_for_stop().await;
+        if let Some(tx) = stop_observed {
+            let _ = tx.send(());
+        }
+    });
     async move { served.await.map_err(ListenerError::Io) }
 }
 

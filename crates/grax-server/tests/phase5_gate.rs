@@ -4246,7 +4246,13 @@ mod phase5_gate {
             )
         };
         let response = post_query_response(app, &request).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        if response.status() != StatusCode::OK {
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("collect refusal body");
+            panic!("{status}: {}", String::from_utf8_lossy(&body));
+        }
 
         // Do not poll the body until the final send has timed out and the producer has exited.
         assert!(

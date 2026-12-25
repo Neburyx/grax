@@ -2552,6 +2552,39 @@ mod tests {
         result
     }
 
+    /// The nodes and the last commit of a backup, opened as a store.
+    fn opened(path: &std::path::Path) -> (u64, u64) {
+        let store = grax_storage::Database::open(path).expect("open the backup");
+        (
+            store.node_count().expect("count"),
+            store.commit_seq().expect("sequence"),
+        )
+    }
+
+    #[test]
+    fn a_backup_holds_the_writes_before_its_cut_and_none_after() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-cut");
+            let root = rooted(&run, "cut");
+            let first = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+            let second = run.write();
+            latch.0.open();
+
+            let report = backed.recv_timeout(BOUND).expect("a result").expect("ok");
+            runtime().block_on(first).expect("the first write");
+            runtime().block_on(second).expect("the second write");
+            assert_eq!(opened(&root.0.join("a")), (1, report.commit_seq));
+            runtime()
+                .block_on(run.service.backup("b"))
+                .expect("a later backup");
+            assert_eq!(opened(&root.0.join("b")).0, 2);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
     #[test]
     fn a_backup_and_a_compaction_refuse_each_other() {
         bounded(|| {
@@ -2583,6 +2616,36 @@ mod tests {
             );
             pause.release();
             runtime().block_on(running).expect("the compaction");
+        });
+    }
+
+    #[test]
+    fn shutdown_cancels_a_backup_and_says_so() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-shutdown");
+            let root = rooted(&run, "shutdown");
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+
+            let shutdown = shut_down(&run.service);
+            // The writer still holds the lane: only the cancellation ends the wait for it.
+            let result = backed.recv_timeout(BOUND).expect("a result");
+            assert!(matches!(result, Err(BackupError::Cancelled)), "{result:?}");
+            latch.0.open();
+            drop(runtime().block_on(write));
+
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+            assert_eq!(report.step_outcomes(), steps_except(&[]));
+            assert_eq!(report.release_status(), Some(RELEASED));
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(
+                (operation.kind, operation.outcome),
+                (OperationKind::Backup, OperationOutcome::Stopped)
+            );
+            assert_eq!(root.names(), Vec::<std::ffi::OsString>::new());
+            let after = runtime().block_on(run.service.backup("a"));
+            assert!(matches!(after, Err(BackupError::ShuttingDown)), "{after:?}");
         });
     }
 

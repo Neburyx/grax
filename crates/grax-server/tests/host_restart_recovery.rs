@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    decode_index_list, decode_response, decode_schema_response, WireCell, WireQueryHandle,
-    WireResponseBody, WIRE_VERSION,
+    decode_index_list, decode_response, decode_schema_response, from_json, WireCell, WireErrorCode,
+    WireQueryHandle, WireResponseBody, WireTerminalBody, WireTerminalEnvelope, WIRE_VERSION,
 };
 
 const BOUND: Duration = Duration::from_secs(60);
@@ -33,7 +33,8 @@ const CHANGES: [&str; 7] = [
     "CREATE INDEX ON :Person(name)",
 ];
 
-/// Refused when it commits, because the node still has an edge: nothing of it may be seen later.
+/// Fails during execution: the delete is refused because the node still has an edge, after a
+/// property was set. Nothing of it may be seen later.
 const REFUSED: &str = r#"MATCH (p:Person {name: "Ada"}) SET p.unsaved = 1 DELETE p"#;
 
 const PEOPLE: &str = "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY name";
@@ -199,6 +200,11 @@ fn change(address: SocketAddr) {
     }
     let (status, body) = query(address, REFUSED).unwrap();
     assert_ne!(status, 200, "{body}");
+    let refused: WireTerminalEnvelope = from_json(&body).expect("an error");
+    match refused.body {
+        WireTerminalBody::Error { code, .. } => assert_eq!(code, WireErrorCode::NodeHasEdges),
+        other => panic!("expected an error, got {other:?}"),
+    }
     let deadline = Instant::now() + BOUND;
     loop {
         let listed = decode_index_list(admin(address, "/indexes").as_bytes()).expect("a list");
@@ -352,7 +358,7 @@ fn after_a_kill_the_next_server_reads_every_acknowledged_write() {
     while acknowledged.load(Ordering::SeqCst) < ENOUGH {
         assert!(!writer.is_finished(), "the writer stopped early");
         assert!(Instant::now() < deadline, "the writes did not arrive");
-        thread::yield_now();
+        thread::sleep(Duration::from_millis(1));
     }
     let (status, said) = first.kill();
     writer.join().unwrap();
@@ -365,7 +371,8 @@ fn after_a_kill_the_next_server_reads_every_acknowledged_write() {
         assert!(!said.contains(event), "{said}");
     }
     let acknowledged = acknowledged.load(Ordering::SeqCst);
-    assert!(fixture.log_bytes() > 0, "nothing flushed");
+    let logged = fixture.log_bytes();
+    assert!(logged > 0, "the kill left no log");
 
     let second = Server::start(&fixture.root);
     assert_eq!(surface(second.http), before);
@@ -383,6 +390,10 @@ fn after_a_kill_the_next_server_reads_every_acknowledged_write() {
     run(second.http, &format!("CREATE (:Tick {{n: {found}}})"));
     assert_eq!(rows(second.http, TICKS), numbered(found + 1));
     let said = second.stop();
-    assert!(startup_figure(&said, "log_bytes_before_open") > 0, "{said}");
+    assert_eq!(
+        startup_figure(&said, "log_bytes_before_open"),
+        logged,
+        "{said}"
+    );
     fixture.remove();
 }

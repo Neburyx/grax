@@ -113,11 +113,13 @@ pub fn http_status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::RequestTooLarge | ErrorCode::WriteTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         // 429 Too Many Requests — distinct from the 503 capacity/contention family.
         ErrorCode::Busy => StatusCode::TOO_MANY_REQUESTS,
-        // 503 Service Unavailable — server-side capacity/contention/unavailability, retryable.
+        // 503 Service Unavailable — server-side capacity/contention/unavailability. All but
+        // `StorageUnavailable`, which lasts until a restart, may be retried.
         ErrorCode::ResourceLimit
         | ErrorCode::DatabaseBusy
         | ErrorCode::Cancelled
-        | ErrorCode::MigrationRequired => StatusCode::SERVICE_UNAVAILABLE,
+        | ErrorCode::MigrationRequired
+        | ErrorCode::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         // 504 Gateway Timeout.
         ErrorCode::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
         // 500 Internal Server Error — server-side/systemic; nothing the client can fix by changing

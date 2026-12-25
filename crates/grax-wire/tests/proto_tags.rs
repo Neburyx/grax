@@ -6,7 +6,7 @@
 //!   checked against the spec's arm table, and the RPC types against tonic's bounds.
 //! - **Encode leg:** every message is encoded by prost with sentinel fields, exhaustively and one
 //!   field at a time, and the raw `(field number, wire type)` keys must be the descriptor's.
-//! - **`ErrorCode` order:** values 1..=39 follow `grax_core::ErrorCode`'s declaration order.
+//! - **`ErrorCode` order:** values 1..=40 follow `grax_core::ErrorCode`'s declaration order.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -21,7 +21,7 @@ const SPEC: &str = include_str!("../../../spec/wire-format.md");
 
 /// Criterion 1-ii's completeness counts: enum values per enum and arms per oneof.
 const ENUM_VALUES: [(&str, usize); 5] = [
-    ("ErrorCode", 40),
+    ("ErrorCode", 41),
     ("ExecutionMode", 4),
     ("IndexJobState", 7),
     ("ServiceState", 6),
@@ -1643,7 +1643,7 @@ fn encode_leg_comparator_rejects_wrong_keys() {
 // `ErrorCode` order
 // ---------------------------------------------------------------------------------------------
 
-const CORE_CODES: [grax_core::ErrorCode; 39] = {
+const CORE_CODES: [grax_core::ErrorCode; 40] = {
     use grax_core::ErrorCode::*;
     [
         SyntaxError,
@@ -1685,6 +1685,7 @@ const CORE_CODES: [grax_core::ErrorCode; 39] = {
         InternalError,
         ResponseBufferOverflow,
         SchedulerStopped,
+        StorageUnavailable,
     ]
 };
 
@@ -1710,7 +1711,7 @@ fn core_error_code_order() -> Vec<String> {
 #[test]
 fn error_code_order_is_grax_core_declaration_order() {
     let order = core_error_code_order();
-    assert_eq!(order.len(), 39);
+    assert_eq!(order.len(), 40);
     let runtime: Vec<String> = CORE_CODES.iter().map(|code| format!("{code:?}")).collect();
     assert_eq!(runtime, order, "the runtime list is the declaration order");
 
@@ -1719,7 +1720,7 @@ fn error_code_order_is_grax_core_declaration_order() {
         .iter()
         .map(|(name, number)| (name.as_str(), *number))
         .collect();
-    assert_eq!(parsed.len(), 40);
+    assert_eq!(parsed.len(), 41);
     assert_eq!(parsed.get("Unspecified"), Some(&0));
     for (position, (name, core)) in order.iter().zip(CORE_CODES).enumerate() {
         let number = i32::try_from(position + 1).expect("small");

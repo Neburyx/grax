@@ -167,6 +167,7 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
         // Transient unavailability (distinct from client-retryable `Busy`).
         ErrorCode::DatabaseBusy => Code::Unavailable,
         ErrorCode::IoError => Code::Unavailable,
+        ErrorCode::StorageUnavailable => Code::Unavailable,
         // Not found.
         ErrorCode::NodeNotFound => Code::NotFound,
         ErrorCode::EdgeNotFound => Code::NotFound,

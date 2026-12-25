@@ -835,7 +835,7 @@ fn json_float_comparator_self_test() {
 // ---- piece 5b: HTTP/gRPC error-code parity ------------------------------------------------------
 
 /// Every core code with its wire spelling, written out independently of the `From` impls.
-const ALL_CODE_PAIRS: [(ErrorCode, WireErrorCode); 39] = [
+const ALL_CODE_PAIRS: [(ErrorCode, WireErrorCode); 40] = [
     (ErrorCode::SyntaxError, WireErrorCode::SyntaxError),
     (
         ErrorCode::UnsupportedStatement,
@@ -911,6 +911,10 @@ const ALL_CODE_PAIRS: [(ErrorCode, WireErrorCode); 39] = [
         WireErrorCode::ResponseBufferOverflow,
     ),
     (ErrorCode::SchedulerStopped, WireErrorCode::SchedulerStopped),
+    (
+        ErrorCode::StorageUnavailable,
+        WireErrorCode::StorageUnavailable,
+    ),
 ];
 
 /// A PROFILE partial plan: uniformly profiled, canonical `time_coarse`.
@@ -1019,6 +1023,7 @@ fn core_row(code: ErrorCode) -> usize {
         ErrorCode::InternalError => 36,
         ErrorCode::ResponseBufferOverflow => 37,
         ErrorCode::SchedulerStopped => 38,
+        ErrorCode::StorageUnavailable => 39,
     }
 }
 
@@ -1063,6 +1068,7 @@ fn wire_row(code: WireErrorCode) -> usize {
         WireErrorCode::InternalError => 36,
         WireErrorCode::ResponseBufferOverflow => 37,
         WireErrorCode::SchedulerStopped => 38,
+        WireErrorCode::StorageUnavailable => 39,
     }
 }
 

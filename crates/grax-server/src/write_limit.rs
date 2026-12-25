@@ -41,7 +41,7 @@ use tokio::time::{Instant, Sleep};
 use crate::listener_control::StopListeners;
 
 /// How often within the limit a connection that is doing nothing is looked at.
-const TRIES_PER_LIMIT: u32 = 4;
+pub(crate) const TRIES_PER_LIMIT: u32 = 4;
 const SHORTEST_PAUSE: Duration = Duration::from_millis(1);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

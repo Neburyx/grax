@@ -473,14 +473,14 @@ shows it.
 
 A client that stops reading or disconnects does not hold a read indefinitely, though reclamation
 timing differs by where in the lifecycle the read is. A streamed HTTP result whose next piece the
-client has not taken for `slow_client_timeout` gives up its execution slot, inflight slot, memory
-and snapshot; one past its deadline or cancelled does so within about a second. A gRPC read, or a
-read handle consumed directly, is cancelled when its consumer leaves the row channel full for
-`slow_client_timeout`. A read's buffered JSON answer keeps its inflight slot, and the charge for its
-own bytes, until it is sent; an answer that does not fit the memory ceiling is refused with
-`ResourceLimit`. Over gRPC there is one exception: a call whose client takes none of its response
-keeps its inflight slot and the batches queued for it, with their memory, for as long as its
-connection lasts.
+client has not taken for `slow_client_timeout` (over HTTP/1, a quarter as long again after the
+socket last took bytes) gives up its execution slot, inflight slot, memory and snapshot; one past
+its deadline or cancelled does so within about a second. A gRPC read, or a read handle consumed
+directly, is cancelled when its consumer leaves the row channel full for `slow_client_timeout`. A
+read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes, until it is
+sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`. Over gRPC
+there is one exception: a call whose client takes none of its response keeps its inflight slot and
+the batches queued for it, with their memory, for as long as its connection lasts.
 
 A read cancelled **while still queued** (not yet holding an execution permit) releases its inflight
 permit and channel-slot reservation immediately, and the next FIFO waiter proceeds right away; a

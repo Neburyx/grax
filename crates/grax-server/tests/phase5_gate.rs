@@ -4233,7 +4233,7 @@ mod phase5_gate {
         seed_many(&db, rows);
         let config = ServerConfig {
             batch_channel_capacity: 1,
-            slow_client_timeout: Duration::from_millis(50),
+            slow_client_timeout: Duration::from_secs(1),
             ..ServerConfig::default()
         };
         let svc = ExecutionService::start(db.clone(), config).expect("start service");

@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 use crate::config::NormalizedQueryDeadline;
 use crate::query_registry::QueryTerminalOutcome;
-use crate::write_limit::{CallTurn, ConnectionHandle};
+use crate::write_limit::{CallTurn, ConnectionHandle, TRIES_PER_LIMIT};
 use crate::ServerReadHandle;
 
 /// How long a piece may wait once the read has already ended for another reason: its deadline, a
@@ -209,6 +209,9 @@ fn release_if_stalled<R: StreamedRead>(
         .written
         .as_ref()
         .and_then(ConnectionHandle::last_write)
+        // A blocked connection is tried again only so often: room the client made since the last
+        // send is seen up to that much later.
+        .map(|sent| sent + limit / TRIES_PER_LIMIT)
         .max(progress.taken.as_deref().and_then(CallTurn::last_taken));
     let outcome = match ended {
         Some(outcome) if since.elapsed() >= limit.min(ENDED_GRACE) => outcome,

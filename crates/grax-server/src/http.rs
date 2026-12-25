@@ -615,6 +615,11 @@ impl StreamedRead for NdjsonBody {
         if let Some(handle) = self.handle.as_mut() {
             handle.end_unread(outcome);
         }
+        // Another end may have been recorded since `outcome` was chosen.
+        let winner = self.handle.as_ref().and_then(|h| h.terminal_outcome());
+        let outcome = winner
+            .filter(|winner| *winner != QueryTerminalOutcome::Clean)
+            .unwrap_or(outcome);
         self.current_batch = None;
         if let Poll::Ready(Some(item)) = self.finish_as(outcome) {
             ending.push_back(item);

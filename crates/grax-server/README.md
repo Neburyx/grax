@@ -135,16 +135,17 @@ the start goes no further, `event=stopping phase=startup` says so, what was acqu
 and the exit is `0` if that went well. The open itself is not interrupted. The shutdown waits for
 requests still being served at most `shutdown.transport_join_ms`, and one that outlasts it makes
 the exit `7`. After the shutdown of a service that was started, standard error gets, in this order:
-each step of the shutdown; how each listener ended; `event=late_close` where the database was closed
-late; how each log closed (`outcome=unknown` where that is not known); an `event=write` line for
-each write the shutdown waited for, with its status, code, whether its caller was answered and its
-`request_id`; how many there were (`event=writes`; the list is not claimed to be complete); what
-became of the database; `event=failed` where the shutdown or a panic is what failed
-the run, or the signal thread panicked, a failure of the
-start or of serving having been said before it; and last `event=exit`, with the exit class, `result`
-for the shutdown itself and `release` for the database. A run that started no service gets no
-`event=exit`. These lines can be lost when a log did not close in time or how it closed is not
-known. A standard error that is blocked otherwise holds the exit until the limit described below
+each step of the shutdown; how each listener ended; if the shutdown found a compaction or a backup
+running, how that stood when the shutdown's report was made, such as `event=operation kind=Backup
+outcome=Stopped waited_ms=12`; `event=late_close` where the database was closed late; how each log
+closed (`outcome=unknown` where that is not known); an `event=write` line for each write the
+shutdown waited for, with its status, code, whether its caller was answered and its `request_id`;
+how many there were (`event=writes`; the list is not claimed to be complete); what became of the
+database; `event=failed` where the shutdown or a panic is what failed the run, or the signal thread
+panicked, a failure of the start or of serving having been said before it; and last `event=exit`,
+with the exit class, `result` for the shutdown itself and `release` for the database. A run that
+started no service gets no `event=exit`. These lines can be lost when a log did not close in time
+or how it closed is not known. A standard error that is blocked otherwise holds the exit until the limit described below
 ends the process. If the thread that reads the signals panics, the server shuts down as for a stop
 and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure, such as a
 listener that panicked, the class is already decided and no `detail=signals` line is added. That

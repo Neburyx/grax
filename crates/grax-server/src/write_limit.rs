@@ -8,10 +8,11 @@
 //! slow client longer than the limit. While it is taking nothing, a send is therefore tried directly
 //! a few times within the limit, and only a buffer with no room at all for that long counts.
 //!
-//! A stopping listener waits for its connections, so from then on the bounds are short enough for
-//! its shutdown to see them end. A write that is blocked gets no longer than that. An HTTP/2
-//! connection also stays open until its client answers, and keeps a call whose client makes no room
-//! for it: one with no call that the server is still working on, on which nothing moves, is failed.
+//! A stopping listener waits for its connections, so from then on a blocked write gets no longer than
+//! lets its shutdown see the connection end. An HTTP/2 connection also stays open until its client
+//! answers, and keeps a call whose client makes no room for it: where calls are counted, as on the
+//! gRPC listener, one with no call that the server is still working on, on which nothing moves, is
+//! failed.
 
 use std::future::Future;
 use std::io;

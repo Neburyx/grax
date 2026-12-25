@@ -478,10 +478,20 @@ channel has a limit of its own: a read whose channel stays full for `slow_client
 even though its connection is kept, so a client that takes longer than that over one batch of large
 rows loses the read (at 256 KiB/s, a batch of 8 MiB at the default 30 s).
 
-Once a listener is stopping, both bounds on a connection shorten to `slow_client_timeout` or a quarter
-of the transport join deadline, whichever is less: a write that stays blocked that long fails the
-connection, and so does, for gRPC, that long with nothing moving and no call the server is still
-working on. A call whose client makes no room for its response does not count.
+Once a listener is stopping, the limit on a blocked write becomes `slow_client_timeout` or a quarter
+of the transport join deadline, whichever is less, and gRPC gains a second bound: a connection with
+no call the server is still working on, on which nothing moves for that long, is failed. A call whose
+client makes no room for its response does not count. The row channel's limit does not change.
+
+So the slowest client that is not cut is faster while stopping. At the defaults the bound is 7.5 s
+instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and
+220 KiB/s with a macOS client, from the same loopback measurements. Over gRPC the client must also
+return flow-control credit within the bound: with hyper's 2 MiB window, returned in 1 MiB steps, a
+client below about 140 KiB/s is cut part-way.
+
+The second bound is the gRPC listener's alone. The HTTP listener also speaks HTTP/2 and counts no
+calls there, so a client that is silent on such a connection can hold its shutdown until the join
+deadline.
 
 ## Lifecycle
 

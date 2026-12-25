@@ -6,6 +6,7 @@ import {
   objectOf,
   only,
   stringIn,
+  U32_MAX,
   U64_MAX,
   unsigned,
   versioned,
@@ -21,6 +22,7 @@ const LIMITS = {
   metadataEntries: 8,
   keyBytes: 64,
   valueBytes: 256,
+  identityBytes: 64,
 };
 
 export type Capability = { id: string; metadata: Map<string, string> };
@@ -34,6 +36,9 @@ export type Health = {
   schedulerId: bigint;
   configFingerprint: bigint;
   capabilities: Capability[];
+  storageEngine: string;
+  schemaVersion: bigint;
+  buildVersion: string;
 };
 
 const refuse = () => new WireError('invalid-metadata');
@@ -103,12 +108,26 @@ export function decodeHealth(text: string): Health {
     'scheduler_id',
     'config_fingerprint',
     'capabilities',
+    'storage_engine',
+    'schema_version',
+    'build_version',
   );
   const u64 = (name: string) => unsigned(text, member(members, name), U64_MAX);
   // Before the health fields, so that a newer advertisement is reported as such whatever they hold.
   const nested = members.get('capabilities');
   // Absent is an empty advertisement; `null` is not.
   const capabilities = nested ? nestedCapabilities(text, nested) : [];
+  // Neither an empty string nor a zero is a value: the protobuf form cannot tell it from absence.
+  const identity = (name: string) => {
+    const value = stringIn(text, member(members, name));
+    if (value === '' || utf8Length(value) > LIMITS.identityBytes) throw refuse();
+    return value;
+  };
+  const schemaVersion = () => {
+    const value = unsigned(text, member(members, 'schema_version'), U32_MAX);
+    if (value === 0n) throw refuse();
+    return value;
+  };
   return {
     state: known(text, member(members, 'state'), SERVICE_STATES),
     activeReads: u64('active_reads'),
@@ -118,5 +137,8 @@ export function decodeHealth(text: string): Health {
     schedulerId: u64('scheduler_id'),
     configFingerprint: u64('config_fingerprint'),
     capabilities,
+    storageEngine: identity('storage_engine'),
+    schemaVersion: schemaVersion(),
+    buildVersion: identity('build_version'),
   };
 }

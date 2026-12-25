@@ -122,7 +122,10 @@ const ADVERTISEMENT_MEMBERS: [&str; 2] = ["format_version", "entries"];
 
 const CAPABILITY_ENTRY_MEMBERS: [&str; 2] = ["id", "metadata"];
 
-const HEALTH_MEMBERS: [&str; 9] = [
+/// The longest `storage_engine` or `build_version` a health document may hold.
+const MAX_HEALTH_IDENTITY_BYTES: usize = 64;
+
+const HEALTH_MEMBERS: [&str; 12] = [
     "format_version",
     "state",
     "active_reads",
@@ -132,6 +135,9 @@ const HEALTH_MEMBERS: [&str; 9] = [
     "scheduler_id",
     "config_fingerprint",
     "capabilities",
+    "storage_engine",
+    "schema_version",
+    "build_version",
 ];
 
 /// Encodes `value` as canonical JSON.
@@ -592,7 +598,7 @@ pub fn decode_health_response(bytes: &[u8]) -> Result<WireHealthResponse, WireEr
         Some(span) => decode_capability_advertisement(span.get())?,
         None => WireCapabilityAdvertisement::default(),
     };
-    Ok(WireHealthResponse {
+    let health = WireHealthResponse {
         format_version: WireVersion::CURRENT,
         state: enum_member(&members, "state")?,
         active_reads: u64_member(&members, "active_reads")?,
@@ -602,7 +608,23 @@ pub fn decode_health_response(bytes: &[u8]) -> Result<WireHealthResponse, WireEr
         scheduler_id: u64_member(&members, "scheduler_id")?,
         config_fingerprint: u64_member(&members, "config_fingerprint")?,
         capabilities,
-    })
+        storage_engine: string_member(&members, "storage_engine")?,
+        schema_version: u32_member(&members, "schema_version")?,
+        build_version: string_member(&members, "build_version")?,
+    };
+    check_health_identity(&health)?;
+    Ok(health)
+}
+
+/// The bounds of the identity members, one rule for both encodings: protobuf cannot tell an empty
+/// string or a zero from an absent field, so neither is a value.
+pub(crate) fn check_health_identity(health: &WireHealthResponse) -> Result<(), WireError> {
+    let fits = |text: &str| !text.is_empty() && text.len() <= MAX_HEALTH_IDENTITY_BYTES;
+    if fits(&health.storage_engine) && health.schema_version != 0 && fits(&health.build_version) {
+        Ok(())
+    } else {
+        Err(WireError::InvalidMetadata)
+    }
 }
 
 /// The strict advertisement decode shared by [`decode_health_response`] and the advertisement's

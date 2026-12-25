@@ -442,6 +442,9 @@ fn health() -> WireHealthResponse {
         scheduler_id: 1,
         config_fingerprint: 2,
         capabilities: WireCapabilityAdvertisement::default(),
+        storage_engine: "e".to_owned(),
+        schema_version: 1,
+        build_version: "v".to_owned(),
     }
 }
 

@@ -742,7 +742,7 @@ fn proto_tag_numbers_match_descriptor_contract() {
     for (side, descriptor) in [("grax.proto", &proto), ("Rust", &rust)] {
         assert_eq!(descriptor.messages.len(), 41, "{side}: messages");
         let fields: usize = descriptor.messages.values().map(Vec::len).sum();
-        assert_eq!(fields, 114, "{side}: fields");
+        assert_eq!(fields, 117, "{side}: fields");
         let enums: Vec<(&str, usize)> = descriptor
             .enums
             .iter()
@@ -1313,6 +1313,9 @@ fn exhaustive_instances() -> Vec<(&'static str, Vec<u8>)> {
                 scheduler_id: 7,
                 config_fingerprint: 7,
                 capabilities: Some(d()),
+                storage_engine: s(),
+                schema_version: 7,
+                build_version: s(),
             }
             .encode_to_vec(),
         ),
@@ -1502,6 +1505,9 @@ fn per_field_instances() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         field!(HealthResponse, scheduler_id, 7),
         field!(HealthResponse, config_fingerprint, 7),
         field!(HealthResponse, capabilities, Some(d())),
+        field!(HealthResponse, storage_engine, s()),
+        field!(HealthResponse, schema_version, 7),
+        field!(HealthResponse, build_version, s()),
         field!(ErrorDetail, format_version, 7),
         field!(ErrorDetail, code, 1),
         field!(ErrorDetail, message, s()),
@@ -1561,8 +1567,8 @@ fn encode_leg_per_field_mode_sets_exactly_one_key() {
         .iter()
         .flat_map(|(m, fields)| fields.iter().map(move |f| (m.as_str(), f.name.as_str())))
         .collect();
-    assert_eq!(parsed.len(), 114);
-    assert_eq!(instances.len(), 114, "one row per field");
+    assert_eq!(parsed.len(), 117);
+    assert_eq!(instances.len(), 117, "one row per field");
     assert_eq!(
         covered, parsed,
         "the setters cover exactly the parsed fields"

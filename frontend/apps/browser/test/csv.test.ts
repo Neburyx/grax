@@ -127,6 +127,11 @@ describe('a result as CSV', () => {
       { type: 'path', db: DB, nodes: ['1', '2'], edges: ['3'] },
       '"path nodes 1, 2; relationships 3"',
     ],
+    [
+      'a one-node path, quoted for its ";" alone',
+      { type: 'path', db: DB, nodes: ['1'], edges: [] },
+      '"path nodes 1; relationships none"',
+    ],
   ])('writes %s', async (_, cell, field) => {
     expect(await written(cell)).toBe(field);
   });

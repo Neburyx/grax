@@ -191,6 +191,10 @@ pub(crate) trait Backend {
     /// a failure). Reads only the committed snapshot, independent of any active transaction.
     fn index_job(&self, job_id: u32) -> Result<Option<WireIndexJob>, BackendError>;
 
+    /// Let Ctrl-C end the three reads above through the shell's cancel registry. Only a backend
+    /// that can block on a peer needs it.
+    fn interrupt_admin_through(&self, _control: &ControlRegistry) {}
+
     /// Shut down and join whatever background work this backend owns (the embedded implementation's
     /// index scheduler), translating a worker panic into an `Err`. Two calling conventions exist:
     /// - **An orderly session exit** (`application.rs`'s `shutdown_and_exit`/

@@ -307,8 +307,13 @@ fn connect_candidates_within(
     }))
 }
 
+/// How long an administration `GET` waits for the server on each send and receive.
+const ADMIN_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) struct RemoteBackend {
     url: String,
+    /// The shell's cancel registry, so that Ctrl-C reaches an administration request.
+    control: std::sync::OnceLock<ControlRegistry>,
 }
 
 impl RemoteBackend {
@@ -320,7 +325,39 @@ impl RemoteBackend {
     /// otherwise creates remote request state.
     pub(crate) fn new(url: String) -> Result<Self, String> {
         authority(&url)?;
-        Ok(Self { url })
+        Ok(Self {
+            url,
+            control: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// One administration `GET`, registered in the cancel registry like a statement while it is in
+    /// flight. All of them only read, so a failed one has changed nothing.
+    fn admin_get(&self, path: &str) -> Result<(u16, Vec<u8>), BackendError> {
+        let owner = std::sync::Arc::new(RemoteRequestOwner::new(RequestAttempt::new()));
+        let Some(control) = self.control.get() else {
+            return run_get(&self.url, path, &owner);
+        };
+        let interrupted = || {
+            BackendError::Remote(format!(
+                "interrupted before {} answered; nothing was changed",
+                self.url
+            ))
+        };
+        let (generation, _) = control.publish_pending();
+        let action = std::sync::Arc::clone(&owner) as std::sync::Arc<dyn CancelAction>;
+        let Ok(displaced) = control.begin_running_with_replacement(generation, action) else {
+            control.clear(generation);
+            return Err(interrupted());
+        };
+        drop(displaced);
+        let response = run_get(&self.url, path, &owner);
+        let cancelled = !control.publish_terminal(generation);
+        control.clear(generation);
+        match response {
+            Err(_) if cancelled => Err(interrupted()),
+            response => response,
+        }
     }
 
     /// One `BackendError::Unsupported` value naming both the operation and this connection's own
@@ -1893,20 +1930,42 @@ fn classify_response(status: u16, body: &[u8]) -> ResponseClassification {
 /// body instead of `POST /query`, and returns the raw `(status, body)` pair for
 /// `classify_admin_response` to interpret, rather than decoding here -- the three admin methods each
 /// decode into a different success DTO, so decoding does not belong in this shared plumbing.
-fn run_get(url: &str, path: &str) -> Result<(u16, Vec<u8>), BackendError> {
+fn run_get(
+    url: &str,
+    path: &str,
+    owner: &RemoteRequestOwner,
+) -> Result<(u16, Vec<u8>), BackendError> {
     let host = authority(url).map_err(BackendError::Remote)?;
     let mut stream = connect_with_bounded_timeout(host)
         .map_err(|error| BackendError::Remote(format!("failed to connect to {url}: {error}")))?;
-    write_get_request(&mut stream, host, path).map_err(|error| {
-        BackendError::Remote(format!(
-            "failed to send the request to {url}{path}: {error}"
-        ))
+    let prepared = stream
+        .set_read_timeout(Some(ADMIN_IO_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT)))
+        .and_then(|()| stream.try_clone());
+    let clone = prepared.map_err(|error| {
+        BackendError::Remote(format!("failed to prepare the request to {url}: {error}"))
     })?;
-    read_response(&mut stream, MAX_RESPONSE_BYTES).map_err(|error| {
-        BackendError::Remote(format!(
-            "failed to read the response from {url}{path}: {error}"
-        ))
-    })
+    if owner.attach(clone).is_err() {
+        return Err(BackendError::Remote(format!(
+            "the request to {url} was cancelled; nothing was changed"
+        )));
+    }
+    let started = std::time::Instant::now();
+    // A timed-out socket call reports a platform-dependent error, so the elapsed time decides.
+    let failed = |what: &str, error: String| {
+        BackendError::Remote(if started.elapsed() >= ADMIN_IO_TIMEOUT {
+            format!(
+                "no answer from {url} within {} s; nothing was changed",
+                ADMIN_IO_TIMEOUT.as_secs()
+            )
+        } else {
+            format!("failed to {what} {url}{path}: {error}")
+        })
+    };
+    write_get_request(&mut stream, host, path)
+        .map_err(|error| failed("send the request to", error.to_string()))?;
+    read_response(&mut stream, MAX_RESPONSE_BYTES)
+        .map_err(|error| failed("read the response from", error.to_string()))
 }
 
 /// The exhaustive classification of a within-cap HTTP status/body pair for one administration GET
@@ -2042,6 +2101,10 @@ fn render_decoded_outcome(
 }
 
 impl Backend for RemoteBackend {
+    fn interrupt_admin_through(&self, control: &ControlRegistry) {
+        self.control.get_or_init(|| control.clone());
+    }
+
     fn execute_idle_statement(
         &self,
         executable: String,
@@ -2199,7 +2262,7 @@ impl Backend for RemoteBackend {
     }
 
     fn schema(&self) -> Result<WireSchemaResponse, BackendError> {
-        let (status, body) = run_get(&self.url, "/schema")?;
+        let (status, body) = self.admin_get("/schema")?;
         match classify_admin_response(status, &body, grax_wire::decode_schema_response) {
             AdminClassification::Success(schema) => Ok(schema),
             AdminClassification::ServerFailure(failure) => Err(BackendError::Remote(format!(
@@ -2214,7 +2277,7 @@ impl Backend for RemoteBackend {
     }
 
     fn indexes(&self) -> Result<WireIndexList, BackendError> {
-        let (status, body) = run_get(&self.url, "/indexes")?;
+        let (status, body) = self.admin_get("/indexes")?;
         match classify_admin_response(status, &body, grax_wire::decode_index_list) {
             AdminClassification::Success(indexes) => Ok(indexes),
             AdminClassification::ServerFailure(failure) => Err(BackendError::Remote(format!(
@@ -2229,7 +2292,7 @@ impl Backend for RemoteBackend {
     }
 
     fn index_job(&self, job_id: u32) -> Result<Option<WireIndexJob>, BackendError> {
-        let (status, body) = run_get(&self.url, &format!("/index-jobs/{job_id}"))?;
+        let (status, body) = self.admin_get(&format!("/index-jobs/{job_id}"))?;
         match classify_admin_response(status, &body, grax_wire::decode_index_job) {
             AdminClassification::Success(job) => Ok(Some(job)),
             // Only a definitive, well-formed `IndexJobNotFound` failure maps to `Ok(None)` --
@@ -5539,7 +5602,8 @@ mod tests {
         let silent = LoopbackServer::start_as_trap();
         let accepted = silent.accepted_connections_handle();
         let started = std::time::Instant::now();
-        let result = run_get(&silent.url, "/schema");
+        let owner = RemoteRequestOwner::new(RequestAttempt::new());
+        let result = run_get(&silent.url, "/schema", &owner);
         let elapsed = started.elapsed();
 
         let Err(BackendError::Remote(message)) = result else {

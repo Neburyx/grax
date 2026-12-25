@@ -1564,6 +1564,7 @@ pub(crate) fn dispatch_line(
     // many places; released before the shell reads again, so a press at an idle prompt stays inert.
     // See `ControlRegistry::begin_line_dispatch` for the full rationale.
     let _line_dispatch = session.control.begin_line_dispatch();
+    session.backend.interrupt_admin_through(session.control);
     // A press belongs to what was started by the last line that did not come from a file.
     if source.depth == 0 {
         session.control.clear_cancel_request();

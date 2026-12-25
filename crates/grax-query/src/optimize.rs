@@ -1798,7 +1798,7 @@ fn combine_conjuncts(conjuncts: Vec<Expr>) -> Option<Expr> {
     (!operands.is_empty()).then(|| balanced_chain(BinaryOp::And, operands).0)
 }
 
-fn collect_variable_names(expr: &Expr, out: &mut HashSet<String>) {
+pub(crate) fn collect_variable_names(expr: &Expr, out: &mut HashSet<String>) {
     match &expr.kind {
         ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Wildcard => {}
         ExprKind::Variable(name) => {

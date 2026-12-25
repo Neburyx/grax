@@ -258,8 +258,8 @@ fingerprint):
 | `min_per_query_budget` | `usize` | `16 MiB` | Memory reserved for each read while it holds an execution slot; if it does not fit then, the read is refused (resource limit). It is a reservation only: the memory a query's operators ask for is taken from the ceiling besides it, so the start check does not guarantee a write its room while reads run. |
 | `max_write_queue_depth` | `usize` | `256` | The bound on queued writes on the single writer lane. |
 | `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
-| `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. |
-| `slow_client_timeout` | `Duration` | `30s` | The timeout that reclaims a read slot from a slow/stalled client. |
+| `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. Must not be zero. |
+| `slow_client_timeout` | `Duration` | `30s` | The timeout that reclaims a read slot from a slow/stalled client. Must not be zero. |
 | `max_write_batch_size` | `usize` | `32` | The most queued plain writes committed as one; `1` turns this off. |
 | `max_retained_queries` | `usize` | `100,000` | The most finished queries remembered, so that a retry with the same handle is not run again. |
 | `default_query_deadline` | `Duration` | `30s` | The deadline of a query that asks for none. |

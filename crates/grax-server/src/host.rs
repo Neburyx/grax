@@ -2,6 +2,8 @@
 //! diagnostic lines and an exit class out.
 
 mod args;
+#[cfg(test)]
+mod failure_matrix_tests;
 mod logging;
 mod open;
 #[cfg(test)]

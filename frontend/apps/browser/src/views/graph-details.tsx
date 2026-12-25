@@ -1,0 +1,217 @@
+/** The panel beside a drawing: what it holds, or what one chosen node or relationship is. */
+import type { Cell } from '@grax/wire';
+import { useRef, useState } from 'react';
+import { cellShown, cellText } from '../format/value.ts';
+import { labelSlot } from '../state/label-colours.ts';
+import { DbText, DrawnJson, DrawnText } from './db-text.tsx';
+import { Details } from './details.tsx';
+
+/** A name, a label, a type or a key draws no more than this, and a panel no more rows or chips. */
+const NAME = 200;
+const MOST = 100;
+
+export type Tally = { drawn: number; all: number };
+
+interface Named {
+  id: string;
+  entity: {
+    labels?: string[];
+    relationshipType?: string;
+    props: Map<string, Cell>;
+  } | null;
+}
+
+export interface Chosen {
+  /** Set for a node. */
+  node?: Named;
+  /** Set for a relationship, with its ends. */
+  edge?: Named & { source: Named; target: Named };
+}
+
+interface Props {
+  id: number;
+  chosen: Chosen | undefined;
+  labels: Map<string | undefined, Tally>;
+  types: Map<string, Tally>;
+  /** Nodes and relationships known by their id alone. */
+  idOnly: { nodes: number; edges: number };
+  onClose: () => void;
+}
+
+const count = ({ drawn, all }: Tally) =>
+  drawn === all
+    ? all.toLocaleString('en-US')
+    : `${drawn.toLocaleString('en-US')} of ${all.toLocaleString('en-US')}`;
+
+const nameOf = ({ id, entity }: Named) => {
+  const name = entity?.props.get('name');
+  return typeof name === 'string' && name.trim() !== '' ? name : id;
+};
+
+function Chips<K>({ entries, chip }: { entries: [K, Tally][]; chip: (key: K) => string }) {
+  return entries.slice(0, MOST).map(([key, tally]) => (
+    <li key={String(key)} className={`graph-chip ${chip(key)}`}>
+      <DbText text={key === undefined ? 'No label' : String(key)} limit={NAME} />{' '}
+      <span>{count(tally)}</span>
+    </li>
+  ));
+}
+
+function Overview({ labels, types, idOnly }: Pick<Props, 'labels' | 'types' | 'idOnly'>) {
+  const byId = (many: number) =>
+    many > 0 && <li className="graph-chip graph-by-id">Id only {many.toLocaleString('en-US')}</li>;
+  return (
+    <>
+      <h4>Nodes</h4>
+      <ul className="graph-chips">
+        <Chips entries={[...labels]} chip={(label) => `graph-solid graph-n${labelSlot(label)}`} />
+        {byId(idOnly.nodes)}
+      </ul>
+      <h4>Relationships</h4>
+      <ul className="graph-chips">
+        <Chips entries={[...types]} chip={() => 'graph-neutral'} />
+        {byId(idOnly.edges)}
+      </ul>
+    </>
+  );
+}
+
+/** One property's value, as the table writes it, and a way to the whole of a long one. */
+function Value({ value, onWhole }: { value: Cell; onWhole: () => void }) {
+  const { shown, more, quoted } = cellShown([value], 0);
+  const Drawn = quoted ? DrawnJson : DrawnText;
+  const kind =
+    typeof value === 'string'
+      ? 'graph-string'
+      : typeof value === 'number' || (value as { type?: string } | null)?.type?.match(/int|float/)
+        ? 'graph-number'
+        : undefined;
+  return (
+    <dd className={kind}>
+      <Drawn shown={shown} more={more} />
+      {more > 0 && (
+        <button type="button" className="graph-whole" onClick={onWhole}>
+          Show whole
+        </button>
+      )}
+    </dd>
+  );
+}
+
+function Properties({ id, props }: { id: number; props: Map<string, Cell> }) {
+  /** The key whose whole value is shown. */
+  const [open, setOpen] = useState<string>();
+  const closer = useRef<HTMLButtonElement>(null);
+  const whole = open === undefined ? undefined : cellText(props.get(open) ?? null);
+  const all = [...props];
+  return (
+    <>
+      <h4>Properties</h4>
+      {all.length === 0 && <p className="graph-quiet">None</p>}
+      <dl>
+        {all.slice(0, MOST).map(([key, value]) => (
+          <div key={key}>
+            <dt>
+              <DbText text={key} limit={NAME} />
+            </dt>
+            <Value value={value} onWhole={() => setOpen(key)} />
+          </div>
+        ))}
+      </dl>
+      {all.length > MOST && (
+        <p className="graph-quiet">
+          and {(all.length - MOST).toLocaleString('en-US')} more: the Table view holds them
+        </p>
+      )}
+      {open !== undefined && whole && (
+        <Details
+          key={open}
+          id={id}
+          title={open}
+          text={whole.text}
+          plain={!whole.quoted}
+          onClose={() => setOpen(undefined)}
+          closer={closer}
+        />
+      )}
+    </>
+  );
+}
+
+/** A row of the facts: an id, or an end of a relationship. */
+function Fact({ name, value, also }: { name: string; value: string; also?: string }) {
+  return (
+    <div>
+      <dt>{name}</dt>
+      <dd>
+        <DbText text={value} limit={NAME} />
+        {also !== undefined && also !== value && (
+          <>
+            {' '}
+            <DbText text={also} limit={NAME} />
+          </>
+        )}
+      </dd>
+    </div>
+  );
+}
+
+export function GraphDetails({ id, chosen, labels, types, idOnly, onClose }: Props) {
+  const { node, edge } = chosen ?? {};
+  const item = node ?? edge;
+  return (
+    <aside
+      className="graph-panel"
+      aria-label={`Details of the drawing of result ${id}`}
+      // biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls is scrolled by keys too.
+      tabIndex={0}
+    >
+      <header>
+        <h3 aria-live="polite">
+          <DbText
+            text={
+              node ? nameOf(node) : edge ? (edge.entity?.relationshipType ?? edge.id) : 'Overview'
+            }
+            limit={NAME}
+          />
+        </h3>
+        <button
+          type="button"
+          className="graph-close"
+          aria-label={`Close details: result ${id}`}
+          onClick={onClose}
+        >
+          ×
+        </button>
+      </header>
+      {!item && <Overview labels={labels} types={types} idOnly={idOnly} />}
+      {node?.entity?.labels?.map((label) => (
+        <span key={label} className="graph-tag">
+          <span className={`graph-dot graph-n${labelSlot(label)}`} aria-hidden="true" />
+          <DbText text={label} limit={NAME} />
+        </span>
+      ))}
+      {edge && <span className="graph-tag">Relationship</span>}
+      {item && !item.entity && (
+        <p className="graph-quiet">
+          The statement did not return this {node ? 'node' : 'relationship'}: only its id is in the
+          result.
+        </p>
+      )}
+      {item && (
+        <dl>
+          <Fact name="id" value={item.id} />
+          {edge && (
+            <>
+              <Fact name="from" value={edge.source.id} also={nameOf(edge.source)} />
+              <Fact name="to" value={edge.target.id} also={nameOf(edge.target)} />
+            </>
+          )}
+        </dl>
+      )}
+      {item?.entity && (
+        <Properties key={`${node ? 'n' : 'e'}${item.id}`} id={id} props={item.entity.props} />
+      )}
+    </aside>
+  );
+}

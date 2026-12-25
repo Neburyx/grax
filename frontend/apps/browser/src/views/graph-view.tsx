@@ -13,6 +13,7 @@ import {
   loadDrawing,
   loadLayout,
   type Marked,
+  type Picked,
   type View,
 } from '@grax/graph-view';
 import {
@@ -26,15 +27,15 @@ import {
 } from 'react';
 import type { Table } from '../format/json.ts';
 import { bounded, pieces } from '../format/text.ts';
+import { labelSlot } from '../state/label-colours.ts';
 import { subscribe } from '../state/theme.ts';
+import { type Chosen, GraphDetails } from './graph-details.tsx';
 import { GraphLegend, type LegendEntry } from './graph-legend.tsx';
 import { join, type Seat, type State } from './graph-live.ts';
 import '../styles/graph.css';
 
 /** A caption on the canvas is no longer than this. */
 const CAPTION = 40;
-/** The labels that have a colour of their own; any after them is grey. */
-const COLOURS = 6;
 
 export const NO_WEBGL =
   'The drawing is not available: this browser gives the page no WebGL 2. The Table view holds the same information.';
@@ -111,7 +112,6 @@ function signOf(label: string, taken: Set<string>): string {
 export function legendOf({ nodes }: Pick<Drawn, 'nodes'>) {
   const entries = new Map<string | undefined, LegendEntry>();
   const taken = new Set<string>();
-  let coloured = 0;
   let idOnly = 0;
   for (const { entity } of nodes) {
     if (entity?.type !== 'node') {
@@ -123,8 +123,7 @@ export function legendOf({ nodes }: Pick<Drawn, 'nodes'>) {
     if (!entry) {
       const has = label !== undefined;
       const sign = has ? signOf(label, taken) : '';
-      const slot = has && coloured < COLOURS ? ++coloured : 0;
-      entry = { label, sign, slot, count: 0 };
+      entry = { label, sign, slot: labelSlot(label), count: 0 };
       entries.set(label, entry);
     }
     entry.count++;
@@ -168,23 +167,27 @@ export async function graphInSlices(
   }
 }
 
-/** By a node's first label, in the order the labels first appear. */
+/** By a node's first label, as everywhere in the console. */
 export function colours(token: (name: string) => string): Colours {
-  const given = new Map<string, string>();
   const grey = token('--graph-n0');
   return {
-    label(label) {
-      if (label === undefined) return grey;
-      let colour = given.get(label);
-      if (!colour) {
-        colour = given.size < COLOURS ? token(`--graph-n${given.size + 1}`) : grey;
-        given.set(label, colour);
-      }
-      return colour;
-    },
+    label: (label) => token(`--graph-n${labelSlot(label)}`),
     placeholder: grey,
     edge: token('--graph-edge'),
   };
+}
+
+/** A card at least this wide has its panel open, in place of the chips. */
+const WIDE = 880;
+
+/** What the panel says of the chosen one. */
+function chosenIn({ nodes, edges }: Marked, picked: Picked | undefined): Chosen | undefined {
+  if (!picked) return;
+  const node = (id: string) => nodes.find((each) => each.id === id) ?? { id, entity: null };
+  if (picked.kind === 'node') return { node: node(picked.id) };
+  const edge = edges.find((each) => each.id === picked.id);
+  if (!edge) return;
+  return { edge: { ...edge, source: node(edge.source), target: node(edge.target) } };
 }
 
 const counted = (count: number, one: string) =>
@@ -214,6 +217,7 @@ const found = new WeakMap<Table, boolean>();
 const graphs = new WeakMap<Table, Marked>();
 const arrangements = new WeakMap<Table, Arrangement>();
 const cameras = new WeakMap<Table, CameraState>();
+const chosenOf = new WeakMap<Table, Picked | undefined>();
 /** Of each drawing that is being prepared or arranged, what stops that. */
 const running = new Set<() => void>();
 
@@ -289,6 +293,29 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
   const legend = useMemo(() => drawn && legendOf(drawn), [drawn]);
   /** The drawing there is now, for the buttons and keys. */
   const shown = useRef<View>(undefined);
+  const [picked, setPicked] = useState(() => chosenOf.get(table));
+  /** Opened or closed by the reader; until then the width of the card says. */
+  const [asked, setAsked] = useState<boolean>();
+  const [wide, setWide] = useState(false);
+  const open = asked ?? wide;
+  const pick = (next: Picked | undefined) => {
+    chosenOf.set(table, next);
+    setPicked(next);
+    shown.current?.choose(next);
+    if (next) setAsked(true);
+  };
+  const picker = useRef(pick);
+  picker.current = pick;
+  // Before the drawing is asked for, whose room the panel takes from.
+  useLayoutEffect(() => {
+    const section = box.current;
+    if (!section) return;
+    const measure = () => setWide(section.clientWidth >= WIDE);
+    measure();
+    const sized = new ResizeObserver(measure);
+    sized.observe(section);
+    return () => sized.disconnect();
+  }, []);
 
   useEffect(() => {
     const section = box.current;
@@ -350,6 +377,7 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
             canvas: token('--graph-canvas'),
             text: token('--text'),
             muted: token('--text-2'),
+            accent: token('--accent-text'),
             control: token('--control'),
             font: token('--font'),
             ink: (slot: number) => token(`--graph-i${slot}`),
@@ -362,7 +390,9 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
           arrangement.positions,
           () => mine.lost(),
           cameras.get(table),
+          (next) => picker.current(next),
         );
+        view.choose(chosenOf.get(table));
         shown.current = view;
         unsubscribe = subscribe(view.repaint);
         setName(named(drawn));
@@ -415,6 +445,16 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
   const press = (event: KeyboardEvent) => {
     // With these held a key is the page's or the browser's.
     if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === 'Escape' && picked) return pick(undefined);
+    // Through the nodes in their order, one at each press.
+    if (event.key === 'Enter' && drawn && event.target === stage.current) {
+      event.preventDefault();
+      const { nodes } = drawn;
+      const at = nodes.findIndex((node) => picked?.kind === 'node' && node.id === picked.id);
+      const step = event.shiftKey ? Math.max(at, 0) - 1 : at + 1;
+      const node = nodes[(step + nodes.length) % nodes.length];
+      return node && pick({ kind: 'node', id: node.id });
+    }
     const act = KEYS.get(event.key);
     if (!act || !shown.current) return;
     event.preventDefault();
@@ -435,47 +475,76 @@ export function GraphView({ id, table, count }: { id: number; table: Table; coun
       ) : (
         <>
           {drawn?.pathsOnly && <p className="graph-hint">{PATHS_ONLY}</p>}
-          <div className="graph-frame">
-            {/* biome-ignore lint/a11y/noStaticElementInteractions: it is an image, with keys, once drawn. */}
-            <div
-              ref={stage}
-              className="graph-stage"
-              onKeyDown={press}
-              {...(name && {
-                role: 'img',
-                'aria-label': name,
-                'aria-keyshortcuts': [...KEYS.keys()].join(' '),
-                tabIndex: 0,
-              })}
-            />
-            {legend && <GraphLegend id={id} {...legend} />}
-            {state === 'live' && says && <p className="graph-says">{says}</p>}
-            {state !== 'live' && state !== 'off' && (
-              <Rest id={id} state={state} box={box} onDraw={() => seat.current?.press()} />
-            )}
-            {(note || byId) && (
-              <div className="graph-note">
-                {note && <p>{note}</p>}
-                {byId && <p>{byId}</p>}
+          {/* biome-ignore lint/a11y/noStaticElementInteractions: the keys of what it holds. */}
+          <div className="graph-body" onKeyDown={press}>
+            <div className="graph-frame">
+              <div
+                ref={stage}
+                className="graph-stage"
+                {...(name && {
+                  role: 'img',
+                  'aria-label': name,
+                  'aria-keyshortcuts': ['Enter', 'Escape', ...KEYS.keys()].join(' '),
+                  tabIndex: 0,
+                })}
+              />
+              {legend && !(wide && open) && <GraphLegend id={id} {...legend} />}
+              {state === 'live' && says && <p className="graph-says">{says}</p>}
+              {state !== 'live' && state !== 'off' && (
+                <Rest id={id} state={state} box={box} onDraw={() => seat.current?.press()} />
+              )}
+              {(note || byId) && (
+                <div className="graph-note">
+                  {note && <p>{note}</p>}
+                  {byId && <p>{byId}</p>}
+                </div>
+              )}
+              {/* There while the drawing is not, so that nothing comes and goes. */}
+              <div className="graph-zoom">
+                {CONTROLS.map(({ name: does, keys, icon, act }) => (
+                  <button
+                    key={does}
+                    type="button"
+                    aria-label={`${does}: result ${id}`}
+                    title={`${does} (${keys[0]} on the drawing)`}
+                    aria-disabled={!name}
+                    onClick={() => shown.current && act(shown.current)}
+                  >
+                    <svg viewBox="0 0 16 16" aria-hidden="true">
+                      <path d={icon} />
+                    </svg>
+                  </button>
+                ))}
               </div>
-            )}
-            {/* There while the drawing is not, so that nothing comes and goes. */}
-            <div className="graph-zoom">
-              {CONTROLS.map(({ name: does, keys, icon, act }) => (
+              {!open && (
                 <button
-                  key={does}
                   type="button"
-                  aria-label={`${does}: result ${id}`}
-                  title={`${does} (${keys[0]} on the drawing)`}
-                  aria-disabled={!name}
-                  onClick={() => shown.current && act(shown.current)}
+                  className="graph-open"
+                  aria-label={`Show details: result ${id}`}
+                  onClick={() => setAsked(true)}
                 >
-                  <svg viewBox="0 0 16 16" aria-hidden="true">
-                    <path d={icon} />
-                  </svg>
+                  Details
                 </button>
-              ))}
+              )}
             </div>
+            {open && drawn && (
+              <GraphDetails
+                id={id}
+                chosen={chosenIn(drawn, picked)}
+                labels={drawn.labels}
+                types={drawn.types}
+                idOnly={{
+                  nodes: drawn.nodes.filter((node) => !node.entity).length,
+                  edges: drawn.edges.filter((edge) => !edge.entity).length,
+                }}
+                onClose={() => {
+                  pick(undefined);
+                  setAsked(false);
+                  box.current?.focus({ preventScroll: true });
+                }}
+              />
+            )}
+            {open && !drawn && <div className="graph-panel" />}
           </div>
         </>
       )}

@@ -18,6 +18,8 @@ export type Paint = {
   muted: string;
   control: string;
   font: string;
+  /** Of the lines of what is chosen or under the pointer. */
+  accent: string;
   /** The colour of the letters on the fill of this slot. */
   ink: (slot: number) => string;
 };
@@ -27,7 +29,12 @@ export type Marked = Omit<Drawn, 'nodes'> & {
   nodes: (Drawn['nodes'][number] & { sign: string; slot: number })[];
 };
 
+/** One node or relationship of the drawing. */
+export type Picked = { kind: 'node' | 'edge'; id: string };
+
 export type View = {
+  /** Rings it, or marks its line, and dims what it has nothing to do with. */
+  choose: (picked: Picked | undefined) => void;
   /** What the layout moves. */
   drawing: Drawing;
   /** Takes the colours again; positions and the view stay. */
@@ -77,6 +84,36 @@ const chevron = {
 
 type Box = [left: number, top: number, right: number, bottom: number];
 
+/** What stands out: the chosen one and its neighbours, and the node under the pointer. */
+type Stress = { chosen?: Picked | undefined; hovered?: string | undefined };
+
+/** Whether a node or a relationship belongs to the chosen one. */
+function related(drawn: Drawn, chosen: Picked) {
+  const nodes = new Set<string>(chosen.kind === 'node' ? [chosen.id] : []);
+  const edges = new Set<string>();
+  for (const { id, source, target } of drawn.edges) {
+    const touches =
+      chosen.kind === 'edge' ? id === chosen.id : source === chosen.id || target === chosen.id;
+    if (!touches) continue;
+    edges.add(id);
+    nodes.add(source);
+    nodes.add(target);
+  }
+  return { nodes, edges };
+}
+
+/** A share of the way from one colour of the sheet to another. */
+function mix(from: string, to: string, share: number): string {
+  const part = (colour: string, at: number) => Number.parseInt(colour.slice(at, at + 2), 16);
+  return `#${[1, 3, 5]
+    .map((at) => Math.round(part(from, at) * (1 - share) + part(to, at) * share))
+    .map((value) => value.toString(16).padStart(2, '0'))
+    .join('')}`;
+}
+
+/** How far what is not the chosen one's is taken towards the canvas. */
+const DIM = 0.45;
+
 /** What has been written on: asked by the squares of the drawing that a box touches. */
 function taken() {
   const squares = new Map<string, Box[]>();
@@ -105,7 +142,13 @@ function taken() {
  * Writes on a canvas over the drawing what the library's labels cannot be: letters in the circles,
  * names under them, and types on the lines, each only where it is clear.
  */
-function write(sheet: HTMLCanvasElement, renderer: Sigma, drawn: Marked, paint: Paint): void {
+function write(
+  sheet: HTMLCanvasElement,
+  renderer: Sigma,
+  drawn: Marked,
+  paint: Paint,
+  { chosen, hovered }: Stress,
+): void {
   const context = sheet.getContext('2d');
   if (!context) return;
   const { width, height } = renderer.getDimensions();
@@ -123,6 +166,8 @@ function write(sheet: HTMLCanvasElement, renderer: Sigma, drawn: Marked, paint: 
   const at = (id: string) => renderer.framedGraphToViewport(framed(id));
   const circles = taken();
   const words = taken();
+  const near = chosen && related(drawn, chosen);
+  const faded = (stays: boolean) => (stays ? 1 : 1 - DIM);
   /** With the canvas behind each letter, so that no line runs through it. */
   const over = (text: string, x: number, y: number, colour: string) => {
     context.lineWidth = 4;
@@ -137,6 +182,15 @@ function write(sheet: HTMLCanvasElement, renderer: Sigma, drawn: Marked, paint: 
 
   for (const { node, x, y } of seen) {
     circles.add([x - radius, y - radius, x + radius, y + radius]);
+    context.globalAlpha = faded(!near || near.nodes.has(node.id));
+    const picked = chosen?.kind === 'node' && chosen.id === node.id;
+    if (picked || hovered === node.id) {
+      context.beginPath();
+      context.arc(x, y, radius + 4, 0, 2 * Math.PI);
+      context.lineWidth = 2.5;
+      context.strokeStyle = picked ? paint.text : paint.control;
+      context.stroke();
+    }
     context.beginPath();
     context.arc(x, y, Math.max(0, radius - 1), 0, 2 * Math.PI);
     context.setLineDash(node.entity ? [] : [3, 3]);
@@ -158,6 +212,7 @@ function write(sheet: HTMLCanvasElement, renderer: Sigma, drawn: Marked, paint: 
     const box: Box = [x - half, top, x + half, top + 14];
     if (words.has(box)) continue;
     words.add(box);
+    context.globalAlpha = faded(!near || near.nodes.has(node.id));
     over(node.caption, x, top + 7, paint.text);
   }
 
@@ -216,8 +271,16 @@ function write(sheet: HTMLCanvasElement, renderer: Sigma, drawn: Marked, paint: 
     context.save();
     context.translate(place.x, place.y);
     context.rotate(angle);
+    context.globalAlpha = faded(!near || near.edges.has(edge.id));
     over(edge.caption, 0, 0, paint.muted);
     context.restore();
+  }
+  // The name under the pointer over all others, also one that had no room.
+  const lifted = seen.find(({ node }) => node.id === hovered);
+  if (lifted) {
+    context.globalAlpha = 1;
+    context.font = `700 12px ${paint.font}`;
+    over(lifted.node.caption, lifted.x, lifted.y + radius + 11, paint.text);
   }
 }
 
@@ -242,8 +305,10 @@ function scroller(element: Element): Element | null {
 }
 
 /** Writes what the shapes are filled with: a placeholder is the canvas. */
-function paintOn(drawing: Drawing, drawn: Drawn, { colours, canvas }: Paint): void {
+function paintOn(drawing: Drawing, drawn: Drawn, paint: Paint, stress: Stress): void {
+  const { colours, canvas, accent } = paint;
   const fresh = mapGraph(drawn, colours);
+  const near = stress.chosen && related(drawn, stress.chosen);
   // The shapes read more than the mapping writes.
   const shapes = drawing as unknown as MultiDirectedGraph<
     Record<string, unknown>,
@@ -251,17 +316,24 @@ function paintOn(drawing: Drawing, drawn: Drawn, { colours, canvas }: Paint): vo
   >;
   shapes.updateEachNodeAttributes(
     (id, attributes) => {
-      const color = fresh.getNodeAttribute(id, 'color');
+      const full = fresh.getNodeAttribute(id, 'color');
+      const color = near && !near.nodes.has(id) ? mix(full, canvas, DIM) : full;
       return Object.assign(attributes, { color, fill: attributes.ring ? canvas : color });
     },
     { attributes: ['color', 'fill'] },
   );
   shapes.updateEachEdgeAttributes(
     (id, attributes) => {
-      const color = fresh.getEdgeAttribute(id, 'color');
-      return Object.assign(attributes, { color, head: attributes.arrow ? 'chevron' : 'none' });
+      const plain = fresh.getEdgeAttribute(id, 'color');
+      const lit =
+        near?.edges.has(id) ||
+        (stress.hovered !== undefined &&
+          (shapes.source(id) === stress.hovered || shapes.target(id) === stress.hovered));
+      const color = lit ? accent : near ? mix(plain, canvas, DIM) : plain;
+      const head = attributes.arrow ? 'chevron' : 'none';
+      return Object.assign(attributes, { color, head, width: lit ? 3 : EDGE_WIDTH });
     },
-    { attributes: ['color', 'head'] },
+    { attributes: ['color', 'head', 'width'] },
   );
 }
 
@@ -276,12 +348,14 @@ export function draw(
   kept: ReadonlyMap<string, Position>,
   lost: () => void,
   camera?: CameraState,
+  picked?: (next: Picked | undefined) => void,
 ): View {
   let now = paint();
+  const stress: Stress = {};
   const drawing = mapGraph(drawn, now.colours, kept);
   const size = drawn.nodes.length < SMALL_FROM ? RADIUS : SMALL;
   drawing.updateEachNodeAttributes((_id, attributes) => Object.assign(attributes, { size }));
-  paintOn(drawing, drawn, now);
+  paintOn(drawing, drawn, now, stress);
   const renderer = new Sigma(drawing, container, {
     primitives: {
       nodes: { layers: [layerFill()] },
@@ -300,7 +374,7 @@ export function draw(
         backdropVisibility: 'hidden',
       },
       edges: {
-        size: EDGE_WIDTH,
+        size: { attribute: 'width' },
         color: { attribute: 'color' },
         head: { attribute: 'head' },
         path: 'straight',
@@ -317,6 +391,8 @@ export function draw(
       itemSizesReference: 'screen',
       // All that is written is written by `write`.
       renderLabels: false,
+      // A press on a line chooses its relationship.
+      enableEdgeEvents: true,
       minEdgeThickness: EDGE_WIDTH,
       // Until the drawing is settled; then `frame` gives each side its own.
       stagePadding: 60,
@@ -331,8 +407,24 @@ export function draw(
   if (camera) renderer.getCamera().setState(camera);
   const sheet = container.appendChild(document.createElement('canvas'));
   sheet.className = 'graph-marks';
-  renderer.on('afterRender', () => write(sheet, renderer as unknown as Sigma, drawn, now));
+  renderer.on('afterRender', () => write(sheet, renderer as unknown as Sigma, drawn, now, stress));
   renderer.refresh();
+
+  /** Painted again for what stands out now. */
+  const restress = () => {
+    paintOn(drawing, drawn, now, stress);
+    renderer.refresh();
+  };
+  renderer.on('clickNode', ({ node }) => picked?.({ kind: 'node', id: node }));
+  renderer.on('clickEdge', ({ edge }) => picked?.({ kind: 'edge', id: edge }));
+  renderer.on('clickStage', () => picked?.(undefined));
+  const hover = (node: string | undefined) => {
+    stress.hovered = node;
+    container.classList.toggle('graph-over', node !== undefined);
+    restress();
+  };
+  renderer.on('enterNode', ({ node }) => hover(node));
+  renderer.on('leaveNode', () => hover(undefined));
 
   const pan = (right: number, down: number) => {
     const { width, height } = renderer.getDimensions();
@@ -377,12 +469,40 @@ export function draw(
   };
   container.addEventListener('wheel', zoom, { passive: false });
 
+  const frame: View['frame'] = (insets) => {
+    framed = insets;
+    const { top, right, bottom, left } = insets;
+    const { clientWidth: width, clientHeight: height } = container;
+    const nodes = drawing.mapNodes((_id, at) => at);
+    const xs = nodes.map((at) => at.x);
+    const ys = nodes.map((at) => at.y);
+    const [wide, high] = [width - left - right, height - top - bottom];
+    const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
+    const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
+    // Units of the graph in one pixel: one, unless the drawing is larger than the room.
+    const scale = Math.max(1, (x1 - x0) / wide, (y1 - y0) / high);
+    const from = (x0 + x1) / 2 - (left + wide / 2) * scale;
+    const upper = (y0 + y1) / 2 + (top + high / 2) * scale;
+    renderer.setSetting('stagePadding', 0);
+    renderer.setCustomBBox({
+      x: [from, from + width * scale],
+      y: [upper - height * scale, upper],
+    });
+    drawing.updateEachNodeAttributes((_id, attributes) =>
+      Object.assign(attributes, { size: size / scale }),
+    );
+    renderer.refresh();
+  };
+
   // The library hears the window alone, and a drawer narrows the container without it. Refitted as
   // at a layout step: by the camera being left alone, so that a reader's own zoom is kept.
+  let framed: Parameters<View['frame']>[0] | undefined;
   const sized = new ResizeObserver(() => {
     // Not while there is no box, which the library refuses.
     if (container.clientWidth === 0 || container.clientHeight === 0) return;
     renderer.resize();
+    // A settled drawing is fitted to its new box, its circles smaller where it has less room.
+    if (framed) frame(framed);
     renderer.refresh();
   });
   sized.observe(container);
@@ -407,32 +527,15 @@ export function draw(
     drawing,
     repaint: () => {
       now = paint();
-      paintOn(drawing, drawn, now);
+      paintOn(drawing, drawn, now, stress);
     },
     zoom: (by) => cameraNow().setState({ ratio: cameraNow().getState().ratio * by }),
     fit: () => cameraNow().setState({ x: 0.5, y: 0.5, ratio: 1, angle: 0 }),
     pan,
-    frame: ({ top, right, bottom, left }) => {
-      const { clientWidth: width, clientHeight: height } = container;
-      const nodes = drawing.mapNodes((_id, at) => at);
-      const xs = nodes.map((at) => at.x);
-      const ys = nodes.map((at) => at.y);
-      const [wide, high] = [width - left - right, height - top - bottom];
-      const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
-      const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
-      // Units of the graph in one pixel: one, unless the drawing is larger than the room.
-      const scale = Math.max(1, (x1 - x0) / wide, (y1 - y0) / high);
-      const from = (x0 + x1) / 2 - (left + wide / 2) * scale;
-      const upper = (y0 + y1) / 2 + (top + high / 2) * scale;
-      renderer.setSetting('stagePadding', 0);
-      renderer.setCustomBBox({
-        x: [from, from + width * scale],
-        y: [upper - height * scale, upper],
-      });
-      drawing.updateEachNodeAttributes((_id, attributes) =>
-        Object.assign(attributes, { size: size / scale }),
-      );
-      renderer.refresh();
+    frame,
+    choose: (next) => {
+      stress.chosen = next;
+      restress();
     },
     camera: () => renderer.getCamera().getState(),
     kill,

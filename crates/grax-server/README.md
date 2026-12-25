@@ -480,9 +480,14 @@ immediately, but the `spawn_blocking` producer is not force-abortable — it kee
 permit and snapshot until it observes the cancellation at its next checkpoint and unwinds, so that
 release is **eventual**, not instantaneous. Either way, no lock and no manual ticket table are
 involved. A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes,
-until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`. One
-case has no limit: over HTTP/2 on the HTTP port, a client that grants no flow-control window gives the
-server nothing to write, so the answer and its slot stay held for as long as it keeps the connection.
+until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`.
+
+Over HTTP/2 the HTTP listener also closes a connection on which every call waits for its client and
+the client takes nothing of any of them for `slow_client_timeout`, so that an answer it holds is
+given back. A connection with no call stays open, and one with a call the server is still working on,
+or whose request body is still arriving, is not closed for this. The client must return flow-control
+credit within the limit: with a 2 MiB window, returned in halves, that is about 35 KiB/s at the
+default.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the

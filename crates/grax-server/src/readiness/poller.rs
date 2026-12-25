@@ -451,6 +451,7 @@ impl Poller {
         let live = database.clone();
         let _ = self.shared.database.set(database.clone());
         let mut failing = FailingWork::default();
+        let shared = Arc::clone(&self.shared);
         self.start(store_probe(database, guard), move || {
             let (seen, failures) = live.peek(|db| {
                 let seen = Live {
@@ -460,7 +461,10 @@ impl Poller {
                 };
                 (seen, db.scheduler_failures())
             })?;
-            failing.note(&failures);
+            // Nothing is logged once a stop was asked for.
+            if !shared.stopped.load(Ordering::SeqCst) {
+                failing.note(&failures);
+            }
             Some(seen)
         })
     }

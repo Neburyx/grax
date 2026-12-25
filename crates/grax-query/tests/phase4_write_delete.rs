@@ -713,3 +713,40 @@ fn a_limit_before_a_write_sorts_by_the_item_whose_alias_reuses_a_name() {
         });
     }
 }
+
+#[test]
+fn a_key_taking_from_a_hidden_variable_is_refused_before_the_write() {
+    with_two_pairs("order-hidden-take", |db| {
+        for key in ["a.k + 1", "a.w", "0 - a.k"] {
+            let res = run_write_res(
+                db,
+                &format!(
+                    "MATCH (a:P)-[:R]->(:P) WITH a.k AS a, count(*) AS c ORDER BY {key} LIMIT 1 \
+                     CREATE (:P {{k: a + 100}})"
+                ),
+            );
+            assert!(
+                matches!(res, Err(ExecError::Unsupported(_))),
+                "{key}: {res:?}"
+            );
+        }
+        assert_eq!(int_rows(&run(db, "MATCH (n:P) RETURN n.k")).len(), 4);
+    });
+}
+
+#[test]
+fn a_key_written_as_an_item_over_a_reused_alias_sorts_by_the_item() {
+    for count in ["", ", count(*) AS c"] {
+        with_two_pairs("order-item-chain", |db| {
+            let rs = run(
+                db,
+                &format!(
+                    "MATCH (a:P)-[:R]->(:P) WITH a.k AS x WITH 0 - x AS x{count} \
+                     ORDER BY 0 - x LIMIT 1 RETURN x"
+                ),
+            );
+            // The item's value is `0 - (old x)`: -2 sorts before -1.
+            assert_eq!(int_rows(&rs), vec![vec![-2]], "{count}");
+        });
+    }
+}

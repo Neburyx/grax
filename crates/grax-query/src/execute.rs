@@ -4310,15 +4310,24 @@ where
                     name,
                 )
             };
+            // A computed alias that hides an incoming variable: `a.k AS a`.
+            let hidden = |name: &str| {
+                self.cur_scope.contains_key(name)
+                    && columns.iter().any(|(e, alias, _)| {
+                        alias.as_deref() == Some(name) && !matches!(e.kind, ExprKind::Variable(_))
+                    })
+            };
             items
                 .iter()
                 .map(|it| {
                     // The identical item, unless a name in the key was handed to another variable.
-                    // Any other key is read in the new names.
+                    // Any other key is read in the new names, except that it may take nothing from
+                    // a hidden variable's new value, which would read as `NULL`.
                     let item = match_projected(&it.expr, &columns);
                     let new_names = (item.is_none() || reads_name(&it.expr, &moved))
                         && !crate::logical::expr_contains_aggregate(&it.expr)
-                        && !reads_name(&it.expr, &|name| !output_scope.contains_key(name));
+                        && !reads_name(&it.expr, &|name| !output_scope.contains_key(name))
+                        && !takes_from(&it.expr, &hidden);
                     let key = match item {
                         _ if new_names => {
                             self.project_fn_scoped(it.expr.clone(), output_scope.clone())
@@ -4565,6 +4574,23 @@ fn reads_name(expr: &Expr, name: &dyn Fn(&str) -> bool) -> bool {
         ExprKind::Unary { expr, .. } | ExprKind::IsNull { expr, .. } => reads(expr),
         ExprKind::Binary { lhs, rhs, .. } => reads(lhs) || reads(rhs),
         ExprKind::InList { expr, list } => reads(expr) || reads(list),
+    }
+}
+
+/// Whether `expr` takes a property, a label or a function result from a variable `name` accepts.
+fn takes_from(expr: &Expr, name: &dyn Fn(&str) -> bool) -> bool {
+    let takes = |e: &Expr| takes_from(e, name);
+    match &expr.kind {
+        ExprKind::Literal(_)
+        | ExprKind::Parameter(_)
+        | ExprKind::Variable(_)
+        | ExprKind::Wildcard => false,
+        ExprKind::PropertyAccess(base, _) | ExprKind::LabelTest(base, _) => reads_name(base, name),
+        ExprKind::FunctionCall { args, .. } => args.iter().any(|a| reads_name(a, name)),
+        ExprKind::ListLiteral(items) => items.iter().any(takes),
+        ExprKind::Unary { expr, .. } | ExprKind::IsNull { expr, .. } => takes(expr),
+        ExprKind::Binary { lhs, rhs, .. } => takes(lhs) || takes(rhs),
+        ExprKind::InList { expr, list } => takes(expr) || takes(list),
     }
 }
 

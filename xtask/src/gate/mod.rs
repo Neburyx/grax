@@ -7,6 +7,7 @@ pub mod census;
 pub mod coverage;
 pub mod doctest;
 pub mod ignores;
+pub mod python;
 pub mod runtime;
 pub mod targets;
 
@@ -70,6 +71,8 @@ pub enum Action {
     Runtime(RuntimeLeg),
     /// `cargo test --doc`, one library package per invocation.
     Doctests,
+    /// The Python tests, one `python3` per file.
+    PythonTests,
     /// `coverage-produce` in process; both A6 and A5 must be `pass`.
     Coverage,
     FeaturePolicy,
@@ -165,6 +168,10 @@ pub fn stages(release: bool) -> Vec<Stage> {
             action: Action::Doctests,
         },
         Stage {
+            name: "python-tests",
+            action: Action::PythonTests,
+        },
+        Stage {
             name: "coverage",
             action: Action::Coverage,
         },
@@ -224,6 +231,28 @@ pub const CHILD_ENV: [(&str, &str); 4] = [
     ("LC_ALL", "C"),
 ];
 
+/// Of the variables named, those that carry a test-runner or build-profile setting from outside the
+/// gate, such as `NEXTEST_RETRIES`, which passes a test that failed first. Kept: the test thread
+/// count and the debug-info level, which the build machines set and which change no result.
+pub fn outside_settings(names: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    names
+        .into_iter()
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            let runner = name.starts_with("NEXTEST_") && name != "NEXTEST_TEST_THREADS";
+            let profile = name.starts_with("CARGO_PROFILE_") && !name.ends_with("_DEBUG");
+            runner || profile
+        })
+        .collect()
+}
+
+/// Removes [`outside_settings`] from what `command` inherits.
+fn drop_outside_settings(command: &mut Command, inherited: impl IntoIterator<Item = OsString>) {
+    for name in outside_settings(inherited) {
+        command.env_remove(name);
+    }
+}
+
 fn command(program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
     let mut command = Command::new(program);
     command.current_dir(root).envs(CHILD_ENV);
@@ -237,6 +266,7 @@ fn cargo() -> Command {
     );
     // `TRYBUILD=overwrite` would bless drifted UI fixtures into the tree instead of failing.
     cargo.env_remove("TRYBUILD");
+    drop_outside_settings(&mut cargo, std::env::vars_os().map(|(name, _)| name));
     cargo
 }
 
@@ -500,6 +530,7 @@ impl Runner for SystemRunner {
             Action::WireCorpusClean => reported(corpus_is_clean(&workspace_root(), CORPUS_DIR)),
             Action::Runtime(leg) => runtime_leg(*leg),
             Action::Doctests => reported(doctests()),
+            Action::PythonTests => reported(python::run("python3", &workspace_root())),
             Action::Coverage => reported(coverage()),
         }
     }
@@ -630,6 +661,7 @@ mod tests {
                 "runtime-query",
                 "runtime-control-test",
                 "doctests",
+                "python-tests",
                 "coverage"
             ]
         );
@@ -730,6 +762,33 @@ mod tests {
         ] {
             assert!(pinned.contains(&key), "{key}");
         }
+    }
+
+    #[test]
+    fn a_child_does_not_inherit_outside_test_or_profile_settings() {
+        let removed = [
+            "NEXTEST_RETRIES",
+            "NEXTEST_PROFILE",
+            "NEXTEST_FLAKY_RESULT",
+            "NEXTEST_RUN_IGNORED",
+            "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
+            "CARGO_PROFILE_DEV_OVERFLOW_CHECKS",
+        ];
+        let kept = [
+            "NEXTEST_TEST_THREADS",
+            "CARGO_PROFILE_DEV_DEBUG",
+            "CARGO_PROFILE_TEST_DEBUG",
+            "CARGO_BUILD_JOBS",
+            "PATH",
+        ];
+        let inherited = removed.iter().chain(&kept).map(OsString::from);
+        let mut child = Command::new("cargo");
+        drop_outside_settings(&mut child, inherited);
+        let envs: Vec<_> = child.get_envs().collect();
+        for name in removed {
+            assert!(envs.contains(&(std::ffi::OsStr::new(name), None)), "{name}");
+        }
+        assert_eq!(envs.len(), removed.len(), "{envs:?}");
     }
 
     #[test]

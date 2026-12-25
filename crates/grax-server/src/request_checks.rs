@@ -3,17 +3,24 @@
 //!
 //! [`layer`] goes on the router after its last route: a route added after it is not checked.
 //!
-//! A method other than `GET` or `HEAD` needs `Content-Type: application/json`, else 415.
+//! In this order:
+//!
+//! - the request is addressed to an IP address or to `localhost`, by exactly one `Host` or
+//!   `:authority` (the two may both be there if they agree), else 403;
+//! - it has no `Origin`, else 403;
+//! - a method other than `GET` or `HEAD` needs `Content-Type: application/json`, else 415.
 
 use std::future::Future;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Uri, Version};
 use axum::middleware::{from_fn_with_state, FromFnLayer, Next};
 use axum::response::Response;
+use grax_core::ErrorCode;
 
 use crate::http::{finalize_with_correlation, HttpAdapterError};
 use crate::service::ExecutionService;
@@ -35,14 +42,18 @@ const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 /// A rule a request can be refused by.
 #[derive(Clone, Copy)]
 enum Rule {
+    Host,
+    Origin,
     ContentType,
 }
 
 impl Rule {
-    const COUNT: usize = 1;
+    const COUNT: usize = 3;
 
     fn name(self) -> &'static str {
         match self {
+            Rule::Host => "host",
+            Rule::Origin => "origin",
             Rule::ContentType => "content_type",
         }
     }
@@ -50,6 +61,8 @@ impl Rule {
     /// What the rule accepts, for the server log.
     fn accepted(self) -> &'static str {
         match self {
+            Rule::Host => "the Host must be an IP address or localhost",
+            Rule::Origin => "a request with an Origin header is not accepted",
             Rule::ContentType => {
                 "a method other than GET or HEAD needs Content-Type: application/json"
             }
@@ -58,6 +71,7 @@ impl Rule {
 
     fn error(self) -> HttpAdapterError {
         match self {
+            Rule::Host | Rule::Origin => HttpAdapterError::Control(ErrorCode::NotPermitted),
             Rule::ContentType => HttpAdapterError::UnsupportedMediaType,
         }
     }
@@ -126,7 +140,7 @@ pub(crate) fn layer(
 
 fn check(State(checks): State<RequestChecks>, request: Request, next: Next) -> Checked {
     Box::pin(async move {
-        let mut response = match broken_rule(request.method(), request.headers()) {
+        let mut response = match broken_rule(&request) {
             Some(rule) => refuse(&checks, rule),
             None => next.run(request).await,
         };
@@ -139,9 +153,73 @@ fn check(State(checks): State<RequestChecks>, request: Request, next: Next) -> C
     })
 }
 
-fn broken_rule(method: &Method, headers: &HeaderMap) -> Option<Rule> {
-    let reads = method == Method::GET || method == Method::HEAD;
-    (!reads && !is_json(headers)).then_some(Rule::ContentType)
+/// The first rule `request` breaks, if any.
+fn broken_rule(request: &Request) -> Option<Rule> {
+    let headers = request.headers();
+    let reads = request.method() == Method::GET || request.method() == Method::HEAD;
+    if !is_addressed_here(request.version(), request.uri(), headers) {
+        Some(Rule::Host)
+    } else if !is_origin_accepted(headers) {
+        Some(Rule::Origin)
+    } else if !reads && !is_json(headers) {
+        Some(Rule::ContentType)
+    } else {
+        None
+    }
+}
+
+/// Whether the request names this server in a way it accepts. HTTP/1 needs a `Host`; HTTP/2 names
+/// the server in `:authority`, which the URI holds, or in `Host`.
+fn is_addressed_here(version: Version, uri: &Uri, headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::HOST).iter();
+    let host = match (values.next(), values.next()) {
+        (None, _) => None,
+        (Some(value), None) => match value.to_str() {
+            Ok(value) => Some(value),
+            Err(_) => return false,
+        },
+        (Some(_), Some(_)) => return false,
+    };
+    let target = uri.authority().map(|authority| authority.as_str());
+    match (host, target) {
+        (Some(host), None) => is_accepted_authority(host),
+        (Some(host), Some(target)) => {
+            host.eq_ignore_ascii_case(target) && is_accepted_authority(host)
+        }
+        (None, Some(target)) => version == Version::HTTP_2 && is_accepted_authority(target),
+        (None, None) => false,
+    }
+}
+
+/// Whether `authority`, a host with or without a port, has an accepted host: an IP address or an
+/// accepted name. The port is not checked, as a port mapping changes it.
+fn is_accepted_authority(authority: &str) -> bool {
+    let is_port =
+        |port: &str| port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok();
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        return bracketed.split_once(']').is_some_and(|(address, rest)| {
+            address.parse::<Ipv6Addr>().is_ok()
+                && (rest.is_empty() || rest.strip_prefix(':').is_some_and(is_port))
+        });
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    port.is_none_or(is_port) && (host.parse::<Ipv4Addr>().is_ok() || is_accepted_name(host))
+}
+
+/// The names accepted besides IP addresses. A list of further names would be checked here.
+fn is_accepted_name(name: &str) -> bool {
+    name.strip_suffix('.')
+        .unwrap_or(name)
+        .eq_ignore_ascii_case("localhost")
+}
+
+/// No web page may call the server: a browser names the page in `Origin`. The origin of a console
+/// the server itself serves would be accepted here.
+fn is_origin_accepted(headers: &HeaderMap) -> bool {
+    !headers.contains_key(header::ORIGIN)
 }
 
 /// Whether there is exactly one `Content-Type` and its media type, parameters aside, is JSON.
@@ -171,10 +249,16 @@ fn refuse(checks: &RequestChecks, rule: Rule) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::Body;
+    use axum::body::{to_bytes, Body};
+    use axum::Router;
     use grax::Database;
+    use grax_core::CancellationToken;
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+    use grax_wire::{
+        to_json, WireCancelRequest, WireControlMetadata, WireExecutionMode, WireFramingPreference,
+        WireQueryHandle, WireRequest, WIRE_VERSION,
     };
     use tower::ServiceExt as _;
     use tracing::field::{Field, Visit};
@@ -183,6 +267,136 @@ mod tests {
 
     use super::*;
     use crate::config::ServerConfig;
+    use crate::lifecycle::ShutdownResult;
+    use crate::query_registry::QueryHandle;
+
+    /// One in-process request with the header lines given besides its JSON type: status and body.
+    async fn send(
+        router: &Router,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request
+            .body(Body::from(body.to_owned()))
+            .expect("a request");
+        let response = router.clone().oneshot(request).await.expect("an answer");
+        let status = response.status().as_u16();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("its body");
+        (status, String::from_utf8(body.to_vec()).expect("text"))
+    }
+
+    /// Every route that can write or stop work, with a request the server would carry out.
+    #[test]
+    fn a_request_that_is_not_permitted_registers_and_changes_nothing() {
+        let cleanup = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("request-checks-writes").expect("reserve"),
+        );
+        let db = OwnedTemporaryDatabase::create(&cleanup, |path| Database::create(path))
+            .expect("create database");
+        let service = ExecutionService::start(db.handle().clone(), ServerConfig::default())
+            .expect("service starts");
+        let router = crate::router(service.clone(), 1_000_000);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let handle = |byte| WireQueryHandle::from_bytes([byte; 16]);
+        let index = |property: &str| {
+            format!(
+                r#"{{"label":"Written","property":"{property}","format_version":{}}}"#,
+                WIRE_VERSION.0
+            )
+        };
+        let query = to_json(&WireRequest {
+            query_handle: handle(2),
+            requested_deadline: None,
+            statement: "CREATE (:Written)".into(),
+            params: Default::default(),
+            mode: WireExecutionMode::Auto,
+            framing: WireFramingPreference::Json,
+            format_version: WIRE_VERSION,
+        })
+        .expect("encode");
+        let cancel = to_json(&WireCancelRequest {
+            format_version: WIRE_VERSION,
+            handle: handle(1),
+            control: WireControlMetadata::default(),
+        })
+        .expect("encode");
+        let (created, dropped) = (index("created"), index("dropped"));
+        let writes = [
+            ("POST", "/query", query.as_str(), 200),
+            ("POST", "/query/cancel", cancel.as_str(), 200),
+            ("POST", "/indexes", created.as_str(), 202),
+            ("DELETE", "/indexes", dropped.as_str(), 202),
+        ];
+        let not_permitted: [&[(&str, &str)]; 4] = [
+            &[],
+            &[("host", "evil.example")],
+            &[("host", "localhost"), ("host", "localhost")],
+            &[("host", "localhost"), ("origin", "null")],
+        ];
+        let local = [("host", "localhost")];
+
+        runtime.block_on(async {
+            // An index to drop and a running query to cancel.
+            let (status, body) = send(&router, "POST", "/indexes", &local, &dropped).await;
+            assert_eq!(status, 202, "{body}");
+            let running = CancellationToken::new();
+            let registration = service
+                .register_query(QueryHandle::from_wire(handle(1)), running.clone())
+                .expect("register");
+            let indexes = send(&router, "GET", "/indexes", &local, "").await;
+            let nodes = db.handle().storage().node_count().expect("count");
+            // The index build above is retained; the registered query is the one active.
+            let counts = service.query_registry_counts_for_test();
+            assert_eq!(counts.0, 1);
+            let retained = service.retained_query_handles_for_test();
+
+            for headers in not_permitted {
+                for (method, path, body, _) in writes {
+                    let (status, answer) = send(&router, method, path, headers, body).await;
+                    assert_eq!(status, 403, "{method} {path} {headers:?}: {answer}");
+                    assert!(answer.contains("\"code\":\"NOT_PERMITTED\""), "{answer}");
+                }
+            }
+
+            assert_eq!(service.query_registry_counts_for_test(), counts);
+            assert_eq!(service.retained_query_handles_for_test(), retained);
+            assert!(!running.is_cancelled());
+            assert_eq!(db.handle().storage().node_count().expect("count"), nodes);
+            assert_eq!(send(&router, "GET", "/indexes", &local, "").await, indexes);
+
+            // The same requests, permitted, do each of those things.
+            for (method, path, body, expected) in writes {
+                let (status, answer) = send(&router, method, path, &local, body).await;
+                assert_eq!(status, expected, "{method} {path}: {answer}");
+            }
+            assert!(running.is_cancelled());
+            assert_eq!(
+                db.handle().storage().node_count().expect("count"),
+                nodes + 1
+            );
+            assert_ne!(send(&router, "GET", "/indexes", &local, "").await, indexes);
+            drop(registration);
+        });
+        drop(router);
+        assert_eq!(service.shutdown(), ShutdownResult::Stopped);
+        drop(service);
+        db.close().expect("close database");
+    }
 
     #[test]
     fn refusals_through_the_router_are_counted_in_one_place() {
@@ -201,7 +415,10 @@ mod tests {
         let lines = Lines::default();
         tracing::subscriber::with_default(lines.clone(), || {
             for path in ["/query", "/indexes", "/nothing"] {
-                let request = Request::post(path).body(Body::empty()).expect("a request");
+                let request = Request::post(path)
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .expect("a request");
                 let answer = runtime.block_on(router.clone().oneshot(request));
                 assert_eq!(answer.expect("an answer").status(), 415, "{path}");
             }

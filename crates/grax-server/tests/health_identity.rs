@@ -20,6 +20,7 @@ async fn both_transports_report_the_same_build() {
     let service = ExecutionService::start(database, ServerConfig::default()).unwrap();
 
     let request = Request::builder()
+        .header("host", "localhost")
         .method("GET")
         .uri("/health")
         .body(Body::empty())

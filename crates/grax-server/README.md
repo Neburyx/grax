@@ -234,6 +234,11 @@ convenience `router` wrapper) build the complete route surface:
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
 
+A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
+`:authority`. A server on another machine is reached by its IP address. A request with an `Origin`
+header is refused, so a web page cannot call the server. Either refusal is `403` with code
+`NOT_PERMITTED`.
+
 A request with a method other than `GET` or `HEAD` needs exactly one `Content-Type`, of media type
 `application/json` (parameters such as `charset` are allowed), else the answer is `415` with code
 `INVALID_ARGUMENT` and the body is not read. Every answer to a request that could be parsed

@@ -83,6 +83,7 @@ impl Store {
 
     async fn send(&self, method: &str, uri: &str, body: String) -> (StatusCode, String) {
         let request = Request::builder()
+            .header("host", "localhost")
             .method(method)
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")

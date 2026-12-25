@@ -1874,6 +1874,13 @@ const _: fn(&WireStorageHealth) = |health| {
     let _ = health.observed_age_ms.is_some();
 };
 
+/// The members of a held condition, as a reader takes them and as an adapter gives them.
+const _: fn(&WireReadinessHold) -> WireReadinessHold = |hold| WireReadinessHold {
+    reason: hold.reason,
+    condition_observed: hold.condition_observed,
+    remaining_ms: hold.remaining_ms,
+};
+
 /// `grax::build_identity()`, the engine already spelled.
 struct BuildIdentity {
     storage_engine: &'static str,

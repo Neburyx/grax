@@ -1575,8 +1575,8 @@ fn encode_leg_exhaustive_mode_matches_the_descriptor() {
     let instances = exhaustive_instances();
     assert_eq!(
         instances.len(),
-        60,
-        "39 messages plus 21 oneof-arm instances"
+        61,
+        "40 messages plus 21 oneof-arm instances"
     );
     let covered: BTreeSet<&str> = instances.iter().map(|(name, _)| *name).collect();
     let parsed: BTreeSet<&str> = proto.messages.keys().map(String::as_str).collect();

@@ -2707,6 +2707,46 @@ fn terminal_source_stops_at_a_begin_that_starts_no_transaction() {
     }
 }
 
+/// A script stopped inside a transaction leaves it open at the prompt, and says so.
+#[test]
+fn terminal_source_stopped_in_a_transaction_says_it_is_still_open() {
+    let (authority, path) = temporary_database("source-stopped-open-txn");
+    let history_path = tmp("source-stopped-open-txn-history");
+    let script_path = tmp("source-stopped-open-txn-script");
+    std::fs::write(&script_path, ":begin\n:begin\nRETURN 1;\n").unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_grax"));
+    command.args(["open", path.to_str().unwrap()]);
+    command.env("GRAX_HISTORY_FILE", &history_path);
+    let mut session = spawn_grax_pty(command);
+    session
+        .expect("grax> ")
+        .unwrap_or_else(|e| panic!("timed out waiting for the initial prompt: {e}"));
+    session
+        .send_line(format!(":source {}", script_path.to_str().unwrap()))
+        .unwrap_or_else(|e| panic!("failed to send :source: {e}"));
+    let stopped = session
+        .expect("grax> ")
+        .unwrap_or_else(|e| panic!("no prompt after the script: {e}"));
+    let stopped = String::from_utf8_lossy(stopped.before()).into_owned();
+    assert!(
+        stopped.contains("the transaction is still open"),
+        "{stopped:?}"
+    );
+
+    session
+        .send_line(":quit")
+        .unwrap_or_else(|e| panic!("failed to send :quit: {e}"));
+    session
+        .expect(Eof)
+        .unwrap_or_else(|e| panic!("timed out waiting for exit: {e}"));
+    drop(session);
+    authority.checked_cleanup().unwrap();
+    for file in [&history_path, &script_path] {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 /// Ctrl-C while a sourced script is switching databases still stops it.
 #[test]
 fn terminal_sigint_during_a_switch_stops_the_script() {

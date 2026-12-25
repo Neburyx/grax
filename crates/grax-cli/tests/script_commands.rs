@@ -185,3 +185,28 @@ fn a_byte_order_mark_does_not_hide_the_first_command() {
     assert_eq!((code, stderr.as_str(), marks.as_str()), (Some(0), "", "0"));
     std::fs::remove_file(&file).unwrap();
 }
+
+#[test]
+fn a_commit_or_rollback_after_an_unterminated_line_stops_piped_input() {
+    for name in ["commit", "rollback"] {
+        let input = format!("CREATE (:Mark)\n:{name};\nRETURN 1;\nCREATE (:Mark);\n");
+        let (code, stderr, marks) = piped(&format!("unterminated-{name}"), &input);
+        assert_eq!(code, Some(1), "{name}: {stderr}");
+        assert!(
+            stderr.contains(&format!("`:{name}` was not carried out")),
+            "{name}: {stderr}"
+        );
+        assert_eq!(marks, "0", "{name}: {stderr}");
+    }
+}
+
+/// A label that reads like a command in another case stays part of the statement it continues.
+#[test]
+fn a_continuation_line_starting_with_a_label_is_still_query_text() {
+    let (code, stderr, marks) = piped(
+        "label-continuation",
+        "CREATE (m\n:Commit\n);\nCREATE (n\n:Rollback {id: 1});\nCREATE (:Mark);\n",
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(marks, "1", "{stderr}");
+}

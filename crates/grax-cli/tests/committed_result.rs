@@ -83,3 +83,23 @@ fn a_committed_write_with_closed_output_is_reported_as_saved() {
     assert_eq!(count_of_docs(path_str), "2");
     authority.checked_cleanup().unwrap();
 }
+
+/// The command that stops the script must not hide what happened earlier on the same line.
+#[test]
+fn a_stop_on_the_same_line_keeps_the_committed_exit_code() {
+    for (tag, command) in [("stop-pending", ":begin"), ("stop-complete", ":begin;")] {
+        let (authority, path) = database(tag);
+        let body = "x".repeat(1_100_000);
+        let input =
+            format!(":format json\nCREATE (d:Doc {{body: \"{body}\"}}) RETURN d; {command}\n");
+        let output = run_grax_with_stdin(&["open", path.to_str().unwrap()], input.as_bytes());
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{command}: {}",
+            stderr(&output)
+        );
+        assert!(stderr(&output).contains(SAVED), "{command}");
+        authority.checked_cleanup().unwrap();
+    }
+}

@@ -1433,8 +1433,14 @@ fn stop_script(
         Some(path) => format!("the rest of :source {path:?} was not run"),
         None => "the rest of the input was not run".to_string(),
     };
+    // Only a terminal keeps the transaction: every other run ends here and discards it.
+    let open = if session.state.stop_on_refused_begin {
+        ""
+    } else {
+        still_open(session)
+    };
     session.out.write_line_err(&format!(
-        "error: stopped because `:{command}` {failed}: {not_run}"
+        "error: stopped because `:{command}` {failed}: {not_run}{open}"
     ));
     if !session.state.stop_on_refused_begin {
         session.state.stop_script = true;
@@ -1447,6 +1453,25 @@ fn stop_script(
         session.out,
     );
     LineOutcome::Leave(LeaveReason::Other, code, RecoverableFailure::Occurred)
+}
+
+/// What a stopped script that returns to the prompt adds about a transaction it left open.
+fn still_open(session: &shell_state::ShellSession) -> &'static str {
+    if session.backend.transaction_is_active() {
+        "; the transaction is still open"
+    } else {
+        ""
+    }
+}
+
+/// `outcome`, with the failures of the statements run before it on the same line.
+fn after_earlier(outcome: LineOutcome, earlier: RecoverableFailure) -> LineOutcome {
+    match outcome {
+        LineOutcome::Continue(failure) => LineOutcome::Continue(earlier.or(failure)),
+        LineOutcome::Leave(reason, code, failure) => {
+            LineOutcome::Leave(reason, code, earlier.or(failure))
+        }
+    }
 }
 
 /// [`stop_script`] for a transaction command that arrived while `pending` text was still waiting for
@@ -1995,14 +2020,17 @@ pub(crate) fn dispatch_line(
         }
     }
 
-    // A `:begin` after a line that lacks its `;` would become part of that statement, and every
-    // statement after the parse error would commit on its own.
-    if is_script(session, source) && bare_command(line) == Some("begin") {
-        if let grax_cli::Finalization::Incomplete { source: pending } =
-            session.state.current_frame().finalize()
-        {
-            session.state.reset_current_frame();
-            return stop_at_misplaced_command(session, source, "begin", Some(&pending));
+    // A transaction command after a line that lacks its `;` would become part of that statement,
+    // and every statement after the parse error would commit on its own. Only the exact spelling is
+    // taken here: `:Commit {..})` may be a label that continues the line before.
+    if let Some(command) = bare_command(line).filter(|&command| command != "quit") {
+        if is_script(session, source) {
+            if let grax_cli::Finalization::Incomplete { source: pending } =
+                session.state.current_frame().finalize()
+            {
+                session.state.reset_current_frame();
+                return stop_at_misplaced_command(session, source, command, Some(&pending));
+            }
         }
     }
 
@@ -2194,12 +2222,9 @@ fn dispatch_pending_statements(
                 if let Some(command) = transaction_word(&executable) {
                     if is_script(session, source) {
                         session.state.reset_current_frame();
-                        return stop_at_misplaced_command(
-                            session,
-                            source,
-                            command,
-                            Some(&executable),
-                        );
+                        let stopped =
+                            stop_at_misplaced_command(session, source, command, Some(&executable));
+                        return after_earlier(stopped, line_failure);
                     }
                 }
                 if let Err(message) = session.backend.admit_statement(&executable) {
@@ -2325,12 +2350,9 @@ fn dispatch_pending_statements(
                     if let Some(command) = transaction_word(&pending) {
                         if is_script(session, source) {
                             session.state.reset_current_frame();
-                            return stop_at_misplaced_command(
-                                session,
-                                source,
-                                command,
-                                Some(&pending),
-                            );
+                            let stopped =
+                                stop_at_misplaced_command(session, source, command, Some(&pending));
+                            return after_earlier(stopped, line_failure);
                         }
                     }
                 }
@@ -2471,14 +2493,15 @@ fn drive_source_frame(session: &mut shell_state::ShellSession, my_frame: usize) 
         // Said once, by the outermost file. A refused command has said what was not run already.
         if my_frame == 0 {
             let unrun = std::mem::take(&mut session.state.script_left_unrun);
+            let open = still_open(session);
             if !std::mem::take(&mut session.state.stop_script) {
                 session.out.write_line_err(&if unrun {
                     format!(
-                        "cancelled: the rest of :source {:?} was not run",
+                        "cancelled: the rest of :source {:?} was not run{open}",
                         popped_source.path()
                     )
                 } else {
-                    "cancelled".to_string()
+                    format!("cancelled{open}")
                 });
             }
         }

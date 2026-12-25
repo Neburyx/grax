@@ -536,7 +536,9 @@ async fn announced_streams(transport: Transport) -> Option<u32> {
     .expect("the client");
     server.stop().await;
     settings
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .find(|setting| setting[..2] == [0, 3])
         .map(|setting| u32::from_be_bytes(setting[2..].try_into().unwrap()))
 }

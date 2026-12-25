@@ -7,10 +7,9 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, RecvTimeoutError, Sender},
-    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+    mpsc::{self, RecvTimeoutError, Sender},
+    Arc,
 };
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use grax_core::MemoryGovernor;
@@ -25,6 +24,7 @@ use super::memory::memory_reading;
 use super::registry::{Reading, Reason, Registry};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 use crate::readiness::ReadinessSnapshot;
+use crate::stop_join::StopJoin;
 
 /// The groups the thread reads. Recovery is written by the host, and health is taken from the
 /// readiness answer at each render.
@@ -48,9 +48,6 @@ const INDEX_ROW_BUDGET: u64 = 100_000;
 /// store's counted read slots. Until a first scrape, this is how often the thread asks again.
 const UNSCRAPED_RECHECK: Duration = Duration::from_secs(1);
 
-/// How old a read may be for a dropped service to still wait it out.
-const DROP_GRACE: Duration = Duration::from_secs(1);
-
 /// What a test runs inside each read of the next service started on its thread.
 #[cfg(test)]
 type SampleHook = Box<dyn FnMut() + Send>;
@@ -68,28 +65,12 @@ pub(crate) fn plant_sample_hook(hook: impl FnMut() + Send + 'static, limit: Dura
     PLANTED_LIMIT.set(Some(limit));
 }
 
-struct Running {
-    stop: Sender<()>,
-    /// Closed once the thread has ended.
-    ended: Receiver<()>,
-    thread: JoinHandle<()>,
-}
-
 /// The registry of one service and the thread that fills it.
 pub(crate) struct Sampler {
     registry: Arc<Registry>,
-    /// How long after the stop was asked for a join may wait.
-    join_limit: Duration,
-    stopped_at: OnceLock<Instant>,
-    /// A join has waited its limit: a drop does not wait again.
-    gave_up: AtomicBool,
-    running: Mutex<Option<Running>>,
+    thread: StopJoin<Sender<()>>,
     /// The figures have been asked for at least once.
     scraped: Arc<AtomicBool>,
-}
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Sampler {
@@ -99,10 +80,7 @@ impl Sampler {
         let join_limit = PLANTED_LIMIT.take().unwrap_or(join_limit);
         Arc::new(Sampler {
             registry: Arc::new(Registry::new()),
-            join_limit,
-            stopped_at: OnceLock::new(),
-            gave_up: AtomicBool::new(false),
-            running: Mutex::new(None),
+            thread: StopJoin::new(join_limit),
             scraped: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -190,11 +168,7 @@ impl Sampler {
                     }
                 }
             })?;
-        *locked(&self.running) = Some(Running {
-            stop,
-            ended,
-            thread,
-        });
+        self.thread.started(stop, ended, [thread]);
         Ok(())
     }
 
@@ -227,13 +201,9 @@ impl Sampler {
 
     /// Ask the thread to end, without waiting for it. No read starts after it has seen this.
     pub(crate) fn stop(&self) {
-        self.stopped_at.get_or_init(Instant::now);
-        // A join holds this lock only after a stop has been sent.
-        if let Ok(running) = self.running.try_lock() {
-            if let Some(running) = &*running {
-                let _ = running.stop.send(());
-            }
-        }
+        self.thread.stop(|stop| {
+            let _ = stop.send(());
+        });
     }
 
     /// Stop and wait for the thread, until the limit after the stop was first asked for. A read
@@ -241,40 +211,15 @@ impl Sampler {
     /// the thread has not ended.
     pub(crate) fn join(&self) -> bool {
         self.stop();
-        let asked = *self.stopped_at.get_or_init(Instant::now);
-        let ended = self.collect(self.join_limit.saturating_sub(asked.elapsed()));
-        if !ended {
-            self.gave_up.store(true, Ordering::SeqCst);
-        }
-        ended
-    }
-
-    /// Wait at most `wait` for the thread to end.
-    fn collect(&self, wait: Duration) -> bool {
-        let mut running = locked(&self.running);
-        let Some(thread) = &*running else {
-            return true;
-        };
-        if thread.ended.recv_timeout(wait) != Err(RecvTimeoutError::Disconnected) {
-            return false;
-        }
-        if let Some(ended) = running.take() {
-            // Every read's panic is caught inside the thread.
-            let _ = ended.thread.join();
-        }
-        true
+        // Every read's panic is caught inside the thread.
+        self.thread.join().is_some()
     }
 }
 
 impl Drop for Sampler {
     fn drop(&mut self) {
         self.stop();
-        if self.gave_up.load(Ordering::SeqCst) {
-            return;
-        }
-        let under_way = self.registry.reading_since();
-        let age = under_way.map_or(Duration::ZERO, |since| since.elapsed());
-        self.collect(DROP_GRACE.saturating_sub(age));
+        self.thread.wait_at_drop(|| self.registry.reading_since());
     }
 }
 

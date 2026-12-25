@@ -302,19 +302,24 @@ fn render_op(op: &PhysicalOp, next_id: &mut usize, caps: Caps) -> PlanNode {
         PhysicalOp::ResidualFilter {
             child,
             slot,
+            labels,
             prop_filters,
             pushed_where,
             ..
-        } => PlanNode {
-            id,
-            name: "ResidualFilter".to_string(),
-            args: vec![
-                arg("slot", slot),
-                arg("prop_filters", prop_filters),
-                arg("pushed_where", pushed_where),
-            ],
-            children: vec![render_op(child, next_id, caps)],
-        },
+        } => {
+            let mut args = vec![arg("slot", slot)];
+            if !labels.is_empty() {
+                args.push(arg("labels", labels));
+            }
+            args.push(arg("prop_filters", prop_filters));
+            args.push(arg("pushed_where", pushed_where));
+            PlanNode {
+                id,
+                name: "ResidualFilter".to_string(),
+                args,
+                children: vec![render_op(child, next_id, caps)],
+            }
+        }
         PhysicalOp::AllNodesScan {
             slot,
             prop_filters,

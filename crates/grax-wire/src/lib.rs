@@ -32,13 +32,14 @@ pub use convert::{
 };
 pub use dto::{
     WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
-    WireCapabilityId, WireCapabilityMetadata, WireControlMetadata, WireEffectiveDeadline,
-    WireErrorResponse, WireExecutionMode, WireFramingPreference, WireHealthResponse,
-    WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState, WireIndexList,
-    WireIndexState, WireJobKind, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow,
-    WireQueryHandle, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
-    WireSchemaResponse, WireServiceState, WireStats, WireTerminalBody, WireTerminalEnvelope,
-    WireTerminalReason, WireTerminalStats,
+    WireCapabilityId, WireCapabilityMetadata, WireConditionObserved, WireControlMetadata,
+    WireEffectiveDeadline, WireErrorResponse, WireExecutionMode, WireFramingPreference,
+    WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor, WireIndexJob, WireIndexJobState,
+    WireIndexList, WireIndexState, WireJobKind, WireMemoryPressure, WireNdjsonHeader,
+    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireReadiness, WireReadinessHold,
+    WireReadinessReason, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState,
+    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats,
 };
 pub use error::{WireError, WireErrorCode};
 pub use fixtures::all_cases;

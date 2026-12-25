@@ -184,6 +184,7 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
         // Internal / systemic.
         ErrorCode::SchedulerPanicked => Code::Internal,
         ErrorCode::InternalError => Code::Internal,
+        ErrorCode::OutcomeUnknown => Code::Unknown,
     }
 }
 
@@ -1559,13 +1560,13 @@ impl GrpcAdapter {
         let svc = &self.service;
         let capabilities = svc.capability_snapshot_state().advertisement()?.clone();
         let identity = grax::build_identity();
+        // One reading: the service state and everything read with it cannot disagree.
+        let snapshot = svc.readiness();
+        let (storage_health, memory_pressure) = crate::admin::health_storage_to_wire(&snapshot);
+        let (lifecycle, readiness, reasons) = crate::admin::health_readiness_to_wire(&snapshot);
         let wire = WireHealthResponse {
             format_version: WIRE_VERSION,
-            // Delegates to the one shared, wildcard-free projection (`admin::health_service_state_to_wire`,
-            // Phase 5 Slice 20.2 S3l/S3v) — the same call HTTP `/health` makes, never a second
-            // transport-local match. A future native state addition is handled intentionally at that
-            // one exhaustive function, not here.
-            state: crate::admin::health_service_state_to_wire(svc.state()),
+            state: lifecycle,
             active_reads: svc.active_reads() as u64,
             active_writes: svc.active_writes() as u64,
             read_queue_depth: svc.read_queue_depth() as u64,
@@ -1576,6 +1577,12 @@ impl GrpcAdapter {
             storage_engine: identity.storage_engine.persisted_name().to_owned(),
             schema_version: identity.schema_version,
             build_version: identity.build_version.to_owned(),
+            storage_health,
+            memory_pressure,
+            readiness,
+            reasons,
+            generation: snapshot.generation,
+            holds: crate::admin::health_holds_to_wire(&snapshot),
         };
         let response = proto::wire_health_to_proto(&wire);
         if proto::message_encoded_len(&response) > MAX_HEALTH_RESPONSE_ENCODED_BYTES {

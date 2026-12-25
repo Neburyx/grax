@@ -780,7 +780,7 @@ fn begin_commit_rollback_are_rejected_with_no_request_and_no_transaction_state()
 
     let output = run_grax_with_stdin(
         &["connect", &url],
-        b"RETURN 1;\n:begin\n:commit\n:rollback\nRETURN 2;\n:quit\n",
+        b"RETURN 1;\n:commit\n:rollback\nRETURN 2;\n:begin\n:quit\n",
     );
     let requests = drain_requests(rx, handle, 2);
 
@@ -797,10 +797,12 @@ fn begin_commit_rollback_are_rejected_with_no_request_and_no_transaction_state()
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let expected_stderr = "error: transactions require embedded mode (`grax open`)\n".repeat(3);
+    let expected_stderr = "error: transactions require embedded mode (`grax open`)\n".repeat(3)
+        + "error: stopped because `:begin` did not start a transaction: the rest of the input was \
+           not run\n";
     assert_eq!(
         stderr, expected_stderr,
-        "expected stderr to be exactly the three rejection lines and nothing else"
+        "expected the three rejection lines and the stop at `:begin`"
     );
 
     // The second read's own success below proves session continuity: the three rejections neither
@@ -953,9 +955,9 @@ fn remote_ordered_command_inventory_covers_every_connection_neutral_command_and_
          :explain MATCH (n) RETURN n;\n\
          :profile CREATE (m:Marker) RETURN m;\n\
          :source {}\n\
-         :begin\n\
          :commit\n\
          :rollback\n\
+         :begin\n\
          :quit\n",
         script_path.to_str().unwrap()
     );
@@ -987,10 +989,12 @@ fn remote_ordered_command_inventory_covers_every_connection_neutral_command_and_
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let expected_stderr = "error: transactions require embedded mode (`grax open`)\n".repeat(3);
+    let expected_stderr = "error: transactions require embedded mode (`grax open`)\n".repeat(3)
+        + "error: stopped because `:begin` did not start a transaction: the rest of the input was \
+           not run\n";
     assert_eq!(
         stderr, expected_stderr,
-        "expected stderr to be exactly the three rejection lines and nothing else"
+        "expected the three rejection lines and the stop at `:begin`"
     );
 
     let create_sugar_ddl = grax_cli::render_ddl_table(&ddl_presentation(1, 1));

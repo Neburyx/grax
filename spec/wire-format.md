@@ -103,8 +103,8 @@ produced for a mutation that has already fully happened.
 { outcome: ConsumerOutcome::Rows, reason: None, handle, effective_deadline }` (a clean completion),
 `Outcome { outcome, reason: Some(..), handle, effective_deadline }` (an early, non-error completion —
 the accumulated rows are still meaningful, tagged with which of the five reasons ended it), or
-`Failure { failure: ConsumerFailure, handle, effective_deadline }` (a decoded, definitive mid-stream
-error — never `OutcomeUnknown`). `handle`/`effective_deadline` mirror the terminal envelope's own
+`Failure { failure: ConsumerFailure, handle, effective_deadline }` (a decoded mid-stream error; a
+read changes nothing, so its outcome is never in doubt). `handle`/`effective_deadline` mirror the terminal envelope's own
 optional metadata on EVERY arm, including `Failure` (an earlier version dropped
 them on the Error path specifically) — carried through rather than discarded. Live query producers emit
 a populated effective deadline when one was snapshotted at admission, and a `Reason` or `Error` terminal
@@ -118,15 +118,14 @@ Three failure concepts are deliberately kept apart:
 | `ConsumerFailure` | The server executed and reported a sanitized error. | `grax-wire` |
 | Transport loss | The request's fate is genuinely unknown. | `grax-cli` only |
 
-**Nothing named or behaving like `OutcomeUnknown` exists on the server's production payload path**
-(ADR-049): a truncated or malformed response is "this is not a well-formed response," never "the
-outcome is unknown." A well-formed `ConsumerFailure` is likewise definitive — the server reached a
-decision and reported it. ADR-037 defines `OutcomeUnknown` as a **client-side** (SDK/CLI)
-classification — a client that dispatched a write, then lost the connection before the response
-arrived, cannot know whether the write committed; it is never something this crate or the server
-produces or serializes. `grax-cli`'s `remote_backend` is the real, production classification: it
-constructs `OutcomeUnknown` only when a send/receive genuinely never completes, never from a decoded
-response of any kind.
+A truncated or malformed response is "this is not a well-formed response," never a statement about
+what was stored (ADR-049), and nothing in this crate decides that. A well-formed `ConsumerFailure` is
+the server's own decision, reported; where the server could not tell whether a change was stored,
+that decision is the code `OUTCOME_UNKNOWN` (see "Unknown outcomes"). Apart from it, ADR-037's
+`OutcomeUnknown` is a **client-side** (SDK/CLI) classification: a client that dispatched a write,
+then lost the connection before the response arrived, cannot know whether the write committed.
+`grax-cli` makes it when a send or receive never completes, and treats an `OUTCOME_UNKNOWN` answer
+the same way.
 
 **Ownership boundary.** `grax-wire` plus `grax-server` own decoding, validation, and the sanitized
 success/failure vocabulary above. `grax-cli` owns everything downstream of a decoded
@@ -273,6 +272,77 @@ A missing, `null`, wrong-type or out-of-bounds member refuses the whole document
 empty string or a zero from an absent field, so both forms refuse them. An open store is always of the
 build's engine and schema version, since both are checked at open.
 
+### Storage health
+
+After the identity members come `storage_health` (field 13) and `memory_pressure` (field 14), both
+required. Both are of one reading of the store, which the server takes about once a second.
+
+`storage_health` is an object (`StorageHealth` in protobuf):
+
+| Member | JSON | Protobuf | Value |
+|---|---|---|---|
+| `state` | string | enum, 1 | `healthy`, `stalled`, `unknown`, `write_unavailable` or `failed`; required |
+| `observed_state` | string | `optional` enum, 2 | the same values: what the last reading found |
+| `observed_age_ms` | integer | `optional uint64`, 3 | milliseconds before this answer that the reading began |
+| `background_errors` | integer | `optional uint64`, 4 | the storage engine's count of failed background work |
+
+`state` is what the server acts on: the last reading, raised by its write and read checks and by a
+failure the store has recorded, and `unknown` once the reading is too old unless such a failure stands.
+`observed_state` and `observed_age_ms` come together or not at all, and `background_errors` only with
+them. All three are absent until a first reading ends; the count also when it could not be read, so that
+an unread count is never a zero. The two integers are 64-bit: a reader keeps them exact.
+
+`memory_pressure` is `clear`, `pressured` or `unknown`. `unknown` claims neither: the pressure was not
+read, or a clear reading is too old to stand.
+
+A `null`, wrong-type or unknown member, or an unknown value, refuses the whole document, and so does a
+broken pairing. In protobuf an unspecified or unknown enum number refuses it, and so does an absent
+`storage_health`. While a reading is current and no further failure is recorded, answers from it are equal
+in every member of the two but `observed_age_ms`, which is computed for each answer. `observed_state` and
+`background_errors` never change for one reading.
+
+### Readiness
+
+After the storage members come `readiness` (field 15), `reasons` (field 16) and `generation` (field 17),
+all required.
+
+| Member | JSON | Protobuf | Value |
+|---|---|---|---|
+| `readiness` | string | enum `Readiness` | `ready`, `degraded` or `not_ready` |
+| `reasons` | array of strings | repeated enum `ReadinessReason` | every condition that holds, most severe first |
+| `generation` | integer | `uint64` | a 64-bit number; a reader keeps it exact |
+
+The reasons, most severe first: `lifecycle_failed`, `stopped`, `stopping`, `draining`, `storage_failed`,
+`write_unavailable`, `write_check_failing`, `read_check_failing`, `storage_unknown`, `maintenance`,
+`writer_stopped`, `scheduler_stopped`, `stalled`, `memory_pressure`, `scheduler_failing`. `maintenance` holds
+while a compaction refuses new reads; nothing produces `writer_stopped` yet. In protobuf `maintenance` is
+number 15: the numbers of the enum do not give the order. The list is in this order with none twice, and it
+gives the answer: an empty list is `ready`, `scheduler_failing` alone is `degraded` (the server still takes
+work), and anything else is `not_ready`. A list out of order, a repeat or an answer the list does not give
+refuses the whole document, as does an unknown value or, in protobuf, an unspecified one.
+
+`state`, the two storage members and these three are read from one snapshot. Answers of one `generation`
+are equal in all of them except `observed_age_ms`. The counters of the answer are not part of it. This
+holds within one run of the server: the generation starts again after a restart.
+
+#### Held conditions
+
+`stalled` and `memory_pressure` can stay listed after they are last seen: each counts until it has been
+seen clear for long enough. After `generation` comes `holds` (field 18), required in JSON and empty when
+nothing is held, of the same snapshot as `reasons`.
+
+| Member | JSON | Protobuf (`ReadinessHold`) | Value |
+|---|---|---|---|
+| `reason` | string | enum `ReadinessReason`, 1 | `stalled` or `memory_pressure` |
+| `condition_observed` | string | enum `ConditionObserved`, 2 | `absent` or `unknown` |
+| `remaining_ms` | integer | `uint64`, 3 | how much longer the condition must be seen clear, rounded up; never 0 |
+
+`absent` says that the latest observation is current and shows the condition gone; `unknown`, that it
+could not be read or is too old. A reason in `reasons` without an entry is active or could not be read.
+The entries are in the order of `reasons`. An entry for another reason or for one `reasons` does not
+list, a repeat, entries out of order, `remaining_ms` of 0, a missing or unknown member or an unknown or
+unspecified value refuses the whole document.
+
 ### Capability advertisement
 
 The `GET /health` response (and its gRPC `HealthResponse` mirror) carries a `capabilities` field: a
@@ -296,7 +366,7 @@ operator inventories.
 
 Entry count and per-entry metadata size are bounded by `grax-wire`'s `MAX_CAPABILITY_*` constants.
 `grax-server` additionally caps the canonical JSON and protobuf advertisement encodings at 32 KiB,
-and caps the complete health encoding at that advertisement ceiling plus 1 KiB of fixed-envelope
+and caps the complete health encoding at that advertisement ceiling plus 2 KiB of fixed-envelope
 allowance. Malformed, duplicate, conflicting, or oversized snapshots fail health with a sanitized
 stable error rather than emitting an ambiguous or oversized success. HTTP `/health` remains exempt
 from the unrelated `HttpConfig::max_response_bytes`; gRPC retains its configured whole-message cap
@@ -625,6 +695,7 @@ enum with an individually pinned spelling:
 | `SchedulerStopped` | `SCHEDULER_STOPPED` |
 | `StorageUnavailable` | `STORAGE_UNAVAILABLE` |
 | `NotPermitted` | `NOT_PERMITTED` |
+| `OutcomeUnknown` | `OUTCOME_UNKNOWN` |
 
 The mapping is one-to-one and exhaustive in both directions. Adding a core variant requires adding
 and pinning its wire spelling before the wire crate compiles.
@@ -658,6 +729,22 @@ server does not remember a handle
 
 `POST /indexes` and `DELETE /indexes` carry no handle at all. In each of these cases a resent copy of
 a change that was saved can be answered `STORAGE_UNAVAILABLE`, so check before repeating it.
+
+### Unknown outcomes
+
+`OUTCOME_UNKNOWN` (HTTP 500, gRPC `Unknown`): "The outcome of the change is unknown. Check before
+repeating it." The server cannot say whether the change was stored: it may be, in full, or not at
+all. A client must not repeat such a request by itself; it reads what is stored and decides.
+
+For graph writes and index changes the code is sent only when the storage engine's own commit
+returned an error that does not prove nothing was written. It covers a statement, every statement
+that shared that commit, a `PROFILE` write and an index change, on every route. A failure ahead of
+that commit keeps its own code, and so does a commit the engine turned away while validating it
+(`BUSY`). Other kinds of change that the server comes to report may send the code for other points,
+including a failure after the storage engine committed.
+
+The promise runs one way. `OUTCOME_UNKNOWN` says to check first and `STORAGE_UNAVAILABLE` says the
+request was not applied; `IO_ERROR` or `INTERNAL_ERROR` alone says neither.
 
 ADR-064 partial PROFILE failures add `partial_plan` with the exact `WirePlanDocument` shape, **when
 that document is representable**. A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather
@@ -739,7 +826,7 @@ numbers are stable:
   `edges.len() + 1 == nodes.len()`.
 - `PlanProfile.time_coarse` is a canonical decimal total-nanoseconds string (identical grammar to the
   JSON plan document), because the core duration can exceed a `uint64` of nanoseconds.
-- `ErrorCode` occupies explicit stable nonzero values `1..=41` (declaration order mirrors
+- `ErrorCode` occupies explicit stable nonzero values `1..=42` (declaration order mirrors
   `grax_core::ErrorCode`); `ERROR_CODE_UNSPECIFIED = 0` is never emitted and is rejected on decode.
   Every other enum (`ExecutionMode`, `IndexJobState`, `ServiceState`) likewise reserves `0` for
   `_UNSPECIFIED` and rejects it.
@@ -758,7 +845,7 @@ RunHeader{columns}  →  Rows{rows}*  (zero or more, each bounded)  →  Termina
 
 exactly one `header`, zero or more `rows`, then exactly one `terminal`. The terminal's `body` is
 exactly one of `TerminalStats` (a clean completion), `TerminalError{code, message}` (a sanitized
-mid-stream failure — a decoded error terminal is a definitive failure, never treated as a partial
+mid-stream failure — a decoded error terminal is a failure, never treated as a partial
 success), or `TerminalReasonBody{reason, stats}` (an early, non-error completion tagged with one of
 five reasons: deadline, cancellation, disconnect, administrative termination, or commit-critical
 completion). The server emits `TerminalError` or `TerminalReasonBody` when an admitted read's winning
@@ -826,6 +913,7 @@ returned. The settled `ErrorCode` → gRPC `Code` table (independent of the HTTP
 | DatabaseBusy | Unavailable | | MigrationRequired | FailedPrecondition |
 | SchedulerStopped | FailedPrecondition | | StorageUnavailable | Unavailable |
 | NotPermitted | PermissionDenied | | | |
+| OutcomeUnknown | Unknown | | | |
 
 Semantic separations are deliberate: `Busy` (ResourceExhausted) vs `DatabaseBusy` (Unavailable);
 `Cancelled` (Cancelled) vs `DeadlineExceeded` (DeadlineExceeded); corruption/codec (DataLoss) vs

@@ -1,10 +1,11 @@
 //! `GET /metrics`: the registry of the store's metrics and its text exposition.
 //!
 //! A scrape takes the service's readiness answer, as `GET /health` does, and renders it with what
-//! the registry holds, then the scheduler's figures from the same answer. It reads nothing from the
-//! engine and waits on no read of it, so it answers in every service state. The service's
-//! [`Sampler`] fills the registry, apart from recovery, which the host writes once; health is not
-//! stored.
+//! the registry holds. The scheduler's state, failure count and ceiling flag come from that answer;
+//! its segment and wait counters and the failing work are read at the request. A scrape reads
+//! nothing from the engine and waits on no read of it, so it answers in every service state. The
+//! service's [`Sampler`] fills the registry, apart from recovery, which the host writes once;
+//! health and readiness are not stored.
 
 mod catalogue;
 #[cfg(test)]

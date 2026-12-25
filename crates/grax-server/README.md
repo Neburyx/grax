@@ -272,7 +272,7 @@ convenience `router` wrapper) build the complete route surface:
 | `POST` | `/query` | Execute a query (read, write, or DDL, per the request's mode) |
 | `POST` | `/query/cancel` | Cancel a query |
 | `GET` | `/health` | Service state and load (below) |
-| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. The index figures are read only from the first request on, so that one shows none; each read of them takes one of `max_open_read_txns` while it runs, so with `max_read_concurrency` as high as that limit a client read can be refused as busy meanwhile. One stuck read stops all sampling: the other groups keep their last values, and only `store_sample_age_seconds` shows it. The index scheduler's figures are read at the request, and are absent when there is no reading; failing background work is counted by kind and error code, and a warning in the log names the job or row; not subject to `max_response_bytes` |
+| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. The index figures are read only from the first request on, so that one shows none; each read of them takes one of `max_open_read_txns` while it runs, so with `max_read_concurrency` as high as that limit a client read can be refused as busy meanwhile. One stuck read stops all sampling: the other groups keep their last values, and only `store_sample_age_seconds` shows it. The index scheduler's state, failure count and ceiling flag come from the readiness answer, and its other figures are read at the request; each is absent when there is no reading; failing background work is counted by kind and error code, and a warning in the log names the job or row; not subject to `max_response_bytes` |
 | `GET` | `/indexes` | Enumerate indexes |
 | `POST` | `/indexes` | Create an index (committing) |
 | `DELETE` | `/indexes` | Drop an index (committing) |
@@ -500,9 +500,11 @@ Prometheus text format (version `0.0.4`). Like every route it has no authenticat
 store and the server's process: there are no figures about requests or their latency.
 
 A scrape returns what was last read and never calls the engine. It also takes the answer to whether
-the service is ready, as `GET /health` does, for the health figures and the index scheduler's, which
-are absent when there is no reading. The figures come in groups,
-refreshed as follows, so a value can be that old, or older while a read is slow:
+the service is ready, as `GET /health` does, for the health and readiness figures and for the index
+scheduler's state, failure count and ceiling flag. The scheduler's segment and wait counters and its
+failing-work figures are read at the request. A scheduler figure with no reading is absent. The
+figures come in groups, refreshed as follows, so a value can be that old, or older while a read is
+slow:
 
 | Group | Holds | Refreshed |
 |---|---|---|
@@ -523,8 +525,9 @@ shutdown has closed admission.
 - The age of `health` is that of the latest poll. When that poll is more than 5 s old, `store_health_state`
   turns `unknown`, unless a failure is on record; `store_background_errors` keeps its last value.
 - A series with no value is left out and listed in `store_metric_unavailable`, with the reason
-  `not_sampled`, `read_failed`, `busy` (no read slot was free), `timed_out`, `unsupported_platform`,
-  `unreadable_rows` or `row_budget` (one read of the index figures walks at most 100,000 rows).
+  `not_sampled`, `read_failed`, `busy` (the store takes no new read now: no read slot is free, or a
+  compaction is running), `timed_out`, `unsupported_platform`, `unreadable_rows` or `row_budget`
+  (one read of the index figures walks at most 100,000 rows).
 - `store_metric_partial` lists a series whose value leaves something uncounted.
 - `store_signal_unimplemented` names the signals that are not published at all.
 - Counters start again from zero when the database is opened again.

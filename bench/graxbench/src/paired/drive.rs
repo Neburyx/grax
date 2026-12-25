@@ -29,7 +29,7 @@ use super::{
     record::{
         measured_identity, require_figures, ApplyDetails, Build, Environment, Figure, Figures,
         Filter, MaintainDetails, PhaseRecord, QuiesceDetails, Record, RunMode, SkippedLookup,
-        TakenLookup, LOOKUP_FIGURE, RUN_FIGURES,
+        TakenLookup, GAP_FIGURE, LOOKUP_FIGURE, RUN_FIGURES,
     },
     second::{
         Base, Edge, Grouping, Interval, Loaded, Payload, Property, State, StateBuilder, Stream,
@@ -525,7 +525,9 @@ const BYTE_NOTES: &str = "process_wchar_bytes is what the process passed to writ
      before it, which splits that table wrongly. Grown and shrunk are each no less than nothing \
      over their own span, so take shrunk from grown in both spans before subtracting. The sample \
      just before the close is of an open store: its allocated size is approximate while a \
-     compaction runs, and so is the close's growth";
+     compaction runs, and so is the close's growth. A post-burst lookup's gap_nanos holds the \
+     readings of the engine's backlog and memory, and RocksDB's background work goes on during \
+     them";
 
 /// Said of a warmed lookup of a store seen quiet without `maintain`.
 const WARMED_BEFORE_QUIESCENCE: &str =
@@ -678,7 +680,11 @@ pub fn drive(
                 let mut pressure = None;
                 // Read after the phase's commits, outside their clock.
                 if let Some(histogram) = latencies {
-                    figures = histogram.figures();
+                    // First, so that as little as can be has run since the last commit's return.
+                    quiesce::step("backlog");
+                    figures = arm::backlog(&database);
+                    figures.extend(histogram.figures());
+                    quiesce::step("apply memory");
                     let (engine, read) = arm::engine_memory(&database)?;
                     figures.extend(engine);
                     pressure = Some(read);
@@ -726,6 +732,13 @@ pub fn drive(
                     phases.push(PhaseRecord::new("lookup", &skipped, Figures::new())?);
                     continue;
                 }
+                // No commit is timed when checking, so there is no gap to take.
+                let gap = match written {
+                    Some((_, last)) if observation == Observation::PostBurst => {
+                        Some(since(last, (sources.clock)())?)
+                    }
+                    _ => None,
+                };
                 let clock: Option<&mut dyn FnMut() -> Duration> = match mode {
                     Mode::Check => None,
                     Mode::Measure(_) => Some(&mut *sources.clock),
@@ -750,13 +763,13 @@ pub fn drive(
                     .filter(|_| cell.warm)
                     .map(str::to_owned),
                 };
-                let figures = p99
-                    .map(|p99| {
-                        let read = u64::try_from(p99.as_nanos())
-                            .map_err(|_| "longer than 64 bits of nanoseconds".to_owned());
-                        (LOOKUP_FIGURE.to_owned(), Figure::from(read))
-                    })
+                let figures = [(LOOKUP_FIGURE, p99), (GAP_FIGURE, gap)]
                     .into_iter()
+                    .filter_map(|(name, span)| {
+                        let read = u64::try_from(span?.as_nanos())
+                            .map_err(|_| "longer than 64 bits of nanoseconds".to_owned());
+                        Some((name.to_owned(), Figure::from(read)))
+                    })
                     .collect();
                 phases.push(PhaseRecord::new("lookup", &taken, figures)?);
             }
@@ -772,8 +785,8 @@ pub fn drive(
         pressure = Some(read);
         quiesce::step("memory");
     }
-    // At the end of a measuring run, on both arms: what is committed is durable, the engine is then
-    // seen quiet, and only then is the store sampled and closed.
+    // At the end of a measuring run, on both arms: the engine is seen
+    // quiet, and only then is the store sampled and closed.
     let mut waited = Duration::ZERO;
     if run_mode == RunMode::Measure {
         quiesce::step("end quiesce");
@@ -869,7 +882,8 @@ pub fn drive(
         pressure,
         byte_window: (run_mode == RunMode::Measure).then(|| BYTE_WINDOW.into()),
         byte_notes: (run_mode == RunMode::Measure).then(|| BYTE_NOTES.into()),
-        quiescence: (run_mode == RunMode::Measure).then(|| arm::QUIESCENCE.into()),
+        quiescence: (run_mode == RunMode::Measure).then(|| arm::quiescence(cell.disk_waits)),
+        persist: (run_mode == RunMode::Measure).then(|| arm::persist(cell.disk_waits)),
         engine_log_sha256: engine_log,
         engine_records,
         phases,
@@ -897,6 +911,7 @@ pub(in crate::paired) mod tests {
             memory::tests::host_answers as proc,
             memory::ENGINE_FIGURES,
             record::Commits,
+            record::BACKLOG_FIGURES,
             tests::Scratch,
         },
         *,
@@ -1266,6 +1281,8 @@ pub(in crate::paired) mod tests {
             quiesce::steps(),
             [
                 "apply",
+                "backlog",
+                "apply memory",
                 "lookup",
                 "quiesce",
                 "lookup",
@@ -1292,6 +1309,20 @@ pub(in crate::paired) mod tests {
                 .iter()
                 .all(|name| phase.figures.contains_key(*name)));
         }
+        // The backlog is the engine's where it has one, and left out where it has none.
+        for name in BACKLOG_FIGURES {
+            let figure = &record.phases[0].figures[name];
+            match arm::ARM {
+                "redb" => assert!(matches!(figure, Figure::Inapplicable { .. }), "{name}"),
+                _ => assert!(matches!(figure, Figure::Measured { .. }), "{name}"),
+            }
+        }
+        assert!(record.phases[1].figures.contains_key(GAP_FIGURE));
+        assert!([3, 6]
+            .iter()
+            .all(|&at| !record.phases[at].figures.contains_key(GAP_FIGURE)));
+        assert_eq!(record.persist, Some(arm::persist(true)));
+        assert_eq!(record.quiescence, Some(arm::quiescence(true)));
         // Without the wait it rests on, the lookup is refused.
         let mut unseen = record.clone();
         unseen.cell["phases"].as_array_mut().unwrap().remove(2);
@@ -1337,18 +1368,19 @@ pub(in crate::paired) mod tests {
             Duration::from_nanos(reading)
         };
         let record = measure(&path, &cell, &expected, &mut clock).unwrap();
-        // The open, then three commits of 4 edges, then the lookups, then the end: after the last
+        // The open, then three commits of 4 edges, the gap, the lookups, then the end: after the last
         // phase, around the wait for a quiet engine, just before the close and just after it.
         // A reading of a real engine that differs from the one before begins the window again, and
         // the wait then reads the clock once more.
-        let again: u64 = calls - (2 + 2 * 3 + 2 * 12 + 2 + 3);
-        assert!(again <= 5, "{again}");
+        let again: u64 = calls - (2 + 2 * 3 + 1 + 2 * 12 + 2 + 3);
+        // redb has no readings to differ.
+        assert!(again <= 5 && (arm::ARM != "redb" || again == 0), "{again}");
         // The n-th reading is at n(n+1)/2: the first commit began at the third, the last returned
-        // at the eighth, the last phase ended at the 33rd, the wait ran from the 34th to the 35th
-        // and the close took the 37th's step, each later by one for each window begun again. The
-        // wait is in the end-to-end span and not in the sampling.
+        // at the eighth, the gap ended at the ninth, the last phase ended at the 34th, the wait
+        // ran from the 35th to the 36th and the close took the 38th's step, each later by one for
+        // each window begun again. The wait is in the end-to-end span and not in the sampling.
         let at = |n: u64| n * (n + 1) / 2;
-        let (waited, closing, closed) = (at(35 + again) - at(34), at(36 + again), at(37 + again));
+        let (waited, closing, closed) = (at(36 + again) - at(35), at(37 + again), at(38 + again));
         let clocks = CLOCK_FIGURES.map(|name| record.figures[name].clone());
         let measured = |value| Figure::Measured { value };
         assert_eq!(
@@ -1357,11 +1389,16 @@ pub(in crate::paired) mod tests {
                 36 - 6,
                 closed - 6,
                 closed - closing,
-                closing - at(33) - waited
+                closing - at(34) - waited
             ]
             .map(measured)
         );
         assert_eq!(record.figures[quiesce::FIGURES[0]], measured(waited));
+        // The window is one reading of the clock to the next, on an engine that has one.
+        if arm::ARM == "rocksdb" {
+            let window = &record.figures[quiesce::FIGURES[1]];
+            assert_eq!(*window, measured(36 + again));
+        }
         if arm::HAS_ENGINE_LOG {
             let kept = fs::read(path.with_extension("engine-log")).unwrap();
             assert!(!kept.is_empty());
@@ -1369,7 +1406,8 @@ pub(in crate::paired) mod tests {
             assert_eq!(record.engine_log_sha256, Some(hash));
         }
         let measured = |value| Figure::Measured { value };
-        assert_eq!(record.phases[1].figures[LOOKUP_FIGURE], measured(32));
+        assert_eq!(record.phases[1].figures[LOOKUP_FIGURE], measured(33));
+        assert_eq!(record.phases[1].figures[GAP_FIGURE], measured(9));
         // The commits took 4, 6 and 8.
         let commits = COMMIT_FIGURES.map(|name| record.phases[0].figures[name].clone());
         assert_eq!(commits, [3, 6, 8, 8, 8, 4 + 6 + 8].map(measured));
@@ -1805,6 +1843,9 @@ pub(in crate::paired) mod tests {
         let ended = &mut || Ok(());
         let record = drive(&path, &asked, &expected, &mode, context, sources, ended).unwrap();
         assert_eq!(record.runs, 3);
+        // No commit of this run is said to be durable when it returned.
+        assert_eq!(record.persist, Some(arm::persist(false)));
+        assert_eq!(record.quiescence, Some(arm::quiescence(false)));
         for name in disk::DEVICE {
             let figure = &record.figures[name];
             assert!(matches!(figure, Figure::Inapplicable { .. }), "{name}");
@@ -2080,7 +2121,7 @@ pub(in crate::paired) mod tests {
         // A window begun again in either wait reads the clock once more: far fewer readings than
         // one lookup sample that should not have been taken.
         let again = calls - (2 + 2 * 6 + 2 * 2 * 12 + 2 * 2 + 3);
-        assert!(again <= 10, "{again}");
+        assert!(again <= 10 && (arm::ARM != "redb" || again == 0), "{again}");
     }
 
     #[test]

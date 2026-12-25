@@ -264,6 +264,33 @@ pub struct SkippedLookup {
     pub skipped: String,
 }
 
+/// That a base store held what its input leaves, as `verify` read it. That opens the store and so
+/// changes its files, and reads it whole: it is done once, before the process of the run. It says
+/// nothing of what any cache holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseCheck {
+    pub arm: String,
+    /// The session and repetition of the run it was made for.
+    pub session: String,
+    pub repetition: u32,
+    /// The hash of the expectations the base was held to.
+    pub expected_sha256: String,
+    /// What the store was read to hold.
+    pub base: Base,
+    /// When it was checked, and what that does not claim.
+    pub when: String,
+}
+
+/// The only time a base is checked at.
+pub const BASE_CHECKED: &str =
+    "by verify, before the process of this run; no eviction of any cache is claimed";
+
+/// An apply phase's throughput over intervals of the phase, which is left empty.
+pub const THROUGHPUT_FIGURE: &str = "interval_throughput";
+/// Why it is.
+pub const NO_THROUGHPUT: &str = "not built: no run plan asks for throughput per interval";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -289,6 +316,9 @@ pub struct Record {
     pub warm_up: Option<WarmUp>,
     /// The stream's commits in the base store.
     pub base_commits: u64,
+    /// The check of the base store that the run was started on.
+    #[serde(default)]
+    pub base_check: Option<BaseCheck>,
     /// What a reopen found.
     pub end: Base,
     pub figures: Figures,
@@ -500,6 +530,21 @@ impl Record {
             ),
             (!self.settings.is_empty(), "no settings"),
             (
+                self.base_check.as_ref().is_some_and(|check| {
+                    check.arm == self.build.engine
+                        && is_sha256(&check.expected_sha256)
+                        && check.base.commits == self.base_commits
+                        && check.repetition == self.repetition
+                        // A record holds its run's session only with the host's identity.
+                        && self
+                            .host
+                            .as_ref()
+                            .is_none_or(|host| host.session == check.session.trim())
+                        && check.when == BASE_CHECKED
+                }),
+                "no check of this arm's base, for this run, at the point a base is checked",
+            ),
+            (
                 self.warm_up.is_some() == warm,
                 "the warm-up is not the cell's",
             ),
@@ -601,6 +646,13 @@ impl Record {
                         require_figures(&phase.figures, &COMMIT_FIGURES)?;
                         require_figures(&phase.figures, &ENGINE_FIGURES)?;
                         require_backlog(&phase.figures, &self.build.engine)?;
+                        rules(&[(
+                            matches!(
+                                phase.figures.get(THROUGHPUT_FIGURE),
+                                Some(Figure::Inapplicable { reason }) if !reason.is_empty()
+                            ),
+                            "throughput per interval is not stated as left empty, with its reason",
+                        )])?;
                         rules(&[(
                             read_whole(&phase.pressure),
                             "the memory pressure after an apply was not read whole",
@@ -725,7 +777,7 @@ pub(in crate::paired) mod tests {
 
     use super::{
         super::{drive::tests::recorded, tests::Scratch},
-        *,
+        THROUGHPUT_FIGURE, *,
     };
     use crate::arm;
 
@@ -741,6 +793,7 @@ pub(in crate::paired) mod tests {
     /// engine's own.
     pub(in crate::paired) fn as_engine(record: &mut Record, engine: &str) {
         record.build.engine = engine.into();
+        record.base_check.as_mut().unwrap().arm = engine.into();
         let ended = match engine {
             "redb" => "no_background_work",
             _ => "quiet",
@@ -808,7 +861,7 @@ pub(in crate::paired) mod tests {
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 50] = [
+        let breaks: [Break; 59] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -865,6 +918,25 @@ pub(in crate::paired) mod tests {
                 r.phases[2]
                     .figures
                     .insert(BACKLOG_FIGURES[0].into(), failed);
+            },
+            |r| r.base_check = None,
+            |r| {
+                r.base_check.as_mut().unwrap().arm = match arm::ARM {
+                    "redb" => "rocksdb".into(),
+                    _ => "redb".into(),
+                };
+            },
+            |r| r.base_check.as_mut().unwrap().expected_sha256.clear(),
+            |r| r.base_check.as_mut().unwrap().base.commits += 1,
+            |r| r.base_check.as_mut().unwrap().when = "after eviction".into(),
+            |r| r.base_check.as_mut().unwrap().repetition += 1,
+            |r| r.base_check.as_mut().unwrap().session = "another".into(),
+            |r| drop(r.phases[0].figures.remove(THROUGHPUT_FIGURE)),
+            |r| {
+                let measured = Figure::Measured { value: 1 };
+                r.phases[0]
+                    .figures
+                    .insert(THROUGHPUT_FIGURE.into(), measured);
             },
             |r| r.runs = 0,
             |r| r.engine_log_sha256 = (arm::ARM == "redb").then(|| "1".repeat(64)),

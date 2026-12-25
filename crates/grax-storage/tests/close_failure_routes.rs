@@ -237,6 +237,7 @@ fn next_table_files(path: &std::path::Path) -> Vec<std::path::PathBuf> {
 #[test]
 fn a_flush_that_fails_after_it_was_accepted_is_reported_by_the_wait() {
     let (mut target, db, _plan, before) = armed("close-flush-job-failure");
+    db.settle_background_work_for_test().unwrap();
     let blocked = next_table_files(target.path());
     for file in &blocked {
         std::fs::create_dir(file).unwrap();
@@ -282,6 +283,7 @@ fn release(pipe: &std::path::Path) -> Option<std::fs::File> {
 #[test]
 fn a_flush_that_runs_past_the_limit_is_a_spent_limit_at_the_wait() {
     let (mut target, db, _plan, before) = armed("close-flush-job-slow");
+    db.settle_background_work_for_test().unwrap();
     let pipes = next_table_files(target.path());
     let made = std::process::Command::new("mkfifo")
         .args(&pipes)
@@ -329,6 +331,7 @@ fn a_stuck_close_child_entrypoint() {
                 .to_string()
         })
         .collect();
+    db.settle_background_work_for_test().unwrap();
     let made = std::process::Command::new("mkfifo")
         .args(next_table_files(&path))
         .status()

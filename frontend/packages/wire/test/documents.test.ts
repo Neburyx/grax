@@ -122,6 +122,44 @@ describe('health', () => {
     }
   });
 
+  it('reads the storage health, its large numbers exactly', () => {
+    const read = (body: string) => decodeHealth(health({ storage_health: body })).storageHealth;
+    expect(read('{"state":"failed"}')).toEqual({ state: 'failed' });
+    const full =
+      '{"state":"unknown","observed_state":"write_unavailable",' +
+      `"observed_age_ms":9007199254740993,"background_errors":${U64}}`;
+    expect(read(full)).toEqual({
+      state: 'unknown',
+      observedState: 'write_unavailable',
+      observedAgeMs: 9007199254740993n,
+      backgroundErrors: BigInt(U64),
+    });
+  });
+
+  it('refuses a malformed storage health or memory pressure', () => {
+    const refused = (body: string, kind: WireErrorKind) =>
+      refuses(decodeHealth, health({ storage_health: body }), kind);
+    for (const body of [
+      '{"state":"healthy","observed_state":"healthy"}',
+      '{"state":"healthy","observed_age_ms":1}',
+      '{"state":"healthy","background_errors":1}',
+    ]) {
+      refused(body, 'invalid-metadata');
+    }
+    for (const body of ['null', '[]', '{"state":null}', '{"state":"degraded"}']) {
+      refused(body, 'invalid-member');
+    }
+    refused('{}', 'missing-member');
+    refused('{"state":"healthy","extra":1}', 'unknown-member');
+    refused(
+      '{"state":"healthy","observed_state":"healthy","observed_age_ms":-1}',
+      'invalid-member',
+    );
+    for (const value of ['null', '1', '"normal"']) {
+      refuses(decodeHealth, health({ memory_pressure: value }), 'invalid-member');
+    }
+  });
+
   it('judges the advertisement by its own version', () => {
     const nested = (capabilities: string) => health({ capabilities });
     refuses(decodeHealth, nested('null'), 'invalid-member');

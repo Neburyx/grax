@@ -14,8 +14,8 @@ use crate::{
     WireEffectiveDeadline, WireError, WireErrorResponse, WireHealthResponse, WireIndexDdlRequest,
     WireIndexDescriptor, WireIndexJob, WireIndexList, WireNdjsonHeader, WireNdjsonRecord,
     WireNdjsonRow, WireQueryHandle, WireRequest, WireRequestedDeadline, WireResponse,
-    WireResponseBody, WireSchemaResponse, WireStats, WireTerminalEnvelope, WireVersion,
-    MAX_CAPABILITY_ENTRIES,
+    WireResponseBody, WireSchemaResponse, WireStats, WireStorageHealth, WireTerminalEnvelope,
+    WireVersion, MAX_CAPABILITY_ENTRIES,
 };
 
 /// The marker for a value outside the native value model.
@@ -125,7 +125,14 @@ const CAPABILITY_ENTRY_MEMBERS: [&str; 2] = ["id", "metadata"];
 /// The longest `storage_engine` or `build_version` a health document may hold.
 const MAX_HEALTH_IDENTITY_BYTES: usize = 64;
 
-const HEALTH_MEMBERS: [&str; 12] = [
+const STORAGE_HEALTH_MEMBERS: [&str; 4] = [
+    "state",
+    "observed_state",
+    "observed_age_ms",
+    "background_errors",
+];
+
+const HEALTH_MEMBERS: [&str; 14] = [
     "format_version",
     "state",
     "active_reads",
@@ -138,6 +145,8 @@ const HEALTH_MEMBERS: [&str; 12] = [
     "storage_engine",
     "schema_version",
     "build_version",
+    "storage_health",
+    "memory_pressure",
 ];
 
 /// Encodes `value` as canonical JSON.
@@ -611,9 +620,45 @@ pub fn decode_health_response(bytes: &[u8]) -> Result<WireHealthResponse, WireEr
         storage_engine: string_member(&members, "storage_engine")?,
         schema_version: u32_member(&members, "schema_version")?,
         build_version: string_member(&members, "build_version")?,
+        storage_health: storage_health_member(member(&members, "storage_health")?.get())?,
+        memory_pressure: enum_member(&members, "memory_pressure")?,
     };
     check_health_identity(&health)?;
     Ok(health)
+}
+
+fn storage_health_member(text: &str) -> Result<WireStorageHealth, WireError> {
+    let members = object_level(text, "storage_health must be a JSON object")?;
+    only_members(
+        &members,
+        &STORAGE_HEALTH_MEMBERS,
+        "unknown storage health member",
+    )?;
+    let present = |name: &str| members.contains_key(name);
+    let health = WireStorageHealth {
+        state: enum_member(&members, "state")?,
+        observed_state: present("observed_state")
+            .then(|| enum_member(&members, "observed_state"))
+            .transpose()?,
+        observed_age_ms: present("observed_age_ms")
+            .then(|| u64_member(&members, "observed_age_ms"))
+            .transpose()?,
+        background_errors: present("background_errors")
+            .then(|| u64_member(&members, "background_errors"))
+            .transpose()?,
+    };
+    check_storage_health(&health)?;
+    Ok(health)
+}
+
+/// What a poll read comes together: the state with its age, and the count only with them.
+pub(crate) fn check_storage_health(health: &WireStorageHealth) -> Result<(), WireError> {
+    let read = health.observed_state.is_some();
+    if health.observed_age_ms.is_some() == read && (read || health.background_errors.is_none()) {
+        Ok(())
+    } else {
+        Err(WireError::InvalidMetadata)
+    }
 }
 
 /// The bounds of the identity members, one rule for both encodings: protobuf cannot tell an empty

@@ -5243,6 +5243,7 @@ mod phase5_gate {
                 "PlanProfile",
                 "SchemaResponse",
                 "HealthResponse",
+                "StorageHealth",
                 "ErrorDetail",
                 "QueryHandle",
                 "ControlMetadata",
@@ -5555,6 +5556,20 @@ mod phase5_gate {
                 ("storage_engine", 10, Type::String, None),
                 ("schema_version", 11, Type::Uint32, None),
                 ("build_version", 12, Type::String, None),
+                ("storage_health", 13, Type::Message, None),
+                ("memory_pressure", 14, Type::Enum, None),
+            ],
+        );
+        assert_field_type_name("HealthResponse", "storage_health", ".grax.v1.StorageHealth");
+        // Each `optional` member has the one-member oneof protobuf gives it.
+        assert_message(
+            "StorageHealth",
+            &["_observed_state", "_observed_age_ms", "_background_errors"],
+            &[
+                ("state", 1, Type::Enum, None),
+                ("observed_state", 2, Type::Enum, Some(0)),
+                ("observed_age_ms", 3, Type::Uint64, Some(1)),
+                ("background_errors", 4, Type::Uint64, Some(2)),
             ],
         );
         assert_field_type_name(
@@ -5595,6 +5610,8 @@ mod phase5_gate {
                 "ExecutionMode",
                 "IndexJobState",
                 "ServiceState",
+                "StorageHealthState",
+                "MemoryPressure",
                 "ErrorCode",
                 "TerminalReason"
             ]),
@@ -5630,6 +5647,26 @@ mod phase5_gate {
                 ("INDEX_JOB_STATE_CANCELLED", 4),
                 ("INDEX_JOB_STATE_DROPPING", 5),
                 ("INDEX_JOB_STATE_REMOVED", 6),
+            ],
+        );
+        assert_enum(
+            "StorageHealthState",
+            &[
+                ("STORAGE_HEALTH_STATE_UNSPECIFIED", 0),
+                ("STORAGE_HEALTH_STATE_HEALTHY", 1),
+                ("STORAGE_HEALTH_STATE_STALLED", 2),
+                ("STORAGE_HEALTH_STATE_UNKNOWN", 3),
+                ("STORAGE_HEALTH_STATE_WRITE_UNAVAILABLE", 4),
+                ("STORAGE_HEALTH_STATE_FAILED", 5),
+            ],
+        );
+        assert_enum(
+            "MemoryPressure",
+            &[
+                ("MEMORY_PRESSURE_UNSPECIFIED", 0),
+                ("MEMORY_PRESSURE_CLEAR", 1),
+                ("MEMORY_PRESSURE_PRESSURED", 2),
+                ("MEMORY_PRESSURE_UNKNOWN", 3),
             ],
         );
         assert_enum(

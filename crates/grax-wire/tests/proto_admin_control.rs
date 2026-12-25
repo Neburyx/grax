@@ -10,8 +10,9 @@ use grax_wire::proto::{self, ServiceState};
 use grax_wire::{
     WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
     WireCapabilityId, WireCapabilityMetadata, WireControlMetadata, WireError, WireHealthResponse,
-    WireQueryHandle, WireSchemaResponse, WireServiceState, WireVersion, MAX_CAPABILITY_ENTRIES,
-    MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
+    WireMemoryPressure, WireQueryHandle, WireSchemaResponse, WireServiceState, WireStorageHealth,
+    WireStorageHealthState, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES,
+    MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
     MAX_CAPABILITY_METADATA_VALUE_BYTES, WIRE_VERSION,
 };
 use prost::Message;
@@ -120,6 +121,13 @@ fn health(state: WireServiceState) -> WireHealthResponse {
         storage_engine: "e".to_owned(),
         schema_version: 1,
         build_version: "v".to_owned(),
+        storage_health: WireStorageHealth {
+            state: WireStorageHealthState::Healthy,
+            observed_state: None,
+            observed_age_ms: None,
+            background_errors: None,
+        },
+        memory_pressure: WireMemoryPressure::Clear,
     }
 }
 
@@ -401,6 +409,55 @@ fn health_identity_members_are_bounded() {
         decode(&|m| m.schema_version = 0),
         Err(WireError::InvalidMetadata)
     );
+}
+
+#[test]
+fn health_storage_members_are_strict() {
+    let valid = proto::wire_health_to_proto(&health(WireServiceState::Running));
+    let decode = |change: &dyn Fn(&mut proto::HealthResponse)| {
+        let mut message = valid.clone();
+        change(&mut message);
+        proto::proto_health_to_wire(&through_bytes(&message))
+    };
+    let storage = |change: &dyn Fn(&mut proto::StorageHealth)| {
+        decode(&|m| change(m.storage_health.as_mut().expect("storage health")))
+    };
+
+    assert_eq!(
+        decode(&|m| m.storage_health = None),
+        Err(WireError::InvalidEnvelope)
+    );
+    for bad in [0, 99] {
+        assert_eq!(
+            decode(&|m| m.memory_pressure = bad),
+            Err(WireError::UnknownEnum)
+        );
+        assert_eq!(storage(&|s| s.state = bad), Err(WireError::UnknownEnum));
+        assert_eq!(
+            storage(&|s| {
+                s.observed_state = Some(bad);
+                s.observed_age_ms = Some(1);
+            }),
+            Err(WireError::UnknownEnum)
+        );
+    }
+
+    let read = storage(&|s| {
+        s.observed_state = Some(proto::StorageHealthState::Stalled as i32);
+        s.observed_age_ms = Some(u64::MAX);
+        s.background_errors = Some(0);
+    })
+    .expect("a zero count is a value");
+    assert_eq!(read.storage_health.observed_age_ms, Some(u64::MAX));
+    assert_eq!(read.storage_health.background_errors, Some(0));
+
+    let state_alone =
+        storage(&|s| s.observed_state = Some(proto::StorageHealthState::Healthy as i32));
+    let age_alone = storage(&|s| s.observed_age_ms = Some(1));
+    let count_alone = storage(&|s| s.background_errors = Some(1));
+    for broken in [state_alone, age_alone, count_alone] {
+        assert_eq!(broken, Err(WireError::InvalidMetadata));
+    }
 }
 
 #[test]

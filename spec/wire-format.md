@@ -273,6 +273,34 @@ A missing, `null`, wrong-type or out-of-bounds member refuses the whole document
 empty string or a zero from an absent field, so both forms refuse them. An open store is always of the
 build's engine and schema version, since both are checked at open.
 
+### Storage health
+
+After the identity members come `storage_health` (field 13) and `memory_pressure` (field 14), both
+required. Both are of one reading of the store, which the server takes about once a second.
+
+`storage_health` is an object (`StorageHealth` in protobuf):
+
+| Member | JSON | Protobuf | Value |
+|---|---|---|---|
+| `state` | string | enum, 1 | `healthy`, `stalled`, `unknown`, `write_unavailable` or `failed`; required |
+| `observed_state` | string | `optional` enum, 2 | the same values: what the last reading found |
+| `observed_age_ms` | integer | `optional uint64`, 3 | milliseconds before this answer that the reading began |
+| `background_errors` | integer | `optional uint64`, 4 | the storage engine's count of failed background work |
+
+`state` is what the server acts on: the last reading, raised by its write and read checks and by a
+failure the store has recorded, and `unknown` once the reading is too old unless such a failure stands.
+`observed_state` and `observed_age_ms` come together or not at all, and `background_errors` only with
+them. All three are absent until a first reading ends; the count also when it could not be read, so that
+an unread count is never a zero. The two integers are 64-bit: a reader keeps them exact.
+
+`memory_pressure` is `clear`, `pressured` or `unknown`. `unknown` claims neither: the pressure was not
+read, or a clear reading is too old to stand.
+
+A `null`, wrong-type or unknown member, or an unknown value, refuses the whole document, and so does a
+broken pairing. In protobuf an unspecified or unknown enum number refuses it, and so does an absent
+`storage_health`. Answers from one reading are equal in every member of the two but `observed_age_ms`,
+which is computed for each answer.
+
 ### Capability advertisement
 
 The `GET /health` response (and its gRPC `HealthResponse` mirror) carries a `capabilities` field: a

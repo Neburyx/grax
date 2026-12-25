@@ -24,7 +24,11 @@ const fixtureCapability: Capability = {
   id: 'cap.fixture.example',
   metadata: new Map([['example', 'fixture']]),
 };
-const health = (capabilities: Capability[]): Health => ({
+const health = (
+  capabilities: Capability[],
+  storageHealth: Health['storageHealth'],
+  memoryPressure: Health['memoryPressure'],
+): Health => ({
   state: 'running',
   activeReads: 1n,
   activeWrites: 0n,
@@ -36,7 +40,21 @@ const health = (capabilities: Capability[]): Health => ({
   storageEngine: 'rocksdb',
   schemaVersion: 5n,
   buildVersion: '0.1.0',
+  storageHealth,
+  memoryPressure,
 });
+const unread = health([], { state: 'unknown' }, 'unknown');
+// Both numbers are above 2^53.
+const stale = health(
+  [fixtureCapability],
+  {
+    state: 'unknown',
+    observedState: 'stalled',
+    observedAgeMs: 9007199254740993n,
+    backgroundErrors: 9007199254740993n,
+  },
+  'pressured',
+);
 const atTheEntryLimit = Array.from({ length: 64 }, (_, at) => `cap.fixture.${at}`)
   .sort()
   .map((id) => ({ id, metadata: new Map<string, string>() }));
@@ -95,8 +113,8 @@ export const DOCUMENT_DECODERS = [
   {
     decode: decodeHealth,
     expected: {
-      'health.capability_default': health([]),
-      'health.capability_populated': health([fixtureCapability]),
+      'health.capability_default': unread,
+      'health.capability_populated': stale,
     },
     refused: unsupported('health_response'),
   },

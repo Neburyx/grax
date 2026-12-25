@@ -24,9 +24,10 @@ use grax_wire::{
     to_json, BufferedRowsWriter, EntityNameResolver, WireCapabilityAdvertisement,
     WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata, WireCell, WireEffectiveDeadline,
     WireError, WireFramingPreference, WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor,
-    WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind, WireNdjsonHeader,
-    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireResponse, WireResponseBody,
-    WireSchemaResponse, WireServiceState, WireStats, WireTerminalBody, WireTerminalEnvelope,
+    WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind,
+    WireMemoryPressure, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle,
+    WireResponse, WireResponseBody, WireSchemaResponse, WireServiceState, WireStats,
+    WireStorageHealth, WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope,
     WireTerminalReason, WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES,
     MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
     MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH, MIN_RESPONSE_BYTES, WIRE_VERSION,
@@ -1858,7 +1859,15 @@ struct Service {
     config_fingerprint: u64,
     capability_snapshot_state: Arc<CapabilitySnapshotState>,
     identity: BuildIdentity,
+    storage_health: WireStorageHealth,
+    memory_pressure: WireMemoryPressure,
 }
+
+/// The members of a health answer's storage block, as a reader takes them.
+const _: fn(&WireStorageHealth) = |health| {
+    let _ = (health.observed_state, health.background_errors);
+    let _ = health.observed_age_ms.is_some();
+};
 
 /// `grax::build_identity()`, the engine already spelled.
 struct BuildIdentity {
@@ -1889,6 +1898,13 @@ fn service(matrix: &CoreCapabilitySnapshot) -> Service {
             schema_version: 1,
             build_version: "v",
         },
+        storage_health: WireStorageHealth {
+            state: WireStorageHealthState::Healthy,
+            observed_state: None,
+            observed_age_ms: None,
+            background_errors: None,
+        },
+        memory_pressure: WireMemoryPressure::Clear,
     }
 }
 
@@ -1914,6 +1930,8 @@ fn health_response(svc: &Service) -> Result<Response, HttpAdapterError> {
         storage_engine: svc.identity.storage_engine.to_owned(),
         schema_version: svc.identity.schema_version,
         build_version: svc.identity.build_version.to_owned(),
+        storage_health: svc.storage_health,
+        memory_pressure: svc.memory_pressure,
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;
@@ -1936,6 +1954,8 @@ fn grpc_health_response(svc: &Service) -> Result<WireHealthResponse, ErrorCode> 
         storage_engine: svc.identity.storage_engine.to_owned(),
         schema_version: svc.identity.schema_version,
         build_version: svc.identity.build_version.to_owned(),
+        storage_health: svc.storage_health,
+        memory_pressure: svc.memory_pressure,
     })
 }
 

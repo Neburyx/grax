@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { INDEX_STATES, JOB_KINDS } from '../../src/admin.ts';
-import { SERVICE_STATES } from '../../src/health.ts';
+import { MEMORY_PRESSURES, SERVICE_STATES, STORAGE_HEALTH_STATES } from '../../src/health.ts';
 import {
   decodeCapabilities,
   decodeTerminal,
@@ -67,6 +67,8 @@ describe('closed lists', () => {
 
   it.each([
     ['service state', 'WireServiceState', 'lowercase', SERVICE_STATES],
+    ['storage health state', 'WireStorageHealthState', 'snake_case', STORAGE_HEALTH_STATES],
+    ['memory pressure', 'WireMemoryPressure', 'snake_case', MEMORY_PRESSURES],
     ['job kind', 'WireJobKind', 'lowercase', JOB_KINDS],
     ['index state', 'WireIndexState', 'lowercase', INDEX_STATES],
     ['job state', 'WireIndexJobState', 'snake_case', JOB_STATES],

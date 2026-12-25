@@ -9,8 +9,9 @@ use grax_wire::{
     decode_cancel_request, decode_error_response, decode_health_response, decode_index_ddl_request,
     decode_index_job, decode_index_list, decode_request, decode_response, decode_schema_response,
     decode_terminal_envelope, from_json, to_json, WireCapabilityAdvertisement, WireCapabilityEntry,
-    WireCapabilityId, WireCapabilityMetadata, WireError, WireHealthResponse, WireServiceState,
-    WireVersion, MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
+    WireCapabilityId, WireCapabilityMetadata, WireError, WireHealthResponse, WireMemoryPressure,
+    WireServiceState, WireStorageHealth, WireStorageHealthState, WireVersion,
+    MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
     MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES,
 };
 use serde_json::Value;
@@ -56,7 +57,7 @@ const BASELINE_JSON: &str = concat!(
 );
 
 /// Tier-3 fixture `crates/grax-wire/fixtures/v3/health/capability_populated.json`.
-const HEALTH_FIXTURE: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0"}"#;
+const HEALTH_FIXTURE: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown","observed_state":"stalled","observed_age_ms":9007199254740993,"background_errors":9007199254740993},"memory_pressure":"pressured"}"#;
 
 const EMPTY_ADVERTISEMENT: &str = r#"{"format_version":3,"entries":[]}"#;
 
@@ -104,7 +105,7 @@ fn advertisement_json(entries: &[String]) -> String {
 /// (`None` omits it).
 fn health_json(version: u32, capabilities: Option<&str>) -> String {
     let mut text = format!(
-        r#"{{"format_version":{version},"state":"running","active_reads":0,"active_writes":0,"read_queue_depth":0,"reserved_bytes":0,"scheduler_id":0,"config_fingerprint":0,"storage_engine":"e","schema_version":1,"build_version":"v""#
+        r#"{{"format_version":{version},"state":"running","active_reads":0,"active_writes":0,"read_queue_depth":0,"reserved_bytes":0,"scheduler_id":0,"config_fingerprint":0,"storage_engine":"e","schema_version":1,"build_version":"v","storage_health":{{"state":"healthy"}},"memory_pressure":"clear""#
     );
     if let Some(capabilities) = capabilities {
         text.push_str(&format!(r#","capabilities":{capabilities}"#));
@@ -130,6 +131,13 @@ fn health(
         storage_engine: "e".to_owned(),
         schema_version: 1,
         build_version: "v".to_owned(),
+        storage_health: WireStorageHealth {
+            state: WireStorageHealthState::Healthy,
+            observed_state: None,
+            observed_age_ms: None,
+            background_errors: None,
+        },
+        memory_pressure: WireMemoryPressure::Clear,
     }
 }
 
@@ -568,6 +576,13 @@ fn health_fixture_and_states() {
         storage_engine: "rocksdb".to_owned(),
         schema_version: 5,
         build_version: "0.1.0".to_owned(),
+        storage_health: WireStorageHealth {
+            state: WireStorageHealthState::Unknown,
+            observed_state: Some(WireStorageHealthState::Stalled),
+            observed_age_ms: Some(9_007_199_254_740_993),
+            background_errors: Some(9_007_199_254_740_993),
+        },
+        memory_pressure: WireMemoryPressure::Pressured,
     };
     assert_eq!(to_json(&fixture).expect("encode"), HEALTH_FIXTURE);
     assert!(HEALTH_FIXTURE.contains(r#""state":"running""#));
@@ -689,6 +704,8 @@ fn decode_health_response_checks_versions() {
         "storage_engine",
         "schema_version",
         "build_version",
+        "storage_health",
+        "memory_pressure",
     ] {
         let value: Value = serde_json::from_str(&full).expect("json");
         let mut object = value.as_object().expect("object").clone();
@@ -722,7 +739,7 @@ fn decode_health_response_checks_versions() {
         );
     }
     let members_reversed = format!(
-        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":3,"build_version":"v","schema_version":1,"storage_engine":"e"}}"#
+        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":3,"build_version":"v","schema_version":1,"storage_engine":"e","storage_health":{{"state":"healthy"}},"memory_pressure":"clear"}}"#
     );
     assert_eq!(decode(&members_reversed), Ok(absent));
 }
@@ -774,6 +791,78 @@ fn health_identity_members_are_bounded() {
     for bad in ["null", "-1", "1.5", r#""5""#, "4294967296"] {
         assert!(
             matches!(decode("schema_version", bad), Err(WireError::Codec(_))),
+            "{bad}"
+        );
+    }
+}
+
+/// `storage_health` and `memory_pressure`, one fault at a time.
+#[test]
+fn health_storage_members_are_strict() {
+    let full = health_json(WIRE_VERSION.0, None);
+    let decode = |old: &str, new: &str| {
+        assert!(full.contains(old), "{old}");
+        decode_health_response(full.replacen(old, new, 1).as_bytes())
+    };
+    let storage = r#""storage_health":{"state":"healthy"}"#;
+    let with = |body: &str| decode(storage, &format!(r#""storage_health":{body}"#));
+
+    for state in [
+        "healthy",
+        "stalled",
+        "unknown",
+        "write_unavailable",
+        "failed",
+    ] {
+        for body in [
+            format!(r#"{{"state":"{state}"}}"#),
+            format!(r#"{{"state":"{state}","observed_state":"{state}","observed_age_ms":0}}"#),
+            format!(
+                r#"{{"state":"{state}","observed_state":"{state}","observed_age_ms":1,"background_errors":0}}"#
+            ),
+        ] {
+            assert!(with(&body).is_ok(), "{body}");
+        }
+    }
+    // What a poll read comes together.
+    for body in [
+        r#"{"state":"healthy","observed_state":"healthy"}"#,
+        r#"{"state":"healthy","observed_age_ms":1}"#,
+        r#"{"state":"healthy","background_errors":1}"#,
+    ] {
+        assert_eq!(with(body), Err(WireError::InvalidMetadata), "{body}");
+    }
+    for body in [
+        "null",
+        "[]",
+        r#""healthy""#,
+        "{}",
+        r#"{"state":null}"#,
+        r#"{"state":"Healthy"}"#,
+        r#"{"state":"degraded"}"#,
+        r#"{"state":"healthy","extra":1}"#,
+        r#"{"state":"healthy","observed_state":null,"observed_age_ms":1}"#,
+        r#"{"state":"healthy","observed_state":"healthy","observed_age_ms":null}"#,
+        r#"{"state":"healthy","observed_state":"healthy","observed_age_ms":-1}"#,
+        r#"{"state":"healthy","observed_state":"healthy","observed_age_ms":"1"}"#,
+        r#"{"state":"healthy","observed_state":"healthy","observed_age_ms":1,"background_errors":null}"#,
+    ] {
+        assert!(matches!(with(body), Err(WireError::Codec(_))), "{body}");
+    }
+    assert_eq!(
+        with(r#"{"state":"healthy","state":"failed"}"#),
+        Err(WireError::DuplicateKey)
+    );
+
+    let pressure = r#""memory_pressure":"clear""#;
+    for good in ["clear", "pressured", "unknown"] {
+        let text = format!(r#""memory_pressure":"{good}""#);
+        assert!(decode(pressure, &text).is_ok(), "{good}");
+    }
+    for bad in ["null", "1", r#""Clear""#, r#""normal""#] {
+        let text = format!(r#""memory_pressure":{bad}"#);
+        assert!(
+            matches!(decode(pressure, &text), Err(WireError::Codec(_))),
             "{bad}"
         );
     }

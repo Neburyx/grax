@@ -10,15 +10,16 @@ use std::convert::Infallible;
 use grax_core::{DatabaseId, EdgeId, NodeId};
 
 use crate::cell::deeper;
-use crate::codec::check_health_identity;
+use crate::codec::{check_health_identity, check_storage_health};
 use crate::plan::{canonical_time_coarse, NON_CANONICAL_TIME_COARSE};
 use crate::{
     WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
     WireCapabilityId, WireCapabilityMetadata, WireCell, WireControlMetadata, WireEdge,
     WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireHealthResponse,
-    WireIndexJobState, WireNode, WirePath, WirePlanArg, WirePlanDocument, WirePlanNode,
-    WirePlanProfile, WireQueryHandle, WireResponseBody, WireSchemaResponse, WireServiceState,
-    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
+    WireIndexJobState, WireMemoryPressure, WireNode, WirePath, WirePlanArg, WirePlanDocument,
+    WirePlanNode, WirePlanProfile, WireQueryHandle, WireResponseBody, WireSchemaResponse,
+    WireServiceState, WireStorageHealth, WireStorageHealthState, WireTerminalBody,
+    WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
     MAX_CAPABILITY_ENTRIES, MAX_VALUE_BYTES,
 };
 
@@ -509,6 +510,45 @@ pub struct HealthResponse {
     pub schema_version: u32,
     #[prost(string, tag = "12")]
     pub build_version: String,
+    #[prost(message, optional, tag = "13")]
+    pub storage_health: Option<StorageHealth>,
+    #[prost(enumeration = "MemoryPressure", tag = "14")]
+    pub memory_pressure: i32,
+}
+
+/// The `storage_health` member of [`HealthResponse`].
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StorageHealth {
+    #[prost(enumeration = "StorageHealthState", tag = "1")]
+    pub state: i32,
+    #[prost(enumeration = "StorageHealthState", optional, tag = "2")]
+    pub observed_state: Option<i32>,
+    #[prost(uint64, optional, tag = "3")]
+    pub observed_age_ms: Option<u64>,
+    #[prost(uint64, optional, tag = "4")]
+    pub background_errors: Option<u64>,
+}
+
+/// A store's health; `Unspecified` (0) is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum StorageHealthState {
+    Unspecified = 0,
+    Healthy = 1,
+    Stalled = 2,
+    Unknown = 3,
+    WriteUnavailable = 4,
+    Failed = 5,
+}
+
+/// Whether memory is under pressure; `Unspecified` (0) is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum MemoryPressure {
+    Unspecified = 0,
+    Clear = 1,
+    Pressured = 2,
+    Unknown = 3,
 }
 
 /// The service lifecycle state; `Unspecified` (0) is rejected.
@@ -943,6 +983,70 @@ pub fn wire_health_to_proto(health: &WireHealthResponse) -> HealthResponse {
         storage_engine: health.storage_engine.clone(),
         schema_version: health.schema_version,
         build_version: health.build_version.clone(),
+        storage_health: Some(wire_storage_health_to_proto(&health.storage_health)),
+        memory_pressure: wire_memory_pressure_to_proto(health.memory_pressure) as i32,
+    }
+}
+
+fn wire_storage_health_to_proto(health: &WireStorageHealth) -> StorageHealth {
+    let state = |state| wire_storage_health_state_to_proto(state) as i32;
+    StorageHealth {
+        state: state(health.state),
+        observed_state: health.observed_state.map(state),
+        observed_age_ms: health.observed_age_ms,
+        background_errors: health.background_errors,
+    }
+}
+
+fn proto_storage_health_to_wire(health: &StorageHealth) -> Result<WireStorageHealth, WireError> {
+    let health = WireStorageHealth {
+        state: proto_storage_health_state_to_wire(health.state)?,
+        observed_state: health
+            .observed_state
+            .map(proto_storage_health_state_to_wire)
+            .transpose()?,
+        observed_age_ms: health.observed_age_ms,
+        background_errors: health.background_errors,
+    };
+    check_storage_health(&health)?;
+    Ok(health)
+}
+
+fn wire_storage_health_state_to_proto(state: WireStorageHealthState) -> StorageHealthState {
+    match state {
+        WireStorageHealthState::Healthy => StorageHealthState::Healthy,
+        WireStorageHealthState::Stalled => StorageHealthState::Stalled,
+        WireStorageHealthState::Unknown => StorageHealthState::Unknown,
+        WireStorageHealthState::WriteUnavailable => StorageHealthState::WriteUnavailable,
+        WireStorageHealthState::Failed => StorageHealthState::Failed,
+    }
+}
+
+fn proto_storage_health_state_to_wire(state: i32) -> Result<WireStorageHealthState, WireError> {
+    match StorageHealthState::try_from(state).map_err(|_| WireError::UnknownEnum)? {
+        StorageHealthState::Unspecified => Err(WireError::UnknownEnum),
+        StorageHealthState::Healthy => Ok(WireStorageHealthState::Healthy),
+        StorageHealthState::Stalled => Ok(WireStorageHealthState::Stalled),
+        StorageHealthState::Unknown => Ok(WireStorageHealthState::Unknown),
+        StorageHealthState::WriteUnavailable => Ok(WireStorageHealthState::WriteUnavailable),
+        StorageHealthState::Failed => Ok(WireStorageHealthState::Failed),
+    }
+}
+
+fn wire_memory_pressure_to_proto(pressure: WireMemoryPressure) -> MemoryPressure {
+    match pressure {
+        WireMemoryPressure::Clear => MemoryPressure::Clear,
+        WireMemoryPressure::Pressured => MemoryPressure::Pressured,
+        WireMemoryPressure::Unknown => MemoryPressure::Unknown,
+    }
+}
+
+fn proto_memory_pressure_to_wire(pressure: i32) -> Result<WireMemoryPressure, WireError> {
+    match MemoryPressure::try_from(pressure).map_err(|_| WireError::UnknownEnum)? {
+        MemoryPressure::Unspecified => Err(WireError::UnknownEnum),
+        MemoryPressure::Clear => Ok(WireMemoryPressure::Clear),
+        MemoryPressure::Pressured => Ok(WireMemoryPressure::Pressured),
+        MemoryPressure::Unknown => Ok(WireMemoryPressure::Unknown),
     }
 }
 
@@ -969,6 +1073,13 @@ pub fn proto_health_to_wire(health: &HealthResponse) -> Result<WireHealthRespons
         storage_engine: health.storage_engine.clone(),
         schema_version: health.schema_version,
         build_version: health.build_version.clone(),
+        storage_health: proto_storage_health_to_wire(
+            health
+                .storage_health
+                .as_ref()
+                .ok_or(WireError::InvalidEnvelope)?,
+        )?,
+        memory_pressure: proto_memory_pressure_to_wire(health.memory_pressure)?,
     };
     check_health_identity(&health)?;
     Ok(health)

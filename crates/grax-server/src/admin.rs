@@ -31,19 +31,21 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 
+use grax::{PressureState, StorageHealthState};
 use grax_core::StatementOutcome;
 use grax_query::validate_identifier;
 use grax_wire::{
     convert_outcome, decode_index_ddl_request, encode_buffered_json, encode_buffered_json_value,
     WireError, WireIndexDescriptor, WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState,
-    WireJobKind, WireResponse, WireResponseBody, WireSchemaResponse, WireServiceState,
-    WIRE_VERSION,
+    WireJobKind, WireMemoryPressure, WireResponse, WireResponseBody, WireSchemaResponse,
+    WireServiceState, WireStorageHealth, WireStorageHealthState, WIRE_VERSION,
 };
 
 use crate::http::{
     collect_request_body, committed_fallback_for, finalize_with_correlation, json_response,
     AppState, HttpAdapterError,
 };
+use crate::readiness::ReadinessSnapshot;
 use crate::service::{IndexDescriptorView, IndexJobView, ResolvedQueryOutcome, ServiceState};
 use crate::QueryMode;
 
@@ -67,6 +69,38 @@ pub(crate) fn health_service_state_to_wire(state: ServiceState) -> WireServiceSt
         ServiceState::Stopping => WireServiceState::Stopping,
         ServiceState::Stopped => WireServiceState::Stopped,
         ServiceState::Failed => WireServiceState::Failed,
+    }
+}
+
+/// The storage members of a health answer, both from one readiness snapshot. Only the age is of
+/// this answer rather than of the snapshot.
+pub(crate) fn health_storage_to_wire(
+    snapshot: &ReadinessSnapshot,
+) -> (WireStorageHealth, WireMemoryPressure) {
+    let last = snapshot.last_reading;
+    let health = WireStorageHealth {
+        state: storage_health_state_to_wire(snapshot.evaluation.assessment.health),
+        observed_state: last.map(|last| storage_health_state_to_wire(last.health)),
+        observed_age_ms: last
+            .map(|last| u64::try_from(last.observed_at.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        background_errors: last.and_then(|last| last.background_errors),
+    };
+    let pressure = match snapshot.published_pressure() {
+        Some(PressureState::Normal) => WireMemoryPressure::Clear,
+        Some(PressureState::Pressure) => WireMemoryPressure::Pressured,
+        None => WireMemoryPressure::Unknown,
+    };
+    (health, pressure)
+}
+
+fn storage_health_state_to_wire(state: StorageHealthState) -> WireStorageHealthState {
+    match state {
+        StorageHealthState::Healthy => WireStorageHealthState::Healthy,
+        StorageHealthState::Stalled => WireStorageHealthState::Stalled,
+        StorageHealthState::WriteUnavailable => WireStorageHealthState::WriteUnavailable,
+        StorageHealthState::Failed => WireStorageHealthState::Failed,
+        // Storage may add states: one this build does not know is not claimed to be any other.
+        _ => WireStorageHealthState::Unknown,
     }
 }
 

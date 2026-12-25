@@ -1,1 +1,0 @@
-The statement is not valid.

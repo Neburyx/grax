@@ -812,6 +812,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "socket2",
  "tokio",
  "tokio-stream",
  "toml 0.9.12+spec-1.1.0",
@@ -842,6 +843,7 @@ dependencies = [
  "rocksdb-spike-workload",
  "rustix",
  "serde",
+ "syn 2.0.119",
  "thiserror",
 ]
 
@@ -2854,7 +2856,9 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "grax-wire",
  "proc-macro2",
+ "prost",
  "serde",
  "serde_json",
  "syn 2.0.119",

@@ -177,7 +177,10 @@ fn log_limit_child_entrypoint() {
     let db = Database::create(path).unwrap();
     let value = PropMap::from([(PropKeyId(1), Value::Str("x".repeat(32 * 1024)))]);
     let failed = (0..1_000).find_map(|_| db.create_node(Vec::new(), value.clone()).err());
-    assert!(matches!(failed, Some(StorageError::Io(_))), "{failed:?}");
+    assert!(
+        matches!(&failed, Some(StorageError::CommitUnknown { cause }) if matches!(**cause, StorageError::Io(_))),
+        "{failed:?}"
+    );
     assert!(
         db.write_refusal().is_none(),
         "the engine answers, not the record"
@@ -242,20 +245,31 @@ fn a_passed_write_check_leaves_nothing_flushed_on_drop_and_loses_no_commit() {
         owned.handle().create_node(vec![LabelId(2)], row()).unwrap();
         let rows = owned.handle().store_rows_for_test().unwrap();
 
-        let before = files_ending(&path, ".sst").len();
+        // Releasing the snapshot of that read lets the engine compact the flushed tables, which
+        // writes new ones. Wait for that work, so that a table named only after the drop is the
+        // drop's own.
+        owned.handle().settle_background_work_for_test().unwrap();
+
+        let before = files_ending(&path, ".sst");
         drop(owned);
-        let after = files_ending(&path, ".sst").len();
+        let written: Vec<_> = files_ending(&path, ".sst")
+            .into_iter()
+            .filter(|table| !before.contains(table))
+            .collect();
 
         let reopened = Database::open(&path).unwrap();
         assert_eq!(reopened.store_rows_for_test().unwrap(), rows);
         drop(reopened);
         copy.checked_cleanup().unwrap();
-        (before, after)
+        written
     };
 
     for checked in [false, true] {
-        let (before, after) = close(checked);
-        assert_eq!(after, before, "a drop flushes nothing, checked: {checked}");
+        let written = close(checked);
+        assert!(
+            written.is_empty(),
+            "a drop flushes nothing, checked: {checked}, wrote {written:?}"
+        );
     }
 }
 

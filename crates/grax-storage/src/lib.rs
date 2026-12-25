@@ -7,6 +7,7 @@
 
 mod backup;
 mod catalog;
+mod commit_mark;
 mod conformance;
 mod db;
 mod gate;
@@ -30,14 +31,23 @@ pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
 pub use catalog::{DictCache, DictKind, RefCatalog, StoreCatalog};
+#[doc(hidden)]
+pub use commit_mark::{watch_commits, CommitMark, CommitWatch};
 pub use conformance::{
     assess, resident_size, AssessOptions, ConformanceReport, ConformanceSample, EngineAbsence,
     EngineObservation, Finding, FindingKind, GovernorFigures, LifecycleOperation, Mismatch,
     ResidentSize, Row, RowOutcome, RowResult, SampleClasses, Verdict,
 };
+pub use db::index_summary::{
+    CleanupBacklog, GenerationCounts, IndexSummary, IndexSummaryUnavailable, JobCounts,
+};
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use db::SegmentGateForTest;
 pub use db::{
-    Batch, CommitEffects, Database, EffectsSink, LifecycleMeasurements, MemoryConfig, ReadTxn,
-    RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
+    Batch, CommitEffects, Database, EffectsSink, IndexStatement, LifecycleMeasurements,
+    MemoryConfig, ReadTxn, RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits,
+    WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
 pub use health::{StallSignal, StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck};
@@ -104,6 +114,8 @@ pub use prop_index::{
 pub use read::{LocalRead, SnapshotRead};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
+#[cfg(any(test, feature = "fault-injection"))]
+pub use scheduler::{arm_scheduler_start_fault_for_test, SchedulerStartFault};
 pub use scheduler::{
     FailureSubject, IndexScheduler, RowKey, SchedulerConfig, SchedulerFailure, SchedulerFailures,
     SchedulerJoinError, SchedulerObservation, SchedulerState,
@@ -142,7 +154,7 @@ use grax_core::{
 /// |---|---|
 /// | request-scoped | `Io`, `Codec`, `UnsupportedFile`, `MigrationRequired`, `TargetExists`, `MissingEndpoint`, `MissingNode`, `MissingEdge`, `NodeHasEdges`, `CounterOverflow`, `DatabaseBusy`, `Busy`, `BulkIngestActive`, `Cancelled`, `DeadlineExceeded`, `SchedulerAlreadyRunning`, `MemoryConfigInvalid`, `WriteTooLarge`, `InvalidArgument`, `IndexEncodingError`, `IndexAlreadyExists`, `IndexNotFound`, `IndexJobNotFound`, `Resource` |
 /// | store-degraded | `NoSpace`, `BackgroundFailure`, `WriteStopped`, `CommitSequenceExhausted` |
-/// | the class of its cause | `WriteRefused` |
+/// | the class of its cause | `WriteRefused`, `CommitUnknown` |
 /// | by origin: store-unusable if the storage engine reported it, possibly one record only if a check Grax makes on its own rows did | `Corrupt` |
 ///
 /// `PartialCompletion` is in the class of its cause.
@@ -258,10 +270,11 @@ pub enum StorageError {
     #[error("invalid argument: {reason}")]
     InvalidArgument { reason: &'static str },
     /// An `Online` generation must remain exact (ADR-030): a `SET`/create that would make
-    /// `(label, prop)`'s indexed value unencodable fails the **entire** user transaction (the
-    /// `WriteTxn` is poisoned, mirroring [`StorageError::WriteTooLarge`]) rather than silently
-    /// skipping or staling the index entry. A `Building` generation's own encoding failure instead
-    /// records `Failed` in the same commit and does **not** produce this error — the write proceeds.
+    /// `(label, prop)`'s indexed value unencodable is refused, before it stages anything, rather
+    /// than silently skipping or staling the index entry. The transaction can go on and commit what
+    /// it had staged before. A refused create reserves no id: `node` is the one the next node takes.
+    /// A `Building` generation's own encoding failure instead records `Failed` in the same commit
+    /// and does **not** produce this error — the write proceeds.
     #[error("indexed property (label={label:?}, prop={prop:?}) on node {node} is not encodable: {reason}")]
     IndexEncodingError {
         label: LabelId,
@@ -304,9 +317,17 @@ pub enum StorageError {
     /// refused transaction, or the refused chunk of a maintenance call, did not reach the engine.
     /// Only reopening the store admits writes again, though after
     /// [`StorageError::CommitSequenceExhausted`] the admitted write's commit fails the same way.
-    /// `cause` is never itself `WriteRefused`, and [`StorageError::code`] gives its code.
+    /// `cause` is never itself `WriteRefused`. [`StorageError::code`] gives
+    /// [`grax_core::ErrorCode::StorageUnavailable`] whatever the cause, so read `cause` for why.
     #[error("writes are refused after an earlier failure: {cause}")]
     WriteRefused { cause: Box<StorageError> },
+    /// A commit failed in a way that does not prove nothing was written: the writes may or may not
+    /// be durable, so check before repeating them. Only [`WriteTxn::commit`] and its variants, and
+    /// what commits through them, return it; `cause` is the failure the commit reported and is
+    /// never itself `CommitUnknown`. A maintenance call says the same with
+    /// [`CommitOutcome::Unknown`] instead.
+    #[error("commit outcome unknown: {cause}")]
+    CommitUnknown { cause: Box<StorageError> },
 }
 
 /// The work a failed maintenance call had confirmed.
@@ -407,8 +428,14 @@ impl StorageError {
     /// is by discriminant only, per [`grax_core::ErrorCode`]'s own contract.
     pub const fn code(&self) -> grax_core::ErrorCode {
         match self {
-            StorageError::PartialCompletion { cause, .. }
-            | StorageError::WriteRefused { cause } => cause.code(),
+            // Part of the call's work may be stored, so a refusal inside it does not say
+            // "not applied": it keeps the code of the failure that led to it.
+            StorageError::PartialCompletion { cause, .. } => match &**cause {
+                StorageError::WriteRefused { cause } => cause.code(),
+                other => other.code(),
+            },
+            StorageError::WriteRefused { .. } => grax_core::ErrorCode::StorageUnavailable,
+            StorageError::CommitUnknown { .. } => grax_core::ErrorCode::OutcomeUnknown,
             StorageError::Io(_) => grax_core::ErrorCode::IoError,
             StorageError::Codec(_) => grax_core::ErrorCode::CodecError,
             StorageError::Corrupt(_) => grax_core::ErrorCode::Corruption,

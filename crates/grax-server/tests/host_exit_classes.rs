@@ -192,6 +192,9 @@ impl Outcome {
                     if line.contains(r#""event":"listening""#) {
                         return "event=listening in json";
                     }
+                    if line.contains(r#""event":"startup_report""#) {
+                        return "event=startup_report in json";
+                    }
                     if line.contains(r#""event":"readiness""#) {
                         let fields = r#"","event":"readiness","readiness":"ready","health":"healthy","reasons":"none"}"#;
                         assert!(line.ends_with(fields), "{line}");
@@ -223,7 +226,7 @@ impl Outcome {
             self.lines(),
             [
                 "event=starting".to_owned(),
-                format!("event=failed exit=configuration_invalid {failure}"),
+                format!("event=failed exit=configuration_invalid {failure} health=unknown"),
             ]
         );
     }
@@ -278,9 +281,13 @@ fn host_as_given(
     // Only a log on standard output puts anything there: the identity, said on both streams.
     let shown = output.text();
     let identity = |line: &str| {
-        let required = ["event=identity", "event=readiness", "listening"]
-            .iter()
-            .any(|said| line.contains(said));
+        let said = [
+            "event=identity",
+            "event=readiness",
+            "listening",
+            "startup_report",
+        ];
+        let required = said.iter().any(|said| line.contains(said));
         required && error.text().contains(line)
     };
     let events = |line: &str| line.contains("readiness changed");
@@ -345,10 +352,14 @@ fn startup_and_close(outcome: &Outcome) -> Vec<&str> {
         "event=listening ",
         "event=shutdown_step ",
         "event=listener ",
+        "event=log_close ",
+        "event=writes ",
+        "event=exit ",
+        "event=startup_report ",
     ];
     let all = lines.len();
     lines.retain(|line| !serving.iter().any(|said| line.starts_with(said)));
-    assert_eq!(all - lines.len(), 13, "{}", outcome.error);
+    assert_eq!(all - lines.len(), 18, "{}", outcome.error);
     lines
 }
 
@@ -637,6 +648,11 @@ fn a_bad_file_or_resolved_value_is_refused_by_name() {
             "[logging]\nfilter = \"debug\"\n[query]\ndefault_deadline_ms = 0",
             "detail=deadline_policy error=DeadlinePolicy",
         ),
+        (
+            "[query]\ndefault_deadline_ms = 30\nmax_deadline_ms = 20",
+            "detail=deadline_policy error=DefaultDeadlineAboveMaximum \
+             key=query.default_deadline_ms maximum_key=query.max_deadline_ms",
+        ),
     ] {
         std::fs::write(
             fixture.root.join("grax.toml"),
@@ -715,7 +731,7 @@ fn accepted_values_never_appear() {
     assert_eq!(outcome.source_of("storage.close_time_limit_ms"), "file");
 
     // The digest is hexadecimal and may hold any run of digits; nothing else is left out.
-    let digest = outcome.error.rsplit_once("digest=").unwrap().1;
+    let digest = outcome.error.rsplit_once("schema=1 digest=").unwrap().1;
     let digest = digest.split_once('\n').unwrap().0;
     assert_eq!(digest.len(), 16);
     let shown = outcome.error.replace(digest, "");
@@ -844,7 +860,7 @@ fn the_binary_passes_its_inputs_in_and_the_exit_number_out() {
     let (code, error) = binary(&fixture, &[], &[("GRAX_SHUTDOWN_LOG_JOIN_MS", "0")]);
     assert_eq!(code, 2, "{error}");
     assert!(error.ends_with(
-        "event=failed exit=configuration_invalid detail=deadline_policy error=DeadlinePolicy\n"
+        "event=failed exit=configuration_invalid detail=deadline_policy error=DeadlinePolicy health=unknown\n"
     ));
 
     #[cfg(unix)]
@@ -853,6 +869,6 @@ fn the_binary_passes_its_inputs_in_and_the_exit_number_out() {
         let argument = OsString::from_vec(b"\xff".to_vec());
         let (code, error) = binary(&fixture, &[argument], &[]);
         assert_eq!(code, 2, "{error}");
-        assert!(error.ends_with("detail=arguments error=UnknownArgument\n"));
+        assert!(error.ends_with("detail=arguments error=UnknownArgument health=unknown\n"));
     }
 }

@@ -13,8 +13,9 @@ use crate::{
     WireCancelRequest, WireCapabilityAdvertisement, WireCapabilityEntry, WireControlMetadata,
     WireEffectiveDeadline, WireError, WireErrorResponse, WireHealthResponse, WireIndexDdlRequest,
     WireIndexDescriptor, WireIndexJob, WireIndexList, WireNdjsonHeader, WireNdjsonRecord,
-    WireNdjsonRow, WireQueryHandle, WireRequest, WireRequestedDeadline, WireResponse,
-    WireResponseBody, WireSchemaResponse, WireStats, WireTerminalEnvelope, WireVersion,
+    WireNdjsonRow, WireQueryHandle, WireReadiness, WireReadinessHold, WireReadinessReason,
+    WireReadinessResponse, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
+    WireSchemaResponse, WireStats, WireStorageHealth, WireTerminalEnvelope, WireVersion,
     MAX_CAPABILITY_ENTRIES,
 };
 
@@ -122,7 +123,19 @@ const ADVERTISEMENT_MEMBERS: [&str; 2] = ["format_version", "entries"];
 
 const CAPABILITY_ENTRY_MEMBERS: [&str; 2] = ["id", "metadata"];
 
-const HEALTH_MEMBERS: [&str; 9] = [
+/// The longest `storage_engine` or `build_version` a health document may hold.
+const MAX_HEALTH_IDENTITY_BYTES: usize = 64;
+
+const STORAGE_HEALTH_MEMBERS: [&str; 4] = [
+    "state",
+    "observed_state",
+    "observed_age_ms",
+    "background_errors",
+];
+
+const HOLD_MEMBERS: [&str; 3] = ["reason", "condition_observed", "remaining_ms"];
+
+const HEALTH_MEMBERS: [&str; 18] = [
     "format_version",
     "state",
     "active_reads",
@@ -132,6 +145,33 @@ const HEALTH_MEMBERS: [&str; 9] = [
     "scheduler_id",
     "config_fingerprint",
     "capabilities",
+    "storage_engine",
+    "schema_version",
+    "build_version",
+    "storage_health",
+    "memory_pressure",
+    "readiness",
+    "reasons",
+    "generation",
+    "holds",
+];
+
+const READINESS_MEMBERS: [&str; 5] = [
+    "format_version",
+    "readiness",
+    "reasons",
+    "holds",
+    "generation",
+];
+
+/// Every member list of this file, for `accepted_members`.
+#[rustfmt::skip]
+pub(crate) const MEMBER_LISTS: [&[&str]; 22] = [
+    &REQUEST_MEMBERS, &CANCEL_MEMBERS, &ERROR_MEMBERS, &ENVELOPE_MEMBERS, &TERMINAL_RECORD_MEMBERS,
+    &HEADER_MEMBERS, &ROW_MEMBERS, &ROWS_MEMBERS, &DDL_MEMBERS, &PLAN_MEMBERS, &COMMITTED_MEMBERS,
+    &INDEX_DDL_MEMBERS, &INDEX_JOB_MEMBERS, &INDEX_LIST_MEMBERS, &DESCRIPTOR_MEMBERS,
+    &SCHEMA_MEMBERS, &ADVERTISEMENT_MEMBERS, &CAPABILITY_ENTRY_MEMBERS, &STORAGE_HEALTH_MEMBERS,
+    &HOLD_MEMBERS, &HEALTH_MEMBERS, &READINESS_MEMBERS,
 ];
 
 /// Encodes `value` as canonical JSON.
@@ -196,7 +236,7 @@ pub(crate) fn check_version(text: &str) -> Result<(), WireError> {
     }
 }
 
-fn utf8(bytes: &[u8]) -> Result<&str, WireError> {
+pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, WireError> {
     std::str::from_utf8(bytes).map_err(|_| WireError::Codec("body is not UTF-8".to_owned()))
 }
 
@@ -592,7 +632,7 @@ pub fn decode_health_response(bytes: &[u8]) -> Result<WireHealthResponse, WireEr
         Some(span) => decode_capability_advertisement(span.get())?,
         None => WireCapabilityAdvertisement::default(),
     };
-    Ok(WireHealthResponse {
+    let health = WireHealthResponse {
         format_version: WireVersion::CURRENT,
         state: enum_member(&members, "state")?,
         active_reads: u64_member(&members, "active_reads")?,
@@ -602,7 +642,127 @@ pub fn decode_health_response(bytes: &[u8]) -> Result<WireHealthResponse, WireEr
         scheduler_id: u64_member(&members, "scheduler_id")?,
         config_fingerprint: u64_member(&members, "config_fingerprint")?,
         capabilities,
-    })
+        storage_engine: string_member(&members, "storage_engine")?,
+        schema_version: u32_member(&members, "schema_version")?,
+        build_version: string_member(&members, "build_version")?,
+        storage_health: storage_health_member(member(&members, "storage_health")?.get())?,
+        memory_pressure: enum_member(&members, "memory_pressure")?,
+        readiness: enum_member(&members, "readiness")?,
+        reasons: reasons_member(&members)?,
+        generation: u64_member(&members, "generation")?,
+        holds: holds_member(&members)?,
+    };
+    check_health_identity(&health)?;
+    check_readiness(health.readiness, &health.reasons, &health.holds)?;
+    Ok(health)
+}
+
+/// Decodes a `GET /ready` response strictly: every member is required.
+pub fn decode_readiness_response(bytes: &[u8]) -> Result<WireReadinessResponse, WireError> {
+    let text = utf8(bytes)?;
+    check_version(text)?;
+    let members = object_level(text, "expected a JSON object")?;
+    only_members(&members, &READINESS_MEMBERS, "unknown readiness member")?;
+    let document = WireReadinessResponse {
+        format_version: WireVersion::CURRENT,
+        readiness: enum_member(&members, "readiness")?,
+        reasons: reasons_member(&members)?,
+        holds: holds_member(&members)?,
+        generation: u64_member(&members, "generation")?,
+    };
+    check_readiness(document.readiness, &document.reasons, &document.holds)?;
+    Ok(document)
+}
+
+fn storage_health_member(text: &str) -> Result<WireStorageHealth, WireError> {
+    let members = object_level(text, "storage_health must be a JSON object")?;
+    only_members(
+        &members,
+        &STORAGE_HEALTH_MEMBERS,
+        "unknown storage health member",
+    )?;
+    let present = |name: &str| members.contains_key(name);
+    let health = WireStorageHealth {
+        state: enum_member(&members, "state")?,
+        observed_state: present("observed_state")
+            .then(|| enum_member(&members, "observed_state"))
+            .transpose()?,
+        observed_age_ms: present("observed_age_ms")
+            .then(|| u64_member(&members, "observed_age_ms"))
+            .transpose()?,
+        background_errors: present("background_errors")
+            .then(|| u64_member(&members, "background_errors"))
+            .transpose()?,
+    };
+    check_storage_health(&health)?;
+    Ok(health)
+}
+
+fn holds_member(
+    members: &BTreeMap<String, &RawValue>,
+) -> Result<Vec<WireReadinessHold>, WireError> {
+    array_level(member(members, "holds")?.get(), "holds")?
+        .into_iter()
+        .map(|item| {
+            let hold = object_level(item.get(), "a hold must be a JSON object")?;
+            only_members(&hold, &HOLD_MEMBERS, "unknown hold member")?;
+            Ok(WireReadinessHold {
+                reason: enum_member(&hold, "reason")?,
+                condition_observed: enum_member(&hold, "condition_observed")?,
+                remaining_ms: u64_member(&hold, "remaining_ms")?,
+            })
+        })
+        .collect()
+}
+
+/// The reasons are in order, none twice, and they give the readiness answer. A hold is of a listed
+/// reason that can be held, with time left, and the holds are in the same order.
+pub(crate) fn check_readiness(
+    readiness: WireReadiness,
+    reasons: &[WireReadinessReason],
+    holds: &[WireReadinessHold],
+) -> Result<(), WireError> {
+    let given = match reasons {
+        [] => WireReadiness::Ready,
+        [WireReadinessReason::SchedulerFailing] => WireReadiness::Degraded,
+        _ => WireReadiness::NotReady,
+    };
+    let ordered = reasons.windows(2).all(|pair| pair[0] < pair[1]);
+    let timed = holds.iter().all(|hold| hold.remaining_ms > 0);
+    let held = holds.iter().map(|hold| hold.reason);
+    let holds_fit = held.clone().all(|reason| {
+        matches!(
+            reason,
+            WireReadinessReason::Stalled | WireReadinessReason::MemoryPressure
+        ) && reasons.contains(&reason)
+    }) && timed
+        && held.clone().zip(held.skip(1)).all(|(one, next)| one < next);
+    if ordered && holds_fit && readiness == given {
+        Ok(())
+    } else {
+        Err(WireError::InvalidMetadata)
+    }
+}
+
+/// What a poll read comes together: the state with its age, and the count only with them.
+pub(crate) fn check_storage_health(health: &WireStorageHealth) -> Result<(), WireError> {
+    let read = health.observed_state.is_some();
+    if health.observed_age_ms.is_some() == read && (read || health.background_errors.is_none()) {
+        Ok(())
+    } else {
+        Err(WireError::InvalidMetadata)
+    }
+}
+
+/// The bounds of the identity members, one rule for both encodings: protobuf cannot tell an empty
+/// string or a zero from an absent field, so neither is a value.
+pub(crate) fn check_health_identity(health: &WireHealthResponse) -> Result<(), WireError> {
+    let fits = |text: &str| !text.is_empty() && text.len() <= MAX_HEALTH_IDENTITY_BYTES;
+    if fits(&health.storage_engine) && health.schema_version != 0 && fits(&health.build_version) {
+        Ok(())
+    } else {
+        Err(WireError::InvalidMetadata)
+    }
 }
 
 /// The strict advertisement decode shared by [`decode_health_response`] and the advertisement's
@@ -651,7 +811,7 @@ fn canonical_u64_decimal(text: &str) -> bool {
         && text.parse::<u64>().is_ok()
 }
 
-fn object_level<'a>(
+pub(crate) fn object_level<'a>(
     text: &'a str,
     message: &str,
 ) -> Result<BTreeMap<String, &'a RawValue>, WireError> {
@@ -682,7 +842,7 @@ fn handle_member(
 }
 
 /// Unknown members are refused with fixed text that never names the member.
-fn only_members(
+pub(crate) fn only_members(
     members: &BTreeMap<String, &RawValue>,
     known: &[&str],
     message: &str,
@@ -694,7 +854,7 @@ fn only_members(
     }
 }
 
-fn member<'a>(
+pub(crate) fn member<'a>(
     members: &BTreeMap<String, &'a RawValue>,
     name: &str,
 ) -> Result<&'a RawValue, WireError> {
@@ -719,14 +879,33 @@ fn string_array(
         .collect()
 }
 
+/// Each item is read as a string first: serde alone would also take the map form of a variant.
+fn reasons_member(
+    members: &BTreeMap<String, &RawValue>,
+) -> Result<Vec<WireReadinessReason>, WireError> {
+    array_level(member(members, "reasons")?.get(), "reasons")?
+        .into_iter()
+        .map(|item| match parse_level(item.get())? {
+            RawJson::Str(_) => serde_json::from_str(item.get()).map_err(wire_error),
+            _ => Err(not_a_string("reasons")),
+        })
+        .collect()
+}
+
 /// Fixed text: serde's integer error would echo the number.
-fn u32_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<u32, WireError> {
+pub(crate) fn u32_member(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<u32, WireError> {
     serde_json::from_str(member(members, name)?.get())
         .map_err(|_| WireError::Codec(format!("member `{name}` must be a u32")))
 }
 
 /// Fixed text: serde's integer error would echo the number.
-fn u64_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<u64, WireError> {
+pub(crate) fn u64_member(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<u64, WireError> {
     serde_json::from_str(member(members, name)?.get())
         .map_err(|_| WireError::Codec(format!("member `{name}` must be a u64")))
 }
@@ -746,7 +925,10 @@ fn optional_string(
     }
 }
 
-fn string_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<String, WireError> {
+pub(crate) fn string_member(
+    members: &BTreeMap<String, &RawValue>,
+    name: &str,
+) -> Result<String, WireError> {
     match parse_level(member(members, name)?.get())? {
         RawJson::Str(s) => Ok(s),
         _ => Err(not_a_string(name)),
@@ -754,7 +936,7 @@ fn string_member(members: &BTreeMap<String, &RawValue>, name: &str) -> Result<St
 }
 
 /// A unit-variant enum spelled as a JSON string; serde's `{"variant":null}` map form is refused.
-fn enum_member<T: DeserializeOwned>(
+pub(crate) fn enum_member<T: DeserializeOwned>(
     members: &BTreeMap<String, &RawValue>,
     name: &str,
 ) -> Result<T, WireError> {

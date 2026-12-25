@@ -63,9 +63,9 @@ mod phase5_gate {
         WireFramingPreference, WireHealthResponse, WireIndexDdlRequest, WireIndexJob,
         WireIndexJobState, WireIndexList, WireIndexState, WireJobKind, WireNdjsonHeader,
         WireNdjsonRecord, WireNdjsonRow, WirePlanArg, WirePlanDocument, WirePlanNode,
-        WirePlanProfile, WireRequest, WireResponse, WireResponseBody, WireSchemaResponse,
-        WireServiceState, WireTerminalBody, WireTerminalEnvelope, WireVersion, MAX_NESTING_DEPTH,
-        MAX_VALUE_BYTES, MIN_RESPONSE_BYTES, WIRE_VERSION,
+        WirePlanProfile, WireReadinessReason, WireRequest, WireResponse, WireResponseBody,
+        WireSchemaResponse, WireServiceState, WireTerminalBody, WireTerminalEnvelope, WireVersion,
+        MAX_NESTING_DEPTH, MAX_VALUE_BYTES, MIN_RESPONSE_BYTES, WIRE_VERSION,
     };
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Level, Metadata, Subscriber};
@@ -165,7 +165,7 @@ mod phase5_gate {
                 "cap.v2.streaming_terminal",
                 &[("grammar", "header-rows-terminal")],
             ),
-            ("cap.v2.wire_format", &[("version", "2")]),
+            ("cap.v2.wire_format", &[("version", "3")]),
         ];
 
         let mut entries = facts
@@ -284,6 +284,7 @@ mod phase5_gate {
     async fn post_query_response(app: axum::Router, req: &WireRequest) -> axum::response::Response {
         let body = to_json(req).expect("encode request");
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(header::CONTENT_TYPE, "application/json")
@@ -296,6 +297,7 @@ mod phase5_gate {
     /// body tests.
     async fn post_raw(app: axum::Router, raw_body: String) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(header::CONTENT_TYPE, "application/json")
@@ -312,9 +314,14 @@ mod phase5_gate {
     /// `GET` `app`'s `/health` route in-process via `tower::ServiceExt::oneshot` (no socket bind) and
     /// return the response's status and raw body bytes (Phase 5 Slice 14e).
     async fn get_health(app: axum::Router) -> (StatusCode, Vec<u8>) {
+        get_bare(app, "/health").await
+    }
+
+    async fn get_bare(app: axum::Router, path: &str) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
-            .uri("/health")
+            .uri(path)
             .body(Body::empty())
             .expect("build request");
         let response = app.oneshot(request).await.expect("router responds");
@@ -355,6 +362,28 @@ mod phase5_gate {
             "native state mismatch (post-HTTP)"
         );
         assert_eq!(health.state, expected_wire, "HTTP /health state mismatch");
+        // The state and the reasons are of one reading.
+        let lifecycle_reason = match expected_wire {
+            WireServiceState::Running => None,
+            WireServiceState::Draining => Some(WireReadinessReason::Draining),
+            WireServiceState::Stopping => Some(WireReadinessReason::Stopping),
+            WireServiceState::Stopped => Some(WireReadinessReason::Stopped),
+            WireServiceState::Failed => Some(WireReadinessReason::LifecycleFailed),
+        };
+        let listed = |reasons: &[WireReadinessReason]| {
+            reasons
+                .first()
+                .copied()
+                .filter(|first| *first <= WireReadinessReason::Draining)
+        };
+        assert_eq!(listed(&health.reasons), lifecycle_reason, "HTTP reasons");
+
+        if lifecycle_reason.is_some() {
+            let (status, bytes) = get_bare(app.clone(), "/ready").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "HTTP /ready");
+            let ready = grax_wire::decode_readiness_response(&bytes).expect("decode readiness");
+            assert_eq!(listed(&ready.reasons), lifecycle_reason, "/ready reasons");
+        }
 
         let out = support::grpc::call_message(
             grpc_adapter.clone(),
@@ -384,6 +413,8 @@ mod phase5_gate {
             health.state, expected_proto as i32,
             "gRPC Health state mismatch"
         );
+        let health = proto::proto_health_to_wire(&health).expect("decode gRPC health");
+        assert_eq!(listed(&health.reasons), lifecycle_reason, "gRPC reasons");
     }
 
     /// Bounded-poll `svc`'s public native state until it reports `want` (Phase 5 Slice 20.2-S4f),
@@ -446,6 +477,7 @@ mod phase5_gate {
         raw_body: String,
     ) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method(method)
             .uri("/indexes")
             .header(header::CONTENT_TYPE, "application/json")
@@ -476,6 +508,7 @@ mod phase5_gate {
     /// `GET /index-jobs/{raw_id}` (a raw segment, so a malformed id can be exercised too).
     async fn get_index_job_raw(app: axum::Router, raw_id: &str) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri(format!("/index-jobs/{raw_id}"))
             .body(Body::empty())
@@ -507,6 +540,7 @@ mod phase5_gate {
     /// `GET` a URI-less admin route (`/indexes` or `/schema`) and return status + raw body.
     async fn get_admin(app: axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri(uri)
             .body(Body::empty())
@@ -611,26 +645,28 @@ mod phase5_gate {
         let supported_response = decode_response(&supported_body);
         assert_eq!(supported_response.format_version, WireVersion::CURRENT);
 
-        let unsupported = format!(
-            r#"{{"statement":"RETURN 1","params":{{"p":{{"$grax":"unknown","v":0}}}},"mode":"read","framing":"json","format_version":{}}}"#,
-            WireVersion::CURRENT.0 + 1
-        );
-        let (unsupported_status, unsupported_body) = post_raw(app.clone(), unsupported).await;
-        assert_eq!(
-            WireError::UnsupportedVersion.code(),
-            ErrorCode::UnsupportedVersion
-        );
-        assert_eq!(
-            unsupported_status,
-            http_status_for(ErrorCode::UnsupportedVersion)
-        );
-        assert_eq!(unsupported_status, StatusCode::BAD_REQUEST);
-        let unsupported_error = decode_error(&unsupported_body);
-        assert_eq!(unsupported_error.format_version, WireVersion::CURRENT);
-        assert_eq!(
-            unsupported_error.message,
-            ErrorCode::UnsupportedVersion.public_message()
-        );
+        for version in [WireVersion::CURRENT.0 - 1, WireVersion::CURRENT.0 + 1] {
+            let unsupported = format!(
+                r#"{{"statement":"RETURN 1","params":{{"p":{{"$grax":"unknown","v":0}}}},"mode":"read","framing":"json","format_version":{}}}"#,
+                version
+            );
+            let (unsupported_status, unsupported_body) = post_raw(app.clone(), unsupported).await;
+            assert_eq!(
+                WireError::UnsupportedVersion.code(),
+                ErrorCode::UnsupportedVersion
+            );
+            assert_eq!(
+                unsupported_status,
+                http_status_for(ErrorCode::UnsupportedVersion)
+            );
+            assert_eq!(unsupported_status, StatusCode::BAD_REQUEST);
+            let unsupported_error = decode_error(&unsupported_body);
+            assert_eq!(unsupported_error.format_version, WireVersion::CURRENT);
+            assert_eq!(
+                unsupported_error.message,
+                ErrorCode::UnsupportedVersion.public_message()
+            );
+        }
 
         let (health_status, health_body) = get_health(app).await;
         assert_eq!(health_status, StatusCode::OK);
@@ -660,17 +696,19 @@ mod phase5_gate {
         let app = router(svc.clone(), 2_000_000);
 
         // Request-size wins even though the advertised version is also unsupported.
-        let oversized_body = format!(
-            r#"{{"format_version":{},"padding":"{}"}}"#,
-            WireVersion::CURRENT.0 + 1,
-            "x".repeat(MAX_REQUEST_BYTES)
-        );
-        assert!(oversized_body.len() > MAX_REQUEST_BYTES);
-        let (status, body) = post_raw(app.clone(), oversized_body).await;
-        assert_eq!(status, http_status_for(ErrorCode::RequestTooLarge));
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        let error = decode_error(&body);
-        assert_eq!(error.message, ErrorCode::RequestTooLarge.public_message());
+        for version in [WireVersion::CURRENT.0 - 1, WireVersion::CURRENT.0 + 1] {
+            let oversized_body = format!(
+                r#"{{"format_version":{},"padding":"{}"}}"#,
+                version,
+                "x".repeat(MAX_REQUEST_BYTES)
+            );
+            assert!(oversized_body.len() > MAX_REQUEST_BYTES);
+            let (status, body) = post_raw(app.clone(), oversized_body).await;
+            assert_eq!(status, http_status_for(ErrorCode::RequestTooLarge));
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            let error = decode_error(&body);
+            assert_eq!(error.message, ErrorCode::RequestTooLarge.public_message());
+        }
 
         // S4 (U-26): every over-limit body carries a valid v2 handle, so decode precedence (handle
         // before params) no longer masks the limit. The sanitized 400 cannot tell the branches apart,
@@ -4107,6 +4145,7 @@ mod phase5_gate {
         let baseline_queue_depth = svc.read_queue_depth();
         let baseline_query_mem = svc.governor().in_use_by(MemoryOwner::Query);
         let baseline_output_mem = svc.governor().in_use_by(MemoryOwner::OutputChannel);
+        let baseline_total_mem = svc.governor().in_use();
         let baseline_snapshots = db.storage().open_read_txn_count();
 
         let request = WireRequest {
@@ -4122,7 +4161,7 @@ mod phase5_gate {
 
         // PHASE 1: keep the response alive without draining even its primed frame. The producer must
         // reclaim its execution permit and snapshot after the continuous-full timeout, while the live
-        // body continues to own the inflight lease, Query floor, channel-slot share, and queued batches.
+        // body continues to own the inflight lease, channel-slot share, and queued batches.
         assert!(
         wait_until(|| {
             svc.active_reads() == baseline_active
@@ -4135,10 +4174,11 @@ mod phase5_gate {
             baseline_queue_depth,
             "the stalled live response is finished execution, not queued"
         );
-        assert!(
-        svc.governor().in_use_by(MemoryOwner::Query) > baseline_query_mem,
-        "the live response must retain its Query admission reservation after producer cancellation"
-    );
+        assert_eq!(
+            svc.governor().in_use_by(MemoryOwner::Query),
+            baseline_query_mem,
+            "the query budget goes back with the execution permit, not with the response"
+        );
         assert!(
             svc.governor().in_use_by(MemoryOwner::OutputChannel) > baseline_output_mem,
             "the live response must retain its channel-slot and queued-batch OutputChannel charges"
@@ -4166,19 +4206,19 @@ mod phase5_gate {
             "the admission rejection must not reacquire the reclaimed execution permit"
         );
 
-        // PHASE 2: only dropping the stalled response releases the handle-owned inflight/Query/output
+        // PHASE 2: only dropping the stalled response releases the handle-owned inflight/output
         // lease and its receiver-owned batches.
         drop(response);
-        assert!(
-            wait_until(|| svc.governor().in_use_by(MemoryOwner::Query) == baseline_query_mem),
-            "dropping the response must release the Query admission reservation"
-        );
         assert!(
         wait_until(|| {
             svc.governor().in_use_by(MemoryOwner::OutputChannel) == baseline_output_mem
         }),
         "dropping the response must release channel-slot and queued-batch OutputChannel charges"
     );
+        assert!(
+            wait_until(|| svc.governor().in_use() == baseline_total_mem),
+            "nothing the response was charged for, under any owner, outlives it"
+        );
         assert_eq!(svc.active_reads(), baseline_active);
         assert_eq!(db.storage().open_read_txn_count(), baseline_snapshots);
 
@@ -4246,7 +4286,13 @@ mod phase5_gate {
             )
         };
         let response = post_query_response(app, &request).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        if response.status() != StatusCode::OK {
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("collect refusal body");
+            panic!("{status}: {}", String::from_utf8_lossy(&body));
+        }
 
         // Do not poll the body until the final send has timed out and the producer has exited.
         assert!(
@@ -4788,17 +4834,17 @@ mod phase5_gate {
     //    Committed commit-truthfulness fallback, and the router() response-cap floor.
     // -------------------------------------------------------------------------------------------------
 
-    /// The exact `ErrorCode` -> HTTP status table (Design Decision D2), proven exhaustively over all 39
-    /// variants via a literal `[(ErrorCode, StatusCode); 39]` array (the same convention as
+    /// The exact `ErrorCode` -> HTTP status table (Design Decision D2), proven exhaustively over all 42
+    /// variants via a literal `[(ErrorCode, StatusCode); 42]` array (the same convention as
     /// `grax-query`'s `error_code_variants_are_exhaustive_and_stable`), PLUS the "different semantics
     /// must not collapse" property: codes with genuinely different meanings land on distinct statuses,
     /// so a parity test can never silently accept two equally-wrong mappings. The array order mirrors
     /// the `ErrorCode` enum declaration order.
-    /// The INDEPENDENT HTTP expectation helper (Slice 14a). Its `[(ErrorCode, StatusCode); 39]` table is
+    /// The INDEPENDENT HTTP expectation helper (Slice 14a). Its `[(ErrorCode, StatusCode); 42]` table is
     /// authored here directly and is NEVER derived from `grpc_code_for` (nor vice versa). The standalone
     /// `#[test]` wrapper below and the canonical `error_mapping` alias both invoke it.
     fn assert_http_error_mapping_independent() {
-        let table: [(ErrorCode, StatusCode); 39] = [
+        let table: [(ErrorCode, StatusCode); 42] = [
             (ErrorCode::SyntaxError, StatusCode::BAD_REQUEST),
             (ErrorCode::UnsupportedStatement, StatusCode::BAD_REQUEST),
             (ErrorCode::UnsupportedVersion, StatusCode::BAD_REQUEST),
@@ -4856,8 +4902,14 @@ mod phase5_gate {
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (ErrorCode::SchedulerStopped, StatusCode::CONFLICT),
+            (
+                ErrorCode::StorageUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (ErrorCode::NotPermitted, StatusCode::FORBIDDEN),
+            (ErrorCode::OutcomeUnknown, StatusCode::INTERNAL_SERVER_ERROR),
         ];
-        assert_eq!(table.len(), 39, "the mapping must cover exactly 39 codes");
+        assert_eq!(table.len(), 42, "the mapping must cover exactly 42 codes");
 
         for (code, expected) in table {
             assert_eq!(
@@ -4955,6 +5007,9 @@ mod phase5_gate {
             ErrorCode::InternalError => Code::Internal,
             ErrorCode::ResponseBufferOverflow => Code::ResourceExhausted,
             ErrorCode::SchedulerStopped => Code::FailedPrecondition,
+            ErrorCode::StorageUnavailable => Code::Unavailable,
+            ErrorCode::NotPermitted => Code::PermissionDenied,
+            ErrorCode::OutcomeUnknown => Code::Unknown,
         }
     }
 
@@ -4968,7 +5023,7 @@ mod phase5_gate {
         // The independently enumerated set of every variant (declaration order). Completeness is
         // enforced by `expected_grpc_code`'s wildcard-free match: a new variant that is missing here
         // would also fail to compile that match, so this list can never silently under-cover.
-        let all: [ErrorCode; 39] = [
+        let all: [ErrorCode; 42] = [
             ErrorCode::SyntaxError,
             ErrorCode::UnsupportedStatement,
             ErrorCode::UnsupportedVersion,
@@ -5008,11 +5063,14 @@ mod phase5_gate {
             ErrorCode::InternalError,
             ErrorCode::ResponseBufferOverflow,
             ErrorCode::SchedulerStopped,
+            ErrorCode::StorageUnavailable,
+            ErrorCode::NotPermitted,
+            ErrorCode::OutcomeUnknown,
         ];
         assert_eq!(
             all.len(),
-            39,
-            "the enumerated set must cover exactly 39 codes"
+            42,
+            "the enumerated set must cover exactly 42 codes"
         );
 
         for code in all {
@@ -5066,7 +5124,7 @@ mod phase5_gate {
         );
     }
 
-    /// All 39 core `ErrorCode` variants have the settled independent gRPC mapping, with the
+    /// All 42 core `ErrorCode` variants have the settled independent gRPC mapping, with the
     /// semantic distinctions preserved.
     #[test]
     fn grpc_error_mapping_is_exhaustive_and_distinguishes_semantics() {
@@ -5224,6 +5282,8 @@ mod phase5_gate {
                 "PlanProfile",
                 "SchemaResponse",
                 "HealthResponse",
+                "StorageHealth",
+                "ReadinessHold",
                 "ErrorDetail",
                 "QueryHandle",
                 "ControlMetadata",
@@ -5533,6 +5593,37 @@ mod phase5_gate {
                 ("scheduler_id", 7, Type::Uint64, None),
                 ("config_fingerprint", 8, Type::Uint64, None),
                 ("capabilities", 9, Type::Message, None),
+                ("storage_engine", 10, Type::String, None),
+                ("schema_version", 11, Type::Uint32, None),
+                ("build_version", 12, Type::String, None),
+                ("storage_health", 13, Type::Message, None),
+                ("memory_pressure", 14, Type::Enum, None),
+                ("readiness", 15, Type::Enum, None),
+                ("reasons", 16, Type::Enum, None),
+                ("generation", 17, Type::Uint64, None),
+                ("holds", 18, Type::Message, None),
+            ],
+        );
+        assert_field_type_name("HealthResponse", "storage_health", ".grax.v1.StorageHealth");
+        assert_field_type_name("HealthResponse", "holds", ".grax.v1.ReadinessHold");
+        assert_message(
+            "ReadinessHold",
+            &[],
+            &[
+                ("reason", 1, Type::Enum, None),
+                ("condition_observed", 2, Type::Enum, None),
+                ("remaining_ms", 3, Type::Uint64, None),
+            ],
+        );
+        // Each `optional` member has the one-member oneof protobuf gives it.
+        assert_message(
+            "StorageHealth",
+            &["_observed_state", "_observed_age_ms", "_background_errors"],
+            &[
+                ("state", 1, Type::Enum, None),
+                ("observed_state", 2, Type::Enum, Some(0)),
+                ("observed_age_ms", 3, Type::Uint64, Some(1)),
+                ("background_errors", 4, Type::Uint64, Some(2)),
             ],
         );
         assert_field_type_name(
@@ -5573,6 +5664,11 @@ mod phase5_gate {
                 "ExecutionMode",
                 "IndexJobState",
                 "ServiceState",
+                "StorageHealthState",
+                "MemoryPressure",
+                "Readiness",
+                "ReadinessReason",
+                "ConditionObserved",
                 "ErrorCode",
                 "TerminalReason"
             ]),
@@ -5608,6 +5704,64 @@ mod phase5_gate {
                 ("INDEX_JOB_STATE_CANCELLED", 4),
                 ("INDEX_JOB_STATE_DROPPING", 5),
                 ("INDEX_JOB_STATE_REMOVED", 6),
+            ],
+        );
+        assert_enum(
+            "StorageHealthState",
+            &[
+                ("STORAGE_HEALTH_STATE_UNSPECIFIED", 0),
+                ("STORAGE_HEALTH_STATE_HEALTHY", 1),
+                ("STORAGE_HEALTH_STATE_STALLED", 2),
+                ("STORAGE_HEALTH_STATE_UNKNOWN", 3),
+                ("STORAGE_HEALTH_STATE_WRITE_UNAVAILABLE", 4),
+                ("STORAGE_HEALTH_STATE_FAILED", 5),
+            ],
+        );
+        assert_enum(
+            "MemoryPressure",
+            &[
+                ("MEMORY_PRESSURE_UNSPECIFIED", 0),
+                ("MEMORY_PRESSURE_CLEAR", 1),
+                ("MEMORY_PRESSURE_PRESSURED", 2),
+                ("MEMORY_PRESSURE_UNKNOWN", 3),
+            ],
+        );
+        assert_enum(
+            "Readiness",
+            &[
+                ("READINESS_UNSPECIFIED", 0),
+                ("READINESS_READY", 1),
+                ("READINESS_DEGRADED", 2),
+                ("READINESS_NOT_READY", 3),
+            ],
+        );
+        assert_enum(
+            "ReadinessReason",
+            &[
+                ("READINESS_REASON_UNSPECIFIED", 0),
+                ("READINESS_REASON_LIFECYCLE_FAILED", 1),
+                ("READINESS_REASON_STOPPED", 2),
+                ("READINESS_REASON_STOPPING", 3),
+                ("READINESS_REASON_DRAINING", 4),
+                ("READINESS_REASON_STORAGE_FAILED", 5),
+                ("READINESS_REASON_WRITE_UNAVAILABLE", 6),
+                ("READINESS_REASON_WRITE_CHECK_FAILING", 7),
+                ("READINESS_REASON_READ_CHECK_FAILING", 8),
+                ("READINESS_REASON_STORAGE_UNKNOWN", 9),
+                ("READINESS_REASON_WRITER_STOPPED", 10),
+                ("READINESS_REASON_SCHEDULER_STOPPED", 11),
+                ("READINESS_REASON_STALLED", 12),
+                ("READINESS_REASON_MEMORY_PRESSURE", 13),
+                ("READINESS_REASON_SCHEDULER_FAILING", 14),
+                ("READINESS_REASON_MAINTENANCE", 15),
+            ],
+        );
+        assert_enum(
+            "ConditionObserved",
+            &[
+                ("CONDITION_OBSERVED_UNSPECIFIED", 0),
+                ("CONDITION_OBSERVED_ABSENT", 1),
+                ("CONDITION_OBSERVED_UNKNOWN", 2),
             ],
         );
         assert_enum(
@@ -5664,6 +5818,9 @@ mod phase5_gate {
                 ("ERROR_CODE_INTERNAL_ERROR", 37),
                 ("ERROR_CODE_RESPONSE_BUFFER_OVERFLOW", 38),
                 ("ERROR_CODE_SCHEDULER_STOPPED", 39),
+                ("ERROR_CODE_STORAGE_UNAVAILABLE", 40),
+                ("ERROR_CODE_NOT_PERMITTED", 41),
+                ("ERROR_CODE_OUTCOME_UNKNOWN", 42),
             ],
         );
     }
@@ -7017,20 +7174,36 @@ mod phase5_gate {
         );
 
         // (8) An unsupported format version.
-        let bad_version = proto::RunRequest {
-            format_version: WIRE_VERSION.0 + 1,
-            statement: "RETURN 1".to_owned(),
-            parameters: vec![],
-            mode: proto::ExecutionMode::Read as i32,
-            ..Default::default()
-        };
-        let bad_version_out = grpc::call_message(adapter(), "Run", &bad_version).await;
-        assert_sanitized(&bad_version_out, "unsupported version", &capture);
-        assert_eq!(
-            bad_version_out.status,
-            tonic::Code::FailedPrecondition,
-            "an unsupported version is UnsupportedVersion (FailedPrecondition)"
-        );
+        for version in [WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1] {
+            let bad_version = proto::RunRequest {
+                format_version: version,
+                statement: "RETURN 1".to_owned(),
+                parameters: vec![],
+                mode: proto::ExecutionMode::Read as i32,
+                ..Default::default()
+            };
+            let bad_version_out = grpc::call_message(adapter(), "Run", &bad_version).await;
+            assert_sanitized(&bad_version_out, "unsupported version", &capture);
+            assert_eq!(
+                bad_version_out.status,
+                tonic::Code::FailedPrecondition,
+                "an unsupported version is UnsupportedVersion (FailedPrecondition)"
+            );
+        }
+
+        // (9) The admin calls refuse another version too.
+        for format_version in [WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1] {
+            for method in ["Schema", "Health"] {
+                let request = proto::AdminRequest { format_version };
+                let out = grpc::call_message(adapter(), method, &request).await;
+                assert_sanitized(&out, "unsupported admin version", &capture);
+                assert_eq!(
+                    out.status,
+                    tonic::Code::FailedPrecondition,
+                    "{method} must refuse version {format_version}"
+                );
+            }
+        }
 
         // NO mutation resulted from any malformed request.
         assert_eq!(
@@ -7209,20 +7382,23 @@ mod phase5_gate {
         assert_eq!(db.storage().node_count().unwrap(), baseline_nodes + 2);
 
         // Version precedence: an unsupported version wins even when the handle is malformed.
-        let unsupported_and_malformed = proto::RunRequest {
-            format_version: WIRE_VERSION.0 + 1,
-            query_handle: Some(proto::QueryHandle {
-                value: format!("{}B", "A".repeat(21)),
-            }),
-            ..plain_write_run()
-        };
-        let precedence_out = grpc::call_message(adapter(), "Run", &unsupported_and_malformed).await;
-        assert_eq!(
-            precedence_out.status,
-            tonic::Code::FailedPrecondition,
-            "the version check must win over handle validation, got {:?}",
-            precedence_out.grpc_message
-        );
+        for version in [WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1] {
+            let unsupported_and_malformed = proto::RunRequest {
+                format_version: version,
+                query_handle: Some(proto::QueryHandle {
+                    value: format!("{}B", "A".repeat(21)),
+                }),
+                ..plain_write_run()
+            };
+            let precedence_out =
+                grpc::call_message(adapter(), "Run", &unsupported_and_malformed).await;
+            assert_eq!(
+                precedence_out.status,
+                tonic::Code::FailedPrecondition,
+                "the version check must win over handle validation, got {:?}",
+                precedence_out.grpc_message
+            );
+        }
         assert_eq!(
             db.storage().node_count().unwrap(),
             baseline_nodes + 2,
@@ -8170,6 +8346,7 @@ mod phase5_gate {
             polls_after_envelope: polls_after_envelope.clone(),
         };
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .version(axum::http::Version::HTTP_2)
             .uri("/grax.v1.Grax/Run")
@@ -8626,10 +8803,15 @@ mod phase5_gate {
             ("listener.rs", include_str!("../src/listener.rs")),
             ("grpc.rs", include_str!("../src/grpc.rs")),
         ] {
-            assert!(
-                !src.contains("ExecutionService::start("),
-                "{name} must not call ExecutionService::start — a listener takes an existing Arc"
-            );
+            for start in [
+                "ExecutionService::start(",
+                "ExecutionService::start_hosted(",
+            ] {
+                assert!(
+                    !src.contains(start),
+                    "{name} must not call {start}..) — a listener takes an existing Arc"
+                );
+            }
         }
     }
 
@@ -10648,14 +10830,16 @@ mod phase5_gate {
             let (s, _) = post_indexes(app.clone(), "Person", "survive_400").await;
             assert_eq!(s, StatusCode::ACCEPTED);
 
-            // 400 UnsupportedVersion: a valid shape with a future version.
-            let bad_version = format!(
-                r#"{{"label":"Person","property":"vprop","format_version":{}}}"#,
-                WireVersion::CURRENT.0 + 1
-            );
-            let (status, body) = indexes_request(app.clone(), "POST", bad_version).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(decode_error(&body).code, WireErrorCode::UnsupportedVersion);
+            // 400 UnsupportedVersion: a valid shape with another version.
+            for version in [WireVersion::CURRENT.0 - 1, WireVersion::CURRENT.0 + 1] {
+                let bad_version = format!(
+                    r#"{{"label":"Person","property":"vprop","format_version":{}}}"#,
+                    version
+                );
+                let (status, body) = indexes_request(app.clone(), "POST", bad_version).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(decode_error(&body).code, WireErrorCode::UnsupportedVersion);
+            }
             let (s, _) = post_indexes(app.clone(), "Person", "survive_version").await;
             assert_eq!(s, StatusCode::ACCEPTED);
 
@@ -10749,6 +10933,7 @@ mod phase5_gate {
             body: Body,
         ) -> (StatusCode, String) {
             let request = HttpRequest::builder()
+                .header("host", "localhost")
                 .method(method)
                 .uri(uri)
                 .header(header::CONTENT_TYPE, "application/json")
@@ -12426,11 +12611,14 @@ mod phase5_gate {
         let failing = "PROFILE MATCH (a:Person) WITH a UNWIND $private_rows AS item CREATE (x:Ghost {ok: item})-[:KNOWS]->(y:Ghost {bad: a})";
         let (http_status, http_bytes) = post_query(http.clone(), &http_request(failing)).await;
         assert_ne!(http_status, StatusCode::OK);
-        assert_eq!(
-            decode_terminal_error_code(&http_bytes),
-            WireErrorCode::TypeError,
-            "the existing admitted HTTP terminal remains the stable no-plan error carrier"
-        );
+        let http_error = decode_error(&http_bytes);
+        assert_eq!(http_error.code, WireErrorCode::TypeError);
+        let mut http_partial = http_error
+            .partial_plan
+            .expect("HTTP failure retains partial PROFILE");
+        normalize_plan_timing(&mut http_partial);
+        assert!(!format!("{http_partial:?}").contains("private_value"));
+        observed_args.push(unwind_args(&http_partial));
 
         let grpc_out =
             support::grpc::call_message(grpc.clone(), "Run", &grpc_request(failing)).await;

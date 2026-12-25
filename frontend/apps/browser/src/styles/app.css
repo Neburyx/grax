@@ -1,0 +1,688 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--ground);
+  color: var(--text);
+  font: 13px / 1.45 var(--font);
+}
+
+/* The rail, and beside it the editor over the feed. */
+.shell {
+  position: relative;
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  height: 100%;
+}
+
+/* A third column while a drawer is open; in a narrow window it lies over the page instead. */
+.shell:has(> .drawer) {
+  grid-template-columns: 68px 280px minmax(0, 1fr);
+}
+
+.drawer {
+  min-height: 0;
+  padding: 0 14px 12px;
+  overflow: auto;
+  /* Clear of the name and Close, which stay at the top. */
+  scroll-padding-top: 56px;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+/* Drawn inwards: outside, it would be cut at the window's edge. */
+.drawer:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.drawer header {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  padding: 12px 0 8px;
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rail {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 4px;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.brand {
+  max-width: 100%;
+  font-weight: 600;
+  font-size: 15px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.top {
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.stale {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 2px solid var(--warn-line);
+  background: var(--warn-bg);
+}
+
+.stale p {
+  flex: 1;
+  margin: 0;
+}
+
+/* There before it says anything, so that what it comes to say is announced. */
+.notice {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.notice:not(:empty) {
+  padding: 4px 14px;
+  border-top: 1px solid var(--line);
+}
+
+/* The buttons under the editor, and in the dialog. */
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px;
+}
+
+/* The sentences beside the buttons, and the limit's, go to a second line where one is too short. */
+.actions {
+  flex-wrap: wrap;
+}
+
+select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.raised:not(:empty) {
+  color: var(--tone);
+}
+
+/* Not those of a dialog that is mounted among them. */
+.actions p:not(:where(dialog *)) {
+  margin: 0;
+  color: var(--text-2);
+}
+
+button {
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.rail button {
+  width: 100%;
+  height: auto;
+  padding: 7px 0 5px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-2);
+  font: 11px / 1.3 var(--font);
+  cursor: pointer;
+}
+
+.rail svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+  margin: 0 auto 3px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.empty ul {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.empty li {
+  margin-top: 6px;
+}
+
+.empty button {
+  height: auto;
+  min-height: 30px;
+  padding: 5px 10px;
+  font: 12px / 1.45 var(--mono);
+  text-align: left;
+}
+
+button.run {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+button[aria-disabled="true"] {
+  border-style: dashed;
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: default;
+}
+
+/* A switch says it is on by where its knob is, the colour and the weight repeating it. */
+button.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border-color: transparent;
+}
+
+button.switch:hover {
+  background: var(--hover);
+}
+
+.switch i {
+  position: relative;
+  width: 30px;
+  height: 18px;
+  border: 1px solid var(--control);
+  border-radius: 9px;
+}
+
+.switch i::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--control);
+}
+
+button.switch[aria-checked="true"] {
+  font-weight: 600;
+}
+
+.switch[aria-checked="true"] i {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.switch[aria-checked="true"] i::after {
+  left: 14px;
+  background: var(--on-accent);
+}
+
+.lock:not(:empty) {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+/* On the line of the end mark, at its right. */
+.card .tag {
+  float: right;
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+dialog {
+  max-width: 420px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+dialog h2 {
+  margin: 0 0 6px;
+  font-size: 15px;
+}
+
+dialog .actions {
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.card {
+  max-width: 760px;
+  margin: 0 auto 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.card pre {
+  margin: 0 0 6px;
+  color: var(--text-2);
+  font: 12px / 1.45 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The statement scrolls; what says that it goes on stays in sight under it. */
+.card pre .statement {
+  display: block;
+  max-height: 60px;
+  /* Clear of the ring, which is drawn inwards; the text stays in line with what is above it. */
+  margin: 0 -4px;
+  padding: 0 4px;
+  overflow: auto;
+}
+
+/* Drawn inwards: outside, the box above and below would cover it. */
+.card pre .statement:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.card h2 {
+  margin: 0;
+  font-size: 13px;
+}
+
+/* The end mark: how a result finished. The shape carries it, the colour repeats it. */
+.end {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--tone);
+}
+
+.end svg {
+  width: 30px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.end .f {
+  fill: currentColor;
+  stroke: none;
+}
+
+.end .go {
+  animation: go 1.2s linear infinite;
+}
+
+@keyframes go {
+  from {
+    transform: translateX(-14px);
+  }
+
+  to {
+    transform: translateX(2px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .end .go {
+    animation: none;
+  }
+}
+
+.t-run {
+  --tone: var(--accent-text);
+}
+
+.t-ok {
+  --tone: var(--ok);
+  --tone-bg: var(--ok-bg);
+  --tone-line: var(--ok);
+}
+
+.t-warn {
+  --tone: var(--warn);
+  --tone-bg: var(--warn-bg);
+  --tone-line: var(--warn-line);
+}
+
+.t-fail {
+  --tone: var(--fail);
+  --tone-bg: var(--fail-bg);
+  --tone-line: var(--fail-line);
+}
+
+.t-unk {
+  --tone: var(--unk);
+  --tone-bg: var(--unk-bg);
+  --tone-line: var(--unk-line);
+}
+
+/* What must be known before the rows are read: above every view of them. */
+.box {
+  margin-top: 6px;
+  padding: 4px 12px 6px;
+  border-left: 4px solid var(--tone-line);
+  background: var(--tone-bg);
+}
+
+/* In sight however far the table is scrolled sideways. */
+.stops {
+  position: sticky;
+  left: 0;
+  padding: 0 8px;
+  border-top: 2px dashed var(--tone-line);
+  color: var(--tone);
+  font-weight: 600;
+}
+
+.count {
+  margin-top: 6px;
+  color: var(--text-2);
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.tabs button[aria-selected="true"] {
+  border-color: var(--accent);
+  box-shadow: inset 0 -2px var(--accent);
+}
+
+.lines,
+.grid {
+  max-height: 300px;
+  margin-top: 8px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: 12px / 30px var(--mono);
+}
+
+/* A cell that takes the focus is scrolled clear of the names and the row numbers. */
+.grid {
+  scroll-padding: 30px 0 0 64px;
+}
+
+.lines:focus-visible,
+.grid:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.line {
+  height: 30px;
+  padding: 0 8px;
+  white-space: pre;
+}
+
+/* Columns of set widths, and rows of 30px whatever they hold: which rows are in view is counted. */
+.grid table {
+  border-spacing: 0;
+  table-layout: fixed;
+}
+
+.grid col {
+  width: 200px;
+}
+
+.grid col.number {
+  width: 64px;
+}
+
+.grid th,
+.grid td {
+  padding: 0;
+  text-align: left;
+  font-weight: inherit;
+}
+
+.grid thead th {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  background: var(--surface);
+  font-weight: 600;
+}
+
+/* The row numbers stay at the left, and the corner above them and the other names. */
+.grid tbody th {
+  position: sticky;
+  left: 0;
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+.grid thead th:first-child {
+  z-index: 2;
+  left: 0;
+}
+
+.grid td:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.details {
+  margin-top: 8px;
+}
+
+.details h3 {
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.card .details pre {
+  max-height: 300px;
+  margin: 8px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+}
+
+.card .details pre:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.pager {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.cell {
+  height: 30px;
+  overflow: hidden;
+  padding: 0 8px;
+  box-shadow: inset 0 -1px var(--line);
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+/* A string that reads from the right is cut at its own end, and so keeps its beginning. */
+.cell > bdi,
+.cell.string bdi {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.more {
+  color: var(--text-2);
+}
+
+.card pre .more {
+  display: block;
+}
+
+.card button {
+  margin-top: 8px;
+}
+
+/* Fits the 30px of its line. */
+.card .line button {
+  margin: 0 8px 0 0;
+  padding: 0 6px;
+  font: 12px / 20px var(--font);
+}
+
+.tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.card:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.card p {
+  margin: 2px 0 0;
+}
+
+.escaped {
+  color: var(--tok-mark);
+}
+
+.removed {
+  max-width: 760px;
+  margin: 0 auto;
+  color: var(--text-2);
+}
+
+.feed {
+  flex: 1;
+  overflow: auto;
+  padding: 14px;
+}
+
+.empty {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 26px 16px;
+}
+
+.empty h1 {
+  margin: 0 0 4px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.empty p {
+  margin: 0;
+  color: var(--text-2);
+}
+
+@media (max-width: 1000px) {
+  .shell {
+    grid-template-columns: 60px minmax(0, 1fr);
+  }
+
+  .shell:has(> .drawer) {
+    grid-template-columns: 60px minmax(0, 1fr);
+  }
+
+  .drawer {
+    position: absolute;
+    /* Over the names and numbers of a table, which stay above its cells. */
+    z-index: 15;
+    top: 0;
+    bottom: 0;
+    left: 60px;
+    width: 290px;
+    box-shadow: 0 6px 20px rgb(0 0 0 / 30%);
+  }
+}
+
+.rail button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rail button[aria-expanded="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+/* Not that of a dialog opened from the drawer. */
+.drawer h2:not(:where(dialog *)) {
+  margin: 0;
+  font-size: 15px;
+}
+
+.rail-top {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  align-self: stretch;
+  gap: 4px;
+}
+
+.rail-top .brand {
+  margin-bottom: 8px;
+}

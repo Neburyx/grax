@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{BinaryOp, Expr, ExprKind};
+use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
 use crate::bind::{
     BoundCreateClause, BoundCreateIndexStatement, BoundDeleteClause, BoundDropIndexStatement,
     BoundLabel, BoundNode, BoundParsedStatement, BoundPatternGraph, BoundProjection, BoundPropKey,
@@ -78,6 +78,8 @@ pub struct LogicalRelationship {
     pub from: Slot,
     pub to: Slot,
     pub span: Span,
+    /// The `MATCH` clause that wrote it, see [`crate::BoundEdge::clause`].
+    pub clause: u32,
 }
 
 /// What kind of seed a [`PlanStep::Seed`] is. Orthogonal to
@@ -196,6 +198,9 @@ impl PatternGraphPlan {
     /// so continuing to search would be wasted work at best and silently wrong — an unrestricted
     /// scan, not an empty one — at worst if a caller forgot to check labels specifically). Physical
     /// lowering (`crate::physical`) is that later slice.
+    ///
+    /// A relationship whose range starts at zero is not counted: it matches its start node with no
+    /// relationship, whatever it names.
     pub fn has_unknown_name(&self) -> bool {
         self.scans.iter().any(|s| {
             s.labels.iter().any(|l| matches!(l, BoundLabel::Unknown(_)))
@@ -203,10 +208,12 @@ impl PatternGraphPlan {
                     .iter()
                     .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
         }) || self.relationships.iter().any(|e| {
-            matches!(e.rel_type, BoundRelType::Unknown(_))
-                || e.prop_filters
-                    .iter()
-                    .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
+            // A range that starts at zero matches its start node with no relationship at all.
+            !e.var_length.as_ref().is_some_and(|v| v.min == Some(0))
+                && (matches!(e.rel_type, BoundRelType::Unknown(_))
+                    || e.prop_filters
+                        .iter()
+                        .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_))))
         })
     }
 }
@@ -366,6 +373,28 @@ pub enum LogicalPlan {
     },
 }
 
+impl LogicalPlan {
+    /// Whether this part of a statement has a write clause.
+    pub(crate) fn writes(&self) -> bool {
+        match self {
+            LogicalPlan::Create { .. }
+            | LogicalPlan::SetProp { .. }
+            | LogicalPlan::Remove { .. }
+            | LogicalPlan::Delete { .. } => true,
+            LogicalPlan::Selection { input, .. }
+            | LogicalPlan::Projection { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::OrderBy { input, .. }
+            | LogicalPlan::Skip { input, .. }
+            | LogicalPlan::Limit { input, .. } => input.writes(),
+            LogicalPlan::PatternScan(_)
+            | LogicalPlan::Unsupported { .. }
+            | LogicalPlan::ApplySeek { .. }
+            | LogicalPlan::ApplyUnwind { .. } => false,
+        }
+    }
+}
+
 /// One entry per [`BoundQuery`] segment (already flattened by the binder to include the terminal
 /// part — see [`BoundQuery`]'s own doc). **Not yet wired together**: how segment *N+1*'s pattern
 /// expands from segment *N*'s output rows (the "`WITH`-segment fold", ADR-066) is slice 9's job,
@@ -443,6 +472,7 @@ fn lower_pattern_graph(graph: &BoundPatternGraph) -> PatternGraphPlan {
                 from: e.from,
                 to: e.to,
                 span: e.span,
+                clause: e.clause,
             })
             .collect(),
         order: Vec::new(),
@@ -1019,23 +1049,13 @@ fn pattern_components(nodes: impl Iterator<Item = Slot>, edges: &[(Slot, Slot)])
 /// the naive, pre-pushdown shape; `crate::optimize::push_down_filters` is what splits this back
 /// apart and relocates what it can.
 fn combine_match_where(seg: &BoundSegment) -> Option<Expr> {
-    seg.matches
+    let wheres: Vec<_> = seg
+        .matches
         .iter()
         .filter_map(|m| m.where_clause.clone())
-        .reduce(|acc, e| {
-            let span = Span::new(
-                acc.span.start.min(e.span.start),
-                acc.span.end.max(e.span.end),
-            );
-            Expr {
-                kind: ExprKind::Binary {
-                    op: BinaryOp::And,
-                    lhs: Box::new(acc),
-                    rhs: Box::new(e),
-                },
-                span,
-            }
-        })
+        .map(|e| (e, 1))
+        .collect();
+    (!wheres.is_empty()).then(|| balanced_chain(BinaryOp::And, wheres).0)
 }
 
 fn wrap_write(input: LogicalPlan, write: &BoundWriteClause) -> LogicalPlan {

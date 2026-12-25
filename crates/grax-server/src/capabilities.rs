@@ -21,7 +21,7 @@ pub(crate) const MAX_HEALTH_CAPABILITY_ENTRIES: usize = MAX_CAPABILITY_ENTRIES;
 pub(crate) const MAX_HEALTH_CAPABILITY_ENCODED_BYTES: usize = 32 * 1024;
 /// The complete health response has a fixed-shape envelope around the bounded advertisement.
 pub(crate) const MAX_HEALTH_RESPONSE_ENCODED_BYTES: usize =
-    MAX_HEALTH_CAPABILITY_ENCODED_BYTES + 1024;
+    MAX_HEALTH_CAPABILITY_ENCODED_BYTES + 2048;
 
 const BUFFERED_TERMINAL_METADATA: &[(&str, &str)] = &[("grammar", "terminal-envelope")];
 const DEADLINE_POLICY_METADATA: &[(&str, &str)] = &[("policy", "server-default-and-maximum")];
@@ -32,7 +32,7 @@ const QUERY_HANDLE_METADATA: &[(&str, &str)] = &[
     ("server_validation", "canonical-form-only"),
 ];
 const STREAMING_TERMINAL_METADATA: &[(&str, &str)] = &[("grammar", "header-rows-terminal")];
-const WIRE_FORMAT_METADATA: &[(&str, &str)] = &[("version", "2")];
+const WIRE_FORMAT_METADATA: &[(&str, &str)] = &[("version", "3")];
 
 const PRODUCTION_CAPABILITY_FACTS: &[CapabilityFact<'static>] = &[
     CapabilityFact {
@@ -267,6 +267,71 @@ pub(crate) fn production_capability_snapshot_state() -> Arc<CapabilitySnapshotSt
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_longest_answer_beside_the_advertisement_fits_its_allowance() {
+        use grax_wire::{
+            proto, to_json, WireConditionObserved, WireHealthResponse, WireMemoryPressure,
+            WireReadiness, WireReadinessHold, WireReadinessReason as Reason, WireServiceState,
+            WireStorageHealth, WireStorageHealthState as State, WIRE_VERSION,
+        };
+        let state = State::WriteUnavailable;
+        let health = WireHealthResponse {
+            format_version: WIRE_VERSION,
+            state: WireServiceState::Draining,
+            active_reads: u64::MAX,
+            active_writes: u64::MAX,
+            read_queue_depth: u64::MAX,
+            reserved_bytes: u64::MAX,
+            scheduler_id: u64::MAX,
+            config_fingerprint: u64::MAX,
+            capabilities: Default::default(),
+            storage_engine: "e".repeat(64),
+            schema_version: u32::MAX,
+            build_version: "v".repeat(64),
+            storage_health: WireStorageHealth {
+                state,
+                observed_state: Some(state),
+                observed_age_ms: Some(u64::MAX),
+                background_errors: Some(u64::MAX),
+            },
+            memory_pressure: WireMemoryPressure::Pressured,
+            readiness: WireReadiness::NotReady,
+            reasons: vec![
+                Reason::LifecycleFailed,
+                Reason::Stopped,
+                Reason::Stopping,
+                Reason::Draining,
+                Reason::StorageFailed,
+                Reason::WriteUnavailable,
+                Reason::WriteCheckFailing,
+                Reason::ReadCheckFailing,
+                Reason::StorageUnknown,
+                Reason::Maintenance,
+                Reason::WriterStopped,
+                Reason::SchedulerStopped,
+                Reason::Stalled,
+                Reason::MemoryPressure,
+                Reason::SchedulerFailing,
+            ],
+            generation: u64::MAX,
+            holds: [Reason::Stalled, Reason::MemoryPressure]
+                .map(|reason| WireReadinessHold {
+                    reason,
+                    condition_observed: WireConditionObserved::Unknown,
+                    remaining_ms: u64::MAX,
+                })
+                .to_vec(),
+        };
+        let allowance =
+            super::MAX_HEALTH_RESPONSE_ENCODED_BYTES - super::MAX_HEALTH_CAPABILITY_ENCODED_BYTES;
+        let json = to_json(&health).unwrap().len();
+        let message = proto::message_encoded_len(&proto::wire_health_to_proto(&health));
+        assert!(
+            json <= allowance && message <= allowance,
+            "{json} {message}"
+        );
+    }
+
     use super::*;
     use grax_wire::{
         from_json, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
@@ -567,7 +632,7 @@ mod tests {
                         .reserved()
                         .get("version")
                         .map(String::as_str),
-                    Some("2")
+                    Some("3")
                 );
                 assert_eq!(
                     by_id("cap.v2.query_handle")

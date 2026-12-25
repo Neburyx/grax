@@ -7,6 +7,7 @@ import {
   decodeIndexDdlRequest,
   decodeIndexJob,
   decodeIndexList,
+  decodeReadiness,
   decodeRecord,
   decodeResponse,
   decodeSchema,
@@ -24,6 +25,7 @@ import {
   JOB,
   OVER_U64,
   object,
+  READINESS,
   row,
   SCHEMA,
   stopped,
@@ -32,7 +34,7 @@ import {
 } from './text.ts';
 
 const envelope = (body: string, change: Change = {}) =>
-  object({ format_version: '2', body, ...change });
+  object({ format_version: '3', body, ...change });
 const refuses = (line: string, kind: WireErrorKind) =>
   expect(() => decodeRecord(line)).toThrow(new WireError(kind));
 /** A body is judged the same in a record and in an envelope of its own. */
@@ -57,26 +59,26 @@ describe('record', () => {
     ['header', (change: Change) => object({ kind: '"header"', columns: '[]', ...change })],
     ['terminal', (change: Change) => object({ kind: '"terminal"', body: clean(), ...change })],
   ])('holds the version of a %s', (_, record) => {
-    expect(() => decodeRecord(record({ format_version: '2' }))).not.toThrow();
-    for (const format_version of ['1', '3']) {
+    expect(() => decodeRecord(record({ format_version: '3' }))).not.toThrow();
+    for (const format_version of ['1', '2', '4']) {
       refuses(record({ format_version, extra: '1' }), 'version-mismatch');
     }
     refuses(record({}), 'missing-member');
-    refuses(record({ format_version: '2.0' }), 'invalid-member');
+    refuses(record({ format_version: '3.0' }), 'invalid-member');
   });
 
   it('has exactly the members of a header', () => {
     expect(decodeRecord(header('[]'))).toEqual({ kind: 'header', columns: [] });
     refuses(header('[1]'), 'invalid-member');
     refuses(header('{}'), 'invalid-member');
-    refuses('{"kind":"header","format_version":2}', 'missing-member');
+    refuses('{"kind":"header","format_version":3}', 'missing-member');
     refuses(header().replace('}', ',"values":[]}'), 'unknown-member');
   });
 
   it('has exactly the members of a row, each cell under its own limit', () => {
     refuses('{"kind":"row"}', 'missing-member');
     refuses(row('{}'), 'invalid-member');
-    refuses('{"kind":"row","values":[],"format_version":2}', 'unknown-member');
+    refuses('{"kind":"row","values":[],"format_version":3}', 'unknown-member');
     refuses(row('[9007199254740992]'), 'invalid-int');
     const cell = `"${'x'.repeat(1_048_574)}"`;
     expect(() => decodeRecord(row(`[${cell},${cell}]`))).not.toThrow();
@@ -93,6 +95,7 @@ describe('version before structure', () => {
     ['a response', decodeResponse, { body: '{"kind":"committed"}' }, 'body'],
     ['a flat error', decodeErrorResponse, FLAT, 'code'],
     ['health', decodeHealth, HEALTH, 'state'],
+    ['readiness', decodeReadiness, READINESS, 'readiness'],
     ['an advertisement', decodeCapabilities, { entries: '[]' }, 'entries'],
     ['a cancel request', decodeCancelRequest, { handle: `"${'A'.repeat(22)}"` }, 'handle'],
     ['an index job', decodeIndexJob, JOB, 'label'],
@@ -111,7 +114,7 @@ describe('version before structure', () => {
         [written({ [needed]: '1' }), 'invalid-member'],
       ];
     };
-    for (const [text, kind] of faults('2')) expect(() => decode(text)).toThrow(new WireError(kind));
+    for (const [text, kind] of faults('3')) expect(() => decode(text)).toThrow(new WireError(kind));
     for (const [text] of faults('1')) {
       expect(() => decode(text)).toThrow(new WireError('version-mismatch'));
     }
@@ -120,7 +123,7 @@ describe('version before structure', () => {
   it('finds the kind and the version however their names are spelled', () => {
     const named = (version: number, rest: string) =>
       `{"kin\\u0064":"header","format\\u005fversion":${version},"columns":[]${rest}}`;
-    expect(decodeRecord(named(2, ''))).toEqual({ kind: 'header', columns: [] });
+    expect(decodeRecord(named(3, ''))).toEqual({ kind: 'header', columns: [] });
     refuses(named(1, ',"x":0,"x":0'), 'version-mismatch');
   });
 
@@ -155,12 +158,12 @@ describe('terminal envelope', () => {
       expect(() => decodeTerminal(text)).toThrow(new WireError(kind));
     wants(envelope(clean(), { kind: '"terminal"' }), 'unknown-member');
     wants(envelope(clean(), { extra: '1' }), 'unknown-member');
-    wants('{"format_version":2}', 'missing-member');
+    wants('{"format_version":3}', 'missing-member');
     wants(object({ body: clean() }), 'missing-member');
-    for (const format_version of ['1', '3']) {
+    for (const format_version of ['1', '2', '4']) {
       wants(envelope('1', { format_version, extra: '1' }), 'version-mismatch');
     }
-    wants(envelope(clean(), { format_version: '2.0' }), 'invalid-member');
+    wants(envelope(clean(), { format_version: '3.0' }), 'invalid-member');
     wants(envelope('[]'), 'invalid-member');
     refuses(terminal(clean(), { extra: '1' }), 'unknown-member');
     refuses(terminal(clean(), { handle: '"A"' }), 'invalid-member');

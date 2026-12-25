@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 /** The fixtures the server's own tests produce and check. */
 export const ROOT = fileURLToPath(
-  new URL('../../../../../crates/grax-wire/fixtures/v2/', import.meta.url),
+  new URL('../../../../../crates/grax-wire/fixtures/v3/', import.meta.url),
 );
 const FAMILIES = 'admin cell control error health ndjson request response value'.split(' ');
 

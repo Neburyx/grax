@@ -1,7 +1,7 @@
 //! The thin `axum` HTTP adapter (Phase 5 Slices 13b/14/18) over the shared, wire-agnostic
 //! [`ExecutionService`]: `POST /query` (read/write/auto, including index DDL and `EXPLAIN`/`PROFILE`,
 //! all routed through the one unified engine entry point), `POST /query/cancel` owner control,
-//! `GET /health` (Slice 14e), and the Slice 18 admin routes — `POST`/`DELETE`/`GET /indexes`,
+//! `GET /health` (Slice 14e), `GET /ready`, and the Slice 18 admin routes — `POST`/`DELETE`/`GET /indexes`,
 //! `GET /index-jobs/{id}`, and `GET /schema` — whose wire boundary lives in the sibling `admin`
 //! module.
 //!
@@ -59,9 +59,9 @@ use grax_wire::{
     decode_request, encode_buffered_json, encode_buffered_json_value, encode_ndjson_record_capped,
     to_json, BufferedRowsWriter, WireCancelResponse, WireEffectiveDeadline, WireError,
     WireErrorCode, WireExecutionMode, WireFramingPreference, WireHealthResponse, WireNdjsonHeader,
-    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireResponse, WireResponseBody,
-    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats,
-    MIN_RESPONSE_BYTES, WIRE_VERSION,
+    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireReadiness, WireResponse,
+    WireResponseBody, WireTerminalBody, WireTerminalEnvelope, WireTerminalReason,
+    WireTerminalStats, MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 
 use crate::capabilities::{
@@ -98,6 +98,8 @@ pub fn http_status_for(code: ErrorCode) -> StatusCode {
         | ErrorCode::DdlRequiresAutoCommit
         | ErrorCode::MissingEndpoint
         | ErrorCode::IndexEncodingError => StatusCode::BAD_REQUEST,
+        // 403 Forbidden.
+        ErrorCode::NotPermitted => StatusCode::FORBIDDEN,
         // 404 Not Found.
         ErrorCode::NodeNotFound
         | ErrorCode::EdgeNotFound
@@ -113,11 +115,13 @@ pub fn http_status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::RequestTooLarge | ErrorCode::WriteTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         // 429 Too Many Requests — distinct from the 503 capacity/contention family.
         ErrorCode::Busy => StatusCode::TOO_MANY_REQUESTS,
-        // 503 Service Unavailable — server-side capacity/contention/unavailability, retryable.
+        // 503 Service Unavailable — server-side capacity/contention/unavailability. All but
+        // `StorageUnavailable`, which lasts until a restart, may be retried.
         ErrorCode::ResourceLimit
         | ErrorCode::DatabaseBusy
         | ErrorCode::Cancelled
-        | ErrorCode::MigrationRequired => StatusCode::SERVICE_UNAVAILABLE,
+        | ErrorCode::MigrationRequired
+        | ErrorCode::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         // 504 Gateway Timeout.
         ErrorCode::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
         // 500 Internal Server Error — server-side/systemic; nothing the client can fix by changing
@@ -126,6 +130,7 @@ pub fn http_status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::ArithmeticOverflow
         | ErrorCode::CapacityError
         | ErrorCode::SchedulerPanicked
+        | ErrorCode::OutcomeUnknown
         | ErrorCode::InvalidConfiguration
         | ErrorCode::UnsupportedFile
         | ErrorCode::IoError
@@ -155,6 +160,30 @@ fn reason_error_code(reason: WireTerminalReason) -> ErrorCode {
     }
 }
 
+/// The response header, and gRPC trailer, of a failed `PROFILE` whose partial plan was left out.
+pub(crate) const PARTIAL_PLAN_HEADER: &str = "x-grax-partial-plan";
+pub(crate) const PARTIAL_PLAN_OMITTED: &str = "omitted";
+
+/// The terminal a failed query is answered from: the recorded winner, except that a `Clean` one does
+/// not describe the failure, so the error's own code does. A read `EXPLAIN` or `PROFILE` whose
+/// producer claimed `Clean` can still fail when its deadline passes before the answer is taken.
+pub(crate) fn failed_winner(winner: QueryTerminalOutcome, own: ErrorCode) -> QueryTerminalOutcome {
+    match winner {
+        QueryTerminalOutcome::Clean => QueryTerminalOutcome::Error(own),
+        winner => winner,
+    }
+}
+
+/// The `ErrorCode` of an admitted query's terminal that is not a success.
+pub(crate) fn admitted_error_code(winner: QueryTerminalOutcome) -> ErrorCode {
+    match winner {
+        QueryTerminalOutcome::Reason(reason) => reason_error_code(reason),
+        QueryTerminalOutcome::Error(code) => code,
+        // A caller that holds the failure's own code passes its winner through `failed_winner`.
+        QueryTerminalOutcome::Clean => ErrorCode::InternalError,
+    }
+}
+
 /// S3a-c Stories 15 and 17: project an admitted query's winning terminal outcome into its stable
 /// `ErrorCode` and existing terminal envelope. HTTP derives its status from the returned code; gRPC
 /// embeds the same envelope in its existing `RowBatch::Terminal` carrier. The winner is authoritative
@@ -166,30 +195,16 @@ pub(crate) fn admitted_terminal_envelope(
     effective_deadline: Option<NormalizedQueryDeadline>,
     rows_returned: u64,
 ) -> (ErrorCode, WireTerminalEnvelope) {
-    let (code, body) = match winner {
-        QueryTerminalOutcome::Reason(reason) => (
-            reason_error_code(reason),
-            WireTerminalBody::Reason {
-                reason,
-                stats: WireTerminalStats { rows_returned },
-            },
-        ),
-        QueryTerminalOutcome::Error(code) => (
-            code,
-            WireTerminalBody::Error {
-                code: WireErrorCode::from(code),
-                message: code.public_message().to_owned(),
-            },
-        ),
-        // Unreachable on every admitted-failure call site (a `Clean` winner never accompanies an
-        // `Err` result), kept as a defensive, non-panicking fallback.
-        QueryTerminalOutcome::Clean => (
-            ErrorCode::InternalError,
-            WireTerminalBody::Error {
-                code: WireErrorCode::from(ErrorCode::InternalError),
-                message: ErrorCode::InternalError.public_message().to_owned(),
-            },
-        ),
+    let code = admitted_error_code(winner);
+    let body = match winner {
+        QueryTerminalOutcome::Reason(reason) => WireTerminalBody::Reason {
+            reason,
+            stats: WireTerminalStats { rows_returned },
+        },
+        QueryTerminalOutcome::Error(_) | QueryTerminalOutcome::Clean => WireTerminalBody::Error {
+            code: WireErrorCode::from(code),
+            message: code.public_message().to_owned(),
+        },
     };
     let envelope = WireTerminalEnvelope {
         format_version: WIRE_VERSION,
@@ -215,7 +230,8 @@ pub(crate) fn wire_effective_deadline(
 /// winner-derived `code` through `code_out` — the same mutable-out-parameter idiom
 /// `mode_out`/`framing_out`/`lane_out` already use — so `handle_query`'s uniform access log reports
 /// it correctly even though the overall result is `Ok` (never a plain success `code: None`, and
-/// never the pre-admission `WireErrorResponse` shape).
+/// never the pre-admission `WireErrorResponse` shape; only a failed `PROFILE` that has a plan to
+/// send is answered with that, ahead of this function).
 fn encode_admitted_terminal(
     framing: WireFramingPreference,
     status: StatusCode,
@@ -608,8 +624,9 @@ impl HttpAdapter {
     /// Consume this adapter into the axum [`Router`] (Phase 5 Slice 19.3), bounding every buffered
     /// query and admin-success response (a write, an incrementally-drained read, or an admin GET body)
     /// to `max_response_bytes`. The fixed-shape `POST /query/cancel` acknowledgement, `GET /health`,
-    /// and bounded-by-construction error envelopes are exempt from that response cap. The transport
-    /// surface is `POST /query`, `POST /query/cancel`, `GET /health`, and the Slice 18 admin routes
+    /// `GET /ready`, `GET /metrics` and bounded-by-construction error envelopes are exempt from that
+    /// response cap. The transport surface is `POST /query`, `POST /query/cancel`, `GET /health`,
+    /// `GET /ready`, `GET /metrics`, and the Slice 18 admin routes
     /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`).
     ///
     /// # Panics
@@ -634,6 +651,8 @@ impl HttpAdapter {
             .route("/query", post(handle_query))
             .route("/query/cancel", post(handle_cancel))
             .route("/health", get(handle_health))
+            .route("/ready", get(handle_ready))
+            .route("/metrics", crate::metrics::route())
             // Phase 5 Slice 18.1: the committing index-DDL convenience wrappers + the job status read.
             // Phase 5 Slice 18.2 adds the read-only `GET /indexes` enumeration on the same route.
             .route(
@@ -645,6 +664,7 @@ impl HttpAdapter {
             .route("/index-jobs/{id}", get(crate::admin::handle_get_index_job))
             // Phase 5 Slice 18.2: the read-only schema enumeration.
             .route("/schema", get(crate::admin::handle_get_schema))
+            .layer(crate::request_checks::layer(&state.service))
             .with_state(state)
     }
 }
@@ -725,6 +745,29 @@ async fn handle_health(State(state): State<AppState>) -> Response {
     finalize_with_correlation(&request_id, "GET /health", "none", start, result)
 }
 
+/// The longest `GET /ready` document: every reason, both holds and the largest numbers fit.
+const MAX_READINESS_RESPONSE_ENCODED_BYTES: usize = 2 * 1024;
+
+/// `GET /ready`: whether to send the server work, with 503 when not. It reads one readiness
+/// snapshot and nothing else, so it calls no engine and answers where `/health` cannot.
+async fn handle_ready(State(state): State<AppState>) -> Response {
+    let request_id = state.service().next_request_id();
+    let start = std::time::Instant::now();
+    let result = ready_response(&state);
+    finalize_with_correlation(&request_id, "GET /ready", "none", start, result)
+}
+
+fn ready_response(state: &AppState) -> Result<Response, HttpAdapterError> {
+    let document = crate::admin::readiness_document(&state.service().readiness());
+    let status = match document.readiness {
+        WireReadiness::Ready | WireReadiness::Degraded => StatusCode::OK,
+        WireReadiness::NotReady => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let body = encode_buffered_json_value(&document, MAX_READINESS_RESPONSE_ENCODED_BYTES)
+        .map_err(HttpAdapterError::Encode)?;
+    Ok(json_response(status, body))
+}
+
 /// Build the `/health` response beneath its server-owned complete-health ceiling. This dedicated cap
 /// includes the fixed envelope around the already-bounded capability advertisement and is unrelated
 /// to `HttpConfig::max_response_bytes`. `state` is the one shared
@@ -738,9 +781,14 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
             return Err(HttpAdapterError::Capability(*code));
         }
     };
+    let identity = grax::build_identity();
+    // One reading: the service state and everything read with it cannot disagree.
+    let snapshot = svc.readiness();
+    let (storage_health, memory_pressure) = crate::admin::health_storage_to_wire(&snapshot);
+    let (lifecycle, readiness, reasons) = crate::admin::health_readiness_to_wire(&snapshot);
     let health = WireHealthResponse {
         format_version: WIRE_VERSION,
-        state: crate::admin::health_service_state_to_wire(svc.state()),
+        state: lifecycle,
         active_reads: svc.active_reads() as u64,
         active_writes: svc.active_writes() as u64,
         read_queue_depth: svc.read_queue_depth() as u64,
@@ -748,6 +796,15 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         scheduler_id: svc.scheduler_id(),
         config_fingerprint: svc.config_fingerprint(),
         capabilities,
+        storage_engine: identity.storage_engine.persisted_name().to_owned(),
+        schema_version: identity.schema_version,
+        build_version: identity.build_version.to_owned(),
+        storage_health,
+        memory_pressure,
+        readiness,
+        reasons,
+        generation: snapshot.generation,
+        holds: crate::admin::health_holds_to_wire(&snapshot),
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;
@@ -791,6 +848,8 @@ pub(crate) enum HttpAdapterError {
     /// → `InvalidArgument`/400 (a structured-field validation error, decision D1). Distinct input
     /// surface from the statement path's `SyntaxError`.
     InvalidArgument,
+    /// A request that needs a JSON content type has none → `InvalidArgument`/415.
+    UnsupportedMediaType,
     /// The immutable service capability snapshot failed construction before transport projection.
     Capability(CapabilitySnapshotFailureCode),
     /// A structurally-impossible internal state (decision D1) → `InternalError`/500 — e.g. a
@@ -802,8 +861,8 @@ pub(crate) enum HttpAdapterError {
 impl HttpAdapterError {
     /// The stable, transport-neutral classification of this error — exhaustive, no wildcard. Used
     /// only for the response BODY's sanitized message text; the HTTP STATUS comes from
-    /// [`HttpAdapterError::status`] instead (Slice 14a, Design Decision D2b — two adapter-native
-    /// request-input variants need a fixed `400` regardless of their `code()`).
+    /// [`HttpAdapterError::status`] instead (Slice 14a, Design Decision D2b — some adapter-native
+    /// request-input variants have a status of their own, whatever their `code()` maps to).
     fn code(&self) -> ErrorCode {
         match self {
             HttpAdapterError::BodyRead => ErrorCode::CodecError,
@@ -814,9 +873,9 @@ impl HttpAdapterError {
             HttpAdapterError::Encode(e) => e.code(),
             HttpAdapterError::Admin(e) => e.code(),
             HttpAdapterError::AdminNotFound => ErrorCode::IndexJobNotFound,
-            HttpAdapterError::InvalidPathId | HttpAdapterError::InvalidArgument => {
-                ErrorCode::InvalidArgument
-            }
+            HttpAdapterError::InvalidPathId
+            | HttpAdapterError::InvalidArgument
+            | HttpAdapterError::UnsupportedMediaType => ErrorCode::InvalidArgument,
             HttpAdapterError::Capability(code) => code.error_code(),
             HttpAdapterError::Internal => ErrorCode::InternalError,
         }
@@ -829,12 +888,14 @@ impl HttpAdapterError {
     /// Bad Request` regardless of the `ErrorCode` their [`HttpAdapterError::code`] happens to reuse
     /// for message purposes (both surface as `ErrorCode::CodecError`, which maps to `500` at the
     /// core-code level per D2, because that core code's real meaning is a storage-side codec
-    /// failure — not "you sent invalid JSON"). Every other variant derives its status from
-    /// [`http_status_for`] of its `code()` (a `Query`/`Encode` failure gets its true,
+    /// failure — not "you sent invalid JSON"). [`HttpAdapterError::UnsupportedMediaType`] is `415
+    /// Unsupported Media Type`, though its `code()` is `InvalidArgument`. Every other variant
+    /// derives its status from [`http_status_for`] of its `code()` (a `Query`/`Encode` failure gets its true,
     /// exhaustively-mapped status).
     fn status(&self) -> StatusCode {
         match self {
             HttpAdapterError::BodyRead | HttpAdapterError::Decode(_) => StatusCode::BAD_REQUEST,
+            HttpAdapterError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             HttpAdapterError::RequestTooLarge
             | HttpAdapterError::Query(_)
             | HttpAdapterError::Control(_)
@@ -950,7 +1011,9 @@ async fn handle_query_inner(
     let bytes = collect_request_body(body, state.max_request_bytes).await?;
 
     // 2. Version probe, then structural decode (including Slice 17a's cell depth/raw-span caps).
-    let req = decode_request(&bytes).map_err(HttpAdapterError::Decode)?;
+    let mut req = decode_request(&bytes).map_err(HttpAdapterError::Decode)?;
+    // A queued write can wait a long time, so nothing keeps a second copy of its parameters.
+    drop(bytes);
     let normalized_deadline = state
         .service
         .normalize_query_deadline(req.requested_deadline.map(|deadline| deadline.timeout_ms))
@@ -965,7 +1028,8 @@ async fn handle_query_inner(
         WireExecutionMode::Write => QueryMode::Write,
     };
     *mode_out = Some(mode);
-    let params = convert_wire_params(&req.params).map_err(HttpAdapterError::Decode)?;
+    let params =
+        convert_wire_params(&std::mem::take(&mut req.params)).map_err(HttpAdapterError::Decode)?;
     let framing = req.framing;
     let query_handle = req.query_handle.clone();
     *framing_out = Some(framing);
@@ -990,7 +1054,8 @@ async fn handle_query_inner(
             HttpAdapterError::Control(code)
         })?;
     // S3a-c Story 15: retained so a later admitted failure can build a winner-derived
-    // `WireTerminalEnvelope` instead of the flat pre-admission `WireErrorResponse` — mirrors the
+    // `WireTerminalEnvelope` instead of the flat pre-admission `WireErrorResponse` (which a failed
+    // `PROFILE` with a plan still gets, as only it has a member for one) — mirrors the
     // exact clone pattern `service.rs`'s own `execute_query_controlled` already uses.
     let terminal_registration = query_registration.clone();
     let control =
@@ -1014,24 +1079,42 @@ async fn handle_query_inner(
         .await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(_error) if terminal_registration.was_admitted() => {
+        Err(error) if terminal_registration.was_admitted() => {
             let winner = terminal_registration
                 .terminal_outcome()
                 .expect("an admitted query that failed always has a claimed terminal winner");
+            let winner = failed_winner(winner, error.code());
+            // A failed PROFILE's plan goes out in an error response, which has a member for it. A
+            // terminal object has none, and a reason answer stays a terminal object.
+            let failure = error.into_statement_failure();
+            let has_plan = failure.partial_plan.is_some();
+            if let QueryTerminalOutcome::Error(code) = winner {
+                if let Some(body) = error_body_with_plan(code, &failure, state.max_response_bytes) {
+                    *code_out = Some(code);
+                    return Ok(json_response(http_status_for(code), body));
+                }
+            }
             let (code, envelope) = admitted_terminal_envelope(
                 query_handle.clone(),
                 winner,
                 terminal_registration.effective_deadline(),
                 0,
             );
-            return encode_admitted_terminal(
+            let mut response = encode_admitted_terminal(
                 framing,
                 http_status_for(code),
                 code,
                 envelope,
                 state.max_response_bytes,
                 code_out,
-            );
+            )?;
+            if has_plan {
+                response.headers_mut().insert(
+                    PARTIAL_PLAN_HEADER,
+                    HeaderValue::from_static(PARTIAL_PLAN_OMITTED),
+                );
+            }
+            return Ok(response);
         }
         Err(error) => return Err(HttpAdapterError::Query(error)),
     };
@@ -1557,6 +1640,18 @@ fn ndjson_stream_response_with_status(status: StatusCode, body: NdjsonBody) -> R
         .into_response()
 }
 
+/// The error response of `code` that carries `failure`'s partial plan, when it has one that can be
+/// encoded within `cap`.
+fn error_body_with_plan(
+    code: ErrorCode,
+    failure: &StatementFailure,
+    cap: usize,
+) -> Option<Vec<u8>> {
+    let plan = failure.partial_plan.clone()?;
+    let response = convert_failure(&StatementFailure::with_partial_plan(code, plan));
+    encode_buffered_json_value(&response, cap).ok()
+}
+
 /// The uniform error response (Slice 14a, Design Decisions D2/D2b): the status is [`err`'s exhaustive
 /// `status()`](HttpAdapterError::status), carrying a sanitized [`grax_wire::WireErrorResponse`] built
 /// from `err`'s stable [`ErrorCode`] — the SAME body shape a successful response's failure path
@@ -1738,6 +1833,7 @@ mod phase5_tests {
 
     fn json_post(uri: &str, body: String) -> Request {
         Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")
@@ -1770,6 +1866,7 @@ mod phase5_tests {
         framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         framed.extend_from_slice(&payload);
         let request = axum::http::Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .version(axum::http::Version::HTTP_2)
             .uri("/grax.v1.Grax/Cancel")
@@ -1825,6 +1922,7 @@ mod phase5_tests {
         framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         framed.extend_from_slice(&payload);
         let request = axum::http::Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .version(axum::http::Version::HTTP_2)
             .uri("/grax.v1.Grax/Run")
@@ -1895,6 +1993,22 @@ mod phase5_tests {
             .expect("collect terminal envelope body");
         from_json(std::str::from_utf8(&bytes).expect("UTF-8 terminal envelope body"))
             .expect("decode wire terminal envelope")
+    }
+
+    #[test]
+    fn a_clean_winner_leaves_a_failed_query_its_own_code() {
+        use super::{admitted_error_code, failed_winner};
+        use crate::query_registry::QueryTerminalOutcome::{Clean, Error, Reason};
+
+        let own = ErrorCode::DeadlineExceeded;
+        assert_eq!(failed_winner(Clean, own), Error(own));
+        assert_eq!(admitted_error_code(failed_winner(Clean, own)), own);
+        for winner in [
+            Error(ErrorCode::TypeError),
+            Reason(grax_wire::WireTerminalReason::Cancelled),
+        ] {
+            assert_eq!(failed_winner(winner, own), winner);
+        }
     }
 
     /// An honest but unrepresentable partial PROFILE plan must not corrupt the failure carrying it.
@@ -2607,7 +2721,7 @@ mod phase5_tests {
             assert!(response.headers().contains_key("x-request-id"));
             assert_eq!(
                 response_bytes(response).await,
-                Bytes::from_static(br#"{"format_version":2}"#)
+                Bytes::from_static(br#"{"format_version":3}"#)
             );
         }
 
@@ -3036,7 +3150,7 @@ mod phase5_tests {
             "params": {},
             "mode": "read",
             "framing": "json",
-            "format_version": 2
+            "format_version": 3
         })
         .to_string();
         let malformed_http = app
@@ -3077,7 +3191,7 @@ mod phase5_tests {
             "params": {},
             "mode": "read",
             "framing": "json",
-            "format_version": 2
+            "format_version": 3
         })
         .to_string();
         let noncanonical_http = app
@@ -3695,6 +3809,191 @@ mod phase5_tests {
         assert_eq!(node_count(), 2);
     }
 
+    /// Send one query under the handle made of `id` and wait until that handle is no longer active.
+    async fn send_under_handle(
+        service: Arc<ExecutionService>,
+        id: u8,
+        statement: &'static str,
+        mode: WireExecutionMode,
+    ) -> StatusCode {
+        let wire = WireQueryHandle::from_bytes([id; 16]);
+        let request = WireRequest {
+            query_handle: wire.clone(),
+            requested_deadline: None,
+            statement: statement.to_owned(),
+            params: BTreeMap::new(),
+            mode,
+            framing: WireFramingPreference::Json,
+            format_version: WIRE_VERSION,
+        };
+        let body = to_json(&request).expect("encode query");
+        let status = router(Arc::clone(&service), 1_000_000)
+            .oneshot(json_post("/query", body))
+            .await
+            .expect("query route")
+            .status();
+        let handle = QueryHandle::from_wire(wire);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while service.query_state_for_test(&handle)
+                == crate::query_registry::QueryEntryState::Active
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("query retires");
+        status
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn requests_that_never_ran_do_not_displace_a_finished_write() {
+        let db = TemporaryDatabase::create("never-ran");
+        let baseline_nodes = db.storage().node_count().expect("baseline node count");
+        let config = ServerConfig {
+            max_retained_queries: 4,
+            max_write_queue_depth: 1,
+            max_write_batch_size: 1,
+            ..ServerConfig::default()
+        };
+        let submitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            config,
+            TestHook::default(),
+            WriterHook {
+                try_send_invocations: Some(Arc::clone(&submitted)),
+                ..WriterHook::default()
+            },
+        )
+        .expect("start service");
+        let send =
+            |id, statement, mode| send_under_handle(Arc::clone(&service), id, statement, mode);
+        let create = "CREATE (:Once)";
+        let write = WireExecutionMode::Write;
+        let refused_resend = http_status_for(ErrorCode::InvalidArgument);
+        let node_count = || db.storage().node_count().expect("node count") - baseline_nodes;
+
+        assert_eq!(send(1, create, write).await, StatusCode::OK);
+
+        for id in 10..20 {
+            assert_ne!(send(id, "NOT A STATEMENT", write).await, StatusCode::OK);
+        }
+        assert_eq!(
+            send(1, create, write).await,
+            refused_resend,
+            "syntax errors"
+        );
+
+        for id in 20..30 {
+            assert_ne!(
+                send(id, create, WireExecutionMode::Read).await,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(send(1, create, write).await, refused_resend, "read mode");
+
+        // Hold the write gate so one write is in the lane and another fills its queue.
+        let gate = db.storage().begin_write().expect("hold the write gate");
+        let running = tokio::spawn(send(2, create, write));
+        while service.active_writes() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let queued = tokio::spawn(send(3, create, write));
+        while submitted.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+        }
+        for id in 30..40 {
+            assert_eq!(
+                send(id, create, write).await,
+                http_status_for(ErrorCode::Busy),
+                "the queue is full"
+            );
+        }
+        assert_eq!(send(1, create, write).await, refused_resend, "full queue");
+        drop(gate);
+        assert_eq!(running.await.expect("running write"), StatusCode::OK);
+        assert_eq!(queued.await.expect("queued write"), StatusCode::OK);
+
+        for id in [1, 2, 3] {
+            assert_eq!(send(id, create, write).await, refused_resend);
+        }
+        assert_eq!(node_count(), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finished_index_change_and_profile_write_stay_through_a_flood() {
+        let db = TemporaryDatabase::create("accepted-dispatch");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig {
+                max_retained_queries: 4,
+                ..ServerConfig::default()
+            },
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let send =
+            |id, statement, mode| send_under_handle(Arc::clone(&service), id, statement, mode);
+        let write = WireExecutionMode::Write;
+        let index = "CREATE INDEX ON :Once(id)";
+        let profile = "PROFILE CREATE (:Once)";
+
+        assert_eq!(send(1, index, write).await, StatusCode::OK);
+        assert_eq!(send(2, profile, write).await, StatusCode::OK);
+        for id in 10..20 {
+            assert_eq!(
+                send(id, "RETURN 1 AS n", WireExecutionMode::Read).await,
+                StatusCode::OK
+            );
+            assert_ne!(
+                send(id + 10, "NOT A STATEMENT", write).await,
+                StatusCode::OK
+            );
+        }
+        for (id, statement) in [(1, index), (2, profile)] {
+            assert_eq!(
+                send(id, statement, write).await,
+                http_status_for(ErrorCode::InvalidArgument),
+                "{statement}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn panic_between_marking_and_sending_a_write_keeps_its_handle() {
+        let db = TemporaryDatabase::create("panic-before-send");
+        let hook = WriterHook::default();
+        let panic_before_send = Arc::clone(&hook.panic_before_send);
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig {
+                max_retained_queries: 4,
+                ..ServerConfig::default()
+            },
+            TestHook::default(),
+            hook,
+        )
+        .expect("start service");
+        let send =
+            |id, statement, mode| send_under_handle(Arc::clone(&service), id, statement, mode);
+        let write = WireExecutionMode::Write;
+        let create = "CREATE (:Once)";
+
+        panic_before_send.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(tokio::spawn(send(1, create, write))
+            .await
+            .expect_err("the injected panic")
+            .is_panic());
+        for id in 10..20 {
+            assert_ne!(send(id, "NOT A STATEMENT", write).await, StatusCode::OK);
+        }
+        assert_eq!(
+            send(1, create, write).await,
+            http_status_for(ErrorCode::InvalidArgument)
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn requested_deadline_http_adapter_validates_before_registration() {
         let db = TemporaryDatabase::create("deadline-policy");
@@ -3751,7 +4050,7 @@ mod phase5_tests {
             let handle = WireQueryHandle::from_bytes([index as u8 + 20; 16]);
             let before = service.query_registry_counts_for_test();
             let raw = format!(
-                r#"{{"query_handle":"{}","requested_deadline":{payload},"statement":"RETURN 1 AS n","params":{{}},"mode":"read","framing":"json","format_version":2}}"#,
+                r#"{{"query_handle":"{}","requested_deadline":{payload},"statement":"RETURN 1 AS n","params":{{}},"mode":"read","framing":"json","format_version":3}}"#,
                 handle.as_str()
             );
             let response = app
@@ -5759,5 +6058,50 @@ mod phase5_tests {
             )
         );
         assert!(!fallback_error_body().contains("partial_plan"));
+    }
+}
+
+#[cfg(test)]
+mod readiness_size_tests {
+    use grax_wire::{
+        to_json, WireConditionObserved, WireReadiness, WireReadinessHold, WireReadinessReason as R,
+        WireReadinessResponse, WIRE_VERSION,
+    };
+
+    #[test]
+    fn the_longest_readiness_document_is_within_its_limit() {
+        let hold = |reason| WireReadinessHold {
+            reason,
+            condition_observed: WireConditionObserved::Unknown,
+            remaining_ms: u64::MAX,
+        };
+        let longest = WireReadinessResponse {
+            format_version: WIRE_VERSION,
+            readiness: WireReadiness::NotReady,
+            reasons: vec![
+                R::LifecycleFailed,
+                R::Stopped,
+                R::Stopping,
+                R::Draining,
+                R::StorageFailed,
+                R::WriteUnavailable,
+                R::WriteCheckFailing,
+                R::ReadCheckFailing,
+                R::StorageUnknown,
+                R::Maintenance,
+                R::WriterStopped,
+                R::SchedulerStopped,
+                R::Stalled,
+                R::MemoryPressure,
+                R::SchedulerFailing,
+            ],
+            holds: vec![hold(R::Stalled), hold(R::MemoryPressure)],
+            generation: u64::MAX,
+        };
+        let length = to_json(&longest).expect("encode").len();
+        assert!(
+            length <= super::MAX_READINESS_RESPONSE_ENCODED_BYTES,
+            "{length}"
+        );
     }
 }

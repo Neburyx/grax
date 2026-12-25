@@ -17,6 +17,8 @@ use crate::lifecycle::{
     dispose_payload, isolate, FailureCause, Lifecycle, ShutdownActionError, ShutdownStep,
     StepOutcome, WorkClass,
 };
+use crate::metrics::Sampler;
+use crate::operator::{OperationAtShutdown, Operator};
 use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 use crate::readiness::Poller;
@@ -35,7 +37,8 @@ const REASON_LOG_JOIN: &str = "the log join deadline must be between 1 ms and 1 
 #[non_exhaustive]
 pub struct ShutdownDeadlines {
     /// The wait for in-flight reads to let go of the database. It also bounds the wait for a
-    /// readiness poll still in the engine, counted from when admission closed. Default 30 s.
+    /// readiness poll or a metrics sample still in the engine, counted from when admission closed.
+    /// Default 30 s.
     pub reader_drain: Duration,
     /// The wait for the listeners to stop. Default 30 s.
     pub transport_join: Duration,
@@ -88,6 +91,7 @@ pub(crate) struct DurableWork {
     guard: ActiveServiceGuardCell,
     writer: WriterLane,
     record: Arc<WriteRecord>,
+    operator: Arc<Operator>,
     /// The fan-out over registered work has completed. Never before the seal and the record.
     cancelled: AtomicBool,
     commits_drained: AtomicBool,
@@ -103,6 +107,7 @@ impl DurableWork {
         guard: ActiveServiceGuardCell,
         writer: WriterLane,
         record: Arc<WriteRecord>,
+        operator: Arc<Operator>,
     ) -> Arc<Self> {
         let work = Arc::new(DurableWork {
             lifecycle,
@@ -110,6 +115,7 @@ impl DurableWork {
             guard,
             writer,
             record,
+            operator,
             cancelled: AtomicBool::new(false),
             commits_drained: AtomicBool::new(false),
             scheduler_joined: AtomicBool::new(false),
@@ -149,11 +155,17 @@ impl DurableWork {
         }
         #[cfg(test)]
         self.lifecycle.durable_fault_point(DurableOp::Cancel);
+        self.operator.note_cancellation();
         let clean = self.lifecycle.cancel_registered_work();
         #[cfg(test)]
         self.lifecycle.durable_ran(DurableOp::Cancel);
         self.cancelled.store(true, Ordering::SeqCst);
         clean && sealed
+    }
+
+    /// The operation that was running when its cancellation was due, if one was.
+    pub(crate) fn operation_at_shutdown(&self) -> Option<OperationAtShutdown> {
+        self.operator.at_shutdown()
     }
 
     /// Whether the work `step` is there to do has been done, or `None` if it has none of this kind.
@@ -169,13 +181,18 @@ impl DurableWork {
         Some(flag.load(Ordering::SeqCst))
     }
 
-    /// Wait for every accepted write. Never bounded.
+    /// Wait for every accepted write and for the running operation. Never bounded.
     pub(crate) fn drain_commits(&self) {
         self.seal();
         if !self.commits_drained.load(Ordering::SeqCst) {
             #[cfg(test)]
             self.lifecycle.durable_fault_point(DurableOp::Commits);
             self.lifecycle.wait_for_class_drained(WorkClass::Writer);
+            // Cancelled above; writes queued behind it have finished or been cancelled.
+            self.operator.join();
+            // The join covers one thread. A refused request, one about to be refused and a thread
+            // already replaced may still hold a registration, and shutdown must not end with one.
+            self.lifecycle.wait_for_class_drained(WorkClass::Operator);
             #[cfg(test)]
             self.lifecycle.durable_ran(DurableOp::Commits);
             self.commits_drained.store(true, Ordering::SeqCst);
@@ -433,6 +450,7 @@ pub(crate) struct Release {
     limits: CloseLimits,
     /// Ended before the database is taken, so that no poll is under way during the close.
     poller: Arc<Poller>,
+    sampler: Arc<Sampler>,
     outcome: Mutex<Closed>,
 }
 
@@ -452,6 +470,7 @@ impl Release {
         read_guard: ActiveServiceGuardCell,
         limits: CloseLimits,
         poller: Arc<Poller>,
+        sampler: Arc<Sampler>,
     ) -> Self {
         Release {
             durable,
@@ -459,6 +478,7 @@ impl Release {
             read_guard,
             limits,
             poller,
+            sampler,
             outcome: Mutex::new(Closed {
                 status: ReleaseStatus::NotCompleted,
                 detail: None,
@@ -498,6 +518,8 @@ impl Release {
             return Err(ShutdownActionError::new("durable work is unfinished"));
         }
         self.poller.join();
+        // A read still out is counted below as a reader.
+        self.sampler.join();
         let _guards = GuardsLast([&self.read_guard, &self.durable.guard]);
         let (read_db, read_readers) = self.read_db.take();
         // The close needs the only handle.
@@ -721,18 +743,18 @@ fn contained_step(step: impl FnOnce()) -> bool {
     clean
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 thread_local! {
     static PANIC_IN_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Make the next hosted start on this thread panic once its helpers exist.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 pub(crate) fn arm_start_panic() {
     PANIC_IN_START.set(true);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 pub(crate) fn start_panic_point() {
     if PANIC_IN_START.replace(false) {
         panic!("injected hosted start panic");
@@ -765,19 +787,30 @@ mod tests {
     use super::*;
     use crate::lifecycle::{
         DurableOp, FailureCause, FaultPoint, Lifecycle, ShutdownReport, ShutdownResult,
-        ShutdownStatus, ShutdownStep, StepOutcome, TestEvent, TestGate, WorkClass,
+        ShutdownStatus, ShutdownStep, StepOutcome, TestEvent, TestGate, WorkClass, WorkKind,
     };
+    use crate::panic_hook::tests::{in_child, MARKER};
+    use crate::read_executor::phase5_tests::quiesced_scheduler_config;
     use crate::read_executor::TestHook;
-    use crate::writer::WriterHook;
-    use crate::{ExecutionService, QueryMode, ServerConfig, ServerWriteError, WriteStatus};
+    use crate::readiness::{plant_poll_hook, Reason};
+    use crate::service::ExecutionControl;
+    use crate::writer::{Latch, WriterHook};
+    use crate::{BackupError, CompactionError, ExecutionService, QueryMode, ServerConfig};
     use crate::{HostLog, HostLogWriter, LogCloser};
     use crate::{LogOutcome, LogOutcomes};
+    use crate::{OperationAtShutdown, OperationKind, OperationOutcome};
+    use crate::{ServerWriteError, WriteStatus};
     use grax::log::{BoundedLogController, LogConfig, LogSink};
-    use grax::Database;
-    use grax_core::{ActiveServiceClaim, MemoryGovernor, MemoryOwner};
+    use grax::StorageHealthState;
+    use grax::{Database, MaintenanceCause, MaintenanceEnd, MaintenanceError};
+    use grax::{MaintenanceLimits, MaintenanceReport};
+    use grax_core::{ActiveServiceClaim, CancellationToken, Deadline, MemoryGovernor, MemoryOwner};
     use grax_storage::{path_is_claimed_for_test, CloseFaultPoint, IndexScheduler, StorageError};
+    use grax_storage::{MaintenancePause, MaintenancePoint, Observed};
+    use grax_storage::{StoreReadCheck, StoreWriteCheck};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
     use std::collections::HashMap;
+    use std::fmt::Debug;
     use std::future::Future;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
@@ -1258,12 +1291,24 @@ mod tests {
             plan: grax_storage::FaultPlan,
             options: HostedOptions,
         ) -> Run {
+            let scheduler = grax::SchedulerConfig::default();
+            Run::start_scheduled(tag, writer_hook, plan, options, scheduler)
+        }
+
+        fn start_scheduled(
+            tag: &str,
+            writer_hook: WriterHook,
+            plan: grax_storage::FaultPlan,
+            options: HostedOptions,
+            scheduler: grax::SchedulerConfig,
+        ) -> Run {
             let cleanup = temporary(tag);
             let path = cleanup.path().expect("reserved path");
             let storage =
                 grax_storage::Database::create_with_fault_plan_for_test(&path, plan.clone())
                     .expect("create gated storage");
-            let db = Database::from_storage_for_test(storage).expect("wrap gated database");
+            let db = Database::from_storage_with_scheduler_config_for_test(storage, scheduler)
+                .expect("wrap gated database");
             let claim = db.storage().serving_claim().clone();
             let log_closed = Arc::new(AtomicBool::new(false));
             let controller = BoundedLogController::with_writer(
@@ -1561,6 +1606,52 @@ mod tests {
     }
 
     #[test]
+    fn a_scrape_shows_what_an_adopted_log_s_sink_had_dropped() {
+        struct Held(std::sync::mpsc::Receiver<()>);
+        impl std::io::Write for Held {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        bounded(|| {
+            let run = Run::new("log-drops");
+            let sinks = MemoryGovernor::new(256 << 20);
+            let closer = LogCloser::start().expect("closer");
+            let (release, held) = std::sync::mpsc::channel();
+            let (writer, monitor) = HostLogWriter::new(Held(held));
+            let config = LogConfig {
+                channel_capacity: 1,
+                max_log_event_bytes: 64,
+            };
+            let sink = LogSink::with_writer(&sinks, config, writer).expect("sink");
+            let mut records = sink.writer();
+            for _ in 0..10 {
+                std::io::Write::write_all(&mut records, b"event").expect("enqueue");
+            }
+            drop((records, release));
+            let dropped = sink.dropped();
+            assert!(dropped >= 8);
+
+            run.service
+                .adopt_host_log(closer.attach(sink, monitor).expect("attach"))
+                .expect("adopted");
+
+            let scrape = run.service.sampler().render(std::time::Instant::now());
+            let wanted = format!("store_log_records_dropped_total {dropped}");
+            assert!(scrape.lines().any(|line| line == wanted), "{wanted}");
+
+            shut_down(&run.service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+            run.assert_released();
+        });
+    }
+
+    #[test]
     fn an_operation_that_keeps_failing_leaves_logs_open_and_cells_full() {
         bounded(|| {
             let run = Run::new("keeps-failing");
@@ -1779,6 +1870,1327 @@ mod tests {
             drop(service);
             drop(Scratch(cleanup));
         });
+    }
+
+    type Compaction = Pin<Box<dyn Future<Output = Result<MaintenanceReport, CompactionError>>>>;
+
+    fn compaction(service: &Arc<ExecutionService>) -> Compaction {
+        let service = Arc::clone(service);
+        Box::pin(async move { service.compact().await })
+    }
+
+    /// A compaction started and held in the engine until the pause is released or dropped.
+    fn held_compaction(run: &Run) -> (MaintenancePause, Compaction) {
+        let pause = run.release.0.arm_maintenance_pause(MaintenancePoint::InRun);
+        let mut running = compaction(&run.service);
+        assert!(poll_once(&mut running).is_pending());
+        assert!(pause.wait_until_paused(BOUND), "the run did not arrive");
+        (pause, running)
+    }
+
+    /// The caller's report of a run that shutdown cancelled in the engine.
+    fn assert_stopped(running: Compaction) {
+        let report = runtime().block_on(running).expect("a report");
+        assert!(
+            matches!(report.end, MaintenanceEnd::Stopped { .. }),
+            "{:?}",
+            report.end
+        );
+    }
+
+    /// Every step completed but those in `panicked`, and the database closed.
+    fn assert_shut_down(
+        report: Receiver<ShutdownReport>,
+        panicked: &[ShutdownStep],
+    ) -> ShutdownReport {
+        let report = report.recv_timeout(BOUND).expect("shutdown returns");
+        let panicked: Vec<_> = panicked.iter().map(|&step| (step, PANICKED)).collect();
+        assert_eq!(report.step_outcomes(), steps_except(&panicked));
+        assert_eq!(report.release_status(), Some(RELEASED));
+        if panicked.is_empty() {
+            assert_eq!(report.status(), ShutdownStatus::Stopped);
+        }
+        report
+    }
+
+    #[test]
+    fn a_hosted_service_compacts_and_admits_the_next_compaction() {
+        bounded(|| {
+            let run = Run::new("compact");
+            run.commit(&runtime());
+            for _ in 0..2 {
+                let report = runtime().block_on(run.service.compact()).expect("a report");
+                assert!(matches!(report.end, MaintenanceEnd::Completed(_)));
+            }
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_service_not_started_hosted_refuses_to_compact() {
+        bounded(|| {
+            let cleanup = temporary("unhosted-compaction");
+            let db = Database::create(cleanup.path().expect("reserved path")).expect("create");
+            let service = ExecutionService::start(db, ServerConfig::default()).expect("start");
+
+            let refused = runtime().block_on(service.compact());
+
+            assert!(
+                matches!(refused, Err(CompactionError::NotHosted)),
+                "{refused:?}"
+            );
+            drop(service);
+            drop(Scratch(cleanup));
+        });
+    }
+
+    #[test]
+    fn a_second_compaction_is_refused_while_one_runs() {
+        bounded(|| {
+            let run = Run::new("one-at-a-time");
+            let (pause, running) = held_compaction(&run);
+
+            let second = runtime().block_on(run.service.compact());
+
+            assert!(
+                matches!(second, Err(CompactionError::AlreadyRunning)),
+                "{second:?}"
+            );
+            pause.release();
+            runtime().block_on(running).expect("the first runs on");
+        });
+    }
+
+    #[test]
+    fn a_compaction_that_won_its_submission_is_joined_by_shutdown() {
+        bounded(|| {
+            let mut run = Run::new("submitted-compaction");
+            let submitted = TestGate::new();
+            run.release.1.push(Arc::clone(&submitted));
+            let gate = Arc::clone(&submitted);
+            *run.service.operator().before_spawn.lock().unwrap() =
+                Some(Box::new(move || gate.enter()));
+            let service = Arc::clone(&run.service);
+            let (result_tx, result) = mpsc::channel();
+            std::thread::spawn(move || {
+                let result = runtime().block_on(service.compact());
+                drop(result_tx.send(result));
+            });
+            submitted.wait_until_arrived();
+
+            let shutdown = shut_down(&run.service);
+            while run.events.recv_timeout(BOUND).expect("the seal waits")
+                != TestEvent::HandoffSealWaitParked(1)
+            {}
+            submitted.open();
+
+            // Spawned after the storage was sealed, so it is turned away there.
+            let result = result.recv_timeout(BOUND).expect("a result");
+            assert!(
+                matches!(
+                    result,
+                    Err(CompactionError::Refused(MaintenanceError::Storage(
+                        StorageError::Cancelled
+                    )))
+                ),
+                "{result:?}"
+            );
+            assert_shut_down(shutdown, &[]);
+            let after = runtime().block_on(run.service.compact());
+            assert!(
+                matches!(after, Err(CompactionError::ShuttingDown)),
+                "{after:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_registration_of_a_request_with_no_thread() {
+        bounded(|| {
+            let run = Run::new("registered-only");
+            let registration = run
+                .lifecycle()
+                .register_work(WorkKind::Compaction, CancellationToken::new())
+                .expect("registered");
+
+            let shutdown = shut_down(&run.service);
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            drop(registration);
+
+            assert_shut_down(shutdown, &[]);
+        });
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_thread_of_a_finished_compaction() {
+        bounded(|| {
+            let mut run = Run::new("unended-thread");
+            let ending = TestGate::new();
+            run.release.1.push(Arc::clone(&ending));
+            let gate = Arc::clone(&ending);
+            *run.service.operator().before_end.lock().unwrap() =
+                Some(Box::new(move || gate.enter()));
+            runtime().block_on(run.service.compact()).expect("a report");
+            ending.wait_until_arrived();
+
+            let shutdown = shut_down(&run.service);
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            ending.open();
+
+            assert_shut_down(shutdown, &[]);
+        });
+    }
+
+    #[test]
+    fn a_dropped_wait_does_not_stop_the_compaction() {
+        bounded(|| {
+            let run = Run::new("dropped-wait");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            drop(running);
+            // A cancelled run would take no further step.
+            let next_step = run
+                .release
+                .0
+                .arm_maintenance_pause(MaintenancePoint::BetweenSteps);
+            pause.release();
+            assert!(next_step.wait_until_paused(BOUND), "the run stopped");
+            next_step.release();
+
+            let report = loop {
+                match runtime().block_on(run.service.compact()) {
+                    Err(CompactionError::AlreadyRunning) => std::thread::yield_now(),
+                    admitted => break admitted,
+                }
+            };
+            report.expect("the next compaction");
+            run.commit(&runtime());
+        });
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_compaction_held_in_the_engine() {
+        bounded(|| {
+            let mut run = Run::new("held-compaction");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // Reached once the run's token is cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            commits.open();
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            run.assert_left_open();
+            pause.release();
+
+            assert_stopped(running);
+            assert_shut_down(shutdown, &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn writes_queued_behind_a_compaction_are_cancelled_and_do_not_hold_shutdown() {
+        bounded(|| {
+            let mut run = Run::new("queued-behind");
+            let commits = run.hold(DurableOp::Commits, false);
+            let (pause, running) = held_compaction(&run);
+            let write = run.write();
+            let service = Arc::clone(&run.service);
+            let mut index: Pin<Box<dyn Future<Output = Result<(), String>>>> =
+                Box::pin(async move {
+                    let mut lane = None;
+                    service
+                        .execute_query(
+                            QueryMode::Write,
+                            "CREATE INDEX ON :L(name)".to_owned(),
+                            HashMap::new(),
+                            None,
+                            &mut lane,
+                        )
+                        .await
+                        .map(drop)
+                        .map_err(|error| format!("{error:?}"))
+                });
+            assert!(poll_once(&mut index).is_pending());
+
+            let shutdown = shut_down(&run.service);
+            // Both end while the run still holds the lane.
+            let write = runtime().block_on(write);
+            assert!(
+                matches!(write, Err(ServerWriteError::Cancelled)),
+                "{write:?}"
+            );
+            let index = runtime().block_on(index).expect_err("cancelled");
+            assert!(index.contains("Cancelled"), "{index}");
+            // The run's own cancellation is the last made; the step after it shows it was.
+            commits.wait_until_arrived();
+            pause.release();
+            commits.open();
+
+            assert_stopped(running);
+            assert_shut_down(shutdown, &[]);
+        });
+    }
+
+    type Statement = Pin<Box<dyn Future<Output = Result<(), String>>>>;
+
+    /// `src` sent through the service, under `deadline` if there is one.
+    fn statement(
+        service: &Arc<ExecutionService>,
+        src: &str,
+        deadline: Option<Duration>,
+    ) -> Statement {
+        let service = Arc::clone(service);
+        let src = src.to_owned();
+        Box::pin(async move {
+            let deadline = deadline.map(Deadline::after);
+            let control = ExecutionControl::new(CancellationToken::new(), deadline);
+            let mut lane = None;
+            service
+                .execute_query_controlled(
+                    QueryMode::Write,
+                    src,
+                    HashMap::new(),
+                    None,
+                    &mut lane,
+                    control,
+                )
+                .await
+                .map(drop)
+                .map_err(|error| format!("{error:?}"))
+        })
+    }
+
+    /// The indexed properties.
+    fn indexed(run: &Run) -> Vec<String> {
+        let db = run.service.db_cell().clone_db();
+        let indexes = db.indexes().expect("the indexes");
+        indexes.value().iter().map(|i| i.property.clone()).collect()
+    }
+
+    #[test]
+    fn index_statements_and_profiled_writes_wait_for_a_compaction() {
+        bounded(|| {
+            let run = Run::new("statements-wait");
+            run.commit(&runtime());
+            for (src, after) in [
+                ("CREATE INDEX ON :L(name)", &["name"][..]),
+                ("DROP INDEX ON :L(name)", &[]),
+                ("PROFILE CREATE (:L)", &[]),
+            ] {
+                let (pause, running) = held_compaction(&run);
+                let mut sent = statement(&run.service, src, None);
+                assert!(poll_once(&mut sent).is_pending(), "{src}");
+                // Not refused: it reaches the queue for the lane, which the run holds.
+                wait_for_the_lane(&run);
+                assert!(poll_once(&mut sent).is_pending(), "{src}");
+
+                pause.release();
+                runtime().block_on(running).expect("a report");
+                runtime().block_on(sent).expect(src);
+                assert_eq!(indexed(&run), after, "{src}");
+            }
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn an_index_statement_that_expires_behind_a_compaction_stores_nothing() {
+        bounded(|| {
+            let run = Run::new("statements-expire");
+            run.commit(&runtime());
+            let kept = statement(&run.service, "CREATE INDEX ON :L(kept)", None);
+            runtime().block_on(kept).expect("an index to drop");
+            let (pause, running) = held_compaction(&run);
+            // Long enough for the writer to take the job up before it expires.
+            let deadline = Duration::from_secs(2);
+            for src in ["CREATE INDEX ON :L(name)", "DROP INDEX ON :L(kept)"] {
+                let sent = statement(&run.service, src, Some(deadline));
+                let refused = runtime().block_on(sent).expect_err(src);
+                assert!(refused.contains("DeadlineExceeded"), "{src}: {refused}");
+            }
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            assert_eq!(indexed(&run), ["kept"]);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_shutdown_refuses_an_index_statement_waiting_for_the_lane() {
+        bounded(|| {
+            for src in ["CREATE INDEX ON :L(name)", "DROP INDEX ON :L(name)"] {
+                let mut run = Run::new("statements-shutdown");
+                let commits = run.hold(DurableOp::Commits, false);
+                run.commit(&runtime());
+                let (pause, running) = held_compaction(&run);
+                let mut sent = statement(&run.service, src, None);
+                assert!(poll_once(&mut sent).is_pending(), "{src}");
+                wait_for_the_lane(&run);
+
+                let shutdown = shut_down(&run.service);
+                // It ends while the run still holds the lane, so it cannot have stored anything.
+                let refused = runtime().block_on(sent).expect_err(src);
+                assert!(refused.contains("Cancelled"), "{src}: {refused}");
+                // The run's own cancellation is the last made.
+                commits.wait_until_arrived();
+                pause.release();
+                commits.open();
+                assert_stopped(running);
+                assert_shut_down(shutdown, &[]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_cancellation_skipped_at_its_step_is_made_before_the_wait() {
+        bounded(|| {
+            let mut run = Run::new("late-cancel");
+            run.commit(&runtime());
+            run.fail(DurableOp::Cancel);
+            let commits = run.hold(DurableOp::Commits, false);
+            let (pause, running) = held_compaction(&run);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            pause.release();
+            commits.open();
+
+            assert_stopped(running);
+            let report = assert_shut_down(shutdown, &[ShutdownStep::CancelWork]);
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(operation.outcome, OperationOutcome::Stopped);
+        });
+    }
+
+    #[test]
+    fn a_wait_that_unwound_is_made_by_the_next_step() {
+        bounded(|| {
+            let run = Run::new("unwound-wait");
+            run.commit(&runtime());
+            run.fail(DurableOp::Commits);
+            let (pause, running) = held_compaction(&run);
+
+            let shutdown = shut_down(&run.service);
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            run.assert_left_open();
+            pause.release();
+
+            assert_stopped(running);
+            assert_shut_down(shutdown, &[ShutdownStep::FinishCommits]);
+        });
+    }
+
+    #[test]
+    fn a_late_close_waits_for_the_compaction() {
+        bounded(|| {
+            let run = Run::new("late-compaction");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // One for each step that would make the wait.
+            run.shut_down_unfinished(DurableOp::Commits, 5);
+            run.assert_left_open();
+
+            let service = Arc::clone(&run.service);
+            let (late_tx, late) = mpsc::channel();
+            std::thread::spawn(move || late_tx.send(service.close_after_settlement()));
+            assert!(late.recv_timeout(DEADLINE).is_err(), "it did not wait");
+            run.assert_left_open();
+            pause.release();
+
+            let late = late.recv_timeout(BOUND).expect("the late close returns");
+            let LateCloseStatus::Ran(late) = late else {
+                panic!("{late:?}");
+            };
+            assert_eq!(late.release_status(), RELEASED);
+            assert_stopped(running);
+            run.assert_closed_late();
+        });
+    }
+
+    #[test]
+    fn a_panicking_compaction_is_reported_and_the_next_is_admitted() {
+        bounded(|| {
+            let run = Run::new("panicked-compaction");
+            *run.service.operator().before_run.lock().unwrap() =
+                Some(Box::new(|| panic!("injected operation panic")));
+
+            let result = runtime().block_on(run.service.compact());
+
+            assert!(
+                matches!(result, Err(CompactionError::Panicked)),
+                "{result:?}"
+            );
+            runtime()
+                .block_on(run.service.compact())
+                .expect("the next compaction");
+            assert_shut_down(shut_down(&run.service), &[]);
+        });
+    }
+
+    /// The lines of the operation events of this process, from every thread.
+    static OPERATION_EVENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Makes the subscriber panic on each of them.
+    static OPERATION_EVENTS_PANIC: AtomicBool = AtomicBool::new(false);
+
+    struct OperationEvents;
+
+    impl tracing::Subscriber for OperationEvents {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "grax_server::operation"
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            OPERATION_EVENTS.lock().unwrap().push(line.0);
+            assert!(!OPERATION_EVENTS_PANIC.load(Ordering::SeqCst), "{MARKER}");
+        }
+    }
+
+    fn panicked_compaction_with_events() {
+        tracing::subscriber::set_global_default(OperationEvents).expect("the only subscriber");
+        let run = Run::new("logged-panic");
+        *run.service.operator().before_run.lock().unwrap() = Some(Box::new(|| panic!("{MARKER}")));
+
+        let result = runtime().block_on(run.service.compact());
+
+        assert!(
+            matches!(result, Err(CompactionError::Panicked)),
+            "{result:?}"
+        );
+        run.service.operator().join();
+        let lines = OPERATION_EVENTS.lock().unwrap().clone();
+        // The panic's warning, then the line every end has.
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("operation_panicked")
+                && lines[0].contains("hosted.rs:")
+                && !lines[0].contains(MARKER),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_panicked_compaction_is_logged_once_and_the_hook_says_nothing() {
+        if let Some(lines) = in_child(
+            "hosted::tests::a_panicked_compaction_is_logged_once_and_the_hook_says_nothing",
+            panicked_compaction_with_events,
+        ) {
+            assert_eq!(lines, Vec::<String>::new());
+        }
+    }
+
+    fn panicked_compaction_with_a_panicking_subscriber() {
+        OPERATION_EVENTS_PANIC.store(true, Ordering::SeqCst);
+        tracing::subscriber::set_global_default(OperationEvents).expect("the only subscriber");
+        let run = Run::new("panicking-subscriber");
+        *run.service.operator().before_run.lock().unwrap() = Some(Box::new(|| panic!("{MARKER}")));
+
+        let result = runtime().block_on(run.service.compact());
+
+        assert!(
+            matches!(result, Err(CompactionError::Panicked)),
+            "{result:?}"
+        );
+        run.service.operator().join();
+        assert_eq!(OPERATION_EVENTS.lock().unwrap().len(), 2);
+        runtime()
+            .block_on(run.service.compact())
+            .expect("the next compaction");
+        assert_shut_down(shut_down(&run.service), &[]);
+    }
+
+    #[test]
+    fn a_subscriber_that_panics_on_the_operation_event_harms_nothing() {
+        if let Some(lines) = in_child(
+            "hosted::tests::a_subscriber_that_panics_on_the_operation_event_harms_nothing",
+            panicked_compaction_with_a_panicking_subscriber,
+        ) {
+            assert_eq!(lines, Vec::<String>::new());
+        }
+    }
+
+    /// The generation and the reasons of the answer now.
+    fn answer(service: &ExecutionService) -> (u64, Vec<Reason>) {
+        let snapshot = service.readiness();
+        (snapshot.generation, snapshot.evaluation.assessment.reasons)
+    }
+
+    /// The answer once the first poll is part of it, which is ready.
+    fn ready(service: &ExecutionService) -> u64 {
+        runtime().block_on(service.first_observation());
+        let (generation, reasons) = answer(service);
+        assert_eq!(reasons, []);
+        generation
+    }
+
+    #[test]
+    fn readiness_says_maintenance_while_an_engine_step_is_held() {
+        bounded(|| {
+            let run = Run::new("ready-maintenance");
+            let before = ready(&run.service);
+            let (pause, running) = held_compaction(&run);
+
+            let (during, reasons) = answer(&run.service);
+            assert_eq!(reasons, [Reason::Maintenance]);
+            assert!(during > before);
+            // What the poll asks the engine says nothing of the run.
+            let db = run.service.db_cell().clone_db();
+            assert!(matches!(db.can_accept_write(), StoreWriteCheck::Passed));
+            assert!(matches!(db.can_read(), StoreReadCheck::Passed));
+            assert_eq!(db.storage_health().state, StorageHealthState::Healthy);
+            drop(db);
+
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            let (after, reasons) = answer(&run.service);
+            assert_eq!(reasons, []);
+            assert!(after > during);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_stuck_engine_poll_does_not_hide_maintenance() {
+        bounded(|| {
+            let stuck = TestGate::new();
+            let armed = Arc::new(AtomicBool::new(false));
+            let (gate, block) = (Arc::clone(&stuck), Arc::clone(&armed));
+            plant_poll_hook(
+                move || {
+                    if block.swap(false, Ordering::SeqCst) {
+                        gate.enter();
+                    }
+                },
+                BOUND,
+            );
+            let mut run = Run::new("ready-stuck-poll");
+            run.release.1.push(Arc::clone(&stuck));
+            ready(&run.service);
+            armed.store(true, Ordering::SeqCst);
+            stuck.wait_until_arrived();
+
+            let (pause, running) = held_compaction(&run);
+
+            assert!(answer(&run.service).1.contains(&Reason::Maintenance));
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            assert!(!answer(&run.service).1.contains(&Reason::Maintenance));
+            stuck.open();
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_compaction_waiting_for_the_write_lane_is_no_reason() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("ready-queued");
+            ready(&run.service);
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let mut running = compaction(&run.service);
+            assert!(poll_once(&mut running).is_pending());
+            wait_for_the_lane(&run);
+
+            assert_eq!(answer(&run.service).1, []);
+
+            latch.0.open();
+            runtime().block_on(write).expect("written");
+            runtime().block_on(running).expect("a report");
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_backup_adds_no_reason() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("ready-backup");
+            let _root = rooted(&run, "ready");
+            ready(&run.service);
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+
+            assert_eq!(answer(&run.service).1, []);
+
+            latch.0.open();
+            runtime().block_on(write).expect("written");
+            backed.recv_timeout(BOUND).expect("a result").expect("ok");
+            assert_eq!(answer(&run.service).1, []);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn maintenance_leaves_when_the_wait_for_open_reads_times_out() {
+        bounded(|| {
+            // The scheduler ticks once and waits, so no tick is what the run gives up on.
+            let run = Run::start_scheduled(
+                "ready-timeout",
+                WriterHook::default(),
+                grax_storage::FaultPlan::new(),
+                HostedOptions::default(),
+                quiesced_scheduler_config(),
+            );
+            ready(&run.service);
+            let db = run.service.db_cell().clone_db();
+            let watchdog = Instant::now() + BOUND;
+            while db.scheduler_idle_waits() == 0 {
+                assert!(Instant::now() < watchdog, "the scheduler never went idle");
+                std::thread::yield_now();
+            }
+            let read = db.begin_read().expect("a read");
+            let pause = run
+                .release
+                .0
+                .arm_maintenance_pause(MaintenancePoint::ReadsClosed);
+            let maintained = db.clone();
+            let running = std::thread::spawn(move || {
+                let limits = MaintenanceLimits {
+                    drain_timeout: Duration::ZERO,
+                    ..MaintenanceLimits::default()
+                };
+                maintained.maintain_with_cancel(limits, &CancellationToken::new())
+            });
+            assert!(pause.wait_until_paused(BOUND), "the run did not arrive");
+            assert_eq!(answer(&run.service).1, [Reason::Maintenance]);
+
+            pause.release();
+
+            let refused = running.join().expect("the run");
+            assert!(
+                matches!(
+                    &refused,
+                    Err(MaintenanceError::Busy(busy)) if busy.cause == MaintenanceCause::ReadsOpen
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(answer(&run.service).1, []);
+            drop(read);
+            drop(db);
+        });
+    }
+
+    #[test]
+    fn a_shutdown_that_finds_reads_refused_keeps_the_reason() {
+        bounded(|| {
+            let mut run = Run::new("ready-shutdown");
+            ready(&run.service);
+            let (pause, running) = held_compaction(&run);
+            // Reached once the storage is sealed and the run cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            assert!(answer(&run.service).1.contains(&Reason::Maintenance));
+            commits.open();
+            pause.release();
+            assert_stopped(running);
+            assert_shut_down(shutdown, &[]);
+
+            assert!(run.service.db_cell().is_released());
+            assert!(answer(&run.service).1.contains(&Reason::Maintenance));
+        });
+    }
+
+    #[test]
+    fn a_compaction_that_panics_during_shutdown_still_lets_it_close() {
+        bounded(|| {
+            let mut run = Run::new("panicked-at-shutdown");
+            let held = TestGate::new();
+            run.release.1.push(Arc::clone(&held));
+            let gate = Arc::clone(&held);
+            *run.service.operator().before_run.lock().unwrap() = Some(Box::new(move || {
+                gate.enter();
+                panic!("injected operation panic");
+            }));
+            let mut running = compaction(&run.service);
+            assert!(poll_once(&mut running).is_pending());
+            held.wait_until_arrived();
+
+            let shutdown = shut_down(&run.service);
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            held.open();
+
+            let result = runtime().block_on(running);
+            assert!(
+                matches!(result, Err(CompactionError::Panicked)),
+                "{result:?}"
+            );
+            assert_shut_down(shutdown, &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_compaction_stopped_by_shutdown_is_counted_as_cancelled() {
+        bounded(|| {
+            let mut run = Run::new("counted-cancelled");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // Reached once the run has been cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            pause.release();
+            assert_stopped(running);
+            commits.open();
+            assert_shut_down(shutdown, &[]);
+
+            let mut text = String::new();
+            run.service.operator().metrics.write(&mut text);
+            let compaction = "store_operator_requests_total{operation=\"compaction\",";
+            let counted: Vec<_> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix(compaction))
+                .filter(|rest| !rest.ends_with(" 0"))
+                .collect();
+            assert_eq!(counted, ["outcome=\"cancelled\"} 1"]);
+        });
+    }
+
+    /// The report of a shutdown that completed, and what it says of the operation it found.
+    fn operation_reported(
+        shutdown: Receiver<ShutdownReport>,
+    ) -> (ShutdownReport, OperationAtShutdown) {
+        let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+        assert_eq!(report.step_outcomes(), steps_except(&[]));
+        let operation = report.operation_at_shutdown().expect("an operation");
+        assert_eq!(operation.kind, OperationKind::Compaction);
+        (report, operation)
+    }
+
+    /// A compaction held on its thread before storage is called, to be refused or to panic.
+    fn compaction_held_before_the_engine(
+        run: &mut Run,
+        panics: bool,
+    ) -> (Arc<TestGate>, Compaction) {
+        let held = TestGate::new();
+        run.release.1.push(Arc::clone(&held));
+        let gate = Arc::clone(&held);
+        *run.service.operator().before_run.lock().unwrap() = Some(Box::new(move || {
+            gate.enter();
+            assert!(!panics, "injected operation panic");
+        }));
+        let mut running = compaction(&run.service);
+        assert!(poll_once(&mut running).is_pending());
+        held.wait_until_arrived();
+        (held, running)
+    }
+
+    #[test]
+    fn the_shutdown_report_says_how_long_it_waited_for_a_stopped_compaction() {
+        bounded(|| {
+            let mut run = Run::new("reported-stopped");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            let commits = run.hold(DurableOp::Commits, false);
+            // Reached once the thread has been joined.
+            let later = run.hold(DurableOp::Scheduler, false);
+
+            let started = Instant::now();
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            commits.open();
+            assert!(
+                shutdown.recv_timeout(DEADLINE).is_err(),
+                "shutdown did not wait"
+            );
+            pause.release();
+            later.wait_until_arrived();
+            let joined = started.elapsed();
+            // Time that is no part of the wait.
+            assert!(shutdown.recv_timeout(DEADLINE).is_err(), "not held");
+            later.open();
+
+            assert_stopped(running);
+            let (_, operation) = operation_reported(shutdown);
+            assert_eq!(operation.outcome, OperationOutcome::Stopped);
+            assert!(
+                operation.waited >= DEADLINE && operation.waited <= joined,
+                "{:?} of {joined:?}",
+                operation.waited
+            );
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_that_a_compaction_past_its_work_completed() {
+        bounded(|| {
+            let mut run = Run::new("reported-completed");
+            run.commit(&runtime());
+            let pause = run
+                .release
+                .0
+                .arm_maintenance_pause(MaintenancePoint::AfterLaneRelease);
+            let mut running = compaction(&run.service);
+            assert!(poll_once(&mut running).is_pending());
+            assert!(pause.wait_until_paused(BOUND), "the run did not arrive");
+            let commits = run.hold(DurableOp::Commits, false);
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            commits.open();
+            pause.release();
+
+            let report = runtime().block_on(running).expect("a report");
+            assert!(matches!(report.end, MaintenanceEnd::Completed(_)));
+            let (_, operation) = operation_reported(shutdown);
+            assert_eq!(operation.outcome, OperationOutcome::Completed);
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_that_a_compaction_was_refused_or_panicked() {
+        bounded(|| {
+            for (panics, outcome) in [
+                (false, OperationOutcome::Refused),
+                (true, OperationOutcome::Panicked),
+            ] {
+                let mut run = Run::new("reported-no-report");
+                let (held, running) = compaction_held_before_the_engine(&mut run, panics);
+                let commits = run.hold(DurableOp::Commits, false);
+
+                let shutdown = shut_down(&run.service);
+                commits.wait_until_arrived();
+                commits.open();
+                held.open();
+
+                runtime().block_on(running).expect_err("no report");
+                assert_eq!(operation_reported(shutdown).1.outcome, outcome);
+            }
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_that_a_compaction_had_not_ended() {
+        bounded(|| {
+            let mut run = Run::new("reported-unfinished");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // One for each step that would make the wait, the first held after the cancellation.
+            let commits = run.hold(DurableOp::Commits, true);
+            for _ in 0..4 {
+                run.fail(DurableOp::Commits);
+            }
+
+            let started = Instant::now();
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            assert!(shutdown.recv_timeout(DEADLINE).is_err(), "not held");
+            commits.open();
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+
+            assert_eq!(report.durable_work_settled(), Some(false));
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(operation.outcome, OperationOutcome::Unfinished);
+            assert!(
+                operation.waited >= DEADLINE && operation.waited <= started.elapsed(),
+                "{:?}",
+                operation.waited
+            );
+            pause.release();
+            assert_stopped(running);
+            assert!(matches!(
+                run.service.close_after_settlement(),
+                LateCloseStatus::Ran(_)
+            ));
+            // The published report stands.
+            assert_eq!(run.report().operation_at_shutdown(), Some(operation));
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_nothing_of_a_compaction_it_never_cancelled() {
+        bounded(|| {
+            let run = Run::new("reported-uncancelled");
+            run.commit(&runtime());
+            let (pause, mut running) = held_compaction(&run);
+
+            // One for each step that would make the cancellation.
+            let report = run.shut_down_unfinished(DurableOp::Cancel, 6);
+
+            assert_eq!(report.operation_at_shutdown(), None);
+            assert!(poll_once(&mut running).is_pending(), "the run ended");
+            pause.release();
+            runtime().block_on(running).expect("a report");
+            assert!(matches!(
+                run.service.close_after_settlement(),
+                LateCloseStatus::Ran(_)
+            ));
+        });
+    }
+
+    #[test]
+    fn the_shutdown_report_says_nothing_of_a_compaction_that_had_ended() {
+        bounded(|| {
+            let run = Run::new("reported-none");
+            runtime()
+                .block_on(run.service.compact())
+                .expect("a compaction");
+
+            let report = shut_down(&run.service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+
+            assert_eq!(report.operation_at_shutdown(), None);
+        });
+    }
+
+    /// A directory for backups, outside any database, removed on drop.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(tag: &str) -> Root {
+            let base = std::env::temp_dir()
+                .canonicalize()
+                .expect("temporary directory");
+            let path = base.join(format!("grax-hosted-root-{tag}-{}", std::process::id()));
+            std::fs::create_dir(&path).expect("create the root");
+            Root(path)
+        }
+
+        /// The names in it.
+        fn names(&self) -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = std::fs::read_dir(&self.0)
+                .expect("read the root")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn rooted(run: &Run, tag: &str) -> Root {
+        let root = Root::new(tag);
+        run.service
+            .adopt_backup_root(root.0.clone())
+            .expect("adopt the root");
+        root
+    }
+
+    /// Opens a writer's latch on drop, so that a failing test ends.
+    struct Opened(Arc<Latch>);
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// A hosted service whose writer stops with the write lane held until the latch is opened.
+    fn held_writer(tag: &str) -> (Run, Opened, Receiver<()>) {
+        let (arrived_tx, arrived) = mpsc::channel();
+        let latch = Arc::new(Latch::new(arrived_tx));
+        let hook = WriterHook {
+            pre_drive_latch: Some(Arc::clone(&latch)),
+            ..WriterHook::default()
+        };
+        let run = Run::start(tag, hook, grax_storage::FaultPlan::new());
+        (run, Opened(latch), arrived)
+    }
+
+    /// Start a backup labelled `a` on a thread and wait until it queues for the write lane.
+    fn queued_backup(run: &Run) -> Receiver<Result<grax::BackupReport, BackupError>> {
+        let service = Arc::clone(&run.service);
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let backed = runtime().block_on(service.backup("a"));
+            // Before the result is out, so that the caller holds the only service left.
+            drop(service);
+            done.send(backed)
+        });
+        wait_for_the_lane(run);
+        result
+    }
+
+    /// Wait until something queues for the write lane.
+    fn wait_for_the_lane(run: &Run) {
+        let watchdog = Instant::now() + BOUND;
+        // Each look gives its handle back, so that none holds the database at a release.
+        while run
+            .service
+            .db_cell()
+            .clone_db()
+            .storage()
+            .write_gate_waiters()
+            .foreground
+            == 0
+        {
+            assert!(Instant::now() < watchdog, "nothing queued for the lane");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The nodes and the last commit of a backup, opened as a store.
+    fn opened(path: &std::path::Path) -> (u64, u64) {
+        let store = grax_storage::Database::open(path).expect("open the backup");
+        (
+            store.node_count().expect("count"),
+            store.commit_seq().expect("sequence"),
+        )
+    }
+
+    #[test]
+    fn a_backup_holds_the_writes_before_its_cut_and_none_after() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-cut");
+            let root = rooted(&run, "cut");
+            let first = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+            let second = run.write();
+            latch.0.open();
+
+            let report = backed.recv_timeout(BOUND).expect("a result").expect("ok");
+            runtime().block_on(first).expect("the first write");
+            runtime().block_on(second).expect("the second write");
+            assert_eq!(opened(&root.0.join("a")), (1, report.commit_seq));
+            runtime()
+                .block_on(run.service.backup("b"))
+                .expect("a later backup");
+            assert_eq!(opened(&root.0.join("b")).0, 2);
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_backup_and_a_compaction_refuse_each_other() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-slot");
+            let _root = rooted(&run, "slot");
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+
+            let compaction = runtime().block_on(run.service.compact());
+            assert!(
+                matches!(compaction, Err(CompactionError::AlreadyRunning)),
+                "{compaction:?}"
+            );
+            let second = runtime().block_on(run.service.backup("b"));
+            assert!(
+                matches!(second, Err(BackupError::AlreadyRunning)),
+                "{second:?}"
+            );
+            latch.0.open();
+            backed.recv_timeout(BOUND).expect("a result").expect("ok");
+            runtime().block_on(write).expect("the write");
+
+            let (pause, running) = held_compaction(&run);
+            let during = runtime().block_on(run.service.backup("c"));
+            assert!(
+                matches!(during, Err(BackupError::AlreadyRunning)),
+                "{during:?}"
+            );
+            pause.release();
+            runtime().block_on(running).expect("the compaction");
+            assert_shut_down(shut_down(&run.service), &[]);
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn shutdown_cancels_a_backup_and_says_so() {
+        bounded(|| {
+            let (run, latch, arrived) = held_writer("backup-shutdown");
+            let root = rooted(&run, "shutdown");
+            let write = run.write();
+            arrived.recv_timeout(BOUND).expect("the writer arrived");
+            let backed = queued_backup(&run);
+
+            let shutdown = shut_down(&run.service);
+            // The writer still holds the lane: only the cancellation ends the wait for it.
+            let result = backed.recv_timeout(BOUND).expect("a result");
+            assert!(matches!(result, Err(BackupError::Cancelled)), "{result:?}");
+            latch.0.open();
+            drop(runtime().block_on(write));
+
+            let report = shutdown.recv_timeout(BOUND).expect("shutdown returns");
+            assert_eq!(report.step_outcomes(), steps_except(&[]));
+            assert_eq!(report.release_status(), Some(RELEASED));
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(
+                (operation.kind, operation.outcome),
+                (OperationKind::Backup, OperationOutcome::Stopped)
+            );
+            assert_eq!(root.names(), Vec::<std::ffi::OsString>::new());
+            let after = runtime().block_on(run.service.backup("a"));
+            assert!(matches!(after, Err(BackupError::ShuttingDown)), "{after:?}");
+        });
+    }
+
+    #[test]
+    fn a_backup_leaves_whatever_is_at_its_destination() {
+        bounded(|| {
+            let run = Run::new("backup-exists");
+            let root = rooted(&run, "exists");
+            let outside = Root::new("exists-outside");
+            std::fs::create_dir(root.0.join("directory")).expect("directory");
+            std::fs::write(root.0.join("directory/kept"), "kept").expect("write");
+            std::fs::write(root.0.join("file"), "kept").expect("write");
+            let links = [
+                ("outward", outside.0.clone()),
+                ("database", run.path.clone()),
+                ("dangling", outside.0.join("missing")),
+            ];
+            for (label, target) in &links {
+                std::os::unix::fs::symlink(target, root.0.join(label)).expect("symlink");
+            }
+            let before = root.names();
+
+            for label in ["directory", "file", "outward", "database", "dangling"] {
+                let refused = runtime().block_on(run.service.backup(label));
+                assert!(
+                    matches!(refused, Err(BackupError::DestinationExists)),
+                    "{label}: {refused:?}"
+                );
+            }
+
+            assert_eq!(root.names(), before);
+            for path in ["directory/kept", "file"] {
+                let kept = std::fs::read_to_string(root.0.join(path)).expect("read");
+                assert_eq!(kept, "kept", "{path}");
+            }
+            for (label, target) in &links {
+                assert_eq!(
+                    &std::fs::read_link(root.0.join(label)).expect("link"),
+                    target
+                );
+            }
+            assert_eq!(outside.names(), Vec::<std::ffi::OsString>::new());
+            run.commit(&runtime());
+        });
+    }
+
+    #[test]
+    fn a_backup_needs_a_hosted_service_a_root_and_a_valid_label() {
+        bounded(|| {
+            let run = Run::new("backup-refused");
+            let none = runtime().block_on(run.service.backup("a"));
+            assert!(matches!(none, Err(BackupError::NoBackupRoot)), "{none:?}");
+
+            let root = rooted(&run, "refused");
+            for label in ["", ".", "..", "a/b", "../a"] {
+                let refused = runtime().block_on(run.service.backup(label));
+                assert!(
+                    matches!(refused, Err(BackupError::InvalidLabel)),
+                    "{label:?}: {refused:?}"
+                );
+            }
+            assert_eq!(root.names(), Vec::<std::ffi::OsString>::new());
+
+            let cleanup = temporary("unhosted-backup");
+            let db = Database::create(cleanup.path().expect("reserved path")).expect("create");
+            let service = ExecutionService::start(db, ServerConfig::default()).expect("start");
+            let unhosted = runtime().block_on(service.backup("a"));
+            assert!(
+                matches!(unhosted, Err(BackupError::NotHosted)),
+                "{unhosted:?}"
+            );
+            drop(service);
+            drop(Scratch(cleanup));
+        });
+    }
+
+    #[test]
+    fn a_failed_backup_keeps_paths_out_of_its_message() {
+        bounded(|| {
+            let run = Run::new("backup-failed");
+            let root = rooted(&run, "failed");
+            std::fs::remove_dir(&root.0).expect("remove the root");
+
+            let failed = runtime().block_on(run.service.backup("a"));
+
+            let Err(error @ BackupError::Failed(_)) = failed else {
+                panic!("{failed:?}");
+            };
+            let under = std::error::Error::source(&error).expect("a source");
+            let path = root.0.display().to_string();
+            assert!(under.to_string().contains(&path), "{under}");
+            assert_eq!(error.to_string(), "the backup failed");
+        });
+    }
+
+    #[test]
+    fn a_panicking_backup_is_contained() {
+        let test = "hosted::tests::a_panicking_backup_is_contained";
+        let Some(lines) = in_child(test, || {
+            bounded(|| {
+                tracing::subscriber::set_global_default(OperationEvents)
+                    .expect("the only subscriber");
+                let run = Run::new("backup-panic");
+                let _root = rooted(&run, "panic");
+                *run.service.operator().before_run.lock().unwrap() =
+                    Some(Box::new(|| panic!("{MARKER}")));
+
+                let result = runtime().block_on(run.service.backup("a"));
+
+                assert!(matches!(result, Err(BackupError::Panicked)), "{result:?}");
+                run.service.operator().join();
+                let events = OPERATION_EVENTS.lock().unwrap().clone();
+                // The panic's warning, then the line every end has.
+                assert!(
+                    events.len() == 2 && events[0].contains("operation=\"backup\""),
+                    "{events:?}"
+                );
+                run.commit(&runtime());
+                runtime()
+                    .block_on(run.service.backup("a"))
+                    .expect("the next backup");
+                assert_shut_down(shut_down(&run.service), &[]);
+                run.assert_released();
+            });
+        }) else {
+            return;
+        };
+        // The hook says nothing: no thread of the server is said to have panicked.
+        assert_eq!(lines, Vec::<String>::new());
     }
 
     #[test]
@@ -2611,6 +4023,31 @@ mod tests {
     }
 
     #[test]
+    fn a_late_close_waits_for_a_metrics_sample_still_out() {
+        bounded(|| {
+            let (entering, entered) = mpsc::channel();
+            let (release, held) = mpsc::channel::<()>();
+            let hook = move || {
+                let _ = entering.send(());
+                let _ = held.recv();
+            };
+            crate::metrics::plant_sample_hook(hook, BOUND);
+            let run = Run::new("late-close-sample");
+            entered.recv_timeout(BOUND).expect("a sample began");
+            run.shut_down_unfinished(DurableOp::Scheduler, 4);
+
+            let status = late_close(&run.service);
+            // Long enough for the close to reach the sample.
+            std::thread::sleep(Duration::from_millis(300));
+            drop(release);
+            let late = ran(status.recv_timeout(BOUND).expect("the late close returns"));
+
+            assert_eq!(late.release_status(), RELEASED);
+            run.assert_closed_late();
+        });
+    }
+
+    #[test]
     fn a_drain_run_late_with_no_reader_completes() {
         bounded(|| {
             let run = Run::new("late-drain-clean");
@@ -2715,5 +4152,261 @@ mod tests {
             assert_eq!(run.report(), report, "the report is as published");
             run.assert_closed_late();
         });
+    }
+
+    // ---- the operator documents, from what a hosted service gave ------------------------------
+
+    use crate::{backup_document, compaction_document};
+    use grax_wire::{
+        decode_backup_report, decode_compaction_report, decode_operation_refusal, to_json,
+        WireBusyAges, WireCompactionEnd, WireCompactionReport, WireCompactionWork, WireErrorCode,
+        WireFigure, WireFilesChanged, WireObservedAge, WireOperationRefusal,
+    };
+
+    /// The document of `refused`, which says nothing but what the refusal holds.
+    fn refusal_of<'a, E>(refused: &'a E) -> WireOperationRefusal
+    where
+        WireOperationRefusal: From<&'a E>,
+    {
+        let refusal = WireOperationRefusal::from(refused);
+        let text = to_json(&refusal).expect("encodes");
+        assert_eq!(decode_operation_refusal(text.as_bytes()), Ok(refusal));
+        refusal
+    }
+
+    /// The document of `report`, checked against the report it was made from.
+    fn compaction_of(report: &MaintenanceReport) -> WireCompactionReport {
+        let document = compaction_document(report);
+        let text = to_json(&document).expect("encodes");
+        assert_eq!(decode_compaction_report(text.as_bytes()), Ok(document));
+        assert_eq!(u128::from(document.waited_ms), report.waited.as_millis());
+        assert_eq!(
+            u128::from(document.duration_ms),
+            report.duration.as_millis()
+        );
+        for (sent, read) in [
+            (document.reclaimable_figure, &report.reclaimable_estimate),
+            (document.pending_figure, &report.pending_compaction),
+            (document.headroom_figure, &report.disk_headroom),
+        ] {
+            let read = match read {
+                Ok(grax_storage::MeasurementAvailability::Available(bytes)) => {
+                    WireFigure::Available { bytes: *bytes }
+                }
+                Ok(grax_storage::MeasurementAvailability::Unavailable) => WireFigure::Unavailable,
+                Err(_) => WireFigure::Failed,
+            };
+            assert_eq!(sent, read);
+        }
+        document
+    }
+
+    #[test]
+    fn a_completed_compaction_is_sent_as_it_ended() {
+        bounded(|| {
+            let run = Run::new("wire-compaction");
+            run.commit(&runtime());
+            let mut works = Vec::new();
+            for _ in 0..2 {
+                let report = runtime().block_on(run.service.compact()).expect("a report");
+                let MaintenanceEnd::Completed(outcome) = report.end else {
+                    panic!("{:?}", report.end);
+                };
+                let work = match outcome {
+                    grax::MaintenanceOutcome::WorkPerformed => WireCompactionWork::Performed,
+                    grax::MaintenanceOutcome::AlreadyAtFixedPoint => {
+                        WireCompactionWork::AlreadyCompact
+                    }
+                };
+                assert_eq!(
+                    compaction_of(&report).run_end,
+                    WireCompactionEnd::Completed { work }
+                );
+                works.push(work);
+            }
+            assert_eq!(works[1], WireCompactionWork::AlreadyCompact);
+        });
+    }
+
+    #[test]
+    fn a_stopped_compaction_is_sent_without_where_it_stopped() {
+        bounded(|| {
+            let run = Run::new("wire-stopped");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            let shutdown = shut_down(&run.service);
+            pause.release();
+            let report = runtime().block_on(running).expect("a report");
+            let MaintenanceEnd::Stopped { files_changed, .. } = report.end else {
+                panic!("{:?}", report.end);
+            };
+            let files_changed = match files_changed {
+                Ok(true) => WireFilesChanged::Yes,
+                Ok(false) => WireFilesChanged::No,
+                Err(_) => WireFilesChanged::Unknown,
+            };
+            assert_eq!(
+                compaction_of(&report).run_end,
+                WireCompactionEnd::Stopped { files_changed }
+            );
+            assert_shut_down(shutdown, &[]);
+            let after = runtime()
+                .block_on(run.service.compact())
+                .expect_err("shutting down");
+            assert_eq!(refusal_of(&after), WireOperationRefusal::ShuttingDown);
+        });
+    }
+
+    #[test]
+    fn a_backup_and_its_refusals_are_sent_without_label_or_path() {
+        const LABEL: &str = "MARKERlabel";
+        bounded(|| {
+            let run = Run::new("wire-backup");
+            run.commit(&runtime());
+            let none = runtime()
+                .block_on(run.service.backup(LABEL))
+                .expect_err("no root");
+            assert_eq!(refusal_of(&none), WireOperationRefusal::NotConfigured);
+
+            let root = rooted(&run, "wire-MARKER");
+            let report = runtime()
+                .block_on(run.service.backup(LABEL))
+                .expect("a backup");
+            let document = backup_document(&report);
+            let text = to_json(&document).expect("encodes");
+            assert_eq!(decode_backup_report(text.as_bytes()), Ok(document));
+            assert!(!text.contains("MARKER"), "{text}");
+            assert_eq!(document.database_id, report.database_id);
+            assert_eq!(document.commit_seq, report.commit_seq);
+            assert_eq!(document.store_schema, report.schema);
+            assert_eq!(document.size_bytes, report.size_bytes);
+            assert_eq!(document.files_linked, report.cost.files_linked);
+            assert_eq!(document.files_copied, report.cost.files_copied);
+            assert_eq!(
+                document.new_table_file_observed,
+                report.cost.new_level0_file_observed
+            );
+            assert_eq!(
+                u128::from(document.elapsed_ms),
+                report.cost.elapsed.as_millis()
+            );
+            assert_eq!(
+                u128::from(document.lane_held_ms),
+                report.cost.lane_held.as_millis()
+            );
+            assert!(document.shares_files());
+
+            for (label, refusal) in [
+                (LABEL, WireOperationRefusal::DestinationExists),
+                ("MARKER/..", WireOperationRefusal::InvalidLabel),
+            ] {
+                let refused = runtime()
+                    .block_on(run.service.backup(label))
+                    .expect_err("refused");
+                assert_eq!(refusal_of(&refused), refusal);
+            }
+            std::fs::remove_dir_all(&root.0).expect("remove the root");
+            let lost = runtime()
+                .block_on(run.service.backup("b"))
+                .expect_err("no directory");
+            let BackupError::Failed(under) = &lost else {
+                panic!("{lost:?}");
+            };
+            let code = WireErrorCode::from(under.code());
+            assert_eq!(refusal_of(&lost), WireOperationRefusal::Failed { code });
+            let text = to_json(&refusal_of(&lost)).expect("encodes");
+            assert!(!text.contains("MARKER"), "{text}");
+        });
+    }
+
+    #[test]
+    fn every_other_refusal_is_sent_as_its_own_word() {
+        use WireOperationRefusal as Refusal;
+        let age = |ms| Observed::Present(Duration::from_millis(ms));
+        let ages = WireBusyAges {
+            writer_age: WireObservedAge::Present { age_ms: 7 },
+            oldest_read_age: WireObservedAge::NotExamined,
+        };
+        for (cause, refusal) in [
+            (MaintenanceCause::AlreadyRunning, Refusal::AlreadyRunning),
+            (
+                MaintenanceCause::SchedulerOutlivedBound,
+                Refusal::BusyScheduler(ages),
+            ),
+            (
+                MaintenanceCause::WriterOutlivedBound,
+                Refusal::BusyWriter(ages),
+            ),
+            (
+                MaintenanceCause::WriteQueueFull,
+                Refusal::WriteQueueFull(ages),
+            ),
+            (MaintenanceCause::ReadsOpen, Refusal::BusyReads(ages)),
+        ] {
+            let busy = grax::MaintenanceBusy {
+                cause,
+                writer_age: age(7),
+                oldest_read_age: Observed::NotExamined,
+            };
+            let refused = CompactionError::Refused(MaintenanceError::Busy(busy));
+            assert_eq!(refusal_of(&refused), refusal);
+        }
+        let reads_only = grax::MaintenanceBusy {
+            cause: MaintenanceCause::ReadsOpen,
+            writer_age: Observed::Absent,
+            oldest_read_age: age(9),
+        };
+        assert_eq!(
+            refusal_of(&CompactionError::Refused(MaintenanceError::Busy(
+                reads_only
+            ))),
+            Refusal::BusyReads(WireBusyAges {
+                writer_age: WireObservedAge::Absent,
+                oldest_read_age: WireObservedAge::Present { age_ms: 9 },
+            })
+        );
+        for (under, code) in [
+            (StorageError::NoSpace, WireErrorCode::IoError),
+            (
+                StorageError::Corrupt("MARKER".into()),
+                WireErrorCode::Corruption,
+            ),
+        ] {
+            let error = CompactionError::Refused(MaintenanceError::Storage(under));
+            let refusal = refusal_of(&error);
+            assert_eq!(refusal, Refusal::Failed { code }, "{error:?}");
+            let text = to_json(&refusal).expect("encodes");
+            assert!(!text.contains("MARKER"), "{text}");
+        }
+        let failed = Refusal::Failed {
+            code: WireErrorCode::InternalError,
+        };
+        for (error, refusal) in [
+            (CompactionError::AlreadyRunning, Refusal::AlreadyRunning),
+            (CompactionError::NotHosted, failed),
+            (CompactionError::NotStarted, failed),
+            (CompactionError::Panicked, failed),
+            (
+                CompactionError::Refused(MaintenanceError::Storage(StorageError::Cancelled)),
+                Refusal::Cancelled,
+            ),
+            (
+                CompactionError::Refused(MaintenanceError::Storage(StorageError::DeadlineExceeded)),
+                Refusal::LimitReached,
+            ),
+        ] {
+            assert_eq!(refusal_of(&error), refusal, "{error:?}");
+        }
+        for (error, refusal) in [
+            (BackupError::AlreadyRunning, Refusal::AlreadyRunning),
+            (BackupError::ShuttingDown, Refusal::ShuttingDown),
+            (BackupError::Cancelled, Refusal::Cancelled),
+            (BackupError::LimitReached, Refusal::LimitReached),
+            (BackupError::NotHosted, failed),
+            (BackupError::NotStarted, failed),
+            (BackupError::Panicked, failed),
+        ] {
+            assert_eq!(refusal_of(&error), refusal, "{error:?}");
+        }
     }
 }

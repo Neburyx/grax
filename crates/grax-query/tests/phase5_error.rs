@@ -755,7 +755,7 @@ mod phase5_error {
 
     /// Phase 5 Slice 05e3b gate: `ParseError` is the second query-owned exhaustive stable-code
     /// mapping. `UnexpectedToken`/`ReadAfterWrite` collapse to `SyntaxError` (invalid grammar/grammar
-    /// position), `NestingTooDeep` is the protective recursion cap (`ResourceLimit`), `UnsupportedClause`
+    /// position), `NestingTooDeep` is a statement past a size bound (`RequestTooLarge`), `UnsupportedClause`
     /// names a deliberately unsupported v1 feature (`UnsupportedStatement`), and `Lex` delegates
     /// structurally to the already-accepted `LexError::code()`.
     #[test]
@@ -768,6 +768,7 @@ mod phase5_error {
         let nesting_too_deep = ParseError::NestingTooDeep {
             span: PARSE_NTD_SPAN,
             limit: PARSE_NTD_LIMIT,
+            bound: "query parts",
         };
         let unsupported_clause = ParseError::UnsupportedClause {
             keyword: PARSE_UC_KEYWORD,
@@ -825,7 +826,7 @@ mod phase5_error {
                 "NestingTooDeep",
                 &nesting_too_deep,
                 ParseVariantTag::NestingTooDeep,
-                ErrorCode::ResourceLimit,
+                ErrorCode::RequestTooLarge,
                 vec![PARSE_NTD_SPAN.to_string(), PARSE_NTD_LIMIT.to_string()],
             ),
             (
@@ -906,9 +907,9 @@ mod phase5_error {
             "UnexpectedToken, ReadAfterWrite, and Lex must all collapse to SyntaxError"
         );
         assert_eq!(
-            code_counts.get(&ErrorCode::ResourceLimit).copied(),
+            code_counts.get(&ErrorCode::RequestTooLarge).copied(),
             Some(1),
-            "NestingTooDeep must remain the sole ResourceLimit case"
+            "NestingTooDeep must remain the sole RequestTooLarge case"
         );
         assert_eq!(
             code_counts.get(&ErrorCode::UnsupportedStatement).copied(),
@@ -1046,6 +1047,7 @@ mod phase5_error {
         VariableAlreadyBound,
         VarLengthNotAllowedInCreate,
         UnsupportedUnwindSource,
+        LabelTestOnNonEntity,
         Storage,
     }
 
@@ -1065,6 +1067,7 @@ mod phase5_error {
                 BindVariantTag::VarLengthNotAllowedInCreate
             }
             BindError::UnsupportedUnwindSource { .. } => BindVariantTag::UnsupportedUnwindSource,
+            BindError::LabelTestOnNonEntity { .. } => BindVariantTag::LabelTestOnNonEntity,
             BindError::Storage(_) => BindVariantTag::Storage,
         }
     }
@@ -1087,6 +1090,8 @@ mod phase5_error {
     const BIND_VLC_SPAN: Span = Span::new(861, 868);
 
     const BIND_UUS_SPAN: Span = Span::new(871, 878);
+
+    const BIND_LTN_SPAN: Span = Span::new(901, 908);
 
     const BIND_ANA_SPAN: Span = Span::new(881, 889);
 
@@ -1144,6 +1149,9 @@ mod phase5_error {
         let unsupported_unwind_source = BindError::UnsupportedUnwindSource {
             span: BIND_UUS_SPAN,
         };
+        let label_test_on_non_entity = BindError::LabelTestOnNonEntity {
+            span: BIND_LTN_SPAN,
+        };
         let storage_delegate: BindError = StorageError::Busy {
             reason: BIND_STORAGE_BUSY_SECRET.to_string(),
         }
@@ -1162,7 +1170,7 @@ mod phase5_error {
             other => panic!("expected BindError::Storage(StorageError::Busy), got {other:?}"),
         }
 
-        let cases: [(&str, &BindError, BindVariantTag, ErrorCode, Vec<String>); 11] = [
+        let cases: [(&str, &BindError, BindVariantTag, ErrorCode, Vec<String>); 12] = [
             (
                 "UndefinedVariable",
                 &undefined_variable,
@@ -1234,6 +1242,13 @@ mod phase5_error {
                 vec![BIND_UUS_SPAN.to_string()],
             ),
             (
+                "LabelTestOnNonEntity",
+                &label_test_on_non_entity,
+                BindVariantTag::LabelTestOnNonEntity,
+                ErrorCode::TypeError,
+                vec![BIND_LTN_SPAN.to_string()],
+            ),
+            (
                 "Storage",
                 &storage_delegate,
                 BindVariantTag::Storage,
@@ -1274,7 +1289,7 @@ mod phase5_error {
             }
         }
 
-        // Requirement 9: the ten direct binder-owned leaf variants report no standard source;
+        // Requirement 9: the eleven direct binder-owned leaf variants report no standard source;
         // the Storage wrapper is excluded from this leaf-only assertion (requirement 8).
         for (name, err) in [
             ("UndefinedVariable", &undefined_variable as &BindError),
@@ -1287,6 +1302,7 @@ mod phase5_error {
             ("VariableAlreadyBound", &variable_already_bound),
             ("VarLengthNotAllowedInCreate", &var_length_not_allowed),
             ("UnsupportedUnwindSource", &unsupported_unwind_source),
+            ("LabelTestOnNonEntity", &label_test_on_non_entity),
         ] {
             assert!(
                 Error::source(err).is_none(),
@@ -1298,8 +1314,8 @@ mod phase5_error {
         // six InvalidQuery, two UnsupportedStatement, and the chosen delegated storage code once.
         assert_eq!(
             code_counts.len(),
-            5,
-            "exactly five distinct code kinds must appear across the eleven BindError variants"
+            6,
+            "exactly six distinct code kinds must appear across the twelve BindError variants"
         );
         assert_eq!(
             code_counts.get(&ErrorCode::UndefinedVariable).copied(),
@@ -1322,6 +1338,11 @@ mod phase5_error {
             Some(2),
             "PatternNotConnected and UnsupportedUnwindSource must be the only two \
          UnsupportedStatement cases"
+        );
+        assert_eq!(
+            code_counts.get(&ErrorCode::TypeError).copied(),
+            Some(1),
+            "LabelTestOnNonEntity must remain the sole TypeError case"
         );
         assert_eq!(
             code_counts.get(&ErrorCode::Busy).copied(),
@@ -2352,7 +2373,7 @@ mod phase5_error {
         match err {
             ExecError::UnknownParameter(_) => ExecVariantTag::UnknownParameter,
             ExecError::InvalidSkipLimit(_) => ExecVariantTag::InvalidSkipLimit,
-            ExecError::Unsupported(_) => ExecVariantTag::Unsupported,
+            ExecError::Unsupported(_) | ExecError::HiddenSortName(_) => ExecVariantTag::Unsupported,
             ExecError::DdlRequiresAutoCommit => ExecVariantTag::DdlRequiresAutoCommit,
             ExecError::Traverse(_) => ExecVariantTag::Traverse,
             ExecError::Storage(_) => ExecVariantTag::Storage,

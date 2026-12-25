@@ -10,7 +10,7 @@ const LICENCES = new Set([
   'CC0-1.0',
 ]);
 
-/** Build tools allowed under MPL-2.0. Nothing here may be shipped. */
+/** Build and test tools allowed under MPL-2.0. Nothing here may be shipped. */
 const MPL_TOOLS = new Set(
   [
     '',
@@ -25,12 +25,16 @@ const MPL_TOOLS = new Set(
     '-linux-x64-musl',
     '-win32-arm64-msvc',
     '-win32-x64-msvc',
-  ].map((platform) => `lightningcss${platform}`),
+  ]
+    .map((platform) => `lightningcss${platform}`)
+    // The accessibility check of the browser tests.
+    .concat('@axe-core/playwright', 'axe-core'),
 );
 
 /** The whole of `pnpm-workspace.yaml`: any new setting is reviewed here. */
 export const WORKSPACE_SETTINGS = `packages:
   - packages/*
+  - apps/*
 engineStrict: true
 verifyDepsBeforeRun: false
 allowBuilds:
@@ -40,10 +44,30 @@ allowBuilds:
 const EXACT = /^\d+\.\d+\.\d+(-[\w.-]+)?(\+[\w.-]+)?$/;
 const KINDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
 
-/** What each package of the workspace may depend on, imported or not. */
-const EDGES: Record<string, string[]> = {
+/**
+ * What each package of the workspace may depend on, imported or not; a manifest that is not listed,
+ * the root's aside, may depend on nothing.
+ */
+export const EDGES: Record<string, string[]> = {
   'packages/wire/package.json': [],
   'packages/client/package.json': ['@grax/wire'],
+  'packages/language/package.json': [
+    '@codemirror/autocomplete',
+    '@codemirror/state',
+    '@codemirror/view',
+  ],
+  'apps/browser/package.json': [
+    '@grax/client',
+    '@grax/language',
+    '@grax/wire',
+    'react',
+    'react-dom',
+    '@codemirror/state',
+    '@codemirror/view',
+    '@codemirror/commands',
+    '@types/react',
+    '@types/react-dom',
+  ],
 };
 
 export interface Manifest {
@@ -63,7 +87,7 @@ export function manifestProblems(manifests: Manifest[]): string[] {
     }
     for (const kind of KINDS) {
       for (const [name, range] of Object.entries((json[kind] ?? {}) as Record<string, string>)) {
-        if (path.startsWith('packages/') && !EDGES[path]?.includes(name)) {
+        if (path !== 'package.json' && !EDGES[path]?.includes(name)) {
           problems.push(`${path}: may not depend on ${name}`);
         }
         if (EXACT.test(range) || (range === 'workspace:*' && own.has(name))) continue;

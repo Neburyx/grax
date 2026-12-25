@@ -2,15 +2,19 @@
 //! decoders, the `MAX_CAPABILITY_*` bounds, the stored advertisement version (round-1 B1) and the
 //! health shapes' exclusivity across every strict decoder (W3 holistic N3).
 
+use grax_wire::WIRE_VERSION;
 use std::collections::BTreeMap;
 
 use grax_wire::{
     decode_cancel_request, decode_error_response, decode_health_response, decode_index_ddl_request,
-    decode_index_job, decode_index_list, decode_request, decode_response, decode_schema_response,
-    decode_terminal_envelope, from_json, to_json, WireCapabilityAdvertisement, WireCapabilityEntry,
-    WireCapabilityId, WireCapabilityMetadata, WireError, WireHealthResponse, WireServiceState,
-    WireVersion, MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
-    MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES,
+    decode_index_job, decode_index_list, decode_readiness_response, decode_request,
+    decode_response, decode_schema_response, decode_terminal_envelope, from_json, to_json,
+    WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata,
+    WireConditionObserved, WireError, WireHealthResponse, WireMemoryPressure, WireReadiness,
+    WireReadinessHold, WireReadinessReason, WireServiceState, WireStorageHealth,
+    WireStorageHealthState, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES,
+    MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
+    MAX_CAPABILITY_METADATA_VALUE_BYTES,
 };
 use serde_json::Value;
 
@@ -40,25 +44,24 @@ const BASELINE: [(&str, &[(&str, &str)]); 6] = [
         "cap.v2.streaming_terminal",
         &[("grammar", "header-rows-terminal")],
     ),
-    ("cap.v2.wire_format", &[("version", "2")]),
+    ("cap.v2.wire_format", &[("version", "3")]),
 ];
 
 const BASELINE_JSON: &str = concat!(
-    r#"{"format_version":2,"entries":["#,
+    r#"{"format_version":3,"entries":["#,
     r#"{"id":"cap.v2.buffered_terminal","metadata":{"reserved":{"grammar":"terminal-envelope"}}},"#,
     r#"{"id":"cap.v2.deadline_policy","metadata":{"reserved":{"policy":"server-default-and-maximum"}}},"#,
     r#"{"id":"cap.v2.owner_cancel","metadata":{"reserved":{"semantics":"owner-effect-idempotent"}}},"#,
     r#"{"id":"cap.v2.query_handle","metadata":{"reserved":{"entropy":"128-bit-csprng","producer":"client","server_validation":"canonical-form-only"}}},"#,
     r#"{"id":"cap.v2.streaming_terminal","metadata":{"reserved":{"grammar":"header-rows-terminal"}}},"#,
-    r#"{"id":"cap.v2.wire_format","metadata":{"reserved":{"version":"2"}}}"#,
+    r#"{"id":"cap.v2.wire_format","metadata":{"reserved":{"version":"3"}}}"#,
     "]}"
 );
 
-/// Tier-3 fixture `crates/grax-wire/fixtures/v2/health/capability_populated.json`, as recorded in
-/// `bench/claim-surface-inventory.json`.
-const HEALTH_FIXTURE: &str = r#"{"format_version":2,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":2,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]}}"#;
+/// Tier-3 fixture `crates/grax-wire/fixtures/v3/health/capability_populated.json`.
+const HEALTH_FIXTURE: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown","observed_state":"healthy","observed_age_ms":9007199254740993,"background_errors":9007199254740993},"memory_pressure":"pressured","readiness":"not_ready","reasons":["storage_unknown","maintenance","stalled","memory_pressure"],"generation":9007199254740993,"holds":[{"reason":"stalled","condition_observed":"unknown","remaining_ms":9007199254740993}]}"#;
 
-const EMPTY_ADVERTISEMENT: &str = r#"{"format_version":2,"entries":[]}"#;
+const EMPTY_ADVERTISEMENT: &str = r#"{"format_version":3,"entries":[]}"#;
 
 const SENTINEL: &str = "ECHOSENTINEL";
 
@@ -95,7 +98,7 @@ fn quoted(text: &str) -> String {
 
 fn advertisement_json(entries: &[String]) -> String {
     format!(
-        r#"{{"format_version":2,"entries":[{}]}}"#,
+        r#"{{"format_version":3,"entries":[{}]}}"#,
         entries.join(",")
     )
 }
@@ -104,7 +107,7 @@ fn advertisement_json(entries: &[String]) -> String {
 /// (`None` omits it).
 fn health_json(version: u32, capabilities: Option<&str>) -> String {
     let mut text = format!(
-        r#"{{"format_version":{version},"state":"running","active_reads":0,"active_writes":0,"read_queue_depth":0,"reserved_bytes":0,"scheduler_id":0,"config_fingerprint":0"#
+        r#"{{"format_version":{version},"state":"running","active_reads":0,"active_writes":0,"read_queue_depth":0,"reserved_bytes":0,"scheduler_id":0,"config_fingerprint":0,"storage_engine":"e","schema_version":1,"build_version":"v","storage_health":{{"state":"healthy"}},"memory_pressure":"clear","readiness":"ready","reasons":[],"generation":1,"holds":[]"#
     );
     if let Some(capabilities) = capabilities {
         text.push_str(&format!(r#","capabilities":{capabilities}"#));
@@ -127,6 +130,20 @@ fn health(
         scheduler_id: 0,
         config_fingerprint: 0,
         capabilities,
+        storage_engine: "e".to_owned(),
+        schema_version: 1,
+        build_version: "v".to_owned(),
+        storage_health: WireStorageHealth {
+            state: WireStorageHealthState::Healthy,
+            observed_state: None,
+            observed_age_ms: None,
+            background_errors: None,
+        },
+        memory_pressure: WireMemoryPressure::Clear,
+        readiness: WireReadiness::Ready,
+        reasons: Vec::new(),
+        generation: 1,
+        holds: Vec::new(),
     }
 }
 
@@ -134,8 +151,9 @@ fn health(
 /// `decode_health_response`), asserting they agree.
 fn decode_both(advertisement: &str) -> Result<WireCapabilityAdvertisement, WireError> {
     let direct = from_json::<WireCapabilityAdvertisement>(advertisement);
-    let embedded = decode_health_response(health_json(2, Some(advertisement)).as_bytes())
-        .map(|h| h.capabilities);
+    let embedded =
+        decode_health_response(health_json(WIRE_VERSION.0, Some(advertisement)).as_bytes())
+            .map(|h| h.capabilities);
     assert_eq!(direct, embedded, "{advertisement}");
     direct
 }
@@ -180,7 +198,7 @@ fn shape_matches_r15_evidence() {
     let keys: Vec<&str> = object.keys().map(String::as_str).collect();
     assert_eq!(keys.len(), 2);
     assert!(keys.contains(&"format_version") && keys.contains(&"entries"));
-    assert_eq!(object["format_version"], Value::from(2));
+    assert_eq!(object["format_version"], Value::from(3));
     let entries = object["entries"].as_array().expect("entries array");
     assert_eq!(entries.len(), BASELINE.len());
     let mut previous = String::new();
@@ -486,7 +504,7 @@ fn strict_levels() {
 
     echo_free(
         decode_both(&format!(
-            r#"{{"format_version":2,"entries":[],"{SENTINEL}":1}}"#
+            r#"{{"format_version":3,"entries":[],"{SENTINEL}":1}}"#
         )),
         "unknown advertisement member",
     );
@@ -496,7 +514,7 @@ fn strict_levels() {
         )])),
         "unknown entry member",
     );
-    echo_free(decode_both(r#"{"format_version":2}"#), "missing entries");
+    echo_free(decode_both(r#"{"format_version":3}"#), "missing entries");
     echo_free(
         decode_both(&advertisement_json(&[r#"{"id":"cap.a"}"#.to_owned()])),
         "missing metadata",
@@ -509,7 +527,7 @@ fn strict_levels() {
     );
     for entries in ["{}", "null", r#""x""#, "1"] {
         echo_free(
-            decode_both(&format!(r#"{{"format_version":2,"entries":{entries}}}"#)),
+            decode_both(&format!(r#"{{"format_version":3,"entries":{entries}}}"#)),
             entries,
         );
     }
@@ -533,7 +551,7 @@ fn strict_levels() {
     // Repeated members at the advertisement and entry levels.
     assert_eq!(
         decode_both(&format!(
-            r#"{{"format_version":2,"entries":[],"entries":[{good_entry}]}}"#
+            r#"{{"format_version":3,"entries":[],"entries":[{good_entry}]}}"#
         )),
         Err(WireError::DuplicateKey)
     );
@@ -561,6 +579,29 @@ fn health_fixture_and_states() {
             &[("example", "fixture")],
         )])
         .expect("fixture advertisement"),
+        storage_engine: "rocksdb".to_owned(),
+        schema_version: 5,
+        build_version: "0.1.0".to_owned(),
+        storage_health: WireStorageHealth {
+            state: WireStorageHealthState::Unknown,
+            observed_state: Some(WireStorageHealthState::Healthy),
+            observed_age_ms: Some(9_007_199_254_740_993),
+            background_errors: Some(9_007_199_254_740_993),
+        },
+        memory_pressure: WireMemoryPressure::Pressured,
+        readiness: WireReadiness::NotReady,
+        reasons: vec![
+            WireReadinessReason::StorageUnknown,
+            WireReadinessReason::Maintenance,
+            WireReadinessReason::Stalled,
+            WireReadinessReason::MemoryPressure,
+        ],
+        generation: 9_007_199_254_740_993,
+        holds: vec![WireReadinessHold {
+            reason: WireReadinessReason::Stalled,
+            condition_observed: WireConditionObserved::Unknown,
+            remaining_ms: 9_007_199_254_740_993,
+        }],
     };
     assert_eq!(to_json(&fixture).expect("encode"), HEALTH_FIXTURE);
     assert!(HEALTH_FIXTURE.contains(r#""state":"running""#));
@@ -583,7 +624,7 @@ fn health_fixture_and_states() {
         assert!(text.contains(&format!(r#""state":"{spelling}""#)), "{text}");
         assert_eq!(decode_health_response(text.as_bytes()), Ok(document));
     }
-    let running = health_json(2, None);
+    let running = health_json(WIRE_VERSION.0, None);
     for bad in [
         r#""Running""#,
         r#""unknown""#,
@@ -608,7 +649,7 @@ fn health_fixture_and_states() {
     stale.format_version = WireVersion(1);
     stale.config_fingerprint = u64::MAX;
     let text = to_json(&stale).expect("encode");
-    assert!(text.starts_with(r#"{"format_version":2,"#), "{text}");
+    assert!(text.starts_with(r#"{"format_version":3,"#), "{text}");
     assert!(
         text.contains(r#""config_fingerprint":18446744073709551615,"#),
         "{text}"
@@ -622,7 +663,7 @@ fn health_fixture_and_states() {
 fn decode_health_response_checks_versions() {
     let decode = |text: &str| decode_health_response(text.as_bytes());
 
-    for version in [1, u32::MAX] {
+    for version in [1, WIRE_VERSION.0 - 1, u32::MAX] {
         let malformed = format!(r#"{{"format_version":{version},"state":7,"extra":[]}}"#);
         assert_eq!(decode(&malformed), Err(WireError::UnsupportedVersion));
         assert_eq!(
@@ -632,24 +673,24 @@ fn decode_health_response_checks_versions() {
     }
 
     // The embedded advertisement's own version.
-    for version in [1, 3, u32::MAX] {
+    for version in [1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         let nested = format!(r#"{{"format_version":{version},"entries":7}}"#);
         assert_eq!(
-            decode(&health_json(2, Some(&nested))),
+            decode(&health_json(WIRE_VERSION.0, Some(&nested))),
             Err(WireError::UnsupportedVersion)
         );
         assert_eq!(
-            from_json::<WireHealthResponse>(&health_json(2, Some(&nested))),
+            from_json::<WireHealthResponse>(&health_json(WIRE_VERSION.0, Some(&nested))),
             Err(WireError::UnsupportedVersion)
         );
     }
     assert!(matches!(
-        decode(&health_json(2, Some(r#"{"entries":[]}"#))),
+        decode(&health_json(WIRE_VERSION.0, Some(r#"{"entries":[]}"#))),
         Err(WireError::Codec(_))
     ));
 
     // Absent → the empty current advertisement; `null` refused on both paths (N8).
-    let absent = decode(&health_json(2, None)).expect("absent capabilities");
+    let absent = decode(&health_json(WIRE_VERSION.0, None)).expect("absent capabilities");
     assert_eq!(absent.capabilities, WireCapabilityAdvertisement::default());
     assert_eq!(
         absent.capabilities,
@@ -660,14 +701,14 @@ fn decode_health_response_checks_versions() {
         EMPTY_ADVERTISEMENT
     );
     for result in [
-        decode(&health_json(2, Some("null"))),
-        from_json::<WireHealthResponse>(&health_json(2, Some("null"))),
+        decode(&health_json(WIRE_VERSION.0, Some("null"))),
+        from_json::<WireHealthResponse>(&health_json(WIRE_VERSION.0, Some("null"))),
     ] {
         assert!(matches!(result, Err(WireError::Codec(_))), "{result:?}");
     }
 
     // Members.
-    let full = health_json(2, Some(EMPTY_ADVERTISEMENT));
+    let full = health_json(WIRE_VERSION.0, Some(EMPTY_ADVERTISEMENT));
     let extra = full.replacen('{', &format!(r#"{{"{SENTINEL}":1,"#), 1);
     let error = decode(&extra).expect_err("unknown member");
     assert!(matches!(&error, WireError::Codec(m) if !m.contains(SENTINEL)));
@@ -679,6 +720,15 @@ fn decode_health_response_checks_versions() {
         "reserved_bytes",
         "scheduler_id",
         "config_fingerprint",
+        "storage_engine",
+        "schema_version",
+        "build_version",
+        "storage_health",
+        "memory_pressure",
+        "readiness",
+        "reasons",
+        "generation",
+        "holds",
     ] {
         let value: Value = serde_json::from_str(&full).expect("json");
         let mut object = value.as_object().expect("object").clone();
@@ -712,17 +762,338 @@ fn decode_health_response_checks_versions() {
         );
     }
     let members_reversed = format!(
-        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":2}}"#
+        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":3,"build_version":"v","schema_version":1,"storage_engine":"e","storage_health":{{"state":"healthy"}},"memory_pressure":"clear","readiness":"ready","reasons":[],"generation":1,"holds":[]}}"#
     );
     assert_eq!(decode(&members_reversed), Ok(absent));
 }
 
+/// Each identity member, one at a time, in a document that is otherwise good.
+#[test]
+fn health_identity_members_are_bounded() {
+    let decode = |name: &str, value: &str| {
+        let full = health_json(WIRE_VERSION.0, None);
+        let good = if name == "schema_version" {
+            format!(r#""{name}":1"#)
+        } else if name == "storage_engine" {
+            format!(r#""{name}":"e""#)
+        } else {
+            format!(r#""{name}":"v""#)
+        };
+        assert!(full.contains(&good), "{good}");
+        decode_health_response(
+            full.replacen(&good, &format!(r#""{name}":{value}"#), 1)
+                .as_bytes(),
+        )
+    };
+    let text = |bytes: usize| format!(r#""{}""#, "a".repeat(bytes));
+    for name in ["storage_engine", "build_version"] {
+        for good in [text(1), text(64)] {
+            assert!(decode(name, &good).is_ok(), "{name}: {good}");
+        }
+        for bad in [text(0), text(65), format!(r#""{}""#, "é".repeat(33))] {
+            assert_eq!(
+                decode(name, &bad),
+                Err(WireError::InvalidMetadata),
+                "{name}: {bad}"
+            );
+        }
+        for bad in ["null", "1", "true", r#"["a"]"#, r#"{"a":1}"#] {
+            assert!(
+                matches!(decode(name, bad), Err(WireError::Codec(_))),
+                "{name}: {bad}"
+            );
+        }
+    }
+    for good in ["1", "5", "4294967295"] {
+        assert!(decode("schema_version", good).is_ok(), "{good}");
+    }
+    assert_eq!(
+        decode("schema_version", "0"),
+        Err(WireError::InvalidMetadata)
+    );
+    for bad in ["null", "-1", "1.5", r#""5""#, "4294967296"] {
+        assert!(
+            matches!(decode("schema_version", bad), Err(WireError::Codec(_))),
+            "{bad}"
+        );
+    }
+}
+
+/// `storage_health` and `memory_pressure`, one fault at a time.
+/// `readiness`, `reasons` and `generation`, one fault at a time.
+#[test]
+fn health_readiness_members_are_strict() {
+    let full = health_json(WIRE_VERSION.0, None);
+    let decode = |old: &str, new: String| {
+        assert!(full.contains(old), "{old}");
+        decode_health_response(full.replacen(old, &new, 1).as_bytes())
+    };
+    let verdict = r#""readiness":"ready","reasons":[]"#;
+    let with = |readiness: &str, reasons: &str| {
+        decode(
+            verdict,
+            format!(r#""readiness":{readiness},"reasons":{reasons}"#),
+        )
+    };
+
+    for (readiness, reasons) in [
+        (r#""ready""#, "[]"),
+        (r#""degraded""#, r#"["scheduler_failing"]"#),
+        (r#""not_ready""#, r#"["stalled"]"#),
+        (r#""not_ready""#, r#"["stalled","scheduler_failing"]"#),
+        (
+            r#""not_ready""#,
+            r#"["lifecycle_failed","stopped","stopping","draining","storage_failed","write_unavailable","write_check_failing","read_check_failing","storage_unknown","maintenance","writer_stopped","scheduler_stopped","stalled","memory_pressure","scheduler_failing"]"#,
+        ),
+    ] {
+        assert!(with(readiness, reasons).is_ok(), "{readiness} {reasons}");
+    }
+    // Out of order, repeated, or an answer the list does not give.
+    for (readiness, reasons) in [
+        (r#""not_ready""#, r#"["memory_pressure","stalled"]"#),
+        (r#""not_ready""#, r#"["stalled","stalled"]"#),
+        (r#""not_ready""#, "[]"),
+        (r#""degraded""#, "[]"),
+        (r#""ready""#, r#"["scheduler_failing"]"#),
+        (r#""not_ready""#, r#"["scheduler_failing"]"#),
+        (r#""ready""#, r#"["draining"]"#),
+        (r#""degraded""#, r#"["stalled","scheduler_failing"]"#),
+    ] {
+        assert_eq!(
+            with(readiness, reasons),
+            Err(WireError::InvalidMetadata),
+            "{readiness} {reasons}"
+        );
+    }
+    for (readiness, reasons) in [
+        ("null", "[]"),
+        (r#""Ready""#, "[]"),
+        ("true", "[]"),
+        (r#""ready""#, "null"),
+        (r#""ready""#, r#""stalled""#),
+        (r#""not_ready""#, "[null]"),
+        (
+            r#""not_ready""#,
+            r#"[{"storage_unknown":null},"memory_pressure"]"#,
+        ),
+        (r#""not_ready""#, r#"["compacting"]"#),
+    ] {
+        assert!(
+            matches!(with(readiness, reasons), Err(WireError::Codec(_))),
+            "{readiness} {reasons}"
+        );
+    }
+    for bad in ["null", "-1", r#""1""#, "1.5"] {
+        let changed = decode(r#""generation":1"#, format!(r#""generation":{bad}"#));
+        assert!(matches!(changed, Err(WireError::Codec(_))), "{bad}");
+    }
+}
+
+/// `holds`, one fault at a time.
+#[test]
+fn health_holds_are_strict() {
+    let full = health_json(WIRE_VERSION.0, None).replacen(
+        r#""readiness":"ready","reasons":[]"#,
+        r#""readiness":"not_ready","reasons":["draining","stalled","memory_pressure"]"#,
+        1,
+    );
+    let with = |holds: &str| {
+        let body = full.replacen(r#""holds":[]"#, &format!(r#""holds":{holds}"#), 1);
+        decode_health_response(body.as_bytes())
+    };
+    let entry = |reason: &str| {
+        format!(r#"{{"reason":"{reason}","condition_observed":"absent","remaining_ms":1}}"#)
+    };
+    let (stalled, pressured) = (
+        entry("stalled"),
+        entry("memory_pressure").replace("absent", "unknown"),
+    );
+
+    for holds in [
+        "[]".to_owned(),
+        format!("[{stalled}]"),
+        format!("[{pressured}]"),
+        format!("[{stalled},{pressured}]"),
+    ] {
+        assert!(with(&holds).is_ok(), "{holds}");
+    }
+    // Out of order, repeated, or a reason that cannot be held.
+    for holds in [
+        format!("[{pressured},{stalled}]"),
+        format!("[{stalled},{stalled}]"),
+        format!("[{}]", entry("draining")),
+        format!(
+            "[{}]",
+            stalled.replace(r#""remaining_ms":1"#, r#""remaining_ms":0"#)
+        ),
+    ] {
+        assert_eq!(with(&holds), Err(WireError::InvalidMetadata), "{holds}");
+    }
+    // A reason the answer does not list.
+    let unlisted = health_json(WIRE_VERSION.0, None).replacen(
+        r#""holds":[]"#,
+        &format!(r#""holds":[{stalled}]"#),
+        1,
+    );
+    assert_eq!(
+        decode_health_response(unlisted.as_bytes()),
+        Err(WireError::InvalidMetadata)
+    );
+    for holds in [
+        "null".to_owned(),
+        "[null]".to_owned(),
+        r#"[["stalled","absent",1]]"#.to_owned(),
+        stalled.replace(r#""absent""#, r#""present""#),
+        stalled.replace(r#""stalled""#, r#"{"stalled":null}"#),
+        stalled.replace(r#""stalled""#, r#""compacting""#),
+        stalled.replace(r#""absent""#, r#"{"absent":null}"#),
+        stalled.replace(r#","remaining_ms":1"#, ""),
+        stalled.replace(r#""remaining_ms":1"#, r#""remaining_ms":-1"#),
+        stalled.replace(r#""remaining_ms":1"#, r#""remaining_ms":1,"since":1"#),
+    ] {
+        let holds = if holds.starts_with('{') {
+            format!("[{holds}]")
+        } else {
+            holds
+        };
+        assert!(matches!(with(&holds), Err(WireError::Codec(_))), "{holds}");
+    }
+}
+
+/// `GET /ready`: every member is required, and it refuses what the health decoder refuses of the
+/// same members.
+#[test]
+fn readiness_documents_are_strict() {
+    let full = concat!(
+        r#"{"format_version":3,"readiness":"not_ready","reasons":["stalled"],"#,
+        r#""holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":1}],"#,
+        r#""generation":18446744073709551615}"#
+    );
+    let decode = |old: &str, new: &str| {
+        assert!(full.contains(old), "{old}");
+        decode_readiness_response(full.replacen(old, new, 1).as_bytes())
+    };
+    let document = decode_readiness_response(full.as_bytes()).unwrap();
+    assert_eq!(document.generation, u64::MAX);
+    assert_eq!(to_json(&document).unwrap(), full);
+
+    assert!(matches!(
+        decode(r#""format_version":3"#, r#""format_version":2"#),
+        Err(WireError::UnsupportedVersion)
+    ));
+    // An answer the reasons do not give, a hold of nothing listed, and a hold with no time left.
+    for (old, new) in [
+        (r#""not_ready""#, r#""ready""#),
+        (r#"["stalled"]"#, r#"["memory_pressure"]"#),
+        (r#"["stalled"]"#, r#"["stalled","stalled"]"#),
+        (r#""remaining_ms":1"#, r#""remaining_ms":0"#),
+    ] {
+        assert_eq!(decode(old, new), Err(WireError::InvalidMetadata), "{new}");
+    }
+    for (old, new) in [
+        (r#""readiness":"not_ready","#, ""),
+        (r#""reasons":["stalled"],"#, ""),
+        (r#""generation":18446744073709551615"#, r#""since":1"#),
+        (
+            r#""generation":18446744073709551615"#,
+            r#""generation":1,"state":"running""#,
+        ),
+        (
+            r#""generation":18446744073709551615"#,
+            r#""generation":18446744073709551616"#,
+        ),
+        (
+            r#""holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":1}],"#,
+            "",
+        ),
+        (r#"["stalled"]"#, r#"["compacting"]"#),
+        (r#""remaining_ms":1"#, r#""remaining_ms":1,"since":1"#),
+    ] {
+        assert!(
+            matches!(decode(old, new), Err(WireError::Codec(_))),
+            "{new}"
+        );
+    }
+}
+
+#[test]
+fn health_storage_members_are_strict() {
+    let full = health_json(WIRE_VERSION.0, None);
+    let decode = |old: &str, new: &str| {
+        assert!(full.contains(old), "{old}");
+        decode_health_response(full.replacen(old, new, 1).as_bytes())
+    };
+    let storage = r#""storage_health":{"state":"healthy"}"#;
+    let with = |body: &str| decode(storage, &format!(r#""storage_health":{body}"#));
+
+    for state in [
+        "healthy",
+        "stalled",
+        "unknown",
+        "write_unavailable",
+        "failed",
+    ] {
+        for body in [
+            format!(r#"{{"state":"{state}"}}"#),
+            format!(r#"{{"state":"{state}","observed_state":"{state}","observed_age_ms":0}}"#),
+            format!(
+                r#"{{"state":"{state}","observed_state":"{state}","observed_age_ms":1,"background_errors":0}}"#
+            ),
+        ] {
+            assert!(with(&body).is_ok(), "{body}");
+        }
+    }
+    // What a poll read comes together.
+    for body in [
+        r#"{"state":"healthy","observed_state":"healthy"}"#,
+        r#"{"state":"healthy","observed_age_ms":1}"#,
+        r#"{"state":"healthy","background_errors":1}"#,
+    ] {
+        assert_eq!(with(body), Err(WireError::InvalidMetadata), "{body}");
+    }
+    for body in [
+        "null",
+        "[]",
+        r#""healthy""#,
+        "{}",
+        r#"{"state":null}"#,
+        r#"{"state":"Healthy"}"#,
+        r#"{"state":"degraded"}"#,
+        r#"{"state":"healthy","extra":1}"#,
+        r#"{"state":"healthy","observed_state":null,"observed_age_ms":1}"#,
+        r#"{"state":"healthy","observed_state":"healthy","observed_age_ms":null}"#,
+        r#"{"state":"healthy","observed_state":"healthy","observed_age_ms":-1}"#,
+        r#"{"state":"healthy","observed_state":"healthy","observed_age_ms":"1"}"#,
+        r#"{"state":"healthy","observed_state":"healthy","observed_age_ms":1,"background_errors":null}"#,
+    ] {
+        assert!(matches!(with(body), Err(WireError::Codec(_))), "{body}");
+    }
+    assert_eq!(
+        with(r#"{"state":"healthy","state":"failed"}"#),
+        Err(WireError::DuplicateKey)
+    );
+
+    let pressure = r#""memory_pressure":"clear""#;
+    for good in ["clear", "pressured", "unknown"] {
+        let text = format!(r#""memory_pressure":"{good}""#);
+        assert!(decode(pressure, &text).is_ok(), "{good}");
+    }
+    for bad in ["null", "1", r#""Clear""#, r#""normal""#] {
+        let text = format!(r#""memory_pressure":{bad}"#);
+        assert!(
+            matches!(decode(pressure, &text), Err(WireError::Codec(_))),
+            "{bad}"
+        );
+    }
+}
+
 #[test]
 fn lax_paths_keep_the_strict_advertisement() {
-    let absent = from_json::<WireHealthResponse>(&health_json(2, None)).expect("lax decode");
+    let absent =
+        from_json::<WireHealthResponse>(&health_json(WIRE_VERSION.0, None)).expect("lax decode");
     assert_eq!(absent.capabilities, WireCapabilityAdvertisement::default());
 
-    for version in ["1", "3", r#""2""#] {
+    for version in ["1", "2", "4", r#""3""#] {
         let text = format!(r#"{{"format_version":{version},"entries":[]}}"#);
         assert!(
             from_json::<WireCapabilityAdvertisement>(&text).is_err(),
@@ -790,51 +1161,51 @@ const OTHER_DECODERS: [(&str, Probe, &str); 9] = [
     (
         "request",
         |b| decode_request(b).is_ok(),
-        r#"{"query_handle":"AAECAwQFBgcICQoLDA0ODw","requested_deadline":null,"statement":"RETURN $p","params":{},"mode":"read","framing":"json","format_version":2}"#,
+        r#"{"query_handle":"AAECAwQFBgcICQoLDA0ODw","requested_deadline":null,"statement":"RETURN $p","params":{},"mode":"read","framing":"json","format_version":3}"#,
     ),
     // terminal_shell.rs:2310.
     (
         "response",
         |b| decode_response(b).is_ok(),
-        r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"rows","columns":["expr"],"rows":[[1]],"stats":{"rows_returned":1}}}"#,
+        r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"rows","columns":["expr"],"rows":[[1]],"stats":{"rows_returned":1}}}"#,
     ),
     // spec :537.
     (
         "error",
         |b| decode_error_response(b).is_ok(),
-        r#"{"format_version":2,"code":"SYNTAX_ERROR","message":"The statement is not valid."}"#,
+        r#"{"format_version":3,"code":"SYNTAX_ERROR","message":"The statement is not valid."}"#,
     ),
     // embedded_backend.rs:1280-1281.
     (
         "terminal",
         |b| decode_terminal_envelope(b).is_ok(),
-        r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":1}}}"#,
+        r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":1}}}"#,
     ),
     (
         "cancel",
         |b| decode_cancel_request(b).is_ok(),
-        r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}"#,
+        r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}"#,
     ),
     // spec :425, :486, :517 (the rest of `tests/admin_documents.rs`'s goldens).
     (
         "index ddl request",
         |b| decode_index_ddl_request(b).is_ok(),
-        r#"{"label":"Person","property":"name","format_version":2}"#,
+        r#"{"label":"Person","property":"name","format_version":3}"#,
     ),
     (
         "index job",
         |b| decode_index_job(b).is_ok(),
-        r#"{"format_version":2,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}"#,
+        r#"{"format_version":3,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}"#,
     ),
     (
         "index list",
         |b| decode_index_list(b).is_ok(),
-        r#"{"format_version":2,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}"#,
+        r#"{"format_version":3,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}"#,
     ),
     (
         "schema",
         |b| decode_schema_response(b).is_ok(),
-        r#"{"format_version":2,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}"#,
+        r#"{"format_version":3,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}"#,
     ),
 ];
 

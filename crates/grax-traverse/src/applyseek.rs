@@ -195,7 +195,7 @@ mod tests {
     use crate::cursor::{self, live_cursors};
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
-    use crate::frame::Frame;
+    use crate::frame::{Frame, TrailEdge};
     use crate::pipe::Predicate;
     use crate::profile::{CollectProfile, ProfileSink};
     use crate::scan::AllNodesScan;
@@ -242,7 +242,7 @@ mod tests {
             };
             self.log.borrow_mut().push(Pulled(id));
             frame.set_slot(0, EvalCell::NodeRef(NodeId(id)));
-            frame.push_edge(EdgeId(id));
+            frame.push_edge(EdgeId(id), 0);
             frame.set_scope_base(self.k);
             self.k += 1;
             Ok(true)
@@ -469,7 +469,7 @@ mod tests {
         let table: [(u64, &[u64]); 3] = [(1, &[4, 5, 6]), (2, &[4, 5, 6]), (3, &[4, 5, 6])];
         let mut op = apply_over(&[1, 2, 3], &table, None, &log);
         // Row `r` (0-based) was driven by driving row `r / 3`, whose trail holds `r / 3 + 1` edges.
-        let row_bytes = |r: usize| 2 * size_of::<EvalCell>() + (r / 3 + 1) * size_of::<EdgeId>();
+        let row_bytes = |r: usize| 2 * size_of::<EvalCell>() + (r / 3 + 1) * size_of::<TrailEdge>();
         // Growths 0 -> 4 -> 8 -> 16, each charged at twice the added capacity of 64-byte entries.
         assert_eq!(size_of::<Entry>(), 64, "D-5 pins the entry size");
         let capacity = 2 * (4 + 4 + 8) * 64;

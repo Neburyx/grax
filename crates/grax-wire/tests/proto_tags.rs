@@ -6,7 +6,7 @@
 //!   checked against the spec's arm table, and the RPC types against tonic's bounds.
 //! - **Encode leg:** every message is encoded by prost with sentinel fields, exhaustively and one
 //!   field at a time, and the raw `(field number, wire type)` keys must be the descriptor's.
-//! - **`ErrorCode` order:** values 1..=39 follow `grax_core::ErrorCode`'s declaration order.
+//! - **`ErrorCode` order:** values 1..=42 follow `grax_core::ErrorCode`'s declaration order.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -20,11 +20,16 @@ const PROTO: &str = include_str!("../../grax-server/proto/grax.proto");
 const SPEC: &str = include_str!("../../../spec/wire-format.md");
 
 /// Criterion 1-ii's completeness counts: enum values per enum and arms per oneof.
-const ENUM_VALUES: [(&str, usize); 5] = [
-    ("ErrorCode", 40),
+const ENUM_VALUES: [(&str, usize); 10] = [
+    ("ConditionObserved", 3),
+    ("ErrorCode", 43),
     ("ExecutionMode", 4),
     ("IndexJobState", 7),
+    ("MemoryPressure", 4),
+    ("Readiness", 4),
+    ("ReadinessReason", 16),
     ("ServiceState", 6),
+    ("StorageHealthState", 6),
     ("TerminalReason", 6),
 ];
 const ONEOF_ARMS: [(&str, usize); 3] = [
@@ -306,21 +311,22 @@ impl Parser {
     }
 }
 
-/// A field as written: `(name, number, type name, repeated, oneof name)`.
-type RawField = (String, u32, String, bool, Option<String>);
+/// A field as written: `(name, number, type name, label, oneof name)`.
+type RawField = (String, u32, String, Option<String>, Option<String>);
 
-/// `[repeated] <type> <name> = <int>;`, with `first` already read.
+/// `[repeated | optional] <type> <name> = <int>;`, with `first` already read.
 fn raw_field(parser: &mut Parser, first: String, oneof: Option<&str>) -> RawField {
-    let (repeated, type_name) = if first == "repeated" && oneof.is_none() {
-        (true, parser.word())
+    let label = (first == "repeated" || first == "optional") && oneof.is_none();
+    let (marker, type_name) = if label {
+        (Some(first), parser.word())
     } else {
-        (false, first)
+        (None, first)
     };
     let name = parser.word();
     parser.expect('=');
     let number = u32::try_from(parser.int()).expect("field numbers are positive");
     parser.expect(';');
-    (name, number, type_name, repeated, oneof.map(str::to_owned))
+    (name, number, type_name, marker, oneof.map(str::to_owned))
 }
 
 fn parse_proto(text: &str) -> Descriptor {
@@ -399,7 +405,7 @@ fn parse_proto(text: &str) -> Descriptor {
     for (message, raw) in raw_messages {
         let mut fields: Vec<Field> = raw
             .into_iter()
-            .map(|(name, number, type_name, repeated, oneof)| {
+            .map(|(name, number, type_name, marker, oneof)| {
                 let ty = if SCALARS.contains(&type_name.as_str()) {
                     FieldType::Scalar(type_name)
                 } else if message_names.contains(&type_name) {
@@ -409,9 +415,10 @@ fn parse_proto(text: &str) -> Descriptor {
                 } else {
                     panic!("unresolved type `{type_name}` in message {message}");
                 };
-                let label = if repeated {
+                let label = if marker.as_deref() == Some("repeated") {
                     Label::Repeated
-                } else if oneof.is_none() && matches!(ty, FieldType::Message(_)) {
+                } else if marker.is_some() || oneof.is_none() && matches!(ty, FieldType::Message(_))
+                {
                     Label::Optional
                 } else {
                     Label::Singular
@@ -740,9 +747,9 @@ fn proto_tag_numbers_match_descriptor_contract() {
     let rust = rust_table();
 
     for (side, descriptor) in [("grax.proto", &proto), ("Rust", &rust)] {
-        assert_eq!(descriptor.messages.len(), 41, "{side}: messages");
+        assert_eq!(descriptor.messages.len(), 43, "{side}: messages");
         let fields: usize = descriptor.messages.values().map(Vec::len).sum();
-        assert_eq!(fields, 114, "{side}: fields");
+        assert_eq!(fields, 130, "{side}: fields");
         let enums: Vec<(&str, usize)> = descriptor
             .enums
             .iter()
@@ -844,7 +851,8 @@ fn parser_accepts_the_closed_grammar_and_rejects_the_rest() {
     for outside in [
         "message M { uint32 a = 1 [packed = false]; }",
         "message M { map<string, string> a = 1; }",
-        "message M { optional uint32 a = 1; }",
+        "message M { required uint32 a = 1; }",
+        "message M { oneof o { optional uint32 a = 1; } }",
         "message M { message N {} }",
         "message M { Unknown a = 1; }",
         "import \"other.proto\";",
@@ -1313,6 +1321,34 @@ fn exhaustive_instances() -> Vec<(&'static str, Vec<u8>)> {
                 scheduler_id: 7,
                 config_fingerprint: 7,
                 capabilities: Some(d()),
+                storage_engine: s(),
+                schema_version: 7,
+                build_version: s(),
+                storage_health: Some(d()),
+                memory_pressure: 1,
+                readiness: 1,
+                reasons: vec![1],
+                generation: 7,
+                holds: vec![d()],
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "ReadinessHold",
+            ReadinessHold {
+                reason: 1,
+                condition_observed: 1,
+                remaining_ms: 7,
+            }
+            .encode_to_vec(),
+        ),
+        enc(
+            "StorageHealth",
+            StorageHealth {
+                state: 1,
+                observed_state: Some(1),
+                observed_age_ms: Some(7),
+                background_errors: Some(7),
             }
             .encode_to_vec(),
         ),
@@ -1502,6 +1538,22 @@ fn per_field_instances() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         field!(HealthResponse, scheduler_id, 7),
         field!(HealthResponse, config_fingerprint, 7),
         field!(HealthResponse, capabilities, Some(d())),
+        field!(HealthResponse, storage_engine, s()),
+        field!(HealthResponse, schema_version, 7),
+        field!(HealthResponse, build_version, s()),
+        field!(HealthResponse, storage_health, Some(d())),
+        field!(HealthResponse, memory_pressure, 1),
+        field!(HealthResponse, readiness, 1),
+        field!(HealthResponse, reasons, vec![1]),
+        field!(HealthResponse, generation, 7),
+        field!(HealthResponse, holds, vec![d()]),
+        field!(ReadinessHold, reason, 1),
+        field!(ReadinessHold, condition_observed, 1),
+        field!(ReadinessHold, remaining_ms, 7),
+        field!(StorageHealth, state, 1),
+        field!(StorageHealth, observed_state, Some(1)),
+        field!(StorageHealth, observed_age_ms, Some(7)),
+        field!(StorageHealth, background_errors, Some(7)),
         field!(ErrorDetail, format_version, 7),
         field!(ErrorDetail, code, 1),
         field!(ErrorDetail, message, s()),
@@ -1523,8 +1575,8 @@ fn encode_leg_exhaustive_mode_matches_the_descriptor() {
     let instances = exhaustive_instances();
     assert_eq!(
         instances.len(),
-        59,
-        "38 messages plus 21 oneof-arm instances"
+        61,
+        "40 messages plus 21 oneof-arm instances"
     );
     let covered: BTreeSet<&str> = instances.iter().map(|(name, _)| *name).collect();
     let parsed: BTreeSet<&str> = proto.messages.keys().map(String::as_str).collect();
@@ -1561,8 +1613,8 @@ fn encode_leg_per_field_mode_sets_exactly_one_key() {
         .iter()
         .flat_map(|(m, fields)| fields.iter().map(move |f| (m.as_str(), f.name.as_str())))
         .collect();
-    assert_eq!(parsed.len(), 114);
-    assert_eq!(instances.len(), 114, "one row per field");
+    assert_eq!(parsed.len(), 130);
+    assert_eq!(instances.len(), 130, "one row per field");
     assert_eq!(
         covered, parsed,
         "the setters cover exactly the parsed fields"
@@ -1643,7 +1695,7 @@ fn encode_leg_comparator_rejects_wrong_keys() {
 // `ErrorCode` order
 // ---------------------------------------------------------------------------------------------
 
-const CORE_CODES: [grax_core::ErrorCode; 39] = {
+const CORE_CODES: [grax_core::ErrorCode; 42] = {
     use grax_core::ErrorCode::*;
     [
         SyntaxError,
@@ -1685,6 +1737,9 @@ const CORE_CODES: [grax_core::ErrorCode; 39] = {
         InternalError,
         ResponseBufferOverflow,
         SchedulerStopped,
+        StorageUnavailable,
+        NotPermitted,
+        OutcomeUnknown,
     ]
 };
 
@@ -1710,7 +1765,7 @@ fn core_error_code_order() -> Vec<String> {
 #[test]
 fn error_code_order_is_grax_core_declaration_order() {
     let order = core_error_code_order();
-    assert_eq!(order.len(), 39);
+    assert_eq!(order.len(), 42);
     let runtime: Vec<String> = CORE_CODES.iter().map(|code| format!("{code:?}")).collect();
     assert_eq!(runtime, order, "the runtime list is the declaration order");
 
@@ -1719,7 +1774,7 @@ fn error_code_order_is_grax_core_declaration_order() {
         .iter()
         .map(|(name, number)| (name.as_str(), *number))
         .collect();
-    assert_eq!(parsed.len(), 40);
+    assert_eq!(parsed.len(), 43);
     assert_eq!(parsed.get("Unspecified"), Some(&0));
     for (position, (name, core)) in order.iter().zip(CORE_CODES).enumerate() {
         let number = i32::try_from(position + 1).expect("small");

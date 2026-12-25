@@ -57,6 +57,7 @@ fn storage_variant(e: &StorageError) -> &'static str {
         StorageError::WriteStopped => "WriteStopped",
         StorageError::CommitSequenceExhausted => "CommitSequenceExhausted",
         StorageError::WriteRefused { .. } => "WriteRefused",
+        StorageError::CommitUnknown { .. } => "CommitUnknown",
     }
 }
 
@@ -118,6 +119,9 @@ fn every_storage_error() -> Vec<StorageError> {
         StorageError::WriteRefused {
             cause: Box::new(StorageError::NoSpace),
         },
+        StorageError::CommitUnknown {
+            cause: Box::new(StorageError::NoSpace),
+        },
     ]
 }
 
@@ -169,6 +173,8 @@ fn traverse_variant(e: &TraverseError) -> &'static str {
         TraverseError::NotAnEntity(_) => "NotAnEntity",
         TraverseError::NotAPropertyValue(_) => "NotAPropertyValue",
         TraverseError::Arithmetic(_) => "Arithmetic",
+        TraverseError::DivisionByZero => "DivisionByZero",
+        TraverseError::OperandType(_) => "OperandType",
     }
 }
 
@@ -245,6 +251,16 @@ fn every_traverse_error() -> Vec<(TraverseError, ErrorCode, String)> {
             ErrorCode::ArithmeticOverflow,
             "arithmetic overflow in sum".to_owned(),
         ),
+        (
+            TraverseError::DivisionByZero,
+            ErrorCode::ArithmeticOverflow,
+            "division by zero".to_owned(),
+        ),
+        (
+            TraverseError::OperandType("NOT"),
+            ErrorCode::TypeError,
+            "a value of the wrong type for NOT".to_owned(),
+        ),
     ]
 }
 
@@ -252,7 +268,7 @@ fn every_traverse_error() -> Vec<(TraverseError, ErrorCode, String)> {
 fn codes_follow_the_variant_table() {
     let table = every_traverse_error();
     let names: BTreeSet<_> = table.iter().map(|(e, _, _)| traverse_variant(e)).collect();
-    assert_eq!(names.len(), 14, "every variant is in the table once");
+    assert_eq!(names.len(), 16, "every variant is in the table once");
     for (error, code, _) in &table {
         assert_eq!(error.code(), *code, "{error:?}");
     }
@@ -482,7 +498,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
     let names: BTreeSet<_> = all.iter().map(storage_variant).collect();
     assert_eq!(
         names.len(),
-        31,
+        32,
         "every StorageError variant is constructed once"
     );
 
@@ -502,7 +518,7 @@ fn map_write_error_wraps_every_other_variant_in_storage() {
         }
         wrapped += 1;
     }
-    assert_eq!(wrapped, 30);
+    assert_eq!(wrapped, 31);
 }
 
 #[test]

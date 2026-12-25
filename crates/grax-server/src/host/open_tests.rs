@@ -18,7 +18,8 @@ use grax_storage::{
 };
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-use super::{configure, open, run_host, ExitClass, HostInput, HostRun, HostStop, Probes};
+use super::{configure, open, run_host, ExitClass, HostInput, HostRun, Probes};
+use crate::panic_hook::reported_panics;
 use crate::{CloseDetail, ReleaseStatus, RetainedDatabase};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
@@ -30,7 +31,7 @@ const BOUND: Duration = Duration::from_secs(30);
 
 /// Which run of a test's loops this child is. Dropped at the end of the body, it checks that the
 /// loops made as many cases as the parent ran.
-struct Cases {
+pub(super) struct Cases {
     selected: usize,
     seen: usize,
     count: usize,
@@ -38,7 +39,7 @@ struct Cases {
 
 impl Cases {
     /// Whether the run that comes next is this child's.
-    fn take(&mut self) -> bool {
+    pub(super) fn take(&mut self) -> bool {
         let mine = self.seen == self.selected;
         self.seen += 1;
         mine
@@ -95,23 +96,6 @@ impl Write for Captured {
     }
 }
 
-/// An error stream that asks the run to stop at the line of the last listener, compact or JSON.
-pub(super) struct StopAtListening<W>(pub(super) W, pub(super) HostStop);
-
-impl<W: Write> Write for StopAtListening<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let line = String::from_utf8_lossy(bytes);
-        if line.contains("listening") && line.contains("grpc") {
-            self.1.request();
-        }
-        self.0.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
 /// What the log's line for a change of readiness holds.
 pub(super) const READINESS_CHANGED: &str = "readiness changed";
 
@@ -149,15 +133,15 @@ pub(super) fn input(directory: &Path, arguments: &[&str], error: &Captured) -> H
         "--set",
         "server.listen=127.0.0.1:0",
     ];
-    let stop = HostStop::new();
-    HostInput::new(
+    let mut input = HostInput::new(
         arguments.iter().chain(&listen).map(Into::into).collect(),
         Vec::new(),
         Some(directory.to_path_buf()),
         Box::new(io::sink()),
-        Box::new(StopAtListening(error.clone(), stop.clone())),
-    )
-    .with_stop(stop)
+        Box::new(error.clone()),
+    );
+    input.probes.stop_when_served = true;
+    input
 }
 
 /// Run `body` in a bounded child of this test binary, as a contained panic goes through the process
@@ -180,6 +164,16 @@ pub(super) fn in_module_child(module: &str, test: &str, body: fn()) -> Option<St
 /// Run `body` in `count` such children, each taking one of the cases, so that no process opens a
 /// database twice. The parent gets what they all wrote.
 fn in_children(test: &str, count: usize, body: fn(&mut Cases)) -> Option<String> {
+    in_module_children("open_tests", test, count, body)
+}
+
+/// [`in_children`] for a test of another module of the host.
+pub(super) fn in_module_children(
+    module: &str,
+    test: &str,
+    count: usize,
+    body: fn(&mut Cases),
+) -> Option<String> {
     if let Some(selected) = std::env::var_os(CASE) {
         let selected = selected.to_str().unwrap().parse().unwrap();
         assert!(selected < count, "no case {selected}");
@@ -191,7 +185,7 @@ fn in_children(test: &str, count: usize, body: fn(&mut Cases)) -> Option<String>
         return None;
     }
     let bound = Instant::now() + TEST_BOUND;
-    let test = format!("open_tests::{test}");
+    let test = format!("{module}::{test}");
     Some((0..count).map(|case| child(&test, case, bound)).collect())
 }
 
@@ -292,7 +286,7 @@ fn unconfirmed_settlement() {
         [
             "event=database_close status=released settlement=recovered",
             "event=failed exit=shutdown_step_failed detail=scheduler_settlement_panicked \
-             settlement=recovered",
+             settlement=recovered health=unknown",
         ]
     );
     assert!(!path_is_claimed_for_test(&fixture.database()).unwrap());
@@ -323,7 +317,7 @@ fn panic_around_the_close() {
         lines[lines.len() - 2..],
         [
             "event=database_close status=not_completed close=Panicked",
-            "event=failed exit=shutdown_step_failed detail=database_close close=Panicked",
+            "event=failed exit=shutdown_step_failed detail=database_close close=Panicked health=unknown",
         ]
     );
 }
@@ -460,7 +454,7 @@ fn refused_log_reservation() {
         error.lines(),
         [
             "event=starting",
-            "event=failed exit=service_refused detail=logging error=ResourceLimit",
+            "event=failed exit=service_refused detail=logging error=ResourceLimit health=unknown",
             "event=database_close status=released",
         ]
     );
@@ -680,7 +674,7 @@ fn a_failure_that_cannot_be_reported_keeps_its_class_and_closes_the_database() {
 }
 
 /// A fixture for one of the two routes: the database is made beforehand for a reopen.
-fn prepared(label: &str, existing: bool) -> Fixture {
+pub(super) fn prepared(label: &str, existing: bool) -> Fixture {
     let fixture = Fixture::new(label);
     if existing {
         drop(Storage::create(fixture.database()).unwrap());
@@ -695,7 +689,7 @@ fn assert_ends(error: &Captured, closed: &str, failed: &str) {
         lines[lines.len() - 2..],
         [
             format!("event=database_close {closed}"),
-            format!("event=failed exit=shutdown_step_failed {failed}"),
+            format!("event=failed exit=shutdown_step_failed {failed} health=unknown"),
         ],
         "{lines:?}"
     );
@@ -932,6 +926,11 @@ fn worker_panic(existing: bool, sync_fails: bool) {
     let came = reached.clone();
     input.probes.after_construction = Some(Box::new(move |_: &Database| {
         came.store(panicking.recv_timeout(BOUND).is_ok(), Ordering::SeqCst);
+        // The hook counts the panic a moment after the worker says it is about to.
+        let until = Instant::now() + BOUND;
+        while reported_panics() == 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
     }));
     if sync_fails {
         plan.arm_close_sync_failure();
@@ -941,17 +940,26 @@ fn worker_panic(existing: bool, sync_fails: bool) {
         reached.load(Ordering::SeqCst),
         "{context}: the worker never came to commit"
     );
-    assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{context}");
+    assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{context}");
     let closed = if sync_fails {
         "status=not_completed close=StorageFailed scheduler_worker=panicked"
     } else {
         "status=released scheduler_worker=panicked"
     };
-    assert_ends(
-        &error,
-        closed,
-        "detail=scheduler_worker_panicked scheduler=panicked",
+    let lines = error.lines();
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            format!("event=database_close {closed}"),
+            "event=failed exit=task_panicked detail=scheduler_worker_panicked scheduler=panicked health=unknown"
+                .to_owned(),
+        ],
+        "{lines:?}"
     );
+    let failed = lines
+        .iter()
+        .filter(|line| line.starts_with("event=failed "));
+    assert_eq!(failed.count(), 1, "{lines:?}");
     assert!(!error.lines().concat().contains(WORKER_PANIC), "{context}");
     if sync_fails {
         assert_eq!(run.close_status(), Some(ReleaseStatus::NotCompleted));
@@ -975,6 +983,64 @@ fn worker_panics(cases: &mut Cases) {
             }
         }
     }
+}
+
+/// The worker is held in its commit until the host is settling it, so that it panics after the run
+/// was decided to end.
+fn late_worker_panic() {
+    let fixture = prepared("worker-panic-late", false);
+    let error = Captured::default();
+    let mut input = input(&fixture.root, &[], &error);
+    input.probes.no_service = true;
+    let plan = FaultPlan::new();
+    input.probes.fault_plan = Some(plan.clone());
+    let (notify, _panicking) = mpsc::channel();
+    let armed = plan.clone();
+    input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
+        let registration = storage.create_index_named("P", "v").unwrap();
+        let props = PropMap::from([(registration.record.prop, Value::Int(1))]);
+        storage
+            .create_node(vec![registration.record.label], props)
+            .unwrap();
+        armed.configure_panic_on_commit_for_named_thread(
+            "grax-index-scheduler",
+            WORKER_PANIC,
+            notify,
+        );
+        armed.arm_commit_panic();
+        armed.arm_blocked_commit();
+    }));
+    let held = plan.clone();
+    input.probes.after_construction = Some(Box::new(move |_: &Database| {
+        let until = Instant::now() + BOUND;
+        while held.blocked_commit_arrivals() == 0 {
+            assert!(Instant::now() < until, "the worker never came to commit");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    let released = plan.clone();
+    input.probes.settlement = Some(Box::new(move || released.release_blocked_commit()));
+    let run = run_host(input);
+    let lines = error.lines();
+    assert_eq!(reported_panics(), 1, "{lines:?}");
+    assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{lines:?}");
+    assert_ends(
+        &error,
+        "status=released scheduler_worker=panicked",
+        "detail=scheduler_worker_panicked scheduler=panicked",
+    );
+    let failed = lines
+        .iter()
+        .filter(|line| line.starts_with("event=failed "));
+    assert_eq!(failed.count(), 1, "{lines:?}");
+}
+
+#[test]
+fn a_scheduler_worker_that_panics_after_the_stop_fails_a_shutdown_step() {
+    in_child(
+        "a_scheduler_worker_that_panics_after_the_stop_fails_a_shutdown_step",
+        late_worker_panic,
+    );
 }
 
 #[test]

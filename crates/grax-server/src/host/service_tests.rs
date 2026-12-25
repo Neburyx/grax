@@ -5,17 +5,20 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use grax::Database;
-use grax_storage::{CloseLimits, Database as Storage};
+use grax::{Database, StorageHealthState};
+use grax_storage::{CloseLimits, Database as Storage, FaultSite, FaultStatusKind};
 
-use super::open_tests::{in_module_child, input, Captured, Fixture, StopAtListening};
-use super::{run_host, ExitClass, HostInput, HostRun, HostStop};
+use super::open_tests::{in_module_child, input, prepared, Captured, Fixture};
+use super::{run_host, ExitClass, HostInput, HostRun};
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
-use crate::lifecycle::{DurableOp, FaultPoint};
+use crate::lifecycle::{DurableOp, FaultPoint, WorkClass};
+use crate::readiness::plant_poll_hook;
 use crate::{ExecutionService, ListenerOutcome, ShutdownStatus, ShutdownStep, StepOutcome};
+
+type Held = Arc<Mutex<Option<Storage>>>;
 
 const SECRET: &str = "SECRET_SERVING_PAYLOAD";
 /// What no line and nothing a child prints may hold.
@@ -35,15 +38,15 @@ fn input_with(
     let listen = "server.listen=127.0.0.1:0";
     let grpc = "server.grpc_listen=127.0.0.1:0";
     let arguments = ["logging.filter=warn", set, listen, grpc].map(|set| ["--set", set]);
-    let stop = HostStop::new();
-    HostInput::new(
+    let mut input = HostInput::new(
         arguments.concat().into_iter().map(Into::into).collect(),
         Vec::new(),
         Some(fixture.root.clone()),
         Box::new(output),
-        Box::new(StopAtListening(error, stop.clone())),
-    )
-    .with_stop(stop)
+        Box::new(error),
+    );
+    input.probes.stop_when_served = true;
+    input
 }
 
 /// One run over a new database, made by `arm` into the case wanted.
@@ -92,6 +95,14 @@ async fn commit(service: &ExecutionService, writes: u64) {
             .await
             .expect("the write is acknowledged");
     }
+    // A write is answered before its record is published and its registration dropped, and a stop
+    // that falls between counts it as one it waited for.
+    let lifecycle = service.shutdown_coordinator().lifecycle();
+    let until = Instant::now() + Duration::from_secs(30);
+    while lifecycle.registered_work_count(WorkClass::Writer) != 0 {
+        assert!(Instant::now() < until, "a writer stayed registered");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 macro_rules! in_a_child {
@@ -127,7 +138,16 @@ fn clean_run() {
     assert_eq!(logs.service, LogOutcome::Completed);
     assert!(released(run.close_status()));
     assert!(run.late_close().is_none());
-    ends_with(&lines, &["event=database_close status=released"]);
+    ends_with(
+        &lines,
+        &[
+            "event=log_close log=service outcome=Completed",
+            "event=log_close log=host outcome=Completed",
+            "event=writes recorded=0 unpublished=0",
+            "event=database_close status=released",
+            "event=exit exit=clean result=clean release=released",
+        ],
+    );
     assert_holds(&fixture, 2);
 }
 
@@ -215,18 +235,111 @@ fn refused_release() {
         &lines,
         &[
             "event=database_close status=refused close=FacadeHeld",
-            "event=failed exit=shutdown_step_failed detail=database_close close=FacadeHeld",
+            "event=failed exit=shutdown_step_failed detail=database_close close=FacadeHeld health=healthy",
+            "event=exit exit=shutdown_step_failed result=failed_steps release=refused",
         ],
     );
     let Some(RetainedDatabase::Facade(retained)) = run.take_retained_database() else {
         panic!("the facade was not given back");
     };
     drop(clone.lock().unwrap().take());
+    // What the run kept still holds the path.
+    assert!(Storage::open(fixture.database()).is_err());
     retained
         .close_with(CloseLimits::default())
         .map(drop)
         .unwrap();
     assert_holds(&fixture, 0);
+}
+
+/// A run whose release is refused, for a clone of its database that outlives it. `arm` is given a
+/// clone of the storage to use while the service is up.
+fn refused_shutdown(fixture: &Fixture, arm: impl FnOnce(&mut HostInput, Held)) -> Vec<String> {
+    let held: Held = Arc::default();
+    let taken = held.clone();
+    let clone = Arc::new(Mutex::new(None::<Database>));
+    let kept = clone.clone();
+    let (run, lines) = run(fixture, |input| {
+        input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
+            *taken.lock().unwrap() = Some(storage.clone());
+        }));
+        input.probes.after_construction = Some(Box::new(move |database: &Database| {
+            *kept.lock().unwrap() = Some(database.clone());
+        }));
+        arm(input, held);
+    });
+    assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{lines:?}");
+    lines
+}
+
+/// The health that ends the one failure line of a failed shutdown.
+fn assert_failed_health(lines: &[String], health: &str) {
+    let failed = lines.iter().find(|line| line.starts_with("event=failed "));
+    let failed = failed.expect("a failure line");
+    assert!(
+        failed.starts_with("event=failed exit=shutdown_step_failed "),
+        "{failed}"
+    );
+    assert!(failed.ends_with(&format!(" health={health}")), "{failed}");
+}
+
+/// Wait in the host's future until the service says its store is in `state`.
+async fn until_health(service: &ExecutionService, state: StorageHealthState) {
+    let bound = Instant::now() + Duration::from_secs(20);
+    while service.readiness().evaluation.assessment.health != state {
+        assert!(Instant::now() < bound, "never {state:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+in_a_child!(
+    a_failed_shutdown_says_a_failure_seen_while_serving,
+    failure_while_serving
+);
+
+fn failure_while_serving() {
+    let fixture = Fixture::new("late-health");
+    let lines = refused_shutdown(&fixture, |input, held| {
+        serving(input, |service| async move {
+            let storage = held.lock().unwrap().clone().expect("a clone");
+            let _ =
+                storage.report_status_for_test(FaultStatusKind::Io, "injected", FaultSite::Flush);
+            until_health(&service, StorageHealthState::WriteUnavailable).await;
+        });
+    });
+    assert_failed_health(&lines, "write_unavailable");
+}
+
+in_a_child!(
+    a_failed_shutdown_says_the_last_health_however_old,
+    old_health
+);
+
+fn old_health() {
+    let fixture = Fixture::new("old-health");
+    let (release, hung) = mpsc::channel::<()>();
+    let mut polls = 0;
+    // The first poll passes; the next stays in until it is released.
+    plant_poll_hook(
+        move || {
+            polls += 1;
+            if polls > 1 {
+                let _ = hung.recv();
+            }
+        },
+        Duration::from_secs(10),
+    );
+    let lines = refused_shutdown(&fixture, |input, _| {
+        serving(input, |service| async move {
+            // Too old to count as current.
+            until_health(&service, StorageHealthState::Unknown).await;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(release);
+            });
+        });
+    });
+    assert_failed_health(&lines, "healthy");
 }
 
 in_a_child!(
@@ -283,6 +396,10 @@ fn panic_while_serving() {
     assert!(at("event=waiting detail=shutdown") < at("event=database_close"));
     let said = lines.iter().filter(|line| line.starts_with("event=failed"));
     assert_eq!(said.count(), 1, "{lines:?}");
+    ends_with(
+        &lines,
+        &["event=exit exit=task_panicked result=failed_steps release=released"],
+    );
     assert_holds(&fixture, 1);
 }
 
@@ -314,9 +431,10 @@ fn unfinished_work() {
     ends_with(
         &lines,
         &[
-            "event=listener protocol=grpc outcome=Stopped",
+            "event=writes recorded=0 unpublished=0",
             "event=database_close status=released",
-            "event=failed exit=shutdown_step_failed detail=unfinished_work late_close=ran",
+            "event=failed exit=shutdown_step_failed detail=unfinished_work late_close=ran health=healthy",
+            "event=exit exit=shutdown_step_failed result=failed_steps release=released",
         ],
     );
     assert_holds(&fixture, 1);
@@ -397,11 +515,16 @@ fn twice_panicked() {
     assert_eq!(report.log_outcomes(), None);
     assert!(run.late_close().is_none());
     assert_eq!(run.close_status(), Some(ReleaseStatus::NotCompleted));
+    for log in ["service", "host"] {
+        let unknown = format!("event=log_close log={log} outcome=unknown");
+        assert!(lines.contains(&unknown), "{lines:?}");
+    }
     ends_with(
         &lines,
         &[
             "event=database_close status=not_completed close=not_run",
-            "event=failed exit=shutdown_step_failed detail=database_close close=not_run",
+            "event=failed exit=shutdown_step_failed detail=database_close close=not_run health=healthy",
+            "event=exit exit=shutdown_step_failed result=failed_steps release=not_completed",
         ],
     );
     // The log is not closed, and neither line was sent its way.
@@ -409,7 +532,9 @@ fn twice_panicked() {
     assert!(
         !logged
             .iter()
-            .any(|line| line.contains("database_close") || line.contains("event=failed")),
+            .any(|line| ["database_close", "event=failed", "event=exit"]
+                .iter()
+                .any(|event| line.contains(event))),
         "{logged:?}"
     );
     // The run still holds the service, and with it the database.
@@ -470,4 +595,49 @@ in_a_child!(an_unclosed_log_does_not_hold_the_last_lines, stuck_unclosed);
 
 fn stuck_unclosed() {
     with_a_stuck_log(ShutdownStep::JoinWriter, ShutdownStep::JoinWriter);
+}
+
+in_a_child!(
+    the_recovery_figures_are_those_of_the_startup_report,
+    recovery_figures
+);
+
+/// The value of `key` in the startup report.
+fn reported(lines: &[String], key: &str) -> u64 {
+    let report = lines
+        .iter()
+        .find(|line| line.starts_with("event=startup_report "))
+        .unwrap_or_else(|| panic!("{lines:?}"));
+    let found = report
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix(key)?.strip_prefix('='));
+    found.unwrap().parse().unwrap()
+}
+
+fn recovery_figures() {
+    let fixture = prepared("host-recovery", true);
+    let shown = Arc::new(Mutex::new(String::new()));
+    let kept = Arc::clone(&shown);
+    let (run, lines) = run(&fixture, |input| {
+        serving(input, move |service| async move {
+            *kept.lock().unwrap() = service.sampler().render(Instant::now());
+        });
+    });
+    assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
+    let shown = shown.lock().unwrap().clone();
+    let millis = reported(&lines, "open_elapsed_ms");
+    let time = format!(
+        "\nstore_recovery_open_seconds {}.{:03}\n",
+        millis / 1000,
+        millis % 1000
+    );
+    assert!(shown.contains(&time), "{time}{shown}");
+    // The host's own log, taken up with it.
+    assert!(
+        shown.contains("\nstore_log_records_dropped_total 0\n"),
+        "{shown}"
+    );
+    let bytes = reported(&lines, "log_bytes_before_open");
+    let volume = format!("\nstore_recovery_log_bytes_before_open {bytes}\n");
+    assert!(shown.contains(&volume), "{volume}{shown}");
 }

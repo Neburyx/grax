@@ -93,7 +93,7 @@ fn leg_of(identity: &str) -> RuntimeLeg {
 /// Tests that copy a directory database and are not run yet. None remains.
 const COPY_CONTRACT: [&str; 0] = [];
 
-/// Tests whose RocksDB behaviour is a known defect against the recorded reference. None remains.
+/// Tests that show a known defect and fail until it is corrected.
 const OPEN_DIFFERENCES: [&str; 0] = [];
 
 /// `nextest list` arguments for the ignored tests of a leg: the leg's own listing selection with only

@@ -97,7 +97,8 @@ each step of the shutdown; how each listener ended; `event=late_close` where the
 late; how each log closed (`outcome=unknown` where that is not known); an `event=write` line for
 each write the shutdown waited for, with its status, code, whether its caller was answered and its
 `request_id`; how many there were (`event=writes`; the list is not claimed to be complete); what
-became of the database; `event=failed` where the shutdown is what failed the run, a failure of the
+became of the database; `event=failed` where the shutdown or a panic is what failed
+the run, or the signal thread panicked, a failure of the
 start or of serving having been said before it; and last `event=exit`, with the exit class, `result`
 for the shutdown itself and `release` for the database. A run that started no service gets no
 `event=exit`. These lines can be lost when a log did not close in time or how it closed is not
@@ -126,32 +127,37 @@ failure of the start after the first are written whatever `logging.filter` says,
 `logging.format`, and also to standard error when the log goes to standard output. A log that cannot
 be installed exits with `4`; a process takes one. The log reserves about 64 MiB from the database's
 memory budget, so a very small memory setting now exits with `4`. A run that would otherwise succeed
-exits with `7` if its log did not close cleanly and in time. Diagnostics name keys, error kinds,
-what was detected of a refused database and, for a panic, the code location, never your
-configuration values or paths, stored data or panic messages. The two values from outside that they
-do show are the addresses the server listens on and the request id of a write awaited at shutdown.
-The server assigns it to each request it serves and returns it as `x-request-id`; a value the client
-sends is replaced. A library caller that passes its own id should put nothing secret in it. The id
-is the last field of its line, quoted as a JSON string of printable ASCII, and cut at 128
-characters, which `request_id_cut=true` says. The id only joins a write line to the log entries of
-the same request. It is a counter that starts again in each process, so it identifies a request only
-within one run; write lines carry no run id, so runs are told apart by their place in the output. A
-listener that stops serving by itself is not restarted: the server says `event=failed ...
-detail=listener`, shuts down and exits with `6` if the listener panicked and `7` otherwise. The same
-entry point is available as `grax_server::run_host`, which serves until the `HostStop` given with
-`with_stop` is raised, or until a listener that ends by itself or a panic of the signal thread shuts
-it down as above. It builds a runtime of its own, so do not call it from inside one, and ends that
-runtime once the service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work still
-running on its threads. Its first call installs the process panic hook the server uses, which keeps
-the message of a panic it contains off standard error. Once the hook is installed, by this entry or
-by starting a service, a panic on a thread whose name starts with `grax-` (reserved for Grax), or on
-the calling thread during `run_host`, writes only the thread and the code location to standard error
-and does not reach a panic hook your program installed earlier. Other threads are unaffected, and a
-runtime you build is yours. A process that replaces the hook afterwards loses the protection. A
-close that gave up on a stuck disk operation returns with the database still held: dropping what
-`run_host` returned, or an ordinary process exit, can then wait without limit, which the binary
-avoids as described above. While a call into the storage engine has not returned at all, neither the
-exit number nor a limit on how long the exit takes is guaranteed.
+exits with `7` if its log did not close cleanly and in time. A run that would otherwise exit with
+`0` or `7` exits with `6` if one of the server's own threads or tasks panicked between the start of
+the run and the decision to stop, or if the signal thread or the log's writer panicked at any time.
+A panic inside a read's or a write's execution, which the server catches there and answers with an
+error, does not count. A panic anywhere else on one of its threads counts, even if the request was
+answered, and a panic in a step of the shutdown gives `7`. Diagnostics name keys, error kinds, what
+was detected of a refused database and, for a panic, the code location, never your configuration
+values or paths, stored data or panic messages. The two values from outside that they do show are
+the addresses the server listens on and the request id of a write awaited at shutdown. The server
+assigns it to each request it serves and returns it as `x-request-id`; a value the client sends is
+replaced. A library caller that passes its own id should put nothing secret in it. The id is the
+last field of its line, quoted as a JSON string of printable ASCII, and cut at 128 characters, which
+`request_id_cut=true` says. The id only joins a write line to the log entries of the same request.
+It is a counter that starts again in each process, so it identifies a request only within one run;
+write lines carry no run id, so runs are told apart by their place in the output. A listener that
+stops serving by itself is not restarted: the server says `event=failed ... detail=listener`, shuts
+down and exits with `6` if the listener panicked and `7` otherwise. The same entry point is
+available as `grax_server::run_host`, which serves until the `HostStop` given with `with_stop` is
+raised, or until a listener that ends by itself or a panic of the signal thread shuts it down as
+above. It builds a runtime of its own, so do not call it from inside one, and ends that runtime once
+the service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work still running on
+its threads. Its first call installs the process panic hook the server uses, which keeps the message
+of a panic it contains off standard error. Once the hook is installed, by this entry or by starting
+a service, a panic on a thread whose name starts with `grax-` (reserved for Grax), or on the calling
+thread during `run_host`, writes only the thread and the code location to standard error and does
+not reach a panic hook your program installed earlier. Other threads are unaffected, and a runtime
+you build is yours. A process that replaces the hook afterwards loses the protection. A close that
+gave up on a stuck disk operation returns with the database still held: dropping what `run_host`
+returned, or an ordinary process exit, can then wait without limit, which the binary avoids as
+described above. While a call into the storage engine has not returned at all, neither the exit
+number nor a limit on how long the exit takes is guaranteed.
 
 ## Constructing a service
 

@@ -108,7 +108,7 @@ fn panicking_tasks() {
         let joined: Result<(), _> = blocking.await;
         assert!(joined.is_err());
     });
-    assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
+    assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{lines:?}");
 }
 
 #[test]

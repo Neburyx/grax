@@ -29,6 +29,8 @@ pub mod quiesce;
 mod read_phase;
 mod reads;
 pub mod record;
+#[cfg(test)]
+mod scenario;
 mod second;
 pub mod settings;
 

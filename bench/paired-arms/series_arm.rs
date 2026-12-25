@@ -3,26 +3,36 @@
 
 use std::time::Duration;
 
-use grax_storage::{Database, StorageError};
+use grax_storage::{Database, MaintenanceOutcome, StorageError};
 
-use super::{process, sample_while, with_engine, Read, Series};
+use super::{process, sample_while, with_engine, Read, Series, Taken};
 use crate::{arm, paired::Outcome};
 
-pub fn maintain(
-    database: &mut Database,
-    series: &mut Series,
-    interval: Duration,
-    read: &Read,
-) -> Outcome<()> {
-    let database: &Database = database;
-    let take = || {
-        let figures = process(database.governor(), read);
-        with_engine(figures, arm::engine_memory(database))
-    };
-    let work = || database.maintain().map(drop);
-    let maintained: Result<(), StorageError> =
-        sample_while(series, "maintain", interval, take, work)?;
-    Ok(maintained?)
+impl Series {
+    /// Takes one sample of the process, the governor and the engine, from any thread.
+    pub fn sampler<'a>(
+        database: &'a Database,
+        read: &'a Read,
+    ) -> impl FnMut() -> Taken + Send + 'a {
+        move || {
+            let figures = process(database.governor(), read);
+            with_engine(figures, arm::engine_memory(database))
+        }
+    }
+
+    pub fn maintain(
+        &mut self,
+        database: &mut Database,
+        interval: Duration,
+        read: &Read,
+    ) -> Outcome<MaintenanceOutcome> {
+        let database: &Database = database;
+        let take = Series::sampler(database, read);
+        let work = || database.maintain();
+        let maintained: Result<_, StorageError> =
+            sample_while(self, "maintain", interval, take, work)?;
+        Ok(maintained?)
+    }
 }
 
 #[cfg(test)]
@@ -52,7 +62,9 @@ mod tests {
                 write.create_node(Vec::new(), PropMap::new()).unwrap();
             }
             write.commit().unwrap();
-            maintain(&mut database, &mut series, Duration::ZERO, &host_answers).unwrap();
+            series
+                .maintain(&mut database, Duration::ZERO, &host_answers)
+                .unwrap();
             if entries(&side).unwrap().iter().any(inside) {
                 break;
             }

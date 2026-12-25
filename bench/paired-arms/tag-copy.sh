@@ -18,6 +18,7 @@ shared=(graxbench/src/bin/paired-driver.rs
     graxbench/src/paired/fixture_store.rs
     graxbench/src/paired/reads.rs
     graxbench/src/paired/memory_series.rs
+    graxbench/src/paired/scenario.rs
     graxbench/src/paired/read_phase.rs
     graxbench/src/paired/prepared.rs
     graxbench/src/paired/fixture_run.rs)

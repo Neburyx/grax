@@ -34,6 +34,7 @@ use grax_query::{parse_statement, ParseError, StatementClass};
 use grax_storage::{IndexState, JobKind, StorageError};
 use tokio::sync::oneshot;
 
+use crate::backup::{self, Backed, BackupError};
 use crate::capabilities::{production_capability_snapshot_state, CapabilitySnapshotState};
 use crate::config::NormalizedQueryDeadline;
 use crate::host_log::{HostLog, HostedLogs};
@@ -47,7 +48,7 @@ use crate::lifecycle::{
 };
 use crate::listener_control::{SignalStopOutcome, StopListeners};
 use crate::metrics::Sampler;
-use crate::operator::{Compacted, CompactionError, Operator};
+use crate::operator::{Compacted, CompactionError, OperationKind, Operator, Unstarted};
 use crate::panic_hook::install_sanitizing_panic_hook;
 use crate::query_registry::{
     QueryHandle, QueryOwner, QueryRegistration, QueryRegistry, QueryTerminalOutcome,
@@ -1712,37 +1713,96 @@ impl ExecutionService {
     pub async fn compact(&self) -> Result<grax::MaintenanceReport, CompactionError> {
         let result = self.start_compaction()?;
         // The thread always sends before it ends.
-        result.await.unwrap_or(Err(CompactionError::Panicked))
+        match result.await.ok().flatten() {
+            Some(ran) => ran.map_err(CompactionError::Refused),
+            None => Err(CompactionError::Panicked),
+        }
     }
 
-    /// Register the run and hand it to the operator inside one submission bracket, so that it is
-    /// refused, or started before admission is sealed and so cancelled and joined by shutdown.
     fn start_compaction(&self) -> Result<oneshot::Receiver<Compacted>, CompactionError> {
         if self.hosted_logs.is_none() {
             return Err(CompactionError::NotHosted);
         }
+        let started = self.submit_operation(WorkKind::Compaction, |registration| {
+            self.operator
+                .start_compaction(&self.db, &self._guard, registration)
+        });
+        Ok(started?)
+    }
+
+    /// Register an operation and hand it to the operator inside one submission bracket, so that it
+    /// is refused, or started before admission is sealed and so cancelled and joined by shutdown.
+    fn submit_operation<T>(
+        &self,
+        kind: WorkKind,
+        start: impl FnOnce(WorkRegistration) -> Result<T, Unstarted>,
+    ) -> Result<T, Unstarted> {
         let (registration, handoff) = self
             .lifecycle
-            .register_work_with_handoff(WorkKind::Compaction, CancellationToken::new())
+            .register_work_with_handoff(kind, CancellationToken::new())
             .map_err(|refused| match refused {
-                AdmissionError::NotRunning(_) | AdmissionError::Sealed => {
-                    CompactionError::ShuttingDown
-                }
-                AdmissionError::WorkIdExhausted => CompactionError::NotStarted,
+                AdmissionError::NotRunning(_) | AdmissionError::Sealed => Unstarted::ShuttingDown,
+                AdmissionError::WorkIdExhausted => Unstarted::NotStarted,
             })?;
         let submission = handoff
             .begin_submission()
-            .map_err(|_| CompactionError::ShuttingDown)?;
-        let started = self
-            .operator
-            .start_compaction(&self.db, &self._guard, registration);
+            .map_err(|_| Unstarted::ShuttingDown)?;
+        let started = start(registration);
         drop(submission);
         started
     }
 
+    /// Back the database up into a new directory, named `label`, under the configured backup root,
+    /// while the service goes on serving it, and give storage's report. Only a hosted service
+    /// does, one operation at a time, on a thread of its own.
+    ///
+    /// The run is [`grax::Database::backup_with_cancel`] with the default limits. The backup holds
+    /// the commits up to the report's `commit_seq` and none after. Writes are not refused; they
+    /// wait while the backup holds the write lane, which is for as long as every file takes to copy
+    /// when the root is on another device or where the filesystem cannot link.
+    ///
+    /// Dropping the returned future after it was first polled does not stop the backup. Shutdown
+    /// cancels it and waits for it, without limit: the engine's checkpoint is not interrupted, and a
+    /// backup which is already being published completes. Dropping the service without a shutdown
+    /// does not cancel it.
+    ///
+    /// # Errors
+    ///
+    /// See [`BackupError`].
+    pub async fn backup(&self, label: &str) -> Result<grax::BackupReport, BackupError> {
+        let result = self.start_backup(label)?;
+        // The thread always sends before it ends.
+        result
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Err(BackupError::Panicked))
+    }
+
+    fn start_backup(&self, label: &str) -> Result<oneshot::Receiver<Backed>, BackupError> {
+        if self.hosted_logs.is_none() {
+            return Err(BackupError::NotHosted);
+        }
+        let root = self.backup_root().ok_or(BackupError::NoBackupRoot)?;
+        if !backup::valid_label(label) {
+            return Err(BackupError::InvalidLabel);
+        }
+        let destination = root.join(label);
+        let started = self.submit_operation(WorkKind::Backup, |registration| {
+            self.operator.start(
+                OperationKind::Backup,
+                &self.db,
+                &self._guard,
+                registration,
+                move |database, stop| backup::run(database, &destination, stop),
+            )
+        });
+        Ok(started?)
+    }
+
     /// Give a hosted service the directory its backups go under. The service takes the path as
-    /// given: the caller has checked it, as the server's own configuration does. The service takes no
-    /// backups yet; it only keeps the path.
+    /// given: the caller has checked it, as the server's own configuration does.
+    /// [`ExecutionService::backup`] writes under it.
     ///
     /// Gives the path back if the service already has one, or if it was started with
     /// [`ExecutionService::start`].

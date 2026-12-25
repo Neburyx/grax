@@ -19,6 +19,5 @@ mod store;
 
 pub(crate) use gen::*;
 pub(crate) use graph::*;
-pub(crate) use model::*;
 pub(crate) use stmt::*;
 pub(crate) use store::*;

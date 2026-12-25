@@ -105,7 +105,7 @@ def _lost_partner(attempt, evidence: Evidence):
     return None
 
 
-def _checked(evidence: Evidence):
+def checked(evidence: Evidence):
     """The runs that can enter a verdict, by record hash, and the counted attempts, or a refusal of
     the whole evidence."""
     if len(set(evidence.names.values())) != len(evidence.names):
@@ -344,7 +344,7 @@ def _settled(evidence, runs, attempts, result):
 
 def judge(evidence: Evidence) -> tuple[CellRuns, ...]:
     """Every bulk cell and warm state with its verdicts. Refuses evidence that does not hold up."""
-    runs, counted = _checked(evidence)
+    runs, counted = checked(evidence)
     names = {stated: name for name, stated in evidence.names.items()}
     results = []
     for cell in write_cells.cells():

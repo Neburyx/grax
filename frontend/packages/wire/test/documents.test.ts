@@ -122,6 +122,79 @@ describe('health', () => {
     }
   });
 
+  it('reads the storage health, its large numbers exactly', () => {
+    const read = (body: string) => decodeHealth(health({ storage_health: body })).storageHealth;
+    expect(read('{"state":"failed"}')).toEqual({ state: 'failed' });
+    const full =
+      '{"state":"unknown","observed_state":"write_unavailable",' +
+      `"observed_age_ms":9007199254740993,"background_errors":${U64}}`;
+    expect(read(full)).toEqual({
+      state: 'unknown',
+      observedState: 'write_unavailable',
+      observedAgeMs: 9007199254740993n,
+      backgroundErrors: BigInt(U64),
+    });
+  });
+
+  it('refuses a malformed storage health or memory pressure', () => {
+    const refused = (body: string, kind: WireErrorKind) =>
+      refuses(decodeHealth, health({ storage_health: body }), kind);
+    for (const body of [
+      '{"state":"healthy","observed_state":"healthy"}',
+      '{"state":"healthy","observed_age_ms":1}',
+      '{"state":"healthy","background_errors":1}',
+    ]) {
+      refused(body, 'invalid-metadata');
+    }
+    for (const body of ['null', '[]', '{"state":null}', '{"state":"degraded"}']) {
+      refused(body, 'invalid-member');
+    }
+    refused('{}', 'missing-member');
+    refused('{"state":"healthy","extra":1}', 'unknown-member');
+    refused(
+      '{"state":"healthy","observed_state":"healthy","observed_age_ms":-1}',
+      'invalid-member',
+    );
+    for (const value of ['null', '1', '"normal"']) {
+      refuses(decodeHealth, health({ memory_pressure: value }), 'invalid-member');
+    }
+  });
+
+  it('reads the readiness answer, its reasons and the generation', () => {
+    const read = decodeHealth(
+      health({
+        readiness: '"not_ready"',
+        reasons: '["draining","stalled","scheduler_failing"]',
+        generation: U64,
+      }),
+    );
+    expect(read.readiness).toBe('not_ready');
+    expect(read.reasons).toEqual(['draining', 'stalled', 'scheduler_failing']);
+    expect(read.generation).toBe(BigInt(U64));
+    const degraded = health({ readiness: '"degraded"', reasons: '["scheduler_failing"]' });
+    expect(decodeHealth(degraded).readiness).toBe('degraded');
+  });
+
+  it('refuses reasons out of order or repeated, and an answer they do not give', () => {
+    const cases: [string, string, WireErrorKind][] = [
+      ['"not_ready"', '["memory_pressure","stalled"]', 'invalid-metadata'],
+      ['"not_ready"', '["stalled","stalled"]', 'invalid-metadata'],
+      ['"not_ready"', '[]', 'invalid-metadata'],
+      ['"ready"', '["draining"]', 'invalid-metadata'],
+      ['"not_ready"', '["scheduler_failing"]', 'invalid-metadata'],
+      ['"degraded"', '["stalled"]', 'invalid-metadata'],
+      ['"Ready"', '[]', 'invalid-member'],
+      ['"not_ready"', '["compacting"]', 'invalid-member'],
+      ['"not_ready"', '[null]', 'invalid-member'],
+      ['"not_ready"', '[{"storage_unknown":null},"memory_pressure"]', 'invalid-member'],
+      ['"ready"', 'null', 'invalid-member'],
+    ];
+    for (const [readiness, reasons, kind] of cases) {
+      refuses(decodeHealth, health({ readiness, reasons }), kind);
+    }
+    refuses(decodeHealth, health({ generation: '-1' }), 'invalid-member');
+  });
+
   it('judges the advertisement by its own version', () => {
     const nested = (capabilities: string) => health({ capabilities });
     refuses(decodeHealth, nested('null'), 'invalid-member');

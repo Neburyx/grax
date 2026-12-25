@@ -362,6 +362,67 @@ message HealthResponse {
   string storage_engine = 10;
   uint32 schema_version = 11;
   string build_version = 12;
+  // How the store is, and whether memory is under pressure. Both are required.
+  StorageHealth storage_health = 13;
+  MemoryPressure memory_pressure = 14;
+  // Whether to give the server work, every condition against it (most severe first, none twice),
+  // and a number that, within one run of the server, is equal only for equal answers. It starts
+  // again after a restart.
+  Readiness readiness = 15;
+  repeated ReadinessReason reasons = 16;
+  uint64 generation = 17;
+}
+
+enum Readiness {
+  READINESS_UNSPECIFIED = 0;
+  READINESS_READY = 1;
+  READINESS_DEGRADED = 2;
+  READINESS_NOT_READY = 3;
+}
+
+enum ReadinessReason {
+  READINESS_REASON_UNSPECIFIED = 0;
+  READINESS_REASON_LIFECYCLE_FAILED = 1;
+  READINESS_REASON_STOPPED = 2;
+  READINESS_REASON_STOPPING = 3;
+  READINESS_REASON_DRAINING = 4;
+  READINESS_REASON_STORAGE_FAILED = 5;
+  READINESS_REASON_WRITE_UNAVAILABLE = 6;
+  READINESS_REASON_WRITE_CHECK_FAILING = 7;
+  READINESS_REASON_READ_CHECK_FAILING = 8;
+  READINESS_REASON_STORAGE_UNKNOWN = 9;
+  READINESS_REASON_WRITER_STOPPED = 10;
+  READINESS_REASON_SCHEDULER_STOPPED = 11;
+  READINESS_REASON_STALLED = 12;
+  READINESS_REASON_MEMORY_PRESSURE = 13;
+  READINESS_REASON_SCHEDULER_FAILING = 14;
+  // Ranks after STORAGE_UNKNOWN and before WRITER_STOPPED; the number is not the rank.
+  READINESS_REASON_MAINTENANCE = 15;
+}
+
+message StorageHealth {
+  // What the server acts on.
+  StorageHealthState state = 1;
+  // What the last poll read: the state and age come together, the count only with them.
+  optional StorageHealthState observed_state = 2;
+  optional uint64 observed_age_ms = 3;
+  optional uint64 background_errors = 4;
+}
+
+enum StorageHealthState {
+  STORAGE_HEALTH_STATE_UNSPECIFIED = 0;
+  STORAGE_HEALTH_STATE_HEALTHY = 1;
+  STORAGE_HEALTH_STATE_STALLED = 2;
+  STORAGE_HEALTH_STATE_UNKNOWN = 3;
+  STORAGE_HEALTH_STATE_WRITE_UNAVAILABLE = 4;
+  STORAGE_HEALTH_STATE_FAILED = 5;
+}
+
+enum MemoryPressure {
+  MEMORY_PRESSURE_UNSPECIFIED = 0;
+  MEMORY_PRESSURE_CLEAR = 1;
+  MEMORY_PRESSURE_PRESSURED = 2;
+  MEMORY_PRESSURE_UNKNOWN = 3;
 }
 
 // The service lifecycle state. `UNSPECIFIED` (0) is rejected.

@@ -491,6 +491,7 @@ mod tests {
                 "grax-readiness-probe",
                 "grax-signals",
                 "grax-stream-producer",
+                "grax-watchdog",
                 "grax-writer",
             ]
         );

@@ -175,7 +175,7 @@ fn a_write_needs_the_json_content_type() {
         }
         assert_written(address, 0);
 
-        for line in [JSON, "content-type: Application/JSON ; charset=utf-8"] {
+        for line in [JSON, "Content-Type: Application/JSON ; charset=utf-8"] {
             let body = query("CREATE (:Written)", WireFramingPreference::Json);
             let answer = send(address, "POST", "/query", &[line], &body);
             assert_eq!(answer.status, 200, "{line}: {}", answer.body);

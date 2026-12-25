@@ -1831,7 +1831,8 @@ impl ExecutionService {
                 move |database, stop| {
                     let (backed, outcome) = backup::run(database, &destination, stop);
                     let counted = RequestOutcome::of_backup(&backed);
-                    (backed, outcome, counted)
+                    let code = backup::code(&backed);
+                    (backed, outcome, counted, code)
                 },
             )
         });

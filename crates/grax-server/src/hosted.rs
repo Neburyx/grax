@@ -2389,8 +2389,10 @@ mod tests {
             matches!(result, Err(CompactionError::Panicked)),
             "{result:?}"
         );
+        run.service.operator().join();
         let lines = OPERATION_EVENTS.lock().unwrap().clone();
-        assert_eq!(lines.len(), 1, "{lines:?}");
+        // The panic's warning, then the line every end has.
+        assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
             lines[0].contains("operation_panicked")
                 && lines[0].contains("hosted.rs:")
@@ -2421,7 +2423,8 @@ mod tests {
             matches!(result, Err(CompactionError::Panicked)),
             "{result:?}"
         );
-        assert_eq!(OPERATION_EVENTS.lock().unwrap().len(), 1);
+        run.service.operator().join();
+        assert_eq!(OPERATION_EVENTS.lock().unwrap().len(), 2);
         runtime()
             .block_on(run.service.compact())
             .expect("the next compaction");
@@ -3169,9 +3172,11 @@ mod tests {
                 let result = runtime().block_on(run.service.backup("a"));
 
                 assert!(matches!(result, Err(BackupError::Panicked)), "{result:?}");
+                run.service.operator().join();
                 let events = OPERATION_EVENTS.lock().unwrap().clone();
+                // The panic's warning, then the line every end has.
                 assert!(
-                    events.len() == 1 && events[0].contains("operation=\"backup\""),
+                    events.len() == 2 && events[0].contains("operation=\"backup\""),
                     "{events:?}"
                 );
                 run.commit(&runtime());

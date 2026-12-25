@@ -41,7 +41,8 @@ impl RequestOutcome {
         Self::Refused,
     ];
 
-    fn label(self) -> &'static str {
+    /// As the metrics and the log name it.
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Succeeded => "succeeded",
             Self::Busy => "busy",

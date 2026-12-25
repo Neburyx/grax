@@ -64,8 +64,9 @@ use std::sync::Arc;
 use grax_storage::{DatabaseTargetKind, EngineIdentity, RecordedEngine};
 
 use crate::bootstrap::{
-    classify_bootstrap, BootstrapOverride, BootstrapRefusal, BootstrapResolutionContext,
-    BootstrapValidationError, BootstrapValueSource, ValidatedBootstrapPlan,
+    classify_bootstrap, BootstrapConfigKey, BootstrapOverride, BootstrapRefusal,
+    BootstrapResolutionContext, BootstrapValidationError, BootstrapValueSource,
+    ValidatedBootstrapPlan,
 };
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, LateClose, ReleaseStatus, RetainedDatabase};
@@ -1148,6 +1149,14 @@ fn refused(error: BootstrapValidationError) -> Failure {
         BootstrapValidationError::Listener(error) => Failure::new("listener", error),
         BootstrapValidationError::Logging(error) => Failure::new("logging", error),
         error @ BootstrapValidationError::DeadlinePolicy => Failure::new("deadline_policy", error),
+        error @ BootstrapValidationError::DefaultDeadlineAboveMaximum => {
+            Failure::new("deadline_policy", error)
+                .with_key(Some(BootstrapConfigKey::QueryDefaultDeadlineMs.label()))
+                .with_field(
+                    "maximum_key",
+                    Some(BootstrapConfigKey::QueryMaxDeadlineMs.label()),
+                )
+        }
     }
 }
 

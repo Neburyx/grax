@@ -7,19 +7,19 @@ The `runtime` package carries RD-011's selected dependency declaration verbatim.
 package differs only by selecting `bindgen-static`, allowing the two modes to be built separately
 without Cargo feature unification. Both packages compile the same safe consumer, which configures
 LZ4 and bottommost Zstandard compression, creates and uses a multi-threaded column-family handle,
-and round-trips a value through a database on `/ins`.
+and round-trips a value through a database on `/bench`.
 
 Run the modes separately:
 
 ```sh
 cargo build --locked --release -p rocksdb-spike-runtime
-cargo run --locked --release -p rocksdb-spike-runtime -- /ins/rocksdb-spike-runtime-manual
+cargo run --locked --release -p rocksdb-spike-runtime -- /bench/rocksdb-spike-runtime-manual
 
 cargo build --locked --release -p rocksdb-spike-static
-cargo run --locked --release -p rocksdb-spike-static -- /ins/rocksdb-spike-static-manual
+cargo run --locked --release -p rocksdb-spike-static -- /bench/rocksdb-spike-static-manual
 ```
 
-Each probe path must not already exist, must have a parent on `/ins`, and must use a directory name
+Each probe path must not already exist, must have a parent on `/bench`, and must use a directory name
 beginning with `rocksdb-spike-`. The probe destroys only the database it created at that path after
 all handles are dropped.
 
@@ -34,13 +34,13 @@ adopting RocksDB and make no transaction, durability, concurrency, or performanc
 ## Current-redb workload consumer
 
 `redb-baseline` is the standalone redb 4.2.0 consumer of the engine-neutral `workload` package. Its
-bounded command creates a new database file on `/ins`, executes one canonical matrix coordinate,
+bounded command creates a new database file on `/bench`, executes one canonical matrix coordinate,
 scans the stored tables through the shared oracle, and emits a result only after graph and physical
 commit identities agree. This bounded path is correctness proof, not admitted performance evidence.
 
 ```sh
 cargo run --offline -p rocksdb-spike-redb-baseline --bin redb-baseline -- \
-  --database /ins/rocksdb-redb-baseline-manual.redb \
+  --database /bench/rocksdb-redb-baseline-manual.redb \
   --device nvme1n1 \
   --payload imdb --regime ingest --sync true \
   --growth-edges 0 --grouping 100 --edge-count 1001 --cache-mib 128

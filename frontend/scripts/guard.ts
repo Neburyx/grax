@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream';
 /** The only request targets that are forwarded, compared byte for byte, with their methods. */
 const API = new Map([
   ['/health', 'GET'],
+  ['/schema', 'GET'],
   ['/query', 'POST'],
   ['/query/cancel', 'POST'],
 ]);

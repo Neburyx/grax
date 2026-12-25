@@ -336,7 +336,9 @@ already past its commit point, so a committed write can never be falsely reporte
 
 The single writer lane is one dedicated `grax-writer` thread draining a bounded FIFO submission
 queue (`max_write_queue_depth`) — never `spawn_blocking`, since a durable commit's fsync must
-never run on an async runtime worker. Every read runs against its own MVCC snapshot.
+never run on an async runtime worker. A queued write's parameters are charged to the memory ceiling,
+and a request whose parameters do not fit is refused with `ResourceLimit`. Every read runs against
+its own MVCC snapshot.
 
 Read admission has two independent bounds: `max_inflight_reads` caps **total** in-flight reads —
 queued **plus** actively executing, together — while `max_read_concurrency` caps only **actively

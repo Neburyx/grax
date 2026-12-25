@@ -369,13 +369,15 @@ reported open and refuses nothing; only backup's space preflight enforces.
   fails returns it, not the flush error.
 - **Partial completion of maintenance.** `reclaim_failed_generations` and `prune_index_job_history`
   return a failure that comes before anything of theirs committed as it is, with nothing changed,
-  as any transaction does, unless it is the engine's commit itself that failed. Either may have
+  as any transaction does, unless the engine's commit failed without proving that nothing was
+  written. A conflict proves it: the engine turns the commit away while validating it, so it counts
+  as a failure before that commit. Either may have
   committed earlier chunks: then a failure before a later chunk's engine commit, a refused or
   cancelled wait for the lane included, is `StorageError::PartialCompletion` with the cleanup jobs
   those chunks created, or the number of records they deleted, and the outcome `Definite`. So is a
   reclaim that went through its whole list, committed something and left a generation too large for
-  a limit. A failure of the engine's commit itself (I/O, a full device, stopped writes, corruption,
-  a conflict), on any chunk, is returned as `StorageError::PartialCompletion`, with the work
+  a limit. Any other failure of the engine's commit (I/O, a full device, stopped writes,
+  corruption), on any chunk, is returned as `StorageError::PartialCompletion`, with the work
   confirmed durable, the outcome `Unknown` and the failure as its cause. Either way the error code
   is the cause's, but `Io`, `NoSpace`, `BackgroundFailure` and `WriteStopped` share one code, so a
   caller that needs the exact failure or the store's health must look at the typed cause inside

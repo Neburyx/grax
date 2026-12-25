@@ -303,6 +303,8 @@ fn attempt_switch(
 /// `DefinitelyNotApplied` and `DefinitiveServer` are each something the client can assert **with
 /// certainty** about a mutation that did NOT durably commit: the request was provably never dispatched,
 /// or the server itself decoded, decided, and reported a failure under its own pre-commit contract.
+/// The exception is a `DefinitiveServer` failure with the code `OUTCOME_UNKNOWN`, by which the server
+/// says that it cannot tell; [`recoverable_failure_for`] treats it as undetermined.
 ///
 /// `ProtocolOrConsumer` is **NOT** such an assertion, and an earlier version of this doc comment
 /// wrongly said it was (found by sub-slice 5e's holistic review). It means only that the client could
@@ -1302,8 +1304,8 @@ impl RecoverableFailure {
 /// rendering, and plain `Remote`/`RemotePartialProfile` are read-path or local failures with no
 /// commit to be uncertain about (Phase 6 Slice 6b, Story 9: a partial profiled plan changes what
 /// renders, never the read's own certainty), `DefinitelyNotApplied` proves the request was never
-/// dispatched, and `DefinitiveServer` is the server's own decoded decision under its pre-commit
-/// contract.
+/// dispatched, and `DefinitiveServer` with any code but `OUTCOME_UNKNOWN` is the server's own
+/// decoded decision under its pre-commit contract.
 pub(crate) fn recoverable_failure_for(failure: &StatementFailure) -> RecoverableFailure {
     match failure {
         StatementFailure::Execution(error)

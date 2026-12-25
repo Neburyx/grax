@@ -2980,14 +2980,16 @@ impl Database {
     /// # Errors
     ///
     /// A failure before anything of this call's committed is returned as it is, and nothing
-    /// changed, unless it is the engine's commit itself that failed.
+    /// changed, unless the engine's commit failed without proving that nothing was written. A
+    /// conflict proves it (the engine turns the commit away while validating it) and counts as a
+    /// failure ahead of that commit.
     /// [`StorageError::WriteTooLarge`] for a generation left `Failed` is returned only when nothing
     /// else stopped the call: as it is if nothing committed, and otherwise as
     /// [`StorageError::PartialCompletion`] with the jobs created and [`CommitOutcome::Definite`]. A
     /// later failure ahead of a commit (a refused or cancelled wait for the lane included) is
     /// returned as [`StorageError::PartialCompletion`] with the cleanup jobs the committed
-    /// transactions created and [`CommitOutcome::Definite`]. A failure **of a commit itself** (I/O,
-    /// a full device, stopped writes, corruption, a conflict) is returned as
+    /// transactions created and [`CommitOutcome::Definite`]. Any other failure **of a commit
+    /// itself** (I/O, a full device, stopped writes, corruption) is returned as
     /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`], not as
     /// [`StorageError::Io`], [`StorageError::Busy`] or the like, which are its cause.
     /// [`StorageError::code`] gives the cause's code, but [`StorageError::Io`],
@@ -3223,12 +3225,14 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// A failure before anything was deleted is returned as it is, and nothing changed, unless it
-    /// is the engine's commit itself that failed. Once a chunk has committed, a failure before a
+    /// A failure before anything was deleted is returned as it is, and nothing changed, unless the
+    /// engine's commit failed without proving that nothing was written. A conflict proves it (the
+    /// engine turns the commit away while validating it) and counts as a failure ahead of that
+    /// commit. Once a chunk has committed, a failure before a
     /// later chunk's engine commit (a refused or cancelled wait for the lane, a read error) is
     /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Definite`] and `Pruned` counting
-    /// the rows of the committed chunks; those stay deleted. An error from the engine's commit
-    /// itself, on any chunk, is that wrapper with [`CommitOutcome::Unknown`], and `Pruned` counts
+    /// the rows of the committed chunks; those stay deleted. Any other error from the engine's
+    /// commit, on any chunk, is that wrapper with [`CommitOutcome::Unknown`], and `Pruned` counts
     /// the earlier chunks alone, which may be none. [`StorageError::code`] gives the cause's code,
     /// but [`StorageError::Io`], [`StorageError::NoSpace`], [`StorageError::BackgroundFailure`] and
     /// [`StorageError::WriteStopped`] share one, so a caller that needs the exact failure or the

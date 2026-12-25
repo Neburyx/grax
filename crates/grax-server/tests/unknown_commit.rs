@@ -15,9 +15,9 @@ use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfi
 use grax_storage::FaultPlan;
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    decode_error_response, decode_index_list, decode_terminal_envelope, proto, to_json,
+    decode_error_response, decode_index_list, decode_terminal_envelope, from_json, proto, to_json,
     WireErrorCode, WireExecutionMode, WireFramingPreference, WireIndexDdlRequest, WireIndexState,
-    WireQueryHandle, WireRequest, WireTerminalBody, WIRE_VERSION,
+    WireNdjsonRecord, WireQueryHandle, WireRequest, WireTerminalBody, WIRE_VERSION,
 };
 use prost::Message as _;
 use tower::ServiceExt as _;
@@ -122,6 +122,20 @@ impl Store {
             .await
     }
 
+    async fn query_ndjson(&self, statement: &str) -> (StatusCode, String) {
+        let request = WireRequest {
+            query_handle: handle(),
+            requested_deadline: None,
+            statement: statement.to_owned(),
+            params: BTreeMap::new(),
+            mode: WireExecutionMode::Auto,
+            framing: WireFramingPreference::Ndjson,
+            format_version: WIRE_VERSION,
+        };
+        self.send("POST", "/query", to_json(&request).unwrap())
+            .await
+    }
+
     async fn run(&self, statement: &str, handle: &WireQueryHandle) -> grpc::GrpcOutcome {
         let request = proto::RunRequest {
             format_version: WIRE_VERSION.0,
@@ -170,6 +184,30 @@ async fn a_statement_whose_commit_applied_and_failed_is_unknown_over_http() {
         store.plan.arm_after_commit_failure();
         let (status, body) = store.query(statement, handle()).await;
         assert_unknown(statement, status, &body);
+    }
+}
+
+/// A write has no stream to head, also where NDJSON was asked for.
+#[tokio::test(flavor = "current_thread")]
+async fn a_write_asked_for_as_ndjson_answers_one_terminal_record() {
+    let store = Store::start("unknown-ndjson").await;
+    store.plan.arm_after_commit_failure();
+    let (status, body) = store.query_ndjson(STATEMENTS[0]).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let records: Vec<&str> = body.lines().collect();
+    assert_eq!(records.len(), 1, "{body}");
+    match from_json::<WireNdjsonRecord>(records[0]).unwrap() {
+        WireNdjsonRecord::Terminal(envelope) => assert!(
+            matches!(
+                envelope.body,
+                WireTerminalBody::Error {
+                    code: WireErrorCode::OutcomeUnknown,
+                    ..
+                }
+            ),
+            "{body}"
+        ),
+        record => panic!("not a terminal: {record:?}"),
     }
 }
 

@@ -1490,8 +1490,8 @@ async fn cancellation_outcomes() {
     .await;
 
     // Case 4: with the connection still live, the real router returns a definitive typed success.
-    // `OutcomeUnknown` is absent from both the server response and the closed ErrorCode enum; only the
-    // test client defines that client-side state.
+    // A commit that succeeded carries no `OUTCOME_UNKNOWN`: the code answers only a commit whose
+    // result the server could not tell.
     {
         let path = tmp_path("CancellationConnected16c");
         let _g = TempPath(path.clone());
@@ -1512,9 +1512,9 @@ async fn cancellation_outcomes() {
             .expect("connected client receives a definitive WireResponse");
         assert!(
             !body
-                .windows("OutcomeUnknown".len())
-                .any(|window| window == b"OutcomeUnknown"),
-            "the server never serializes the client-only OutcomeUnknown state"
+                .windows("OUTCOME_UNKNOWN".len())
+                .any(|window| window == b"OUTCOME_UNKNOWN"),
+            "a success carries no unknown outcome"
         );
 
         drop(service);

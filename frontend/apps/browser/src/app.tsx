@@ -1,8 +1,16 @@
-import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  type MouseEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { Editor, type EditorHandle } from './editor.tsx';
 import { PRODUCT } from './name.ts';
 import { type Controller, press } from './state/controller.ts';
-import { read } from './state/params.ts';
+import { get as rowsNow, subscribe as onRows, read, type Row } from './state/params.ts';
 import { get as schemaNow, subscribe as onSchema } from './state/schema.ts';
 import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
@@ -50,6 +58,9 @@ export function bring(feed: Pick<HTMLElement, 'scrollTop' | 'querySelectorAll'>,
   else feed.querySelectorAll('article')[at]?.scrollIntoView({ block: 'start' });
 }
 
+/** A window in which a drawer lies over the page, as the style sheet has it. */
+const NARROW = '(max-width: 1000px)';
+
 /** The page says it is ready while it has an editor. */
 function mark(ready: boolean) {
   if (ready) document.documentElement.dataset.ready = 'true';
@@ -67,8 +78,15 @@ export function App({ controller }: { controller: Controller }) {
   };
   /** A press that waits for the answer to the question of `PROFILE`. */
   const [asked, setAsked] = useState<ReturnType<typeof press>['asked']>();
-  /** Why the last press sent nothing, where its parameters are the reason. */
-  const [problem, setProblem] = useState('');
+  /** The last press: why it sent nothing, where its parameters are the reason, and their rows. */
+  const [last, setLast] = useState<{ said: string; rows: readonly Row[] }>();
+  // What it says of them, by row number, holds only for the rows it read. Nor is an older refusal
+  // said once they are changed: nothing is, until the next press.
+  const unchanged = useSyncExternalStore(
+    onRows,
+    () => !last || last.rows === rowsNow(),
+    () => true,
+  );
   // The third of each is what a drawing to text reads.
   const shown = useSyncExternalStore(controller.subscribe, controller.get, controller.get);
   const schema = useSyncExternalStore(onSchema, schemaNow, schemaNow);
@@ -76,14 +94,53 @@ export function App({ controller }: { controller: Controller }) {
   const ask = useCallback(
     (statement: string) => {
       const pressed = press(controller, statement, read);
-      setProblem(pressed.problem ?? '');
+      setLast({ said: pressed.problem ?? '', rows: rowsNow() });
       if (pressed.asked) setAsked(pressed.asked);
     },
     [controller],
   );
   const handle = useRef<EditorHandle>(null);
   const put = useCallback((statement: string) => handle.current?.put(statement), []);
-  const insert = useCallback((text: string) => handle.current?.insert(text), []);
+  const main = useRef<HTMLElement>(null);
+  // In a narrow window a drawer lies over the editor and what is beside it: it closes when the focus
+  // goes there, and also when the window becomes narrow, or is zoomed, with the focus there.
+  const uncover = useCallback(() => {
+    if (matchMedia(NARROW).matches) setPanel(undefined);
+  }, []);
+  useEffect(() => {
+    const narrow = matchMedia(NARROW);
+    const changed = () => {
+      if (main.current?.contains(document.activeElement)) uncover();
+    };
+    narrow.addEventListener('change', changed);
+    return () => narrow.removeEventListener('change', changed);
+  }, [uncover]);
+  /** Whether a press in a drawer has just shut it: further clicks of it would land beneath. */
+  const lifted = useRef(false);
+  // Not every browser focuses a clicked button, so a press that writes shuts the drawer itself.
+  const written = () => {
+    if (!matchMedia(NARROW).matches) return;
+    lifted.current = true;
+    setPanel(undefined);
+  };
+  const fromDrawer: EditorHandle = {
+    put(statement) {
+      put(statement);
+      written();
+    },
+    insert(text) {
+      handle.current?.insert(text);
+      written();
+    },
+  };
+  /** Takes the second and later clicks of that press, until the first click of another. */
+  const rest = (event: MouseEvent) => {
+    if (!lifted.current) return;
+    if (event.detail > 1) {
+      event.preventDefault();
+      event.stopPropagation();
+    } else if (event.type === 'mousedown') lifted.current = false;
+  };
   const feed = useRef<HTMLElement>(null);
   /** The newest result that has been brought into sight. */
   const seen = useRef(0);
@@ -130,10 +187,10 @@ export function App({ controller }: { controller: Controller }) {
       </nav>
       {open && (
         <Drawer title={open.title} onClose={closeDrawer}>
-          <open.Panel put={put} insert={insert} />
+          <open.Panel {...fromDrawer} />
         </Drawer>
       )}
-      <main>
+      <main ref={main} onFocus={uncover} onMouseDownCapture={rest} onClickCapture={rest}>
         {shown.stale && <Stale />}
         <section className="top" aria-label="Editor">
           <Editor
@@ -152,7 +209,7 @@ export function App({ controller }: { controller: Controller }) {
             {long ? 'Highlighting and completion are off above 100,000 characters.' : ''}
           </p>
           <p className="notice" role="status">
-            {problem || shown.refused}
+            {unchanged ? last?.said || shown.refused : ''}
           </p>
           <p className="notice" role="status">
             {schema.state === 'failed' ? 'The schema could not be loaded. Completion is off.' : ''}

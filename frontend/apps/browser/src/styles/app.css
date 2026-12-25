@@ -145,7 +145,8 @@ select:focus-visible {
   color: var(--tone);
 }
 
-.actions p {
+/* Not those of a dialog that is mounted among them. */
+.actions p:not(:where(dialog *)) {
   margin: 0;
   color: var(--text-2);
 }
@@ -668,7 +669,8 @@ dialog .actions {
   font-weight: 600;
 }
 
-.drawer h2 {
+/* Not that of a dialog opened from the drawer. */
+.drawer h2:not(:where(dialog *)) {
   margin: 0;
   font-size: 15px;
 }

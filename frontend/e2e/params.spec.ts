@@ -27,6 +27,16 @@ async function parameter(page: Page, at: number, name: string, type: string, val
   else await field(page, 'Value', at).fill(value);
 }
 
+/** Sets a long value by script, as filling a field with thousands of lines takes minutes. */
+const set = (page: Page, at: number, text: string) =>
+  field(page, 'Value', at).evaluate((element: HTMLTextAreaElement, value) => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(
+      element,
+      value,
+    );
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  }, text);
+
 const int = (text: string) => `{"$grax":"int","v":"${text}"}`;
 const tagged = (text: string) => `{"$grax":"f64","v":"${text}"}`;
 
@@ -288,6 +298,43 @@ test('line breaks stay in sight when the type is changed to one of a single line
   await expect(field(page, 'Value', 1)).toHaveJSProperty('tagName', 'TEXTAREA');
 });
 
+test('in the field of a string Enter breaks the line and sends nothing, and Tab leaves it', async ({
+  page,
+  app: { bodies },
+}) => {
+  await write(page, 'RETURN $a AS a');
+  await button(page, 'Parameters').click();
+  await parameter(page, 1, 'a', 'string', 'one');
+  await field(page, 'Value', 1).press('Enter');
+  await page.keyboard.type('two');
+  await expect(field(page, 'Value', 1)).toHaveValue('one\ntwo');
+  await expect(page.getByRole('article')).toHaveCount(0);
+  await page.keyboard.press('Tab');
+  await expect(button(page, 'Remove parameter 1')).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(field(page, 'Value', 1)).toBeFocused();
+  await expect(field(page, 'Value', 1)).toHaveValue('one\ntwo');
+  expect(bodies).toEqual([]);
+});
+
+test('the notice of a row at fault goes when the rows change, and the field stays marked', async ({
+  page,
+  app: { bodies },
+}) => {
+  await write(page, 'RETURN $b AS b');
+  await button(page, 'Parameters').click();
+  await parameter(page, 1, 'a', 'integer', '1');
+  await parameter(page, 2, 'b', 'integer', 'x');
+  await button(page, 'Run').click();
+  const said = page.getByText(/^Parameter \d+:/);
+  await expect(said).toHaveText(/^Parameter 2:/);
+  await button(page, 'Remove parameter 1').click();
+  await expect(said).toHaveCount(0);
+  await expect(field(page, 'Value', 1)).toHaveValue('x');
+  await expect(field(page, 'Value', 1)).toHaveAttribute('aria-invalid', 'true');
+  expect(bodies).toEqual([]);
+});
+
 /** Well formed: it is refused for being a node, and for nothing else. */
 const NODE = `{"$grax":"node","v":{"db":"${'0a'.repeat(16)}","id":"1","labels":[],"props":{}}}`;
 /** So many lines of 99 characters. In the body a break takes two bytes, so each takes 101. */
@@ -300,7 +347,8 @@ test('a value too large, too deep or an entity is said, and nothing is sent', as
   await write(page, 'RETURN $a AS a');
   await button(page, 'Parameters').click();
   // Under 1 MiB as typed, and over it as sent.
-  await parameter(page, 1, 'a', 'string', long(10_382));
+  await parameter(page, 1, 'a', 'string');
+  await set(page, 1, long(10_382));
   const refused = async (type: string, value: string | undefined, why: string) => {
     await field(page, 'Type', 1).selectOption(type);
     if (value !== undefined) await field(page, 'Value', 1).fill(value);
@@ -319,7 +367,10 @@ test('a request over 4 MiB is said, and nothing is sent', async ({ page, app: { 
   await button(page, 'Parameters').click();
   // Each within the bound of a value, the five of them over that of a request.
   const large = long(9_000);
-  for (let at = 1; at <= 5; at++) await parameter(page, at, `p${at}`, 'string', large);
+  for (let at = 1; at <= 5; at++) {
+    await parameter(page, at, `p${at}`, 'string');
+    await set(page, at, large);
+  }
   await button(page, 'Run').click();
   await expect(
     notice(page, 'Not sent: the statement or its parameters are too large or cannot be sent.'),
@@ -328,6 +379,8 @@ test('a request over 4 MiB is said, and nothing is sent', async ({ page, app: { 
   await expect(page.getByRole('article')).toHaveCount(0);
   // One fewer, and it goes.
   await button(page, 'Remove parameter 5').click();
+  // What was refused is no longer what would be sent.
+  await expect(page.getByText(/^Not sent:/)).toHaveCount(0);
   await button(page, 'Run').click();
   await expect(cells(page)).toHaveText(['1']);
   expect(bodies).toHaveLength(1);

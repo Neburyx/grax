@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { EditorHandle } from '../editor.tsx';
 import { bounded, statementParts, unsaid } from '../format/text.ts';
 import { get, MAX_ENTRIES, type Query, remove, subscribe } from '../state/saved.ts';
@@ -36,16 +36,24 @@ export function SavedPanel({ put }: Pick<EditorHandle, 'put' | 'insert'>) {
   const { queries, trouble } = useSyncExternalStore(subscribe, get, get);
   const [failed, setFailed] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
-  /** The place in the list that an entry was deleted from, until the focus has been moved. */
-  const gone = useRef<number>(undefined);
+  /** Where a button that had the focus went from, with its entry, until the focus is moved. */
+  const gone = useRef<{ place: number; kind: string }>(undefined);
+  // Stable, so that it is let go of only with its button, whether this tab deleted the entry or
+  // another did.
+  const leaving = useCallback((button: HTMLButtonElement | null) => {
+    return () => {
+      if (!button || document.activeElement !== button) return;
+      gone.current = { place: Number(button.dataset.place), kind: button.className };
+    };
+  }, []);
   const ids = useId();
-  // The button that had the focus went with its entry.
+  // The same button of the entry now at that place, or of the last one.
   useLayoutEffect(() => {
-    const place = gone.current;
-    if (place === undefined || !panel.current) return;
+    const from = gone.current;
+    if (!from || !panel.current) return;
     gone.current = undefined;
-    const buttons = panel.current.querySelectorAll<HTMLElement>('.saved-delete');
-    const next = buttons[Math.min(place, buttons.length - 1)];
+    const buttons = panel.current.querySelectorAll<HTMLElement>(`.${from.kind}`);
+    const next = buttons[Math.min(from.place, buttons.length - 1)];
     (next ?? panel.current.closest<HTMLElement>('.drawer'))?.focus();
   });
   return (
@@ -69,8 +77,10 @@ export function SavedPanel({ put }: Pick<EditorHandle, 'put' | 'insert'>) {
               return (
                 <li key={key}>
                   <button
+                    ref={leaving}
                     type="button"
                     className="saved-use"
+                    data-place={place}
                     // The second of a pair would be a second step to undo, and would take the focus
                     // from the editor, which the first gave it.
                     onMouseDown={(event) => {
@@ -90,8 +100,10 @@ export function SavedPanel({ put }: Pick<EditorHandle, 'put' | 'insert'>) {
                     {more > 0 && <span className="more">{unsaid(more)}</span>}
                   </button>
                   <button
+                    ref={leaving}
                     type="button"
                     className="saved-delete"
+                    data-place={place}
                     id={act}
                     // Named by this button and by the name as it is drawn, not by a copy of it.
                     aria-labelledby={`${act} ${name}`}
@@ -100,7 +112,8 @@ export function SavedPanel({ put }: Pick<EditorHandle, 'put' | 'insert'>) {
                       if (detail > 1) return;
                       const removed = remove(query) === 'removed';
                       setFailed(!removed);
-                      if (removed) gone.current = place;
+                      // For a browser that does not focus a clicked button.
+                      if (removed) gone.current = { place, kind: 'saved-delete' };
                     }}
                     onKeyDown={(event) => {
                       if (event.repeat && event.key === 'Enter') event.preventDefault();

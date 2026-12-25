@@ -301,7 +301,7 @@ describe('the Save button', () => {
   it('is named for what it saves, and says nothing until pressed', () => {
     const { markup } = draw(() => Save({ text: () => '' }));
     expect(markup).toContain('<button type="button" aria-label="Save statement">Save</button>');
-    expect(markup).toContain('<p role="status"></p>');
+    expect(markup).toContain('<p class="save-said" role="status"></p>');
   });
 
   it('asks for no name where the editor is blank', () => {

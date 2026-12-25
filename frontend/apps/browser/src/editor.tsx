@@ -193,7 +193,10 @@ export function Editor({
           className="switch"
           role="switch"
           aria-checked={readOnly}
-          onClick={() => onReadOnly(!readOnly)}
+          // The second click of a pair does not turn it back.
+          onClick={({ detail }) => {
+            if (detail <= 1) onReadOnly(!readOnly);
+          }}
           // A held key does not turn it on and off in turn.
           onKeyDown={(event) => {
             if (event.repeat && event.key === 'Enter') event.preventDefault();
@@ -220,8 +223,8 @@ export function Editor({
             <p id="limit-said">For the next run only. Up to 300 s.</p>
           </>
         )}
-        <Params />
         <Save text={text} />
+        <Params />
         <p id="busy" role="status">
           {busy && !stale ? FULL : ''}
         </p>

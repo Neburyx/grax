@@ -77,6 +77,16 @@
   outline-offset: 2px;
 }
 
+/* After both buttons beside it, so that neither moves when it says something. */
+.save-said {
+  order: 1;
+}
+
+/* Takes no place, and no gap, while it says nothing. */
+.save-said:empty {
+  position: absolute;
+}
+
 /* There before it says anything, and then takes no room. */
 dialog .saved-refused {
   margin: 0;

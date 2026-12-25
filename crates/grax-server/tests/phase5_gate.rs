@@ -4134,6 +4134,7 @@ mod phase5_gate {
         let baseline_queue_depth = svc.read_queue_depth();
         let baseline_query_mem = svc.governor().in_use_by(MemoryOwner::Query);
         let baseline_output_mem = svc.governor().in_use_by(MemoryOwner::OutputChannel);
+        let baseline_total_mem = svc.governor().in_use();
         let baseline_snapshots = db.storage().open_read_txn_count();
 
         let request = WireRequest {
@@ -4149,7 +4150,7 @@ mod phase5_gate {
 
         // PHASE 1: keep the response alive without draining even its primed frame. The producer must
         // reclaim its execution permit and snapshot after the continuous-full timeout, while the live
-        // body continues to own the inflight lease, Query floor, channel-slot share, and queued batches.
+        // body continues to own the inflight lease, channel-slot share, and queued batches.
         assert!(
         wait_until(|| {
             svc.active_reads() == baseline_active
@@ -4162,10 +4163,11 @@ mod phase5_gate {
             baseline_queue_depth,
             "the stalled live response is finished execution, not queued"
         );
-        assert!(
-        svc.governor().in_use_by(MemoryOwner::Query) > baseline_query_mem,
-        "the live response must retain its Query admission reservation after producer cancellation"
-    );
+        assert_eq!(
+            svc.governor().in_use_by(MemoryOwner::Query),
+            baseline_query_mem,
+            "the query budget goes back with the execution permit, not with the response"
+        );
         assert!(
             svc.governor().in_use_by(MemoryOwner::OutputChannel) > baseline_output_mem,
             "the live response must retain its channel-slot and queued-batch OutputChannel charges"
@@ -4193,19 +4195,19 @@ mod phase5_gate {
             "the admission rejection must not reacquire the reclaimed execution permit"
         );
 
-        // PHASE 2: only dropping the stalled response releases the handle-owned inflight/Query/output
+        // PHASE 2: only dropping the stalled response releases the handle-owned inflight/output
         // lease and its receiver-owned batches.
         drop(response);
-        assert!(
-            wait_until(|| svc.governor().in_use_by(MemoryOwner::Query) == baseline_query_mem),
-            "dropping the response must release the Query admission reservation"
-        );
         assert!(
         wait_until(|| {
             svc.governor().in_use_by(MemoryOwner::OutputChannel) == baseline_output_mem
         }),
         "dropping the response must release channel-slot and queued-batch OutputChannel charges"
     );
+        assert!(
+            wait_until(|| svc.governor().in_use() == baseline_total_mem),
+            "nothing the response was charged for, under any owner, outlives it"
+        );
         assert_eq!(svc.active_reads(), baseline_active);
         assert_eq!(db.storage().open_read_txn_count(), baseline_snapshots);
 
@@ -8790,10 +8792,15 @@ mod phase5_gate {
             ("listener.rs", include_str!("../src/listener.rs")),
             ("grpc.rs", include_str!("../src/grpc.rs")),
         ] {
-            assert!(
-                !src.contains("ExecutionService::start("),
-                "{name} must not call ExecutionService::start — a listener takes an existing Arc"
-            );
+            for start in [
+                "ExecutionService::start(",
+                "ExecutionService::start_hosted(",
+            ] {
+                assert!(
+                    !src.contains(start),
+                    "{name} must not call {start}..) — a listener takes an existing Arc"
+                );
+            }
         }
     }
 

@@ -96,6 +96,8 @@ fn the_estimate_is_at_least_what_is_held_and_at_most_twice_it() {
     check("bytes", &one(list(WireCell::Bytes(vec![1; 3]), 1000)));
     check("integers", &one(list(WireCell::Int(1), 1025)));
     check("empty maps", &one(list(map(0), 1000)));
+    let maps_in_a_map = (0..100).map(|i| (format!("k{i:05}"), map(1))).collect();
+    check("maps inside a map", &one(WireCell::Map(maps_in_a_map)));
     // Either side of where a map takes another node.
     for entries in [11, 12, 23, 24, 143, 144, 100_000] {
         check(&format!("a map of {entries}"), &one(map(entries)));

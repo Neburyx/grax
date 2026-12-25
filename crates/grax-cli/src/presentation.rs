@@ -464,6 +464,10 @@ fn write_line<'a, W: fmt::Write>(
     Ok(())
 }
 
+// JSON and NDJSON are built whole before anything is printed, unlike a table: a failure part-way
+// must not leave half a document that reads as a result. The memory this takes grows linearly with
+// the result.
+
 /// Render already-resolved wire cells as a versioned JSON document through the canonical
 /// `grax-wire` contract. Pure over owned data -- no storage access. Takes raw columns/rows (not a
 /// [`TablePresentation`]) so both [`materialize_table`]'s owned cells and

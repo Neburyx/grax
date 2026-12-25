@@ -2143,6 +2143,8 @@ fn build_grpc_graceful(
     let svc = GrpcAdapter::new(service, cfg).into_service();
     let svc = crate::request_checks::grpc_service(&checks, svc);
     let limit = checks.slow_client_timeout();
+    // Well inside the time the shutdown waits for this listener.
+    let quiet_limit = limit.min(checks.transport_join_limit() / 4);
 
     async move {
         tonic::transport::Server::builder()
@@ -2151,8 +2153,10 @@ fn build_grpc_graceful(
                 TcpListenerStream::new(listener).map(move |stream| {
                     let mut stopping = checks.listener_control().subscribe();
                     stream.map(|stream| {
-                        WriteLimited::new(stream, limit)
-                            .closing_on(Box::pin(async move { stopping.wait_for_stop().await }))
+                        WriteLimited::new(stream, limit).closing_on(
+                            Box::pin(async move { stopping.wait_for_stop().await }),
+                            quiet_limit,
+                        )
                     })
                 }),
                 async move { receiver.wait_for_stop().await }, // async move OWNS receiver (Send+'static)
@@ -4718,6 +4722,58 @@ mod phase5_tests {
                     assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
                     let batches = held.grpc_client.await.expect("gRPC client");
                     assert_successful_run_sequence(&batches, &["n"]);
+                    listeners_end(&service).await;
+                });
+        });
+    }
+
+    #[test]
+    fn a_stopping_listener_keeps_a_connection_whose_call_outlasts_the_client_limit() {
+        crate::hosted::bounded(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async {
+                    use crate::listener::ListenerOutcome;
+
+                    const LIMIT: Duration = Duration::from_millis(200);
+                    let db = TemporaryDatabase::create("held-call-stop");
+                    let (arrived_tx, arrived) = std::sync::mpsc::channel::<()>();
+                    let hold = Arc::new(CapLatch::new(arrived_tx));
+                    let _release = OpenOnDrop(&hold);
+                    let mut read_hook = TestHook::default();
+                    read_hook.pre_columns_hold = Some(Arc::clone(&hold));
+                    let config = ServerConfig {
+                        slow_client_timeout: LIMIT,
+                        ..ServerConfig::default()
+                    };
+                    let service = ExecutionService::start_with_test_hooks(
+                        db.clone(),
+                        config,
+                        read_hook,
+                        WriterHook::default(),
+                    )
+                    .expect("service starts");
+                    let held = one_request_held_on_each(&service, arrived).await;
+
+                    assert_eq!(
+                        service.listener_control().signal_stop(),
+                        Ok(SignalStopOutcome::Signalled)
+                    );
+                    // The client says nothing while its call is held, for many times the limit.
+                    let deadline = std::time::Instant::now() + LIMIT * 8;
+                    assert_eq!(
+                        held.grpc.join_until(deadline).await,
+                        ListenerOutcome::TimedOut,
+                        "a connection with a call in flight was closed"
+                    );
+
+                    hold.open();
+                    let batches = held.grpc_client.await.expect("gRPC client");
+                    assert_successful_run_sequence(&batches, &["n"]);
+                    held.http_client.await.expect("HTTP client");
+                    held.http.join_until(deadline + LIMIT * 8).await;
                     listeners_end(&service).await;
                 });
         });

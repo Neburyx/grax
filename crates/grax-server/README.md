@@ -461,10 +461,16 @@ permit and snapshot until it observes the cancellation at its next checkpoint an
 release is **eventual**, not instantaneous. Either way, no lock and no manual ticket table are
 involved.
 
-The listeners close a connection that takes nothing for `slow_client_timeout` while there is
-something to send, with every call on it; a client that takes anything in that time is kept, however
-slowly it reads. A stopping gRPC listener also closes a connection that has no call left and on which
-nothing has moved for that long.
+The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
+is something to send, with every call on it. The limit is on what the socket accepts, not on what the
+client reads: the socket accepts more only once the client has made room for it, which TCP reports in
+steps, so a client must still keep up a minimum rate, which depends on the buffers in between. The row
+channel has a limit of its own: a read whose channel stays full for `slow_client_timeout` is cancelled
+even though its connection is kept, so a client that takes longer than that over one batch of large
+rows loses the read (at 256 KiB/s, a batch of 8 MiB at the default 30 s).
+
+A stopping gRPC listener also closes a connection that has no call left and on which nothing has
+moved for `slow_client_timeout` or a quarter of the transport join deadline, whichever is less.
 
 ## Lifecycle
 

@@ -297,3 +297,12 @@ pub fn send_grpc_preface(address: SocketAddr) -> TcpStream {
     stream.write_all(&preface()).unwrap();
     stream
 }
+
+/// Read the response up to its first message, which shows the call is being served.
+pub fn read_first_grpc_data(stream: &mut TcpStream) {
+    loop {
+        if let (DATA, _, 1, _) = read_frame(stream).expect("a response") {
+            return;
+        }
+    }
+}

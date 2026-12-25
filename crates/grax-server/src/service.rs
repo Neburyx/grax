@@ -1917,6 +1917,14 @@ impl ExecutionService {
         self.config.slow_client_timeout
     }
 
+    /// How long a shutdown waits for the listeners to stop.
+    pub(crate) fn transport_join_limit(&self) -> std::time::Duration {
+        self.hosted_options()
+            .unwrap_or_default()
+            .deadlines
+            .transport_join
+    }
+
     /// The inclusive per-NDJSON-record byte cap used by the HTTP streaming body (Slice 15a).
     pub fn max_batch_bytes(&self) -> usize {
         self.config.max_batch_bytes

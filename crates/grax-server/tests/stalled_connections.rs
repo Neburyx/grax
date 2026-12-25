@@ -49,6 +49,15 @@ struct Server {
 
 impl Server {
     async fn start(transport: Transport, rows: i64, limit: Duration) -> Self {
+        Self::start_with(transport, rows, limit, ServerConfig::default()).await
+    }
+
+    async fn start_with(
+        transport: Transport,
+        rows: i64,
+        limit: Duration,
+        config: ServerConfig,
+    ) -> Self {
         let cleanup = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve("stalled-connection").expect("reserve"),
         );
@@ -56,7 +65,7 @@ impl Server {
         seed(&db, rows);
         let config = ServerConfig {
             slow_client_timeout: limit,
-            ..ServerConfig::default()
+            ..config
         };
         let mut options = HostedOptions::default();
         options.deadlines = ShutdownDeadlines::default();
@@ -76,6 +85,25 @@ impl Server {
             listener,
             transport,
         }
+    }
+
+    /// A server with one batch in the row channel, so that a read is still running when its client
+    /// stops, and is held until its response is dropped with the connection.
+    async fn start_stallable(transport: Transport) -> (Self, u64) {
+        let config = ServerConfig {
+            batch_channel_capacity: 1,
+            ..ServerConfig::default()
+        };
+        let server = Self::start_with(transport, ROWS, LIMIT, config).await;
+        let idle = server.service.reserved_bytes();
+        (server, idle)
+    }
+
+    async fn wait_for_the_connection_to_end(&self, idle: u64) {
+        assert!(
+            wait_until(BOUND, || self.service.reserved_bytes() == idle).await,
+            "the connection was kept"
+        );
     }
 
     /// Shut down, which waits for every connection of the listener to have ended.
@@ -98,40 +126,48 @@ impl Server {
 }
 
 /// Read the start of the response, which shows the server is sending it.
-fn read_start<const N: usize>(mut client: TcpStream) -> TcpStream {
-    let mut start = [0; N];
+fn read_status_line(mut client: TcpStream) -> TcpStream {
+    let mut start = [0; 15];
     client.read_exact(&mut start).expect("a response");
     client
 }
 
 #[tokio::test]
 async fn an_http_client_that_takes_nothing_is_disconnected() {
-    let server = Server::start(Transport::Http, BUFFERED_ROWS, LIMIT).await;
-    let client = send_http(server.listener.bound_addr(), WireFramingPreference::Json);
+    let (server, idle) = Server::start_stallable(Transport::Http).await;
+    let client = send_http(server.listener.bound_addr(), WireFramingPreference::Ndjson);
+    let mut client = tokio::task::spawn_blocking(move || read_status_line(client))
+        .await
+        .expect("the client");
 
+    server.wait_for_the_connection_to_end(idle).await;
     tokio::task::spawn_blocking(move || {
-        let mut client = read_start::<15>(client);
-        std::thread::sleep(LIMIT * 4);
+        let rest = read_to_close(&mut client, None);
         assert!(
-            read_to_close(&mut client, None).len() < ANSWER,
-            "the whole answer was still sent"
+            !rest.ends_with(b"\r\n0\r\n\r\n"),
+            "the whole response was still sent"
         );
     })
     .await
-    .expect("the client");
+    .expect("the client's end");
 
     server.stop().await;
 }
 
 #[tokio::test]
 async fn a_grpc_client_that_takes_nothing_is_disconnected() {
-    let server = Server::start(Transport::Grpc, ROWS, LIMIT).await;
+    let (server, idle) = Server::start_stallable(Transport::Grpc).await;
     let mut client = send_grpc(server.listener.bound_addr());
     widen(&mut client, WIDE_WINDOW);
+    let mut client = tokio::task::spawn_blocking(move || {
+        read_first_grpc_data(&mut client);
+        client
+    })
+    .await
+    .expect("the client");
 
+    server.wait_for_the_connection_to_end(idle).await;
     tokio::task::spawn_blocking(move || {
-        let mut client = read_start::<9>(client);
-        std::thread::sleep(LIMIT * 4);
         let rest = read_to_close(&mut client, None);
         assert!(
             rest.len() < ROWS as usize * BLOB,
@@ -139,7 +175,7 @@ async fn a_grpc_client_that_takes_nothing_is_disconnected() {
         );
     })
     .await
-    .expect("the client");
+    .expect("the client's end");
 
     server.stop().await;
 }
@@ -148,7 +184,7 @@ async fn a_grpc_client_that_takes_nothing_is_disconnected() {
 async fn a_shutdown_completes_with_a_stalled_http_reader() {
     let server = Server::start(Transport::Http, ROWS, LIMIT).await;
     let client = send_http(server.listener.bound_addr(), WireFramingPreference::Ndjson);
-    let client = tokio::task::spawn_blocking(move || read_start::<15>(client))
+    let client = tokio::task::spawn_blocking(move || read_status_line(client))
         .await
         .expect("the client");
 
@@ -161,12 +197,18 @@ async fn a_shutdown_completes_with_a_stalled_http_reader() {
 /// An HTTP/2 connection closes gracefully only once its client answers the server.
 #[tokio::test]
 async fn a_shutdown_completes_with_a_silent_grpc_connection() {
-    let server = Server::start(Transport::Grpc, 0, LIMIT).await;
+    // The client limit is as long as the shutdown waits for the listener, as by default.
+    let server = Server::start(Transport::Grpc, 0, BOUND).await;
     let client = send_grpc_preface(server.listener.bound_addr());
     // The server's settings: the connection is being served.
-    let client = tokio::task::spawn_blocking(move || read_start::<9>(client))
-        .await
-        .expect("the client");
+    let client = tokio::task::spawn_blocking(move || {
+        let mut client = client;
+        let mut settings = [0; 9];
+        client.read_exact(&mut settings).expect("the settings");
+        client
+    })
+    .await
+    .expect("the client");
 
     let began = Instant::now();
     server.stop().await;

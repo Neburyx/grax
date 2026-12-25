@@ -4,7 +4,8 @@
 //! them, and whatever they still hold, for as long as the connection stays open; past the limit the
 //! write fails and the connection is closed. A connection with nothing to write is not timed, until
 //! its listener is stopping: an HTTP/2 connection then stays open until its client answers, so one
-//! with no call left on which nothing moves for the limit is failed.
+//! with no call left on which nothing moves for a bound of its own is failed. That bound is short
+//! enough for the shutdown, which waits for the listeners, to see the connection end.
 //!
 //! The socket is not called writable again until much of its send buffer has drained, which takes a
 //! slow client longer than the limit. While it is taking nothing, a send is therefore tried directly
@@ -15,8 +16,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -30,6 +31,10 @@ use tokio::time::{Instant, Sleep};
 const TRIES_PER_LIMIT: u32 = 4;
 const SHORTEST_PAUSE: Duration = Duration::from_millis(1);
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// What a request can see of the connection it arrived on.
 #[derive(Clone, Default)]
 pub(crate) struct ConnectionHandle(Arc<Connection>);
@@ -37,17 +42,20 @@ pub(crate) struct ConnectionHandle(Arc<Connection>);
 #[derive(Default)]
 struct Connection {
     calls: AtomicUsize,
+    last_call_ended: Mutex<Option<Instant>>,
+    /// Woken when the last call ends.
+    idle: Mutex<Option<Waker>>,
 }
 
 impl ConnectionHandle {
     /// Count a call on the connection until what is returned is dropped.
     pub(crate) fn call(&self) -> Call {
-        self.0.calls.fetch_add(1, Ordering::Relaxed);
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
         Call(self.clone())
     }
 
     fn has_calls(&self) -> bool {
-        self.0.calls.load(Ordering::Relaxed) > 0
+        self.0.calls.load(Ordering::SeqCst) > 0
     }
 }
 
@@ -55,7 +63,14 @@ pub(crate) struct Call(ConnectionHandle);
 
 impl Drop for Call {
     fn drop(&mut self) {
-        (self.0).0.calls.fetch_sub(1, Ordering::Relaxed);
+        let connection = &(self.0).0;
+        *lock(&connection.last_call_ended) = Some(Instant::now());
+        if connection.calls.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let idle = lock(&connection.idle).take();
+            if let Some(idle) = idle {
+                idle.wake();
+            }
+        }
     }
 }
 
@@ -126,7 +141,9 @@ pub(crate) struct WriteLimited {
     /// When bytes last moved, either way.
     last_moved: Instant,
     stop: Option<Stop>,
-    /// Set once the listener is stopping: when to look at the connection next.
+    /// How long nothing may move on a connection with no call, once the listener is stopping.
+    quiet_limit: Duration,
+    /// Set once the listener is stopping: wakes when the connection has been quiet that long.
     closing: Option<Pin<Box<Sleep>>>,
 }
 
@@ -139,23 +156,30 @@ impl WriteLimited {
             stalled: None,
             last_moved: Instant::now(),
             stop: None,
+            quiet_limit: limit,
             closing: None,
         }
     }
 
     /// Fail the connection if, once `stop` has resolved, it has no call and nothing moves on it
-    /// for the limit.
-    pub(crate) fn closing_on(mut self, stop: Stop) -> Self {
+    /// for `quiet_limit`.
+    pub(crate) fn closing_on(mut self, stop: Stop, quiet_limit: Duration) -> Self {
         self.stop = Some(stop);
+        self.quiet_limit = quiet_limit;
         self
     }
 
+    /// How long to wait before trying a socket that is taking nothing again. A stopping connection
+    /// is tried often enough for what its socket takes to be seen within the quiet limit.
     fn pause(&self) -> Duration {
-        (self.limit / TRIES_PER_LIMIT).max(SHORTEST_PAUSE)
+        let limit = match self.closing {
+            Some(_) => self.limit.min(self.quiet_limit),
+            None => self.limit,
+        };
+        (limit / TRIES_PER_LIMIT).max(SHORTEST_PAUSE)
     }
 
     fn check_wanted(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        let pause = self.pause();
         if self
             .stop
             .as_mut()
@@ -163,18 +187,31 @@ impl WriteLimited {
         {
             self.stop = None;
             self.last_moved = Instant::now();
-            self.closing = Some(Box::pin(tokio::time::sleep(pause)));
+            self.closing = Some(Box::pin(tokio::time::sleep(self.quiet_limit)));
+            if let Some((_, next)) = self.stalled.as_mut() {
+                next.as_mut().reset(Instant::now());
+            }
         }
-        let Some(look) = self.closing.as_mut() else {
+        let Some(quiet) = self.closing.as_mut() else {
             return Ok(());
         };
-        while look.as_mut().poll(cx).is_ready() {
-            if !self.connection.has_calls() && self.last_moved.elapsed() >= self.limit {
+        loop {
+            // Left before the calls are counted, so the last one cannot end unseen.
+            *lock(&self.connection.0.idle) = Some(cx.waker().clone());
+            if self.connection.has_calls() {
+                return Ok(());
+            }
+            let moved = lock(&self.connection.0.last_call_ended)
+                .map_or(self.last_moved, |ended| ended.max(self.last_moved));
+            let due = moved + self.quiet_limit;
+            if Instant::now() >= due {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            look.as_mut().reset(Instant::now() + pause);
+            quiet.as_mut().reset(due);
+            if quiet.as_mut().poll(cx).is_pending() {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     fn write_timed(
@@ -281,8 +318,8 @@ mod tests {
         let address = listener.local_addr().expect("address");
         let _client = TcpStream::connect(address).await.expect("connect");
         let (stream, _) = listener.accept().await.expect("accept");
-        let mut server =
-            WriteLimited::new(stream, LIMIT).closing_on(Box::pin(std::future::ready(())));
+        let mut server = WriteLimited::new(stream, LIMIT * 100)
+            .closing_on(Box::pin(std::future::ready(())), LIMIT);
         let call = server.connection.call();
         let mut byte = [0];
 

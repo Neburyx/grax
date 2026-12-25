@@ -63,7 +63,9 @@ rustix.workspace = true
 # unified on for this crate's own test and bench targets by the self dev-dependency below, so no
 # gate stage or command line names it.
 occupier-hold = []
-# Test seam: `GRAX_HOST_SELECTOR` names a failure of the start. Unified on as `occupier-hold` is.
+# Test seam: `GRAX_HOST_SELECTOR` names a failure or a hold. Unified on as `occupier-hold` is, which
+# the read hold needs. `cargo xtask production-binary` checks that the release server holds none of the
+# texts of `src/host/seam_texts.rs`.
 host-selectors = []
 
 [build-dependencies]

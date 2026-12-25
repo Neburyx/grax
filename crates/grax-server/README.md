@@ -552,6 +552,10 @@ shutdown has closed admission.
 | `store_open_reads`, `store_open_reads_max`, `store_oldest_read_age_seconds`, `store_oldest_snapshot_age_seconds` | reads open and their limit, and the age of the oldest read and engine snapshot |
 | `store_recovery_open_seconds`, `store_recovery_log_bytes_before_open` | how long the open took, and the log bytes there before it (not what was replayed) |
 | `store_health_state`, `store_background_errors` | 1 for the current health state, and the engine's count of background errors since open |
+| `store_readiness`, `store_readiness_reason`, `store_readiness_generation` | the answer `GET /health` gives, its reasons and its generation, taken at the scrape |
+| `store_service_state`, `store_memory_pressure`, `store_observed_storage_health` | the service's state, the memory pressure that can be claimed, and the health the last poll found |
+| `store_readiness_hold_condition_observed`, `store_readiness_hold_remaining_seconds` | for a condition that is still held: how it was last seen and how much longer it counts; no series otherwise |
+| `store_resident_over_memory_ceiling` | 1 while resident memory is above the memory ceiling; readiness does not change with it |
 | `store_scheduler_state`, `store_scheduler_consecutive_failures`, `store_scheduler_backoff_at_ceiling` | the index scheduler's state, its failed ticks in a row and whether it retries at its longest interval |
 | `store_scheduler_segments_started_total`, `store_scheduler_idle_waits_total` | work segments started and waits with no work |
 | `store_scheduler_failing_subjects`, `store_scheduler_failures_truncated`, `store_scheduler_tick_ended_by` | failing background work by kind and error code, whether the list was cut, and what ended the last tick |

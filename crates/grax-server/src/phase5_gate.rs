@@ -9663,3 +9663,127 @@ async fn write_coalescing_a_member_cancelled_after_dequeue_but_before_its_own_tu
         "sentinel + M0 + M2 committed; M1 alone was excluded, its exclusion did not touch M0 or M2"
     );
 }
+
+// ---- A queued change past its deadline gives the deadline on both transports -----------------------
+
+#[tokio::test]
+async fn a_queued_index_change_or_profile_past_its_deadline_is_a_deadline_on_both_transports() {
+    const STATEMENTS: [&str; 2] = [
+        "CREATE INDEX ON :QueuedPast(name)",
+        "PROFILE CREATE (:QueuedPast {name: 'x'})",
+    ];
+    let path = tmp_path("queued-past-deadline");
+    let _g = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    let baseline = node_count(&db);
+
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+    let entry = std::sync::Arc::new(Latch::new(arrived_tx));
+    let hook = WriterHook {
+        entry_latch: Some(std::sync::Arc::clone(&entry)),
+        ..WriterHook::default()
+    };
+    let svc = ExecutionService::start_with_test_hooks(
+        db.clone(),
+        ServerConfig::default(),
+        TestHook::default(),
+        hook,
+    )
+    .expect("start hooked service");
+    let adapter = grpc_adapter(&svc);
+    let app = crate::http::router(std::sync::Arc::clone(&svc), 1_000_000);
+
+    let mut sentinel = run_stream(
+        &adapter,
+        grpc_run("CREATE (:QueuedPastSentinel)", proto::ExecutionMode::Write),
+    )
+    .await
+    .expect("sentinel stream");
+    assert!(poll_next_once(&mut sentinel).is_pending());
+    arrived_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the sentinel holds the writer at entry");
+
+    let mut grpc_targets = Vec::new();
+    let mut http_targets = Vec::new();
+    for statement in STATEMENTS {
+        let mut request = grpc_run(statement, proto::ExecutionMode::Write);
+        request.get_mut().requested_deadline = Some(proto::RequestedDeadline { timeout_ms: 100 });
+        let mut target = run_stream(&adapter, request).await.expect("target stream");
+        assert!(
+            poll_next_once(&mut target).is_pending(),
+            "{statement} queued"
+        );
+        grpc_targets.push(target);
+
+        let request = WireRequest {
+            query_handle: next_query_handle(),
+            requested_deadline: Some(grax_wire::WireRequestedDeadline { timeout_ms: 100 }),
+            statement: statement.to_owned(),
+            params: BTreeMap::new(),
+            mode: WireExecutionMode::Write,
+            framing: WireFramingPreference::Json,
+            format_version: WIRE_VERSION,
+        };
+        let request = HttpRequest::builder()
+            .header("host", "localhost")
+            .method("POST")
+            .uri("/query")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                grax_wire::to_json(&request).expect("encode request"),
+            ))
+            .expect("build request");
+        http_targets.push(tokio::spawn(app.clone().oneshot(request)));
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    entry.open();
+    let _ = next_ok(&mut sentinel).await;
+
+    for (statement, mut target) in STATEMENTS.into_iter().zip(grpc_targets) {
+        let error = target
+            .next()
+            .await
+            .expect("an item")
+            .expect_err("the queued target is refused");
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{statement}");
+        let detail = proto::ErrorDetail::decode(error.details()).expect("error detail");
+        assert_eq!(
+            detail.code,
+            proto::ErrorCode::DeadlineExceeded as i32,
+            "{statement}"
+        );
+        assert_eq!(
+            detail.message,
+            ErrorCode::DeadlineExceeded.public_message(),
+            "{statement}"
+        );
+    }
+    for (statement, target) in STATEMENTS.into_iter().zip(http_targets) {
+        let response = target.await.expect("task").expect("route");
+        assert_eq!(
+            response.status(),
+            StatusCode::GATEWAY_TIMEOUT,
+            "{statement}"
+        );
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let terminal = grax_wire::decode_terminal_envelope(&body).expect("terminal");
+        assert!(
+            matches!(
+                terminal.body,
+                grax_wire::WireTerminalBody::Reason {
+                    reason: grax_wire::WireTerminalReason::Deadline,
+                    ..
+                }
+            ),
+            "{statement}: {:?}",
+            terminal.body
+        );
+    }
+    assert_eq!(node_count(&db), baseline + 1, "only the sentinel landed");
+    drop(adapter);
+    drop(app);
+    drop(svc);
+}

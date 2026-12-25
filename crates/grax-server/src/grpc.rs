@@ -71,6 +71,7 @@ use grax_wire::{
 
 use crate::capabilities::MAX_HEALTH_RESPONSE_ENCODED_BYTES;
 use crate::config::{canonical_timeout_millis, NormalizedQueryDeadline};
+use crate::http::{PARTIAL_PLAN_HEADER, PARTIAL_PLAN_OMITTED};
 use crate::lifecycle::ShutdownResult;
 use crate::query_registry::{QueryHandle, QueryRegistration, QueryTerminalOutcome};
 use crate::read_executor::ServerReadBatch;
@@ -188,6 +189,11 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
     }
 }
 
+/// The largest encoded `ErrorDetail`. It travels base64-encoded, a third larger, in the trailers,
+/// and a client on default settings takes 16 KiB of them; past four times that it closes the
+/// connection.
+const MAX_ERROR_DETAIL_BYTES: usize = 6 * 1024;
+
 /// Build a sanitized [`Status`] for a typed Grax failure (decision D8).
 ///
 /// - `code` comes only from [`grpc_code_for`];
@@ -195,9 +201,10 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
 ///   parameter, path, storage message, or panic payload;
 /// - the details carry a prost-encoded [`proto::ErrorDetail`] with the lossless [`WireErrorCode`],
 ///   the wire format version, the same sanitized message, and the partial PROFILE plan **when it is
-///   representable** — an over-deep document is omitted rather than emitted, so the failure's code
-///   and message still reach the client and the detail stays decodable (ADR-064: the partial plan is
-///   optional detail, never a result by itself);
+///   representable and fits** — an over-deep document, or one that would take the detail past
+///   [`MAX_ERROR_DETAIL_BYTES`], is omitted and [`PARTIAL_PLAN_HEADER`] says so, so the failure's
+///   code and message still reach the client (ADR-064: the partial plan is optional detail, never a
+///   result by itself);
 /// - the metadata carries the server-owned `x-request-id`.
 pub fn status_for(
     code: ErrorCode,
@@ -205,19 +212,34 @@ pub fn status_for(
     partial_plan: Option<&WirePlanDocument>,
 ) -> Status {
     let message = code.public_message().to_owned();
-    let detail = proto::ErrorDetail {
+    let mut detail = proto::ErrorDetail {
         format_version: WIRE_VERSION.0,
         code: i32::from(proto::wire_error_code_to_proto(WireErrorCode::from(code))),
         message: message.clone(),
-        // An over-deep partial PROFILE plan is dropped rather than emitted: the failure's code and
-        // sanitized message stay definitive, whereas an unrepresentable plan would make the whole
-        // detail undecodable by every consumer. ADR-064's partial plan is never a result by itself.
-        partial_plan: partial_plan
-            .and_then(|plan| proto::wire_plan_document_to_proto_checked(plan).ok()),
+        partial_plan: None,
     };
-    let details = Bytes::from(proto::encode_error_detail(&detail));
-
+    let mut details = proto::encode_error_detail(&detail);
     let mut metadata = MetadataMap::new();
+    if let Some(plan) = partial_plan {
+        let with_plan = proto::wire_plan_document_to_proto_checked(plan)
+            .ok()
+            .map(|plan| {
+                detail.partial_plan = Some(plan);
+                proto::encode_error_detail(&detail)
+            })
+            .filter(|encoded| encoded.len() <= MAX_ERROR_DETAIL_BYTES);
+        match with_plan {
+            Some(encoded) => details = encoded,
+            None => {
+                metadata.insert(
+                    PARTIAL_PLAN_HEADER,
+                    MetadataValue::from_static(PARTIAL_PLAN_OMITTED),
+                );
+            }
+        }
+    }
+    let details = Bytes::from(details);
+
     match MetadataValue::try_from(request_id) {
         Ok(value) => {
             metadata.insert(REQUEST_ID_METADATA_KEY, value);
@@ -239,10 +261,24 @@ pub fn status_for(
 /// through [`ServerQueryError::into_statement_failure`], so a dispatch/statement failure's ADR-064
 /// partial PROFILE plan (if any) reaches the client via the `ErrorDetail` details payload; every other
 /// cause is a code-only [`Status`].
-fn status_for_query_error(error: ServerQueryError, request_id: &str) -> Status {
-    let failure = error.into_statement_failure();
-    let plan = failure.partial_plan.clone().map(WirePlanDocument::from);
-    status_for(failure.code, request_id, plan.as_ref())
+///
+/// `code` is the failure's answer, which for an admitted statement is the recorded terminal's and
+/// not always the error's own.
+fn status_for_query_error(error: ServerQueryError, code: ErrorCode, request_id: &str) -> Status {
+    let plan = error
+        .into_statement_failure()
+        .partial_plan
+        .map(WirePlanDocument::from);
+    status_for(code, request_id, plan.as_ref())
+}
+
+/// The code of a failed dispatch. An admitted statement is answered from its recorded terminal, as
+/// over HTTP: a deadline that passed in the writer's queue refuses the commit as `Cancelled`.
+fn dispatch_error_code(registration: &QueryRegistration, error: &ServerQueryError) -> ErrorCode {
+    match registration.terminal_outcome() {
+        Some(winner) if registration.was_admitted() => crate::http::admitted_error_code(winner),
+        _ => error.code(),
+    }
 }
 
 /// The tunable byte limits + listener policy of the [`GrpcAdapter`]/[`serve_grpc`] (Phase 5 Slices
@@ -730,20 +766,21 @@ struct PendingDispatch {
 }
 
 struct PendingDisconnect {
-    registration: Option<QueryRegistration>,
+    registration: QueryRegistration,
+    armed: bool,
     cancellation: CancellationToken,
 }
 
 impl PendingDisconnect {
     fn disarm(&mut self) {
-        self.registration = None;
+        self.armed = false;
     }
 }
 
 impl Drop for PendingDisconnect {
     fn drop(&mut self) {
-        if let Some(registration) = &self.registration {
-            registration
+        if self.armed {
+            self.registration
                 .claim_cause_and_cancel(QueryTerminalOutcome::disconnect(), &self.cancellation);
         }
     }
@@ -924,8 +961,15 @@ impl Stream for RunStream {
                             this.access.lane = lane;
                             match result {
                                 Err(error) => {
-                                    let grax_code = error.code();
-                                    let status = status_for_query_error(error, &pending.request_id);
+                                    let grax_code = dispatch_error_code(
+                                        &pending.dispatch.disconnect.registration,
+                                        &error,
+                                    );
+                                    let status = status_for_query_error(
+                                        error,
+                                        grax_code,
+                                        &pending.request_id,
+                                    );
                                     this.access.status = status.code();
                                     this.access.grax_code = Some(grax_code);
                                     this.access.reached_terminal = true;
@@ -1375,7 +1419,8 @@ impl Grax for GrpcAdapter {
             }
         };
         let pending_disconnect = PendingDisconnect {
-            registration: Some(query_registration.clone()),
+            registration: query_registration.clone(),
+            armed: true,
             cancellation: cancellation.clone(),
         };
         let control =

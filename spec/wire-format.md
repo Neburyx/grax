@@ -281,7 +281,9 @@ its code (only a failure to build or encode the answer itself is still an error 
 {"format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false},"body":{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}
 ```
 
-Its `body` is of kind `error` or `reason`, as above, and it never has a `partial_plan`. A `reason`
+One failure is answered with an error response instead: a `PROFILE` that fails while running and
+has a partial plan to send (see "Partial PROFILE failures"). A terminal object's `body` is of kind
+`error` or `reason`, as above, and it never has a `partial_plan`. A `reason`
 answer has status 504 for `deadline` and 503 for `cancelled` and `administrative_termination`. With
 `ndjson` framing the last line is the terminal record; a `header` may come before it, also under a
 status other than 200. Once a 200 stream has started, the status cannot change and the failure is in
@@ -888,14 +890,21 @@ request was not applied; `IO_ERROR` or `INTERNAL_ERROR` alone says neither.
 ### Partial PROFILE failures
 
 A partial PROFILE failure adds `partial_plan` with the exact `WirePlanDocument` shape, **when
-that document is representable**. gRPC sends it in the error details. `POST /query` does not send it:
-a PROFILE that fails while running is answered with a terminal object, which has no such member.
-A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather than emitted, because the
-failure's `code` and sanitized `message` are its definitive content while the partial plan is
-optional detail that is never a result by itself.
-Emitting an over-deep document would instead make the whole failure undecodable. A client therefore
-treats an absent `partial_plan` as "no annotated plan is available", never as a different failure.
-The example shows the shape of the document only; as said above, `POST /query` does not send it:
+that document is representable and fits**. The failure's `code` and sanitized `message` always
+arrive; the plan is optional detail that is never a result by itself.
+
+- `POST /query` sends it in an error response (not a terminal object), with the same code and HTTP
+  status, when that whole response is within the server's response limit. The error response has no
+  `handle` or `effective_deadline`, and is `application/json` under either framing. A failure with a
+  `reason` (deadline, cancellation, administrative termination) stays a terminal object and carries
+  no plan.
+- gRPC sends it in the error details when the encoded `ErrorDetail` is at most 6144 bytes. The
+  details travel base64-encoded in the trailers, which a client on default settings caps at 16 KiB.
+
+A plan that is not sent, for its size, its depth (over `MAX_NESTING_DEPTH`) or because the answer is
+a `reason`, is marked by `x-grax-partial-plan: omitted`, an HTTP response header and a gRPC trailer.
+A client treats an absent `partial_plan` as "no annotated plan is available", never as a different
+failure. The shape of an error response with a plan:
 
 ```json
 {"format_version":3,"code":"RESOURCE_LIMIT","message":"The operation exceeded a configured resource limit.","partial_plan":{"segments":[{"id":0,"name":"Projection","args":[],"children":[],"profile":{"rows":2,"work":3,"time_coarse":"17000"}}]}}

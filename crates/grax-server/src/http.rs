@@ -160,6 +160,21 @@ fn reason_error_code(reason: WireTerminalReason) -> ErrorCode {
     }
 }
 
+/// The response header, and gRPC trailer, of a failed `PROFILE` whose partial plan was left out.
+pub(crate) const PARTIAL_PLAN_HEADER: &str = "x-grax-partial-plan";
+pub(crate) const PARTIAL_PLAN_OMITTED: &str = "omitted";
+
+/// The `ErrorCode` an admitted query that failed is answered with: its winning terminal's.
+pub(crate) fn admitted_error_code(winner: QueryTerminalOutcome) -> ErrorCode {
+    match winner {
+        QueryTerminalOutcome::Reason(reason) => reason_error_code(reason),
+        QueryTerminalOutcome::Error(code) => code,
+        // Unreachable on every admitted-failure call site: a `Clean` winner never accompanies an
+        // `Err` result.
+        QueryTerminalOutcome::Clean => ErrorCode::InternalError,
+    }
+}
+
 /// S3a-c Stories 15 and 17: project an admitted query's winning terminal outcome into its stable
 /// `ErrorCode` and existing terminal envelope. HTTP derives its status from the returned code; gRPC
 /// embeds the same envelope in its existing `RowBatch::Terminal` carrier. The winner is authoritative
@@ -171,30 +186,16 @@ pub(crate) fn admitted_terminal_envelope(
     effective_deadline: Option<NormalizedQueryDeadline>,
     rows_returned: u64,
 ) -> (ErrorCode, WireTerminalEnvelope) {
-    let (code, body) = match winner {
-        QueryTerminalOutcome::Reason(reason) => (
-            reason_error_code(reason),
-            WireTerminalBody::Reason {
-                reason,
-                stats: WireTerminalStats { rows_returned },
-            },
-        ),
-        QueryTerminalOutcome::Error(code) => (
-            code,
-            WireTerminalBody::Error {
-                code: WireErrorCode::from(code),
-                message: code.public_message().to_owned(),
-            },
-        ),
-        // Unreachable on every admitted-failure call site (a `Clean` winner never accompanies an
-        // `Err` result), kept as a defensive, non-panicking fallback.
-        QueryTerminalOutcome::Clean => (
-            ErrorCode::InternalError,
-            WireTerminalBody::Error {
-                code: WireErrorCode::from(ErrorCode::InternalError),
-                message: ErrorCode::InternalError.public_message().to_owned(),
-            },
-        ),
+    let code = admitted_error_code(winner);
+    let body = match winner {
+        QueryTerminalOutcome::Reason(reason) => WireTerminalBody::Reason {
+            reason,
+            stats: WireTerminalStats { rows_returned },
+        },
+        QueryTerminalOutcome::Error(_) | QueryTerminalOutcome::Clean => WireTerminalBody::Error {
+            code: WireErrorCode::from(code),
+            message: code.public_message().to_owned(),
+        },
     };
     let envelope = WireTerminalEnvelope {
         format_version: WIRE_VERSION,
@@ -1043,24 +1044,41 @@ async fn handle_query_inner(
         .await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(_error) if terminal_registration.was_admitted() => {
+        Err(error) if terminal_registration.was_admitted() => {
             let winner = terminal_registration
                 .terminal_outcome()
                 .expect("an admitted query that failed always has a claimed terminal winner");
+            // A failed PROFILE's plan goes out in an error response, which has a member for it. A
+            // terminal object has none, and a reason answer stays a terminal object.
+            let failure = error.into_statement_failure();
+            let has_plan = failure.partial_plan.is_some();
+            if let QueryTerminalOutcome::Error(code) = winner {
+                if let Some(body) = error_body_with_plan(code, &failure, state.max_response_bytes) {
+                    *code_out = Some(code);
+                    return Ok(json_response(http_status_for(code), body));
+                }
+            }
             let (code, envelope) = admitted_terminal_envelope(
                 query_handle.clone(),
                 winner,
                 terminal_registration.effective_deadline(),
                 0,
             );
-            return encode_admitted_terminal(
+            let mut response = encode_admitted_terminal(
                 framing,
                 http_status_for(code),
                 code,
                 envelope,
                 state.max_response_bytes,
                 code_out,
-            );
+            )?;
+            if has_plan {
+                response.headers_mut().insert(
+                    PARTIAL_PLAN_HEADER,
+                    HeaderValue::from_static(PARTIAL_PLAN_OMITTED),
+                );
+            }
+            return Ok(response);
         }
         Err(error) => return Err(HttpAdapterError::Query(error)),
     };
@@ -1584,6 +1602,18 @@ fn ndjson_stream_response_with_status(status: StatusCode, body: NdjsonBody) -> R
         Body::new(body),
     )
         .into_response()
+}
+
+/// The error response of `code` that carries `failure`'s partial plan, when it has one that can be
+/// encoded within `cap`.
+fn error_body_with_plan(
+    code: ErrorCode,
+    failure: &StatementFailure,
+    cap: usize,
+) -> Option<Vec<u8>> {
+    let plan = failure.partial_plan.clone()?;
+    let response = convert_failure(&StatementFailure::with_partial_plan(code, plan));
+    encode_buffered_json_value(&response, cap).ok()
 }
 
 /// The uniform error response (Slice 14a, Design Decisions D2/D2b): the status is [`err`'s exhaustive

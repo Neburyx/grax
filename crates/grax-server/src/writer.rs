@@ -3324,16 +3324,16 @@ fn process_batch(
                     panic_location.as_deref(),
                 );
                 match slot.borrow_mut().take() {
-                    Some(win) => finish_batch_member_committed(
-                        &mut owners[idx],
-                        win,
-                        #[cfg(test)]
-                        hook,
-                        Err(stopped(
-                            &owners[idx].commit_mark,
-                            ServerWriteError::Panicked,
-                        )),
-                    ),
+                    Some(win) => {
+                        let error = stopped(&owners[idx].commit_mark, ServerWriteError::Panicked);
+                        finish_batch_member_committed(
+                            &mut owners[idx],
+                            win,
+                            #[cfg(test)]
+                            hook,
+                            Err(error),
+                        );
+                    }
                     None => finish_batch_member_edge5(
                         &mut owners[idx],
                         #[cfg(test)]

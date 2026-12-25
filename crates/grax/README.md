@@ -79,7 +79,7 @@ attempt to deliver the response** — a disconnected client may never receive th
 recorded outcome is unaffected — and once fsync begins a durable commit is never interrupted.
 `Unknown` is answered as `OUTCOME_UNKNOWN`: the engine's commit failed without proving that nothing
 was written, or the server's execution of the write stopped unexpectedly after that commit had
-begun. In process, the same case is the error code `OutcomeUnknown`; read the data back before
+begun. In process, a commit that failed this way is the error code `OutcomeUnknown`; read the data back before
 you repeat the write.
 
 ## Streaming `ResultSet`

@@ -235,7 +235,7 @@ A completed request answers 200. With `json` framing the body is one object, sen
 `application/json`:
 
 ```json
-{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"rows","columns":["n"],"rows":[[1]],"stats":{"rows_returned":1}}}
+{"format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":30000,"clamped":false},"body":{"kind":"rows","columns":["n"],"rows":[[1]],"stats":{"rows_returned":1}}}
 ```
 
 `handle` is the request's `query_handle`. `effective_deadline` is the deadline applied,
@@ -251,7 +251,7 @@ server allows. `body` is one of:
 | `committed` | none | a change that was saved but whose full answer could not be delivered |
 
 `columns` is a list of names, `rows` a list of rows, each a list of values in column order, and
-`stats` is `{"rows_returned":N}`.
+`stats` is `{"rows_returned":N}`. `PROFILE` of an index change is refused as `UNSUPPORTED_STATEMENT`.
 
 With `ndjson` framing the answer is sent as `application/x-ndjson`, one JSON object a line. A read
 gives a `header`, then zero or more `row` records, then one `terminal`:
@@ -282,9 +282,12 @@ its code (only a failure to build or encode the answer itself is still an error 
 {"format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false},"body":{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}
 ```
 
-Its `body` is of kind `error` or `reason`, as above, and it never has a `partial_plan`. With `ndjson`
-framing it is one `terminal` record. Once a 200 stream has started, the status cannot change and the
-failure is in the terminal record. A client must be able to read both shapes.
+Its `body` is of kind `error` or `reason`, as above, and it never has a `partial_plan`. A `reason`
+answer has status 504 for `deadline` and 503 for `cancelled` and `administrative_termination`. With
+`ndjson` framing the last line is the terminal record; a `header` may come before it, also under a
+status other than 200. Once a 200 stream has started, the status cannot change and the failure is in
+the terminal record. Such a stream can also be cut with no terminal, when a row or the terminal
+itself cannot be encoded. A client must be able to read both shapes.
 
 ## Versioning and byte limits
 
@@ -653,7 +656,9 @@ scans `prop_index`.
 
 An error response has `format_version`, `code`, and `message`. It is what a request turned away
 before admission gets. **Most failures of `POST /query` come after admission** and carry `code` and
-`message` under `body` instead, or a `reason` and no code (see "Failed requests").
+`message` under `body` instead, or a `reason` and no code (see "Failed requests"). Every route uses
+this form for its failures, and it is always sent as `application/json`, also when `ndjson` framing
+was asked for.
 
 ```json
 {"format_version":3,"code":"SYNTAX_ERROR","message":"The statement is not valid."}
@@ -725,7 +730,7 @@ The HTTP status follows from the code:
 | 504 | `DEADLINE_EXCEEDED` |
 
 Two cases differ. A request body that cannot be read or decoded is 400 whatever its code, so
-`CODEC_ERROR` and `RESOURCE_LIMIT` can come with 400. A wrong content type is `INVALID_ARGUMENT`
+`CODEC_ERROR` can come with 400. A wrong content type is `INVALID_ARGUMENT`
 with 415.
 
 ### Refused requests
@@ -761,10 +766,12 @@ a change that was saved can be answered `STORAGE_UNAVAILABLE`, so check before r
 A partial PROFILE failure adds `partial_plan` with the exact `WirePlanDocument` shape, **when
 that document is representable**. gRPC sends it in the error details. `POST /query` does not send it:
 a PROFILE that fails while running is answered with a terminal object, which has no such member.
-A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather than emitted, because the failure's `code` and sanitized `message` are its
-definitive content while the partial plan is optional detail that is never a result by itself.
+A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather than emitted, because the
+failure's `code` and sanitized `message` are its definitive content while the partial plan is
+optional detail that is never a result by itself.
 Emitting an over-deep document would instead make the whole failure undecodable. A client therefore
-treats an absent `partial_plan` as "no annotated plan is available", never as a different failure:
+treats an absent `partial_plan` as "no annotated plan is available", never as a different failure.
+The example shows the shape of the document only; as said above, `POST /query` does not send it:
 
 ```json
 {"format_version":3,"code":"RESOURCE_LIMIT","message":"The operation exceeded a configured resource limit.","partial_plan":{"segments":[{"id":0,"name":"Projection","args":[],"children":[],"profile":{"rows":2,"work":3,"time_coarse":"17000"}}]}}

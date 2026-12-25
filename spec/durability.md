@@ -314,9 +314,14 @@ reported open and refuses nothing; only backup's space preflight enforces.
   `SKIP` window: when the statement changes what its `MATCH` finds (a delete, a removed label, a
   filter on the property being set), later windows pass over rows that were never processed, with no
   error. If the change removes a row from the match, repeat the same statement with `LIMIT` alone
-  (`MATCH (n:P) WHERE n.done IS NULL WITH n LIMIT 1000 SET n.done = true`) until the match is empty.
-  Otherwise page by a key that is unique and that the statement does not change
-  (`WHERE n.k > $last WITH n ORDER BY n.k LIMIT 1000`), passing the last key done to the next batch.
+  until it returns 0:
+  `MATCH (n:P) WHERE n.done IS NULL WITH n LIMIT 1000 SET n.done = true RETURN count(n)`.
+  Otherwise page by a key. Every row must have it, all values of one type and each one different, and
+  the statement must not change it. Nothing enforces this: a row without the key, or one that ties
+  with the last row of a batch, is skipped. The first batch is
+  `MATCH (n:P) WITH n ORDER BY n.k LIMIT 1000 SET n.done = true RETURN n.k`, and each later one is
+  `MATCH (n:P) WHERE n.k > $last WITH n ORDER BY n.k LIMIT 1000 SET n.done = true RETURN n.k`,
+  with `$last` the largest key the batch before returned, until no row comes back.
 - **Governed memory for the pending write.** A foreground `WriteTxn` reserves its logical byte
   charge on the per-`Database` governor (the write-overlay class) as the charge grows, and releases
   the reservation when the transaction ends (commit, rollback, drop, failure, panic or unwind),

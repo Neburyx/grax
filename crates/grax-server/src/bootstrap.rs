@@ -142,6 +142,20 @@ impl fmt::Display for BootstrapLoggingError {
 
 impl std::error::Error for BootstrapLoggingError {}
 
+/// Every name the configuration has: each diagnostic label, each key a table of the file may
+/// hold, each override name and the two override sources.
+pub(crate) fn configuration_names() -> Vec<String> {
+    let labels = parser::CONFIG_KEYS
+        .iter()
+        .map(|key| key.label())
+        .chain(parser::EXTENDED_VALUE_KEYS.iter().map(|key| key.label()));
+    labels
+        .chain(parser::table_keys())
+        .map(str::to_owned)
+        .chain(overrides::override_names())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

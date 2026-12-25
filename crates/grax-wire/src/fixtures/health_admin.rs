@@ -179,6 +179,14 @@ fn admin_cases(cases: &mut Vec<FixtureCase>) {
         progress: Some("3".to_owned()),
     };
     cases.push(json_case(Admin, "index_job", &job));
+    let failed = WireIndexJob {
+        job_id: 1,
+        generation: 1,
+        state: WireIndexJobState::Failed,
+        error: Some("The index build failed.".to_owned()),
+        ..job
+    };
+    cases.push(json_case(Admin, "index_job_failed", &failed));
     let list = WireIndexList {
         format_version: WireVersion::CURRENT,
         indexes: vec![WireIndexDescriptor {

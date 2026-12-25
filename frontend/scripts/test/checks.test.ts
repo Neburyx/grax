@@ -113,13 +113,13 @@ it('runs both stream cases, or all but exactly the full one', () => {
 });
 
 const CELLS_TEST = '/w/packages/wire/test/fixtures/cells.test.ts';
-const ids = Array.from({ length: 147 }, (_, at) => `cell.c${at}`);
+const ids = Array.from({ length: 150 }, (_, at) => `cell.c${at}`);
 const decoded = ids.map((id, at) => ({
   name: `${CELLS_TEST}: fixture cells > ${[`decodes ${id}`, `refuses ${id} as syntax`, `leaves ${id} unread`][at % 3]}`,
   status: 'passed',
 }));
 
-it('asks for every case of the corpus to be decoded, refused or left once, and for 147', () => {
+it('asks for every case of the corpus to be decoded, refused or left once, and for 150', () => {
   expect(corpusProblems(ids, decoded)).toEqual([]);
   const missed = ['not decoded, refused or left once: cell.c0'];
   const [first = { name: '', status: '' }, ...rest] = decoded;
@@ -132,7 +132,7 @@ it('asks for every case of the corpus to be decoded, refused or left once, and f
   ]) {
     expect(corpusProblems(ids, results)).toEqual(missed);
   }
-  expect(corpusProblems(ids.slice(1), decoded)).toEqual(['the corpus has 146 JSON cases, not 147']);
+  expect(corpusProblems(ids.slice(1), decoded)).toEqual(['the corpus has 149 JSON cases, not 150']);
 });
 
 const fixtures = [

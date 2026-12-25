@@ -50,6 +50,7 @@ mod watchdog;
 #[cfg(all(test, unix))]
 mod watchdog_tests;
 
+pub(crate) use args::surface_names;
 pub use stop::HostStop;
 
 use std::ffi::OsString;

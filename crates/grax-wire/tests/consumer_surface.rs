@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use syn::ext::IdentExt;
 use syn::visit::Visit;
 
+use grax_wire::accepted_members;
 use grax_wire::fixtures::{
     all_cases as fixtures_all_cases, FixtureCase, FixtureEncoding, FixtureFamily,
 };
@@ -111,6 +112,7 @@ const _: () = {
     let _ = (convert_outcome::<dyn EntityNameResolver>,);
     let _ = (convert_value::<dyn EntityNameResolver>, convert_wire_params);
     let _ = (all_cases, encode_buffered_json);
+    let _ = accepted_members;
     let _ = (encode_buffered_json_value::<WireCell>,);
     let _ = (encode_ndjson_record::<WireNdjsonRecord>,);
     let _ = (encode_ndjson_record_capped::<WireNdjsonRecord>,);

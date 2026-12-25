@@ -1,14 +1,12 @@
+import { writable } from '@grax/language';
 import { type RefCallback, useCallback, useRef, useState, useSyncExternalStore } from 'react';
 import type { EditorHandle } from '../editor.tsx';
 import { COLUMNS, page } from '../format/window.ts';
-import { get, isStale, reload, subscribe } from '../state/schema.ts';
+import { get, isStale, type Read, reload, subscribe } from '../state/schema.ts';
 import { DbText } from './db-text.tsx';
 
 /** A listed name draws no more than this. What a press inserts is the whole of it. */
 const DRAWN = 200;
-
-/** What a statement can write as it stands. */
-const WRITTEN = /^[A-Za-z_]\w*$/;
 
 interface ListProps {
   title: string;
@@ -60,7 +58,7 @@ function Names({ title, names, insert, leaving }: ListProps) {
         <ul aria-label={title}>
           {names.slice(start, end).map((name) => (
             <li key={name}>
-              {WRITTEN.test(name) ? (
+              {writable(name) ? (
                 <button
                   ref={leaving}
                   type="button"
@@ -96,6 +94,28 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
   const schema = useSyncExternalStore(subscribe, get, get);
   const stale = useSyncExternalStore(subscribe, isStale, isStale);
   const refresh = useRef<HTMLButtonElement>(null);
+  /**
+   * Where the last press of Refresh has got to, as far as the names do not show it, and of which
+   * schema.
+   */
+  const [found, setFound] = useState<{ of: Read; said: 'asking' | 'same' | 'still' }>();
+  // Forgotten once there is another: the one that it was said of may be there again later.
+  if (found && found.of !== schema) setFound(undefined);
+  const said = found?.of === schema ? found.said : undefined;
+  const press = async () => {
+    const before = get().state;
+    // Nothing is said while it is asked, so that the same words, said again, are announced.
+    const mine = { of: get(), said: 'asking' as const };
+    setFound(mine);
+    const result = await reload();
+    const still = result === 'failed' && before === 'failed';
+    const next =
+      result === 'same' || still
+        ? { of: get(), said: still ? ('still' as const) : ('same' as const) }
+        : undefined;
+    // Unless a later press, or another schema, has taken its place.
+    setFound((now) => (now === mine ? next : now));
+  };
   // Stable, so that it is let go of only with its button: one that goes with the focus on it hands
   // the focus to Refresh.
   const leaving = useCallback((button: HTMLButtonElement | null) => {
@@ -112,7 +132,7 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
         aria-describedby={stale ? 'stale' : undefined}
         // Once for a press: neither the second click of a pair nor a held key asks again.
         onClick={({ detail }) => {
-          if (detail <= 1) reload();
+          if (detail <= 1) void press();
         }}
         onKeyDown={(event) => {
           if (event.repeat && event.key === 'Enter') event.preventDefault();
@@ -123,7 +143,14 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
       {/* There before it says anything, so that what it comes to say is announced. */}
       <div className="schema-state" role="status">
         {schema.state === 'unread' && <p>The schema has not been read yet.</p>}
-        {schema.state === 'failed' && <p>The schema could not be loaded.</p>}
+        {schema.state === 'failed' && said !== 'asking' && (
+          <p>
+            {said === 'still'
+              ? 'The schema still could not be loaded.'
+              : 'The schema could not be loaded.'}
+          </p>
+        )}
+        {said === 'same' && <p>Nothing new since the last read.</p>}
       </div>
       {schema.state === 'read' && (
         <>

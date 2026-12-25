@@ -111,6 +111,65 @@ describe('schema', () => {
     expect(outdate).not.toHaveBeenCalled();
   });
 
+  it('says how each read ended, and publishes nothing for an equal answer', async () => {
+    const { schema, controller, heard } = await store();
+    schema.watch(controller);
+    answer(0, document(['Person']));
+    await vi.waitFor(() => expect(schema.get().state).toBe('read'));
+    const first = schema.get();
+    const equal = schema.reload();
+    answer(1, document(['Person']));
+    expect(await equal).toBe('same');
+    expect(schema.get()).toBe(first);
+    expect(heard).toHaveBeenCalledTimes(1);
+    const more = schema.reload();
+    answer(2, document(['Person', 'Movie']));
+    expect(await more).toBe('changed');
+    expect(schema.get()).toEqual(read('Person', 'Movie'));
+    const failed = schema.reload();
+    answer(3, '', 503);
+    expect(await failed).toBe('failed');
+    const again = schema.reload();
+    answer(4, '', 503);
+    expect(await again).toBe('failed');
+    expect(heard).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['one label', ['Other'], ['KNOWS'], ['age']],
+    ['one relationship type', ['Person'], ['LIKES'], ['age']],
+    ['one property key', ['Person'], ['KNOWS'], ['name']],
+  ])('takes %s of another name for a change', async (_, labels, types, keys) => {
+    const { schema, controller } = await store();
+    schema.watch(controller);
+    answer(0, document(['Person']));
+    await vi.waitFor(() => expect(schema.get().state).toBe('read'));
+    const next = schema.reload();
+    answer(
+      1,
+      JSON.stringify({
+        format_version: 3,
+        labels,
+        relationship_types: types,
+        property_keys: keys,
+      }),
+    );
+    expect(await next).toBe('changed');
+  });
+
+  it('has nothing to say of a read given up, of another version, or not asked', async () => {
+    const { schema, controller } = await store();
+    schema.watch(controller);
+    const given = schema.reload();
+    const newer = schema.reload();
+    answer(1, '', 503);
+    answer(2, document(['Person'], 4));
+    expect(await given).toBe('none');
+    expect(await newer).toBe('none');
+    expect(await schema.reload()).toBe('none');
+    expect(reads).toHaveLength(3);
+  });
+
   it('tells the page of another wire version, and calls that no failure', async () => {
     const { schema, controller, outdate } = await store();
     schema.watch(controller);

@@ -51,8 +51,12 @@ export function add(): number {
   return made;
 }
 
-/** What was found wrong with a row is not said of it once it is changed. */
-const faultWithout = (id: number) => (fault?.id === id ? undefined : fault);
+/**
+ * What was found wrong with a row is not said of it once it is changed. Nor is a fault of a name once
+ * any name is changed or gone: of two alike it marks one, and the next reading finds what is left.
+ */
+const faultWithout = (id: number, namesChanged: boolean) =>
+  fault?.id === id || (namesChanged && fault?.field === 'name') ? undefined : fault;
 
 export function change(id: number, changes: Partial<ParamRow>): void {
   publish(
@@ -67,14 +71,14 @@ export function change(id: number, changes: Partial<ParamRow>): void {
       const { kept, ...typed } = next;
       return kept === undefined ? next : { ...typed, value: kept };
     }),
-    faultWithout(id),
+    faultWithout(id, changes.name !== undefined),
   );
 }
 
 export function remove(id: number): void {
   publish(
     rows.filter((row) => row.id !== id),
-    faultWithout(id),
+    faultWithout(id, true),
   );
 }
 

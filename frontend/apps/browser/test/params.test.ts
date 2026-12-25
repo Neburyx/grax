@@ -324,6 +324,43 @@ describe('the rows that are held', () => {
     store.change(middle, { value: '2' });
     expect(store.getFault()).toBeUndefined();
   });
+
+  /** The last of three takes the first one's name, and is marked for it. */
+  const duplicate = () => {
+    const [first = 0, middle = 0, last = 0] = three();
+    store.change(last, { name: 'a' });
+    store.read();
+    expect(store.getFault()).toEqual({ id: last, field: 'name' });
+    return { first, middle, last };
+  };
+
+  it('take the mark off a name once another name is changed', () => {
+    const { first } = duplicate();
+    store.change(first, { name: 'z' });
+    expect(store.getFault()).toBeUndefined();
+  });
+
+  it('take the mark off a name once a row is removed', () => {
+    const { first } = duplicate();
+    store.remove(first);
+    expect(store.getFault()).toBeUndefined();
+  });
+
+  it('keep the mark of a name while another row changes its value or type', () => {
+    const { first, last } = duplicate();
+    store.change(first, { value: '9' });
+    store.change(first, { type: 'string' });
+    expect(store.getFault()).toEqual({ id: last, field: 'name' });
+  });
+
+  it('keep the mark of a value while another row is renamed or removed', () => {
+    const [first = 0, middle = 0, last = 0] = three();
+    store.change(middle, { value: 'x' });
+    store.read();
+    store.change(first, { name: 'z' });
+    store.remove(last);
+    expect(store.getFault()).toEqual({ id: middle, field: 'value' });
+  });
 });
 
 describe('the field of a value', () => {

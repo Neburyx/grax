@@ -13,7 +13,19 @@ const API = new Map([
   ['/query/cancel', 'POST'],
 ]);
 const TO_UPSTREAM = ['content-type', 'accept', 'content-length'];
-const TO_BROWSER = ['content-type', 'content-length', 'cache-control', 'x-request-id'];
+const TO_BROWSER = [
+  'content-type',
+  'content-length',
+  'cache-control',
+  'x-request-id',
+  'x-content-type-options',
+  'cross-origin-resource-policy',
+];
+/** What the database server says of every answer, which the guard's own answers say too. */
+const REFUSED = {
+  'x-content-type-options': 'nosniff',
+  'cross-origin-resource-policy': 'same-origin',
+};
 const RELOAD = ['vite-hmr', 'vite-ping'];
 /** The values of `Sec-Fetch-Site`: the first two say that no other site sent the request. */
 const OWN_SITES = ['same-origin', 'none'];
@@ -65,7 +77,7 @@ export function judge(method: string, target: string, rawHeaders: string[], port
  * connection until it is idle: closing on unread bytes would reset it and lose the answer.
  */
 function refuse(response: ServerResponse, status: number, added: Added): void {
-  response.writeHead(status, { ...added, 'Content-Length': 0 }).end();
+  response.writeHead(status, { ...added, ...REFUSED, 'Content-Length': 0 }).end();
 }
 
 /** Headers for every answer of the guard; named in lower case, each replaces the upstream's. */

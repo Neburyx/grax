@@ -18,6 +18,9 @@ export interface Completion {
 
 /** What the language can write as a name, keywords aside: it has no quoting for any other. */
 const NAME = /^[A-Za-z_]\w*$/;
+/** Whether a statement can write this name as it stands: the pattern above, and no keyword. */
+export const writable = (name: string): boolean =>
+  NAME.test(name) && !KEYWORDS.has(name.toUpperCase());
 const OPENERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
 
 /**
@@ -103,8 +106,6 @@ export function complete(text: string, at: number, names: Names): Completion | n
   if (!kind) return null;
   let to = at;
   while (/\w/.test(text.charAt(to))) to++;
-  const options = names[kind].filter(
-    (name) => NAME.test(name) && !KEYWORDS.has(name.toUpperCase()),
-  );
+  const options = names[kind].filter(writable);
   return options.length > 0 ? { from, to, kind, options } : null;
 }

@@ -220,6 +220,12 @@ convenience `router` wrapper) build the complete route surface:
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
 
+A request with a method other than `GET` or `HEAD` needs exactly one `Content-Type`, of media type
+`application/json` (parameters such as `charset` are allowed), else the answer is `415` with code
+`INVALID_ARGUMENT` and the body is not read. Every answer to a request that could be parsed
+carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
+`Cross-Origin-Resource-Policy: same-origin`, and no CORS header.
+
 `serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — these
 functions start no runtime. `HttpConfig` controls binding:
 

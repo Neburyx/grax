@@ -8,11 +8,9 @@
 //! characterization -- only this crate's own use of it disappeared). `run_statement_controlled`'s
 //! own `Read`/`Write` arms call the identical controlled helpers a direct `run_controlled` call
 //! would have called, so those two classes share one cancellation guarantee; its `Ddl` arm (used by
-//! both DDL verbs) is different -- a single pre-dispatch cancellation/deadline check, then
-//! dispatch/execute with no further mid-drive controlled helper, since no such helper exists for
-//! DDL anywhere in the codebase. `grax::Session<'db>` borrows `&'db grax::Database` and cannot cross
-//! a thread boundary
-//! on its own; the worker instead clones `Database` (cheap -- `Arc`-backed) and constructs a fresh
+//! both DDL verbs) dispatches under the same token: the statement waits for the write lane and can
+//! be refused until its commit begins, and nothing is then stored. `grax::Session<'db>` borrows
+//! `&'db grax::Database` and cannot cross a thread boundary on its own; the worker instead clones `Database` (cheap -- `Arc`-backed) and constructs a fresh
 //! `Session` *inside* the spawned thread, mirroring the pattern already proven in
 //! `crates/grax/tests/embedded_gate.rs`'s `controlled_facade_cancels_inflight_read_logs_once_and_releases_resources`.
 //! The token passed in has a real owner -- the shell's `statement_control::ControlRegistry` mints one

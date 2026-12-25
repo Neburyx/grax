@@ -790,8 +790,8 @@ fn run_command(
     // review finding: confirmed live against the compiled binary that
     // `-c ':explain RETURN 1; CREATE (n:Unexpected) RETURN n;'` used to exit 0 and durably commit the
     // second statement).
-    let probe_text = if command.starts_with(':') {
-        explain_or_profile_sugar_argument(command)
+    let probe_text = if command.trim_start().starts_with(':') {
+        explain_or_profile_sugar_argument(command.trim_start())
     } else {
         Some(command)
     };
@@ -1432,23 +1432,29 @@ fn is_script(session: &shell_state::ShellSession, source: SourceContext) -> bool
     session.state.stop_on_refused_begin || source.path.is_some()
 }
 
-/// What follows a transaction command that was not carried out. A line typed in a terminal leaves
+/// What is said of a transaction command that was not carried out.
+fn not_carried_out(command: &str) -> String {
+    match command {
+        "begin" => "stopped because `:begin` did not start a transaction".to_string(),
+        command => format!("stopped because `:{command}` was not carried out"),
+    }
+}
+
+/// Said of a command the shell does not know, which may be a mistyped `:begin`.
+const UNKNOWN_COMMAND: &str = "stopped at an unknown command (`:help` lists them)";
+
+/// What follows a command that was not carried out, for the `reason` given. A line typed in a terminal leaves
 /// the session as it was, since its user reads the error. A script stops: what follows was written
 /// to be inside, or after, that transaction, and would commit statement by statement. A sourced file
 /// in a terminal returns to the prompt; any other run ends.
 fn stop_script(
     session: &mut shell_state::ShellSession,
     source: SourceContext,
-    command: &str,
+    reason: &str,
 ) -> LineOutcome {
     if !is_script(session, source) {
         return LineOutcome::Continue(RecoverableFailure::Occurred);
     }
-    let failed = if command == "begin" {
-        "did not start a transaction"
-    } else {
-        "was not carried out"
-    };
     let not_run = match source.path {
         Some(path) if session.state.stop_on_refused_begin => {
             format!("the rest of :source {path:?} and of the input was not run")
@@ -1462,9 +1468,9 @@ fn stop_script(
     } else {
         still_open(session)
     };
-    session.out.write_line_err(&format!(
-        "error: stopped because `:{command}` {failed}: {not_run}{open}"
-    ));
+    session
+        .out
+        .write_line_err(&format!("error: {reason}: {not_run}{open}"));
     if !session.state.stop_on_refused_begin {
         session.state.stop_script = true;
         return LineOutcome::Continue(RecoverableFailure::Occurred);
@@ -1497,19 +1503,30 @@ fn after_earlier(outcome: LineOutcome, earlier: RecoverableFailure) -> LineOutco
     }
 }
 
-/// [`stop_script`] for a transaction command that arrived while `pending` text was still waiting for
-/// its `;`, or right after a statement on the same line: the command was taken as query text.
+/// [`stop_script`] for a command that arrived while `pending` text was still waiting for its `;`, or
+/// right after a statement on the same line: the command was taken as query text.
 fn stop_at_misplaced_command(
     session: &mut shell_state::ShellSession,
     source: SourceContext,
-    command: &str,
+    reason: &str,
     pending: Option<&str>,
 ) -> LineOutcome {
     if let Some(pending) = pending {
         source.announce_before_diagnostic(session.out);
         report_incomplete_statement(pending, session.out);
     }
-    stop_script(session, source, command)
+    stop_script(session, source, reason)
+}
+
+/// Why a script stops at `text`, the rest of a line after a statement, if it is a command there.
+fn misplaced_command(text: &str) -> Option<String> {
+    if !text.trim_start().starts_with(':') {
+        return None;
+    }
+    Some(match transaction_word(text) {
+        Some(command) => not_carried_out(command),
+        None => "stopped because a command must be on its own line".to_string(),
+    })
 }
 
 /// Handle one already-read (or, for `run_command`, one command-supplied) line identically for every
@@ -1560,10 +1577,8 @@ pub(crate) fn dispatch_line(
         session.control.clear_cancel_request();
     }
     if session.state.current_frame().state() == grax_cli::AccumulatorState::Fresh {
-        // A mistyped transaction command is taken as a command even when indented.
-        let command = bare_command(line)
-            .or_else(|| line.strip_prefix(':'))
-            .or_else(|| transaction_word(line).and_then(|_| line.trim_start().strip_prefix(':')));
+        // No statement starts with `:`, so an indented one is a command too.
+        let command = bare_command(line).or_else(|| line.trim_start().strip_prefix(':'));
         match command {
             Some("help") => {
                 return match write_help(session.out) {
@@ -1606,7 +1621,7 @@ pub(crate) fn dispatch_line(
                     }
                 };
                 session.out.write_line_err(&format!("error: {refusal}"));
-                return stop_script(session, source, "begin");
+                return stop_script(session, source, &not_carried_out("begin"));
             }
             Some("commit") => {
                 if let Some(message) =
@@ -2042,8 +2057,8 @@ pub(crate) fn dispatch_line(
             Some(_) => {
                 report_unknown_meta_command(line, session.out);
                 return match transaction_word(line) {
-                    Some(command) => stop_script(session, source, command),
-                    None => LineOutcome::Continue(RecoverableFailure::Occurred),
+                    Some(command) => stop_script(session, source, &not_carried_out(command)),
+                    None => stop_script(session, source, UNKNOWN_COMMAND),
                 };
             }
             None => {}
@@ -2059,7 +2074,8 @@ pub(crate) fn dispatch_line(
                 session.state.current_frame().finalize()
             {
                 session.state.reset_current_frame();
-                return stop_at_misplaced_command(session, source, command, Some(&pending));
+                let reason = not_carried_out(command);
+                return stop_at_misplaced_command(session, source, &reason, Some(&pending));
             }
         }
     }
@@ -2249,11 +2265,11 @@ fn dispatch_pending_statements(
         match session.state.current_frame_mut().next_statement() {
             grax_cli::NextStatement::Complete(executable) => {
                 // `CREATE ..; :begin;` on one line: the command is framed as a statement.
-                if let Some(command) = transaction_word(&executable) {
+                if let Some(reason) = misplaced_command(&executable) {
                     if is_script(session, source) {
                         session.state.reset_current_frame();
                         let stopped =
-                            stop_at_misplaced_command(session, source, command, Some(&executable));
+                            stop_at_misplaced_command(session, source, &reason, Some(&executable));
                         return after_earlier(stopped, line_failure);
                     }
                 }
@@ -2377,11 +2393,11 @@ fn dispatch_pending_statements(
                 if let grax_cli::Finalization::Incomplete { source: pending } =
                     session.state.current_frame().finalize()
                 {
-                    if let Some(command) = transaction_word(&pending) {
+                    if let Some(reason) = misplaced_command(&pending) {
                         if is_script(session, source) {
                             session.state.reset_current_frame();
                             let stopped =
-                                stop_at_misplaced_command(session, source, command, Some(&pending));
+                                stop_at_misplaced_command(session, source, &reason, Some(&pending));
                             return after_earlier(stopped, line_failure);
                         }
                     }
@@ -2410,7 +2426,14 @@ fn dispatch_pending_statements(
                     session.state.presentation.timing,
                     session.out,
                 );
-                return LineOutcome::Continue(line_failure.or(RecoverableFailure::Occurred));
+                // A command with a path such as `~/x` does not lex, and arrives here.
+                let line_failure = line_failure.or(RecoverableFailure::Occurred);
+                return match misplaced_command(&diagnostic.source) {
+                    Some(reason) if is_script(session, source) => {
+                        after_earlier(stop_script(session, source, &reason), line_failure)
+                    }
+                    _ => LineOutcome::Continue(line_failure),
+                };
             }
         }
     }
@@ -3789,14 +3812,14 @@ mod tests {
 
         // The exact ordered sequence -- asserting the whole sequence, not `contains`, is what pins
         // ordering rather than mere routing.
-        // Exactly two emissions, on two different channels, from a single dispatch: the help result
-        // first, then the unknown-command diagnostic. (The `:source` announcement belongs to the
+        // Three emissions from a single dispatch: the help result first, then the unknown-command
+        // diagnostic and the line saying the script stopped there. (The `:source` announcement belongs to the
         // *statement* diagnostic path, not the meta-command path, so it is correctly absent here.)
         let events = captured_out.events();
         assert_eq!(
             events.len(),
-            2,
-            "expected exactly help + diagnostic from one :source dispatch, got {events:?}"
+            3,
+            "expected help + two diagnostics from one :source dispatch, got {events:?}"
         );
         assert_eq!(events[0].0, Chan::Out, "help must use the result channel");
         assert_eq!(
@@ -3816,9 +3839,8 @@ mod tests {
 
         // The per-channel views stay consistent with the ordered log.
         assert_eq!(captured_out.out(), format!("{HELP_TEXT}\n"));
-        assert!(captured_out
-            .err()
-            .ends_with("error: unknown command \":nope\"\n"));
+        assert_eq!(events[2].0, Chan::Err);
+        assert!(captured_out.err().contains("stopped at an unknown command"));
         assert!(!captured_out.out().contains("unknown command"));
         assert!(!captured_out.err().contains(":help - show this help"));
 

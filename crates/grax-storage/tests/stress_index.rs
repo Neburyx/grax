@@ -299,6 +299,8 @@ fn stress_index_seek_at_scale() {
         t_scan.as_secs_f64() / t_eq.as_secs_f64().max(1e-9),
     );
     assert_eq!(n_eq, 1);
+    // `val-1…` with N = 30,000: 1 + 10 + 100 + 1,000 + 10,000.
+    assert_eq!(n_range, 11_111);
     assert_eq!(
         n_range, n_prefix,
         "Range val-1* and Prefix val-1 select the same set"
@@ -320,6 +322,8 @@ fn stress_index_concurrent_seeks_during_backfill() {
     const N: u64 = 20_000;
     const SEGMENT: u64 = 250;
     const READERS: usize = 3;
+    // The values `val-1…-0` with N = 20,000: 1 + 10 + 100 + 1,000 + 10,000.
+    const MATCHES: usize = 11_111;
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("concurrent-seek").unwrap(),
     );
@@ -365,15 +369,24 @@ fn stress_index_concurrent_seeks_during_backfill() {
                     }
                     Some(seek) => {
                         saw_online = true;
-                        for item in seek {
-                            item.unwrap();
-                        }
+                        let found = seek.map(Result::unwrap).count();
+                        assert_eq!(found, MATCHES, "an offered index answers in full");
                         seeks_online.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
         }));
     }
+
+    // The first segment waits for a reader that has met the building index.
+    let met_by = Instant::now() + Duration::from_secs(30);
+    while seeks_offline.load(Ordering::Relaxed) == 0 && Instant::now() < met_by {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        seeks_offline.load(Ordering::Relaxed) > 0,
+        "no reader met the building index"
+    );
 
     let t = Instant::now();
     loop {
@@ -718,7 +731,7 @@ fn stress_index_concurrent_ddl_races() {
         let unexpected = unexpected.clone();
         let busy_retries = busy_retries.clone();
         handles.push(thread::spawn(move || {
-            for _ in 0..ITERS {
+            for iter in 0..ITERS {
                 match db.create_index(LabelId(0), PropKeyId(0)) {
                     Ok(job) => {
                         ok_create.fetch_add(1, Ordering::Relaxed);
@@ -740,6 +753,10 @@ fn stress_index_concurrent_ddl_races() {
                         already.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(e) => unexpected.lock().unwrap().push(format!("create: {e}")),
+                }
+                // No thread drops after its last create, so the race ends with an index.
+                if iter + 1 == ITERS {
+                    break;
                 }
                 match db.drop_index(LabelId(0), PropKeyId(0)) {
                     Ok(job) => {
@@ -780,7 +797,7 @@ fn stress_index_concurrent_ddl_races() {
          segment attempts refused as busy and retried: {}\n\
          unexpected errors: {}",
         elapsed.as_secs_f64(),
-        (THREADS * ITERS * 2) as f64 / elapsed.as_secs_f64(),
+        (THREADS * (ITERS * 2 - 1)) as f64 / elapsed.as_secs_f64(),
         ok_create.load(Ordering::Relaxed),
         already.load(Ordering::Relaxed),
         ok_drop.load(Ordering::Relaxed),
@@ -793,6 +810,36 @@ fn stress_index_concurrent_ddl_races() {
         "unexpected DDL errors under concurrency: {unexpected:?}"
     );
     drop(unexpected);
+
+    // Every transition has one winner: each successful create but the last was dropped once, and
+    // the threads did meet each other.
+    assert!(already.load(Ordering::Relaxed) > 0, "no create lost a race");
+    assert!(notfound.load(Ordering::Relaxed) > 0, "no drop lost a race");
+    assert_eq!(
+        ok_create.load(Ordering::Relaxed) - ok_drop.load(Ordering::Relaxed),
+        1,
+        "creates minus drops must be the one index left behind"
+    );
+    let view = db.snapshot_read().unwrap();
+    let (id, gen) = view.index_definition(0, 0).unwrap().expect("an index");
+    let row = view.index_catalog(id.get(), gen.get()).unwrap().unwrap();
+    assert_eq!(row.state, IndexState::Online);
+    let key = IndexKey {
+        label: LabelId(0),
+        prop: PropKeyId(0),
+    };
+    let all = Predicate::Range {
+        lo: Bound::Unbounded,
+        hi: Bound::Unbounded,
+    };
+    let seek = prop_seek(&view, key, &all, None).unwrap().expect("Online");
+    assert_eq!(
+        seek.map(Result::unwrap).count(),
+        2_000,
+        "the raced build left entries out"
+    );
+    drop(view);
+    db.verify_consistency_for_test().unwrap();
 
     // settle to a known terminal state, then confirm the race left no dangling mapping/leak.
     match db.drop_index(LabelId(0), PropKeyId(0)) {

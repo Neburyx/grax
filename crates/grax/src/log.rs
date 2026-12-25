@@ -655,11 +655,38 @@ mod phase5_tests {
             channel_capacity: 8,
             max_log_event_bytes: 16,
         };
-        let sink = LogSink::with_writer(&gov, cfg, io::sink()).unwrap();
-        let mut w = sink.writer();
         let big = vec![b'x'; 1000];
+        let capped = [&big[..16], TRUNCATION_MARKER].concat();
+
+        let out = SharedSink::default();
+        let sink = LogSink::with_writer(&gov, cfg, out.clone()).unwrap();
+        let mut w = sink.writer();
         // write returns the logical length; the enqueued payload is capped + marker
         assert_eq!(w.write(&big).unwrap(), 1000);
+        drop(w);
+        sink.shutdown();
+        assert_eq!(*out.0.lock().unwrap(), capped);
+
+        let out = SharedSink::default();
+        let mut controller = BoundedLogController::with_writer(&gov, cfg, out.clone()).unwrap();
+        let mut producer = controller.producer().unwrap();
+        assert_eq!(producer.write(&big).unwrap(), 1000);
+        drop(producer);
+        controller.flush_and_join().unwrap();
+        assert_eq!(*out.0.lock().unwrap(), capped);
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

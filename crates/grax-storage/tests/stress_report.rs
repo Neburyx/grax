@@ -116,6 +116,7 @@ fn stress_supernode_scaling() {
         t_scan.as_secs_f64() / t_degree.as_secs_f64().max(1e-9),
     );
     assert_eq!(deg, DEGREE);
+    assert_eq!(between, 1);
     assert_eq!(scanned, DEGREE);
     drop(topo);
     owned.close().unwrap();

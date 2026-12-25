@@ -78,6 +78,7 @@ fn error_kind(e: &ExecError) -> &'static str {
         ExecError::UnknownParameter(_) => "unknown_parameter",
         ExecError::InvalidSkipLimit(_) => "invalid_skip_limit",
         ExecError::Unsupported(_) => "unsupported",
+        ExecError::HiddenSortName(_) => "hidden_sort_name",
         ExecError::DdlRequiresAutoCommit => "ddl_requires_auto_commit",
         ExecError::Traverse(_) => "traverse",
         ExecError::Storage(_) => "storage",

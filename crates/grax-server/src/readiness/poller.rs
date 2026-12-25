@@ -9,7 +9,6 @@ use std::sync::{
     mpsc::{self, Receiver, RecvTimeoutError, Sender},
     Arc, Mutex, MutexGuard, OnceLock, PoisonError,
 };
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use grax::{
@@ -22,7 +21,11 @@ use super::{
     assess, assess_over_time, health_name, reason_names, Evaluation, Holds, Limits, Observation,
     ReadCheckOutcome, Readiness, Reason, StorageReading, WriteCheckOutcome,
 };
+use crate::stop_join::StopJoin;
+#[cfg(test)]
+use crate::stop_join::DROP_GRACE;
 use crate::{
+    failing_work::FailingWork,
     lifecycle::Lifecycle,
     read_executor::{ActiveServiceGuardCell, DatabaseCell},
     ServiceState,
@@ -30,10 +33,6 @@ use crate::{
 
 /// The time between the starts of two polls. A slower poll is followed at once.
 const INTERVAL: Duration = Duration::from_secs(1);
-
-/// How old a poll may be for a dropped service to still wait it out. A sound poll ends well within
-/// it, so that the database is free once the service is gone; an older one is not waited for.
-const DROP_GRACE: Duration = Duration::from_secs(1);
 
 /// The service's answer at one moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +46,8 @@ pub struct ReadinessSnapshot {
     pub evaluation: Evaluation,
     /// What the latest poll read, `None` until a poll has ended.
     pub last_reading: Option<LastReading>,
+    /// The index scheduler's state and failures as last seen, `None` before it was looked at.
+    pub(crate) scheduler: Option<(SchedulerState, SchedulerObservation)>,
     /// Whether that reading was current when this answer was made.
     reading_is_current: bool,
 }
@@ -83,6 +84,7 @@ impl ReadinessSnapshot {
                 .map(|last| (last.health, last.background_errors, last.memory_pressure))
         };
         self.evaluation == other.evaluation
+            && self.scheduler == other.scheduler
             && read(self) == read(other)
             && self.published_pressure() == other.published_pressure()
     }
@@ -234,6 +236,10 @@ impl Shared {
             lifecycle: observation.lifecycle,
             evaluation,
             last_reading,
+            scheduler: state
+                .live
+                .as_ref()
+                .map(|live| (live.scheduler, live.scheduler_ticks)),
             reading_is_current: limits.is_current(taken_at, now),
         };
         if let Some(last) = &state.snapshot {
@@ -390,22 +396,10 @@ fn store_probe(
     }
 }
 
-struct Threads {
-    events: Sender<Event>,
-    /// Closed once both threads have ended.
-    ended: Receiver<()>,
-    handles: [JoinHandle<()>; 2],
-}
-
 /// The two threads of one service.
 pub(crate) struct Poller {
     shared: Arc<Shared>,
-    /// How long after the stop was asked for a join may wait.
-    join_limit: Duration,
-    stopped_at: OnceLock<Instant>,
-    /// A join has waited its limit: a drop does not wait again.
-    gave_up: AtomicBool,
-    threads: Mutex<Option<Threads>>,
+    threads: StopJoin<Sender<Event>>,
     panicked: AtomicBool,
     /// Closed once the first poll is published, or none can come.
     first: OnceLock<watch::Receiver<()>>,
@@ -425,10 +419,7 @@ impl Poller {
                 database: OnceLock::new(),
                 logged: Mutex::default(),
             }),
-            join_limit,
-            stopped_at: OnceLock::new(),
-            gave_up: AtomicBool::new(false),
-            threads: Mutex::new(None),
+            threads: StopJoin::new(join_limit),
             panicked: AtomicBool::new(false),
             first: OnceLock::new(),
         })
@@ -442,12 +433,22 @@ impl Poller {
     ) -> std::io::Result<()> {
         let live = database.clone();
         let _ = self.shared.database.set(database.clone());
+        let mut failing = FailingWork::default();
+        let shared = Arc::clone(&self.shared);
         self.start(store_probe(database, guard), move || {
-            live.peek(|db| Live {
-                recorded: db.write_refusal(),
-                scheduler: db.scheduler_state(),
-                scheduler_ticks: db.scheduler_observation(),
-            })
+            let (seen, failures) = live.peek(|db| {
+                let seen = Live {
+                    recorded: db.write_refusal(),
+                    scheduler: db.scheduler_state(),
+                    scheduler_ticks: db.scheduler_observation(),
+                };
+                (seen, db.scheduler_failures())
+            })?;
+            // Nothing is logged once a stop was asked for.
+            if !shared.stopped.load(Ordering::SeqCst) {
+                failing.note(&failures);
+            }
+            Some(seen)
         })
     }
 
@@ -491,11 +492,8 @@ impl Poller {
                 publish(&shared, &received, &ask, &mut live, seen);
             })?;
 
-        *self.threads.lock().unwrap_or_else(PoisonError::into_inner) = Some(Threads {
-            events,
-            ended,
-            handles: [probe_thread, watch_thread],
-        });
+        self.threads
+            .started(events, ended, [probe_thread, watch_thread]);
         Ok(())
     }
 
@@ -524,14 +522,10 @@ impl Poller {
 
     /// Ask both threads to end, without waiting for them.
     pub(crate) fn stop(&self) {
-        self.stopped_at.get_or_init(Instant::now);
         self.shared.stopped.store(true, Ordering::SeqCst);
-        // A join holds this lock only after a stop has been sent.
-        if let Ok(threads) = self.threads.try_lock() {
-            if let Some(threads) = &*threads {
-                let _ = threads.events.send(Event::Stop);
-            }
-        }
+        self.threads.stop(|events| {
+            let _ = events.send(Event::Stop);
+        });
     }
 
     /// Stop polling for a shutdown and log the answer as it is now, the last line of this service.
@@ -545,29 +539,11 @@ impl Poller {
     /// the threads have not both ended.
     pub(crate) fn join(&self) -> bool {
         self.stop();
-        let asked = *self.stopped_at.get_or_init(Instant::now);
-        let ended = self.collect(self.join_limit.saturating_sub(asked.elapsed()));
-        if !ended {
-            self.gave_up.store(true, Ordering::SeqCst);
+        let ended = self.threads.join();
+        if ended == Some(true) {
+            self.panicked.store(true, Ordering::SeqCst);
         }
-        ended
-    }
-
-    /// Wait at most `wait` for both threads to end, and take up how they did.
-    fn collect(&self, wait: Duration) -> bool {
-        let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(running) = &*threads else {
-            return true;
-        };
-        if running.ended.recv_timeout(wait) != Err(RecvTimeoutError::Disconnected) {
-            return false;
-        }
-        for handle in threads.take().into_iter().flat_map(|ended| ended.handles) {
-            if handle.join().is_err() {
-                self.panicked.store(true, Ordering::SeqCst);
-            }
-        }
-        true
+        ended.is_some()
     }
 
     /// Whether a join found that one of the threads had panicked.
@@ -579,13 +555,9 @@ impl Poller {
 impl Drop for Poller {
     fn drop(&mut self) {
         self.stop();
-        if self.gave_up.load(Ordering::SeqCst) {
-            return;
-        }
-        // Copied out: no lock a poll needs is held during the wait.
-        let under_way = self.shared.state().polling_since;
-        let age = under_way.map_or(Duration::ZERO, |since| since.elapsed());
-        self.collect(DROP_GRACE.saturating_sub(age));
+        // Copied out by the closure: no lock a poll needs is held during the wait.
+        self.threads
+            .wait_at_drop(|| self.shared.state().polling_since);
     }
 }
 

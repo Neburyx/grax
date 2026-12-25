@@ -62,6 +62,8 @@ pub use grax_storage::{
 };
 /// The limits, the report and the storage refusal of [`Database::close_with`].
 pub use grax_storage::{CloseError, CloseLimits, CloseReport};
+/// What [`Database::scheduler_failures`] returns.
+pub use grax_storage::{FailureSubject, RowKey, SchedulerFailure, SchedulerFailures};
 pub use grax_storage::{
     MemoryPressure, PressureKind, PressureSignal, PressureState, SchedulerObservation, StallSignal,
     StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck, Unverified,

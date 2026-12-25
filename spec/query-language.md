@@ -255,6 +255,8 @@ path         := node_pattern ( rel_pattern node_pattern )*
 - Variable length: `*` (unbounded), `*N` (exactly N: minimum and maximum both N), `*N..M`, `*N..`, `*..M`.
   The bounds written are recorded as written; the absence of a bound is "not written", not a default.
   [oC; the range grammar is openCypher's `RangeLiteral`]
+- A range whose minimum is 0 matches its start node as the end node with no relationship, also when the store holds no
+  relationship of the type named. [Grax decision]
 - The property-map values are full expressions. [oC]
 - Named paths (`p = (a)-->(b)`), bracket-less relationships (`-->`, `--`, `<--`), type alternatives
   (`[:A|B]`) and `$params` as a pattern property map are not parsed. [Grax decision (§9.4, §9.11)]
@@ -285,6 +287,11 @@ query       := ( [unwind] match* write* WITH_body )* [unwind] match* write* [ re
 own optional `WHERE`. [oC] Whether the comma-separated paths are connected is a later (binding) decision
 ([ADR-066], `pattern.rs:9`) and is not a parse rule.
 
+A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` (`{key: r.s}`, or the same
+equality in `WHERE`) needs an online index on that label and property. Without one the statement is
+refused when it is run (`UNSUPPORTED_STATEMENT`). Create the index first and wait until it is
+`online`.
+
 ### 5.3 UNWIND
 
 `UNWIND expr AS name` is a generator clause that may appear **only** at two positions: as the first
@@ -294,6 +301,11 @@ part, after a write clause) it is not a reserved position and is rejected by the
 (6.1), not as an unsupported clause. A malformed `UNWIND` (missing `AS`, missing name, malformed source
 expression) is rejected by the ordinary expression or identifier rule at the offending token. Which source
 expressions are admitted is a later (binding) decision, [ADR-083], not a parse rule.
+
+The source that runs is a parameter (`UNWIND $list AS x`), or a property of a name from an earlier
+`UNWIND` (`UNWIND r.key AS y`). A list literal or any other expression is refused
+(`UNSUPPORTED_STATEMENT`). An `UNWIND` takes a list of at most 1,000,000 items, each `UNWIND` yields
+at most 1,000,000 rows in all, and a statement with an `UNWIND` returns at most 1,000,000 rows.
 
 ### 5.4 WITH and RETURN
 
@@ -309,8 +321,9 @@ item   := expr [AS ident]        order := expr [ASC | DESC]
 - `ORDER BY` reads the names its clause introduces. A sort key written exactly as an item sorts by that item's value,
   also where a computed alias reuses a name in it (`a.k AS a ... ORDER BY a.k`). Where a variable is renamed onto a
   name (`b AS a ... ORDER BY a.k`), a key reads the new variable; if the projection aggregates, only when it projects
-  all the key's names. After an aggregate, any other key may read only the names the clause projects, and may not
-  take a property, label or function result from a computed alias that reuses a variable's name. [Grax decision]
+  all the key's names. After an aggregate, any other key may read only the names the clause projects. In every
+  `RETURN` and `WITH`, a key not so written that takes a property, label or function result from a computed alias that
+  reuses a variable's name is refused with an error naming it. [Grax decision]
 - Order direction defaults to ascending. [oC]
 - `RETURN *`, `WITH *` and the spellings `ASCENDING`/`DESCENDING` of openCypher are not accepted.
   [Grax decision (§9.11)]
@@ -385,6 +398,33 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
   none); `*N` is (N, N); `*N..M` is (N, M); `*N..` is (N, none); `*..M` is (none, M). A bare `*` and `*..`
   both give (none, none).
 - **Index DDL**: the label, the property and a span from the first keyword to `)`.
+
+### 5.9 Accepted by the grammar, refused when the statement is prepared or run
+
+| Written | Refused as |
+|---|---|
+| a variable-length relationship with a property map (a property name the store has never seen gives no rows instead) | unsupported statement |
+| a variable-length relationship in `CREATE` | invalid query |
+| `CREATE` with a relationship that has no direction or no type | unsupported statement |
+| an aggregate call inside a larger expression, such as `count(*) + 1` | unsupported statement |
+| in `RETURN`, after aggregation, an `ORDER BY` key that reads something not returned (after `WITH`, a name it does not carry is an undefined variable) | unsupported statement |
+| `WITH a.x` without `AS` | invalid query |
+| `PROFILE` before `CREATE INDEX` or `DROP INDEX` | unsupported statement |
+
+### 5.10 Functions and evaluation
+
+- The scalar functions are `id`, `labels`, `type`, `keys`, `properties` and `coalesce`; the aggregates
+  are `count`, `collect`, `sum`, `avg`, `min` and `max`. Names are case-sensitive; another name is an
+  unknown-function error, and `*` as the argument of any name but `count` is an invalid query. A scalar function other than `coalesce` given the wrong number of arguments yields
+  `NULL`.
+- `+` adds two numbers. With a string on one side and a string, number or boolean on the other it
+  joins their text. Other operands, lists among them, and integer overflow yield `NULL`.
+- Returning a list that `collect` built copies it, so it needs about twice the list's size of the
+  statement's memory budget.
+- The variable of a variable-length relationship is a list of relationships.
+- A relationship is used at most once across all the `MATCH` clauses of a part; `WITH` starts anew.
+- `SKIP` and `LIMIT` must evaluate to a non-negative integer, or the statement fails with an invalid
+  argument. A parameter that is not supplied is an unknown-parameter error.
 
 ## 6. Errors
 

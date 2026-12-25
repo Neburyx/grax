@@ -279,10 +279,11 @@ struct Group {
 /// key cells and finalized aggregates into their `out_slot`s and leaving every other slot as the
 /// input left it. With no keys there is exactly one group, even over no rows.
 ///
-/// The buffered groups are charged to `MemoryOwner::Query` before they grow and released after the
-/// last row. The drain checks cancel and deadline before every input pull, the first included. Any
-/// error (including `Arithmetic` from a group's finalize, raised when that group is emitted)
-/// releases the input and the buffer, and every later `next` returns `Ok(false)`.
+/// The buffered groups are charged to `MemoryOwner::Query` before they grow. The last row's cells
+/// are read from the frame after it is emitted, so the charge is released, and the `out_slot`s
+/// cleared, at the pull that finds no more groups. The drain checks cancel and deadline before every
+/// input pull, the first included. Any error (including `Arithmetic` from a group's finalize, raised
+/// when that group is emitted) releases the input and the buffer, and every later `next` returns `Ok(false)`.
 pub struct Aggregate<'t, P> {
     id: OpId,
     input: Option<Box<dyn Operator<P> + 't>>,
@@ -390,9 +391,6 @@ impl<P: ProfileSink> Aggregate<'_, P> {
         for (col, acc) in self.aggs.iter().zip(group.accs) {
             frame.set_slot(col.out_slot, acc.finish()?);
         }
-        if self.pending.is_empty() {
-            self.reservation = None;
-        }
         ctx.profile().record_row(self.id);
         Ok(true)
     }
@@ -408,6 +406,13 @@ impl<P: ProfileSink> Aggregate<'_, P> {
 impl<P: ProfileSink> Operator<P> for Aggregate<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         let result = self.advance(frame, ctx);
+        // The last row's cells are still in the frame and still charged: free both together.
+        if matches!(result, Ok(false)) && self.reservation.is_some() {
+            let keys = self.groups.iter().map(|g| g.out_slot);
+            for slot in keys.chain(self.aggs.iter().map(|a| a.out_slot)) {
+                frame.set_slot(slot, EvalCell::Empty);
+            }
+        }
         if !matches!(result, Ok(true)) {
             self.finish();
         }
@@ -1085,10 +1090,34 @@ mod tests {
         assert!(op.next(&mut frame, &ctx).expect("row b"));
         assert_eq!(gov.in_use_by(MemoryOwner::Query), table);
         assert!(op.next(&mut frame, &ctx).expect("row c"));
-        assert_eq!(gov.in_use(), 0, "released with the last row");
+        assert_eq!(gov.in_use_by(MemoryOwner::Query), table);
         assert!(!op.next(&mut frame, &ctx).expect("end"));
         assert_eq!(gov.in_use(), 0);
         assert_eq!(profile.rows_for(AGG), 3);
+    }
+
+    #[test]
+    fn a_collected_list_stays_charged_until_the_next_pull() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let mut frame = Frame::new(2, 0);
+        let rows = column(vec![s("x"), s("yy")]);
+        let (mut op, _) = aggregate(rows, Vec::new(), vec![agg(Collect, Some(0), 1)]);
+
+        assert!(op.next(&mut frame, &ctx).expect("the list"));
+        assert_eq!(
+            gov.in_use_by(MemoryOwner::Query),
+            entry(1) + item("x") + item("yy"),
+            "the list is in the frame"
+        );
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0);
+        assert_eq!(
+            row_of(&frame, &[1]),
+            row(&[empty()]),
+            "freed with its charge"
+        );
     }
 
     /// Per group of `aggs` accumulators: the accumulators and the group and index entries.
@@ -1143,15 +1172,13 @@ mod tests {
             let (gov, _held) = governed(1 << 20);
             let profile = CollectProfile::new(2);
             let ctx = ExecCtx::new(&profile, &gov, Caps::default());
-            let one_group = keys.is_empty();
             let (mut op, seen) = probed(three(), Trip::Never, keys, aggs());
             let mut frame = Frame::new(5, 0);
             assert!(op.next(&mut frame, &ctx).expect("first row"));
             let mut held = BASE;
             let expected: Vec<usize> = deltas.iter().map(|d| (held += d, held).1).collect();
             assert_eq!(*seen.charged.borrow(), expected, "sampled at each pull");
-            let after = if one_group { BASE } else { held };
-            assert_eq!(gov.in_use(), after, "held until the last row");
+            assert_eq!(gov.in_use(), held, "held past the last row");
             while op.next(&mut frame, &ctx).expect("row") {}
             assert_eq!(gov.in_use(), BASE);
         }

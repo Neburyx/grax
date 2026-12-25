@@ -5,6 +5,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::catalogue::{Group, Kind, Metric, Signal, ENGINE, METRICS, UNIMPLEMENTED};
+use super::memory::HighWater;
+use crate::readiness::ReadinessSnapshot;
 
 /// How long a read may be out before its group is shown as timed out.
 pub(super) const READ_LIMIT: Duration = Duration::from_secs(10);
@@ -20,6 +22,8 @@ pub(super) enum Reason {
     UnreadableRows,
     /// More rows than one read walks.
     RowBudget,
+    /// The store takes no new read now, as during a compaction.
+    Busy,
 }
 
 impl Reason {
@@ -31,6 +35,7 @@ impl Reason {
             Self::UnsupportedPlatform => "unsupported_platform",
             Self::UnreadableRows => "unreadable_rows",
             Self::RowBudget => "row_budget",
+            Self::Busy => "busy",
         }
     }
 }
@@ -40,8 +45,9 @@ impl Reason {
 pub(super) enum Reading {
     Value(u64),
     /// A value that leaves part of what it names uncounted.
-    #[cfg_attr(not(test), allow(dead_code))]
     Partial(u64),
+    /// A time in milliseconds, shown in seconds.
+    Millis(u64),
     Unavailable(Reason),
 }
 
@@ -56,6 +62,8 @@ struct Sample {
 /// Holds one reading for each series of the catalogue, so it never grows.
 pub(super) struct Registry {
     samples: Mutex<[Sample; Group::ALL.len()]>,
+    /// Kept here to outlast each read.
+    pub(super) high_water: HighWater,
 }
 
 fn series_of(group: Group) -> impl Iterator<Item = Signal> {
@@ -70,12 +78,16 @@ fn index(group: Group) -> usize {
         Group::Engine => 0,
         Group::Files => 1,
         Group::Index => 2,
+        Group::Process => 3,
+        Group::Recovery => 4,
+        Group::Health => 5,
     }
 }
 
 impl Registry {
     pub(super) fn new() -> Self {
         Self {
+            high_water: HighWater::default(),
             samples: Mutex::new(Group::ALL.map(|group| {
                 Sample {
                     observed: None,
@@ -115,8 +127,10 @@ impl Registry {
     }
 
     /// Replaces every reading of `group` with what `read` gives for it, observed at `observed`.
-    /// `read` runs outside the lock. When every series failed to read, the group fails as a whole
-    /// instead and keeps the time of its last observation.
+    /// `read` runs outside the lock. When every series that [shows a read](Signal::shows_a_read)
+    /// failed to read, the group fails as a whole instead and keeps the time of its last
+    /// observation. Its other values are withdrawn with it though they could be had, as the group
+    /// has one age.
     pub(super) fn publish(
         &self,
         group: Group,
@@ -125,7 +139,10 @@ impl Registry {
     ) {
         let readings: Vec<_> = series_of(group).map(read).collect();
         let failed = Reading::Unavailable(Reason::ReadFailed);
-        if readings.iter().all(|reading| *reading == failed) {
+        let mut evidence = series_of(group)
+            .zip(&readings)
+            .filter(|(signal, _)| signal.shows_a_read());
+        if evidence.all(|(_, reading)| *reading == failed) {
             return self.fail(group, Reason::ReadFailed);
         }
         self.samples()[index(group)] = Sample {
@@ -143,11 +160,22 @@ impl Registry {
         sample.readings.fill(Reading::Unavailable(reason));
     }
 
-    /// The exposition of every metric, with ages and reads under way measured to `now`. A group
-    /// whose read has been out for [`READ_LIMIT`] shows no value.
+    /// [`render_with`](Self::render_with) without a readiness answer.
+    #[cfg(test)]
     pub(super) fn render(&self, now: Instant) -> String {
+        self.render_with(now, None)
+    }
+
+    /// The exposition of every metric, with ages and reads under way measured to `now`. A group
+    /// whose read has been out for [`READ_LIMIT`] shows no value. The groups that `readiness`
+    /// carries are taken from it here and not stored, so one exposition holds one answer.
+    pub(super) fn render_with(
+        &self,
+        now: Instant,
+        readiness: Option<&ReadinessSnapshot>,
+    ) -> String {
         // Copied out, so the lock is held neither while formatting nor for long.
-        let (ages, mut readings): (Vec<_>, Vec<_>) = self
+        let (mut ages, mut readings): (Vec<_>, Vec<_>) = self
             .samples()
             .iter()
             .map(|sample| {
@@ -164,6 +192,14 @@ impl Registry {
                 (age, readings.into_iter())
             })
             .unzip();
+        if let Some(readiness) = readiness {
+            for group in Group::ALL {
+                if let Some((observed, answered)) = answered(group, readiness) {
+                    ages[index(group)] = Some(now.saturating_duration_since(observed));
+                    readings[index(group)] = answered.into_iter();
+                }
+            }
+        }
 
         let mut out = String::new();
         let mut unavailable = Vec::new();
@@ -182,6 +218,10 @@ impl Registry {
             for (series, reading) in metric.series.iter().zip(group) {
                 match reading {
                     Reading::Value(value) => sample(&mut out, metric.name, series.labels, value),
+                    Reading::Millis(millis) => {
+                        let seconds = format!("{}.{:03}", millis / 1000, millis % 1000);
+                        sample(&mut out, metric.name, series.labels, seconds);
+                    }
                     Reading::Partial(value) => {
                         sample(&mut out, metric.name, series.labels, value);
                         partial.push((metric.name, series_label(series.labels)));
@@ -241,6 +281,27 @@ impl Registry {
             sample(&mut out, name, &[("signal", signal)], 1);
         }
         out
+    }
+}
+
+/// The readings of `group` that `readiness` gives, and when what they rest on was observed.
+/// `None` if the group is not read from it, or if it holds no observation for the group yet.
+fn answered(group: Group, readiness: &ReadinessSnapshot) -> Option<(Instant, Vec<Reading>)> {
+    match group {
+        Group::Health => {
+            let last = readiness.last_reading?;
+            // The evaluated health, which lets go of an old reading; the last one's own does not.
+            let health = readiness.evaluation.assessment.health;
+            let readings = series_of(group).map(|signal| match signal {
+                Signal::HealthState(state) => Reading::Value(u64::from(state == health)),
+                Signal::BackgroundErrors => last
+                    .background_errors
+                    .map_or(Reading::Unavailable(Reason::ReadFailed), Reading::Value),
+                _ => Reading::Unavailable(Reason::NotSampled),
+            });
+            Some((last.observed_at, readings.collect()))
+        }
+        Group::Engine | Group::Files | Group::Index | Group::Process | Group::Recovery => None,
     }
 }
 

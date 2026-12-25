@@ -12,7 +12,7 @@ use grax_topology::Topology;
 use crate::cell::EvalCell;
 use crate::cursor::{self, Counted};
 use crate::error::TraverseError;
-use crate::exec::{ExecCtx, OpId, Operator};
+use crate::exec::{ExecCtx, OpId, Operator, Pace};
 use crate::frame::Frame;
 use crate::profile::ProfileSink;
 
@@ -93,6 +93,7 @@ pub struct ExpandInto<'t, P, T: Topology + ?Sized> {
     target: Option<IntoTarget>,
     stream: Option<Counted<T::Neighbors<'t>>>,
     pushed: bool,
+    pace: Pace,
 }
 
 impl<'t, P, T: Topology + ?Sized> ExpandInto<'t, P, T> {
@@ -118,6 +119,7 @@ impl<'t, P, T: Topology + ?Sized> ExpandInto<'t, P, T> {
             target: Some(target),
             stream: None,
             pushed: false,
+            pace: Pace::default(),
         }
     }
 
@@ -159,6 +161,11 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for ExpandInto<'_, P, T> 
             frame.pop_edge();
         }
         loop {
+            if self.input.is_some() {
+                if let Err(e) = self.pace.turn(ctx) {
+                    return Err(self.fuse(e));
+                }
+            }
             if let Some(stream) = self.stream.as_mut() {
                 match stream.next() {
                     Some(Ok(rel)) => {

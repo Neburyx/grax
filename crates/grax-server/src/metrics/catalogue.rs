@@ -3,13 +3,13 @@
 //! A help text says what a figure leaves out, so that an estimate or a count with a gap is never
 //! read as exact.
 
-use grax_storage::{IndexState, JobKind, JobStatus};
+use grax::StorageHealthState;
+use grax_storage::{IndexState, JobKind, JobStatus, MemoryClassName};
 
 /// The label value naming the engine. It is the one place the engine is named.
 pub(super) const ENGINE: &str = "rocksdb";
 
-/// The metrics that are not published: the engine or the platform has no figure for them, or, for
-/// resident memory, nothing reads it here yet.
+/// The metrics that are not published: the engine or the platform has no figure for them.
 pub(super) const UNIMPLEMENTED: &[&str] = &[
     "compaction_work_memory",
     "read_reservation_bytes",
@@ -18,6 +18,7 @@ pub(super) const UNIMPLEMENTED: &[&str] = &[
     "exact_engine_memory_peak",
     "replayed_log_volume",
     "recovery_flush_count",
+    #[cfg(not(target_os = "linux"))]
     "process_resident_memory",
 ];
 
@@ -30,16 +31,32 @@ pub(super) enum Group {
     Files,
     /// What the index catalog and the job records say.
     Index,
+    /// Figures of the process and of the open reads, which call no engine.
+    Process,
+    /// What the host's open of the store reported.
+    Recovery,
+    /// What the service's own polls of the store found.
+    Health,
 }
 
 impl Group {
-    pub(super) const ALL: [Self; 3] = [Self::Engine, Self::Files, Self::Index];
+    pub(super) const ALL: [Self; 6] = [
+        Self::Engine,
+        Self::Files,
+        Self::Index,
+        Self::Process,
+        Self::Recovery,
+        Self::Health,
+    ];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Engine => "engine",
             Self::Files => "files",
             Self::Index => "index",
+            Self::Process => "process",
+            Self::Recovery => "recovery",
+            Self::Health => "health",
         }
     }
 }
@@ -76,6 +93,54 @@ pub(super) enum Signal {
     UnreadableCatalogRows,
     UnreadableJobRows,
     UnreadableCountRows,
+    /// The constant 1 that says which kind of bound a memory class has.
+    ClassInfo(MemoryClassName),
+    ClassBound(MemoryClassName),
+    ClassUsed(MemoryClassName),
+    ClassSampledHighWater(MemoryClassName),
+    ForegroundPeak,
+    GovernorCeiling,
+    GovernorInUse,
+    GovernorPeak,
+    QueryReserved,
+    QueryReservedPeak,
+    MemtableActive,
+    MemtableUnflushed,
+    MemtableRetained,
+    ResidentBytes,
+    PeakResidentBytes,
+    OpenReads,
+    OpenReadsMax,
+    OldestReadAge,
+    OldestSnapshotAge,
+    RecoveryOpenTime,
+    RecoveryLogBytes,
+    /// One while the store's health is this one.
+    HealthState(StorageHealthState),
+    BackgroundErrors,
+}
+
+impl Signal {
+    /// Whether its value comes from a read of the engine or the store that can fail, so that
+    /// having it shows that the group's read worked. Configured bounds, the governor's counts and
+    /// the use of the cache and write-buffer manager are there whatever else fails.
+    pub(super) fn shows_a_read(self) -> bool {
+        match self {
+            // Table-reader memory is the one class use read from a property.
+            Self::ClassUsed(class) | Self::ClassSampledHighWater(class) => {
+                class == MemoryClassName::NativeOverhead
+            }
+            Self::ClassInfo(_)
+            | Self::ClassBound(_)
+            | Self::ForegroundPeak
+            | Self::GovernorCeiling
+            | Self::GovernorInUse
+            | Self::GovernorPeak
+            | Self::QueryReserved
+            | Self::QueryReservedPeak => false,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,11 +237,29 @@ macro_rules! generations {
     };
 }
 
+macro_rules! class {
+    ($signal:ident, $class:literal, $name:ident) => {
+        Series {
+            labels: &[("class", $class)],
+            signal: Signal::$signal(MemoryClassName::$name),
+        }
+    };
+}
+
 macro_rules! jobs {
     ($kind_text:literal, $kind:ident, $status_text:literal, $status:ident) => {
         Series {
             labels: &[("kind", $kind_text), ("status", $status_text)],
             signal: Signal::IndexJobs(JobKind::$kind, JobStatus::$status),
+        }
+    };
+}
+
+macro_rules! class_info {
+    ($class:literal, $kind:literal, $name:ident) => {
+        Series {
+            labels: &[("class", $class), ("kind", $kind)],
+            signal: Signal::ClassInfo(MemoryClassName::$name),
         }
     };
 }
@@ -188,6 +271,32 @@ macro_rules! unreadable {
             signal: Signal::$signal,
         }
     };
+}
+
+macro_rules! health {
+    ($text:literal, $state:ident) => {
+        Series {
+            labels: &[("state", $text)],
+            signal: Signal::HealthState(StorageHealthState::$state),
+        }
+    };
+}
+
+const fn gauge(
+    group: Group,
+    name: &'static str,
+    unit: Unit,
+    series: &'static [Series],
+    help: &'static str,
+) -> Metric {
+    Metric {
+        name,
+        unit,
+        kind: Kind::Gauge,
+        help,
+        group,
+        series,
+    }
 }
 
 const fn indexes(name: &'static str, series: &'static [Series], help: &'static str) -> Metric {
@@ -420,5 +529,215 @@ pub(super) const METRICS: &[Metric] = &[
             unreadable!("job", UnreadableJobRows),
         ],
         "Index catalog rows, job records and entry counts that could not be read.",
+    ),
+    engine(
+        "store_memory_class_info",
+        Unit::Count,
+        Kind::Gauge,
+        &[
+            class_info!("shared_cache", "capacity", SharedCache),
+            class_info!("write_buffers", "soft_threshold", WriteBuffers),
+            class_info!("foreground_write_batches", "configured_limit", ForegroundWriteBatches),
+            class_info!("pinned_cache_pressure", "soft_capacity", PinnedCachePressure),
+            class_info!("governed_read_reservations", "count_limit", GovernedReadReservations),
+            class_info!("compaction_work", "none", CompactionWork),
+            class_info!("native_overhead", "none", NativeOverhead),
+        ],
+        "1 for each class of memory, with the kind of its bound. A capacity or threshold is not a hard ceiling, and a count limit bounds no bytes. The configured limit of foreground write batches is on the logical write bytes of one transaction, not on what the class uses.",
+    ),
+    engine(
+        "store_memory_bound_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        &[
+            class!(ClassBound, "shared_cache", SharedCache),
+            class!(ClassBound, "write_buffers", WriteBuffers),
+            class!(ClassBound, "foreground_write_batches", ForegroundWriteBatches),
+            class!(ClassBound, "pinned_cache_pressure", PinnedCachePressure),
+        ],
+        "The bound of each class that has one in bytes: see store_memory_class_info for what kind of bound it is. For foreground write batches it limits the logical write bytes of one transaction; the use is the whole write charge and can sit above it, and maintenance writes are exempt.",
+    ),
+    engine(
+        "store_memory_bound_reads",
+        Unit::Count,
+        Kind::Gauge,
+        &[
+            class!(ClassBound, "governed_read_reservations", GovernedReadReservations),
+        ],
+        "The limit on open reads. It bounds no bytes.",
+    ),
+    engine(
+        "store_memory_used_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        &[
+            class!(ClassUsed, "shared_cache", SharedCache),
+            class!(ClassUsed, "write_buffers", WriteBuffers),
+            class!(ClassUsed, "foreground_write_batches", ForegroundWriteBatches),
+            class!(ClassUsed, "pinned_cache_pressure", PinnedCachePressure),
+            class!(ClassUsed, "native_overhead", NativeOverhead),
+        ],
+        "Bytes each class uses now. Rows overlap and are not added or subtracted: write buffers and pinned bytes are inside the shared cache. Pinned is what the cache cannot evict, pinned index and filter blocks and the write-buffer charges included; blocks alone have no figure of their own, and pinned bytes outside the cache are not counted. Native overhead holds table readers only. Foreground write batches are the whole write charge, the edge counters of a bulk ingest included.",
+    ),
+    engine(
+        "store_memory_sampled_high_water_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        &[
+            class!(ClassSampledHighWater, "shared_cache", SharedCache),
+            class!(ClassSampledHighWater, "write_buffers", WriteBuffers),
+            class!(ClassSampledHighWater, "pinned_cache_pressure", PinnedCachePressure),
+            class!(ClassSampledHighWater, "native_overhead", NativeOverhead),
+        ],
+        "Largest use sampled since the service started. A spike between two samples is missed. Pinned and native overhead leave part uncounted.",
+    ),
+    engine(
+        "store_memory_peak_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        &[
+            Series {
+                labels: &[("class", "foreground_write_batches")],
+                signal: Signal::ForegroundPeak,
+            },
+        ],
+        "Largest charge the class has held since the store was opened, counted at each reservation.",
+    ),
+    engine(
+        "store_memory_ceiling_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(GovernorCeiling),
+        "The ceiling of the memory governor.",
+    ),
+    engine(
+        "store_memory_governed_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(GovernorInUse),
+        "Bytes reserved in the memory governor, fixed floors included.",
+    ),
+    engine(
+        "store_memory_governed_peak_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(GovernorPeak),
+        "Largest total reserved in the governor since the store was opened.",
+    ),
+    engine(
+        "store_query_reserved_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(QueryReserved),
+        "Bytes the governor holds for queries, open read cursors included among other things.",
+    ),
+    engine(
+        "store_query_reserved_peak_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(QueryReservedPeak),
+        "Largest charge for queries since the store was opened.",
+    ),
+    engine(
+        "store_memtable_active_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(MemtableActive),
+        "Bytes in the memtables being written to, as the engine estimates.",
+    ),
+    engine(
+        "store_memtable_unflushed_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(MemtableUnflushed),
+        "Bytes in the active and not yet flushed memtables, as the engine estimates.",
+    ),
+    engine(
+        "store_memtable_retained_bytes",
+        Unit::Bytes,
+        Kind::Gauge,
+        single!(MemtableRetained),
+        "Bytes in all memtables, flushed ones kept for conflict checking included, as the engine estimates.",
+    ),
+    gauge(
+        Group::Process,
+        "store_process_resident_bytes",
+        Unit::Bytes,
+        single!(ResidentBytes),
+        "Resident memory of the whole process, not of the store alone.",
+    ),
+    gauge(
+        Group::Process,
+        "store_process_resident_peak_bytes",
+        Unit::Bytes,
+        single!(PeakResidentBytes),
+        "Largest resident memory the process has had. It is the process's peak, not the store's.",
+    ),
+    gauge(
+        Group::Process,
+        "store_open_reads",
+        Unit::Count,
+        single!(OpenReads),
+        "Reads open now.",
+    ),
+    gauge(
+        Group::Process,
+        "store_open_reads_max",
+        Unit::Count,
+        single!(OpenReadsMax),
+        "The configured limit on open reads.",
+    ),
+    gauge(
+        Group::Process,
+        "store_oldest_read_age_seconds",
+        Unit::Seconds,
+        single!(OldestReadAge),
+        "Age of the oldest read open. 0 means none is open: see store_open_reads.",
+    ),
+    engine(
+        "store_oldest_snapshot_age_seconds",
+        Unit::Seconds,
+        Kind::Gauge,
+        single!(OldestSnapshotAge),
+        "Age in whole seconds of the oldest engine snapshot held, derived from the wall clock. 0 \
+         means none is held, or one under a second old: see store_snapshots.",
+    ),
+    gauge(
+        Group::Recovery,
+        "store_recovery_open_seconds",
+        Unit::Seconds,
+        single!(RecoveryOpenTime),
+        "How long the engine's open of the store took, replay of the log included. The group's age \
+         is the time since it was reported and grows for as long as the service runs.",
+    ),
+    gauge(
+        Group::Recovery,
+        "store_recovery_log_bytes_before_open",
+        Unit::Bytes,
+        single!(RecoveryLogBytes),
+        "Bytes of write-ahead-log files just before the host's open: a proxy for what replay may \
+         have had to read, not what was replayed.",
+    ),
+    gauge(
+        Group::Health,
+        "store_health_state",
+        Unit::Count,
+        &[
+            health!("healthy", Healthy),
+            health!("stalled", Stalled),
+            health!("unknown", Unknown),
+            health!("write_unavailable", WriteUnavailable),
+            health!("failed", Failed),
+        ],
+        "1 for the store's health, 0 for every other state. When the polls stop it turns unknown, \
+         unless a failure is on record. The group's age is that of the last poll.",
+    ),
+    gauge(
+        Group::Health,
+        "store_background_errors",
+        Unit::Count,
+        single!(BackgroundErrors),
+        "The engine's count of background errors since open, on the default keyspace only. It is \
+         not a health state. It keeps its last value when the polls stop: see the group's age.",
     ),
 ];

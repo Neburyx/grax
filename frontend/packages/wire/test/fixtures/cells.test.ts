@@ -143,6 +143,12 @@ const REFUSALS = DECODERS.flatMap(({ decode, refused }) =>
 );
 const HANDLED = [...ACCEPTED, ...REFUSALS].map(([id]) => id);
 const entries = manifest();
+/** The server's documents that no decoder of the browser reads. */
+const NOT_DECODED_BY_THE_BROWSER = [
+  'admin.operation_refusal_busy_reads',
+  'admin.operation_refusal_failed',
+  'control.unsupported_version_operation_refusal',
+];
 const source = (id: string) => textOf(entries.find((entry) => entry.id === id)?.path ?? '');
 
 /** Whether the value needs no envelope and no escape (`grax-wire`'s native value model). */
@@ -180,8 +186,14 @@ describe('fixture cells', () => {
   });
 
   it('lists every file, and every JSON case as handled or pending', () => {
-    expect(partitionProblems(entries, corpusFiles(), HANDLED, [])).toEqual([]);
+    expect(partitionProblems(entries, corpusFiles(), HANDLED, NOT_DECODED_BY_THE_BROWSER)).toEqual(
+      [],
+    );
     expect(HANDLED).toHaveLength(137);
+  });
+
+  it.each(NOT_DECODED_BY_THE_BROWSER)('leaves %s unread', (id) => {
+    expect(HANDLED).not.toContain(id);
   });
 
   /** Each document that is sent, from what its own decoder reads out of it. */

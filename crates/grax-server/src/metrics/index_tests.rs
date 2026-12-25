@@ -271,6 +271,10 @@ fn no_summary_gives_no_value_and_keeps_the_age_of_the_last_one() {
             IndexSummaryUnavailable::Read(StorageError::Busy {
                 reason: "planted".to_owned(),
             }),
+            "busy",
+        ),
+        (
+            IndexSummaryUnavailable::Read(StorageError::Corrupt("planted".to_owned())),
             "read_failed",
         ),
     ] {

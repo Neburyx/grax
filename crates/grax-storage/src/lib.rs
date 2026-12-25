@@ -7,6 +7,7 @@
 
 mod backup;
 mod catalog;
+mod commit_mark;
 mod conformance;
 mod db;
 mod gate;
@@ -30,6 +31,8 @@ pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
 pub use catalog::{DictCache, DictKind, RefCatalog, StoreCatalog};
+#[doc(hidden)]
+pub use commit_mark::{watch_commits, CommitMark, CommitWatch};
 pub use conformance::{
     assess, resident_size, AssessOptions, ConformanceReport, ConformanceSample, EngineAbsence,
     EngineObservation, Finding, FindingKind, GovernorFigures, LifecycleOperation, Mismatch,

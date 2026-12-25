@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use grax_core::{MemoryOwner, Reservation};
 
 use crate::error::TraverseError;
-use crate::exec::{ExecCtx, OpId, Operator};
+use crate::exec::{ExecCtx, OpId, Operator, Pace};
 use crate::frame::Frame;
 use crate::groupkey::GroupKey;
 use crate::profile::ProfileSink;
@@ -18,6 +18,7 @@ pub struct Distinct<'t, P> {
     slots: Vec<usize>,
     seen: HashSet<GroupKey>,
     reservation: Option<Reservation>,
+    pace: Pace,
 }
 
 impl<'t, P> Distinct<'t, P> {
@@ -28,6 +29,7 @@ impl<'t, P> Distinct<'t, P> {
             slots,
             seen: HashSet::new(),
             reservation: None,
+            pace: Pace::default(),
         }
     }
 }
@@ -37,7 +39,11 @@ impl<P: ProfileSink> Distinct<'_, P> {
         let Some(input) = self.input.as_mut() else {
             return Ok(false);
         };
-        while input.next(frame, ctx)? {
+        loop {
+            self.pace.turn(ctx)?;
+            if !input.next(frame, ctx)? {
+                return Ok(false);
+            }
             let (key, bytes) = GroupKey::of(frame, &self.slots)?;
             if self.seen.contains(&key) {
                 continue;
@@ -51,7 +57,6 @@ impl<P: ProfileSink> Distinct<'_, P> {
             ctx.profile().record_row(self.id);
             return Ok(true);
         }
-        Ok(false)
     }
 
     /// Releases the input's cursors, the seen set and its charge, and fuses the operator.

@@ -11,7 +11,7 @@ use grax_topology::Topology;
 use crate::cell::EvalCell;
 use crate::cursor;
 use crate::error::TraverseError;
-use crate::exec::{ExecCtx, OpId, Operator};
+use crate::exec::{ExecCtx, OpId, Operator, Pace};
 use crate::frame::Frame;
 use crate::profile::ProfileSink;
 use crate::varlen::check_path_len;
@@ -147,6 +147,7 @@ pub struct ShortestPath<'t, P, T: Topology + ?Sized> {
     rel_type: Option<RelTypeId>,
     max: usize,
     pushed: usize,
+    pace: Pace,
 }
 
 impl<'t, P, T: Topology + ?Sized> ShortestPath<'t, P, T> {
@@ -173,6 +174,7 @@ impl<'t, P, T: Topology + ?Sized> ShortestPath<'t, P, T> {
             rel_type,
             max,
             pushed: 0,
+            pace: Pace::default(),
         }
     }
 
@@ -231,6 +233,11 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for ShortestPath<'_, P, T
             }
         }
         loop {
+            if self.input.is_some() {
+                if let Err(e) = self.pace.turn(ctx) {
+                    return Err(self.fuse(e));
+                }
+            }
             let Some(input) = self.input.as_mut() else {
                 return Ok(false);
             };

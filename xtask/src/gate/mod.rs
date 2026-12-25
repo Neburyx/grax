@@ -218,6 +218,11 @@ pub fn stages(release: bool) -> Vec<Stage> {
 /// Performs one stage; `true` when it passed.
 pub trait Runner {
     fn run(&mut self, stage: &Stage) -> bool;
+
+    /// What a passed stage did not check, repeated next to the verdict.
+    fn notes(&self) -> &[String] {
+        &[]
+    }
 }
 
 /// Runs the stages in order and stops at the first failure, then reports every stage's status.
@@ -244,6 +249,9 @@ pub fn execute(
         let _ = writeln!(out, "gate {label}:   {}: {status}", stage.name);
     }
     let passed = statuses.iter().all(|status| *status == "pass");
+    for note in runner.notes() {
+        let _ = writeln!(out, "gate {label}: {note}");
+    }
     let _ = writeln!(
         out,
         "gate {label}: {}",
@@ -557,9 +565,14 @@ pub fn corpus_is_clean(root: &Path, dir: &str) -> Result<(), String> {
 #[derive(Default)]
 pub struct SystemRunner {
     counted: counts::Counts,
+    notes: Vec<String>,
 }
 
 impl Runner for SystemRunner {
+    fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
     fn run(&mut self, stage: &Stage) -> bool {
         match &stage.action {
             Action::Cargo(args) => {
@@ -599,7 +612,9 @@ impl Runner for SystemRunner {
                     }
                 }))
             }
-            Action::TestCounts => reported(counts::check(&workspace_root(), &self.counted)),
+            Action::TestCounts => reported(
+                counts::check(&workspace_root(), &self.counted).map(|note| self.notes.extend(note)),
+            ),
             Action::Coverage => reported(coverage()),
         }
     }
@@ -682,6 +697,31 @@ mod tests {
         for name in names() {
             assert!(out.contains(&format!("gate 6:   {name}: pass\n")), "{out}");
         }
+    }
+
+    /// Passes every stage and has one note.
+    struct Noted(Vec<String>);
+
+    impl Runner for Noted {
+        fn run(&mut self, _: &Stage) -> bool {
+            true
+        }
+
+        fn notes(&self) -> &[String] {
+            &self.0
+        }
+    }
+
+    #[test]
+    fn a_note_is_printed_next_to_the_verdict() {
+        let mut out = Vec::new();
+        let mut noted = Noted(vec!["test-counts: NOT CHECKED: why".to_owned()]);
+        assert!(execute("all", &stages(false), &mut noted, &mut out));
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.ends_with("gate all: test-counts: NOT CHECKED: why\ngate all: PASS\n"),
+            "{out}"
+        );
     }
 
     #[test]

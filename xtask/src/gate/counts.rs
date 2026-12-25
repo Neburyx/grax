@@ -1,11 +1,14 @@
 //! The test-count record: how many tests each test stage runs for each package. The gate prints
-//! what it counted, and its last stage fails if a count is below the committed record, so the set
-//! of tests cannot shrink unnoticed. A count above the record passes and is printed: tests are
-//! added all the time, and the record is raised by the next update.
+//! what it counted, and its last stage fails if a count is below the committed record.
+//!
+//! That is all it guarantees. A count above the record passes and is printed, because tests are
+//! added all the time: until the next update, that many can be removed again unnoticed. A test
+//! replaced by another in the same package and stage does not change a count.
 //!
 //! The record is written only from the log of a finished gate, by
-//! `cargo xtask test-counts update <log>`. Counts differ between platforms, so a gate on another
-//! platform than the record's reports that it checked nothing.
+//! `cargo xtask test-counts update <log>`. Until the first update it says `unfilled`; then, and
+//! on another platform than the record's (counts differ between platforms), the gate reports next
+//! to its verdict that it checked nothing.
 //!
 //! Not counted: the `trybuild-warm`, `wire-contract` and `coverage` stages, which run tests that
 //! the runtime legs also run.
@@ -21,10 +24,14 @@ pub const USAGE: &str = "usage: cargo xtask test-counts update <gate log>";
 
 const COUNT: &str = "gate: count ";
 const PLATFORM: &str = "gate: count-platform ";
+/// The number of count lines and the sum of their tests, by which a cut log is known.
+const TOTAL: &str = "gate: count-total ";
+/// The line of a record that no update has written yet.
+const UNFILLED: &str = "unfilled";
 const HEADER: &str = "\
-# Tests run by each gate stage, per package or test file. The gate fails if a count drops.
+# Tests run by each gate stage, per package or test file. The gate fails if a count is lower.
 # Written from a gate log by `cargo xtask test-counts update <log>`; do not edit by hand.
-# Lines: `platform <os>`, then `<stage> <name> <tests>`.
+# Lines: `platform <os>`, then `<stage> <name> <tests>`; `unfilled` before the first update.
 ";
 
 /// `(stage, package or file)` to the number of tests.
@@ -32,6 +39,7 @@ pub type Counts = BTreeMap<(String, String), u64>;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Record {
+    pub unfilled: bool,
     pub platform: String,
     pub counts: Counts,
 }
@@ -88,10 +96,21 @@ impl Record {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            match line.strip_prefix("platform ") {
-                Some(platform) => record.platform = platform.to_owned(),
-                None => entry(&mut record.counts, line)?,
+            if line == UNFILLED {
+                record.unfilled = true;
+            } else if let Some(platform) = line.strip_prefix("platform ") {
+                record.platform = platform.to_owned();
+            } else {
+                entry(&mut record.counts, line)?;
             }
+        }
+        if record.unfilled && !record.counts.is_empty() {
+            return Err(format!("the record says `{UNFILLED}` and holds counts"));
+        }
+        if !record.unfilled && record.counts.is_empty() {
+            return Err(format!(
+                "the record holds no counts and does not say `{UNFILLED}`"
+            ));
         }
         if !record.counts.is_empty() && record.platform.is_empty() {
             return Err("the record names no platform".to_owned());
@@ -120,22 +139,26 @@ fn differences(old: &Counts, new: &Counts) -> Vec<(String, u64, u64)> {
         .collect()
 }
 
-/// What the gate prints about `counted`, and whether no count dropped.
-fn compare(record: &Record, platform: &str, counted: &Counts) -> (Vec<String>, bool) {
-    if record.counts.is_empty() {
-        let line = format!(
-            "NOT CHECKED: {RECORD} holds no counts yet; fill it from the log of a green gate \
-             with `cargo xtask test-counts update <log>`"
-        );
-        return (vec![line], true);
-    }
-    if record.platform != platform {
-        let line = format!(
-            "NOT CHECKED: {RECORD} was counted on {}, this gate runs on {platform}",
+/// Why nothing can be compared on `platform`, if so.
+fn not_checked(record: &Record, platform: &str) -> Option<String> {
+    let why = if record.unfilled {
+        format!(
+            "{RECORD} holds no counts yet; fill it from the log of a green gate with \
+             `cargo xtask test-counts update <log>`"
+        )
+    } else if record.platform != platform {
+        format!(
+            "{RECORD} was counted on {}, this gate runs on {platform}",
             record.platform
-        );
-        return (vec![line], true);
-    }
+        )
+    } else {
+        return None;
+    };
+    Some(format!("NOT CHECKED: {why}"))
+}
+
+/// What the gate prints about `counted`, and whether no count dropped.
+fn compare(record: &Record, counted: &Counts) -> (Vec<String>, bool) {
     let changes = differences(&record.counts, counted);
     let dropped = changes.iter().filter(|(_, was, is)| is < was).count();
     let mut lines: Vec<String> = changes
@@ -158,19 +181,29 @@ fn compare(record: &Record, platform: &str, counted: &Counts) -> (Vec<String>, b
     (lines, dropped == 0)
 }
 
-/// The `test-counts` stage. A missing record fails; an empty one is reported.
-pub fn check(root: &Path, counted: &Counts) -> Result<(), String> {
+fn total(counts: &Counts) -> String {
+    format!("{} {}", counts.len(), counts.values().sum::<u64>())
+}
+
+/// The `test-counts` stage. A missing record, or an empty one that does not say `unfilled`,
+/// fails. When nothing could be compared, the returned note says so.
+pub fn check(root: &Path, counted: &Counts) -> Result<Option<String>, String> {
     let platform = std::env::consts::OS;
     println!("{PLATFORM}{platform}");
+    println!("{TOTAL}{}", total(counted));
     let text = fs::read_to_string(root.join(RECORD))
         .map_err(|error| format!("cannot read {RECORD}: {error}"))?;
     let record = Record::parse(&text).map_err(|error| format!("{RECORD}: {error}"))?;
-    let (lines, ok) = compare(&record, platform, counted);
+    if let Some(note) = not_checked(&record, platform) {
+        println!("gate: {STAGE}: {note}");
+        return Ok(Some(format!("{STAGE}: {note}")));
+    }
+    let (lines, ok) = compare(&record, counted);
     for line in lines {
         println!("gate: {STAGE}: {line}");
     }
     if ok {
-        Ok(())
+        Ok(None)
     } else {
         Err("the set of tests shrank".to_owned())
     }
@@ -183,9 +216,13 @@ pub fn from_log(log: &str) -> Result<Record, String> {
     let mut statuses: Vec<(&str, &str)> = Vec::new();
     let mut in_summary = false;
     let mut summaries = 0;
+    let mut opened: Vec<usize> = Vec::new();
+    let mut totals: Vec<&str> = Vec::new();
     for line in log.lines().map(str::trim_end) {
         if let Some(platform) = line.strip_prefix(PLATFORM) {
             record.platform = platform.to_owned();
+        } else if let Some(printed) = line.strip_prefix(TOTAL) {
+            totals.push(printed);
         } else if let Some(count) = line.strip_prefix(COUNT) {
             entry(&mut record.counts, count)?;
         } else if let Some((_, rest)) = line
@@ -197,12 +234,20 @@ pub fn from_log(log: &str) -> Result<Record, String> {
                 summaries += 1;
             } else if let Some(stage) = rest.strip_prefix("  ").filter(|_| in_summary) {
                 statuses.extend(stage.split_once(": "));
+            } else if let Some(stages) = rest.strip_suffix(" stages") {
+                opened.extend(stages.parse::<usize>());
             }
         }
     }
     if summaries != 1 {
         return Err(format!(
             "the log holds {summaries} gate summaries, not one: give the log of one finished gate"
+        ));
+    }
+    if opened != [statuses.len()] {
+        return Err(format!(
+            "the log is cut: its summary lists {} stages, its opening line(s) say {opened:?}",
+            statuses.len()
         ));
     }
     let mut counts_failed = false;
@@ -220,6 +265,13 @@ pub fn from_log(log: &str) -> Result<Record, String> {
     if record.platform.is_empty() || record.counts.is_empty() {
         return Err("the log holds no test counts".to_owned());
     }
+    let counted = total(&record.counts);
+    if totals != [counted.as_str()] {
+        return Err(format!(
+            "the log is cut: it holds counts (entries, tests) `{counted}`, its {STAGE} stage \
+             printed {totals:?}"
+        ));
+    }
     Ok(record)
 }
 
@@ -229,24 +281,34 @@ pub fn update(root: &Path, log: &Path) -> Result<Vec<String>, String> {
     let new = from_log(&String::from_utf8_lossy(&text))?;
     let path = root.join(RECORD);
     let old = match fs::read_to_string(&path) {
+        // An unreadable record is not replaced: what it held could not be compared.
         Ok(text) => Record::parse(&text).map_err(|error| format!("{RECORD}: {error}"))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Record::default(),
         Err(error) => return Err(format!("cannot read {RECORD}: {error}")),
     };
-    let mut lines: Vec<String> = differences(&old.counts, &new.counts)
-        .into_iter()
-        .map(|(entry, was, is)| format!("{entry}: {was} -> {is}"))
+    if !old.platform.is_empty() && old.platform != new.platform {
+        return Err(format!(
+            "{RECORD} was counted on {}, the log is from {}; give a log from {}",
+            old.platform, new.platform, old.platform
+        ));
+    }
+    if old == new {
+        return Ok(vec![format!("{RECORD} is unchanged")]);
+    }
+    let changes = differences(&old.counts, &new.counts);
+    let dropped = changes.iter().filter(|(_, was, is)| is < was).count();
+    let mut lines: Vec<String> = changes
+        .iter()
+        .map(|(entry, was, is)| {
+            let mark = if is < was { "DROPPED: " } else { "" };
+            format!("{mark}{entry}: {was} -> {is}")
+        })
         .collect();
-    if old.platform != new.platform && !old.platform.is_empty() {
-        lines.push(format!("platform: {} -> {}", old.platform, new.platform));
-    }
-    let changed = lines.len();
-    if changed == 0 && old == new {
-        lines.push(format!("{RECORD} is unchanged"));
-        return Ok(lines);
-    }
     fs::write(&path, new.render()).map_err(|error| format!("cannot write {RECORD}: {error}"))?;
-    lines.push(format!("{RECORD} written: {changed} change(s); commit it"));
+    lines.push(format!(
+        "{RECORD} written, commit it; {} change(s), DROPPED: {dropped}",
+        changes.len()
+    ));
     Ok(lines)
 }
 
@@ -286,6 +348,7 @@ mod tests {
 
     fn record(list: &[(&str, &str, u64)]) -> Record {
         Record {
+            unfilled: false,
             platform: "linux".to_owned(),
             counts: counts(list),
         }
@@ -293,9 +356,11 @@ mod tests {
 
     /// A finished gate's log with the count lines and the statuses of the last two stages.
     fn log(count: &str, tests: &str, counts_status: &str) -> String {
+        let stages = 2 + counts_status.matches('\n').count();
+        let total = if count.is_empty() { "0 0" } else { "1 7" };
         format!(
-            "gate all: 2 stages\n    PASS [ 0.1s] a::b c\n{count}gate: count-platform linux\n\
-             gate all: summary\ngate all:   runtime-workspace: {tests}\n\
+            "gate all: {stages} stages\n    PASS [ 0.1s] a::b c\n{count}gate: count-platform linux\n\
+             gate: count-total {total}\ngate all: summary\ngate all:   runtime-workspace: {tests}\n\
              gate all:   test-counts: {counts_status}\ngate all: PASS\n"
         )
     }
@@ -325,19 +390,19 @@ mod tests {
         let old = record(&[("leg", "a", 5), ("leg", "gone", 2)]);
         let same = counts(&[("leg", "a", 5), ("leg", "gone", 2)]);
         assert_eq!(
-            compare(&old, "linux", &same),
+            compare(&old, &same),
             (vec!["every count equals the record".to_owned()], true)
         );
 
         let more = counts(&[("leg", "a", 6), ("leg", "gone", 2), ("leg", "new", 1)]);
-        let (lines, ok) = compare(&old, "linux", &more);
+        let (lines, ok) = compare(&old, &more);
         assert!(ok);
         assert_eq!(
             lines[..2],
             ["added: leg a: 5 -> 6", "added: leg new: 0 -> 1"]
         );
 
-        let (lines, ok) = compare(&old, "linux", &counts(&[("leg", "a", 4)]));
+        let (lines, ok) = compare(&old, &counts(&[("leg", "a", 4)]));
         assert!(!ok);
         assert_eq!(
             lines[..2],
@@ -346,12 +411,25 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_record_or_another_platform_is_reported_as_not_checked() {
-        let empty = Record::parse(HEADER).unwrap();
-        for (record, platform) in [(empty, "linux"), (record(&[("leg", "a", 5)]), "macos")] {
-            let (lines, ok) = compare(&record, platform, &Counts::new());
-            assert!(ok);
-            assert!(lines[0].starts_with("NOT CHECKED: "), "{lines:?}");
+    fn an_unfilled_record_or_another_platform_is_reported_as_not_checked() {
+        let unfilled = Record::parse(&format!("{HEADER}{UNFILLED}\n")).unwrap();
+        let filled = record(&[("leg", "a", 5)]);
+        for (record, platform) in [(&unfilled, "linux"), (&filled, "macos")] {
+            let note = not_checked(record, platform).unwrap();
+            assert!(note.starts_with("NOT CHECKED: "), "{note}");
+        }
+        assert_eq!(not_checked(&filled, "linux"), None);
+    }
+
+    #[test]
+    fn a_record_without_counts_must_say_unfilled() {
+        for bad in [
+            "",
+            HEADER,
+            "platform linux\n",
+            "unfilled\nplatform l\nleg a 1",
+        ] {
+            assert!(Record::parse(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -380,6 +458,15 @@ mod tests {
         assert_eq!(from_log(&ci), Ok(expected));
     }
 
+    /// A log whose first lines, with the opening line and a count, are gone.
+    fn cut_at_start() -> String {
+        let second = "gate: count runtime-workspace grax-cli 2\n";
+        let whole =
+            log(&format!("{LINE}{second}"), "pass", "pass").replace("total 1 7", "total 2 9");
+        assert!(from_log(&whole).is_ok());
+        whole[whole.find(second).unwrap()..].to_owned()
+    }
+
     #[test]
     fn an_unfinished_failed_or_countless_log_is_refused() {
         let cut = log(LINE, "pass", "pass").replace("summary", "");
@@ -390,6 +477,15 @@ mod tests {
             (log(LINE, "fail", "not run"), "runtime-workspace: fail"),
             (log(LINE, "pass", "not run"), "test-counts: not run"),
             (log("", "pass", "pass"), "no test counts"),
+            (cut_at_start(), "its opening line(s) say []"),
+            (
+                log(LINE, "pass", "pass").replace("2 stages", "3 stages"),
+                "say [3]",
+            ),
+            (
+                log(LINE, "pass", "pass").replace("total 1 7", "total 2 9"),
+                "printed [\"2 9\"]",
+            ),
         ] {
             let error = from_log(&text).unwrap_err();
             assert!(error.contains(why), "{why}: {error}");
@@ -400,7 +496,7 @@ mod tests {
     fn an_update_writes_the_record_and_says_what_changed() {
         let root = std::env::temp_dir().join(format!("xtask-counts-{}", std::process::id()));
         fs::create_dir_all(root.join("xtask")).unwrap();
-        fs::write(root.join(RECORD), HEADER).unwrap();
+        fs::write(root.join(RECORD), format!("{HEADER}{UNFILLED}\n")).unwrap();
         let path = root.join("gate.log");
         fs::write(&path, log(LINE, "pass", "pass")).unwrap();
 
@@ -415,6 +511,20 @@ mod tests {
             update(&root, &path).unwrap(),
             [format!("{RECORD} is unchanged")]
         );
+
+        let fewer = log(LINE, "pass", "fail")
+            .replace("grax-core 7", "grax-core 6")
+            .replace("total 1 7", "total 1 6");
+        fs::write(&path, &fewer).unwrap();
+        let lines = update(&root, &path).unwrap();
+        assert_eq!(lines[0], "DROPPED: runtime-workspace grax-core: 7 -> 6");
+        assert!(lines[1].ends_with("DROPPED: 1"), "{lines:?}");
+
+        let written = fs::read_to_string(root.join(RECORD)).unwrap();
+        fs::write(&path, fewer.replace("platform linux", "platform macos")).unwrap();
+        let error = update(&root, &path).unwrap_err();
+        assert!(error.contains("the log is from macos"), "{error}");
+        assert_eq!(fs::read_to_string(root.join(RECORD)).unwrap(), written);
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -1,4 +1,8 @@
 //! The Python tests, which no cargo leg runs. They use the standard library only.
+//!
+//! The count of a file is the tests it ran and did not skip. Some tests are skipped below a Python
+//! version, so the count depends on the interpreter: an older one than the machine's that filled
+//! the test-count record counts fewer, and the gate reports a drop.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -35,8 +39,23 @@ fn tests_run(stderr: &str) -> Option<u64> {
     })
 }
 
-/// Runs one test file, echoing what it prints, and returns how many tests it ran. It passes only if it exits 0 and reports at least
-/// one test: a file that has lost its call to `unittest.main` exits 0 having run nothing.
+/// The `skipped=N` of unittest's closing `OK (...)` line, or 0.
+fn tests_skipped(stderr: &str) -> u64 {
+    stderr
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let notes = line.strip_prefix("OK (")?.strip_suffix(')')?;
+            notes
+                .split(", ")
+                .find_map(|note| note.strip_prefix("skipped=")?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Runs one test file, echoing what it prints, and returns how many tests it ran without
+/// skipping. It passes only if it exits 0 and reports at least one test: a file that has lost its
+/// call to `unittest.main` exits 0 having run nothing.
 fn run_file(python: &str, root: &Path, file: &str) -> Result<u64, String> {
     let output = super::command(python, root)
         .args(["-B", file])
@@ -50,7 +69,7 @@ fn run_file(python: &str, root: &Path, file: &str) -> Result<u64, String> {
         return Err(format!("{file} failed"));
     }
     match tests_run(&stderr) {
-        Some(tests @ 1..) => Ok(tests),
+        Some(tests @ 1..) => Ok(tests.saturating_sub(tests_skipped(&stderr))),
         _ => Err(format!("{file} ran no tests")),
     }
 }
@@ -120,6 +139,8 @@ mod tests {
         };
         let passing = "    def test_a(self): pass";
         assert_eq!(case("passes.py", passing, true), Ok(1));
+        let skipping = "    def test_a(self): pass\n    def test_b(self): self.skipTest('x')";
+        assert_eq!(case("skips.py", skipping, true), Ok(1));
         let failing = "    def test_a(self): self.fail()";
         assert_eq!(
             case("fails.py", failing, true),
@@ -141,6 +162,14 @@ mod tests {
         assert_eq!(tests_run("Ran 1 test in 0.1s\n"), Some(1));
         assert_eq!(tests_run("Ran 0 tests in 0.0s\n"), Some(0));
         assert_eq!(tests_run("Ran the server\nOK\n"), None);
+    }
+
+    #[test]
+    fn skipped_tests_are_read_from_the_closing_line() {
+        assert_eq!(tests_skipped("Ran 5 tests in 0.1s\n\nOK (skipped=2)\n"), 2);
+        assert_eq!(tests_skipped("OK (skipped=1, expected failures=3)\n"), 1);
+        assert_eq!(tests_skipped("OK (expected failures=3)\n"), 0);
+        assert_eq!(tests_skipped("Ran 1 test in 0.1s\n\nOK\n"), 0);
     }
 
     #[test]

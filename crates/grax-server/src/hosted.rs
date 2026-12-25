@@ -1606,6 +1606,52 @@ mod tests {
     }
 
     #[test]
+    fn a_scrape_shows_what_an_adopted_log_s_sink_had_dropped() {
+        struct Held(std::sync::mpsc::Receiver<()>);
+        impl std::io::Write for Held {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        bounded(|| {
+            let run = Run::new("log-drops");
+            let sinks = MemoryGovernor::new(256 << 20);
+            let closer = LogCloser::start().expect("closer");
+            let (release, held) = std::sync::mpsc::channel();
+            let (writer, monitor) = HostLogWriter::new(Held(held));
+            let config = LogConfig {
+                channel_capacity: 1,
+                max_log_event_bytes: 64,
+            };
+            let sink = LogSink::with_writer(&sinks, config, writer).expect("sink");
+            let mut records = sink.writer();
+            for _ in 0..10 {
+                std::io::Write::write_all(&mut records, b"event").expect("enqueue");
+            }
+            drop((records, release));
+            let dropped = sink.dropped();
+            assert!(dropped >= 8);
+
+            run.service
+                .adopt_host_log(closer.attach(sink, monitor).expect("attach"))
+                .expect("adopted");
+
+            let scrape = run.service.sampler().render(std::time::Instant::now());
+            let wanted = format!("store_log_records_dropped_total {dropped}");
+            assert!(scrape.lines().any(|line| line == wanted), "{wanted}");
+
+            shut_down(&run.service)
+                .recv_timeout(BOUND)
+                .expect("shutdown returns");
+            run.assert_released();
+        });
+    }
+
+    #[test]
     fn an_operation_that_keeps_failing_leaves_logs_open_and_cells_full() {
         bounded(|| {
             let run = Run::new("keeps-failing");

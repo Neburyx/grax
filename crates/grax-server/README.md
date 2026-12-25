@@ -537,6 +537,7 @@ slow:
 | `recovery` | what the open of the database reported | once, when the server starts; there is none for a database that start created, or for a service handed an open one |
 | `health` | the store's health and its background-error count, from a poll about once a second | at each scrape, from the latest poll and any failure recorded since |
 | `readiness` | the readiness answer, the service's state, memory pressure and the holds | at each scrape; nothing is stored |
+| `log` | the server log's count of dropped records | read at each scrape; none for a service that installed no log |
 
 One thread reads the `engine`, `files`, `index` and `process` groups. No new read starts once a
 shutdown has closed admission.
@@ -581,6 +582,8 @@ shutdown has closed admission.
 | `store_process_resident_bytes`, `store_process_resident_peak_bytes` | resident memory of the whole process, on Linux only |
 | `store_open_reads`, `store_open_reads_max`, `store_oldest_read_age_seconds`, `store_oldest_snapshot_age_seconds` | reads open and their limit, and the age of the oldest read and engine snapshot |
 | `store_recovery_open_seconds`, `store_recovery_log_bytes_before_open` | how long the open took, and the log bytes there before it (not what was replayed) |
+| `store_memory_pressure_raised` | 1 for each bound of memory pressure whose usage is at (governed) or above (the others) the database's configured share of it: governed, write buffers, cache, pinned |
+| `store_log_records_dropped_total` | log records dropped because the log's queue was full or closed |
 | `store_health_state`, `store_background_errors` | 1 for the current health state, and the engine's count of background errors since open |
 | `store_readiness`, `store_readiness_reason`, `store_readiness_generation` | the answer `GET /health` gives, its reasons and its generation, taken at the scrape |
 | `store_service_state`, `store_memory_pressure`, `store_observed_storage_health` | the service's state, the memory pressure that can be claimed, and the health the last poll found |

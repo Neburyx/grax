@@ -1711,7 +1711,12 @@ impl ExecutionService {
     /// or if it was started with [`ExecutionService::start`], whose shutdown closes no host log.
     pub fn adopt_host_log(&self, log: HostLog) -> Result<(), HostLog> {
         match &self.hosted_logs {
-            Some(logs) => logs.adopt(log, || self.shutdown_coordinator.has_begun()),
+            Some(logs) => {
+                let dropped = log.dropped_events();
+                logs.adopt(log, || self.shutdown_coordinator.has_begun())?;
+                self.sampler.watch_log(dropped);
+                Ok(())
+            }
             None => Err(log),
         }
     }

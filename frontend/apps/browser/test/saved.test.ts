@@ -3,7 +3,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // Loaded before anything is stubbed: the editor's library looks at the document as it loads.
 import '../src/format/text.ts';
+import { get as history, watch } from '../src/state/history.ts';
 import { clear, get, MAX_BYTES, MAX_ENTRIES, remove, save, subscribe } from '../src/state/saved.ts';
+import { current } from '../src/state/theme.ts';
 import { ClearData } from '../src/views/clear-data.tsx';
 import { keep, opening, Save } from '../src/views/save.tsx';
 import { listed, SavedPanel } from '../src/views/saved-panel.tsx';
@@ -474,5 +476,146 @@ describe('the Saved drawer', () => {
     expect(stops(oldest, false)).toBe(false);
     oldest.onClick({ detail: 1 });
     expect(get().queries).toEqual([q('RETURN 2', 'new')]);
+  });
+});
+
+describe('clearing local data', async () => {
+  // The file replaces it for the drawer’s cases; these are its own.
+  const real = await vi.importActual<typeof import('../src/views/clear-data.tsx')>(
+    '../src/views/clear-data.tsx',
+  );
+  const CLEARED = 'Local data cleared.';
+  const NOT_CLEARED =
+    'History is cleared. The browser did not let the page clear all it has stored: delete the data of this site in the browser’s settings.';
+
+  let tab: Map<string, string>;
+  let dark: boolean;
+  let page: { dataset: { theme?: string } };
+  let local: ReturnType<typeof store> & { clear: () => void };
+  let session: typeof local;
+  let id = 0;
+
+  const emptied = (map: () => Map<string, string>) => ({
+    getItem: (key: string) => map().get(key) ?? null,
+    setItem: (key: string, value: string) => void map().set(key, value),
+    removeItem: (key: string) => void map().delete(key),
+    clear: () => map().clear(),
+  });
+  /** A run of this page, listed in its history. */
+  const ran = () => {
+    const entries = [{ id: ++id, statement: 'RETURN 1' }];
+    watch({ get: () => ({ entries }) as never, subscribe: () => () => {} })();
+    expect(history().entries).toHaveLength(1);
+  };
+
+  beforeEach(() => {
+    tab = new Map([['read-only', 'on']]);
+    dark = false;
+    page = { dataset: {} };
+    local = emptied(() => kept);
+    session = emptied(() => tab);
+    vi.stubGlobal('localStorage', local);
+    vi.stubGlobal('sessionStorage', session);
+    vi.stubGlobal('document', { documentElement: page });
+    vi.stubGlobal('matchMedia', () => ({ matches: dark }));
+    save('one', 'RETURN 1');
+    kept.set('left by another', 'x');
+  });
+
+  it('leaves a theme that was not chosen to follow the system', async () => {
+    // A choice is held in the module: these have made none, whatever ran before.
+    vi.resetModules();
+    const fresh = await vi.importActual<typeof real>('../src/views/clear-data.tsx');
+    const theme = await import('../src/state/theme.ts');
+    fresh.clearLocalData();
+    dark = true;
+    expect(theme.current()).toBe('dark');
+  });
+
+  it('empties both stores and the history, and tells the drawer', () => {
+    ran();
+    const heard = vi.fn();
+    const stop = subscribe(heard);
+    expect(real.clearLocalData()).toBe(CLEARED);
+    expect([...kept, ...tab]).toEqual([]);
+    expect(history().entries).toEqual([]);
+    expect(heard).toHaveBeenCalled();
+    stop();
+  });
+
+  it('keeps the chosen theme on the page, and stores it no longer', () => {
+    tab.set('theme', 'dark');
+    page.dataset.theme = 'dark';
+    real.clearLocalData();
+    expect([...tab]).toEqual([]);
+    expect(current()).toBe('dark');
+  });
+
+  it.each([
+    ['the local store is not emptied', () => (local.clear = refused), 'tab'],
+    ['the tab’s store is not emptied', () => (session.clear = refused), 'local'],
+    ['the list is not removed', () => (local.removeItem = refused), 'both'],
+  ])('says that not all is cleared, and clears the rest, where %s', (_, arrange, emptiedToo) => {
+    ran();
+    arrange();
+    expect(real.clearLocalData()).toBe(NOT_CLEARED);
+    expect(history().entries).toEqual([]);
+    if (emptiedToo !== 'local') expect([...tab]).toEqual([]);
+    if (emptiedToo !== 'tab') expect([...kept]).toEqual([]);
+  });
+
+  it('says so too where the stores may not be reached at all', () => {
+    ran();
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, get: refused });
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get: refused });
+    expect(real.clearLocalData()).toBe(NOT_CLEARED);
+    expect(history().entries).toEqual([]);
+  });
+
+  const drawn = () => draw(() => real.ClearData());
+
+  it.each([
+    ['none', () => clear(), 'This deletes this page’s history. No statement is saved.'],
+    ['one', () => {}, 'This deletes 1 saved statement and this page’s history.'],
+    [
+      'two',
+      () => save('two', 'RETURN 2'),
+      'This deletes 2 saved statements and this page’s history.',
+    ],
+    [
+      'damaged',
+      () => put('not ours'),
+      'This deletes what is stored for saved statements, and this page’s history.',
+    ],
+  ])('says what goes and what stays: %s', (_, arrange, goes) => {
+    arrange();
+    const { markup } = drawn();
+    expect(markup).toContain(`<p>${goes} It cannot be undone. The database is not touched.</p>`);
+    expect(markup).toContain('the theme follows the system and Read-only is off.');
+    expect(markup).toContain(
+      '<p>Other open tabs keep their history and results until they are closed.</p>',
+    );
+    expect(markup).toContain('<p role="status"></p>');
+  });
+
+  it('asks first, and clears only at the confirming press', () => {
+    const [opener, cancel, confirm] = drawn().buttons;
+    opener?.onClick({ detail: 1 });
+    cancel?.onClick({ detail: 1 });
+    expect(kept.size).toBe(2);
+    confirm?.onClick({ detail: 2 });
+    expect(kept.size).toBe(2);
+    // By the keyboard.
+    confirm?.onClick({ detail: 0 });
+    expect(kept.size).toBe(0);
+  });
+
+  it('takes no held key on any of its buttons', () => {
+    const { buttons } = drawn();
+    expect(buttons).toHaveLength(3);
+    for (const button of buttons) {
+      expect(stops(button, true)).toBe(true);
+      expect(stops(button, false)).toBe(false);
+    }
   });
 });

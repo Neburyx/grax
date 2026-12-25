@@ -1,5 +1,6 @@
 /* The rules of saved statements: the drawer, and the name asked for when one is saved. */
-.saved p {
+/* Not those of the dialog that is opened from the drawer. */
+.saved p:not(dialog *) {
   margin: 8px 0;
   color: var(--text-2);
 }

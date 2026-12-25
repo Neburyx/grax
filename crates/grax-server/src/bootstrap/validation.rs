@@ -70,8 +70,8 @@ pub enum BootstrapValidationError {
     Listener(BootstrapListenerError),
     /// The explicit logging policy was invalid.
     Logging(BootstrapLoggingError),
-    /// The query deadline policy was zero, unrepresentable, fractional, or inverted, or a
-    /// shutdown limit was outside 1 ms to 1 h, or the close time limit outside 1 s to 1 h.
+    /// The query deadline policy was zero, unrepresentable or fractional, or a shutdown
+    /// limit was outside 1 ms to 1 h, or the close time limit outside 1 s to 1 h.
     DeadlinePolicy,
     /// The default query deadline that was set is above the maximum.
     DefaultDeadlineAboveMaximum,

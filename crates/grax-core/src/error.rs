@@ -151,7 +151,7 @@ impl ErrorCode {
             ErrorCode::WriteTooLarge => "The write exceeds the configured transaction limits.",
             ErrorCode::ArithmeticOverflow => "Checked arithmetic overflowed.",
             ErrorCode::CapacityError => "A persistent identifier or counter reached capacity.",
-            ErrorCode::Cancelled => "The operation was cancelled before commit.",
+            ErrorCode::Cancelled => "The operation was cancelled before it took effect.",
             ErrorCode::DeadlineExceeded => "The operation deadline expired before commit.",
             ErrorCode::Busy => "The database is busy; try again later.",
             ErrorCode::DatabaseBusy => "The database is already open by another owner.",

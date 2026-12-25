@@ -45,7 +45,7 @@ use crate::logical::{
     LogicalStatement, PatternGraphPlan, PlanStep, SeedKind, SelectionState,
 };
 use crate::optimize::{index_seek_candidate, slot_known_labels, SeekAtom, SeekSource, ValueSource};
-use crate::pattern::Direction as PatternDirection;
+use crate::pattern::{Direction as PatternDirection, VarLength};
 use crate::span::Span;
 use crate::statement::{OrderItem, ReturnItem, StatementModifier};
 
@@ -118,7 +118,8 @@ pub enum PhysicalOp {
     Unit { span: Span },
     /// [`PatternGraphPlan::has_unknown_name`] was true — some label/rel-type/prop-key the pattern
     /// names was never interned, so this segment's whole pattern is *provably* unmatchable (a name
-    /// nothing in storage could ever carry). Short-circuits to zero rows instead of scanning at all.
+    /// nothing in storage could ever carry). The exception is a relationship whose range starts at
+    /// zero, which needs none of the names it gives. Short-circuits to zero rows instead of scanning at all.
     /// `child` (Core-P6B sub-slice 4a) is `Some` only when this same segment also opens with
     /// `UNWIND` (`PatternGraphPlan::driving`) — a fully self-contained `ApplyUnwind` node (its own
     /// `child` already correctly `None`/`Some(Unit)`), never overwritten or repurposed. `EmptyScan`
@@ -810,6 +811,15 @@ fn driving_side(
     }
 }
 
+/// The range's upper end. A type the store does not know matches no relationship, so a range that
+/// reaches this point with one (it starts at zero) stops there.
+fn longest_path(rel: &LogicalRelationship, range: &VarLength) -> Option<i64> {
+    match rel.rel_type {
+        BoundRelType::Unknown(_) => Some(0),
+        _ => range.max,
+    }
+}
+
 fn lower_expand(
     graph: &PatternGraphPlan,
     rel: &LogicalRelationship,
@@ -833,7 +843,7 @@ fn lower_expand(
             edge: rel.slot,
             edge_order,
             min: var_length.min,
-            max: var_length.max,
+            max: longest_path(rel, var_length),
             rel_type: rel.rel_type.clone(),
             direction,
             edge_prop_filters: rel.prop_filters.clone(),
@@ -915,7 +925,7 @@ fn lower_close(
             edge: rel.slot,
             edge_order,
             min: var_length.min,
-            max: var_length.max,
+            max: longest_path(rel, var_length),
             rel_type: rel.rel_type.clone(),
             direction,
             edge_prop_filters: rel.prop_filters.clone(),

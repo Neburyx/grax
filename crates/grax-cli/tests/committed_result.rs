@@ -2,6 +2,7 @@
 //! that failed: a script that repeats it would make the change twice.
 #![forbid(unsafe_code)]
 
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -81,6 +82,48 @@ fn a_committed_write_with_closed_output_is_reported_as_saved() {
         assert_eq!(stderr.contains(SAVED), code == 3, "{statement}: {stderr}");
     }
     assert_eq!(count_of_docs(path_str), "2");
+    authority.checked_cleanup().unwrap();
+}
+
+/// The reader takes the start of a long table and leaves, so the write of a later row fails.
+#[test]
+fn a_committed_write_cut_off_among_its_rows_is_reported_as_saved() {
+    let (authority, path) = database("committed-cut-off");
+    let path_str = path.to_str().unwrap();
+    let numbers: Vec<String> = (0..2_000).map(|n| n.to_string()).collect();
+    // Far more than a pipe holds, so the shell is still writing rows when the reader leaves.
+    let input = format!(
+        ":unwind [{}] CREATE (d:Doc {{n: r, body: \"{}\"}}) RETURN d\n",
+        numbers.join(","),
+        "x".repeat(300)
+    );
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_grax"))
+        .args(["open", path_str])
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let mut start = [0; 100];
+    reader.read_exact(&mut start).unwrap();
+    drop(reader);
+    let output = child.wait_with_output().unwrap();
+    let stderr = stderr(&output);
+    assert!(
+        start.starts_with(b"d\n(:Doc"),
+        "{:?}",
+        String::from_utf8_lossy(&start)
+    );
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains(SAVED), "{stderr}");
+    assert_eq!(count_of_docs(path_str), "2000");
     authority.checked_cleanup().unwrap();
 }
 

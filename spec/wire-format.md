@@ -686,7 +686,7 @@ Governed-read failures map through storage's authoritative code: snapshot exhaus
 `CodecError` / 500, `Corruption` / 500, `IoError` / 500; governor exhaustion → `ResourceLimit` / 503;
 the admission channel-slot multiplication overflow → `ArithmeticOverflow` / 500; a caught admin-read
 panic → `InternalError` / 500. Admin ERROR envelopes are bounded by construction (`message` is only
-the allowlisted `code.public_message()`, `partial_plan` is always unset — `MAX_ADMIN_ERROR_BYTES`),
+the allowlisted `code.public_message()`, `partial_plan` is always unset),
 so they need no runtime cap.
 
 ## Admin enumeration endpoints
@@ -756,6 +756,40 @@ exhaustion (reserve-before-grow refusal) → `ResourceLimit` / 503; admission ov
 `ArithmeticOverflow` / 500; a caught panic → `InternalError` / 500. The enumeration is bounded only by
 the governor (`O(#current mappings)` + `O(#interned names)`), never by a wire constant, and never
 scans `prop_index`.
+
+## Operator documents
+
+The documents of the two operator operations, compaction and backup. No route serves them yet. They are
+JSON only, with no protobuf form. Each starts with `format_version` and is decoded strictly: the version
+first, then no member but the document's own. An absent member is omitted, never `null`. A 64-bit member
+is a JSON integer, read exactly.
+
+### Refusal
+
+The one answer of both operations when they give no report:
+
+```json
+{"format_version":3,"refusal":"busy_reads","writer_age":{"status":"absent"},"oldest_read_age":{"status":"present","age_ms":31000}}
+{"format_version":3,"refusal":"failed","code":"IO_ERROR"}
+```
+
+- `refusal` is one of `already_running`, `busy_scheduler`, `busy_writer`, `busy_reads`,
+  `write_queue_full`, `limit_reached`, `cancelled`, `shutting_down`, `not_configured`, `invalid_label`,
+  `destination_exists` and `failed`.
+- `writer_age` and `oldest_read_age` say how long the write lane had been held and the oldest read had
+  been open: `{"status":"absent"}`, `{"status":"present","age_ms":N}` or `{"status":"not_examined"}`.
+  Both are required with the three `busy_*` words and `write_queue_full`, and refused with the others.
+- `code` is one of the error codes below. It is required with `failed` and refused with the others.
+  There is no message.
+
+**`failed`, whatever its `code`, does not show that nothing was changed or left behind.** A compaction can
+fail after earlier steps have rewritten files. A backup that failed can leave a staging directory beside
+its destination, or the destination itself; one that failed with `INTERNAL_ERROR` can have left a
+complete destination. Look for the label under the backup root before asking again: what is there is
+removed by hand, and until then the same label answers `destination_exists`. A staging directory is a
+`.grax-copy-dir-*` beside the destination, and its name does not contain the label; delete one only after
+confirming that its attempt is abandoned (`durability.md`). `cancelled` for a backup says that no backup
+was made, and `shutting_down` that nothing was started.
 
 ## Error responses
 
@@ -1208,9 +1242,8 @@ defaults to loopback (`GrpcConfig.bind_addr = 127.0.0.1:0`). A non-loopback bind
 per-connection protocol tasks with `tokio::spawn` and never constructs a runtime or thread pool, so the
 listener runs on a current-thread runtime with `rt-multi-thread` forbidden everywhere.
 
-This acknowledgement is a development/security-test escape hatch only. The release
-gate rejects the configuration; a permissive binary carries the release-disabled marker and its
-readiness encoder omits readiness.
+The `grax-server` binary listens on loopback addresses only and has no setting to change that.
+`allow_insecure_remote` exists only for programs that use the library.
 
 ## Logical JSON/protobuf parity
 

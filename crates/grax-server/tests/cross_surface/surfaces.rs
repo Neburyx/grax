@@ -24,6 +24,8 @@ use crate::support;
 /// The greatest age of a reading that still counts, as the server has it.
 const FRESHNESS: Duration = Duration::from_secs(5);
 
+const STOP_REQUESTED: &str = "store_scheduler_state{state=\"shutdown_requested\"} 1";
+
 /// The answer every surface must give, written out by the test.
 #[derive(Clone, Copy, Debug)]
 pub struct Expected {
@@ -418,6 +420,29 @@ pub const DRAINING: Expected = Expected {
     ..READY
 };
 
+/// What is left once the polls of a shut-down service have aged: nothing read of the store counts.
+pub const fn ended(state: ServiceState, reasons: &'static [Reason]) -> Expected {
+    Expected {
+        reasons,
+        health: StorageHealthState::Unknown,
+        pressure: None,
+        service: state,
+        fresh: false,
+        ..DRAINING
+    }
+}
+
+/// A service that drains once its last poll has aged.
+pub const DRAINING_AGED: Expected = ended(
+    ServiceState::Draining,
+    &[Reason::Draining, Reason::StorageUnknown],
+);
+
+/// Whether a line is the one a shutdown writes, with the last poll still fresh or already aged.
+fn says_draining(line: &str) -> bool {
+    is_told(line, &DRAINING) || is_told(line, &DRAINING_AGED)
+}
+
 /// What the generation of the logged change is held to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Line {
@@ -425,8 +450,10 @@ enum Line {
     AtTheAnswer,
     /// The answer has risen since without a line, as a hold counts down or a later poll reads more.
     NotAbove,
-    /// A shutdown's last line says that the service drains, also for the states after that.
-    Draining,
+    /// A shutdown's one line, which says that the service drains.
+    Drain,
+    /// No line is written after that one, also for the states after draining.
+    AfterDrain,
 }
 
 /// One service and its log, walked from condition to condition.
@@ -435,8 +462,8 @@ pub struct Walk<'a> {
     log: &'a Log,
     /// The generation at which the condition before was compared.
     last: u64,
-    /// The generation of the line that said `draining`, once a drain was compared.
-    drained: Option<u64>,
+    /// The line that said `draining`, once a drain was compared.
+    drained: Option<String>,
 }
 
 impl<'a> Walk<'a> {
@@ -451,66 +478,74 @@ impl<'a> Walk<'a> {
 
     /// Holds every surface to `expected`, the logged change at the generation of the others.
     pub async fn same(&mut self, expected: Expected) {
-        self.all_say(expected, Line::AtTheAnswer).await;
+        self.all_say(&[expected], Line::AtTheAnswer).await;
     }
 
     /// Holds every surface to `expected`, the logged change at a generation no higher than the
     /// others'.
     pub async fn not_above(&mut self, expected: Expected) {
-        self.all_say(expected, Line::NotAbove).await;
+        self.all_say(&[expected], Line::NotAbove).await;
+    }
+
+    /// Holds every surface to a draining service: each round to `fresh` or `aged`, whichever the
+    /// service then gives, as the last poll ages while nothing follows it.
+    pub async fn draining(&mut self, fresh: Expected, aged: Expected) {
+        self.all_say(&[fresh, aged], Line::Drain).await;
     }
 
     /// Holds every surface to `expected`, a state after draining, for which no line is written.
     pub async fn after_draining(&mut self, expected: Expected) {
-        self.all_say(expected, Line::Draining).await;
+        self.all_say(&[expected], Line::AfterDrain).await;
     }
 
-    /// Waits for one round in which the service gives `expected`, the last logged change says so
-    /// and the generation is the same before and after every surface was asked; then holds each
-    /// surface to it. A round that a change cut through compares nothing and is taken again. The
-    /// logged change is always a later one than the condition before was compared at.
-    async fn all_say(&mut self, expected: Expected, at: Line) {
+    /// Waits for one round in which the service gives one of `answers`, the last logged change
+    /// says so and the generation is the same before and after every surface was asked; then holds
+    /// each surface to that answer. A round that a change cut through compares nothing and is taken
+    /// again. The logged change is a later one than the condition before was compared at, except
+    /// after draining, where it is still the draining one.
+    async fn all_say(&mut self, answers: &[Expected], at: Line) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let before = self.service.readiness();
+            let found = answers.iter().find(|answer| is_expected(&before, answer));
             let line = self.log.changes().pop();
-            let said = match at {
-                Line::Draining => &DRAINING,
-                Line::AtTheAnswer | Line::NotAbove => &expected,
-            };
-            if let Some(line) = line.filter(|line| is_told(line, said)) {
+            if let (Some(expected), Some(line)) = (found, line) {
                 let told: u64 = field(&line, "generation").parse().unwrap();
-                let new = match (at, self.drained) {
-                    (Line::Draining, Some(drained)) => {
-                        assert_eq!(told, drained, "a line after draining: {line}");
+                let said = match (at, &self.drained) {
+                    (Line::AfterDrain, Some(drained)) => {
+                        assert_eq!(&line, drained, "a line after draining");
                         true
                     }
-                    _ => told > self.last,
+                    (Line::Drain | Line::AfterDrain, _) => says_draining(&line) && told > self.last,
+                    _ => is_told(&line, expected) && told > self.last,
                 };
-                if new && is_expected(&before, &expected) {
+                if said {
                     let health = ok(self.service, "/health").await;
                     let http: Value = serde_json::from_str(&health).unwrap();
                     let grpc = grpc_health(self.service).await;
                     let metrics = ok(self.service, "/metrics").await;
                     let (status, ready) = get(self.service, "/ready").await;
-                    if self.service.readiness().generation == before.generation {
+                    // A stop is asked for before it is done, and only the metrics tell the two apart.
+                    let stopping = expected.scheduler == "stopped"
+                        && metrics.lines().any(|line| line == STOP_REQUESTED);
+                    if !stopping && self.service.readiness().generation == before.generation {
                         let errors = before
                             .last_reading
                             .and_then(|last| last.background_errors)
                             .expect("a count of background errors");
-                        check_health("HTTP", &http, &expected, &before, errors);
-                        check_health("gRPC", &grpc, &expected, &before, errors);
-                        check_metrics(&metrics, &expected, &before, errors);
-                        check_ready(status, &ready, &expected, &before);
+                        check_health("HTTP", &http, expected, &before, errors);
+                        check_health("gRPC", &grpc, expected, &before, errors);
+                        check_metrics(&metrics, expected, &before, errors);
+                        check_ready(status, &ready, expected, &before);
                         assert_eq!(field(&line, "engine_identity"), "rocksdb");
                         match at {
                             Line::AtTheAnswer => assert_eq!(told, before.generation, "{line}"),
-                            Line::NotAbove | Line::Draining => {
+                            Line::NotAbove | Line::Drain | Line::AfterDrain => {
                                 assert!(told <= before.generation, "{line}")
                             }
                         }
-                        if expected.service == ServiceState::Draining {
-                            self.drained = Some(told);
+                        if at == Line::Drain {
+                            self.drained = Some(line);
                         }
                         self.last = before.generation;
                         return;
@@ -519,7 +554,7 @@ impl<'a> Walk<'a> {
             }
             assert!(
                 Instant::now() < deadline,
-                "after {}: {expected:?}\n{before:?}\n{:?}",
+                "after {}: {answers:?}\n{before:?}\n{:?}",
                 self.last,
                 self.log.changes().last()
             );

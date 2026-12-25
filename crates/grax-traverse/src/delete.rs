@@ -195,6 +195,10 @@ impl<'t, P: ProfileSink> Delete<'t, P> {
         if let Some(input) = self.input.take() {
             let targets = self.drain(input, frame, ctx)?;
             self.apply(&targets, ctx)?;
+            // Counted here, not as they are replayed: what runs above may take none of them.
+            for _ in &self.buffered {
+                ctx.profile().record_row(self.id);
+            }
         }
         let Some((snapshot, bytes)) = self.buffered.pop_front() else {
             return Ok(false);
@@ -210,13 +214,9 @@ impl<'t, P: ProfileSink> Delete<'t, P> {
 impl<P: ProfileSink> Operator<P> for Delete<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         let step = self.step(frame, ctx);
-        match step {
-            Ok(true) => ctx.profile().record_row(self.id),
-            Ok(false) => {}
-            Err(_) => {
-                self.buffered.clear();
-                self.reservation = None;
-            }
+        if step.is_err() {
+            self.buffered.clear();
+            self.reservation = None;
         }
         step
     }

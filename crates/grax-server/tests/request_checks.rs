@@ -18,10 +18,11 @@ use grax_wire::{
 mod support;
 
 /// Every route: its pattern as the router has it, and a path that matches it.
-const ROUTES: [(&str, &str); 6] = [
+const ROUTES: [(&str, &str); 7] = [
     ("/query", "/query"),
     ("/query/cancel", "/query/cancel"),
     ("/health", "/health"),
+    ("/metrics", "/metrics"),
     ("/indexes", "/indexes"),
     ("/index-jobs/{id}", "/index-jobs/1"),
     ("/schema", "/schema"),

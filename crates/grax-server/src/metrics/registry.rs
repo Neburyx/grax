@@ -1,0 +1,248 @@
+//! The last reading of every series, and its rendering as text.
+
+use std::fmt::Write as _;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use super::catalogue::{Group, Kind, Metric, Signal, ENGINE, METRICS, UNIMPLEMENTED};
+
+/// Why a series has no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reason {
+    NotSampled,
+    ReadFailed,
+    /// Nothing gives this yet: no read is bounded in time.
+    #[cfg_attr(not(test), allow(dead_code))]
+    TimedOut,
+    UnsupportedPlatform,
+}
+
+impl Reason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotSampled => "not_sampled",
+            Self::ReadFailed => "read_failed",
+            Self::TimedOut => "timed_out",
+            Self::UnsupportedPlatform => "unsupported_platform",
+        }
+    }
+}
+
+/// What was last read for one series. A value that could not be read is a reason, never a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    Value(u64),
+    /// A value that leaves part of what it names uncounted.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Partial(u64),
+    Unavailable(Reason),
+}
+
+/// One group's readings, in catalogue order.
+struct Sample {
+    observed: Option<Instant>,
+    readings: Vec<Reading>,
+}
+
+/// Holds one reading for each series of the catalogue, so it never grows.
+pub(super) struct Registry {
+    samples: Mutex<[Sample; Group::ALL.len()]>,
+}
+
+fn series_of(group: Group) -> impl Iterator<Item = Signal> {
+    METRICS
+        .iter()
+        .filter(move |metric| metric.group == group)
+        .flat_map(|metric| metric.series.iter().map(|series| series.signal))
+}
+
+fn index(group: Group) -> usize {
+    match group {
+        Group::Engine => 0,
+        Group::Files => 1,
+    }
+}
+
+impl Registry {
+    pub(super) fn new() -> Self {
+        Self {
+            samples: Mutex::new(Group::ALL.map(|group| {
+                Sample {
+                    observed: None,
+                    readings: series_of(group)
+                        .map(|_| Reading::Unavailable(Reason::NotSampled))
+                        .collect(),
+                }
+            })),
+        }
+    }
+
+    /// The samples. Every change to them is one assignment, so they stay whole even if a holder of
+    /// the lock panicked.
+    fn samples(&self) -> MutexGuard<'_, [Sample; Group::ALL.len()]> {
+        self.samples.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces every reading of `group` with what `read` gives for it, observed at `observed`.
+    /// `read` runs outside the lock. When every series failed to read, the group fails as a whole
+    /// instead and keeps the time of its last observation.
+    pub(super) fn publish(
+        &self,
+        group: Group,
+        observed: Instant,
+        read: impl FnMut(Signal) -> Reading,
+    ) {
+        let readings: Vec<_> = series_of(group).map(read).collect();
+        let failed = Reading::Unavailable(Reason::ReadFailed);
+        if readings.iter().all(|reading| *reading == failed) {
+            return self.fail(group, Reason::ReadFailed);
+        }
+        self.samples()[index(group)] = Sample {
+            observed: Some(observed),
+            readings,
+        };
+    }
+
+    /// Withdraws every value of `group` for `reason`. The time of its last observation stays, so
+    /// its age goes on growing.
+    pub(super) fn fail(&self, group: Group, reason: Reason) {
+        self.samples()[index(group)]
+            .readings
+            .fill(Reading::Unavailable(reason));
+    }
+
+    /// The exposition of every metric, with ages measured to `now`.
+    pub(super) fn render(&self, now: Instant) -> String {
+        // Copied out, so the lock is held neither while formatting nor for long.
+        let (ages, mut readings): (Vec<_>, Vec<_>) = self
+            .samples()
+            .iter()
+            .map(|sample| {
+                let age = sample
+                    .observed
+                    .map(|observed| now.saturating_duration_since(observed));
+                (age, sample.readings.clone().into_iter())
+            })
+            .unzip();
+
+        let mut out = String::new();
+        let mut unavailable = Vec::new();
+        let mut partial = Vec::new();
+        header(
+            &mut out,
+            "store_engine_info",
+            "gauge",
+            "The storage engine.",
+        );
+        sample(&mut out, "store_engine_info", &[("engine", ENGINE)], 1);
+
+        for metric in METRICS {
+            header(&mut out, metric.name, type_name(metric), metric.help);
+            let group = &mut readings[index(metric.group)];
+            for (series, reading) in metric.series.iter().zip(group) {
+                match reading {
+                    Reading::Value(value) => sample(&mut out, metric.name, series.labels, value),
+                    Reading::Partial(value) => {
+                        sample(&mut out, metric.name, series.labels, value);
+                        partial.push((metric.name, series_label(series.labels)));
+                    }
+                    Reading::Unavailable(reason) => {
+                        unavailable.push((metric.name, series_label(series.labels), reason));
+                    }
+                }
+            }
+        }
+
+        let name = "store_sample_age_seconds";
+        header(
+            &mut out,
+            name,
+            "gauge",
+            "Seconds since the group was last observed. A group never observed has none.",
+        );
+        for (group, age) in Group::ALL.into_iter().zip(ages) {
+            if let Some(age) = age {
+                let age = format!("{:.3}", age.as_secs_f64());
+                sample(&mut out, name, &[("group", group.label())], age);
+            }
+        }
+
+        let name = "store_metric_unavailable";
+        header(&mut out, name, "gauge", "1 for a series with no value now.");
+        for (metric, series, reason) in &unavailable {
+            let labels = [
+                ("metric", *metric),
+                ("series", series.as_str()),
+                ("reason", reason.label()),
+            ];
+            sample(&mut out, name, &labels, 1);
+        }
+
+        let name = "store_metric_partial";
+        header(
+            &mut out,
+            name,
+            "gauge",
+            "1 for a series whose value leaves something uncounted.",
+        );
+        for (metric, series) in &partial {
+            let labels = [("metric", *metric), ("series", series.as_str())];
+            sample(&mut out, name, &labels, 1);
+        }
+
+        let name = "store_signal_unimplemented";
+        header(
+            &mut out,
+            name,
+            "gauge",
+            "1 for a signal that is not published at all.",
+        );
+        for signal in UNIMPLEMENTED {
+            sample(&mut out, name, &[("signal", signal)], 1);
+        }
+        out
+    }
+}
+
+fn type_name(metric: &Metric) -> &'static str {
+    match metric.kind {
+        Kind::Gauge => "gauge",
+        Kind::Counter => "counter",
+    }
+}
+
+/// A series' whole label tuple written one way: `name=value` in name order, joined by commas.
+fn series_label(labels: &[(&str, &str)]) -> String {
+    labels
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Writing to a `String` cannot fail, so the results of `write!` are dropped.
+pub(super) fn header(out: &mut String, name: &str, kind: &str, help: &str) {
+    let help = help.replace('\\', r"\\").replace('\n', r"\n");
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+}
+
+pub(super) fn sample(
+    out: &mut String,
+    name: &str,
+    labels: &[(&str, &str)],
+    value: impl std::fmt::Display,
+) {
+    out.push_str(name);
+    for (position, (label, text)) in labels.iter().enumerate() {
+        let open = if position == 0 { '{' } else { ',' };
+        let text = text
+            .replace('\\', r"\\")
+            .replace('"', "\\\"")
+            .replace('\n', r"\n");
+        let _ = write!(out, "{open}{label}=\"{text}\"");
+    }
+    if !labels.is_empty() {
+        out.push('}');
+    }
+    let _ = writeln!(out, " {value}");
+}

@@ -10,6 +10,7 @@ mod dto;
 mod error;
 pub mod fixtures;
 mod http;
+mod operator;
 mod plan;
 pub mod proto;
 mod value;
@@ -51,6 +52,7 @@ pub use http::{
     encode_buffered_json, encode_buffered_json_value, encode_ndjson_record,
     encode_ndjson_record_capped, BufferedRowsWriter, MIN_RESPONSE_BYTES,
 };
+pub use operator::{decode_operation_refusal, WireBusyAges, WireObservedAge, WireOperationRefusal};
 pub use plan::{WirePlanArg, WirePlanDocument, WirePlanNode, WirePlanProfile};
 pub use value::WireValue;
 pub use version::{WireVersion, WIRE_VERSION};

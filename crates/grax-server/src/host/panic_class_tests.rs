@@ -18,7 +18,8 @@ use crate::panic_hook::reported_panics;
 use crate::read_executor::TestHook;
 use crate::writer::{Latch, WriterHook};
 use crate::{
-    ExecutionService, FailureCause, ReleaseStatus, ShutdownStatus, ShutdownStep, StepOutcome,
+    BackupError, CompactionError, ExecutionService, FailureCause, ReleaseStatus, ShutdownStatus,
+    ShutdownStep, StepOutcome,
 };
 
 const SECRET: &str = "SECRET_CLASS_PAYLOAD";
@@ -44,9 +45,18 @@ impl Write for PanicsAtTrigger {
 
 /// One run over a new database, armed by `arm`, that ends released with its database free.
 fn run(label: &str, arm: impl FnOnce(&mut HostInput, &Captured)) -> (HostRun, Vec<String>) {
-    let fixture = Fixture::new(label);
+    let arguments = ["--set", "logging.filter=error"];
+    run_over(Fixture::new(label), &arguments, arm)
+}
+
+/// [`run`], over `fixture` and with `arguments`.
+fn run_over(
+    fixture: Fixture,
+    arguments: &[&str],
+    arm: impl FnOnce(&mut HostInput, &Captured),
+) -> (HostRun, Vec<String>) {
     let error = Captured::default();
-    let mut input = input(&fixture.root, &["--set", "logging.filter=error"], &error);
+    let mut input = input(&fixture.root, arguments, &error);
     arm(&mut input, &error);
     let run = run_host(input);
     let lines = error.lines();
@@ -287,6 +297,62 @@ fn contained_read() {
     assert_eq!(reported_panics(), 0);
     let failed = lines.iter().any(|line| line.starts_with("event=failed "));
     assert!(!failed, "{lines:?}");
+}
+
+/// Make the next operation of `service` panic on its thread.
+fn panics_next(service: &ExecutionService) {
+    *service.operator().before_run.lock().unwrap() = Some(Box::new(|| panic!("{SECRET}")));
+}
+
+/// The run ended as one with no panic does.
+fn assert_clean((run, lines): (HostRun, Vec<String>)) {
+    assert_eq!(run.exit_class(), ExitClass::Clean, "{lines:?}");
+    assert_eq!(reported_panics(), 0);
+    let failed = lines.iter().any(|line| line.starts_with("event=failed "));
+    assert!(!failed, "{lines:?}");
+}
+
+in_a_child!(
+    a_compaction_that_panics_while_serving_leaves_the_class_alone,
+    panicked_compaction,
+    says_no_panic
+);
+
+fn panicked_compaction() {
+    assert_clean(run("class-compaction", |input, _| {
+        serving(input, |service| async move {
+            panics_next(&service);
+            let compacted = service.compact().await;
+            assert!(
+                matches!(compacted, Err(CompactionError::Panicked)),
+                "{compacted:?}"
+            );
+        });
+    }));
+}
+
+in_a_child!(
+    a_backup_that_panics_while_serving_leaves_the_class_alone,
+    panicked_backup,
+    says_no_panic
+);
+
+fn panicked_backup() {
+    let fixture = Fixture::new("class-backup");
+    std::fs::create_dir(fixture.root.join("backups")).unwrap();
+    std::fs::write(
+        fixture.root.join("grax.toml"),
+        "config_version = 1\n[storage]\nbackup_root = \"backups\"\n",
+    )
+    .unwrap();
+    let arguments = ["--config", "grax.toml", "--set", "logging.filter=error"];
+    assert_clean(run_over(fixture, &arguments, |input, _| {
+        serving(input, |service| async move {
+            panics_next(&service);
+            let backed = service.backup("a").await;
+            assert!(matches!(backed, Err(BackupError::Panicked)), "{backed:?}");
+        });
+    }));
 }
 
 in_a_child!(

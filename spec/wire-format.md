@@ -787,7 +787,8 @@ scans `prop_index`.
 
 ## Operator documents
 
-The documents of the two operator operations, compaction and backup. No route serves them yet. They are
+The documents of the two operator operations, compaction and backup. `POST /admin/compaction` serves
+compaction's ("Operator routes"); no route serves backup's yet. They are
 JSON only, with no protobuf form. Each starts with `format_version` and is decoded strictly: the version
 first, then no member but the document's own. An absent member is omitted, never `null`. A 64-bit member
 is a JSON integer, read exactly.
@@ -864,6 +865,41 @@ removed by hand, and until then the same label answers `destination_exists`. A s
 `.grax-copy-dir-*` beside the destination, and its name does not contain the label; delete one only after
 confirming that its attempt is abandoned (`durability.md`). `cancelled` for a backup says that no backup
 was made, and `shutting_down` that nothing was started.
+
+### Operator routes
+
+| Route | Request | Success |
+|---|---|---|
+| `POST /admin/compaction` | the compaction request | 200, the compaction report |
+
+The answer is sent when the run has ended. A run that was stopped answers 200 with `"end":"stopped"`,
+so 200 does not mean that the compaction completed. The server's response-size limit does not apply;
+its request-size limit does.
+
+The route is open only on the server's own HTTP listener, opened without `allow_insecure_remote`.
+There is no authentication: whoever reaches that listener can use it. Past the checks of "Request
+headers", a request is judged in this order, and nothing is started for one that is refused here,
+which gets an error response:
+
+| Case | Status | `code` |
+|---|---|---|
+| The route is not open (the body is not read) | 403 | `NOT_PERMITTED` |
+| Body over the request-size limit | 413 | `REQUEST_TOO_LARGE` |
+| Body unreadable or not a JSON object, or `format_version` absent or not a valid number | 400 | `CODEC_ERROR` |
+| Another `format_version`, whatever the other members | 400 | `UNSUPPORTED_VERSION` |
+| Any member besides `format_version` | 400 | `CODEC_ERROR` |
+
+A method other than `POST` is answered 405 with no body. A request that gets no report is then
+answered with the refusal document:
+
+| `refusal` | Status |
+|---|---|
+| `invalid_label` | 400 |
+| `not_configured`, `already_running`, `destination_exists` | 409 |
+| `busy_scheduler`, `busy_writer`, `busy_reads`, `write_queue_full` | 429 |
+| `limit_reached` | 504 |
+| `cancelled`, `shutting_down` | 503 |
+| `failed` | the status of its `code` |
 
 ## Error responses
 

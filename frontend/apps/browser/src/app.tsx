@@ -16,6 +16,7 @@ import { type Controller, press } from './state/controller.ts';
 import type { Prefix } from './state/explain.ts';
 import { subscribe as onRows, type Row, read, get as rowsNow } from './state/params.ts';
 import { subscribe as onSchema, get as schemaNow } from './state/schema.ts';
+import { Admin, type AdminPage } from './views/admin.tsx';
 import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
 import { DbColoured } from './views/db-text.tsx';
@@ -82,6 +83,9 @@ export function App({ controller }: { controller: Controller }) {
   /** The title of the open drawer. None is open at load. */
   const [panel, setPanel] = useState<string>();
   const open = PANELS.find(({ title }) => title === panel);
+  /** Whether the admin pages are over the console, which stays as it is; and which of them. */
+  const [admin, setAdmin] = useState(false);
+  const [adminPage, setAdminPage] = useState<AdminPage>('overview');
   const closeDrawer = () => {
     document.getElementById(`rail-${panel}`)?.focus();
     setPanel(undefined);
@@ -190,7 +194,9 @@ export function App({ controller }: { controller: Controller }) {
               aria-controls={title === panel ? 'drawer' : undefined}
               // Neither the second click of a pair nor a held key shuts what was just opened.
               onClick={({ detail }) => {
-                if (detail <= 1) setPanel(title === panel ? undefined : title);
+                if (detail > 1) return;
+                setAdmin(false);
+                setPanel(title === panel ? undefined : title);
               }}
               onKeyDown={(event) => {
                 if (event.repeat && event.key === 'Enter') event.preventDefault();
@@ -201,15 +207,37 @@ export function App({ controller }: { controller: Controller }) {
             </button>
           ))}
         </div>
-        <ThemeButton />
+        <div className="rail-foot">
+          <button
+            type="button"
+            aria-current={admin ? 'page' : undefined}
+            onClick={() => {
+              // Its navigation takes the drawer's place.
+              setPanel(undefined);
+              setAdmin(true);
+            }}
+          >
+            <Icon name="admin" />
+            Admin
+          </button>
+          <ThemeButton />
+        </div>
       </nav>
       {open && (
         <Drawer title={open.title} onClose={closeDrawer}>
           <open.Panel {...fromDrawer} />
         </Drawer>
       )}
-      <main ref={main} onFocus={uncover} onMouseDownCapture={rest} onClickCapture={rest}>
-        {shown.stale && <Stale />}
+      <main
+        ref={main}
+        className={admin ? 'away' : undefined}
+        inert={admin}
+        onFocus={uncover}
+        onMouseDownCapture={rest}
+        onClickCapture={rest}
+      >
+        {/* Said once: by the admin page while that is what is seen. */}
+        {shown.stale && !admin && <Stale />}
         <section className="top" aria-label="Editor">
           <Editor
             onReady={mark}
@@ -280,6 +308,7 @@ export function App({ controller }: { controller: Controller }) {
           ))}
         </section>
       </main>
+      {admin && <Admin page={adminPage} onPage={setAdminPage} stale={shown.stale} />}
       {/* Outside the cards: a dialog opened from one stays when that result is let go. */}
       <DownloadDialog />
       <ConfirmProfile asked={asked} answer={answer} />

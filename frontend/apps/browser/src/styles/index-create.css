@@ -1,0 +1,77 @@
+/* Of creating an index and following jobs only: what all admin pages share is in admin.css. */
+
+.admin .index-create .ix,
+.admin .index-jobs .ix {
+  font: 600 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.admin .index-create form.inline button {
+  padding: 0 11px;
+}
+
+.admin .index-create input[aria-invalid="true"] {
+  border-color: var(--fail-line);
+}
+
+.admin .index-create .wrong {
+  color: var(--fail);
+  font-size: 12px;
+}
+
+.admin .index-create .read-only {
+  color: var(--warn);
+  font-size: 12px;
+}
+
+.index-jobs-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.admin .index-jobs-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.admin .index-jobs ul {
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+}
+
+.admin .index-jobs li {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.admin .index-jobs li p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin .index-jobs .end {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  .admin .index-create .admin-field {
+    flex-basis: 100%;
+  }
+
+  .admin .index-jobs li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}

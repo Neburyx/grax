@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { App } from './app.tsx';
 import { Boundary } from './boundary.tsx';
 import { PRODUCT } from './name.ts';
+import { watch as watchAdmin } from './state/admin.ts';
 import { createController } from './state/controller.ts';
 import { watch } from './state/history.ts';
 import { watch as readSchema } from './state/schema.ts';
@@ -22,6 +23,11 @@ import './styles/download.css';
 import './styles/history.css';
 import './styles/saved.css';
 import './styles/pin.css';
+import './styles/admin.css';
+import './styles/admin-schema.css';
+import './styles/admin-indexes.css';
+import './styles/index-create.css';
+import './styles/admin-overview.css';
 
 document.title = PRODUCT;
 // Before the application is drawn. The page's own ground may show in the system's scheme first.
@@ -37,6 +43,7 @@ const controller = createController(
 // Before any run: what has left the page is not listed.
 watch(controller);
 readSchema(controller);
+watchAdmin(controller);
 // Strict mode mounts everything twice under the development server: what is not cleaned up shows.
 if (root) {
   createRoot(root).render(

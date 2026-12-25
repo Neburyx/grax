@@ -46,7 +46,8 @@ body {
   background: var(--surface);
 }
 
-.rail-top {
+.rail-top,
+.rail-foot {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -84,7 +85,8 @@ body {
   color: var(--text);
 }
 
-.rail button[aria-expanded="true"] {
+.rail button[aria-expanded="true"],
+.rail button[aria-current] {
   background: var(--accent-soft);
   color: var(--accent-text);
   font-weight: 600;

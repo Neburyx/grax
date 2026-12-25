@@ -15,6 +15,7 @@ import {
   WireError,
 } from '@grax/wire';
 import { classify } from './outcome.ts';
+import { request } from './request.ts';
 
 /** The most bytes read of the answer to a list of indexes or to a job, whatever its status. */
 export const MAX_INDEX_ANSWER = 1 << 22;
@@ -61,7 +62,7 @@ export type IndexChange =
 
 type Path = '/indexes' | '/health' | '/metrics' | `/index-jobs/${number}`;
 
-interface Request {
+interface Call {
   path: Path;
   method: 'GET' | 'POST' | 'DELETE';
   /** A JSON document. */
@@ -110,19 +111,16 @@ async function bytesWithin(
 }
 
 /** Sends one request, once. It never rejects. */
-async function request(of: Request): Promise<Answer> {
+async function ask(of: Call): Promise<Answer> {
   const { path, method, body, bound, signal } = of;
   if (signal?.aborted) return failed('aborted');
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), of.deadlineMs);
   let answer: Answer;
   try {
-    const response = await fetch(path, {
+    const response = await request(path, {
       method,
       ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body }),
-      credentials: 'omit',
-      cache: 'no-store',
-      redirect: 'error',
       signal: signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal,
     });
     const bytes = response.body ? await bytesWithin(response.body, bound) : new Uint8Array();
@@ -152,7 +150,7 @@ async function read<T>(
   signal: AbortSignal | undefined,
   decode: (text: string) => T,
 ): Promise<AdminRead<T> | { kind: 'unknown-job' }> {
-  const answer = await request({
+  const answer = await ask({
     path,
     method: 'GET',
     bound,
@@ -238,7 +236,7 @@ async function change(
   } catch {
     return { kind: 'invalid-name' };
   }
-  const answer = await request({
+  const answer = await ask({
     path: '/indexes',
     method,
     body,

@@ -1,0 +1,72 @@
+/* Of the Overview only: what all admin pages share is in admin.css. */
+
+/* The state band */
+.admin .overview .verdict {
+  padding: 14px 18px;
+  border-left: 4px solid;
+  overflow-wrap: anywhere;
+}
+
+.admin .overview .verdict > h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  font-size: 18px;
+}
+
+.verdict h2 svg {
+  flex: none;
+  width: 20px;
+  height: 20px;
+}
+
+.verdict p {
+  color: var(--text);
+}
+
+.verdict ol {
+  margin: 12px 0 2px;
+  padding: 0;
+  list-style: none;
+}
+
+.verdict li {
+  padding: 9px 0 3px;
+  border-top: 1px solid var(--line);
+  color: var(--text);
+}
+
+.admin .overview .verdict li p {
+  margin: 2px 0 4px;
+}
+
+.verdict code {
+  margin-left: 6px;
+  color: var(--text-2);
+  font: 12px var(--mono);
+}
+
+.verdict.ok {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.verdict.warn {
+  border-color: var(--warn-line);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.verdict.fail {
+  border-color: var(--fail-line);
+  background: var(--fail-bg);
+  color: var(--fail);
+}
+
+.verdict.unk {
+  border-color: var(--unk-line);
+  background: var(--unk-bg);
+  color: var(--unk);
+}

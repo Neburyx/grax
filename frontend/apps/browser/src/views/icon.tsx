@@ -35,6 +35,22 @@ const ICONS = {
   moon: <path d="M13 9.5A5.5 5.5 0 1 1 6.5 3a4.5 4.5 0 0 0 6.5 6.5z" />,
   refresh: <path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3" />,
   close: <path d="M4 4l8 8M12 4l-8 8" />,
+  admin: (
+    <>
+      <path d="M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6" />
+      <circle cx="10" cy="4.5" r="1.5" />
+      <circle cx="6" cy="11.5" r="1.5" />
+    </>
+  ),
+  gauge: <path d="M2.5 11.5a5.8 5.8 0 1 1 11 0M8 10l2.8-3.6" />,
+  index: (
+    <>
+      <path d="M2.5 4h6M2.5 8h4M2.5 12h6" />
+      <circle cx="11.5" cy="8" r="2" />
+    </>
+  ),
+  warn: <path d="M8 2.5l6 11H2zM8 6.5v3.5M8 12h.01" />,
+  check: <path d="M3 8.5l3.2 3.2L13 4.5" />,
   pin: <path d="M5.5 2.5h5M6.5 2.5v4L4.5 9h7l-2-2.5v-4M8 9v4.5" />,
   up: <path d="M4 10l4-4 4 4" />,
   down: <path d="M4 6l4 4 4-4" />,

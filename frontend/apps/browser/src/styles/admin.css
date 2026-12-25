@@ -1,0 +1,416 @@
+/*
+ * What the admin pages share: the navigation that takes the drawer's place, the head of a page with
+ * its "Read at" line, two columns of facts, tables, notices, forms and buttons. Everything under
+ * `.admin`. A button is the page's own: `run` for the one that does it, `danger` for one that takes
+ * something away, `link` for one that reads as a link.
+ */
+
+.admin {
+  position: relative;
+  display: grid;
+  grid-template-columns: 204px minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+
+.anav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 8px;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.anav h2 {
+  margin: 0;
+  padding: 4px 8px 10px;
+  font-size: 15px;
+}
+
+.anav button {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  height: auto;
+  min-height: 34px;
+  padding: 0 8px;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+
+.anav button svg {
+  color: var(--text-2);
+}
+
+.anav button:hover {
+  background: var(--hover);
+}
+
+.anav button[aria-current] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.anav button[aria-current] svg {
+  color: inherit;
+}
+
+.anav .anav-foot {
+  margin: auto 0 0;
+  padding: 8px;
+  color: var(--text-2);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.admin > main.admin-page {
+  display: block;
+  overflow: auto;
+  padding: 22px 28px 40px;
+  background: var(--surface);
+}
+
+.admin-page > * {
+  max-width: 980px;
+}
+
+.admin-page > .stale {
+  margin-bottom: 16px;
+}
+
+/* Head */
+.admin .ph {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 20px;
+  margin-bottom: 20px;
+}
+
+.ph-text {
+  flex: 1 1 320px;
+}
+
+.admin h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 30px;
+}
+
+/* Where the focus is put on arrival: drawn close around the words. */
+.admin h1:focus-visible {
+  width: fit-content;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.admin p {
+  max-width: 70ch;
+  margin: 6px 0;
+}
+
+.admin .ph-text p {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.admin .fresh {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.admin .fresh button {
+  font-size: 13px;
+}
+
+.admin .fresh.warn {
+  color: var(--warn);
+}
+
+/* Sections */
+.admin section {
+  margin-bottom: 30px;
+}
+
+.admin section > h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.admin .cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 44px;
+}
+
+.admin .cols.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0 32px;
+}
+
+/* Words */
+.admin .mono {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.admin .quiet {
+  color: var(--text-2);
+}
+
+.admin .small {
+  font-size: 12px;
+}
+
+/* Under a value: what it is worth, or why it is not there. */
+.admin .why {
+  display: block;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.admin .na {
+  color: var(--text-2);
+  font-style: italic;
+}
+
+.admin .none {
+  margin: 0;
+  padding: 18px 0;
+  color: var(--text-2);
+}
+
+.admin .sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Two-column fact lists: `dl.facts` of `div`s, each a `dt` and a `dd`. */
+.admin .facts {
+  margin: 0;
+  border-top: 1px solid var(--line);
+}
+
+.admin .facts > div {
+  display: grid;
+  grid-template-columns: minmax(130px, 210px) minmax(0, 1fr);
+  gap: 14px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.admin .facts dt {
+  color: var(--text-2);
+}
+
+.admin .facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tables: `div.tw` around `table.list`; `.r` is a column at the right. */
+.admin .tw {
+  overflow-x: auto;
+}
+
+.admin .list {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.admin .list th {
+  padding: 6px 12px 6px 0;
+  border-bottom: 1px solid var(--control);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.admin .list td {
+  padding: 8px 12px 8px 0;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+.admin .list th:last-child,
+.admin .list td:last-child {
+  padding-right: 0;
+}
+
+.admin .list .r {
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Notices: `div.note` with `warn`, `fail`, `unk` or `ok`, a `b` and a `p` inside. */
+.admin .note {
+  margin: 14px 0;
+  padding: 10px 14px;
+  border-left: 4px solid;
+  border-radius: 0 6px 6px 0;
+}
+
+.admin .note b {
+  display: block;
+}
+
+.admin .note p {
+  max-width: 78ch;
+  margin: 0;
+  color: var(--text);
+}
+
+.admin .note button {
+  margin-top: 8px;
+}
+
+.admin .note code {
+  font: 600 12px var(--mono);
+}
+
+.admin .note.warn {
+  border-color: var(--warn-line);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.admin .note.fail {
+  border-color: var(--fail-line);
+  background: var(--fail-bg);
+  color: var(--fail);
+}
+
+.admin .note.unk {
+  border-color: var(--unk-line);
+  background: var(--unk-bg);
+  color: var(--unk);
+}
+
+.admin .note.ok {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+/* Forms: `form.inline` of `div.admin-field`, each a `label` over an `input`, then the button. */
+.admin form.inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.admin .admin-field {
+  flex: 0 1 220px;
+}
+
+.admin .admin-field label {
+  display: block;
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+.admin input {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.admin input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.admin form.inline button {
+  height: 34px;
+}
+
+.admin button.link {
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* The console stays where it is, at its size, under the admin pages: unseen and, by `inert`, unused. */
+.shell > main.away,
+.shell > .admin {
+  grid-area: 1 / 2;
+}
+
+.shell > main.away {
+  visibility: hidden;
+}
+
+@media (max-width: 1000px) {
+  .admin {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .anav {
+    flex-direction: row;
+    padding: 6px 10px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .anav h2,
+  .anav .anav-foot,
+  .anav svg {
+    display: none;
+  }
+
+  .anav button {
+    padding: 0 11px;
+  }
+
+  .admin > main.admin-page {
+    padding: 18px 20px 32px;
+  }
+
+  .admin .cols {
+    gap: 0 28px;
+  }
+
+  .admin .facts > div {
+    grid-template-columns: minmax(96px, 42%) minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+
+@media (max-width: 640px) {
+  .admin .cols,
+  .admin .cols.three {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1,0 +1,69 @@
+/* Of the list of indexes only: what all admin pages share is in admin.css. */
+
+.indexes dialog {
+  overflow-wrap: anywhere;
+}
+
+.indexes h2:focus-visible {
+  width: fit-content;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+code.ix {
+  font: 600 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+
+/* Inside a notice the name is part of its sentence. */
+.admin .note code.ix {
+  color: inherit;
+}
+
+.admin .indexes .list td {
+  overflow-wrap: anywhere;
+}
+
+.admin .indexes .list .end {
+  font-weight: 600;
+}
+
+/* At 400 % and on a narrow window: the name on a line of its own, its state and button under it. */
+@media (max-width: 480px) {
+  .admin .indexes .list,
+  .admin .indexes .list tbody {
+    display: block;
+  }
+
+  .admin .indexes .list thead {
+    display: none;
+  }
+
+  .admin .indexes .list tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 6px 12px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .admin .indexes .list td {
+    min-width: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .admin .indexes .list td:first-child {
+    flex-basis: 100%;
+  }
+
+  .admin .indexes .list td:nth-child(2) {
+    flex: 1 1 8em;
+  }
+
+  .admin .indexes .list td.r {
+    margin-left: auto;
+  }
+}

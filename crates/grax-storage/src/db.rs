@@ -68,8 +68,10 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
+mod consistency;
 mod health;
 mod resume;
+use consistency::consistency_in;
 use resume::{Resume, ResumePositions};
 #[cfg(test)]
 mod edge_creation_tests;
@@ -6867,76 +6869,6 @@ fn apply_drop_index(
     // A committed DROP INDEX registration is new scheduler work (cleanup) — wake on commit.
     cost.scheduler_work = true;
     Ok((cleanup_job_id, cost))
-}
-
-/// The base-storage cross-table invariants, read through the one lease `lease`.
-fn consistency_in(lease: &SnapshotLease) -> Result<(), StorageError> {
-    let edges = lease.entry_count(CfId::Edges)?;
-    let nodes = lease.entry_count(CfId::Nodes)?;
-    let stored_nodes = crate::read::meta_u64(lease, M_NODE_COUNT)?;
-    let stored_edges = crate::read::meta_u64(lease, M_EDGE_COUNT)?;
-
-    let check = |name: &str, a: u64, b: u64| -> Result<(), StorageError> {
-        if a == b {
-            Ok(())
-        } else {
-            Err(StorageError::Corrupt(format!(
-                "consistency: {name} ({a}) != expected ({b})"
-            )))
-        }
-    };
-    // stored count == actual record count
-    check("node_count vs NODES.len", stored_nodes, nodes)?;
-    check("edge_count vs EDGES.len", stored_edges, edges)?;
-    // every edge has exactly its three adjacency entries (B out/in + one E pair) — no torn create
-    check(
-        "out_adj.len vs edges",
-        lease.entry_count(CfId::OutAdj)?,
-        edges,
-    )?;
-    check(
-        "in_adj.len vs edges",
-        lease.entry_count(CfId::InAdj)?,
-        edges,
-    )?;
-    check(
-        "out_pair.len vs edges",
-        lease.entry_count(CfId::OutPair)?,
-        edges,
-    )?;
-    // degree counters: every edge contributes one out-degree and one in-degree
-    let degree_sum = |dir: u8| -> Result<u64, StorageError> {
-        let mut cursor = lease.traverse(CfId::Degree, TraversalBounds::UNBOUNDED)?;
-        let mut sum = 0u64;
-        while let Some(entry) = cursor.next_entry()? {
-            if crate::fixed_key::<13>(CfId::Degree, entry.key())?[8] == dir {
-                let value: [u8; 8] = entry
-                    .value()
-                    .try_into()
-                    .map_err(|_| StorageError::Codec("degree value not 8 bytes".to_owned()))?;
-                sum = sum
-                    .checked_add(u64::from_be_bytes(value))
-                    .ok_or(StorageError::CounterOverflow("degree_sum"))?;
-            }
-        }
-        Ok(sum)
-    };
-    check("out-degree sum vs edges", degree_sum(0)?, edges)?;
-    check("in-degree sum vs edges", degree_sum(1)?, edges)?;
-    // reltype counts sum to the edge total
-    let mut rc_sum = 0u64;
-    let mut cursor = lease.traverse(CfId::StatReltypeCount, TraversalBounds::UNBOUNDED)?;
-    while let Some(entry) = cursor.next_entry()? {
-        let value: [u8; 8] = entry
-            .value()
-            .try_into()
-            .map_err(|_| StorageError::Codec("stat_reltype_count value not 8 bytes".to_owned()))?;
-        rc_sum = rc_sum
-            .checked_add(u64::from_be_bytes(value))
-            .ok_or(StorageError::CounterOverflow("reltype_sum"))?;
-    }
-    check("reltype_count sum vs edges", rc_sum, edges)?;
-    Ok(())
 }
 
 /// Every durable row of the index definition and job families, read through the one lease `lease`.

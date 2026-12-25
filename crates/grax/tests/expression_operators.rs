@@ -449,6 +449,10 @@ fn a_label_test_on_a_deleted_relationship_answers_as_on_a_deleted_node() {
                 tail.replace("NAME", "KNOWS")
             );
             let on_node = outcome(db, &node);
+            assert!(
+                matches!(on_node, Err(ErrorCode::InternalError)),
+                "{node}: {on_node:?}"
+            );
             seed_relationships(db);
             let on_relationship = outcome(db, &relationship);
             assert_eq!(

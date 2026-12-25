@@ -203,8 +203,9 @@ Consequences stated as rules (each follows from the table):
   [oC; keyword keys: Grax decision (§9.5)]
 - **Label test** `expr:L1:L2...` a single node holding the base expression and the list of labels. [oC]
   On a node it is true when the node has every listed label. On a relationship it is true when its type is
-  each listed name. On `NULL` it is `NULL`. On any other value it is a type error, at binding where the
-  value's kind is known. A name never used is carried by nothing.
+  each listed name. On `NULL` it is `NULL`. On any other value it is a type error; binding already refuses
+  a literal other than `null`, a list literal and a variable-length relationship's variable. A name never
+  used is carried by nothing.
 - **List literal** `[e1, e2, ...]`, possibly empty; a trailing comma is an error. [oC]
 - **Function call** `name(args)`; any identifier is a syntactically valid name and the argument list may be
   empty; names are not resolved at parse time. A single argument `*` is accepted for **any** function name (only `count(*)` is meaningful; the name is checked later); `*` may not be mixed with other arguments and may not appear elsewhere in an expression. [Grax decision (§9.10)]

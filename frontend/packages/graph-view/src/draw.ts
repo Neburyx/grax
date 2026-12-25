@@ -1014,26 +1014,27 @@ export function draw(
     renderer.refresh();
   };
 
-  const frame: View['frame'] = (insets, made) => {
+  /** `resized`: the nodes have another size, so the layout is kept and the view fitted anew. */
+  const frame = (insets: Insets, made: Room, resized = false) => {
     framed = { insets, made };
     const { x, y, ratio } = renderer.getCamera().getState();
     // A reader who has zoomed or moved keeps their view. A drawing that is made again with the
     // view it had is spread first, as that view is of what was spread.
     const own = Math.abs(x - 0.5) > 1e-6 || Math.abs(y - 0.5) > 1e-6 || Math.abs(ratio - 1) > 1e-6;
-    if (own && (box || !camera)) return keepChosen();
+    if (!resized && own && (box || !camera)) return keepChosen();
     const { clientWidth: width, clientHeight: height } = container;
     drop();
     settled ??= places();
     // Circles larger than the standard need as much more room at each edge as they are larger.
     const larger = drawing.nodes().reduce((most, id) => Math.max(most, shareOf(id)), 1);
-    const over = (larger - 1) * RADIUS;
+    const over = (larger - 1) * size;
     const within = roomOf(width, height, insets);
     const room = { width: within.width - 2 * over, height: within.height - 2 * over };
     const changed =
       Math.abs(room.width / made.width - 1) > CHANGED ||
       Math.abs(room.height / made.height - 1) > CHANGED;
-    let to = settled;
-    if (changed && drawing.order > 1 && drawing.order <= SPREAD_MOST) {
+    let to = (resized && base) || settled;
+    if (!resized && changed && drawing.order > 1 && drawing.order <= SPREAD_MOST) {
       const ids = drawing.nodes();
       const index = new Map(ids.map((id, at) => [id, at]));
       const ends = drawing.mapEdges((_id, _a, source, target): [number, number] => [
@@ -1053,8 +1054,12 @@ export function draw(
       );
       to = new Map(ids.map((id, at) => [id, moved[at] as Position]));
     }
-    const xs = [...to.values()].map((at) => at.x);
-    const ys = [...to.values()].map((at) => at.y);
+    base = to;
+    const goal = parted(withPlaced(to), placed);
+    // Parted circles and those that were put somewhere are fitted too, where the view is fitted anew.
+    const shown = resized ? goal : to;
+    const xs = [...shown.values()].map((at) => at.x);
+    const ys = [...shown.values()].map((at) => at.y);
     const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
     const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
     // Units of the graph in one pixel: one, unless the drawing is larger than the room.
@@ -1072,18 +1077,21 @@ export function draw(
     cancelAnimationFrame(gliding);
     const from = places();
     const before = box;
-    base = to;
-    const goal = parted(withPlaced(to), placed);
+    const done = () => {
+      // A view that was fitted by hand is not the first one, and is fitted again in its turn.
+      if (resized && own) renderer.getCamera().animate(fitted(), { duration: GLIDE });
+      keepChosen();
+    };
     if (!before || matchMedia('(prefers-reduced-motion: reduce)').matches) {
       step(from, goal, [next, next], 1);
-      return keepChosen();
+      return done();
     }
     const began = performance.now();
     const glide = () => {
       const share = Math.min(1, (performance.now() - began) / GLIDE);
       step(from, goal, [before, next], share * (2 - share));
       if (share < 1) gliding = requestAnimationFrame(glide);
-      else keepChosen();
+      else done();
     };
     glide();
   };
@@ -1146,8 +1154,12 @@ export function draw(
         Object.assign(attributes, { size: sizeNow(id), radius: RADIUS * shareOf(id) }),
       );
       inks = inksOf(drawn, now, styled);
-      // Nothing moves before the layout has stopped, which then knows the sizes.
-      if (sized && still) {
+      // Nothing moves before the layout has stopped, which then knows the sizes. A view that is
+      // fitted, or that the reader has not moved, is fitted again; a view of their own stays.
+      const { x, y, ratio } = renderer.getCamera().getState();
+      const first = Math.hypot(x - 0.5, y - 0.5, ratio - 1) < 1e-6;
+      const refit = sized && still && (first || fits) ? framed : undefined;
+      if (sized && still && !refit) {
         const at = places();
         const goal = parted(at, placed);
         if (goal !== at) {
@@ -1164,6 +1176,7 @@ export function draw(
       }
       paintOn(drawing, inks, drawn, now, stress, styled);
       renderer.refresh();
+      if (refit) frame(refit.insets, refit.made, true);
     },
     zoom: (by) => cameraNow().setState({ ratio: cameraNow().getState().ratio * by }),
     fit: () => cameraNow().setState(fitted()),

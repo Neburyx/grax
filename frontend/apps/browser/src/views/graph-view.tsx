@@ -227,14 +227,16 @@ export function styledBy({ nodes, edges }: Marked, { label, type }: Styles): Sty
     if (text === 'id') said = id;
     else if (text === 'label') said = first as string;
     else if (text) said = property(entity.props, text.slice(2));
+    // Where the property is missing, the id is named as one: a bare number would read as a value.
+    const stands = said ?? `id ${id}`;
     node.push([
       id,
       {
         ...(colour && { colour }),
         ...(step && { size: SIZES[step - 1] as number }),
         ...(text && {
-          text: drawnText(said ?? id),
-          whole: drawnText(said ?? id, WHOLE_NAME),
+          text: drawnText(stands),
+          whole: drawnText(stands, WHOLE_NAME),
           quiet: said === undefined,
         }),
       },

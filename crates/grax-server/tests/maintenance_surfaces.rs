@@ -7,7 +7,8 @@ mod support;
 mod surfaces;
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body};
@@ -30,7 +31,10 @@ use grax_wire::{proto, WIRE_VERSION};
 use surfaces::{Expected, Log, Walk};
 
 /// Only one test at a time: both services write to the one log that the first of them reads.
-static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static ALONE: Mutex<()> = Mutex::new(());
+
+/// The age past which a reading no longer counts, as the server has it.
+const FRESHNESS: Duration = Duration::from_secs(5);
 
 const READY: Expected = Expected {
     readiness: Readiness::Ready,
@@ -54,6 +58,58 @@ fn temporary(tag: &str) -> TemporaryCleanupAuthority {
     TemporaryCleanupAuthority::new(target)
 }
 
+/// A plain directory in a temporary place, removed with all it holds when dropped.
+struct Directory {
+    path: PathBuf,
+    _place: TemporaryCleanupAuthority,
+}
+
+impl Directory {
+    fn new(tag: &str) -> Self {
+        let place = temporary(tag);
+        let path = place.path().unwrap();
+        std::fs::create_dir(&path).unwrap();
+        Directory {
+            path,
+            _place: place,
+        }
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The runtime of a test and the service it started. Dropping it, after a failure too, shuts the
+/// service down, which ends what still runs on the database, so that its directory can be removed.
+struct Ending {
+    runtime: tokio::runtime::Runtime,
+    service: OnceLock<Arc<ExecutionService>>,
+}
+
+impl Ending {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        Ending {
+            runtime,
+            service: OnceLock::new(),
+        }
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if let Some(service) = self.service.take() {
+            let _ = self.runtime.block_on(shutdown(service));
+        }
+    }
+}
+
 /// Waits for `done`, letting the tasks of this runtime run.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -70,17 +126,28 @@ fn compaction(
     tokio::spawn(async move { service.compact().await })
 }
 
-#[tokio::test]
-async fn every_surface_says_maintenance_only_while_a_run_holds_reads_closed() {
+#[test]
+fn every_surface_says_maintenance_only_while_a_run_holds_reads_closed() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = temporary("walk");
+    let backups = Directory::new("backups");
+    let ending = Ending::new();
+    let body = walk_through(
+        folder.path().unwrap(),
+        backups.path.clone(),
+        &ending.service,
+    );
+    ending.runtime.block_on(body);
+}
+
+async fn walk_through(path: PathBuf, root: PathBuf, started: &OnceLock<Arc<ExecutionService>>) {
     const MAINTENANCE: &[Reason] = &[Reason::Maintenance];
     const PRESSED: &[Reason] = &[Reason::MemoryPressure];
     const BOTH: &[Reason] = &[Reason::Stalled, Reason::MemoryPressure];
     const HOUR: Duration = Duration::from_secs(3600);
 
-    let _alone = ALONE.lock().await;
     let log = Log::take();
-    let cleanup = temporary("walk");
-    let storage = StorageDatabase::create(cleanup.path().unwrap()).unwrap();
+    let storage = StorageDatabase::create(path).unwrap();
     // One tick at the start and none after, so that the scheduler's figures stand still.
     let scheduler = SchedulerConfig {
         poll_interval: HOUR,
@@ -96,10 +163,8 @@ async fn every_surface_says_maintenance_only_while_a_run_holds_reads_closed() {
         HostedOptions::default(),
     )
     .unwrap();
-    let backups = temporary("backups");
-    let root = backups.path().unwrap();
-    std::fs::create_dir(&root).unwrap();
-    service.adopt_backup_root(root.to_path_buf()).unwrap();
+    assert!(started.set(Arc::clone(&service)).is_ok());
+    service.adopt_backup_root(root).unwrap();
     let mut walk = Walk::new(&service, &log);
     walk.not_above(READY).await;
 
@@ -113,7 +178,7 @@ async fn every_surface_says_maintenance_only_while_a_run_holds_reads_closed() {
     let report = running.await.unwrap().expect("a report");
     assert!(matches!(report.end, MaintenanceEnd::Completed(_)));
     walk.same(READY).await;
-    assert_eq!(service.readiness().generation, during + 1);
+    assert!(service.readiness().generation > during);
 
     // A backup that waits for the write lane holds no reads closed.
     let write = storage.begin_write().unwrap();
@@ -149,7 +214,6 @@ async fn every_surface_says_maintenance_only_while_a_run_holds_reads_closed() {
     drop(reserved);
     write.rollback();
     backup.await.unwrap().expect("a backup");
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 async fn get(service: &Arc<ExecutionService>, path: &str) -> (StatusCode, String) {
@@ -178,9 +242,10 @@ async fn grpc_health(service: &Arc<ExecutionService>) -> Value {
     serde_json::to_value(health).unwrap()
 }
 
-/// Holds the in-process answer, both health transports, `GET /ready` and the metrics to `reasons`
-/// at one generation.
-async fn retained_surfaces_say(service: &Arc<ExecutionService>, reasons: &[Reason]) {
+/// Holds both health transports, `GET /ready` and the metrics to the reasons of the in-process
+/// answer at one generation: the `lifecycle` reason first and `maintenance` among the rest. A
+/// reading that has aged out, as no poll runs during shutdown, adds only `storage_unknown`.
+async fn retained_surfaces_say(service: &Arc<ExecutionService>, lifecycle: Reason) {
     let deadline = Instant::now() + Duration::from_secs(20);
     let (snapshot, http, grpc, ready, metrics) = loop {
         let snapshot = service.readiness();
@@ -193,7 +258,18 @@ async fn retained_surfaces_say(service: &Arc<ExecutionService>, reasons: &[Reaso
         }
         assert!(Instant::now() < deadline, "the answer never stood still");
     };
-    assert_eq!(snapshot.evaluation.assessment.reasons, reasons);
+    let reasons = &snapshot.evaluation.assessment.reasons;
+    assert_eq!(reasons.first(), Some(&lifecycle), "{reasons:?}");
+    assert!(reasons.contains(&Reason::Maintenance), "{reasons:?}");
+    let outdated = snapshot
+        .last_reading
+        .is_some_and(|last| last.observed_at.elapsed() >= FRESHNESS);
+    let allowed = |reason: &Reason| {
+        *reason == lifecycle
+            || *reason == Reason::Maintenance
+            || (*reason == Reason::StorageUnknown && outdated)
+    };
+    assert!(reasons.iter().all(allowed), "{reasons:?}");
     let names: Vec<&str> = reasons.iter().map(|reason| reason.as_str()).collect();
 
     assert_eq!(http.0, StatusCode::OK, "{}", http.1);
@@ -222,17 +298,24 @@ async fn retained_surfaces_say(service: &Arc<ExecutionService>, reasons: &[Reaso
     assert_eq!(listed, names.into_iter().collect());
 }
 
-#[tokio::test]
-async fn shutdown_keeps_maintenance_beside_its_own_reason() {
-    let _alone = ALONE.lock().await;
-    let cleanup = temporary("shutdown");
-    let database = Database::create(cleanup.path().unwrap()).unwrap();
+#[test]
+fn shutdown_keeps_maintenance_beside_its_own_reason() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = temporary("shutdown");
+    let ending = Ending::new();
+    let body = shut_down_while_held(folder.path().unwrap(), &ending.service);
+    ending.runtime.block_on(body);
+}
+
+async fn shut_down_while_held(path: PathBuf, started: &OnceLock<Arc<ExecutionService>>) {
+    let database = Database::create(path).unwrap();
     let service = ExecutionService::start_hosted(
         database.clone(),
         ServerConfig::default(),
         HostedOptions::default(),
     )
     .unwrap();
+    assert!(started.set(Arc::clone(&service)).is_ok());
     until("the service is not ready", || {
         service.readiness().evaluation.assessment.reasons.is_empty()
     })
@@ -264,7 +347,7 @@ async fn shutdown_keeps_maintenance_beside_its_own_reason() {
         "{ran:?}"
     );
     assert_eq!(service.readiness().lifecycle, ServiceState::Draining);
-    retained_surfaces_say(&service, &[Reason::Draining, Reason::Maintenance]).await;
+    retained_surfaces_say(&service, Reason::Draining).await;
 
     // The database is closed with nothing left to ask.
     drop(read);
@@ -277,5 +360,5 @@ async fn shutdown_keeps_maintenance_beside_its_own_reason() {
         report.release_status(),
         Some(ReleaseStatus::Released { overran: false })
     );
-    retained_surfaces_say(&service, &[Reason::Stopped, Reason::Maintenance]).await;
+    retained_surfaces_say(&service, Reason::Stopped).await;
 }

@@ -618,6 +618,11 @@ async fn a_buffered_answer_with_no_room_to_be_held_is_refused() {
     assert!(followup.is_ok(), "the refused read kept its in-flight slot");
 
     drop(followup);
+    // A dropped read lets go of the database on its own thread; the path is removed after that.
+    assert!(
+        wait_until(|| service.active_reads() == 0),
+        "a read is still running"
+    );
     drop(held);
     drop(service);
 }

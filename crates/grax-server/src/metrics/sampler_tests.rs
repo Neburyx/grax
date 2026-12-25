@@ -11,7 +11,7 @@ use grax_storage::{Database as StorageDatabase, FaultPlan, FigureAnswer, FigureP
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 use super::catalogue::Group;
-use super::registry::{Reason, Registry};
+use super::registry::{Reason, Registry, READ_LIMIT};
 use super::sampler::{sample, Sampler};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
 
@@ -210,6 +210,91 @@ fn a_panicking_read_fails_its_group_and_the_next_still_runs() {
     let registry = Registry::new();
     registry.fail(Group::Engine, Reason::ReadFailed);
     assert!(registry.render(Instant::now()).contains(&failed));
+}
+
+#[test]
+fn a_read_out_past_the_limit_times_out_its_group_until_it_returns() {
+    let owned = store("sampler-timed-out", &FaultPlan::new());
+    let storage = owned.handle().clone();
+    let sampler = Arc::new(Sampler::new(WAIT));
+    let publisher = Arc::clone(&sampler);
+    let (entering, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (seen, reads) = mpsc::channel();
+    let mut engine_reads = 0;
+    // The second engine read is held; files stay due all the while.
+    sampler
+        .start([Duration::from_millis(20); 2], move |group, began| {
+            seen.send(group).unwrap();
+            if group == Group::Engine {
+                engine_reads += 1;
+                if engine_reads == 2 {
+                    entering.send(began).unwrap();
+                    let _ = released.recv();
+                }
+            }
+            sample(publisher.registry(), &storage, group, began);
+            engine_reads < 3
+        })
+        .unwrap();
+    let began = entered.recv_timeout(WAIT).unwrap();
+
+    let age = |group: &str| format!("store_sample_age_seconds{{group=\"{group}\"}}");
+    let timed_out = |metric: &str| {
+        format!("store_metric_unavailable{{metric=\"{metric}\",series=\"\",reason=\"timed_out\"}}")
+    };
+    let before = lines(&sampler.render(began + READ_LIMIT - Duration::from_millis(1)));
+    assert!(before.contains_key("store_snapshots"));
+
+    let out = lines(&sampler.render(began + READ_LIMIT));
+    assert!(!out.contains_key("store_snapshots"));
+    assert_eq!(out[&timed_out("store_snapshots")], "1");
+    // Only the group being read.
+    assert!(out.contains_key("store_wal_bytes"));
+    assert!(!out.contains_key(&timed_out("store_wal_bytes")));
+    let grown = lines(&sampler.render(began + READ_LIMIT + Duration::from_secs(5)));
+    let seconds = |shown: &BTreeMap<String, String>| shown[&age("engine")].parse::<f64>().unwrap();
+    assert!(seconds(&grown) - seconds(&out) > 4.9);
+    // No second read while one is out.
+    while reads.try_recv().is_ok() {}
+    assert!(reads.recv_timeout(Duration::from_millis(100)).is_err());
+
+    drop(release);
+    while reads.recv_timeout(WAIT).unwrap() != Group::Engine {}
+    assert!(sampler.join());
+    let at = began + Duration::from_secs(60);
+    let back = lines(&sampler.render(at));
+    assert!(back.contains_key("store_snapshots"));
+}
+
+#[test]
+fn a_late_result_is_dated_at_the_start_of_its_read() {
+    let owned = store("sampler-late", &FaultPlan::new());
+    let registry = Registry::new();
+    let began = Instant::now();
+    registry.begin(Group::Engine, began);
+    let late = began + READ_LIMIT + Duration::from_secs(5);
+    assert!(registry.render(late).contains("reason=\"timed_out\""));
+
+    sample(&registry, owned.handle(), Group::Engine, began);
+
+    let shown = lines(&registry.render(late));
+    assert!(shown.contains_key("store_snapshots"));
+    assert_eq!(
+        shown["store_sample_age_seconds{group=\"engine\"}"],
+        "15.000"
+    );
+}
+
+#[test]
+fn a_read_that_ends_the_sampler_is_not_left_under_way() {
+    let sampler = Sampler::new(WAIT);
+    sampler
+        .start([Duration::from_secs(3600); 2], |_, _| false)
+        .unwrap();
+    assert!(sampler.join());
+    let shown = sampler.render(Instant::now() + READ_LIMIT + WAIT);
+    assert!(!shown.contains("timed_out"), "{shown}");
 }
 
 #[test]

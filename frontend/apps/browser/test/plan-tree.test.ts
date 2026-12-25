@@ -4,7 +4,7 @@ import { duration, planTree } from '../src/format/plan-tree.ts';
 
 /** A plan as the page gets it, from the text of its segments. */
 function plan(segments: string): Plan {
-  const text = `{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[${segments}]}}}`;
+  const text = `{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[${segments}]}}}`;
   const { body } = decodeResponse(text);
   if (body.kind !== 'plan') throw new Error(body.kind);
   return body.plan;

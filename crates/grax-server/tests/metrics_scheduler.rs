@@ -66,7 +66,7 @@ async fn a_refused_index_build_is_counted_and_named_once() {
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("metrics-scheduler").unwrap(),
     );
-    let path = authority.path().unwrap();
+    let path = &authority.path().unwrap();
     let storage = StorageDatabase::create(path).unwrap();
     let label = LabelId(1);
     for _ in 0..8 {

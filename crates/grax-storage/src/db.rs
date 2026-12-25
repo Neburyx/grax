@@ -68,8 +68,11 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
+mod consistency;
 mod health;
+pub(crate) mod index_summary;
 mod resume;
+use consistency::consistency_in;
 use resume::{Resume, ResumePositions};
 #[cfg(test)]
 mod edge_creation_tests;
@@ -207,12 +210,6 @@ impl Default for WriteLimits {
 #[derive(Clone)]
 pub(crate) enum PoisonReason {
     WriteTooLarge(String),
-    IndexEncoding {
-        label: LabelId,
-        prop: PropKeyId,
-        node: NodeId,
-        reason: String,
-    },
     /// A bulk ingest's edge-id allocator overflowed, or a write unwound after staging a row. It
     /// also names a counter flush skipped by an unwind of the `ingest` closure, which is then
     /// recorded as [`Self::PartialWrite`] holding this error or an earlier one.
@@ -235,17 +232,6 @@ impl PoisonReason {
     pub(crate) fn into_error(self) -> StorageError {
         match self {
             PoisonReason::WriteTooLarge(reason) => StorageError::WriteTooLarge { reason },
-            PoisonReason::IndexEncoding {
-                label,
-                prop,
-                node,
-                reason,
-            } => StorageError::IndexEncodingError {
-                label,
-                prop,
-                node,
-                reason,
-            },
             PoisonReason::CounterFlushFailed(name) => StorageError::CounterOverflow(name),
             PoisonReason::CounterResourceFailed(limit) => StorageError::Resource(limit),
             PoisonReason::PartialWrite(error) => *error,
@@ -2650,6 +2636,26 @@ impl Database {
         Ok(registration)
     }
 
+    /// `DROP INDEX` by name: the drop counterpart of [`Database::create_index_named`]. **One**
+    /// write transaction interns or resolves both names, withdraws the definition and captures the
+    /// cleanup job's record, so a drop that fails stores neither name. Errors
+    /// [`StorageError::IndexNotFound`] if there is no current definition.
+    ///
+    /// A definition made by id can sit over names never stored; the names a drop then stores count
+    /// against the same write limits as the withdrawal.
+    pub fn drop_index_named(
+        &self,
+        label: &str,
+        prop: &str,
+    ) -> Result<IndexRegistration, StorageError> {
+        let w = self.begin_write()?;
+        let label_id = w.intern_label(label)?;
+        let prop_id = w.intern_propkey(prop)?;
+        let registration = w.drop_index_registered_impl(label_id, prop_id)?;
+        w.commit()?;
+        Ok(registration)
+    }
+
     /// Run one bounded segment of `job_id`'s backfill (`Create`) or cleanup (`Drop`) work (P3 scope
     /// item 6, ADR-060): claims the `WriteGate`'s reserved maintenance slot, scans up to
     /// `batch_size` more of the job's `label_index`/`prop_index` range, commits, releases the gate.
@@ -4755,9 +4761,8 @@ pub struct WriteTxn<'db> {
     /// Cumulative logical mutation/byte counts, checked against `limits` on every mutating call.
     mutation_count: std::cell::Cell<u64>,
     byte_count: std::cell::Cell<u64>,
-    /// Set once a cap is crossed, a governed growth is refused, an `Online` index encoding fails,
-    /// a counter flush fails or a write fails partway; the txn is rollback-only from then
-    /// on (durability.md §5, ADR-030).
+    /// Set once a cap is crossed, a governed growth is refused, a counter flush fails or a write
+    /// fails partway; the txn is rollback-only from then on (durability.md §5).
     poisoned: std::cell::RefCell<Option<PoisonReason>>,
     /// Set by [`IngestGuard::acquire`] for the exact duration of one [`WriteTxn::ingest`] call
     /// (the borrowing-batch acquisition attempt itself, through the unconditional deferred-counter
@@ -4852,29 +4857,6 @@ impl<'db> WriteTxn<'db> {
         Ok(())
     }
 
-    /// Poison the txn with an `Online`-generation encoding failure (ADR-030: "fails the entire user
-    /// transaction," not just this one call) and return the error to propagate. Any writes this
-    /// specific call already made stay in the uncommitted write transaction, but `commit()` will
-    /// now refuse — the same "poison, don't roll back the call's own writes, let `commit()` refuse"
-    /// contract [`WriteTxn::charge`] uses for `WriteTooLarge`.
-    fn poison_index_encoding(
-        &self,
-        label: LabelId,
-        prop: PropKeyId,
-        node: NodeId,
-        reason: String,
-    ) -> StorageError {
-        let poison = PoisonReason::IndexEncoding {
-            label,
-            prop,
-            node,
-            reason,
-        };
-        let err = poison.clone().into_error();
-        *self.poisoned.borrow_mut() = Some(poison);
-        err
-    }
-
     /// Charge a mutation's deterministic logical cost. Crossing either cap (or overflowing the
     /// cumulative counters) poisons the txn (rollback-only) and returns `WriteTooLarge`; the
     /// counters are left at their pre-charge values on failure (the crossing operation's own
@@ -4936,10 +4918,9 @@ impl<'db> WriteTxn<'db> {
         }
     }
 
-    /// Charge a mutation's cost on success; on an `Online`-generation encoding failure, poison the
-    /// txn (ADR-030) instead of just returning the plain error. Any other error propagates without
-    /// poisoning here; the [`WriteGuard`] around the write does that if a row was staged, so e.g.
-    /// `MissingNode` stays retryable in the same txn.
+    /// Charge a mutation's cost on success. An error passes through without poisoning here; the
+    /// [`WriteGuard`] around the write does that if a row was staged, so a refusal that came
+    /// first, e.g. `MissingNode` or an unencodable value, stays retryable in the same txn.
     fn charge_or_poison(
         &self,
         result: Result<WriteCost, StorageError>,
@@ -4953,19 +4934,9 @@ impl<'db> WriteTxn<'db> {
         &self,
         result: Result<(T, WriteCost), StorageError>,
     ) -> Result<T, StorageError> {
-        match result {
-            Ok((val, cost)) => {
-                self.charge(cost)?;
-                Ok(val)
-            }
-            Err(StorageError::IndexEncodingError {
-                label,
-                prop,
-                node,
-                reason,
-            }) => Err(self.poison_index_encoding(label, prop, node, reason)),
-            Err(e) => Err(e),
-        }
+        let (val, cost) = result?;
+        self.charge(cost)?;
+        Ok(val)
     }
 
     fn touch_topology(&self, node: NodeId) {
@@ -4998,7 +4969,7 @@ impl<'db> WriteTxn<'db> {
     /// ([`PoisonReason::into_error`]), permanently, for the rest of this transaction's life. The
     /// cleared active interval must never be read as "safe to read this transaction's
     /// structurally-written-but-counter-incomplete state." Every *other* poison reason
-    /// (`WriteTooLarge`, `WriteMemoryRefused`, `IndexEncoding`) is unrelated to counter integrity
+    /// (`WriteTooLarge`, `WriteMemoryRefused`) is unrelated to counter integrity
     /// and does not block reads here. See
     /// `local_read_every_operation_matrix_rejects_during_active_ingest_regardless_of_construction_time`
     /// / `ingest_captured_read_view_during_batch_fails_with_typed_policy_not_silently_stale` /
@@ -5662,8 +5633,8 @@ impl<'db> WriteTxn<'db> {
     /// Advance `commit_seq` by one and fsync (`Immediate`). Returns the new `commit_seq`. Refuses
     /// before consuming the selected session if an earlier failure made the transaction
     /// rollback-only, so commit never preserves an earlier prefix (durability.md §5). The error is
-    /// that failure's: `WriteTooLarge`, the typed resource error of a refused governed growth, an
-    /// index encoding or counter error, or the original error of a write that failed partway. The
+    /// that failure's: `WriteTooLarge`, the typed resource error of a refused governed growth, a
+    /// counter error, or the original error of a write that failed partway. The
     /// transaction's governed reservation is released when it ends, before the write lane is handed
     /// on. After a successful commit, and while the `WriteGate` permit is still held, interned
     /// names are published and accumulated [`CommitEffects`] are delivered. Both are
@@ -5737,15 +5708,23 @@ fn batch_apply_create_node(
     labels.dedup_by_key(|l| l.get());
     let props = strip_nulls(props);
 
-    let mut cost = WriteCost::default();
-    let node_id = batch_alloc_meta(tables, M_NEXT_NODE)?;
-    cost.add(0, 8); // tallied with the count-bump below, as one logical unit (unchanged total)
-
+    // Before the id is allocated, so that a refused create stages nothing.
     let pairs: Vec<(u32, u32, &Value)> = labels
         .iter()
         .flat_map(|l| props.iter().map(move |(k, v)| (l.get(), k.get(), v)))
         .collect();
-    batch_validate_online_encodability(tables, node_id, &pairs)?;
+    if let Err(mut refusal) = batch_validate_online_encodability(tables, 0, &pairs) {
+        // Read only now, so a create that succeeds costs no extra read.
+        if let StorageError::IndexEncodingError { node, .. } = &mut refusal {
+            let next = batch_read_u64(tables, CfId::Meta, LogicalValue::Utf8(M_NEXT_NODE))?;
+            *node = NodeId(next);
+        }
+        return Err(refusal);
+    }
+
+    let mut cost = WriteCost::default();
+    let node_id = batch_alloc_meta(tables, M_NEXT_NODE)?;
+    cost.add(0, 8); // tallied with the count-bump below, as one logical unit (unchanged total)
 
     batch_counter_inc_meta(tables, M_NODE_COUNT)?;
     cost.add(1, 8);
@@ -6857,76 +6836,6 @@ fn apply_drop_index(
     // A committed DROP INDEX registration is new scheduler work (cleanup) — wake on commit.
     cost.scheduler_work = true;
     Ok((cleanup_job_id, cost))
-}
-
-/// The base-storage cross-table invariants, read through the one lease `lease`.
-fn consistency_in(lease: &SnapshotLease) -> Result<(), StorageError> {
-    let edges = lease.entry_count(CfId::Edges)?;
-    let nodes = lease.entry_count(CfId::Nodes)?;
-    let stored_nodes = crate::read::meta_u64(lease, M_NODE_COUNT)?;
-    let stored_edges = crate::read::meta_u64(lease, M_EDGE_COUNT)?;
-
-    let check = |name: &str, a: u64, b: u64| -> Result<(), StorageError> {
-        if a == b {
-            Ok(())
-        } else {
-            Err(StorageError::Corrupt(format!(
-                "consistency: {name} ({a}) != expected ({b})"
-            )))
-        }
-    };
-    // stored count == actual record count
-    check("node_count vs NODES.len", stored_nodes, nodes)?;
-    check("edge_count vs EDGES.len", stored_edges, edges)?;
-    // every edge has exactly its three adjacency entries (B out/in + one E pair) — no torn create
-    check(
-        "out_adj.len vs edges",
-        lease.entry_count(CfId::OutAdj)?,
-        edges,
-    )?;
-    check(
-        "in_adj.len vs edges",
-        lease.entry_count(CfId::InAdj)?,
-        edges,
-    )?;
-    check(
-        "out_pair.len vs edges",
-        lease.entry_count(CfId::OutPair)?,
-        edges,
-    )?;
-    // degree counters: every edge contributes one out-degree and one in-degree
-    let degree_sum = |dir: u8| -> Result<u64, StorageError> {
-        let mut cursor = lease.traverse(CfId::Degree, TraversalBounds::UNBOUNDED)?;
-        let mut sum = 0u64;
-        while let Some(entry) = cursor.next_entry()? {
-            if crate::fixed_key::<13>(CfId::Degree, entry.key())?[8] == dir {
-                let value: [u8; 8] = entry
-                    .value()
-                    .try_into()
-                    .map_err(|_| StorageError::Codec("degree value not 8 bytes".to_owned()))?;
-                sum = sum
-                    .checked_add(u64::from_be_bytes(value))
-                    .ok_or(StorageError::CounterOverflow("degree_sum"))?;
-            }
-        }
-        Ok(sum)
-    };
-    check("out-degree sum vs edges", degree_sum(0)?, edges)?;
-    check("in-degree sum vs edges", degree_sum(1)?, edges)?;
-    // reltype counts sum to the edge total
-    let mut rc_sum = 0u64;
-    let mut cursor = lease.traverse(CfId::StatReltypeCount, TraversalBounds::UNBOUNDED)?;
-    while let Some(entry) = cursor.next_entry()? {
-        let value: [u8; 8] = entry
-            .value()
-            .try_into()
-            .map_err(|_| StorageError::Codec("stat_reltype_count value not 8 bytes".to_owned()))?;
-        rc_sum = rc_sum
-            .checked_add(u64::from_be_bytes(value))
-            .ok_or(StorageError::CounterOverflow("reltype_sum"))?;
-    }
-    check("reltype_count sum vs edges", rc_sum, edges)?;
-    Ok(())
 }
 
 /// Every durable row of the index definition and job families, read through the one lease `lease`.

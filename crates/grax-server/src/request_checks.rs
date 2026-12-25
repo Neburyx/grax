@@ -31,8 +31,8 @@ use tonic::codegen::{BoxFuture, Service as TowerService};
 use crate::http::{finalize_with_correlation, HttpAdapterError};
 use crate::service::ExecutionService;
 
-/// Headers of every answer to a request that could be parsed, refusals included. No cross-origin
-/// header is ever sent.
+/// Headers of every answer to a request that could be parsed, refusals included. A `Cache-Control`
+/// that the answer already has is kept. No cross-origin header is ever sent.
 const ANSWER_HEADERS: [(HeaderName, &str); 3] = [
     (header::CACHE_CONTROL, "no-store"),
     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -67,7 +67,7 @@ impl Rule {
     /// What the rule accepts, for the server log.
     fn accepted(self) -> &'static str {
         match self {
-            Rule::Host => "the Host must be an IP address or localhost",
+            Rule::Host => "a request needs exactly one Host, an IP address or localhost",
             Rule::Origin => "a request with an Origin header is not accepted",
             Rule::ContentType => {
                 "a method other than GET or HEAD needs Content-Type: application/json"
@@ -155,13 +155,21 @@ fn check(State(checks): State<RequestChecks>, request: Request, next: Next) -> C
             Some(rule) => refuse(&checks, rule),
             None => next.run(request).await,
         };
-        for (name, value) in ANSWER_HEADERS {
-            response
-                .headers_mut()
-                .insert(name, HeaderValue::from_static(value));
-        }
+        protect(response.headers_mut());
         response
     })
+}
+
+/// Put [`ANSWER_HEADERS`] on an answer.
+fn protect(headers: &mut HeaderMap) {
+    for (name, value) in ANSWER_HEADERS {
+        let value = HeaderValue::from_static(value);
+        if name == header::CACHE_CONTROL {
+            headers.entry(name).or_insert(value);
+        } else {
+            headers.insert(name, value);
+        }
+    }
 }
 
 /// The first rule `request` breaks, if any.
@@ -272,8 +280,9 @@ fn is_accepted_name(name: &str) -> bool {
         .eq_ignore_ascii_case("localhost")
 }
 
-/// No web page may call the server: a browser names the page in `Origin`. The origin of a console
-/// the server itself serves would be accepted here.
+/// A web page must not change anything or read an answer, and a browser names the page in `Origin`
+/// on a request that could. The origin of a console the server itself serves would be accepted
+/// here.
 fn is_origin_accepted(headers: &HeaderMap) -> bool {
     !headers.contains_key(header::ORIGIN)
 }
@@ -313,8 +322,8 @@ mod tests {
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
     use grax_wire::{
-        to_json, WireCancelRequest, WireControlMetadata, WireExecutionMode, WireFramingPreference,
-        WireQueryHandle, WireRequest, WIRE_VERSION,
+        decode_index_list, to_json, WireCancelRequest, WireControlMetadata, WireExecutionMode,
+        WireFramingPreference, WireIndexState, WireQueryHandle, WireRequest, WIRE_VERSION,
     };
     use tower::ServiceExt as _;
     use tracing::field::{Field, Visit};
@@ -410,6 +419,17 @@ mod tests {
             // An index to drop and a running query to cancel.
             let (status, body) = send(&router, "POST", "/indexes", &local, &dropped).await;
             assert_eq!(status, 202, "{body}");
+            // Built before it is listed below, so that only a request could change the listing.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let (_, listed) = send(&router, "GET", "/indexes", &local, "").await;
+                let listed = decode_index_list(listed.as_bytes()).expect("an index list");
+                if listed.indexes[0].state == WireIndexState::Online {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the index was not built");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let running = CancellationToken::new();
             let registration = service
                 .register_query(QueryHandle::from_wire(handle(1)), running.clone())
@@ -452,6 +472,24 @@ mod tests {
         assert_eq!(service.shutdown(), ShutdownResult::Stopped);
         drop(service);
         db.close().expect("close database");
+    }
+
+    #[test]
+    fn an_answer_keeps_its_own_cache_control_and_gets_the_other_headers() {
+        let all = |headers: &HeaderMap| {
+            ANSWER_HEADERS.map(|(name, _)| headers.get(name).cloned().expect("a header"))
+        };
+
+        let mut headers = HeaderMap::new();
+        protect(&mut headers);
+        assert_eq!(all(&headers), ["no-store", "nosniff", "same-origin"]);
+
+        let mut headers = HeaderMap::new();
+        for (name, _) in ANSWER_HEADERS {
+            headers.insert(name, HeaderValue::from_static("max-age=60"));
+        }
+        protect(&mut headers);
+        assert_eq!(all(&headers), ["max-age=60", "nosniff", "same-origin"]);
     }
 
     #[test]
@@ -539,14 +577,20 @@ mod tests {
         let log = RefusalLog::default();
         let start = Instant::now();
         tracing::subscriber::with_default(lines.clone(), || {
-            log.warn(Rule::ContentType, start);
-            log.warn(Rule::ContentType, start);
+            for rule in [Rule::Host, Rule::Origin, Rule::ContentType] {
+                log.warn(rule, start);
+                log.warn(rule, start);
+            }
         });
 
         let lines = lines.0.lock().unwrap();
         assert_eq!(
             *lines,
             [
+                "level=WARN;message=requests refused: a request needs exactly one Host, an IP \
+              address or localhost;rule=\"host\";refused=1;",
+                "level=WARN;message=requests refused: a request with an Origin header is not \
+              accepted;rule=\"origin\";refused=1;",
                 "level=WARN;message=requests refused: a method other than GET or HEAD needs \
               Content-Type: application/json;rule=\"content_type\";refused=1;"
             ]

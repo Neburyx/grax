@@ -73,7 +73,9 @@ only; it rejects non-loopback addresses.
 The server requires a request to name it by an IP address or `localhost` and to carry no `Origin`
 header, and over HTTP a method other than `GET` or `HEAD` needs `Content-Type: application/json`
 ([request headers](spec/wire-format.md#request-headers)). So give a client an address or
-`localhost`, not another host name. There is no authentication or TLS yet: any program that can
+`localhost`: a server reached by a name (a container's or machine's host name,
+`host.docker.internal`) must be called by its IP address or through `localhost`. The server's log
+names the rule that refused a request. There is no authentication or TLS yet: any program that can
 connect can read and change all the data. This applies to both the example server and the
 `grax-server` binary.
 

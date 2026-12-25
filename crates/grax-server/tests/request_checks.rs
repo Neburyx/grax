@@ -380,22 +380,56 @@ fn any_other_host_is_refused_on_every_route() {
     });
 }
 
+/// `POST /query` that creates one node, with the header lines given and no others.
+fn create_with(address: SocketAddr, lines: &[&str]) -> Answer {
+    let body = query("CREATE (:Written)", WireFramingPreference::Json);
+    let mut request = format!(
+        "POST /query HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for line in lines {
+        request.push_str(line);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    request.push_str(&body);
+    exchange(address, &request)
+}
+
 #[test]
 fn a_request_with_an_origin_is_refused_on_every_route() {
     against_a_listener("checks-origin", |address| {
-        for origin in [
-            "Origin: null",
-            "Origin: http://evil.example",
-            "Origin: http://localhost",
-            "Origin:",
+        for origins in [
+            &["Origin: null"][..],
+            &["Origin:"],
+            &["Origin: http://evil.example"],
+            // The one the request is addressed to is refused like any other.
+            &["Origin: http://localhost:7474"],
+            &["Origin: https://localhost:7474"],
+            &["Origin: http://localhost:7475"],
+            &["Origin: http://localhost"],
+            &["Origin: http://127.0.0.1:7474"],
+            &["Origin: localhost:7474"],
+            &["Origin: http://localhost:7474/"],
+            &["Origin: http://localhost:7474/console"],
+            &["Origin: http://localhost:7474, http://localhost:7474"],
+            &[
+                "Origin: http://localhost:7474",
+                "Origin: http://localhost:7474",
+            ],
+            &["Origin: http://localhost:7474", "Origin: null"],
         ] {
-            assert_not_permitted(address, &["Host: localhost", origin]);
-        }
-        for extra in [&[JSON][..], &["Content-Type: text/plain"]] {
-            let body = query("CREATE (:Written)", WireFramingPreference::Json);
-            let headers: Vec<_> = extra.iter().copied().chain(["Origin: null"]).collect();
-            let answer = send(address, "POST", "/query", &headers, &body);
-            assert_eq!(answer.status, 403, "{headers:?}");
+            let lines: Vec<_> = ["Host: localhost:7474"]
+                .into_iter()
+                .chain(origins.iter().copied())
+                .collect();
+            assert_not_permitted(address, &lines);
+            for content_type in [JSON, "Content-Type: text/plain"] {
+                let lines: Vec<_> = lines.iter().copied().chain([content_type]).collect();
+                let answer = create_with(address, &lines);
+                assert_eq!(answer.status, 403, "{lines:?}");
+                answer.assert_protected("an origin");
+            }
         }
         assert_written(address, 0);
     });
@@ -420,13 +454,24 @@ fn the_server_name_is_required_over_http2_too() {
             ),
             (&[("host", "localhost"), ("host", "localhost")], false),
             (&[], false),
+            (
+                &[
+                    (":authority", "localhost:7474"),
+                    ("origin", "http://localhost:7474"),
+                ],
+                false,
+            ),
         ] {
             let body = query("RETURN 1 AS n", WireFramingPreference::Json);
             let mut headers = names.to_vec();
             headers.push(("content-type", "application/json"));
             let (_, answer) = send_h2_with(address, &headers, &body);
-            let refused = answer.contains("\"code\":\"NOT_PERMITTED\"");
-            assert_eq!(refused, !permitted, "{names:?}: {answer}");
+            let expected = if permitted {
+                "\"rows\":[[1]]"
+            } else {
+                "\"code\":\"NOT_PERMITTED\""
+            };
+            assert!(answer.contains(expected), "{names:?}: {answer}");
         }
     });
 }

@@ -227,7 +227,7 @@ convenience `router` wrapper) build the complete route surface:
 |---|---|---|
 | `POST` | `/query` | Execute a query (read, write, or DDL, per the request's mode) |
 | `GET` | `/health` | Service health/introspection |
-| `GET` | `/metrics` | Store metrics as plain text; not subject to `max_response_bytes` |
+| `GET` | `/metrics` | Store metrics as plain text, sampled in the background: a series with no value, for example one whose read has not returned (`timed_out`), is listed with its reason. The index figures are read only from the first request on, so that one shows none; each read of them takes one of `max_open_read_txns` while it runs, so with `max_read_concurrency` as high as that limit a client read can be refused as busy meanwhile. One stuck read stops all sampling: the other groups keep their last values, and only `store_sample_age_seconds` shows it; not subject to `max_response_bytes` |
 | `GET` | `/indexes` | Enumerate indexes |
 | `POST` | `/indexes` | Create an index (committing) |
 | `DELETE` | `/indexes` | Drop an index (committing) |
@@ -236,14 +236,17 @@ convenience `router` wrapper) build the complete route surface:
 
 A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
 `:authority`. A server on another machine is reached by its IP address. A request with an `Origin`
-header is refused, so a web page cannot call the server. Either refusal is `403` with code
-`NOT_PERMITTED`.
+header is refused. Either refusal is `403` with code `NOT_PERMITTED`. A server reached by a name (a
+container's or machine's host name, `host.docker.internal`) must be called by its IP address or
+through `localhost`. The server's log names the rule that refused a request, on both transports.
 
 A request with a method other than `GET` or `HEAD` needs exactly one `Content-Type`, of media type
 `application/json` (parameters such as `charset` are allowed), else the answer is `415` with code
 `INVALID_ARGUMENT` and the body is not read. Every answer to a request that could be parsed
-carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
-`Cross-Origin-Resource-Policy: same-origin`, and no CORS header.
+carries `Cache-Control: no-store` (unless it has a `Cache-Control` of its own),
+`X-Content-Type-Options: nosniff` and
+`Cross-Origin-Resource-Policy: same-origin`, and no CORS header. With these rules a web page cannot
+change anything or read an answer.
 
 `serve_http`/`bind_listener` run on the **caller's** current-thread `tokio` runtime — these
 functions start no runtime. `HttpConfig` controls binding:
@@ -387,10 +390,12 @@ involved.
 ## Readiness
 
 `ExecutionService::readiness()` says whether the service should be given work: `ready`, `degraded`
-(ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds. It is
-not on the wire yet. The service looks about once a second and logs a change it finds as `readiness
-changed`, so one that comes and goes between two looks, as a short compaction can, is not logged; in
-a shutdown the last such line is the one that says the service is draining.
+(ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds. `Health`
+carries the answer, the reasons and, for a condition that is held, the time left over HTTP and gRPC
+(`spec/wire-format.md`). The service looks about
+once a second and logs a change it finds as `readiness changed`, so one that comes and goes between two
+looks, as a short compaction can, is not logged; in a shutdown the last such line is the one that says
+the service is draining.
 
 The service polls its store about once a second. One thread of its own makes the engine calls and
 a second publishes the answer, which itself calls no engine:

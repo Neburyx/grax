@@ -12,11 +12,11 @@ use crate::ServiceState;
 mod hold;
 mod poller;
 
-pub use hold::{assess_over_time, Evaluation, HeldCondition, Holds, Limits};
+pub use hold::{assess_over_time, Evaluation, HeldCondition, Holds, Limits, ObservedCondition};
 #[cfg(test)]
 pub(crate) use poller::plant_poll_hook;
 pub(crate) use poller::Poller;
-pub use poller::ReadinessSnapshot;
+pub use poller::{LastReading, ReadinessSnapshot};
 
 /// What the policy is asked about.
 #[derive(Clone, Copy, Debug)]

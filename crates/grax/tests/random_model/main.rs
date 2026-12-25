@@ -11,6 +11,7 @@
 mod compare;
 mod gen;
 mod graph;
+mod known;
 mod laws;
 mod model;
 mod stmt;

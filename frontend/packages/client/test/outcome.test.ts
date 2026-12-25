@@ -20,6 +20,8 @@ const FAILED: ErrorCode[] = [
   'DDL_REQUIRES_AUTO_COMMIT',
   'REQUEST_TOO_LARGE',
   'WRITE_TOO_LARGE',
+  'STORAGE_UNAVAILABLE',
+  'NOT_PERMITTED',
   'ARITHMETIC_OVERFLOW',
   'NODE_NOT_FOUND',
   'EDGE_NOT_FOUND',
@@ -31,6 +33,7 @@ const FAILED: ErrorCode[] = [
 ];
 const UNKNOWN: ErrorCode[] = [
   'INVALID_ARGUMENT',
+  'OUTCOME_UNKNOWN',
   'BUSY',
   'IO_ERROR',
   'CORRUPTION',
@@ -82,7 +85,7 @@ describe('the outcome table', () => {
   it('is expected to name every code and reason of the wire, each once', () => {
     expect(CODES.map(([code]) => code).sort()).toEqual([...ERROR_CODES].sort());
     expect(REASONS.map(([reason]) => reason).sort()).toEqual([...TERMINAL_REASONS].sort());
-    expect([FAILED.length, UNKNOWN.length, CODES.length, REASONS.length]).toEqual([19, 18, 39, 5]);
+    expect([FAILED.length, UNKNOWN.length, CODES.length, REASONS.length]).toEqual([21, 19, 42, 5]);
   });
 
   it.each(CODES)('has %s as %s when reading, else %s', (code, read, other) => {
@@ -120,6 +123,21 @@ describe('the outcome table', () => {
       ['administrative_termination', { state: 'stopped' }],
       ['deadline', { state: 'deadline' }],
     ]);
+  });
+
+  it('has a request refused as not permitted as failed, not unknown, in every mode', () => {
+    for (const mode of MODES) {
+      expect(classify(mode, refused('NOT_PERMITTED'))).toStrictEqual({ state: 'failed' });
+    }
+  });
+
+  it('has a change whose outcome is unknown as unknown, however it arrives outside read mode', () => {
+    const body: Body = { kind: 'error', code: 'OUTCOME_UNKNOWN' };
+    for (const mode of ['write', 'auto'] as const) {
+      for (const end of [refused('OUTCOME_UNKNOWN'), lone(body)]) {
+        expect(classify(mode, end)).toStrictEqual({ state: 'unknown' });
+      }
+    }
   });
 
   it('gives a refused argument its words only where it may have run', () => {
@@ -174,10 +192,10 @@ describe('the outcome of a run, from the bytes of its answer', () => {
     vi.unstubAllGlobals();
   });
 
-  const header = '{"kind":"header","format_version":2,"columns":["n"]}\n';
+  const header = '{"kind":"header","format_version":3,"columns":["n"]}\n';
   const row = '{"kind":"row","values":[1]}\n';
   const terminal = (handle: string, body: string) =>
-    `{"kind":"terminal","format_version":2,"handle":"${handle}","body":${body}}\n`;
+    `{"kind":"terminal","format_version":3,"handle":"${handle}","body":${body}}\n`;
   const error = (code: string, message: string) =>
     `{"kind":"error","code":"${code}","message":"${message}"}`;
   const argument = error('INVALID_ARGUMENT', 'The operation received an invalid argument.');
@@ -203,7 +221,7 @@ describe('the outcome of a run, from the bytes of its answer', () => {
     [
       'an error document of a refused argument',
       () =>
-        '{"format_version":2,"code":"INVALID_ARGUMENT","message":"The operation received an invalid argument."}',
+        '{"format_version":3,"code":"INVALID_ARGUMENT","message":"The operation received an invalid argument."}',
       { kind: 'refused', state: 'failed' },
       { kind: 'refused', state: 'unknown', text: TEXT },
     ],
@@ -239,7 +257,7 @@ describe('the outcome of a run, from the bytes of its answer', () => {
     ],
     [
       'a committed answer',
-      (h) => `{"format_version":2,"handle":"${h}","body":{"kind":"committed"}}\n`,
+      (h) => `{"format_version":3,"handle":"${h}","body":{"kind":"committed"}}\n`,
       { kind: 'response', state: 'committed' },
       { kind: 'response', state: 'committed' },
     ],

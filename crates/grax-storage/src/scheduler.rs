@@ -339,6 +339,28 @@ pub struct IndexScheduler {
     reservation: Mutex<Option<Reservation>>,
 }
 
+/// How the next scheduler start on a thread fails.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulerStartFault {
+    /// The start returns an I/O error once it has its claim and reservation.
+    Fail,
+    /// The start panics once its worker runs.
+    Panic,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+thread_local! {
+    static NEXT_START_FAULT: std::cell::Cell<Option<SchedulerStartFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Make the next scheduler start on the calling thread fail as `fault` says. Later ones are whole.
+#[cfg(any(test, feature = "fault-injection"))]
+pub fn arm_scheduler_start_fault_for_test(fault: SchedulerStartFault) {
+    NEXT_START_FAULT.set(Some(fault));
+}
+
 impl IndexScheduler {
     /// Spawn with [`SchedulerConfig::default`].
     pub fn spawn(db: Arc<Database>) -> Result<Self, StorageError> {
@@ -367,6 +389,10 @@ impl IndexScheduler {
                 reason: "the scheduler segment size must be at least one entry",
             });
         }
+        #[cfg(any(test, feature = "fault-injection"))]
+        let fault = NEXT_START_FAULT.take();
+        #[cfg(any(test, feature = "fault-injection"))]
+        let inject_spawn_failure = inject_spawn_failure || fault == Some(SchedulerStartFault::Fail);
         let shared = Arc::new(SchedulerShared::new());
 
         // Step 1: claim the singleton BEFORE reserving or spawning (race-free at the storage seam).
@@ -413,7 +439,14 @@ impl IndexScheduler {
         };
 
         match build() {
-            Ok(sched) => Ok(sched),
+            Ok(sched) => {
+                // Unwinding drops the scheduler, which has to give back everything it holds.
+                #[cfg(any(test, feature = "fault-injection"))]
+                if fault == Some(SchedulerStartFault::Panic) {
+                    panic!("injected scheduler start panic");
+                }
+                Ok(sched)
+            }
             Err(e) => {
                 // Release the singleton claim (and let the local reservation, if any, drop) so no
                 // claim, thread, or reservation remains after a failed start.
@@ -989,17 +1022,23 @@ fn sweep(
             let mut at = 0;
             let drove = drive_jobs(db, shared, batch_size, &batch.jobs, true, &mut at, report);
             let held = batch.jobs.len();
-            let first_unattempted = batch.jobs.get(at).copied();
+            let in_hand = batch.jobs.get(at).copied();
             // The list is freed, then its reservation is released, before the next batch is built.
             drop(batch);
-            // Early exit (stop or pause, or an error such as a cancelled wait): resume at the job in hand.
+            // Early exit: a stop, a pause or the wait they cancelled resumes at the job in hand. An
+            // error of the store's passes it, so that one job's failing reads do not keep the jobs
+            // behind it from running; it is met again when the sweep comes round.
             // Finding it is best effort: the sweep has already ended, so a lookup that fails keeps
             // the batch's own start and leaves the first error to be returned.
             if !matches!(drove, Ok(Drove::Done | Drove::Squeezed)) {
+                let failed = drove.is_err() && !shared.interrupted();
                 if let Some(start) =
-                    first_unattempted.and_then(|job| db.catalog_start_of_job(job).ok().flatten())
+                    in_hand.and_then(|job| db.catalog_start_of_job(job).ok().flatten())
                 {
-                    *position = Some(start);
+                    *position = Some(match start {
+                        Start::At(key) if failed => Start::After(key),
+                        start => start,
+                    });
                 }
             }
             match drove? {
@@ -1285,6 +1324,39 @@ mod phase5_tests {
         signal.notify();
         waiter.join().unwrap();
         assert!(returned.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn an_armed_start_fault_fires_once_and_leaves_nothing_held() {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("armed-start").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        let held = db.governor().in_use();
+        for fault in [SchedulerStartFault::Fail, SchedulerStartFault::Panic] {
+            arm_scheduler_start_fault_for_test(fault);
+            let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                IndexScheduler::spawn(db.clone()).map(drop)
+            }));
+            match (fault, started) {
+                (SchedulerStartFault::Fail, Ok(Err(StorageError::Io(message)))) => {
+                    assert!(message.contains("injected"), "{message}");
+                }
+                (SchedulerStartFault::Panic, Err(payload)) => assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"injected scheduler start panic")
+                ),
+                (_, other) => panic!("{fault:?}: {other:?}"),
+            }
+            assert_eq!(db.governor().in_use(), held, "{fault:?}");
+            IndexScheduler::spawn(db.clone())
+                .unwrap_or_else(|error| panic!("{fault:?} a second start: {error}"))
+                .close();
+            assert_eq!(db.governor().in_use(), held, "{fault:?}");
+        }
     }
 
     /// A failure *after* the singleton claim is taken (an injected thread-start failure) releases the
@@ -1782,6 +1854,66 @@ mod phase5_tests {
                 failed += 1;
             }
             assert!(failed > 0, "{family:?} was never read");
+        }
+    }
+
+    /// A store with default limits, which keeps finished jobs' records.
+    fn plain(tag: &str) -> OwnedTemporaryDatabase<Arc<Database>> {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+        OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+            .unwrap()
+    }
+
+    /// An engine error ends the tick, but the next one starts after the job whose read failed, so a
+    /// read that keeps failing does not keep the job behind it from running.
+    #[test]
+    fn a_job_whose_reads_keep_failing_does_not_starve_the_job_behind_it() {
+        use crate::kv::read_fault;
+        let owned = plain("tick-starved");
+        let db = owned.handle();
+        let built = pending(db, 4, 1);
+        run_to_end(db, built);
+        // Only a cleanup reads the property index, and this one is ahead of the build in the catalog.
+        let cleanup = db.drop_index(LabelId(4), PropKeyId(1)).unwrap();
+        let behind = pending(db, 5, 1);
+        let planted = || StorageError::Corrupt("planted checksum mismatch".to_owned());
+        let shared = SchedulerShared::new();
+        let mut position = None;
+
+        for tick in 1..=2 {
+            read_fault::arm(CfId::PropIndex, 0, planted(), || {});
+            let result = run_tick(db, &shared, 4, &mut position);
+            read_fault::disarm();
+            let returned = result.err().map(|e| e.to_string());
+            assert_eq!(returned, Some(planted().to_string()), "tick {tick}");
+        }
+
+        assert_eq!(job_status(db, behind), Some(crate::JobStatus::Online));
+        assert_eq!(job_status(db, cleanup), Some(crate::JobStatus::Dropping));
+        // The failed job is met again once it can be read.
+        run_tick(db, &shared, 4, &mut position).unwrap();
+        assert_eq!(job_status(db, cleanup), Some(crate::JobStatus::Removed));
+    }
+
+    /// A node read that fails in the engine is the store's error: the build does not fail over it.
+    #[test]
+    fn an_engine_error_reading_a_node_leaves_the_build_building() {
+        use crate::kv::read_fault;
+        let owned = plain("tick-node-read");
+        let db = owned.handle();
+        let job = pending(db, 4, 1);
+        let planted: [fn() -> StorageError; 2] = [
+            || StorageError::Corrupt("planted checksum mismatch".to_owned()),
+            || StorageError::Io("planted read failure".to_owned()),
+        ];
+        for error in planted {
+            read_fault::arm(CfId::Nodes, 0, error(), || {});
+            let result = db.run_index_job_segment(job, 4);
+            read_fault::disarm();
+            let returned = result.err().map(|e| e.to_string());
+            assert_eq!(returned, Some(error().to_string()));
+            assert_eq!(job_status(db, job), Some(crate::JobStatus::Building));
         }
     }
 
@@ -2544,10 +2676,37 @@ mod phase5_tests {
         assert_eq!((online(db, &jobs).len(), position), (3, None));
     }
 
-    /// An error at the second job of a batch of several, after the first finished, leaves the
-    /// position at the second; the next sweep runs it and the third, and not the first again.
+    /// A pause or a stop that cancels a job's wait for the write lane is no fault of the job's: the
+    /// next sweep begins at it.
     #[test]
-    fn an_error_inside_a_batch_of_several_resumes_at_the_job_that_failed() {
+    fn a_cancelled_wait_leaves_the_position_at_the_job_in_hand() {
+        let owned = open_store("sweep-cancelled-wait");
+        let db = owned.handle();
+        let job = pending(db, 1, 1);
+        pending(db, 2, 1);
+        let held = db.begin_write().unwrap();
+        let (shared, mut position) = (SchedulerShared::new(), None);
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_tick(db, &shared, 4, &mut position));
+            let queued = wait_until(|| db.write_gate_waiters().maintenance);
+            // Cancelled whether or not it was seen queued, so that the worker ends.
+            shared.token().cancel();
+            let result = worker.join().unwrap();
+            assert!(queued, "the segment never queued for the lane");
+            result
+        });
+        held.rollback();
+
+        // A cancelled wait ends the tick short and is no error of its own.
+        assert!(!result.unwrap().swept);
+        assert_eq!(position, Some(row_of(db, job)));
+    }
+
+    /// An error at the second job of a batch of several, after the first finished, leaves the
+    /// position just after the second; the next sweep runs the third, comes round to the second, and
+    /// does not run the first again.
+    #[test]
+    fn an_error_inside_a_batch_of_several_passes_over_the_job_that_failed() {
         let owned = open_store("sweep-batch-error");
         let db = owned.handle();
         let jobs: Vec<_> = (1..=3).map(|label| pending(db, label, 3)).collect();
@@ -2562,7 +2721,12 @@ mod phase5_tests {
             worker.join().unwrap()
         });
         assert!(matches!(first, Err(StorageError::Io(_))));
-        assert_eq!(position, Some(row_of(db, jobs[1])));
+        let Start::At(key) = row_of(db, jobs[1]) else {
+            panic!("a job's row is a position to start at");
+        };
+        // Not at it: a read of its own that keeps failing would then end every tick before the
+        // jobs behind it.
+        assert_eq!(position, Some(Start::After(key)));
         assert_eq!(online(db, &jobs), [0]);
         let commits = db.commit_seq().unwrap();
         let second = run_tick(db, &shared, 4, &mut position).unwrap();

@@ -181,7 +181,10 @@ Consequences stated as rules (each follows from the table):
   combined `NOT IN` token.
 - `2 + 3 * 4` is `2 + (3 * 4)`; `(2 + 3) * 4` groups as written.
 - `-2 * 3` is `(-2) * 3`; `- -1` is `-(-1)`; `-a.b` is `-(a.b)` (postfix binds tighter than prefix `-`).
-- Binary operators of one level group to the left: `a - b - c` is `(a - b) - c`.
+- Binary operators of one level group to the left: `a - b - c` is `(a - b) - c`. The exception is a run of
+  `AND`, or of `OR`, which is grouped as a balanced tree over its operands in the order written: `a OR b OR
+  c OR d` is `(a OR b) OR (c OR d)`. Both operators are associative, so the result and the order of
+  evaluation are unchanged, and a plan shows the run flat.
 - Parentheses group and produce no node of their own (3.3).
 - `NOT` is accepted as a prefix operand of any operator, not only at the start of a level-3 operand:
   `a = NOT b`, `1 + NOT x` and `-NOT x` parse, with the `NOT` operand again a full level-4 expression
@@ -233,7 +236,8 @@ carries a span. The span rules:
   base to the end of the last label. `FunctionCall`: from the name to the closing `)`. `ListLiteral`:
   from `[` to `]`. [Grax decision (§9.14)]
 
-Maximum nesting: an expression nested more than **64** levels deep (6.3) is an error. [Grax decision (§9.15)]
+Maximum size: an expression nested more than **64** levels deep, or with a tree more than **96** high, is an
+error (6.3). [Grax decision (§9.15)]
 
 ## 4. Patterns
 
@@ -248,9 +252,15 @@ path         := node_pattern ( rel_pattern node_pattern )*
   an optional property map, always inside brackets. [oC, subset Grax decision (§9.4)]
 - Direction comes from the arrowheads: `-[..]->` outgoing, `<-[..]-` incoming, `-[..]-` either (no
   arrowhead). [oC] Both heads (`<-[..]->`) are rejected in Grax v1. [Grax decision (§9.3)]
-- Variable length: `*` (unbounded), `*N` (exactly N: minimum and maximum both N), `*N..M`, `*N..`, `*..M`.
+- One variable-length relationship covers at most 64 relationships. A written maximum or minimum above 64 is
+  refused with a resource limit error. With no written maximum, the match fails with the same error if the
+  search reaches 64 relationships and an unused relationship continues from there, even if no longer path
+  would match the rest of the pattern. [Grax decision]
+- Variable length: `*` (no written bounds), `*N` (exactly N: minimum and maximum both N), `*N..M`, `*N..`, `*..M`.
   The bounds written are recorded as written; the absence of a bound is "not written", not a default.
   [oC; the range grammar is openCypher's `RangeLiteral`]
+- A range whose minimum is 0 matches its start node as the end node with no relationship, also when the store holds no
+  relationship of the type named. [Grax decision]
 - The property-map values are full expressions. [oC]
 - Named paths (`p = (a)-->(b)`), bracket-less relationships (`-->`, `--`, `<--`), type alternatives
   (`[:A|B]`) and `$params` as a pattern property map are not parsed. [Grax decision (§9.4, §9.11)]
@@ -281,6 +291,25 @@ query       := ( [unwind] match* write* WITH_body )* [unwind] match* write* [ re
 own optional `WHERE`. [oC] Whether the comma-separated paths are connected is a later (binding) decision
 ([ADR-066], `pattern.rs:9`) and is not a parse rule.
 
+**A relationship is used once within one `MATCH` clause** [oC] [ADR-040]. In one result row, the
+relationship patterns of a clause, its comma-separated paths included, are matched to different
+relationships, and a variable-length pattern uses none of them a second time. Another `MATCH` clause,
+of the same part or of a later one, may use the same relationship again. Which pattern the planner
+starts from, and the order it matches them in, do not change the rows.
+
+A relationship variable that an earlier clause or `WITH` bound, named again in a later clause, stands
+for that same relationship. Naming it twice in one clause is an error, as is naming a variable-length
+variable again.
+
+A later clause's pattern must also be connected to the others by a node variable, or be the one
+pattern of its part that a value from `UNWIND` or `WITH` anchors (a literal does not count): a shared
+relationship variable alone does not connect it.
+
+A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` (`{key: r.s}`, or the same
+equality in `WHERE`) needs an online index on that label and property. Without one the statement is
+refused when it is run (`UNSUPPORTED_STATEMENT`). Create the index first and wait until it is
+`online`.
+
 ### 5.3 UNWIND
 
 `UNWIND expr AS name` is a generator clause that may appear **only** at two positions: as the first
@@ -290,6 +319,11 @@ part, after a write clause) it is not a reserved position and is rejected by the
 (6.1), not as an unsupported clause. A malformed `UNWIND` (missing `AS`, missing name, malformed source
 expression) is rejected by the ordinary expression or identifier rule at the offending token. Which source
 expressions are admitted is a later (binding) decision, [ADR-083], not a parse rule.
+
+The source that runs is a parameter (`UNWIND $list AS x`), or a property of a name from an earlier
+`UNWIND` (`UNWIND r.key AS y`). A list literal or any other expression is refused
+(`UNSUPPORTED_STATEMENT`). An `UNWIND` takes a list of at most 1,000,000 items, each `UNWIND` yields
+at most 1,000,000 rows in all, and a statement with an `UNWIND` returns at most 1,000,000 rows.
 
 ### 5.4 WITH and RETURN
 
@@ -302,13 +336,26 @@ item   := expr [AS ident]        order := expr [ASC | DESC]
 - At least one item is required. `SKIP` and `LIMIT` take any expression syntactically (for example a
   parameter); binding rejects a variable or an aggregate call in them. [oC]
 - In `WITH` the `WHERE` comes last, after `ORDER BY`, `SKIP`, `LIMIT`. [oC]
+- `ORDER BY` reads the names its clause introduces. A sort key written exactly as an item sorts by that item's value,
+  also where a computed alias reuses a name in it (`a.k AS a ... ORDER BY a.k`). Where a variable is renamed onto a
+  name (`b AS a ... ORDER BY a.k`), a key reads the new variable; if the projection aggregates, only when it projects
+  all the key's names. After an aggregate, any other key may read only the names the clause projects. [Grax decision]
+- In every `RETURN` and `WITH`, a sort key that takes a property from a value that is not a node, relationship, map or
+  `NULL` is a type error when the statement runs, also in a statement that only reads (`value-semantics.md` §2). So
+  `WITH r.item AS r ORDER BY r.rank` sorts maps, and `WITH a.k AS a ORDER BY a.w` fails where `a.k` is a number.
+  [Grax decision]
+- A key written exactly as an item that also reads a renamed variable, and takes a property, label or function result
+  from a computed alias that reuses a variable's name (`b AS a, a.k AS b, b.k + a.k AS s ... ORDER BY b.k + a.k`),
+  mixes the old and new names and is refused. The error names the alias in the REPL and the library; HTTP and gRPC send
+  a fixed text. [Grax decision]
 - Order direction defaults to ascending. [oC]
 - `RETURN *`, `WITH *` and the spellings `ASCENDING`/`DESCENDING` of openCypher are not accepted.
   [Grax decision (§9.11)]
 
 ### 5.5 CREATE, SET, REMOVE, DELETE
 
-- `CREATE path (',' path)*`: at least one path. [oC] When `CREATE` is followed by `INDEX` it is the index
+- `CREATE path (',' path)*`: at least one path. A property map reads only what was bound before the clause: a name
+  the same clause creates is an undefined variable. [oC] When `CREATE` is followed by `INDEX` it is the index
   DDL of 5.7 instead.
 - `SET item (',' item)*`: at least one item; each item is one of: `var.key = expr`; `var:L1:L2...`;
   `var = { key: expr, ... }` (replace all properties); `var += { key: expr, ... }` (merge properties).
@@ -377,6 +424,36 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
   both give (none, none).
 - **Index DDL**: the label, the property and a span from the first keyword to `)`.
 
+### 5.9 Accepted by the grammar, refused when the statement is prepared or run
+
+| Written | Refused as |
+|---|---|
+| a variable-length relationship with a property map (a property name the store has never seen gives no rows instead) | unsupported statement |
+| a variable-length relationship in `CREATE` | invalid query |
+| `CREATE` with a relationship that has no direction or no type | unsupported statement |
+| an aggregate call inside a larger expression, such as `count(*) + 1` | unsupported statement |
+| in `RETURN`, after aggregation, an `ORDER BY` key that reads something not returned (after `WITH`, a name it does not carry is an undefined variable) | unsupported statement |
+| `WITH a.x` without `AS` | invalid query |
+| `PROFILE` before `CREATE INDEX` or `DROP INDEX` | unsupported statement |
+
+### 5.10 Functions and evaluation
+
+- The scalar functions are `id`, `labels`, `type`, `keys`, `properties` and `coalesce`; the aggregates
+  are `count`, `collect`, `sum`, `avg`, `min` and `max`. Names are case-sensitive; another name is an
+  unknown-function error, and `*` as the argument of any name but `count` is an invalid query. A scalar function other than `coalesce` given the wrong number of arguments yields
+  `NULL`, except where a writing statement fails instead (`value-semantics.md` §2).
+- `+` adds two numbers. With a string on one side and a string, number or boolean on the other it
+  joins their text. Other operands, lists among them, and integer overflow yield `NULL`; in a
+  write clause, a `WITH` item or a sort key of a `WITH` of a writing statement the statement fails instead
+  (`value-semantics.md` §2).
+- Returning a list that `collect` built copies it, so it needs about twice the list's size of the
+  statement's memory budget.
+- The variable of a variable-length relationship is a list of relationships.
+- A relationship is used at most once within one `MATCH` clause; another clause may use it again
+  (5.2).
+- `SKIP` and `LIMIT` must evaluate to a non-negative integer, or the statement fails with an invalid
+  argument. A parameter that is not supplied is an unknown-parameter error.
+
 ## 6. Errors
 
 ### 6.1 Categories
@@ -391,7 +468,7 @@ Every error is one of the following kinds, each with a position (6.2). Only the 
 | *invalid number* | an integer outside the i64 range, or a float that is not finite | syntax error |
 | *unterminated parameter* | `$` not followed by an identifier start | syntax error |
 | *unexpected token* | the parser met a token that cannot continue the construct being parsed (this includes end of input) | syntax error |
-| *nesting too deep* | expression nesting beyond the limit of 3.3 | resource limit |
+| *nesting too deep* | a statement past one of the limits of 6.3 | request too large |
 | *unsupported clause* | `MERGE`, `CALL` or `OPTIONAL` where a clause may start (6.1.1) | unsupported statement |
 | *read after write* | a `MATCH` after a write clause in the same part with no `WITH` | syntax error |
 
@@ -417,7 +494,7 @@ The reported position is a span `[start, end)`.
 | invalid number | the whole numeric literal | [Grax decision (§9.15)] |
 | unterminated parameter | the `$` only | [Grax decision (§9.15)] |
 | unexpected token | the offending token; at end of input the empty span at the source length | [Grax decision (§9.15)] |
-| nesting too deep | the token at which the nesting limit is exceeded | [Grax decision (§9.15)] |
+| nesting too deep | the token at which the limit of 6.3 is found to be exceeded | [Grax decision (§9.15)] |
 | unsupported clause | the keyword token | [Grax decision (§9.15)] |
 | read after write | the `MATCH` token | [Grax decision (§9.15)] |
 
@@ -434,14 +511,35 @@ and the position.
 An expression is parsed through one entry point; each active entry is one level of nesting. The levels are
 entered by: the whole expression, each parenthesised sub-expression, each operand of a prefix `NOT` or `-`,
 the right operand of a binary operator, each function argument, each list element, each property-map value,
-and the argument expressions of `SKIP`, `LIMIT`, `WHERE`. A chain of the same left-associative operator
-(`a AND b AND c ...`) does not nest. The limit is 64 levels; exceeding it is the *nesting too deep* error.
-[Grax decision (§9.15)]
+and the argument expressions of `SKIP`, `LIMIT`, `WHERE`. The limit is 64 levels.
+
+A chain does not nest, but it can make the expression tree tall, so the **height** of the tree is limited
+too, to 96. A literal, parameter or variable has height 1. An operator, postfix, function call or list is one
+higher than its tallest operand, and parentheses add nothing. So `1 + 1 + ...` may have 96 terms. A run of
+`AND`, or of `OR`, is held as a balanced tree: n operands add at most log2(n), rounded up, to the tallest.
+A chain of more than 95 operators other than `AND` and `OR` (e.g. `+`) is refused; use `IN` or a list
+parameter instead of long chains.
+
+A whole statement is also limited to:
+
+- **200 operators**, counted together: each relationship of a `MATCH` pattern, each write clause (`CREATE`,
+  `SET`, `REMOVE`, `DELETE`, `DETACH DELETE`), and each `MATCH` path without a relationship, except the first
+  path of a part's first `MATCH`. What one `CREATE` clause lists is not counted, however long.
+- **64 parts**, which `WITH` separates.
+
+Exceeding any of these limits is the *nesting too deep* error: nothing of the statement runs, and the message
+names what there is too much of. These limits are set for the 8 MiB stack that Grax gives its own threads. A
+program that uses the library and runs statements on a thread of its own needs 8 MiB there in a debug
+build; a release build runs within 2 MiB. Separately, a list that an expression builds
+may nest at most 64 lists deep, over all parts; a deeper one is a resource limit error when the statement
+runs. [Grax decision (§9.15)]
 
 ## 7. Query-statement classes (informative)
 
 A statement is read-class (a query with no write clause, and `EXPLAIN` of anything), write-class (a query
-with a write clause, `PROFILE` of it) or DDL (index DDL). This is informative here and not a golden
+with a write clause, `PROFILE` of it) or DDL (index DDL). `EXPLAIN` adds no names to the store: where a later
+part matches a label, relationship type or property key that only an earlier part writes and the store does not
+yet hold, the plan it shows matches nothing there, while running the statement does. This is informative here and not a golden
 subject. (`statement.rs:36-37`, `statement.rs:82`)
 
 ## 8. Worked examples (for reader orientation, not goldens)
@@ -528,8 +626,8 @@ span rules and parenthesis widening (`parser.rs:552-566`), and the Unicode white
 **9.15. Error taxonomy, positions and the nesting limit.** openCypher defines no error kinds or
 positions. Code: the kinds of 6.1 (`lexer.rs:126-141`, `parser.rs:81-111`), the public classes
 (`lexer.rs:143-153`, `parser.rs:116-127`), the positions of 6.2 (`lexer.rs:156-290`, `lexer.rs:409-490`,
-`parser.rs:268-300`), first-error-only, and the nesting limit 64 counted as in 6.3
-(`parser.rs:77`, `parser.rs:303-315`). Decision: accept as stated.
+`parser.rs:268-300`), first-error-only, and the limits of 6.3 (the constants `MAX_EXPR_DEPTH`,
+`MAX_EXPR_HEIGHT`, `MAX_OPERATORS` and `MAX_PARTS` in `parser.rs`). Decision: accept as stated.
 
 **9.16. The unbound-create diagnostic (binding, not parsing).** The one benchmark-surface snapshot
 (the unbound `CREATE` fresh-node warning) is a binder diagnostic, not a lexer or parser product: its

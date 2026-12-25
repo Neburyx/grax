@@ -180,6 +180,18 @@ prepare() { # name, input, phases
     fi
 }
 
+# Both arms' rows and records of the cell, and what each arm shows of what the input writes.
+compare() {
+    driver rocksdb parity "$cell/run.json" \
+        "$cell/redb-base" "$cell/rocksdb-base" "$cell/redb-end" "$cell/rocksdb-end" \
+        "$cell/redb-record" "$cell/rocksdb-record"
+    local arm
+    for arm in redb rocksdb; do
+        driver "$arm" denominators "$cell/run.json" \
+            "$cell/$arm-record" "$cell/$arm-base" "$cell/$arm-end"
+    done
+}
+
 for profile in tuning holdout; do
     for payload in one_property three_property; do
         # Long enough for both ways of writing, and for several nodes and types.
@@ -190,9 +202,7 @@ for profile in tuning holdout; do
    \"nodes_per_commit\":10,\"edges_per_commit\":20,\"loaded\":$((edges / 3))" "$phases"
         arm_run redb
         arm_run rocksdb
-        driver rocksdb parity "$cell/run.json" \
-            "$cell/redb-base" "$cell/rocksdb-base" "$cell/redb-end" "$cell/rocksdb-end" \
-            "$cell/redb-record" "$cell/rocksdb-record"
+        compare
     done
 done
 
@@ -203,10 +213,19 @@ for payload in one_property three_property; do
    \"edges\":1001,\"nodes_per_commit\":10000,\"edges_per_commit\":32,\"loaded\":500" "$phases"
     arm_run redb
     arm_run rocksdb
-    driver rocksdb parity "$cell/run.json" \
-        "$cell/redb-base" "$cell/rocksdb-base" "$cell/redb-end" "$cell/rocksdb-end" \
-        "$cell/redb-record" "$cell/rocksdb-record"
+    compare
 done
+
+# One write path to a cell, so that what the arms show is of that path alone.
+for path in ordinary ingest; do
+    phases="$(apply "$path" 25 400),{\"kind\":\"maintain\"}"
+    prepare "$path-alone" "\"profile\":\"tuning\",\"payload\":\"one_property\",\"edges\":400,
+   \"nodes_per_commit\":10,\"edges_per_commit\":20,\"loaded\":133" "$phases"
+    arm_run redb
+    arm_run rocksdb
+    compare
+done
+
 # The fixture. One prepared store of a base on each build, and a fresh copy of it for each run.
 settings() { # log flush trigger
     echo "{\"store_cache_bytes\":16777216,\"total_ceiling_bytes\":1073741824,

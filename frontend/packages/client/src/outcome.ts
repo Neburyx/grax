@@ -46,18 +46,18 @@ const CODES: Record<ErrorCode, Row> = {
   UNKNOWN_PARAMETER: FAILED, // crates/grax-query/src/execute.rs:2023
   TYPE_ERROR: FAILED, // crates/grax-traverse/src/create.rs:316, mapped error.rs:62
   DDL_REQUIRES_AUTO_COMMIT: FAILED, // crates/grax-query/src/execute.rs:2009
-  // Not quite so for this one and `INDEX_NOT_FOUND`: where Rust code made an index by id over names
-  // never stored, which no client of a server can do, a `DROP INDEX` that fails so can leave the
-  // two names stored. No node, edge, property or index definition changes, but the names then show
-  // in `GET /schema`, and `GET /indexes`, which could not name that index before, can answer.
   WRITE_TOO_LARGE: FAILED, // crates/grax-storage/src/db.rs:4741, :6336
   ARITHMETIC_OVERFLOW: FAILED, // crates/grax-traverse/src/aggregate.rs:144
   NODE_NOT_FOUND: FAILED, // crates/grax-storage/src/db.rs:6363, :8050
   MISSING_ENDPOINT: FAILED, // crates/grax-storage/src/db.rs:5691
   INDEX_ENCODING_ERROR: FAILED, // crates/grax-storage/src/db.rs:5924, :6204
   INDEX_ALREADY_EXISTS: FAILED, // crates/grax-storage/src/db.rs:6465
-  // With the exception told at `WRITE_TOO_LARGE`.
   INDEX_NOT_FOUND: FAILED, // crates/grax-storage/src/db.rs:6565
+  // The store refused the write before the engine saw it. A resent copy of a statement whose
+  // first answer was lost is refused for its handle while the server remembers it.
+  STORAGE_UNAVAILABLE: FAILED, // crates/grax-storage/src/kv/latch.rs:74
+  // Refused for who sent it or how it was addressed, before anything of it runs.
+  NOT_PERMITTED: FAILED,
   // These can follow changes that the same statement has staged.
   EDGE_NOT_FOUND: ['failed', ROLLED_BACK.refused], // crates/grax-storage/src/db.rs:5781, :8106
   NODE_HAS_EDGES: ['failed', ROLLED_BACK.refused], // crates/grax-storage/src/db.rs:5842
@@ -69,6 +69,7 @@ const CODES: Record<ErrorCode, Row> = {
   INVALID_ARGUMENT: UNKNOWN, // crates/grax-server/src/query_registry.rs:247, :581
   BUSY: UNKNOWN, // crates/grax-server/src/query_registry.rs:246, writer.rs:208
   // A commit can report these, or they can follow one.
+  OUTCOME_UNKNOWN: UNKNOWN, // crates/grax-storage/src/kv/write.rs:32
   IO_ERROR: UNKNOWN, // crates/grax-storage/src/kv/rocks_impl/status.rs:79
   CORRUPTION: UNKNOWN, // crates/grax-storage/src/kv/rocks_impl/status.rs:105
   INTERNAL_ERROR: UNKNOWN, // crates/grax-server/src/writer.rs:203

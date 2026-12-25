@@ -4,8 +4,12 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use grax::StorageHealthState;
+use grax_storage::{Database as Storage, FaultSite, FaultStatusKind};
 
 use super::open_tests::{in_module_child, input, Captured, Fixture};
 use super::{run_host, ExitClass, HostInput, HostRun, HostStop};
@@ -32,7 +36,9 @@ fn serving(
 ) {
     let error = Captured::default();
     let stop = HostStop::new();
-    let input: HostInput = input(&fixture.root, arguments, &error).with_stop(stop.clone());
+    let mut input: HostInput = input(&fixture.root, arguments, &error).with_stop(stop.clone());
+    // The test raises the handle itself.
+    input.probes.stop_when_served = false;
     let run = thread::spawn(move || run_host(input));
     let until = Instant::now() + BOUND;
     let addresses = loop {
@@ -60,7 +66,7 @@ fn connect(address: SocketAddr) -> TcpStream {
 /// What `/health` answers on a connection of its own.
 fn health(address: SocketAddr) -> String {
     let mut stream = connect(address);
-    let request = "GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+    let request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     stream.write_all(request.as_bytes()).unwrap();
     let mut answer = String::new();
     // A connection that is cut answers nothing.
@@ -133,12 +139,15 @@ fn taken() {
     );
     assert_eq!(run.http_outcome(), None);
     assert!(lines.contains(
-        &"event=failed exit=listener_bind_failure detail=listener protocol=http error=AddrInUse"
+        &"event=failed exit=listener_bind_failure detail=listener protocol=http error=AddrInUse health=healthy"
             .to_owned()
     ));
     assert_eq!(
-        lines.last().unwrap(),
-        "event=database_close status=released"
+        lines[lines.len() - 2..],
+        [
+            "event=database_close status=released",
+            "event=exit exit=listener_bind_failure result=clean release=released",
+        ]
     );
 }
 
@@ -162,14 +171,17 @@ fn partial() {
     assert_eq!(run.http_outcome(), Some(ListenerOutcome::Stopped));
     assert_eq!(run.grpc_outcome(), None);
     let failed = "event=failed exit=listener_bind_failure detail=listener protocol=grpc \
-                  error=AddrInUse";
+                  error=AddrInUse health=healthy";
     assert!(lines.contains(&failed.to_owned()), "{lines:?}");
     let start = "event=listening protocol=http address=";
     let http = lines.iter().find_map(|line| line.strip_prefix(start));
     assert_unbound(&[http.expect("HTTP was bound").parse().unwrap()]);
     assert_eq!(
-        lines.last().unwrap(),
-        "event=database_close status=released"
+        lines[lines.len() - 2..],
+        [
+            "event=database_close status=released",
+            "event=exit exit=listener_bind_failure result=clean release=released",
+        ]
     );
 }
 
@@ -198,8 +210,11 @@ fn panic_after_refusal() {
     assert_eq!(starting("event=waiting "), 1, "it did not panic: {lines:?}");
     assert_eq!(starting("event=shutdown_step "), 9, "{lines:?}");
     assert_eq!(
-        lines.last().unwrap(),
-        "event=database_close status=released"
+        lines[lines.len() - 2..],
+        [
+            "event=database_close status=released",
+            "event=exit exit=listener_bind_failure result=clean release=released",
+        ]
     );
 }
 
@@ -221,9 +236,13 @@ fn grpc_outlasts() {
     let run = run.join().unwrap();
     assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
     assert_eq!(run.grpc_outcome(), Some(ListenerOutcome::TimedOut));
+    let lines = error.lines();
     assert_eq!(
-        error.lines().last().unwrap(),
-        "event=failed exit=shutdown_step_failed detail=listener protocol=grpc outcome=TimedOut"
+        lines[lines.len() - 2..],
+        [
+            "event=failed exit=shutdown_step_failed detail=listener protocol=grpc outcome=TimedOut health=healthy",
+            "event=exit exit=shutdown_step_failed result=failed_steps release=released",
+        ]
     );
 }
 
@@ -235,7 +254,7 @@ fn outlasts() {
     let arguments = ["--set", "shutdown.transport_join_ms=2000", "--set", quiet];
     let ([address, _], stop, run, error) = serving(&fixture, &arguments);
     let mut stream = connect(address);
-    let head = "POST /query HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
+    let head = "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
                 Content-Length: 100\r\n\r\n{";
     stream.write_all(head.as_bytes()).unwrap();
     // Answered after it, so the server has read the request above.
@@ -262,8 +281,11 @@ fn outlasts() {
         .filter(|line| line.starts_with("event=shutdown_step "));
     assert_eq!(steps.count(), 9, "{lines:?}");
     assert_eq!(
-        lines.last().unwrap(),
-        "event=failed exit=shutdown_step_failed detail=listener protocol=http outcome=TimedOut"
+        lines[lines.len() - 2..],
+        [
+            "event=failed exit=shutdown_step_failed detail=listener protocol=http outcome=TimedOut health=healthy",
+            "event=exit exit=shutdown_step_failed result=failed_steps release=released",
+        ]
     );
 }
 
@@ -275,17 +297,133 @@ in_a_child!(
 
 fn listener_panic() {
     PANIC_IN_LISTENER.store(true, Ordering::SeqCst);
-    let fixture = Fixture::new("listener-panic");
-    let (_, stop, run, error) = serving(&fixture, &["--set", "logging.filter=warn"]);
-    // With its listener gone it still waits to be asked.
-    thread::sleep(Duration::from_millis(200));
-    assert!(!run.is_finished());
-    stop.request();
-    let run = run.join().unwrap();
-    assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
-    assert_eq!(run.http_outcome(), Some(ListenerOutcome::Panicked));
-    let lines = error.lines().join("\n");
-    assert!(!lines.contains(MARKER), "{lines}");
+    let panicked = ListenerOutcome::Panicked;
+    let run = ends_by_itself("listener-panic", |_| {}, "http", panicked, "healthy");
+    assert_eq!(run.grpc_outcome(), Some(ListenerOutcome::Stopped));
+}
+
+in_a_child!(
+    a_grpc_listener_that_panics_while_serving_ends_the_run,
+    grpc_listener_panic_while_serving,
+    "grpc.rs"
+);
+
+fn grpc_listener_panic_while_serving() {
+    PANIC_IN_GRPC_LISTENER.store(true, Ordering::SeqCst);
+    let run = ends_by_itself(
+        "grpc-serving-panic",
+        |_| {},
+        "grpc",
+        ListenerOutcome::Panicked,
+        "healthy",
+    );
+    assert_eq!(run.http_outcome(), Some(ListenerOutcome::Stopped));
+}
+
+in_a_child!(listeners_that_return_before_a_stop_end_the_run, returned);
+
+fn returned() {
+    let told_to_stop = |input: &mut HostInput| {
+        input.probes.serving = Some(Box::new(|service| {
+            Box::pin(async move {
+                service.listener_control().signal_stop().unwrap();
+            })
+        }));
+    };
+    // Both end at once; HTTP is looked at first.
+    let stopped = ListenerOutcome::Stopped;
+    let run = ends_by_itself("returned", told_to_stop, "http", stopped, "healthy");
+    assert_eq!(run.grpc_outcome(), Some(ListenerOutcome::Stopped));
+}
+
+in_a_child!(
+    a_listener_that_ends_says_the_health_seen_while_serving,
+    returned_after_the_store_failed
+);
+
+fn returned_after_the_store_failed() {
+    let held: Arc<Mutex<Option<Storage>>> = Arc::default();
+    let fail_then_end = |input: &mut HostInput| {
+        let taken = Arc::clone(&held);
+        input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
+            *taken.lock().unwrap() = Some(storage.clone());
+        }));
+        let held = Arc::clone(&held);
+        input.probes.serving = Some(Box::new(move |service| {
+            Box::pin(async move {
+                // Dropped here, so that the database can be released.
+                let storage = held.lock().unwrap().take().expect("a clone");
+                let _ = storage.report_status_for_test(
+                    FaultStatusKind::Io,
+                    "injected",
+                    FaultSite::Flush,
+                );
+                drop(storage);
+                let bound = Instant::now() + BOUND;
+                let health = || service.readiness().evaluation.assessment.health;
+                while health() != StorageHealthState::WriteUnavailable {
+                    assert!(Instant::now() < bound, "never seen");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                service.listener_control().signal_stop().unwrap();
+            })
+        }));
+    };
+    let stopped = ListenerOutcome::Stopped;
+    let seen = "write_unavailable";
+    ends_by_itself("returned-unwritable", fail_then_end, "http", stopped, seen);
+}
+
+/// A run that nothing asks to stop, in which the listener of `protocol` ends.
+fn ends_by_itself(
+    name: &str,
+    prepare: impl FnOnce(&mut HostInput),
+    protocol: &str,
+    outcome: ListenerOutcome,
+    health: &str,
+) -> HostRun {
+    let fixture = Fixture::new(name);
+    let error = Captured::default();
+    let mut input = input(&fixture.root, &["--set", "logging.filter=warn"], &error);
+    input.probes.stop_when_served = false;
+    prepare(&mut input);
+    let stop = HostStop::new();
+    // Bounded by the parent of this child.
+    let run = run_host(input.with_stop(stop.clone()));
+
+    let lines = error.lines();
+    assert!(!stop.is_requested());
+    let panicked = outcome == ListenerOutcome::Panicked;
+    let (class, label) = if panicked {
+        (ExitClass::TaskPanicked, "task_panicked")
+    } else {
+        (ExitClass::ShutdownStepFailed, "shutdown_step_failed")
+    };
+    assert_eq!(run.exit_class(), class, "{lines:?}");
+    let ended = match protocol {
+        "http" => run.http_outcome(),
+        _ => run.grpc_outcome(),
+    };
+    assert_eq!(ended, Some(outcome), "{lines:?}");
+    let failed = format!(
+        "event=failed exit={label} detail=listener protocol={protocol} outcome={outcome:?} \
+         health={health}"
+    );
+    let said = |start: &str| lines.iter().filter(|line| line.starts_with(start)).count();
+    assert_eq!(said("event=failed "), 1, "{lines:?}");
+    assert!(lines.contains(&failed), "{lines:?}");
+    assert_eq!(said("event=shutdown_step "), 9, "{lines:?}");
+    let result = if panicked { "failed_steps" } else { "clean" };
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            "event=database_close status=released".to_owned(),
+            format!("event=exit exit={label} result={result} release=released"),
+        ]
+    );
+    assert!(!lines.join("\n").contains(MARKER), "{lines:?}");
+    drop(grax_storage::Database::open(fixture.database()).unwrap());
+    run
 }
 
 in_a_child!(
@@ -300,7 +438,7 @@ fn connection_panic() {
     let ([address, _], stop, run, error) = serving(&fixture, &["--set", "logging.filter=warn"]);
     assert_eq!(health(address), "", "it did not panic");
     stop.request();
-    assert_eq!(run.join().unwrap().exit_class(), ExitClass::Clean);
+    assert_task_panicked(run.join().unwrap(), &error);
     let lines = error.lines().join("\n");
     assert!(!lines.contains(MARKER), "{lines}");
 }
@@ -334,9 +472,23 @@ fn grpc_call_panic() {
     let ([_, grpc], stop, run, error) = serving(&fixture, &["--set", "logging.filter=warn"]);
     assert!(h2::health(grpc).is_empty(), "it did not panic");
     stop.request();
-    assert_eq!(run.join().unwrap().exit_class(), ExitClass::Clean);
+    assert_task_panicked(run.join().unwrap(), &error);
     let lines = error.lines().join("\n");
     assert!(!lines.contains(MARKER), "{lines}");
+}
+
+/// A run that was stopped cleanly after a task of it had panicked.
+fn assert_task_panicked(run: HostRun, error: &Captured) {
+    let lines = error.lines();
+    assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{lines:?}");
+    assert_eq!(
+        lines[lines.len() - 3..],
+        [
+            "event=database_close status=released",
+            "event=failed exit=task_panicked detail=panic source=thread health=healthy",
+            "event=exit exit=task_panicked result=clean release=released",
+        ]
+    );
 }
 
 /// An error stream that refuses the address line holding this text.
@@ -386,8 +538,11 @@ fn refused_line(name: &str, refused: &'static str) -> (HostRun, Vec<String>) {
     assert_eq!(run.exit_class(), ExitClass::ServiceRefused, "{lines:?}");
     assert_eq!(run.http_outcome(), Some(ListenerOutcome::Stopped));
     assert_eq!(
-        lines.last().unwrap(),
-        "event=database_close status=released"
+        lines[lines.len() - 2..],
+        [
+            "event=database_close status=released",
+            "event=exit exit=service_refused result=clean release=released",
+        ]
     );
     (run, lines)
 }

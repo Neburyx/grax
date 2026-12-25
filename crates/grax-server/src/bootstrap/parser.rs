@@ -48,6 +48,23 @@ pub enum BootstrapConfigKey {
     QueryMaxDeadlineMs,
 }
 
+/// Every [`BootstrapConfigKey`].
+pub(super) const CONFIG_KEYS: [BootstrapConfigKey; 13] = [
+    BootstrapConfigKey::Root,
+    BootstrapConfigKey::ConfigVersion,
+    BootstrapConfigKey::Server,
+    BootstrapConfigKey::ServerListen,
+    BootstrapConfigKey::Database,
+    BootstrapConfigKey::DatabasePath,
+    BootstrapConfigKey::Logging,
+    BootstrapConfigKey::LoggingFilter,
+    BootstrapConfigKey::LoggingFormat,
+    BootstrapConfigKey::LoggingDestination,
+    BootstrapConfigKey::Query,
+    BootstrapConfigKey::QueryDefaultDeadlineMs,
+    BootstrapConfigKey::QueryMaxDeadlineMs,
+];
+
 impl BootstrapConfigKey {
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -688,20 +705,38 @@ fn validate_version(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     Ok(())
 }
 
+/// The keys each table of the file may hold; `shutdown`'s are `SHUTDOWN_LEAVES`.
+const ROOT_KEYS: [&str; 7] = [
+    "config_version",
+    "server",
+    "database",
+    "logging",
+    "query",
+    "shutdown",
+    "storage",
+];
+const SERVER_KEYS: [&str; 2] = ["listen", "grpc_listen"];
+const DATABASE_KEYS: [&str; 1] = ["path"];
+const LOGGING_KEYS: [&str; 3] = ["filter", "format", "destination"];
+const QUERY_KEYS: [&str; 2] = ["default_deadline_ms", "max_deadline_ms"];
+const STORAGE_KEYS: [&str; 2] = [CLOSE_TIME_LIMIT_LEAF, BACKUP_ROOT_LEAF];
+
+/// Every key a table of the file may hold.
+pub(super) fn table_keys() -> Vec<&'static str> {
+    [
+        &ROOT_KEYS[..],
+        &SERVER_KEYS,
+        &DATABASE_KEYS,
+        &LOGGING_KEYS,
+        &QUERY_KEYS,
+        &SHUTDOWN_LEAVES.map(|(name, _)| name),
+        &STORAGE_KEYS,
+    ]
+    .concat()
+}
+
 fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
-    validate_known_keys(
-        table,
-        &[
-            "config_version",
-            "server",
-            "database",
-            "logging",
-            "query",
-            "shutdown",
-            "storage",
-        ],
-        BootstrapConfigKey::Root,
-    )?;
+    validate_known_keys(table, &ROOT_KEYS, BootstrapConfigKey::Root)?;
 
     let server = optional_table(table, "server", BootstrapConfigKey::Server)?;
     let database = optional_table(table, "database", BootstrapConfigKey::Database)?;
@@ -711,11 +746,7 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     let storage = optional_table(table, "storage", BootstrapConfigKey::Root)?;
 
     if let Some(server) = server {
-        validate_known_keys(
-            server,
-            &["listen", "grpc_listen"],
-            BootstrapConfigKey::Server,
-        )?;
+        validate_known_keys(server, &SERVER_KEYS, BootstrapConfigKey::Server)?;
         if let Some(listen) = optional_string(server, "listen", BootstrapConfigKey::ServerListen)? {
             listen.parse::<SocketAddr>().map_err(|_| {
                 BootstrapConfigError::selected(
@@ -733,16 +764,12 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     }
 
     if let Some(database) = database {
-        validate_known_keys(database, &["path"], BootstrapConfigKey::Database)?;
+        validate_known_keys(database, &DATABASE_KEYS, BootstrapConfigKey::Database)?;
         optional_string(database, "path", BootstrapConfigKey::DatabasePath)?;
     }
 
     if let Some(logging) = logging {
-        validate_known_keys(
-            logging,
-            &["filter", "format", "destination"],
-            BootstrapConfigKey::Logging,
-        )?;
+        validate_known_keys(logging, &LOGGING_KEYS, BootstrapConfigKey::Logging)?;
         if let Some(filter) = optional_string(logging, "filter", BootstrapConfigKey::LoggingFilter)?
         {
             BootstrapLogging::new(
@@ -773,11 +800,7 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     }
 
     if let Some(query) = query {
-        validate_known_keys(
-            query,
-            &["default_deadline_ms", "max_deadline_ms"],
-            BootstrapConfigKey::Query,
-        )?;
+        validate_known_keys(query, &QUERY_KEYS, BootstrapConfigKey::Query)?;
         validate_optional_u64(
             query,
             "default_deadline_ms",
@@ -802,11 +825,7 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     }
 
     if let Some(storage) = storage {
-        validate_known_keys(
-            storage,
-            &[CLOSE_TIME_LIMIT_LEAF, BACKUP_ROOT_LEAF],
-            BootstrapConfigKey::Root,
-        )?;
+        validate_known_keys(storage, &STORAGE_KEYS, BootstrapConfigKey::Root)?;
         if storage
             .get(BACKUP_ROOT_LEAF)
             .is_some_and(|value| !value.is_str())

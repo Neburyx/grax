@@ -23,9 +23,16 @@ impl From<StorageError> for CommitError {
     }
 }
 
-impl From<CommitError> for StorageError {
-    fn from(failure: CommitError) -> Self {
-        failure.error
+impl CommitError {
+    /// What the public commit methods return: a failure that may have left the writes durable says
+    /// so and carries its cause, and any other is the cause as it is.
+    pub(crate) fn into_public(self) -> StorageError {
+        match self.outcome {
+            CommitOutcome::Definite => self.error,
+            CommitOutcome::Unknown => StorageError::CommitUnknown {
+                cause: Box::new(self.error),
+            },
+        }
     }
 }
 

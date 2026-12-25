@@ -46,14 +46,13 @@ use std::cell::RefCell;
 use std::path::Path;
 
 use grax::CancellationToken;
-use grax_cli::{
-    render_json_from_storage, render_ndjson_from_storage, render_table_from_storage_timed,
-    TimingSelection,
-};
+use grax_cli::{render_json_from_storage, render_ndjson_from_storage, TimingSelection};
 use grax_wire::{WireIndexJob, WireIndexList, WireSchemaResponse};
 
 use crate::backend::{Backend, BackendError, RenderedStatement};
+use crate::presentation::ResultText;
 use crate::statement_control::{ControlRegistry, Generation};
+use crate::table::shell::render_table_from_storage_timed;
 use crate::{FormatSelection, PresentationOptions, StatementFailure};
 
 // `#[path]`, not a bare `mod statement_worker;`: the file stays at its existing crate-root-sibling
@@ -269,7 +268,7 @@ impl<'db> Backend for EmbeddedBackend<'db> {
             .map_err(StatementFailure::Execution)?;
         let elapsed = started.elapsed();
         let diagnostics = success.diagnostics;
-        let rendered: Result<String, StatementFailure> = match success.outcome {
+        let rendered: Result<ResultText, StatementFailure> = match success.outcome {
             grax_core::StatementOutcome::Rows { columns, rows }
             | grax_core::StatementOutcome::Write { columns, rows } => {
                 let result = grax::CollectedResultSet { columns, rows };
@@ -279,8 +278,10 @@ impl<'db> Backend for EmbeddedBackend<'db> {
                             .map_err(StatementFailure::Rendering)
                     }
                     FormatSelection::Json => render_json_from_storage(&result, &*active, tap)
+                        .map(ResultText::from)
                         .map_err(|e| StatementFailure::Rendering(e.into())),
                     FormatSelection::Ndjson => render_ndjson_from_storage(&result, &*active, tap)
+                        .map(ResultText::from)
                         .map_err(|e| StatementFailure::Rendering(e.into())),
                 }
             }
@@ -293,11 +294,13 @@ impl<'db> Backend for EmbeddedBackend<'db> {
                                 kind: crate::plan_summary_kind(executable),
                                 elapsed,
                             });
-                        Ok(grax_cli::render_plan_table_timed(&doc, summary))
+                        Ok(grax_cli::render_plan_table_timed(&doc, summary).into())
                     }
                     FormatSelection::Json => grax_cli::render_plan_json(&doc)
+                        .map(ResultText::from)
                         .map_err(|e| StatementFailure::Rendering(e.into())),
                     FormatSelection::Ndjson => grax_cli::render_plan_ndjson(&doc)
+                        .map(ResultText::from)
                         .map_err(|e| StatementFailure::Rendering(e.into())),
                 }
             }
@@ -1169,7 +1172,7 @@ mod tests {
                 discard_tap(),
             );
             match handle.join().expect("the worker must not panic") {
-                WorkerOutcome::Rendered(RenderedStatement { rendered, .. }) => rendered,
+                WorkerOutcome::Rendered(RenderedStatement { rendered, .. }) => rendered.to_string(),
                 WorkerOutcome::Failed(_) => panic!("expected {src:?} to succeed, got Failed"),
                 WorkerOutcome::CancellationWon => panic!("expected {src:?} to succeed"),
             }
@@ -1290,7 +1293,7 @@ mod tests {
         );
         assert_eq!(
             write_json,
-            "{\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"rows\",\"columns\":[],\"rows\":[[]],\
+            "{\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"rows\",\"columns\":[],\"rows\":[[]],\
              \"stats\":{\"rows_returned\":1}}}",
             "a write's JSON must keep its landed byte-exact envelope"
         );
@@ -1305,9 +1308,9 @@ mod tests {
         );
         assert_eq!(
             write_ndjson,
-            "{\"kind\":\"header\",\"format_version\":2,\"columns\":[]}\n\
+            "{\"kind\":\"header\",\"format_version\":3,\"columns\":[]}\n\
              {\"kind\":\"row\",\"values\":[]}\n\
-             {\"kind\":\"terminal\",\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\
+             {\"kind\":\"terminal\",\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\
              \"body\":{\"kind\":\"clean\",\"stats\":{\"rows_returned\":1}}}\n",
             "a write's NDJSON must keep its landed byte-exact three-record framing, each record \
              newline-terminated"
@@ -1347,7 +1350,7 @@ mod tests {
         );
         assert_eq!(
             ddl_json,
-            "{\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"ddl\",\"job_id\":1,\"index_id\":1,\
+            "{\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"ddl\",\"job_id\":1,\"index_id\":1,\
              \"generation\":0,\"state\":\"building\"}}",
             "index DDL's JSON must keep its landed byte-exact envelope"
         );
@@ -1366,7 +1369,7 @@ mod tests {
         );
         assert_eq!(
             ddl_ndjson,
-            "{\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"ddl\",\"job_id\":2,\"index_id\":2,\
+            "{\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\"body\":{\"kind\":\"ddl\",\"job_id\":2,\"index_id\":2,\
              \"generation\":0,\"state\":\"building\"}}",
             "index DDL's NDJSON must be the identical, non-newline-terminated JSON document"
         );

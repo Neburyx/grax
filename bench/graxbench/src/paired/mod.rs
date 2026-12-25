@@ -9,6 +9,7 @@ use grax_storage::Database;
 use crate::arm;
 
 mod compaction;
+mod denominators;
 mod disk;
 mod drive;
 mod engine_log;
@@ -42,6 +43,7 @@ mod second;
 pub mod settings;
 
 pub use compaction::{compact, conclude, Process};
+pub use denominators::denominators;
 #[cfg(test)]
 pub use drive::expect;
 pub use drive::{drive, exchange, load, verify, Context, Expected};

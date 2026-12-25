@@ -924,6 +924,7 @@ mod tests {
     use super::{
         super::{
             compaction::{compact, Process},
+            denominators::denominators,
             drive::{
                 drive, load,
                 tests::{
@@ -2136,6 +2137,9 @@ mod tests {
         run.supplied.cap_lifted = true;
         let record = check_ok(&base.copy("run"), &run);
         let end = record.fixture_end.as_ref().unwrap();
+        // What each family is written is worked out from a stream, which a fixture has none of.
+        let said = denominators(&run, "", "", "").unwrap_err();
+        assert_eq!(said.to_string(), "a fixture run has no derived writes");
         assert_eq!((end.edges, end.commits), (103, proof.commits + 4));
         assert_eq!(end.checked, Checked::Rows);
         assert!(record.cap_lifted);

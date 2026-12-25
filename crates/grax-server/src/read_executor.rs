@@ -11,7 +11,7 @@
 //!
 //! **Admission (Slice 10b) fronts this core** ([`crate::admission`]): before acquiring an execution
 //! permit, [`ServerReadExecutor::execute_read`] bounds total in-flight reads (`max_inflight_reads`) and
-//! reserves per-read memory, then WRAPS the (unchanged) execution path below — it is not a second
+//! reserves the channel slots, then WRAPS the (unchanged) execution path below — it is not a second
 //! engine. Still out of scope: no transport / sockets / routes (Slice 14); no writer lane (Slice 11);
 //! Slice 15 bounds a continuously full output channel with the configured slow-client timeout; payload
 //! Batch retries also observe an externally cancelled token within the retry-park granularity. The
@@ -77,6 +77,7 @@ use crate::admission::{AdmissionGate, AdmissionLease, AdmissionParts, QueuedGuar
 use crate::lifecycle::{HandoffError, SubmissionGuard, WorkHandoff, WorkRegistration};
 use crate::query_registry::{QueryRegistration, QueryTerminalClaimResult, QueryTerminalOutcome};
 use crate::resolver::{NameTableError, OwnedEntityNames, ResolvedStatementOutcome};
+use crate::writer::ChargedParams;
 use crate::ServerConfig;
 
 /// The per-chunk row cap handed to the canonical chunked drive (each delivered batch is `<=
@@ -143,9 +144,10 @@ pub enum ServerReadError {
     /// but a distinct TYPED cause from [`ServerReadError::StorageBusy`]. A closed inflight semaphore is
     /// NOT this — it is [`ServerReadError::Internal`].
     AdmissionFull,
-    /// A governor reservation refused an admission-time memory charge (`min_per_query_budget` under
-    /// `Query`, or the channel-slot bytes under `OutputChannel`) — an ADR-027 memory refusal, DISTINCT
-    /// from a `Busy` (Slice 10b). Refused even when a worker permit is free. `code()`/`source()` delegate
+    /// A governor reservation refused one of the server's own memory charges (the channel-slot bytes
+    /// under `OutputChannel` at admission, or `min_per_query_budget` under `Query` once the read holds
+    /// its execution permit) — an ADR-027 memory refusal, DISTINCT
+    /// from a `Busy` (Slice 10b). `code()`/`source()` delegate
     /// to the inner [`ResourceLimit`].
     Resource(ResourceLimit),
     /// The channel-slot memory size `batch_channel_capacity * size_of::<ServerReadMessage>()` overflowed
@@ -972,7 +974,8 @@ pub(crate) struct ServerReadExecutor {
     /// this executor's own permanent share while the executor itself remains allocated and readable.
     guard: ActiveServiceGuardCell,
     /// The bounded FIFO admission gate (Slice 10b): bounds total in-flight reads (`max_inflight_reads`),
-    /// reserves per-read memory at admission, and maintains `read_queue_depth`.
+    /// reserves the channel slots at admission and the query budget once a read holds its execution
+    /// permit, and maintains `read_queue_depth`.
     gate: AdmissionGate,
     /// Test-only deterministic fault/latch seam (see [`TestHook`]); compiled out of every non-test
     /// build, so no downstream code can reach it.
@@ -1102,7 +1105,7 @@ impl ServerReadExecutor {
         self.active.reset_peak();
     }
 
-    /// The number of reads admitted+reserved but NOT yet holding an execution permit (INCLUDING the FIFO
+    /// The number of reads admitted but NOT yet holding an execution permit (INCLUDING the FIFO
     /// front waiting on it) — the live admission queue depth (Slice 10b), maintained by the `QueuedGuard`
     /// RAII token. Excludes both active reads and finished-but-undrained handles.
     pub(crate) fn read_queue_depth(&self) -> usize {
@@ -1160,6 +1163,9 @@ impl ServerReadExecutor {
             }
             Err(error) => return Err(error),
         };
+        // Memory is taken here, so that waiting reads hold none. A refusal returns both the permit and
+        // the place in the queue.
+        let budget = self.gate.reserve_query_budget()?;
         // Dequeued -> active in one straight-line step on this future's poll clock. No await or
         // early return may separate the queue decrement from active-permit construction.
         drop(queued);
@@ -1167,7 +1173,7 @@ impl ServerReadExecutor {
         if let Some(counter) = &self.hook.permit_acquisitions {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        Ok(ActivePermit::new(permit, Arc::clone(&self.active)))
+        Ok(ActivePermit::new(permit, budget, Arc::clone(&self.active)))
     }
 
     /// Parse + classify a read statement BEFORE any registration/admission/permit (Phase 5 Slice 20.2
@@ -1335,11 +1341,13 @@ impl ServerReadExecutor {
         handoff: ReadSubmissionHandoff,
         terminal_authority: ReadTerminalAuthority,
     ) -> Result<ServerReadHandle, ServerReadError> {
-        // 2. ADMISSION (Slice 10b), BEFORE the execution permit: bound total in-flight + reserve memory.
+        // 2. ADMISSION (Slice 10b), BEFORE the execution permit: bound total in-flight + channel slots.
         //    A rejected read acquires no execution permit, opens no snapshot, and fans the registration
         //    out to no owner — it simply drops with this returning future. `admit` rolls back its own
         //    partial state on failure (RAII).
         let parts = self.gate.admit(self.batch_channel_capacity)?;
+        // Held while the read waits and runs.
+        let params = self.gate.charge_params(params)?;
 
         // 3-4. Mark this read queued, then acquire the execution permit through the one shared FIFO/
         // deadline-aware queued-to-active transition. A waiting read has opened no snapshot. Dropping
@@ -1450,7 +1458,7 @@ impl ServerReadExecutor {
         //    of only noticing on its next channel send). When a deadline is supplied (Slice 19.2, D7),
         //    the WAIT for the first event is bounded by it: on expiry before any columns arrive, the
         //    guard (dropped on the early return) cancels the token and the still-owned admission `parts`
-        //    drops, releasing the inflight slot + reservations. The `spawn_blocking` producer is not
+        //    drops, releasing the inflight slot + the receiver's channel-slot share. The `spawn_blocking` producer is not
         //    force-abortable: it keeps its permit/snapshot until it observes the shared token at a
         //    canonical drive checkpoint and unwinds. A full payload-Batch retry also polls that token
         //    promptly, while the configured slow-client timeout remains an independent cap; the Columns
@@ -1472,8 +1480,7 @@ impl ServerReadExecutor {
             None => batch_rx.recv().await,
         };
         let result = match first_event {
-            // On `Columns`, the consumer-side admission lease (inflight slot + Query floor + receiver
-            // slot share) transfers into the handle — released on terminal consumption OR handle drop.
+            // On `Columns`, the consumer-side admission lease (inflight slot + receiver slot share) transfers into the handle — released on terminal consumption OR handle drop.
             // The ORIGINAL Reader registration share (S3f3) transfers here too — the handle keeps
             // it through `finish()`, releasing it only on the handle's own `Drop`.
             Some(ServerReadMessage::Columns(columns)) => Ok(ServerReadHandle {
@@ -1491,7 +1498,7 @@ impl ServerReadExecutor {
             // A batch before columns is impossible by the chunked-seam contract.
             Some(ServerReadMessage::Batch(_)) => Err(ServerReadError::Internal),
             // No columns: a pre-columns terminal (begin_read/prepare failed, or a panic before
-            // columns). Read the oneshot terminal; `parts` (inflight + reservations) drops on return,
+            // columns). Read the oneshot terminal; `parts` (inflight + channel slots) drops on return,
             // releasing admission capacity (the task's sender slot share drops when it exits). The
             // still-owned `registration` (this future's original share) drops with this return too —
             // the producer's own clone (in `StreamingReadUnwindOwner`) is unaffected and keeps the
@@ -1529,11 +1536,11 @@ impl ServerReadExecutor {
     /// bounded FIFO admission gate + the execution permit), but — because it returns a single owned
     /// outcome and holds NO long-lived handle — it CANNOT split its admission state the way the
     /// streaming path does. The streaming path moves the execution permit / service-guard share /
-    /// sender-slot share into `spawn_blocking` while the inflight permit + per-query reservation +
+    /// sender-slot share into `spawn_blocking` while the inflight permit +
     /// receiver-slot share become the returned handle's lease (released only when that longer-lived
     /// handle drops). This path has no handle, so the ENTIRE admission bundle — the [`ActivePermit`],
     /// the `Arc<`[`ActiveServiceGuard`]`>` share, AND the WHOLE [`AdmissionParts`](crate::admission)
-    /// (inflight permit + `Query` reservation + `OutputChannel` slot reservation together) — moves into
+    /// (inflight permit + `OutputChannel` slot reservation together) — moves into
     /// the `spawn_blocking` closure and releases ONLY when that closure actually finishes, NEVER on a
     /// dropped caller future: the blocking work is uncancellable, so releasing admission early while it
     /// still ran would under-account the governor.
@@ -1634,9 +1641,10 @@ impl ServerReadExecutor {
         // 2. ADMISSION (Slice 10b), BEFORE the execution permit — the SAME `admit` call the streaming
         //    path uses. It reserves the channel-slot bytes sized for a multi-batch stream, which
         //    over-reserves relative to what a single `StatementOutcome` needs; that over-reservation is
-        //    acceptable and, crucially, keeps the charge governed by
-        //    `min_per_query_budget`/`MemoryOwner::Query`/`OutputChannel` — NOT an ungoverned bypass.
+        //    acceptable and, crucially, keeps the charge governed by `OutputChannel` here and by the
+        //    execution permit's `Query` budget — NOT an ungoverned bypass.
         let parts = self.gate.admit(self.batch_channel_capacity)?;
+        let params = self.gate.charge_params(params)?;
 
         let mut disconnect_guard =
             CancelOnDrop::new(cancel.clone(), registration.query_registration());
@@ -1796,7 +1804,7 @@ impl ServerReadExecutor {
     /// handler and releases only when the handler drops the `AdminRead` post-encode (ADR-058); the
     /// concurrency permit + serving-claim share + the counted snapshot all release at the closure's
     /// end, BEFORE the terminal is published (BINDING #3). The inflight slot + channel-slot share are
-    /// dropped the instant execution begins ([`crate::admission::AdmissionParts::into_query_reservation`]).
+    /// dropped the instant execution begins (the query budget, taken from the execution permit, goes with the result).
     ///
     /// The registered queued permit wait is cancellation-aware. After a successful permit and spawn,
     /// the WHOLE admission bundle moves into the unchanged uncancellable blocking closure and NO
@@ -1878,9 +1886,14 @@ impl ServerReadExecutor {
         // 2. ADMISSION (Slice 10b), BEFORE the execution permit — the SAME `admit` the streaming/
         //    dispatch paths use (governed, never an ungoverned bypass).
         let parts = self.gate.admit(self.batch_channel_capacity)?;
-        let exec_permit = self
+        let mut exec_permit = self
             .acquire_execution_permit(&cancel, None, &registration)
             .await?;
+        // The projection's budget outlives the execution slot: it goes with the result.
+        let budget = exec_permit
+            .budget
+            .take()
+            .expect("a permit that was just acquired holds its budget");
 
         // 5. The whole admission bundle moves onto the blocking thread as one `AdminReadUnwindOwner`
         //    aggregate (Phase 5 Slice 20.3-Q14); the terminal carries the owned `AdminRead` (with its
@@ -1896,7 +1909,7 @@ impl ServerReadExecutor {
         // registration physically last. Constructed BEFORE the submission-handoff attempt so a sealed
         // loser also releases through this exact order (`AdminReadUnwindOwner` defines the order).
         let owner = AdminReadUnwindOwner {
-            reservation: Some(AdminReservationState::Admission(parts)),
+            reservation: Some(AdminReservationState::Admission(parts, budget)),
             snapshot: None,
             db: Some(db),
             exec_permit: Some(exec_permit),
@@ -1943,6 +1956,9 @@ impl ServerReadExecutor {
 /// future's poll progress — so the two counters can never overlap during tokio's internal permit handoff
 /// (which would drop `available_permits()` to 0 before the woken waiter dequeues itself).
 struct ActivePermit {
+    /// The query budget of this execution slot. `None` once an admin projection has taken it to send
+    /// with its result. Declared before the permit, so that it is back before the next read starts.
+    budget: Option<Reservation>,
     /// Held for the whole execution; released (with the `active` decrement) on drop. Named with a
     /// leading underscore because it is held purely for its `Drop` (the permit release).
     _permit: OwnedSemaphorePermit,
@@ -1950,9 +1966,14 @@ struct ActivePermit {
 }
 
 impl ActivePermit {
-    fn new(permit: OwnedSemaphorePermit, active: Arc<ActiveReadCounter>) -> Self {
+    fn new(
+        permit: OwnedSemaphorePermit,
+        budget: Reservation,
+        active: Arc<ActiveReadCounter>,
+    ) -> Self {
         active.increment();
         ActivePermit {
+            budget: Some(budget),
             _permit: permit,
             active,
         }
@@ -1961,6 +1982,9 @@ impl ActivePermit {
 
 impl Drop for ActivePermit {
     fn drop(&mut self) {
+        // The budget goes back first, so that whoever sees the count go down finds the memory free.
+        // The permit, a field, goes last.
+        drop(self.budget.take());
         self.active.decrement();
     }
 }
@@ -1988,7 +2012,7 @@ struct StreamingReadUnwindOwner {
     // Remaining producer input/control payload, all physically before registration.
     src: String,
     parsed: ParsedStatement,
-    params: HashMap<String, Value>,
+    params: ChargedParams,
     cancel: CancellationToken,
     /// The maximum continuous-full duration before the output sink cancels this read.
     slow_client_timeout: Duration,
@@ -2205,6 +2229,9 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
         }
     };
 
+    // Before the terminal, so that a consumer which observes it knows the charge is gone.
+    owner.params.release();
+
     // Release the execution permit only AFTER the terminal (incl. any panic reporting) is fully built,
     // and BEFORE publishing it (BINDING #3): a consumer that observes the terminal knows the snapshot
     // AND the execution permit are already reclaimed, and no post-permit step can block this thread.
@@ -2272,8 +2299,7 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
 /// self-referential owner, so it stays an execution-local inside `run_dispatch_read`'s caught scope,
 /// dropping before this aggregate's own phases begin.
 struct DispatchReadUnwindOwner {
-    /// The whole non-stream admission bundle (inflight permit + `Query` floor + `OutputChannel` slot
-    /// share). Released as one unit — this family never splits it into a lease/sender-share pair.
+    /// The whole non-stream admission bundle (inflight permit + `OutputChannel` slot share). Released as one unit — this family never splits it into a lease/sender-share pair.
     admission: Option<AdmissionParts>,
     /// The task's facade/backend clone; source of the storage/governor borrows the caught dispatch
     /// scope uses. Kept before the execution permit so a last-clone backend cleanup cannot run outside
@@ -2292,7 +2318,7 @@ struct DispatchReadUnwindOwner {
     /// execution scope, after which it is an execution local that necessarily drops before the intact
     /// aggregate (including on panic) — not an observable early resource release.
     parsed: Option<ParsedStatement>,
-    params: HashMap<String, Value>,
+    params: ChargedParams,
     request_id: Option<Arc<str>>,
 
     /// MUST remain the physically last field: no production field may ever be added after it. Rust's
@@ -2450,6 +2476,7 @@ fn run_dispatch_read(mut owner: DispatchReadUnwindOwner, #[cfg(test)] hook: Test
         }
     };
 
+    owner.params.release();
     owner.release_execution();
     #[cfg(test)]
     record_dispatch_read_drop_step(&drop_steps, DispatchReadDropStep::ExecutionPermitDropped);
@@ -2489,11 +2516,11 @@ fn run_dispatch_read(mut owner: DispatchReadUnwindOwner, #[cfg(test)] hook: Test
 }
 
 /// The admin-projection task's mutually exclusive reservation payload (Phase 5 Slice 20.3-Q14): the
-/// whole non-stream admission bundle before `into_query_reservation()` converts it, or the surviving
-/// growable `Query` reservation afterward — never both simultaneously. No `Clone`/`Drop`/lifecycle
+/// whole non-stream admission bundle with the query budget before the drive converts it, or the
+/// surviving growable `Query` reservation afterward — never both simultaneously. No `Clone`/`Drop`/lifecycle
 /// field: this is the payload of [`AdminReadUnwindOwner`]'s first field, not a second work owner.
 enum AdminReservationState {
-    Admission(AdmissionParts),
+    Admission(AdmissionParts, Reservation),
     Query(Reservation),
 }
 
@@ -2508,7 +2535,7 @@ enum AdminReservationState {
 /// registration settle, and a successfully sent `AdminRead<T>` is never pulled back into this owner.
 struct AdminReadUnwindOwner<T, F> {
     /// The whole non-stream admission bundle before conversion; only the growable `Query` reservation
-    /// after `into_query_reservation()`; `None` only once a successful result has exported it.
+    /// after `convert_to_query_reservation()`; `None` only once a successful result has exported it.
     reservation: Option<AdminReservationState>,
     /// The owned counted snapshot, absent until `snapshot_read()` succeeds. Its `SnapshotLease` owns the
     /// storage read transaction and a backend pin, so it precedes the task's own `Database` clone.
@@ -2531,17 +2558,16 @@ struct AdminReadUnwindOwner<T, F> {
 
 impl<T, F> AdminReadUnwindOwner<T, F> {
     /// Convert the whole admission bundle into the surviving growable `Query` reservation, dropping the
-    /// inflight permit and `OutputChannel` share immediately — the exact pre-Q14 `into_query_reservation`
-    /// timing, now structural instead of a hand-written statement.
+    /// inflight permit and `OutputChannel` share immediately.
     fn convert_to_query_reservation(&mut self) {
         match self
             .reservation
             .take()
             .expect("reservation state is present before conversion")
         {
-            AdminReservationState::Admission(parts) => {
-                self.reservation =
-                    Some(AdminReservationState::Query(parts.into_query_reservation()));
+            AdminReservationState::Admission(parts, budget) => {
+                drop(parts);
+                self.reservation = Some(AdminReservationState::Query(budget));
             }
             AdminReservationState::Query(_) => {
                 panic!("convert_to_query_reservation called after conversion already happened")
@@ -2568,7 +2594,7 @@ impl<T, F> AdminReadUnwindOwner<T, F> {
             .expect("reservation state is present before result export")
         {
             AdminReservationState::Query(reservation) => reservation,
-            AdminReservationState::Admission(_) => {
+            AdminReservationState::Admission(..) => {
                 panic!("take_query_reservation_for_result called before conversion")
             }
         }
@@ -2699,7 +2725,7 @@ where
                     .expect("reservation state is present during projection")
                 {
                     AdminReservationState::Query(reservation) => reservation,
-                    AdminReservationState::Admission(_) => {
+                    AdminReservationState::Admission(..) => {
                         unreachable!("conversion already happened above")
                     }
                 };
@@ -2978,9 +3004,9 @@ pub struct ServerReadHandle {
     /// Consumer side of the terminal oneshot. Taken and awaited when the row channel closes (or on the
     /// pre-columns error path, in the handshake). `None` once consumed.
     terminal: Option<oneshot::Receiver<Terminal>>,
-    /// The consumer-side admission lease (Slice 10b): the inflight slot + per-query `Query` floor +
-    /// receiver-side channel-slot share. Dropped the instant a terminal is CONSUMED (`next_batch`
-    /// observing `Done`/`Err`) OR on handle drop — so admission capacity + query memory recover on
+    /// The consumer-side admission lease (Slice 10b): the inflight slot + receiver-side channel-slot
+    /// share. Dropped the instant a terminal is CONSUMED (`next_batch`
+    /// observing `Done`/`Err`) OR on handle drop — so admission capacity recovers on
     /// terminal consumption, not only on handle drop (BINDING #1).
     lease: Option<AdmissionLease>,
     /// Shared with the blocking task; the handle's `Drop` claims Disconnect before cancelling it.
@@ -3152,8 +3178,8 @@ impl ServerReadHandle {
     }
 
     /// Mark the stream exhausted and RELEASE admission capacity + the row/terminal receivers on TERMINAL
-    /// CONSUMPTION (Slice 10b, PR-1): dropping `lease` frees the inflight slot + `Query` floor +
-    /// receiver-side channel-slot share the instant the consumer observes the terminal — not only on
+    /// CONSUMPTION (Slice 10b, PR-1): dropping `lease` frees the inflight slot + receiver-side
+    /// channel-slot share the instant the consumer observes the terminal — not only on
     /// handle drop. Called only after a terminal has resolved (cancellation-safe).
     fn finish(&mut self) {
         self.done = true;
@@ -5971,7 +5997,7 @@ pub(crate) mod phase5_tests {
             .expect("r0 starts");
         arx.recv().expect("r0 parked in-drive");
 
-        // r1, r2 admit (inflight + memory reserved) but QUEUE on the execution permit. Poll each to
+        // r1, r2 admit (inflight + channel slots reserved) but QUEUE on the execution permit. Poll each to
         // Pending in a KNOWN order (ticket order = poll order).
         let mut f1 = Box::pin(exec.execute_read(
             "RETURN 1 AS n".into(),
@@ -5993,8 +6019,8 @@ pub(crate) mod phase5_tests {
         );
         assert_eq!(
             gov.in_use_by(MemoryOwner::Query) - q_base,
-            3 * BUDGET,
-            "all three reads reserved their Query floor at admission"
+            BUDGET,
+            "only the executing read holds a query budget"
         );
         assert_eq!(
             gov.in_use_by(MemoryOwner::OutputChannel) - oc_base,
@@ -6030,6 +6056,90 @@ pub(crate) mod phase5_tests {
             8,
             "all inflight slots returned"
         );
+    }
+
+    // ---- the query budget belongs to the execution slot, not to the place in the queue ---------
+
+    /// With memory for one query budget only, any number of reads can wait for the one execution
+    /// slot, and a finished result that nobody has read yet does not hold the budget back from the
+    /// next read.
+    #[tokio::test]
+    async fn queued_and_unread_reads_hold_no_query_budget() {
+        let db = seeded_db("budget-per-slot");
+        let gov = db.governor().clone();
+        let q_base = gov.in_use_by(MemoryOwner::Query);
+        let budget = (gov.cap() - gov.in_use()) / 2 + 1;
+        let (atx, arx) = std::sync::mpsc::channel::<()>();
+        let latch = Arc::new(CapLatch::new(atx));
+        // A failed assertion must still let the held read go, or the runtime waits for it forever.
+        let _open = OpenLatchOnDrop(Arc::clone(&latch));
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel::<()>();
+        let mut exec = executor_cfg(&db, 1, 8, 8, budget);
+        exec.hook.latch = Some(Arc::clone(&latch));
+        exec.hook.completed = Some(completed_tx);
+        let read = || {
+            Box::pin(exec.execute_read(
+                "RETURN 1 AS n".into(),
+                HashMap::new(),
+                CancellationToken::new(),
+            ))
+        };
+
+        let mut h0 = read().await.expect("the first read starts");
+        arx.recv().expect("the first read holds the slot");
+        let mut f1 = read();
+        assert!(poll_once(&mut f1).is_pending(), "the second read waits");
+        let mut f2 = read();
+        assert!(poll_once(&mut f2).is_pending(), "the third read waits");
+        assert_eq!(exec.read_queue_depth(), 2);
+        assert_eq!(gov.in_use_by(MemoryOwner::Query) - q_base, budget);
+
+        latch.open();
+        let mut h1 = f1.await.expect("the second read gets the budget");
+        let mut h2 = f2.await.expect("the third read gets the budget");
+        for _ in 0..3 {
+            completed_rx.recv().expect("each drive ends");
+        }
+        assert_eq!(
+            gov.in_use_by(MemoryOwner::Query),
+            q_base,
+            "three unread results hold no query budget"
+        );
+        for handle in [&mut h0, &mut h1, &mut h2] {
+            assert_eq!(drain(handle).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_refused_memory_at_its_slot_gives_back_the_slot_and_its_place() {
+        const CHAN: usize = 8;
+        let db = seeded_db("budget-refused");
+        let gov = db.governor().clone();
+        let exec = executor_cfg(&db, 1, 8, CHAN, gov.cap());
+        let output_base = gov.in_use_by(MemoryOwner::OutputChannel);
+
+        for case in PermitWaitCase::ALL {
+            let lifecycle = Lifecycle::new();
+            let (registration, handoff) = lifecycle
+                .register_work_with_handoff(case.kind(), CancellationToken::new())
+                .expect("registered");
+            let error = execute_registered_permit_wait_case(case, &exec, registration, handoff)
+                .await
+                .expect_err("the budget does not fit");
+            assert!(
+                matches!(error, ServerReadError::Resource(_)),
+                "{case:?}: {error}"
+            );
+            assert_eq!(exec.sem.available_permits(), 1, "{case:?}");
+            assert_eq!(exec.active_reads(), 0, "{case:?}");
+            assert_eq!(exec.read_queue_depth(), 0, "{case:?}");
+            assert_eq!(exec.gate.inflight_available(), 8, "{case:?}");
+            assert_eq!(
+                gov.in_use_by(MemoryOwner::OutputChannel),
+                output_base,
+                "{case:?}"
+            );
+        }
     }
 
     // ---- cancel the FRONT queued waiter → it releases and the next waiter proceeds -------------
@@ -6070,9 +6180,10 @@ pub(crate) mod phase5_tests {
         ));
         assert!(poll_once(&mut f2).is_pending());
         assert_eq!(exec.read_queue_depth(), 2);
-        assert_eq!(gov.in_use_by(MemoryOwner::Query) - q_base, 3 * BUDGET);
+        assert_eq!(gov.in_use_by(MemoryOwner::Query) - q_base, BUDGET);
+        let oc_queued = gov.in_use_by(MemoryOwner::OutputChannel);
 
-        // Cancel the FRONT queued waiter (r1) by dropping its future: its inflight slot + reservations
+        // Cancel the FRONT queued waiter (r1) by dropping its future: its inflight slot + reservation
         // release and queue_depth drops; r2 remains queued.
         drop(f1);
         assert_eq!(
@@ -6081,9 +6192,9 @@ pub(crate) mod phase5_tests {
             "the cancelled front waiter left the queue"
         );
         assert_eq!(
-            gov.in_use_by(MemoryOwner::Query) - q_base,
-            2 * BUDGET,
-            "the cancelled waiter released its Query reservation"
+            oc_queued - gov.in_use_by(MemoryOwner::OutputChannel),
+            slot_bytes(8),
+            "the cancelled waiter released its channel-slot reservation"
         );
 
         // Release r0 → r2 (now the front) proceeds and completes.
@@ -6191,8 +6302,8 @@ pub(crate) mod phase5_tests {
             assert_eq!(db.storage().open_read_txn_count(), pre_target_snapshots);
             assert_eq!(
                 governor.in_use_by(MemoryOwner::Query),
-                pre_target_query + BUDGET,
-                "case {case:?}: queued target owns one Query charge"
+                pre_target_query,
+                "case {case:?}: a queued target holds no Query charge"
             );
             assert_eq!(
                 governor.in_use_by(MemoryOwner::OutputChannel),
@@ -6351,7 +6462,7 @@ pub(crate) mod phase5_tests {
         assert_eq!(
             governor.in_use_by(MemoryOwner::Query),
             query_baseline + BUDGET,
-            "this audited plan shape retains only its admission-time Query floor"
+            "this audited plan shape retains only its execution slot's Query floor"
         );
         assert_eq!(
             governor.in_use_by(MemoryOwner::OutputChannel),
@@ -6649,10 +6760,8 @@ pub(crate) mod phase5_tests {
         assert_eq!(exec.sem.available_permits(), permit_baseline);
         assert_eq!(exec.read_queue_depth(), queue_baseline);
         assert_eq!(exec.gate.inflight_available(), inflight_baseline - 1);
-        assert_eq!(
-            governor.in_use_by(MemoryOwner::Query),
-            query_baseline + BUDGET
-        );
+        // The producer is done, so its query budget is back although the handle is live.
+        assert_eq!(governor.in_use_by(MemoryOwner::Query), query_baseline);
         assert_eq!(
             lifecycle.registered_work_count(WorkClass::Reader),
             reader_baseline + 1
@@ -6984,10 +7093,8 @@ pub(crate) mod phase5_tests {
         assert_eq!(exec.sem.available_permits(), permit_baseline);
         assert_eq!(exec.read_queue_depth(), queue_baseline);
         assert_eq!(exec.gate.inflight_available(), inflight_baseline - 1);
-        assert_eq!(
-            governor.in_use_by(MemoryOwner::Query),
-            query_baseline + BUDGET
-        );
+        // The producer is done, so its query budget is back although the handle is live.
+        assert_eq!(governor.in_use_by(MemoryOwner::Query), query_baseline);
         assert_eq!(
             lifecycle.registered_work_count(WorkClass::Reader),
             reader_baseline + 1,
@@ -7420,7 +7527,8 @@ pub(crate) mod phase5_tests {
             .unwrap();
         assert_eq!(drain(&mut h0).await, 3); // consumes the terminal → lease released
 
-        // Inflight slot + Query memory recovered on terminal consumption, with h0 STILL alive.
+        // Inflight slot recovered on terminal consumption, with h0 STILL alive; the budget went back
+        // with the execution permit.
         assert_eq!(
             exec.gate.inflight_available(),
             INFLIGHT,
@@ -7429,7 +7537,7 @@ pub(crate) mod phase5_tests {
         assert_eq!(
             gov.in_use_by(MemoryOwner::Query),
             q_base,
-            "Query floor freed on terminal consumption"
+            "no Query floor is held once the result is consumed"
         );
 
         // A follow-up read admits into the freed slot while h0 is still alive.
@@ -7543,10 +7651,10 @@ pub(crate) mod phase5_tests {
         exec.hook.permit_acquisitions = Some(Arc::clone(&permit_acquisitions));
         let src = "MATCH (p:Person) RETURN p.age";
 
-        // (a) FIRST reservation (Query) refused: leave strictly fewer than BUDGET bytes free.
+        // (a) The admission reservation (OutputChannel) refused: one byte short of the channel slots.
         let free = gov.cap() - gov.in_use();
         let hog = gov
-            .try_reserve(MemoryOwner::Logging, free - (BUDGET - 1))
+            .try_reserve(MemoryOwner::Logging, free - (slot_bytes(CHAN) - 1))
             .unwrap();
         let q_base = gov.in_use_by(MemoryOwner::Query);
         assert_eq!(
@@ -7571,7 +7679,7 @@ pub(crate) mod phase5_tests {
         assert_eq!(
             gov.in_use_by(MemoryOwner::Query),
             q_base,
-            "no Query reservation stranded on the first-refusal path"
+            "no Query reservation taken on the first-refusal path"
         );
         assert_eq!(
             exec.gate.inflight_available(),
@@ -7590,8 +7698,8 @@ pub(crate) mod phase5_tests {
         );
         drop(hog);
 
-        // (b) SECOND reservation (OutputChannel) refused: leave BUDGET..(BUDGET+slot) free, so the
-        //     Query reservation succeeds and only the slot reservation fails — proving Query rolls back.
+        // (b) The query budget refused at the execution slot: leave BUDGET..(BUDGET+slot) free, so the
+        //     slot reservation succeeds and only the budget fails — proving the slots roll back.
         let free = gov.cap() - gov.in_use();
         let slot = slot_bytes(CHAN);
         let hog = gov
@@ -7618,22 +7726,22 @@ pub(crate) mod phase5_tests {
         assert_eq!(
             gov.in_use_by(MemoryOwner::Query),
             q_base,
-            "the successful Query reservation rolled back after the slot reservation failed"
+            "a refused query budget leaves nothing charged"
         );
         assert_eq!(
             exec.sem.available_permits(),
             8,
-            "the execution-worker permit was never touched by the memory-governed refusal"
+            "the execution-worker permit came back after the memory-governed refusal"
         );
         assert_eq!(
             permit_acquisitions.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "no execution-worker permit was ever acquired during the memory-governed refusal"
+            "no read got past its execution slot during the memory-governed refusals"
         );
         assert_eq!(
             gov.in_use_by(MemoryOwner::OutputChannel),
             oc_base,
-            "no slot reservation stranded"
+            "the slot reservation rolled back"
         );
         assert_eq!(
             exec.gate.inflight_available(),
@@ -7896,16 +8004,15 @@ pub(crate) mod phase5_tests {
             // CANCEL mid-handshake: dropping `fut` fires CancelOnDrop AND drops the admission locals.
         }
 
-        // The admission locals (inflight slot + Query floor + receiver slot share) release immediately.
+        // The admission locals (inflight slot + receiver slot share) release immediately.
         assert_eq!(
             exec.gate.inflight_available(),
             4,
             "the inflight slot releases on the cancelled handshake"
         );
-        assert_eq!(
-            gov.in_use_by(MemoryOwner::Query),
-            q_base,
-            "the Query reservation releases on the cancelled handshake"
+        assert!(
+            gov.in_use_by(MemoryOwner::Query) > q_base,
+            "the drive still holds its execution slot, and the Query reservation with it"
         );
 
         // Release the pre-columns hold → the drive resumes, sees the cancellation (dropped receiver /
@@ -7917,6 +8024,11 @@ pub(crate) mod phase5_tests {
             exec.active_reads(),
             0,
             "the permit releases after the cancelled drive stops"
+        );
+        assert_eq!(
+            gov.in_use_by(MemoryOwner::Query),
+            q_base,
+            "the Query reservation releases with the permit"
         );
         assert_eq!(
             db.storage().open_read_txn_count(),

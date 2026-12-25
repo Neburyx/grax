@@ -56,6 +56,7 @@ use http_body::Frame;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_stream::Stream;
+use tokio_stream::StreamExt as _;
 use tonic::codegen::{http, BoxFuture, Service as TowerService};
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Request, Response, Status};
@@ -71,11 +72,13 @@ use grax_wire::{
 
 use crate::capabilities::MAX_HEALTH_RESPONSE_ENCODED_BYTES;
 use crate::config::{canonical_timeout_millis, NormalizedQueryDeadline};
+use crate::http::{PARTIAL_PLAN_HEADER, PARTIAL_PLAN_OMITTED};
 use crate::lifecycle::ShutdownResult;
 use crate::query_registry::{QueryHandle, QueryRegistration, QueryTerminalOutcome};
 use crate::read_executor::ServerReadBatch;
 use crate::resolver::ResolvedStatementOutcome;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome};
+use crate::write_limit::{ConnectionHandle, InCall, WriteLimited};
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadHandle};
 
 /// The metadata key carrying the server-owned correlation id on every adapter-built [`Status`], and —
@@ -167,6 +170,9 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
         // Transient unavailability (distinct from client-retryable `Busy`).
         ErrorCode::DatabaseBusy => Code::Unavailable,
         ErrorCode::IoError => Code::Unavailable,
+        ErrorCode::StorageUnavailable => Code::Unavailable,
+        // Refused for who asked or how the request was addressed.
+        ErrorCode::NotPermitted => Code::PermissionDenied,
         // Not found.
         ErrorCode::NodeNotFound => Code::NotFound,
         ErrorCode::EdgeNotFound => Code::NotFound,
@@ -181,8 +187,14 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
         // Internal / systemic.
         ErrorCode::SchedulerPanicked => Code::Internal,
         ErrorCode::InternalError => Code::Internal,
+        ErrorCode::OutcomeUnknown => Code::Unknown,
     }
 }
+
+/// The largest encoded `ErrorDetail`. It travels base64-encoded, a third larger, in the trailers,
+/// and gRPC core and grpc-java take 8 KiB of metadata on default settings, counting 32 bytes for
+/// each field.
+const MAX_ERROR_DETAIL_BYTES: usize = 4 * 1024;
 
 /// Build a sanitized [`Status`] for a typed Grax failure (decision D8).
 ///
@@ -191,9 +203,10 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
 ///   parameter, path, storage message, or panic payload;
 /// - the details carry a prost-encoded [`proto::ErrorDetail`] with the lossless [`WireErrorCode`],
 ///   the wire format version, the same sanitized message, and the partial PROFILE plan **when it is
-///   representable** — an over-deep document is omitted rather than emitted, so the failure's code
-///   and message still reach the client and the detail stays decodable (ADR-064: the partial plan is
-///   optional detail, never a result by itself);
+///   representable and fits** — an over-deep document, or one that would take the detail past
+///   [`MAX_ERROR_DETAIL_BYTES`], is omitted and [`PARTIAL_PLAN_HEADER`] says so, so the failure's
+///   code and message still reach the client (ADR-064: the partial plan is optional detail, never a
+///   result by itself);
 /// - the metadata carries the server-owned `x-request-id`.
 pub fn status_for(
     code: ErrorCode,
@@ -201,19 +214,34 @@ pub fn status_for(
     partial_plan: Option<&WirePlanDocument>,
 ) -> Status {
     let message = code.public_message().to_owned();
-    let detail = proto::ErrorDetail {
+    let mut detail = proto::ErrorDetail {
         format_version: WIRE_VERSION.0,
         code: i32::from(proto::wire_error_code_to_proto(WireErrorCode::from(code))),
         message: message.clone(),
-        // An over-deep partial PROFILE plan is dropped rather than emitted: the failure's code and
-        // sanitized message stay definitive, whereas an unrepresentable plan would make the whole
-        // detail undecodable by every consumer. ADR-064's partial plan is never a result by itself.
-        partial_plan: partial_plan
-            .and_then(|plan| proto::wire_plan_document_to_proto_checked(plan).ok()),
+        partial_plan: None,
     };
-    let details = Bytes::from(proto::encode_error_detail(&detail));
-
+    let mut details = proto::encode_error_detail(&detail);
     let mut metadata = MetadataMap::new();
+    if let Some(plan) = partial_plan {
+        let with_plan = proto::wire_plan_document_to_proto_checked(plan)
+            .ok()
+            .map(|plan| {
+                detail.partial_plan = Some(plan);
+                proto::encode_error_detail(&detail)
+            })
+            .filter(|encoded| encoded.len() <= MAX_ERROR_DETAIL_BYTES);
+        match with_plan {
+            Some(encoded) => details = encoded,
+            None => {
+                metadata.insert(
+                    PARTIAL_PLAN_HEADER,
+                    MetadataValue::from_static(PARTIAL_PLAN_OMITTED),
+                );
+            }
+        }
+    }
+    let details = Bytes::from(details);
+
     match MetadataValue::try_from(request_id) {
         Ok(value) => {
             metadata.insert(REQUEST_ID_METADATA_KEY, value);
@@ -235,10 +263,26 @@ pub fn status_for(
 /// through [`ServerQueryError::into_statement_failure`], so a dispatch/statement failure's ADR-064
 /// partial PROFILE plan (if any) reaches the client via the `ErrorDetail` details payload; every other
 /// cause is a code-only [`Status`].
-fn status_for_query_error(error: ServerQueryError, request_id: &str) -> Status {
-    let failure = error.into_statement_failure();
-    let plan = failure.partial_plan.clone().map(WirePlanDocument::from);
-    status_for(failure.code, request_id, plan.as_ref())
+///
+/// `code` is the failure's answer, which for an admitted statement is the recorded terminal's and
+/// not always the error's own.
+fn status_for_query_error(error: ServerQueryError, code: ErrorCode, request_id: &str) -> Status {
+    let plan = error
+        .into_statement_failure()
+        .partial_plan
+        .map(WirePlanDocument::from);
+    status_for(code, request_id, plan.as_ref())
+}
+
+/// The code of a failed dispatch. An admitted statement is answered from its recorded terminal, as
+/// over HTTP: a deadline that passed in the writer's queue refuses the commit as `Cancelled`.
+fn dispatch_error_code(registration: &QueryRegistration, error: &ServerQueryError) -> ErrorCode {
+    match registration.terminal_outcome() {
+        Some(winner) if registration.was_admitted() => {
+            crate::http::admitted_error_code(crate::http::failed_winner(winner, error.code()))
+        }
+        _ => error.code(),
+    }
 }
 
 /// The tunable byte limits + listener policy of the [`GrpcAdapter`]/[`serve_grpc`] (Phase 5 Slices
@@ -472,20 +516,17 @@ fn convert_row(
     Ok(proto::Row { values })
 }
 
-/// The prost-encoded length of the terminal `RowBatch` that would carry `rows_msg` (Phase 5 Slice
-/// 19.2). Measured EXACTLY via prost by momentarily wrapping the owned `Rows` into a `RowBatch` and
-/// moving it back out (no clone), so byte accounting matches the bytes actually emitted.
-fn measure_rows_batch(rows_msg: &mut proto::Rows) -> usize {
-    let batch = proto::RowBatch {
-        format_version: WIRE_VERSION.0,
-        handle: None,
-        body: Some(proto::row_batch::Body::Rows(std::mem::take(rows_msg))),
-    };
-    let len = proto::row_batch_encoded_len(&batch);
-    if let Some(proto::row_batch::Body::Rows(rows)) = batch.body {
-        *rows_msg = rows;
-    }
-    len
+/// The bytes a length-delimited field with a one-byte key and `len` bytes of content adds to its
+/// message. Counting a `Rows` message this way, one row at a time, reads each value once.
+fn field_len(len: usize) -> usize {
+    let prefix_bits = usize::BITS - (len | 1).leading_zeros();
+    1 + prefix_bits.div_ceil(7) as usize + len
+}
+
+/// The encoded length of a handle-less `RowBatch` of rows whose fields add up to `entries`:
+/// `format_version` (two bytes while it is below 128) and the list.
+fn rows_batch_len(entries: usize) -> usize {
+    2 + field_len(entries)
 }
 
 /// Build ONE bounded `Rows` message from `batch.rows()[*cursor..]` (Phase 5 Slice 19.2, decision D6):
@@ -504,29 +545,34 @@ fn build_bounded_rows(
     let resolver: &dyn EntityNameResolver = batch.names();
     let mut message = proto::Rows { rows: Vec::new() };
     let mut count = 0u64;
+    // What the rows taken so far add to the message, each measured once.
+    let mut entries = 0;
     while *cursor < rows.len() {
         let row = convert_row(&rows[*cursor], resolver, column_capacity)?;
-        message.rows.push(row);
-        if measure_rows_batch(&mut message) <= max_message_bytes {
+        let with_row = entries + field_len(proto::message_encoded_len(&row));
+        if rows_batch_len(with_row) <= max_message_bytes {
+            entries = with_row;
+            message.rows.push(row);
             *cursor += 1;
             count += 1;
-        } else if message.rows.len() == 1 {
+        } else if message.rows.is_empty() {
             // A single row cannot fit its own bounded message (ADR-039/D6): a hard overflow.
             return Err(WireError::ResponseBufferOverflow);
         } else {
-            // Back the overflowing row out; it starts the NEXT message. `*cursor` still points at it.
-            message.rows.pop();
+            // This row starts the NEXT message. `*cursor` still points at it.
             break;
         }
     }
-    Ok((
-        proto::RowBatch {
-            format_version: WIRE_VERSION.0,
-            handle: None,
-            body: Some(proto::row_batch::Body::Rows(message)),
-        },
-        count,
-    ))
+    let batch = proto::RowBatch {
+        format_version: WIRE_VERSION.0,
+        handle: None,
+        body: Some(proto::row_batch::Body::Rows(message)),
+    };
+    debug_assert_eq!(
+        proto::row_batch_encoded_len(&batch),
+        rows_batch_len(entries)
+    );
+    Ok((batch, count))
 }
 
 /// Parse the optional `grpc-timeout` metadata into a monotonic [`Deadline`] (Phase 5 Slice 19.2,
@@ -726,20 +772,21 @@ struct PendingDispatch {
 }
 
 struct PendingDisconnect {
-    registration: Option<QueryRegistration>,
+    registration: QueryRegistration,
+    armed: bool,
     cancellation: CancellationToken,
 }
 
 impl PendingDisconnect {
     fn disarm(&mut self) {
-        self.registration = None;
+        self.armed = false;
     }
 }
 
 impl Drop for PendingDisconnect {
     fn drop(&mut self) {
-        if let Some(registration) = &self.registration {
-            registration
+        if self.armed {
+            self.registration
                 .claim_cause_and_cancel(QueryTerminalOutcome::disconnect(), &self.cancellation);
         }
     }
@@ -920,8 +967,15 @@ impl Stream for RunStream {
                             this.access.lane = lane;
                             match result {
                                 Err(error) => {
-                                    let grax_code = error.code();
-                                    let status = status_for_query_error(error, &pending.request_id);
+                                    let grax_code = dispatch_error_code(
+                                        &pending.dispatch.disconnect.registration,
+                                        &error,
+                                    );
+                                    let status = status_for_query_error(
+                                        error,
+                                        grax_code,
+                                        &pending.request_id,
+                                    );
                                     this.access.status = status.code();
                                     this.access.grax_code = Some(grax_code);
                                     this.access.reached_terminal = true;
@@ -1371,7 +1425,8 @@ impl Grax for GrpcAdapter {
             }
         };
         let pending_disconnect = PendingDisconnect {
-            registration: Some(query_registration.clone()),
+            registration: query_registration.clone(),
+            armed: true,
             cancellation: cancellation.clone(),
         };
         let control =
@@ -1555,13 +1610,14 @@ impl GrpcAdapter {
         }
         let svc = &self.service;
         let capabilities = svc.capability_snapshot_state().advertisement()?.clone();
+        let identity = grax::build_identity();
+        // One reading: the service state and everything read with it cannot disagree.
+        let snapshot = svc.readiness();
+        let (storage_health, memory_pressure) = crate::admin::health_storage_to_wire(&snapshot);
+        let (lifecycle, readiness, reasons) = crate::admin::health_readiness_to_wire(&snapshot);
         let wire = WireHealthResponse {
             format_version: WIRE_VERSION,
-            // Delegates to the one shared, wildcard-free projection (`admin::health_service_state_to_wire`,
-            // Phase 5 Slice 20.2 S3l/S3v) — the same call HTTP `/health` makes, never a second
-            // transport-local match. A future native state addition is handled intentionally at that
-            // one exhaustive function, not here.
-            state: crate::admin::health_service_state_to_wire(svc.state()),
+            state: lifecycle,
             active_reads: svc.active_reads() as u64,
             active_writes: svc.active_writes() as u64,
             read_queue_depth: svc.read_queue_depth() as u64,
@@ -1569,6 +1625,15 @@ impl GrpcAdapter {
             scheduler_id: svc.scheduler_id(),
             config_fingerprint: svc.config_fingerprint(),
             capabilities,
+            storage_engine: identity.storage_engine.persisted_name().to_owned(),
+            schema_version: identity.schema_version,
+            build_version: identity.build_version.to_owned(),
+            storage_health,
+            memory_pressure,
+            readiness,
+            reasons,
+            generation: snapshot.generation,
+            holds: crate::admin::health_holds_to_wire(&snapshot),
         };
         let response = proto::wire_health_to_proto(&wire);
         if proto::message_encoded_len(&response) > MAX_HEALTH_RESPONSE_ENCODED_BYTES {
@@ -1749,6 +1814,25 @@ fn correlate_response(
     response
 }
 
+/// The answer to a call the request checks refuse: trailers only, with the access event of any call.
+/// Neither the body nor the service is reached.
+pub(crate) fn not_permitted_response(
+    request_id: &str,
+    path: &str,
+    start: Instant,
+) -> http::Response<tonic::body::Body> {
+    let status = status_for(ErrorCode::NotPermitted, request_id, None);
+    emit_access_event(
+        request_id,
+        rpc_name_from_path(path),
+        "none",
+        status.code(),
+        Some(ErrorCode::NotPermitted),
+        start,
+    );
+    status.into_http()
+}
+
 /// The outer correlation + request-size-preflight Tower service wrapping the generated
 /// `GraxServer<GrpcAdapter>` (Phase 5 Slice 19.3, decisions D9/D12). It is the single service both the
 /// in-process harness and [`serve_grpc`] drive. Per request it: (1) mints ONE server-owned
@@ -1765,6 +1849,9 @@ fn correlate_response(
 /// other codec-level failures and logs exactly one sanitized access event for a request that never
 /// reached a handler ([`correlate_response`]). It owns no executor/lane/scheduler/governor/runtime
 /// (D13) — only this thin protocol framing.
+///
+/// The listener puts the request header checks in front of this service. A call they refuse does not
+/// reach it, and gets its request id and access event there.
 #[derive(Clone)]
 pub struct GrpcService {
     inner: GraxServer<GrpcAdapter>,
@@ -1797,6 +1884,10 @@ where
             let start = Instant::now();
             let (mut parts, body) = req.into_parts();
             let rpc = rpc_name_from_path(parts.uri.path());
+            let call = parts
+                .extensions
+                .get::<ConnectionHandle>()
+                .map(ConnectionHandle::call);
 
             // Replace any client-supplied `x-request-id` with the server-owned value, so the handler and
             // its query/writer-outcome logs all join on the id the server controls.
@@ -1876,7 +1967,8 @@ where
             }
 
             // (4) Correlate the response; a handler-reached request already logged its own event.
-            Ok(correlate_response(response, &request_id, rpc, start))
+            let response = correlate_response(response, &request_id, rpc, start);
+            Ok(response.map(|body| tonic::body::Body::new(InCall { body, _call: call })))
         })
     }
 }
@@ -2046,13 +2138,27 @@ fn build_grpc_graceful(
     cfg: GrpcConfig,
 ) -> impl Future<Output = Result<(), GrpcListenerError>> + Send + 'static {
     let mut receiver = service.listener_control().subscribe(); // EAGER: runs when this fn is called, before the adapter is built, before the caller can spawn/return
+                                                               // What the listener requires of a call is checked here, not in `into_service`.
+    let checks = Arc::clone(&service);
     let svc = GrpcAdapter::new(service, cfg).into_service();
+    let svc = crate::request_checks::grpc_service(&checks, svc);
+    let limit = checks.slow_client_timeout();
+    // Well inside the time the shutdown waits for this listener.
+    let quiet_limit = limit.min(checks.transport_join_limit() / 4);
 
     async move {
         tonic::transport::Server::builder()
             .serve_with_incoming_shutdown(
                 svc,
-                TcpListenerStream::new(listener),
+                TcpListenerStream::new(listener).map(move |stream| {
+                    let mut stopping = checks.listener_control().subscribe();
+                    stream.map(|stream| {
+                        WriteLimited::new(stream, limit).closing_on(
+                            Box::pin(async move { stopping.wait_for_stop().await }),
+                            quiet_limit,
+                        )
+                    })
+                }),
                 async move { receiver.wait_for_stop().await }, // async move OWNS receiver (Send+'static)
             )
             .await
@@ -2139,6 +2245,40 @@ pub(crate) async fn spawn_grpc_listener(
 #[cfg(test)]
 mod phase5_tests {
     use super::*;
+
+    #[test]
+    fn a_rows_message_counted_row_by_row_is_as_long_as_the_whole() {
+        let mut rows = Vec::new();
+        let mut entries = 0;
+        let check = |rows: &Vec<proto::Row>, entries: usize| {
+            let batch = proto::RowBatch {
+                format_version: WIRE_VERSION.0,
+                handle: None,
+                body: Some(proto::row_batch::Body::Rows(proto::Rows {
+                    rows: rows.clone(),
+                })),
+            };
+            assert_eq!(
+                rows_batch_len(entries),
+                proto::row_batch_encoded_len(&batch)
+            );
+        };
+        check(&rows, entries);
+        // Row and list lengths on both sides of each step in the size of a length prefix.
+        for text in [0, 1, 120, 127, 128, 16_370, 16_383, 16_384, 2_100_000] {
+            for values in [0, 1, 3] {
+                let value = proto::Value {
+                    kind: Some(proto::value::Kind::StringValue("x".repeat(text))),
+                };
+                let row = proto::Row {
+                    values: vec![value; values],
+                };
+                entries += field_len(proto::message_encoded_len(&row));
+                rows.push(row);
+                check(&rows, entries);
+            }
+        }
+    }
 
     /// Value-only cells never consult entity names, so every lookup is an error.
     struct NoEntityNames;
@@ -2474,7 +2614,33 @@ mod phase5_tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test]
+    async fn a_clean_terminal_leaves_a_failed_dispatch_its_own_code() {
+        let db = TemporaryDatabase::create("clean-winner-failed-dispatch");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let registration = service
+            .register_query(
+                QueryHandle::from_wire(WireQueryHandle::from_bytes([53; 16])),
+                CancellationToken::new(),
+            )
+            .expect("register");
+        registration.mark_admitted(None);
+        registration.claim_terminal(QueryTerminalOutcome::Clean);
+
+        let error = crate::ServerQueryError::Control(ErrorCode::DeadlineExceeded);
+        assert_eq!(
+            dispatch_error_code(&registration, &error),
+            ErrorCode::DeadlineExceeded
+        );
+    }
+
+    #[tokio::test]
     async fn never_polled_run_stream_records_disconnect_without_starting_execution() {
         let db = TemporaryDatabase::create("never-polled-disconnect");
         let service = ExecutionService::start_with_test_hooks(
@@ -2832,17 +2998,20 @@ mod phase5_tests {
         let adapter = GrpcAdapter::new(service, GrpcConfig::default());
         let expired = Ok(Some(Deadline::after(Duration::ZERO)));
 
-        let unsupported = proto::CancelRequest {
-            format_version: WIRE_VERSION.0 + 1,
-            handle: None,
-            control: None,
-        };
-        assert_eq!(
-            adapter
-                .cancel_inner(&unsupported, expired)
-                .expect_err("unsupported version wins"),
-            ErrorCode::UnsupportedVersion
-        );
+        for format_version in [WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1] {
+            let unsupported = proto::CancelRequest {
+                format_version,
+                handle: None,
+                control: None,
+            };
+            assert_eq!(
+                adapter
+                    .cancel_inner(&unsupported, expired)
+                    .expect_err("unsupported version wins"),
+                ErrorCode::UnsupportedVersion,
+                "{format_version}"
+            );
+        }
 
         let malformed = proto::CancelRequest {
             format_version: WIRE_VERSION.0,
@@ -3687,6 +3856,180 @@ mod phase5_tests {
         batches
     }
 
+    /// One call of `path` on a connection of its own, with `named` as the headers that say whom it
+    /// is addressed to and from where, and `message` as its one protobuf message: the headers of
+    /// the answer, trailers included, and its data.
+    fn call_with(
+        address: SocketAddr,
+        path: &str,
+        named: &[(&str, &str)],
+        message: &[u8],
+    ) -> (std::collections::BTreeMap<String, String>, Vec<u8>) {
+        let mut block = Vec::new();
+        hpack_indexed(&mut block, 3); // :method: POST
+        hpack_indexed(&mut block, 6); // :scheme: http
+        hpack_literal_indexed_name(&mut block, 4, path);
+        for (name, value) in named {
+            hpack_literal_new_name(&mut block, name, value);
+        }
+        hpack_literal_new_name(&mut block, "content-type", "application/grpc");
+        hpack_literal_new_name(&mut block, "te", "trailers");
+        let length = u32::try_from(message.len()).expect("a short message");
+        let enveloped = [&[0][..], &length.to_be_bytes(), message].concat();
+
+        let mut stream = TcpStream::connect(address).expect("connect to the gRPC listener");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("set read timeout");
+        perform_http2_handshake(&mut stream).expect("HTTP/2 handshake");
+        write_frame(&mut stream, FRAME_HEADERS, FLAG_END_HEADERS, 1, &block).expect("headers");
+        write_frame(&mut stream, FRAME_DATA, FLAG_END_STREAM, 1, &enveloped).expect("message");
+
+        let mut table = Vec::new();
+        let mut headers = std::collections::BTreeMap::new();
+        let mut data = Vec::new();
+        loop {
+            let frame = read_frame_header(&mut stream).expect("a frame");
+            let mut payload = vec![0; frame.length];
+            stream.read_exact(&mut payload).expect("its payload");
+            if frame.stream_id != 1 {
+                continue;
+            }
+            match frame.frame_type {
+                FRAME_HEADERS => headers.extend(hpack_decode_header_block(&payload, &mut table)),
+                FRAME_DATA => data.extend_from_slice(&payload),
+                FRAME_RST_STREAM => panic!("{path} {named:?}: the stream was reset"),
+                _ => continue,
+            }
+            if frame.flags & FLAG_END_STREAM != 0 {
+                return (headers, data);
+            }
+        }
+    }
+
+    /// Over the listener's own socket: a call is answered only if it is addressed to an IP address
+    /// or `localhost` and has no `Origin`, and a refused call runs nothing.
+    #[tokio::test]
+    async fn the_listener_requires_an_ip_or_localhost_and_no_origin() {
+        let db = TemporaryDatabase::create("request-checks");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("service starts");
+        let join = spawn_grpc_listener(service.clone(), GrpcConfig::default())
+            .await
+            .expect("gRPC binds");
+        let address = join.addr;
+        let running = CancellationToken::new();
+        let handle = test_query_handle();
+        let registration = service
+            .register_query(QueryHandle::from_wire(handle.clone()), running.clone())
+            .expect("register");
+        let observed = (running.clone(), Arc::clone(&service));
+        let storage = db.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let (running, service) = observed;
+            let nodes = || storage.storage().node_count().expect("count");
+            let run = proto::RunRequest {
+                format_version: WIRE_VERSION.0,
+                statement: "CREATE (:Written)".to_owned(),
+                mode: proto::ExecutionMode::Write as i32,
+                query_handle: Some(proto::wire_query_handle_to_proto(
+                    &WireQueryHandle::from_bytes([9; 16]),
+                )),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let cancel = proto::CancelRequest {
+                format_version: WIRE_VERSION.0,
+                handle: Some(proto::wire_query_handle_to_proto(&handle)),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let admin = proto::AdminRequest {
+                format_version: WIRE_VERSION.0,
+            }
+            .encode_to_vec();
+            let calls = [
+                ("/grax.v1.Grax/Run", &run),
+                ("/grax.v1.Grax/Cancel", &cancel),
+                ("/grax.v1.Grax/Schema", &admin),
+                ("/grax.v1.Grax/Health", &admin),
+                ("/grax.v1.Grax/Nothing", &admin),
+            ];
+
+            let refused: [&[(&str, &str)]; 8] = [
+                &[],
+                &[(":authority", "evil.example")],
+                &[(":authority", "localhost.evil.example:7474")],
+                &[(":authority", "localhost"), ("host", "evil.example")],
+                &[("host", "localhost"), ("host", "localhost")],
+                &[(":authority", "localhost"), ("origin", "null")],
+                &[(":authority", "localhost"), ("origin", "http://localhost")],
+                &[(":authority", "127.0.0.1"), ("origin", "")],
+            ];
+            let before = nodes();
+            for named in refused {
+                for (path, message) in calls {
+                    let (headers, data) = call_with(address, path, named, message);
+                    let said = |name: &str| headers.get(name).map(String::as_str);
+                    let what = format!("{path} {named:?}: {headers:?}");
+                    assert_eq!(said(":status"), Some("200"), "{what}");
+                    assert_eq!(said("content-type"), Some("application/grpc"), "{what}");
+                    assert_eq!(said("grpc-status"), Some("7"), "{what}");
+                    assert!(said("grpc-status-details-bin").is_some(), "{what}");
+                    assert!(said("x-request-id").is_some(), "{what}");
+                    assert!(data.is_empty(), "{what}");
+                }
+            }
+            assert_eq!(nodes(), before);
+            assert!(!running.is_cancelled());
+            assert_eq!(service.query_registry_counts_for_test().0, 1);
+
+            let here = address.to_string();
+            let accepted: [&[(&str, &str)]; 5] = [
+                &[(":authority", &here)],
+                &[(":authority", "LocalHost.")],
+                &[(":authority", "[::1]:7474")],
+                &[("host", "127.0.0.1")],
+                &[(":authority", "localhost"), ("host", "localhost")],
+            ];
+            for named in accepted {
+                let (headers, data) = call_with(address, "/grax.v1.Grax/Health", named, &admin);
+                assert_eq!(
+                    headers.get("grpc-status").map(String::as_str),
+                    Some("0"),
+                    "{named:?}: {headers:?}"
+                );
+                assert!(!data.is_empty(), "{named:?}");
+            }
+            // The write and the cancel that were refused, addressed to this server.
+            for (path, message) in &calls[..2] {
+                let (headers, _) = call_with(address, path, &[(":authority", &here)], message);
+                assert_eq!(
+                    headers.get("grpc-status").map(String::as_str),
+                    Some("0"),
+                    "{path}: {headers:?}"
+                );
+            }
+            assert_eq!(nodes(), before + 1);
+            assert!(running.is_cancelled());
+        })
+        .await
+        .expect("the client");
+
+        drop(registration);
+        crate::shutdown(service).await.expect("shutdown runs");
+        join.join()
+            .await
+            .expect("the listener task ends")
+            .expect("the listener served");
+    }
+
     /// The expected successful Run sequence for a trivial literal read (versioned header, clean
     /// completion): a `Header` naming `expected_columns` first,
     /// and a `Terminal` record present (a `RETURN 1 AS n` read also emits `Rows` in between, but the
@@ -4385,6 +4728,58 @@ mod phase5_tests {
     }
 
     #[test]
+    fn a_stopping_listener_keeps_a_connection_whose_call_outlasts_the_client_limit() {
+        crate::hosted::bounded(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async {
+                    use crate::listener::ListenerOutcome;
+
+                    const LIMIT: Duration = Duration::from_millis(200);
+                    let db = TemporaryDatabase::create("held-call-stop");
+                    let (arrived_tx, arrived) = std::sync::mpsc::channel::<()>();
+                    let hold = Arc::new(CapLatch::new(arrived_tx));
+                    let _release = OpenOnDrop(&hold);
+                    let mut read_hook = TestHook::default();
+                    read_hook.pre_columns_hold = Some(Arc::clone(&hold));
+                    let config = ServerConfig {
+                        slow_client_timeout: LIMIT,
+                        ..ServerConfig::default()
+                    };
+                    let service = ExecutionService::start_with_test_hooks(
+                        db.clone(),
+                        config,
+                        read_hook,
+                        WriterHook::default(),
+                    )
+                    .expect("service starts");
+                    let held = one_request_held_on_each(&service, arrived).await;
+
+                    assert_eq!(
+                        service.listener_control().signal_stop(),
+                        Ok(SignalStopOutcome::Signalled)
+                    );
+                    // The client says nothing while its call is held, for many times the limit.
+                    let deadline = std::time::Instant::now() + LIMIT * 8;
+                    assert_eq!(
+                        held.grpc.join_until(deadline).await,
+                        ListenerOutcome::TimedOut,
+                        "a connection with a call in flight was closed"
+                    );
+
+                    hold.open();
+                    let batches = held.grpc_client.await.expect("gRPC client");
+                    assert_successful_run_sequence(&batches, &["n"]);
+                    held.http_client.await.expect("HTTP client");
+                    held.http.join_until(deadline + LIMIT * 8).await;
+                    listeners_end(&service).await;
+                });
+        });
+    }
+
+    #[test]
     fn a_hosted_shutdown_reports_both_holding_transports_as_timed_out() {
         crate::hosted::bounded(|| {
             tokio::runtime::Builder::new_current_thread()
@@ -4522,6 +4917,7 @@ mod phase5_tests {
         let app = HttpAdapter::new(service, 1_000_000, crate::http::DEFAULT_MAX_REQUEST_BYTES)
             .into_router();
         let request = http::Request::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri("/health")
             .body(axum::body::Body::empty())

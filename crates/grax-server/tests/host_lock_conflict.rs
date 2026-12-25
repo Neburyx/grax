@@ -176,7 +176,7 @@ fn refusal(phase: &str) -> String {
         "engine_identity=rocksdb event=starting\n\
 engine_identity=rocksdb event=failed exit=storage_refused detail=lock_conflict \
 error=DatabaseBusy detected_kind=directory detected_engine=rocksdb detected_schema=unobserved \
-open_phase={phase}\n"
+open_phase={phase} health=unknown\n"
     )
 }
 

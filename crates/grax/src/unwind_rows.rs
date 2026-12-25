@@ -133,9 +133,10 @@ fn shift_parse_error(error: ParseError, prefix_len: usize) -> ParseError {
             found,
             span: shift_span(span, prefix_len),
         },
-        ParseError::NestingTooDeep { span, limit } => ParseError::NestingTooDeep {
+        ParseError::NestingTooDeep { span, limit, bound } => ParseError::NestingTooDeep {
             span: shift_span(span, prefix_len),
             limit,
+            bound,
         },
         ParseError::UnsupportedClause { keyword, span } => ParseError::UnsupportedClause {
             keyword,
@@ -184,6 +185,9 @@ fn shift_bind_error(error: BindError, prefix_len: usize) -> BindError {
             span: shift_span(span, prefix_len),
         },
         BindError::UnsupportedUnwindSource { span } => BindError::UnsupportedUnwindSource {
+            span: shift_span(span, prefix_len),
+        },
+        BindError::LabelTestOnNonEntity { span } => BindError::LabelTestOnNonEntity {
             span: shift_span(span, prefix_len),
         },
         BindError::Storage(storage_error) => BindError::Storage(storage_error),

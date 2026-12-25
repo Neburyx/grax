@@ -13,6 +13,7 @@ use grax_storage::{
     CloseCause, CloseError, CloseFaultPoint, CloseLimits, CloseStep, Database, FaultPlan,
     FaultStatusKind, StorageError,
 };
+use grax_testkit::engine_files::next_table_files;
 use grax_testkit::TemporaryDatabaseTarget;
 use std::sync::mpsc;
 use std::thread;
@@ -211,32 +212,12 @@ fn a_panic_at_each_engine_step_releases_the_path_and_the_governor_once() {
     }
 }
 
-/// Every table file number the store's next flush can use, as paths not yet taken.
-fn next_table_files(path: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let newest = std::fs::read_dir(path)
-        .unwrap()
-        .filter_map(|entry| {
-            let name = entry.unwrap().file_name().into_string().unwrap();
-            // The engine's numbered files; its old information logs end in a time stamp.
-            let number = name
-                .strip_suffix(".sst")
-                .or_else(|| name.strip_suffix(".log"))
-                .or_else(|| name.strip_prefix("MANIFEST-"))
-                .or_else(|| name.strip_prefix("OPTIONS-"))?;
-            number.parse::<u64>().ok()
-        })
-        .max()
-        .unwrap();
-    (newest + 1..=newest + 40)
-        .map(|number| path.join(format!("{number:06}.sst")))
-        .collect()
-}
-
 /// The engine accepts the flush and then cannot write it: directories stand where its table files
 /// would go, which stops a privileged user too.
 #[test]
 fn a_flush_that_fails_after_it_was_accepted_is_reported_by_the_wait() {
     let (mut target, db, _plan, before) = armed("close-flush-job-failure");
+    db.settle_background_work_for_test().unwrap();
     let blocked = next_table_files(target.path());
     for file in &blocked {
         std::fs::create_dir(file).unwrap();
@@ -282,6 +263,7 @@ fn release(pipe: &std::path::Path) -> Option<std::fs::File> {
 #[test]
 fn a_flush_that_runs_past_the_limit_is_a_spent_limit_at_the_wait() {
     let (mut target, db, _plan, before) = armed("close-flush-job-slow");
+    db.settle_background_work_for_test().unwrap();
     let pipes = next_table_files(target.path());
     let made = std::process::Command::new("mkfifo")
         .args(&pipes)
@@ -329,6 +311,7 @@ fn a_stuck_close_child_entrypoint() {
                 .to_string()
         })
         .collect();
+    db.settle_background_work_for_test().unwrap();
     let made = std::process::Command::new("mkfifo")
         .args(next_table_files(&path))
         .status()

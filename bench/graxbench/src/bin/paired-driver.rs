@@ -25,6 +25,9 @@
 //! - `paired-driver parity <run.json> <redb-base> <rocksdb-base> <redb-end> <rocksdb-end>
 //!   <redb-record> <rocksdb-record>` holds the rows read back from both arms' closed stores, and
 //!   both records, to what the run's input must leave.
+//! - `paired-driver denominators <run.json> <record> <base> <end>` holds one arm's rows, and the
+//!   flushes its record tells of where its engine records them, to what the input writes, and
+//!   prints each figure by family, marked derived or observed.
 //!
 //! - `paired-driver compact-check <store> <run.json> <record>` and
 //!   `paired-driver compact <store> <run.json> <record> <go-ahead.json>` are the compaction step
@@ -127,6 +130,12 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
                 records: [&text(redb_record)?, &text(rocks_record)?],
             };
             print(&paired::parity(&run, &files)?)
+        }
+        (Some("denominators"), [record, base, end]) => {
+            let run: paired::Run = read_json(first)?;
+            let text = |path: &OsString| fs::read_to_string(path);
+            let report = paired::denominators(&run, &text(record)?, &text(base)?, &text(end)?)?;
+            print(&report)
         }
         (Some("exercise"), numbers) => exercise(store, numbers),
         _ => Err("usage".into()),

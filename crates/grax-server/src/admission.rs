@@ -13,31 +13,37 @@
 //! `acquire_owned`), so there is no external ticket queue and no lock.
 //!
 //! **Admission order + rollback.** [`AdmissionGate::admit`] performs, in order: `try_acquire_owned` on
-//! the inflight semaphore (`NoPermits` → typed `AdmissionFull`; `Closed` → `Internal`) → reserve
-//! `min_per_query_budget` under `MemoryOwner::Query` → `checked_mul` the channel-slot bytes (overflow →
-//! typed `ArithmeticOverflow`) → reserve them under `MemoryOwner::OutputChannel`. Queue-full is checked
-//! BEFORE any memory is charged; every failure `?`-returns and the already-acquired RAII locals (the
-//! inflight permit, the first `Reservation`) drop, rolling everything back. A governor refusal is a
-//! typed [`ServerReadError::Resource`] (an ADR-027 `ResourceLimit`), DISTINCT from the queue-full
-//! `AdmissionFull`.
+//! the inflight semaphore (`NoPermits` → typed `AdmissionFull`; `Closed` → `Internal`) → `checked_mul`
+//! the channel-slot bytes (overflow → typed `ArithmeticOverflow`) → reserve them under
+//! `MemoryOwner::OutputChannel`. Queue-full is checked BEFORE any memory is charged.
+//!
+//! **The query budget goes with the execution slot, not with the place in the queue.** The executor
+//! calls [`AdmissionGate::reserve_query_budget`] once a read holds its execution permit, and the
+//! reservation is given back with that permit, so at most `max_read_concurrency` streaming or
+//! dispatch budgets exist at once. A waiting read and a finished, unread result hold none. (An admin
+//! projection's budget goes with its result until the caller has encoded it.) A governor refusal is
+//! a typed [`ServerReadError::Resource`] (an ADR-027 `ResourceLimit`), DISTINCT from the queue-full
+//! `AdmissionFull`; the returning future drops the permit and every admission piece.
 //!
 //! **Cancellation-safety (BINDING #2).** The pieces [`AdmissionGate::admit`] returns
 //! ([`AdmissionParts`]) plus the [`QueuedGuard`] are locals in `execute_read` through the
-//! execution-permit wait; a future dropped while waiting drops them all — the inflight permit + both
-//! reservations release and `read_queue_depth` decrements — and tokio removes the cancelled waiter, so
+//! execution-permit wait; a future dropped while waiting drops them all — the inflight permit + the
+//! channel-slot reservation release and `read_queue_depth` decrements — and tokio removes the cancelled waiter, so
 //! the next FIFO waiter proceeds. No lock, no manual ticket table.
 
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use grax_core::{MemoryGovernor, MemoryOwner, Reservation};
+use grax_core::{MemoryGovernor, MemoryOwner, Reservation, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::read_executor::{ServerReadError, ServerReadMessage};
+use crate::writer::ChargedParams;
 
 /// The bounded FIFO read-admission gate: the total-inflight semaphore, the queue-depth counter, and the
-/// governor + per-query floor it charges at admission. Owned by
+/// governor + per-query floor it charges when a read starts to execute. Owned by
 /// [`ServerReadExecutor`](crate::read_executor).
 pub(crate) struct AdmissionGate {
     /// Permits = `max_inflight_reads`. A read's `OwnedSemaphorePermit` (the inflight lease) is held for
@@ -45,24 +51,22 @@ pub(crate) struct AdmissionGate {
     /// bounds QUEUED + ACTIVE, not the queue length. Deliberately no stored `max_inflight_reads` field:
     /// the value is needed only at construction (avoids a dead field under `-D warnings`).
     inflight: Arc<Semaphore>,
-    /// Live count of reads admitted+reserved but NOT yet holding an execution permit (incl. the FIFO
+    /// Live count of reads admitted but NOT yet holding an execution permit (incl. the FIFO
     /// front waiting on it) — the `read_queue_depth` introspection value, maintained by [`QueuedGuard`].
     queue_depth: Arc<AtomicUsize>,
     /// A pointer-identical clone of `db.governor()` (the ONE shared budget, `is_same` true — never a
-    /// second budget), for admission-time reservations.
+    /// second budget), for the channel-slot and query-budget reservations.
     governor: MemoryGovernor,
-    /// The per-query memory floor reserved under `MemoryOwner::Query` at admission
-    /// (`ServerConfig::min_per_query_budget`).
+    /// The per-query memory floor reserved under `MemoryOwner::Query` when a read gets its execution
+    /// permit (`ServerConfig::min_per_query_budget`).
     min_per_query_budget: usize,
 }
 
-/// The RAII pieces [`AdmissionGate::admit`] hands back: the inflight lease, the per-query `Query`
-/// reservation, and an `Arc`-shared channel-slot reservation (`OutputChannel`). Held as `execute_read`
+/// The RAII pieces [`AdmissionGate::admit`] hands back: the inflight lease and an `Arc`-shared channel-slot reservation (`OutputChannel`). Held as `execute_read`
 /// locals through the execution-permit wait, then split into the consumer-side [`AdmissionLease`] and
 /// the sender-side slot share (moved into the blocking task).
 pub(crate) struct AdmissionParts {
     inflight: OwnedSemaphorePermit,
-    query_res: Reservation,
     /// The channel-slot reservation. Shared across the two channel endpoints via `Arc` so it releases
     /// only when BOTH the sender (task) and receiver (handle) shares drop ("held while either endpoint
     /// is alive").
@@ -77,41 +81,24 @@ impl AdmissionParts {
         Arc::clone(&self.slot_res)
     }
 
-    /// Consume into the consumer-side [`AdmissionLease`] (inflight lease + `Query` floor + receiver-side
-    /// slot share) held by the `ServerReadHandle` and released on terminal consumption/drop.
+    /// Consume into the consumer-side [`AdmissionLease`] (inflight lease + receiver-side slot share) held by the `ServerReadHandle` and released on terminal consumption/drop.
     pub(crate) fn into_lease(self) -> AdmissionLease {
         AdmissionLease {
             _inflight: self.inflight,
-            _query_res: self.query_res,
             _slot_res: self.slot_res,
         }
-    }
-
-    /// Consume into just the per-query `Query` [`Reservation`], DROPPING the inflight lease and the
-    /// channel-slot `OutputChannel` share (Phase 5 Slice 18.1). A governed admin read
-    /// ([`crate::read_executor::ServerReadExecutor::execute_admin_read`]) holds no long-lived streaming
-    /// handle and buffers no batches, so it needs neither the inflight slot nor the channel-slot share
-    /// once execution begins — but the `Query` reservation must travel with the owned result and
-    /// release only when the caller drops it post-encode (ADR-058). This yields exactly that
-    /// reservation, which the projection then `try_grow`s to cover the owned job/name bytes.
-    pub(crate) fn into_query_reservation(self) -> Reservation {
-        // `self.inflight` (the inflight semaphore permit) and `self.slot_res` (the `OutputChannel`
-        // share) drop here as `self` is consumed; only `query_res` is returned.
-        self.query_res
     }
 }
 
 /// The consumer-side admission lease held by the `ServerReadHandle`: dropping it (on terminal
-/// consumption OR handle drop) releases the inflight slot, the per-query `Query` floor, and the
-/// receiver-side channel-slot share. Every field is held purely for its `Drop` (leading underscores).
+/// consumption OR handle drop) releases the inflight slot and the receiver-side channel-slot share. Every field is held purely for its `Drop` (leading underscores).
 pub(crate) struct AdmissionLease {
     _inflight: OwnedSemaphorePermit,
-    _query_res: Reservation,
     _slot_res: Arc<Reservation>,
 }
 
 /// RAII queue-depth token: increments `read_queue_depth` on construction and decrements on drop. Held
-/// as an `execute_read` local from just after the reservations until just after the execution permit is
+/// as an `execute_read` local from just after admission until just after the execution permit is
 /// acquired (or until the future is dropped while waiting) — so `read_queue_depth` counts exactly the
 /// admitted-but-not-executing reads, including the FIFO front waiting on the permit.
 pub(crate) struct QueuedGuard(Arc<AtomicUsize>);
@@ -147,7 +134,15 @@ impl AdmissionGate {
         }
     }
 
-    /// The live `read_queue_depth` (admitted+reserved, no execution permit yet).
+    /// Charge an admitted read's parameters, for it to hold until it ends.
+    pub(crate) fn charge_params(
+        &self,
+        params: HashMap<String, Value>,
+    ) -> Result<ChargedParams, ServerReadError> {
+        ChargedParams::new(&self.governor, params).map_err(ServerReadError::Resource)
+    }
+
+    /// The live `read_queue_depth` (admitted, no execution permit yet).
     pub(crate) fn queue_depth(&self) -> usize {
         self.queue_depth.load(Ordering::Relaxed)
     }
@@ -164,8 +159,15 @@ impl AdmissionGate {
         Arc::clone(&self.queue_depth)
     }
 
-    /// Admit one read: bound total in-flight, then reserve the per-query `Query` floor + the channel-slot
-    /// `OutputChannel` bytes, in that order (queue-full BEFORE memory). On any failure the already-taken
+    /// Reserve the per-query `Query` floor, for a read that holds its execution permit.
+    pub(crate) fn reserve_query_budget(&self) -> Result<Reservation, ServerReadError> {
+        self.governor
+            .try_reserve(MemoryOwner::Query, self.min_per_query_budget)
+            .map_err(ServerReadError::Resource)
+    }
+
+    /// Admit one read: bound total in-flight, then reserve the channel-slot `OutputChannel` bytes, in
+    /// that order (queue-full BEFORE memory). On any failure the already-taken
     /// RAII locals drop, rolling everything back; returns a typed [`ServerReadError`]
     /// (`AdmissionFull`/`Resource`/`ArithmeticOverflow`/`Internal`). Does NOT touch the execution permit
     /// or the `read_queue_depth` counter — those are the executor's (`QueuedGuard` + the execution
@@ -182,14 +184,8 @@ impl AdmissionGate {
                 TryAcquireError::NoPermits => ServerReadError::AdmissionFull,
                 TryAcquireError::Closed => ServerReadError::Internal,
             })?;
-        // (2) Per-query `Query` floor. A governor refusal is a typed ResourceLimit (NOT "busy"). On the
-        //     `?` return, `inflight` drops → the slot rolls back.
-        let query_res = self
-            .governor
-            .try_reserve(MemoryOwner::Query, self.min_per_query_budget)
-            .map_err(ServerReadError::Resource)?;
-        // (3) Channel-slot bytes, overflow-checked (reachable — a config-accepted capacity up to
-        //     Semaphore::MAX_PERMITS can overflow). On the `?` return, `query_res` + `inflight` roll back.
+        // (2) Channel-slot bytes, overflow-checked (reachable — a config-accepted capacity up to
+        //     Semaphore::MAX_PERMITS can overflow). On the `?` return, `inflight` rolls back.
         let slot_bytes = batch_channel_capacity
             .checked_mul(size_of::<ServerReadMessage>())
             .ok_or(ServerReadError::ArithmeticOverflow)?;
@@ -199,7 +195,6 @@ impl AdmissionGate {
             .map_err(ServerReadError::Resource)?;
         Ok(AdmissionParts {
             inflight,
-            query_res,
             slot_res: Arc::new(slot_res),
         })
     }

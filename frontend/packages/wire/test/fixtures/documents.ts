@@ -10,6 +10,7 @@ import {
   decodeIndexJob,
   decodeIndexList,
   decodeQueryHandle,
+  decodeReadiness,
   decodeRequest,
   decodeRequestedDeadline,
   decodeSchema,
@@ -24,7 +25,14 @@ const fixtureCapability: Capability = {
   id: 'cap.fixture.example',
   metadata: new Map([['example', 'fixture']]),
 };
-const health = (capabilities: Capability[]): Health => ({
+const health = (
+  capabilities: Capability[],
+  storageHealth: Health['storageHealth'],
+  memoryPressure: Health['memoryPressure'],
+  reasons: Health['reasons'],
+  generation: bigint,
+  holds: Health['holds'] = [],
+): Health => ({
   state: 'running',
   activeReads: 1n,
   activeWrites: 0n,
@@ -33,7 +41,37 @@ const health = (capabilities: Capability[]): Health => ({
   schedulerId: 7n,
   configFingerprint: 3735928559n,
   capabilities,
+  storageEngine: 'rocksdb',
+  schemaVersion: 5n,
+  buildVersion: '0.1.0',
+  storageHealth,
+  memoryPressure,
+  readiness: 'not_ready',
+  reasons,
+  generation,
+  holds,
 });
+const unread = health(
+  [],
+  { state: 'unknown' },
+  'unknown',
+  ['storage_unknown', 'memory_pressure'],
+  1n,
+);
+// Both numbers are above 2^53.
+const stale = health(
+  [fixtureCapability],
+  {
+    state: 'unknown',
+    observedState: 'healthy',
+    observedAgeMs: 9007199254740993n,
+    backgroundErrors: 9007199254740993n,
+  },
+  'pressured',
+  ['storage_unknown', 'maintenance', 'stalled', 'memory_pressure'],
+  9007199254740993n,
+  [{ reason: 'stalled', conditionObserved: 'unknown', remainingMs: 9007199254740993n }],
+);
 const atTheEntryLimit = Array.from({ length: 64 }, (_, at) => `cap.fixture.${at}`)
   .sort()
   .map((id) => ({ id, metadata: new Map<string, string>() }));
@@ -47,6 +85,14 @@ const errors = Object.fromEntries(
     return [`error.${name}`, { code, message, partialPlan: null }];
   }),
 );
+
+const deadlineWithPlan = {
+  'error.deadline_exceeded_with_partial_plan': {
+    code: 'DEADLINE_EXCEEDED',
+    message: 'The operation deadline expired before commit.',
+    partialPlan: { segments: [{ id: 0n, name: 'Unit', args: [], children: [], profile: null }] },
+  },
+};
 
 const unsupported = (name: string) => ({
   [`control.unsupported_version_${name}`]: 'version-mismatch' as const,
@@ -88,14 +134,33 @@ const REQUESTS = {
 /** The decoders of whole documents other than results, with the cases each owns. */
 export const DOCUMENT_DECODERS = [
   { decode: decodeRequest, expected: REQUESTS, refused: unsupported('request') },
-  { decode: decodeErrorResponse, expected: errors, refused: unsupported('error_response') },
+  {
+    decode: decodeErrorResponse,
+    expected: { ...errors, ...deadlineWithPlan },
+    refused: unsupported('error_response'),
+  },
   {
     decode: decodeHealth,
     expected: {
-      'health.capability_default': health([]),
-      'health.capability_populated': health([fixtureCapability]),
+      'health.capability_default': unread,
+      'health.capability_populated': stale,
     },
     refused: unsupported('health_response'),
+  },
+  {
+    decode: decodeReadiness,
+    expected: {
+      'health.readiness_populated': {
+        readiness: 'not_ready',
+        reasons: ['maintenance', 'stalled', 'memory_pressure'],
+        holds: [
+          { reason: 'stalled', conditionObserved: 'absent', remainingMs: 9007199254740993n },
+          { reason: 'memory_pressure', conditionObserved: 'unknown', remainingMs: 4000n },
+        ],
+        generation: 9007199254740993n,
+      },
+    },
+    refused: unsupported('readiness_response'),
   },
   {
     decode: decodeCapabilities,
@@ -146,6 +211,15 @@ export const DOCUMENT_DECODERS = [
         jobId: 0,
         kind: 'create',
         error: null,
+        progress: 3n,
+      },
+      'admin.index_job_failed': {
+        ...descriptor,
+        jobId: 1,
+        generation: 1,
+        kind: 'create',
+        state: 'failed',
+        error: 'The index build failed.',
         progress: 3n,
       },
     },

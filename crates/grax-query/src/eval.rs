@@ -11,12 +11,15 @@
 //! `NULL` when either side is null or incomparable). Grouping/`ORDER BY`'s use of the total order is
 //! slice 14's, not here.
 //!
-//! **Deliberately total** (the executor's `Filter`/`Project` closures need a `Result<_,
-//! TraverseError>`, and a query must never *panic* on a type mismatch): every type error, missing
-//! property, unknown-but-referenced name, integer div/mod-by-zero, or integer arithmetic overflow
-//! evaluates to `NULL` rather than erroring (a *float* div/mod-by-zero follows IEEE — `1.0/0.0` is
+//! **A value that cannot be computed** (a wrong type, integer div/mod-by-zero, integer overflow) is
+//! `NULL` where the result only selects or returns rows, and an error where [`EvalCtx::strict`] is
+//! set: a value a writing statement stores or carries on, since `NULL` there would remove a
+//! property, and the sort keys of its `WITH`s. [`EvalCtx::strict_properties`] is that error for a
+//! property access alone: it is set in every sort key, and everywhere in a writing statement. A label
+//! test on anything but a node, relationship or `NULL` is an error in every context.
+//! A missing property, an unknown name or a `NULL` operand is `NULL` in all of them (a *float* div/mod-by-zero follows IEEE — `1.0/0.0` is
 //! `+Inf`, `1.0 % 0.0` is `NaN` — still total, and both propagate as a definite non-match in
-//! comparisons). The only `Err` this module surfaces is a genuine [`grax_storage`] read failure
+//! comparisons). The other `Err` this module surfaces is a genuine [`grax_storage`] read failure
 //! while hydrating a referenced entity (never conflated with not-found: a missing node ref is a
 //! dangling-reference bug, surfaced as such). Parameters are pre-validated by the executor before
 //! any row is pulled, so a `$name` miss here is treated as `NULL` defensively, not as a
@@ -27,7 +30,7 @@ use std::collections::HashMap;
 
 use grax_core::cmp::{self, Trilean};
 use grax_core::{DatabaseId, NodeId, PropKeyId, Value};
-use grax_storage::{Catalog, QueryReadProduct};
+use grax_storage::{Catalog, QueryReadProduct, RefCatalog};
 use grax_traverse::{EvalCell, Frame, TraverseError};
 
 use crate::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
@@ -43,6 +46,10 @@ pub struct EvalCtx<'a, R: QueryReadProduct> {
     pub params: &'a HashMap<String, Value>,
     pub scope: &'a BTreeMap<String, Slot>,
     pub db: DatabaseId,
+    /// A value that cannot be computed is an error rather than `NULL`.
+    pub strict: bool,
+    /// A property taken from anything but a node, relationship, map or `NULL` is an error.
+    pub strict_properties: bool,
 }
 
 /// Evaluate `expr` against `frame`, producing an [`EvalCell`]. See the module doc for totality.
@@ -87,7 +94,11 @@ pub fn eval<R: QueryReadProduct>(
             for it in items {
                 cells.push(eval(it, frame, ctx)?);
             }
-            Ok(EvalCell::List(cells))
+            let list = EvalCell::List(cells);
+            // Each statement part may wrap the last one's value again, and `clone`, comparison
+            // and `Drop` recurse over it.
+            within_depth(&list, 0)?;
+            Ok(list)
         }
         ExprKind::FunctionCall { name, args } => eval_function(name, args, frame, ctx),
         // A bare `*` is only ever `count(*)`'s argument (binder-enforced); reaching the evaluator
@@ -113,6 +124,43 @@ pub fn eval_predicate<R: QueryReadProduct>(
     ctx: &EvalCtx<'_, R>,
 ) -> Result<Trilean, TraverseError> {
     Ok(as_trilean(&eval(expr, frame, ctx)?))
+}
+
+/// The deepest value an expression may build, counted as a result's nesting is: the outermost
+/// cell is depth 0.
+const MAX_VALUE_NESTING: usize = 64;
+
+fn within_depth(cell: &EvalCell, depth: usize) -> Result<(), TraverseError> {
+    match cell {
+        EvalCell::List(items) => items
+            .iter()
+            .try_for_each(|item| within_depth(item, deeper(depth)?)),
+        EvalCell::Map(map) => map
+            .values()
+            .try_for_each(|item| within_depth(item, deeper(depth)?)),
+        EvalCell::Value(value) => value_within_depth(value, depth),
+        _ => Ok(()),
+    }
+}
+
+fn value_within_depth(value: &Value, depth: usize) -> Result<(), TraverseError> {
+    match value {
+        Value::List(items) => items
+            .iter()
+            .try_for_each(|item| value_within_depth(item, deeper(depth)?)),
+        Value::Map(map) => map
+            .values()
+            .try_for_each(|item| value_within_depth(item, deeper(depth)?)),
+        _ => Ok(()),
+    }
+}
+
+fn deeper(depth: usize) -> Result<usize, TraverseError> {
+    if depth < MAX_VALUE_NESTING {
+        Ok(depth + 1)
+    } else {
+        Err(TraverseError::Cap("max_result_nesting_depth"))
+    }
 }
 
 // --------------------------------------------------------------------------------------------
@@ -176,6 +224,27 @@ fn read_node_prop<R: QueryReadProduct>(
     Ok(snap.props.get(&prop).cloned().unwrap_or(Value::Null))
 }
 
+/// `base.key` as an expression reads it, for a caller that holds no expression. The name is looked
+/// up now, so a property that the running statement wrote for the first time is found.
+pub(crate) fn property_of<R: QueryReadProduct>(
+    base: &EvalCell,
+    key: &str,
+    view: &R,
+    db: DatabaseId,
+    strict_properties: bool,
+) -> Result<EvalCell, TraverseError> {
+    let ctx = EvalCtx {
+        view,
+        catalog: &RefCatalog::new(view),
+        params: &HashMap::new(),
+        scope: &BTreeMap::new(),
+        db,
+        strict: false,
+        strict_properties,
+    };
+    read_property(base, key, &ctx)
+}
+
 fn read_property<R: QueryReadProduct>(
     base: &EvalCell,
     key: &str,
@@ -220,7 +289,46 @@ fn read_property<R: QueryReadProduct>(
             Ok(EvalCell::Value(m.get(key).cloned().unwrap_or(Value::Null)))
         }
         EvalCell::Map(m) => Ok(m.get(key).cloned().unwrap_or_else(null)),
+        other if ctx.strict_properties && !is_null_cell(other) => {
+            Err(TraverseError::OperandType("a property access"))
+        }
+        other => wrong_type(other, "a property access", ctx),
+    }
+}
+
+/// The `NULL` that an operation on `cell`, of the wrong type for it, answers; an error if strict,
+/// unless `cell` is itself `NULL`.
+fn wrong_type<R: QueryReadProduct>(
+    cell: &EvalCell,
+    operation: &'static str,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    uncomputable(
+        (!is_null_cell(cell)).then_some(TraverseError::OperandType(operation)),
+        ctx,
+    )
+}
+
+/// `NULL`, or `error` if there is one and the evaluation is strict.
+fn uncomputable<R: QueryReadProduct>(
+    error: Option<TraverseError>,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    match error {
+        Some(error) if ctx.strict => Err(error),
         _ => Ok(null()),
+    }
+}
+
+/// A scalar function's answer when it has no single argument of the right type.
+fn bad_argument<R: QueryReadProduct>(
+    arg: Option<&EvalCell>,
+    function: &'static str,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    match arg {
+        Some(cell) => wrong_type(cell, function, ctx),
+        None => uncomputable(Some(TraverseError::OperandType(function)), ctx),
     }
 }
 
@@ -245,7 +353,11 @@ fn eval_label_test<R: QueryReadProduct>(
             }
             Ok(bool_cell(true))
         }
-        _ => Ok(bool_cell(false)),
+        // A relationship has no labels.
+        EvalCell::EdgeRef(_) | EvalCell::Empty => Ok(bool_cell(false)),
+        EvalCell::Value(_) | EvalCell::List(_) | EvalCell::Map(_) | EvalCell::PathRef { .. } => {
+            Err(TraverseError::OperandType("a label test"))
+        }
     }
 }
 
@@ -258,11 +370,11 @@ fn eval_function<R: QueryReadProduct>(
     match name {
         "id" => {
             let a = eval1(args, frame, ctx)?;
-            Ok(match a {
-                Some(EvalCell::NodeRef(n)) => EvalCell::Value(Value::Int(n.get() as i64)),
-                Some(EvalCell::EdgeRef(e)) => EvalCell::Value(Value::Int(e.get() as i64)),
-                _ => null(),
-            })
+            match a {
+                Some(EvalCell::NodeRef(n)) => Ok(EvalCell::Value(Value::Int(n.get() as i64))),
+                Some(EvalCell::EdgeRef(e)) => Ok(EvalCell::Value(Value::Int(e.get() as i64))),
+                other => bad_argument(other.as_ref(), "id()", ctx),
+            }
         }
         "labels" => {
             let a = eval1(args, frame, ctx)?;
@@ -280,7 +392,7 @@ fn eval_function<R: QueryReadProduct>(
                     }
                     Ok(EvalCell::Value(Value::List(out)))
                 }
-                _ => Ok(null()),
+                other => bad_argument(other.as_ref(), "labels()", ctx),
             }
         }
         "type" => {
@@ -296,7 +408,7 @@ fn eval_function<R: QueryReadProduct>(
                         None => null(),
                     })
                 }
-                _ => Ok(null()),
+                other => bad_argument(other.as_ref(), "type()", ctx),
             }
         }
         "keys" => {
@@ -318,7 +430,7 @@ fn eval_function<R: QueryReadProduct>(
                     .keys()
                     .copied()
                     .collect(),
-                _ => return Ok(null()),
+                other => return bad_argument(other.as_ref(), "keys()", ctx),
             };
             let mut out = Vec::with_capacity(keys.len());
             for k in keys {
@@ -346,7 +458,7 @@ fn eval_function<R: QueryReadProduct>(
                 Some(EvalCell::Value(Value::Map(m))) => {
                     return Ok(EvalCell::Value(Value::Map(m.clone())))
                 }
-                _ => return Ok(null()),
+                other => return bad_argument(other.as_ref(), "properties()", ctx),
             };
             let mut out = BTreeMap::new();
             for (k, v) in props {
@@ -371,8 +483,9 @@ fn eval_function<R: QueryReadProduct>(
     }
 }
 
-/// Evaluate a single-argument function's lone argument, or `None` if the arity is wrong (treated as
-/// null upstream, staying total — the binder does not arity-check the scalar functions).
+/// Evaluate a single-argument function's lone argument, or `None` if the arity is wrong, which the
+/// caller answers as `NULL`, or as an error if strict (the binder does not arity-check the scalar
+/// functions).
 fn eval1<R: QueryReadProduct>(
     args: &[Expr],
     frame: &Frame,
@@ -395,18 +508,29 @@ fn eval_unary<R: QueryReadProduct>(
     ctx: &EvalCtx<'_, R>,
 ) -> Result<EvalCell, TraverseError> {
     let v = eval(expr, frame, ctx)?;
-    Ok(match op {
-        UnaryOp::Not => from_trilean(not3(as_trilean(&v))),
+    match op {
+        UnaryOp::Not => Ok(from_trilean(not3(boolean(&v, "NOT", ctx)?))),
         UnaryOp::Neg => match scalar(&v) {
-            Some(Value::Int(i)) => i
-                .checked_neg()
-                .map(Value::Int)
-                .map(EvalCell::Value)
-                .unwrap_or_else(null),
-            Some(Value::Float(f)) => EvalCell::Value(Value::Float(-f)),
-            _ => null(),
+            Some(Value::Int(i)) => match i.checked_neg() {
+                Some(n) => Ok(EvalCell::Value(Value::Int(n))),
+                None => uncomputable(Some(TraverseError::Arithmetic("negation")), ctx),
+            },
+            Some(Value::Float(f)) => Ok(EvalCell::Value(Value::Float(-f))),
+            _ => wrong_type(&v, "-", ctx),
         },
-    })
+    }
+}
+
+/// `cell` as a predicate operand; if strict, anything but a boolean or `NULL` is an error.
+fn boolean<R: QueryReadProduct>(
+    cell: &EvalCell,
+    operation: &'static str,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<Trilean, TraverseError> {
+    if !matches!(cell, EvalCell::Value(Value::Bool(_))) {
+        wrong_type(cell, operation, ctx)?;
+    }
+    Ok(as_trilean(cell))
 }
 
 fn eval_binary<R: QueryReadProduct>(
@@ -419,19 +543,19 @@ fn eval_binary<R: QueryReadProduct>(
     // AND/OR short-circuit in 3-valued logic, so evaluate operands lazily for them.
     match op {
         BinaryOp::And => {
-            let a = as_trilean(&eval(lhs, frame, ctx)?);
+            let a = boolean(&eval(lhs, frame, ctx)?, "AND", ctx)?;
             if a == Trilean::False {
                 return Ok(bool_cell(false)); // False AND anything = False (no need to eval rhs)
             }
-            let b = as_trilean(&eval(rhs, frame, ctx)?);
+            let b = boolean(&eval(rhs, frame, ctx)?, "AND", ctx)?;
             return Ok(from_trilean(and3(a, b)));
         }
         BinaryOp::Or => {
-            let a = as_trilean(&eval(lhs, frame, ctx)?);
+            let a = boolean(&eval(lhs, frame, ctx)?, "OR", ctx)?;
             if a == Trilean::True {
                 return Ok(bool_cell(true)); // True OR anything = True
             }
-            let b = as_trilean(&eval(rhs, frame, ctx)?);
+            let b = boolean(&eval(rhs, frame, ctx)?, "OR", ctx)?;
             return Ok(from_trilean(or3(a, b)));
         }
         _ => {}
@@ -445,11 +569,11 @@ fn eval_binary<R: QueryReadProduct>(
         BinaryOp::Lte => from_trilean(order_cmp(&a, &b, |o| o.is_le())),
         BinaryOp::Gt => from_trilean(order_cmp(&a, &b, |o| o.is_gt())),
         BinaryOp::Gte => from_trilean(order_cmp(&a, &b, |o| o.is_ge())),
-        BinaryOp::Add => arith_add(&a, &b),
-        BinaryOp::Sub => arith_num(&a, &b, |x, y| x.checked_sub(y), |x, y| x - y),
-        BinaryOp::Mul => arith_num(&a, &b, |x, y| x.checked_mul(y), |x, y| x * y),
-        BinaryOp::Div => arith_num(&a, &b, |x, y| x.checked_div(y), |x, y| x / y),
-        BinaryOp::Mod => arith_num(&a, &b, |x, y| x.checked_rem(y), |x, y| x % y),
+        BinaryOp::Add => arith_add(&a, &b, ctx)?,
+        BinaryOp::Sub => arith_num(&a, &b, ("-", i64::checked_sub, |x, y| x - y), ctx)?,
+        BinaryOp::Mul => arith_num(&a, &b, ("*", i64::checked_mul, |x, y| x * y), ctx)?,
+        BinaryOp::Div => arith_num(&a, &b, ("/", i64::checked_div, |x, y| x / y), ctx)?,
+        BinaryOp::Mod => arith_num(&a, &b, ("%", checked_remainder, |x, y| x % y), ctx)?,
         BinaryOp::StartsWith => str_test(&a, &b, |h, n| h.starts_with(n)),
         BinaryOp::EndsWith => str_test(&a, &b, |h, n| h.ends_with(n)),
         BinaryOp::Contains => str_test(&a, &b, |h, n| h.contains(n)),
@@ -518,7 +642,7 @@ fn or3(a: Trilean, b: Trilean) -> Trilean {
 // Comparison over cells (identity for entities, `grax_core::cmp` for values).
 // --------------------------------------------------------------------------------------------
 
-fn pred_eq_cell(a: &EvalCell, b: &EvalCell) -> Trilean {
+pub(crate) fn pred_eq_cell(a: &EvalCell, b: &EvalCell) -> Trilean {
     use EvalCell::*;
     match (a, b) {
         (Value(x), Value(y)) => cmp::pred_eq(x, y), // covers NULL→Unknown, NaN→False, 1==1.0, lists/maps
@@ -657,45 +781,60 @@ fn scalar(c: &EvalCell) -> Option<&Value> {
 // --------------------------------------------------------------------------------------------
 
 /// `+`: numeric addition (exact `Int` while both sides are `Int`, else `Float`), **or** string
-/// concatenation if either side is a string (Cypher's overloaded `+`). Any other combination, or a
-/// `NULL` operand, or `Int` overflow → `NULL`.
-fn arith_add(a: &EvalCell, b: &EvalCell) -> EvalCell {
-    let (x, y) = match (scalar(a), scalar(b)) {
-        (Some(x), Some(y)) => (x, y),
-        _ => return null(),
-    };
-    if matches!(x, Value::Null) || matches!(y, Value::Null) {
-        return null();
-    }
-    if matches!(x, Value::Str(_)) || matches!(y, Value::Str(_)) {
-        // string concat: stringify a scalar operand; a non-scalar-stringifiable side → null.
-        return match (stringify(x), stringify(y)) {
-            (Some(sx), Some(sy)) => EvalCell::Value(Value::Str(format!("{sx}{sy}"))),
-            _ => null(),
-        };
-    }
-    arith_num(a, b, |p, q| p.checked_add(q), |p, q| p + q)
-}
-
-/// A numeric binary op with exact `Int`/`Float` promotion. `int_op` is the checked `i64` path (both
-/// `Int`), `float_op` the `f64` path (any `Float`). A `NULL`/non-numeric operand, or an `int_op`
-/// that overflows / divides by zero (`checked_*` → `None`), yields `NULL`.
-fn arith_num(
+/// concatenation if either side is a string (Cypher's overloaded `+`). A `NULL` operand gives
+/// `NULL`; any other combination, or `Int` overflow, cannot be computed.
+fn arith_add<R: QueryReadProduct>(
     a: &EvalCell,
     b: &EvalCell,
-    int_op: impl Fn(i64, i64) -> Option<i64>,
-    float_op: impl Fn(f64, f64) -> f64,
-) -> EvalCell {
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    if let (Some(x), Some(y)) = (scalar(a), scalar(b)) {
+        if matches!(x, Value::Str(_)) || matches!(y, Value::Str(_)) {
+            // string concat: stringify a scalar operand.
+            if let (Some(sx), Some(sy)) = (stringify(x), stringify(y)) {
+                return Ok(EvalCell::Value(Value::Str(format!("{sx}{sy}"))));
+            }
+        }
+    }
+    arith_num(a, b, ("+", i64::checked_add, |p, q| p + q), ctx)
+}
+
+/// `checked_rem`, except that `i64::MIN % -1` is 0, its exact answer.
+fn checked_remainder(x: i64, y: i64) -> Option<i64> {
+    (y != 0).then(|| x.wrapping_rem(y))
+}
+
+/// An operator's name, its checked `i64` path (both operands `Int`) and its `f64` path (any
+/// `Float`).
+type NumericOp = (
+    &'static str,
+    fn(i64, i64) -> Option<i64>,
+    fn(f64, f64) -> f64,
+);
+
+/// A numeric binary op with exact `Int`/`Float` promotion. A `NULL` operand gives `NULL`; a
+/// non-numeric operand, or an `Int` pair that overflows / divides by zero, cannot be computed.
+fn arith_num<R: QueryReadProduct>(
+    a: &EvalCell,
+    b: &EvalCell,
+    (name, int_op, float_op): NumericOp,
+    ctx: &EvalCtx<'_, R>,
+) -> Result<EvalCell, TraverseError> {
+    if is_null_cell(a) || is_null_cell(b) {
+        return Ok(null());
+    }
     match (scalar(a), scalar(b)) {
-        (Some(Value::Int(x)), Some(Value::Int(y))) => int_op(*x, *y)
-            .map(Value::Int)
-            .map(EvalCell::Value)
-            .unwrap_or_else(null),
-        (Some(x), Some(y)) => match (as_f64(x), as_f64(y)) {
-            (Some(fx), Some(fy)) => EvalCell::Value(Value::Float(float_op(fx, fy))),
-            _ => null(),
+        (Some(Value::Int(x)), Some(Value::Int(y))) => match int_op(*x, *y) {
+            Some(n) => Ok(EvalCell::Value(Value::Int(n))),
+            None if *y == 0 && matches!(name, "/" | "%") => {
+                uncomputable(Some(TraverseError::DivisionByZero), ctx)
+            }
+            None => uncomputable(Some(TraverseError::Arithmetic(name)), ctx),
         },
-        _ => null(),
+        (x, y) => match (x.and_then(as_f64), y.and_then(as_f64)) {
+            (Some(fx), Some(fy)) => Ok(EvalCell::Value(Value::Float(float_op(fx, fy)))),
+            _ => uncomputable(Some(TraverseError::OperandType(name)), ctx),
+        },
     }
 }
 

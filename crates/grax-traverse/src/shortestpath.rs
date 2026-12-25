@@ -11,7 +11,7 @@ use grax_topology::Topology;
 use crate::cell::EvalCell;
 use crate::cursor;
 use crate::error::TraverseError;
-use crate::exec::{ExecCtx, OpId, Operator};
+use crate::exec::{ExecCtx, OpId, Operator, Pace};
 use crate::frame::Frame;
 use crate::profile::ProfileSink;
 use crate::varlen::check_path_len;
@@ -125,7 +125,7 @@ impl Search {
 /// `to` is read, never written. The search is breadth-first and drains each node's relationships
 /// in the topology's order, and a node keeps the first relationship it was reached through, so
 /// ties go to the earlier neighbor. `from == to` is the zero-hop path, found without a search.
-/// A relationship already bound in the current uniqueness scope is examined but not walked
+/// A relationship its clause has already bound is examined but not walked
 /// (ADR-040); the emitted path's relationships are bound on the trail until the next poll.
 ///
 /// The cap on `max` is checked on the first poll, before the input is pulled. Control is checked
@@ -147,6 +147,8 @@ pub struct ShortestPath<'t, P, T: Topology + ?Sized> {
     rel_type: Option<RelTypeId>,
     max: usize,
     pushed: usize,
+    clause: u32,
+    pace: Pace,
 }
 
 impl<'t, P, T: Topology + ?Sized> ShortestPath<'t, P, T> {
@@ -173,7 +175,16 @@ impl<'t, P, T: Topology + ?Sized> ShortestPath<'t, P, T> {
             rel_type,
             max,
             pushed: 0,
+            clause: 0,
+            pace: Pace::default(),
         }
+    }
+
+    /// The `MATCH` clause this expansion belongs to (0 unless set): it skips only relationships
+    /// that clause has bound.
+    pub fn in_clause(mut self, clause: u32) -> Self {
+        self.clause = clause;
+        self
     }
 
     fn fuse(&mut self, error: TraverseError) -> TraverseError {
@@ -199,7 +210,9 @@ impl<P: ProfileSink, T: Topology + ?Sized> ShortestPath<'_, P, T> {
             for rel in stream {
                 let rel = rel?;
                 ctx.profile().record_work(self.id, 1);
-                if frame.edge_in_scope(rel.edge) || search.parents.contains_key(&rel.other) {
+                if frame.edge_in_scope(rel.edge, self.clause)
+                    || search.parents.contains_key(&rel.other)
+                {
                     continue;
                 }
                 search.discover(rel.other, (node, rel.edge), ctx.governor)?;
@@ -231,6 +244,11 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for ShortestPath<'_, P, T
             }
         }
         loop {
+            if self.input.is_some() {
+                if let Err(e) = self.pace.turn(ctx) {
+                    return Err(self.fuse(e));
+                }
+            }
             let Some(input) = self.input.as_mut() else {
                 return Ok(false);
             };
@@ -261,7 +279,7 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for ShortestPath<'_, P, T
             };
             if let Some((nodes, edges)) = path {
                 for &edge in &edges {
-                    frame.push_edge(edge);
+                    frame.push_edge(edge, self.clause);
                 }
                 self.pushed = edges.len();
                 frame.set_slot(self.path_slot, EvalCell::PathRef { nodes, edges });
@@ -661,6 +679,28 @@ mod tests {
                 assert_eq!((paths.len(), work), (0, 1));
             }
         }
+    }
+
+    #[test]
+    fn another_clause_may_walk_a_bound_relationship() {
+        let (_db, topo, n, e) = graph("shortest-clause", 3, &[(0, 1), (1, 2)]);
+        let (a, b, t) = (n[0], n[1], n[2]);
+        let out = Direction::Outgoing;
+        let input = bound_upstream(&topo, a, t);
+        let path = ShortestPath::new(OpId(1), input, &topo, 0, 1, 2, out, None, 3).in_clause(1);
+        let ctx_gov = gov();
+        let profile = CollectProfile::new(4);
+        let ctx = ExecCtx::new(&profile, &ctx_gov, Caps::default());
+        let mut path = path;
+        let mut frame = Frame::new(5, 8);
+        assert!(path.next(&mut frame, &ctx).expect("row"));
+        assert!(matches!(
+            frame.get(2),
+            EvalCell::PathRef { nodes, edges }
+                if *nodes == [a, b, t] && *edges == [e[0], e[1]]
+        ));
+        assert!(!path.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(frame.trail_len(), 0);
     }
 
     /// hashbrown's bucket count for a table of this usable capacity (inverse of its 7/8 rule).

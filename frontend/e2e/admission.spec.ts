@@ -1,7 +1,6 @@
 /** Three runs of the page go to the server, a fourth is refused, and room comes back. */
-import { join } from 'node:path';
 import { expect } from '@playwright/test';
-import { REPOSITORY } from '../scripts/repository.ts';
+import { HARNESS } from '../scripts/outputs.ts';
 import { closing } from './closing.ts';
 import { holding } from './holding.ts';
 import { ended } from './page.ts';
@@ -20,7 +19,7 @@ test('a fourth run is refused and not sent until one of three is released', asyn
     const relay = holding(site.database, { lines: 2, count: 3 });
     later(async () => relay.close());
     const held = await listen(relay.listener);
-    const served = await staticServer(join(REPOSITORY, 'target/frontend/dist'), held);
+    const served = await staticServer(HARNESS, held);
     later(() => served.close());
     const front = { ...served, database: site.database };
     const asked = await loadPage(page, front, [/^request failed: .*\/query net::ERR_ABORTED$/]);

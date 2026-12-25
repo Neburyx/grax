@@ -19,7 +19,7 @@ use crate::kv::identity::{
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::lifecycle::MaintenanceOutcome;
 use crate::kv::lifecycle::{
-    database_physical_bytes, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
+    database_physical_bytes, flush_parent, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
     MeasurementAvailability, SelectedDatabaseLifecycle,
 };
 #[cfg(any(test, feature = "fault-injection"))]
@@ -58,7 +58,7 @@ use grax_core::{
     ActiveServiceClaim, CancellationToken, DatabaseId, Deadline, EdgeId, EdgeSnapshot, LabelId,
     MemoryGovernor, MemoryOwner, NodeId, NodeSnapshot, PropKeyId, RelTypeId, Reservation, Value,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "fault-injection"))]
 use std::sync::atomic::AtomicUsize;
@@ -68,8 +68,11 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 
 mod backup;
+mod consistency;
 mod health;
+pub(crate) mod index_summary;
 mod resume;
+use consistency::consistency_in;
 use resume::{Resume, ResumePositions};
 #[cfg(test)]
 mod edge_creation_tests;
@@ -207,12 +210,6 @@ impl Default for WriteLimits {
 #[derive(Clone)]
 pub(crate) enum PoisonReason {
     WriteTooLarge(String),
-    IndexEncoding {
-        label: LabelId,
-        prop: PropKeyId,
-        node: NodeId,
-        reason: String,
-    },
     /// A bulk ingest's edge-id allocator overflowed, or a write unwound after staging a row. It
     /// also names a counter flush skipped by an unwind of the `ingest` closure, which is then
     /// recorded as [`Self::PartialWrite`] holding this error or an earlier one.
@@ -235,17 +232,6 @@ impl PoisonReason {
     pub(crate) fn into_error(self) -> StorageError {
         match self {
             PoisonReason::WriteTooLarge(reason) => StorageError::WriteTooLarge { reason },
-            PoisonReason::IndexEncoding {
-                label,
-                prop,
-                node,
-                reason,
-            } => StorageError::IndexEncodingError {
-                label,
-                prop,
-                node,
-                reason,
-            },
             PoisonReason::CounterFlushFailed(name) => StorageError::CounterOverflow(name),
             PoisonReason::CounterResourceFailed(limit) => StorageError::Resource(limit),
             PoisonReason::PartialWrite(error) => *error,
@@ -703,6 +689,25 @@ impl SegmentGate {
     }
 }
 
+/// **Test seam**: the in-segment barrier alone. It holds nothing of the database, so whoever keeps
+/// it does not keep the database from closing.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub struct SegmentGateForTest(Arc<SegmentGate>);
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl SegmentGateForTest {
+    /// How many segments have blocked at the barrier.
+    pub fn arrivals(&self) -> u64 {
+        self.0.arrivals()
+    }
+
+    /// Disarm it and wake the blocked segment.
+    pub fn release(&self) {
+        self.0.release();
+    }
+}
+
 #[cfg(any(test, feature = "fault-injection"))]
 type GapHook = Box<dyn FnOnce(&Database) + Send>;
 
@@ -803,7 +808,7 @@ struct DatabaseInner {
     post_commit_wakes: AtomicU64,
     /// In-segment barrier for deterministic cross-crate tests (always present; `_for_test` naming
     /// signals test-only use). Unused in production paths.
-    seg_gate: SegmentGate,
+    seg_gate: Arc<SegmentGate>,
     /// Test seam: a barrier between the scheduler's discovery batches, which holds no write lane.
     #[cfg(any(test, feature = "fault-injection"))]
     batch_gate: SegmentGate,
@@ -892,7 +897,8 @@ pub type StoreRows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
 impl Database {
     /// Create a new database, generating and persisting a fresh lineage UUID. It refuses a target
     /// that already exists, whatever its kind, with a typed refusal: it never replaces, truncates,
-    /// re-keys or adopts one.
+    /// re-keys or adopts one. If the folder that holds the new store cannot be flushed, the create
+    /// returns that error and leaves the store it made in place.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::create_with_limits(path, WriteLimits::default())
     }
@@ -984,6 +990,8 @@ impl Database {
         initialize_fresh_database(&owner, uuid)?;
         after_initialization(&owner)?;
         let path = admission.target().lock_identity().to_path_buf();
+        // The engine flushes the store's own directory, not the entry that names it.
+        flush_parent(&path)?;
         let path_lock = admission.into_path_lock();
 
         Ok(Self::assemble(
@@ -1885,7 +1893,7 @@ impl Database {
                 scheduler_gate: SchedulerGate::default(),
                 serving_claim: ActiveServiceClaim::new(),
                 post_commit_wakes: AtomicU64::new(0),
-                seg_gate: SegmentGate::new(),
+                seg_gate: Arc::new(SegmentGate::new()),
                 #[cfg(any(test, feature = "fault-injection"))]
                 batch_gate: SegmentGate::new(),
                 #[cfg(any(test, feature = "fault-injection"))]
@@ -1920,6 +1928,12 @@ impl Database {
     /// How many segments have blocked on the armed test barrier (observability for the unit tests).
     pub fn segment_gate_arrivals_for_test(&self) -> u64 {
         self.core.seg_gate.arrivals()
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn segment_gate_for_test(&self) -> SegmentGateForTest {
+        SegmentGateForTest(Arc::clone(&self.core.seg_gate))
     }
 
     /// How many discovery attempts the scheduler has made so far, whether the batch was collected or
@@ -2460,7 +2474,7 @@ impl Database {
             governor: &self.core.governor,
             limits: self.core.limits,
             effects_sink: self.core.effects_sink.as_ref(),
-            overlay: std::cell::RefCell::new(Vec::new()),
+            overlay: Default::default(),
             mutation_count: std::cell::Cell::new(0),
             byte_count: std::cell::Cell::new(0),
             poisoned: std::cell::RefCell::new(None),
@@ -2594,15 +2608,19 @@ impl Database {
         label: &str,
         prop: &str,
     ) -> Result<IndexRegistration, StorageError> {
-        let w = self.begin_write()?;
-        let registration = w.create_index_named_impl(label, prop)?;
-        // `registration` is captured from the write view above but is NOT visible to any caller until
-        // `commit()` returns `Ok`: a failed commit propagates via `?` here and drops it unread, so no
-        // job id or record ever escapes a non-durable transaction. The scheduler wake that
-        // `apply_create_index` flagged fires from inside `commit()` at the commit boundary — never
-        // here, and never before durable commit.
-        w.commit()?;
-        Ok(registration)
+        IndexStatement(self.begin_write()?).create(label, prop)
+    }
+
+    /// Takes the write lane for one `CREATE INDEX` or `DROP INDEX` that `cancel` or `deadline` can
+    /// refuse, both while it waits and before it commits, as [`Database::begin_write_controlled`]
+    /// does. The statement is planned through [`IndexStatement::view`] and then committed by it.
+    pub fn begin_index_statement(
+        &self,
+        cancel: &CancellationToken,
+        deadline: Option<Deadline>,
+    ) -> Result<IndexStatement<'_>, StorageError> {
+        self.begin_write_controlled(cancel, deadline)
+            .map(IndexStatement)
     }
 
     /// `DROP INDEX` on `(label, prop)` (P3 scope item 6, ADR-060): withdraws the logical mapping,
@@ -2648,6 +2666,21 @@ impl Database {
         // `create_index_named` exactly.
         w.commit()?;
         Ok(registration)
+    }
+
+    /// `DROP INDEX` by name: the drop counterpart of [`Database::create_index_named`]. **One**
+    /// write transaction interns or resolves both names, withdraws the definition and captures the
+    /// cleanup job's record, so a drop that fails stores neither name. Errors
+    /// [`StorageError::IndexNotFound`] if there is no current definition.
+    ///
+    /// A definition made by id can sit over names never stored; the names a drop then stores count
+    /// against the same write limits as the withdrawal.
+    pub fn drop_index_named(
+        &self,
+        label: &str,
+        prop: &str,
+    ) -> Result<IndexRegistration, StorageError> {
+        IndexStatement(self.begin_write()?).drop_index(label, prop)
     }
 
     /// Run one bounded segment of `job_id`'s backfill (`Create`) or cleanup (`Drop`) work (P3 scope
@@ -2748,7 +2781,9 @@ impl Database {
                         .record(budget.totals());
                 }
                 drop(budget);
-            })?;
+            })
+            // Maintenance reports the cause: what a failed commit left is its own to say.
+            .map_err(|failure| failure.error)?;
         }
         Ok(outcome)
     }
@@ -2978,14 +3013,16 @@ impl Database {
     /// # Errors
     ///
     /// A failure before anything of this call's committed is returned as it is, and nothing
-    /// changed, unless it is the engine's commit itself that failed.
+    /// changed, unless the engine's commit failed without proving that nothing was written. A
+    /// conflict proves it (the engine turns the commit away while validating it) and counts as a
+    /// failure ahead of that commit.
     /// [`StorageError::WriteTooLarge`] for a generation left `Failed` is returned only when nothing
     /// else stopped the call: as it is if nothing committed, and otherwise as
     /// [`StorageError::PartialCompletion`] with the jobs created and [`CommitOutcome::Definite`]. A
     /// later failure ahead of a commit (a refused or cancelled wait for the lane included) is
     /// returned as [`StorageError::PartialCompletion`] with the cleanup jobs the committed
-    /// transactions created and [`CommitOutcome::Definite`]. A failure **of a commit itself** (I/O,
-    /// a full device, stopped writes, corruption, a conflict) is returned as
+    /// transactions created and [`CommitOutcome::Definite`]. Any other failure **of a commit
+    /// itself** (I/O, a full device, stopped writes, corruption) is returned as
     /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Unknown`], not as
     /// [`StorageError::Io`], [`StorageError::Busy`] or the like, which are its cause.
     /// [`StorageError::code`] gives the cause's code, but [`StorageError::Io`],
@@ -3221,12 +3258,14 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// A failure before anything was deleted is returned as it is, and nothing changed, unless it
-    /// is the engine's commit itself that failed. Once a chunk has committed, a failure before a
+    /// A failure before anything was deleted is returned as it is, and nothing changed, unless the
+    /// engine's commit failed without proving that nothing was written. A conflict proves it (the
+    /// engine turns the commit away while validating it) and counts as a failure ahead of that
+    /// commit. Once a chunk has committed, a failure before a
     /// later chunk's engine commit (a refused or cancelled wait for the lane, a read error) is
     /// [`StorageError::PartialCompletion`] with [`CommitOutcome::Definite`] and `Pruned` counting
-    /// the rows of the committed chunks; those stay deleted. An error from the engine's commit
-    /// itself, on any chunk, is that wrapper with [`CommitOutcome::Unknown`], and `Pruned` counts
+    /// the rows of the committed chunks; those stay deleted. Any other error from the engine's
+    /// commit, on any chunk, is that wrapper with [`CommitOutcome::Unknown`], and `Pruned` counts
     /// the earlier chunks alone, which may be none. [`StorageError::code`] gives the cause's code,
     /// but [`StorageError::Io`], [`StorageError::NoSpace`], [`StorageError::BackgroundFailure`] and
     /// [`StorageError::WriteStopped`] share one, so a caller that needs the exact failure or the
@@ -3469,10 +3508,12 @@ impl Database {
     /// longer raises a signal. A figure that could not be read is listed in `unverified`, never
     /// counted as clear. See [`crate::MemoryPressure`] for what the result does not show.
     pub fn memory_pressure(&self) -> Result<crate::MemoryPressure, StorageError> {
-        Ok(crate::pressure::classify(
-            &self.core.thresholds,
-            &self.memory_accounting()?,
-        ))
+        Ok(self.classify_pressure(&self.memory_accounting()?))
+    }
+
+    /// [`Database::memory_pressure`] of an accounting already read.
+    pub fn classify_pressure(&self, accounting: &crate::MemoryAccounting) -> crate::MemoryPressure {
+        crate::pressure::classify(&self.core.thresholds, accounting)
     }
 
     /// [`Database::memory_pressure`] with one engine property's answer replaced, as
@@ -4735,6 +4776,39 @@ impl Batch<'_, '_> {
 
 // ---- explicit write transaction -----------------------------------------------------------
 
+/// The write lane held for one index statement: nothing else can be written through it, so the
+/// statement commits alone. Dropping it releases the lane and stores nothing.
+pub struct IndexStatement<'db>(WriteTxn<'db>);
+
+impl IndexStatement<'_> {
+    /// The store as the statement finds it.
+    pub fn view(&self) -> LocalRead<'_> {
+        self.0.local_read()
+    }
+
+    /// [`Database::create_index_named`], in this transaction, which it commits.
+    pub fn create(self, label: &str, prop: &str) -> Result<IndexRegistration, StorageError> {
+        let registration = self.0.create_index_named_impl(label, prop)?;
+        // Not visible to any caller until `commit()` returns `Ok`: a failed commit drops it unread.
+        // The scheduler wake fires from inside `commit()`, never before the durable commit.
+        self.0.commit()?;
+        Ok(registration)
+    }
+
+    /// [`Database::drop_index_named`], in this transaction, which it commits.
+    pub fn drop_index(self, label: &str, prop: &str) -> Result<IndexRegistration, StorageError> {
+        let label_id = self.0.intern_label(label)?;
+        let prop_id = self.0.intern_propkey(prop)?;
+        let registration = self.0.drop_index_registered_impl(label_id, prop_id)?;
+        self.0.commit()?;
+        Ok(registration)
+    }
+}
+
+/// The names a transaction interned, each with its id and its place in the order of first
+/// interning.
+type NameOverlay = HashMap<(DictKind, String), (u32, usize)>;
+
 /// An explicit multi-statement write transaction (ADR-065). Holds the `WriteGate` permit and the
 /// selected write session; reads via [`WriteTxn::local_read`] observe uncommitted same-txn writes.
 /// Dropping without `commit` aborts.
@@ -4751,13 +4825,12 @@ pub struct WriteTxn<'db> {
     effects_sink: &'db dyn EffectsSink,
     /// Names/ids interned in this txn, merged into the shared cache only after a successful
     /// commit (ADR-041) — never mutated on rollback/abort.
-    overlay: std::cell::RefCell<Vec<(DictKind, String, u32)>>,
+    overlay: std::cell::RefCell<NameOverlay>,
     /// Cumulative logical mutation/byte counts, checked against `limits` on every mutating call.
     mutation_count: std::cell::Cell<u64>,
     byte_count: std::cell::Cell<u64>,
-    /// Set once a cap is crossed, a governed growth is refused, an `Online` index encoding fails,
-    /// a counter flush fails or a write fails partway; the txn is rollback-only from then
-    /// on (durability.md §5, ADR-030).
+    /// Set once a cap is crossed, a governed growth is refused, a counter flush fails or a write
+    /// fails partway; the txn is rollback-only from then on (durability.md §5).
     poisoned: std::cell::RefCell<Option<PoisonReason>>,
     /// Set by [`IngestGuard::acquire`] for the exact duration of one [`WriteTxn::ingest`] call
     /// (the borrowing-batch acquisition attempt itself, through the unconditional deferred-counter
@@ -4845,34 +4918,12 @@ impl<'db> WriteTxn<'db> {
     /// already covers every poison reason, including the ones
     /// [`crate::read::LocalRead::check_ingest_policy`] specifically matches on) — dictionary
     /// interning already calls `check_not_poisoned`, so the only piece it was missing is this one.
+    /// The edge deletes are refused too: they would lower counters the batch has yet to write.
     fn check_ingest_active(&self) -> Result<(), StorageError> {
         if self.ingest_active.get() {
             return Err(StorageError::BulkIngestActive);
         }
         Ok(())
-    }
-
-    /// Poison the txn with an `Online`-generation encoding failure (ADR-030: "fails the entire user
-    /// transaction," not just this one call) and return the error to propagate. Any writes this
-    /// specific call already made stay in the uncommitted write transaction, but `commit()` will
-    /// now refuse — the same "poison, don't roll back the call's own writes, let `commit()` refuse"
-    /// contract [`WriteTxn::charge`] uses for `WriteTooLarge`.
-    fn poison_index_encoding(
-        &self,
-        label: LabelId,
-        prop: PropKeyId,
-        node: NodeId,
-        reason: String,
-    ) -> StorageError {
-        let poison = PoisonReason::IndexEncoding {
-            label,
-            prop,
-            node,
-            reason,
-        };
-        let err = poison.clone().into_error();
-        *self.poisoned.borrow_mut() = Some(poison);
-        err
     }
 
     /// Charge a mutation's deterministic logical cost. Crossing either cap (or overflowing the
@@ -4936,10 +4987,9 @@ impl<'db> WriteTxn<'db> {
         }
     }
 
-    /// Charge a mutation's cost on success; on an `Online`-generation encoding failure, poison the
-    /// txn (ADR-030) instead of just returning the plain error. Any other error propagates without
-    /// poisoning here; the [`WriteGuard`] around the write does that if a row was staged, so e.g.
-    /// `MissingNode` stays retryable in the same txn.
+    /// Charge a mutation's cost on success. An error passes through without poisoning here; the
+    /// [`WriteGuard`] around the write does that if a row was staged, so a refusal that came
+    /// first, e.g. `MissingNode` or an unencodable value, stays retryable in the same txn.
     fn charge_or_poison(
         &self,
         result: Result<WriteCost, StorageError>,
@@ -4953,19 +5003,9 @@ impl<'db> WriteTxn<'db> {
         &self,
         result: Result<(T, WriteCost), StorageError>,
     ) -> Result<T, StorageError> {
-        match result {
-            Ok((val, cost)) => {
-                self.charge(cost)?;
-                Ok(val)
-            }
-            Err(StorageError::IndexEncodingError {
-                label,
-                prop,
-                node,
-                reason,
-            }) => Err(self.poison_index_encoding(label, prop, node, reason)),
-            Err(e) => Err(e),
-        }
+        let (val, cost) = result?;
+        self.charge(cost)?;
+        Ok(val)
     }
 
     fn touch_topology(&self, node: NodeId) {
@@ -4998,7 +5038,7 @@ impl<'db> WriteTxn<'db> {
     /// ([`PoisonReason::into_error`]), permanently, for the rest of this transaction's life. The
     /// cleared active interval must never be read as "safe to read this transaction's
     /// structurally-written-but-counter-incomplete state." Every *other* poison reason
-    /// (`WriteTooLarge`, `WriteMemoryRefused`, `IndexEncoding`) is unrelated to counter integrity
+    /// (`WriteTooLarge`, `WriteMemoryRefused`) is unrelated to counter integrity
     /// and does not block reads here. See
     /// `local_read_every_operation_matrix_rejects_during_active_ingest_regardless_of_construction_time`
     /// / `ingest_captured_read_view_during_batch_fails_with_typed_policy_not_silently_stale` /
@@ -5099,6 +5139,22 @@ impl<'db> WriteTxn<'db> {
         StoreCatalog::from_local(self.dict, self.local_read())
     }
 
+    /// The id of `name` without a read of the store: from the shared cache, or from this
+    /// transaction's own earlier call.
+    fn known_id(&self, kind: DictKind, name: &str) -> Option<u32> {
+        self.dict.get_id(kind, name).or_else(|| {
+            let overlay = self.overlay.borrow();
+            overlay.get(&(kind, name.to_owned())).map(|&(id, _)| id)
+        })
+    }
+
+    /// Holds `name` for publication after the commit. Only for a name `known_id` does not know.
+    fn record_name(&self, kind: DictKind, name: &str, id: u32) {
+        let mut overlay = self.overlay.borrow_mut();
+        let at = overlay.len();
+        overlay.insert((kind, name.to_owned()), (id, at));
+    }
+
     /// Intern a label name, allocating a fresh `LabelId` if unseen (cache fast path; falls back to
     /// / writes the durable dictionary tables; recorded in the overlay for post-commit publish).
     /// A new interning is charged against the write caps like any other mutation (governs the
@@ -5106,7 +5162,7 @@ impl<'db> WriteTxn<'db> {
     pub fn intern_label(&self, name: &str) -> Result<LabelId, StorageError> {
         self.check_ingest_active()?;
         self.check_not_poisoned()?;
-        if let Some(id) = self.dict.get_id(DictKind::Label, name) {
+        if let Some(id) = self.known_id(DictKind::Label, name) {
             return Ok(LabelId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
@@ -5114,16 +5170,14 @@ impl<'db> WriteTxn<'db> {
             intern_neutral(session, CfId::LabelFwd, CfId::LabelRev, M_NEXT_LABEL, name)
         })?;
         self.charge(cost)?;
-        self.overlay
-            .borrow_mut()
-            .push((DictKind::Label, name.to_string(), id));
+        self.record_name(DictKind::Label, name, id);
         Ok(LabelId(id))
     }
     /// Intern a relationship-type name (same contract as [`WriteTxn::intern_label`]).
     pub fn intern_reltype(&self, name: &str) -> Result<RelTypeId, StorageError> {
         self.check_ingest_active()?;
         self.check_not_poisoned()?;
-        if let Some(id) = self.dict.get_id(DictKind::RelType, name) {
+        if let Some(id) = self.known_id(DictKind::RelType, name) {
             return Ok(RelTypeId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
@@ -5137,16 +5191,14 @@ impl<'db> WriteTxn<'db> {
             )
         })?;
         self.charge(cost)?;
-        self.overlay
-            .borrow_mut()
-            .push((DictKind::RelType, name.to_string(), id));
+        self.record_name(DictKind::RelType, name, id);
         Ok(RelTypeId(id))
     }
     /// Intern a property-key name (same contract as [`WriteTxn::intern_label`]).
     pub fn intern_propkey(&self, name: &str) -> Result<PropKeyId, StorageError> {
         self.check_ingest_active()?;
         self.check_not_poisoned()?;
-        if let Some(id) = self.dict.get_id(DictKind::PropKey, name) {
+        if let Some(id) = self.known_id(DictKind::PropKey, name) {
             return Ok(PropKeyId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
@@ -5160,9 +5212,7 @@ impl<'db> WriteTxn<'db> {
             )
         })?;
         self.charge(cost)?;
-        self.overlay
-            .borrow_mut()
-            .push((DictKind::PropKey, name.to_string(), id));
+        self.record_name(DictKind::PropKey, name, id);
         Ok(PropKeyId(id))
     }
 
@@ -5201,6 +5251,7 @@ impl<'db> WriteTxn<'db> {
         Ok(id)
     }
     pub fn delete_edge(&self, edge: EdgeId) -> Result<(), StorageError> {
+        self.check_ingest_active()?;
         self.check_not_poisoned()?;
         let mut tables = self.batch_core()?;
         let endpoints = batch_read_edge_rec(&tables, edge)?.map(|r| (r.src, r.dst));
@@ -5229,6 +5280,7 @@ impl<'db> WriteTxn<'db> {
     /// (`MemoryOwner::DetachStaging`) so an oversized scan surfaces as a resource error rather than
     /// an unbounded `Vec` — durability.md §5.
     pub fn detach_delete(&self, node: NodeId) -> Result<(), StorageError> {
+        self.check_ingest_active()?;
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
         let cost = self.all_or_nothing(|| {
@@ -5563,13 +5615,15 @@ impl<'db> WriteTxn<'db> {
     /// and expiry: it is never reinterpreted as either. Certainty has a later boundary, the engine's
     /// own commit, which is the last step of that call: a failure ahead of it, inside the session or
     /// before it, changed nothing, and an error from it leaves it unknown whether the writes are
-    /// durable.
+    /// durable and is returned as [`StorageError::CommitUnknown`]. A conflict the engine reports
+    /// from validating the commit wrote nothing and is [`StorageError::Busy`].
     #[doc(hidden)]
     pub fn commit_with_fallible_entry(
         mut self,
         on_commit_entry: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<u64, StorageError> {
-        Ok(self.commit_inner(on_commit_entry)?)
+        self.commit_inner(on_commit_entry)
+            .map_err(CommitError::into_public)
     }
 
     fn commit_inner(
@@ -5606,8 +5660,12 @@ impl<'db> WriteTxn<'db> {
         // crate-only test fault seam is caught, the affected entry invalidated, and its budget rolled
         // back) — so a skipped or catchably-failed publish leaves the cache safely behind durable
         // state and can never suppress the wake below or deny the caller its committed result.
-        for (kind, name, id) in self.overlay.borrow().iter() {
-            self.dict.publish(*kind, name, *id);
+        // Promised: names publish in the order the transaction first interned them.
+        let overlay = self.overlay.borrow();
+        let mut names: Vec<_> = overlay.iter().collect();
+        names.sort_unstable_by_key(|(_, &(_, at))| at);
+        for ((kind, name), &(id, _)) in names {
+            self.dict.publish(*kind, name, id);
         }
         let accum = self.effects.borrow();
         self.effects_sink.consume(CommitEffects {
@@ -5642,6 +5700,16 @@ impl<'db> WriteTxn<'db> {
         (self.mutation_count.get(), self.byte_count.get())
     }
 
+    /// Whether this txn has used `1/divisor` of either write limit. A caller that joins independent
+    /// statements in one txn uses it to stop before their sum reaches a limit that each would fit.
+    #[doc(hidden)]
+    pub fn used_fraction_of_limits(&self, divisor: u64) -> bool {
+        let (mutations, bytes) = self.mutation_progress();
+        let limits = self.core.limits;
+        mutations >= limits.max_write_mutations / divisor
+            || bytes >= limits.max_write_bytes / divisor
+    }
+
     /// Is this txn poisoned (rollback-only) right now? (write-coalescing Story 2 code review round
     /// 1, finding 3.) `mutation_progress()` alone is NOT a sufficient poisoning signal:
     /// `charge`'s `WriteTooLarge` path deliberately poisons WITHOUT updating `mutation_count`/
@@ -5662,16 +5730,18 @@ impl<'db> WriteTxn<'db> {
     /// Advance `commit_seq` by one and fsync (`Immediate`). Returns the new `commit_seq`. Refuses
     /// before consuming the selected session if an earlier failure made the transaction
     /// rollback-only, so commit never preserves an earlier prefix (durability.md §5). The error is
-    /// that failure's: `WriteTooLarge`, the typed resource error of a refused governed growth, an
-    /// index encoding or counter error, or the original error of a write that failed partway. The
+    /// that failure's: `WriteTooLarge`, the typed resource error of a refused governed growth, a
+    /// counter error, or the original error of a write that failed partway. The
     /// transaction's governed reservation is released when it ends, before the write lane is handed
     /// on. After a successful commit, and while the `WriteGate` permit is still held, interned
     /// names are published and accumulated [`CommitEffects`] are delivered. Both are
     /// best-effort/infallible and cannot turn the `Ok` into an `Err` (ADR-036/041/048). A failure ahead of the engine's
     /// commit changed nothing; an error from that commit leaves it unknown whether the writes are
-    /// durable.
+    /// durable and is returned as [`StorageError::CommitUnknown`], unless the engine reports it from
+    /// validating the commit, which writes nothing.
     pub fn commit(mut self) -> Result<u64, StorageError> {
-        Ok(self.commit_inner(|| Ok(()))?)
+        self.commit_inner(|| Ok(()))
+            .map_err(CommitError::into_public)
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -5737,15 +5807,23 @@ fn batch_apply_create_node(
     labels.dedup_by_key(|l| l.get());
     let props = strip_nulls(props);
 
-    let mut cost = WriteCost::default();
-    let node_id = batch_alloc_meta(tables, M_NEXT_NODE)?;
-    cost.add(0, 8); // tallied with the count-bump below, as one logical unit (unchanged total)
-
+    // Before the id is allocated, so that a refused create stages nothing.
     let pairs: Vec<(u32, u32, &Value)> = labels
         .iter()
         .flat_map(|l| props.iter().map(move |(k, v)| (l.get(), k.get(), v)))
         .collect();
-    batch_validate_online_encodability(tables, node_id, &pairs)?;
+    if let Err(mut refusal) = batch_validate_online_encodability(tables, 0, &pairs) {
+        // Read only now, so a create that succeeds costs no extra read.
+        if let StorageError::IndexEncodingError { node, .. } = &mut refusal {
+            let next = batch_read_u64(tables, CfId::Meta, LogicalValue::Utf8(M_NEXT_NODE))?;
+            *node = NodeId(next);
+        }
+        return Err(refusal);
+    }
+
+    let mut cost = WriteCost::default();
+    let node_id = batch_alloc_meta(tables, M_NEXT_NODE)?;
+    cost.add(0, 8); // tallied with the count-bump below, as one logical unit (unchanged total)
 
     batch_counter_inc_meta(tables, M_NODE_COUNT)?;
     cost.add(1, 8);
@@ -6482,6 +6560,28 @@ fn read_node_rec_neutral(
     Ok(Some(decode(bytes)?))
 }
 
+/// What an index build reads at `node`: the key of its `prop` value, nothing if it has none, or
+/// the message that fails the build. That message is short, to fit the room
+/// [`create_segment_reserve`] keeps, and holds no decoder text. A read that fails in the engine is
+/// returned as the store's error.
+fn node_index_key(
+    reader: &impl PointRead,
+    node: u64,
+    prop: PropKeyId,
+) -> Result<Result<Option<Vec<u8>>, String>, StorageError> {
+    let problem = match read_node_rec_neutral(reader, NodeId(node)) {
+        Ok(Some(record)) => match record.props.get(&prop).map(order_key::encode).transpose() {
+            Ok(key) => return Ok(Ok(key)),
+            Err(error) => error.to_string(),
+        },
+        Ok(None) => "record is missing".to_owned(),
+        // Only a row's own bytes make a `Codec`: the engine's statuses never become one.
+        Err(StorageError::Codec(_)) => "record is unreadable".to_owned(),
+        Err(error) => return Err(error),
+    };
+    Ok(Err(format!("node {node}: {problem}")))
+}
+
 /// The neutral inverse-composition of Pass 2's deletion helpers (Phase R Slice 5 sub-slice 5b
 /// Story 5): identical governed preflight (governor-reserved dedup scan, distinct-edge cap, early
 /// stop, self-loop dedup via `HashSet`) over `BorrowingTraversal` instead of raw selected-engine
@@ -6522,7 +6622,7 @@ fn batch_apply_detach_delete(
                 .map_err(|_| StorageError::Corrupt("out_adj key not 20 bytes".to_owned()))?;
             let (_, e) = split_out(key);
             if edge_ids.insert(e) {
-                reservation.try_grow(8)?;
+                charge_id_set(&mut reservation, &edge_ids)?;
             }
             if edge_ids.len() as u64 > max_detach_relationships {
                 break;
@@ -6538,7 +6638,7 @@ fn batch_apply_detach_delete(
                 .map_err(|_| StorageError::Corrupt("in_adj key not 20 bytes".to_owned()))?;
             let (_, e) = split_out(key);
             if edge_ids.insert(e) {
-                reservation.try_grow(8)?;
+                charge_id_set(&mut reservation, &edge_ids)?;
             }
             if edge_ids.len() as u64 > max_detach_relationships {
                 break;
@@ -6553,13 +6653,28 @@ fn batch_apply_detach_delete(
             ),
         });
     }
-    drop(reservation); // preflight buffer no longer needed once we proceed to mutate
     let mut cost = WriteCost::default();
     for e in edge_ids {
         cost.merge(batch_apply_delete_edge(tables, EdgeId(e))?);
     }
+    drop(reservation); // the loop consumed the set; its table is freed
     cost.merge(batch_apply_delete_node(tables, node)?);
     Ok(cost)
+}
+
+/// Grows `reservation` to the size of `ids`' table: a power of two of buckets, at most seven eighths
+/// of them in use, each an id and a control byte.
+fn charge_id_set(
+    reservation: &mut Reservation,
+    ids: &std::collections::HashSet<u64>,
+) -> Result<(), StorageError> {
+    let buckets = (ids.capacity() * 8 / 7).next_power_of_two();
+    let bytes = buckets * (size_of::<u64>() + 1);
+    let more = bytes.saturating_sub(reservation.bytes());
+    if more > 0 {
+        reservation.try_grow(more)?;
+    }
+    Ok(())
 }
 
 /// The neutral label-mutation implementation (Phase R Slice 5 sub-slice 5b Story 6): idempotent
@@ -6661,9 +6776,7 @@ pub(crate) fn is_job_error(error: &StorageError) -> bool {
     match error {
         // Every `Codec` a segment can meet comes from a row's bytes or the adapter's own checks:
         // the engine's statuses never become one.
-        StorageError::Codec(_)
-        | StorageError::MissingNode(_)
-        | StorageError::IndexJobNotFound { .. } => true,
+        StorageError::Codec(_) | StorageError::IndexJobNotFound { .. } => true,
         StorageError::Corrupt(text) => {
             text.starts_with(CATALOG_ROW_MISSING)
                 || text.starts_with(DAMAGED_VALUE_COUNT)
@@ -6857,76 +6970,6 @@ fn apply_drop_index(
     // A committed DROP INDEX registration is new scheduler work (cleanup) — wake on commit.
     cost.scheduler_work = true;
     Ok((cleanup_job_id, cost))
-}
-
-/// The base-storage cross-table invariants, read through the one lease `lease`.
-fn consistency_in(lease: &SnapshotLease) -> Result<(), StorageError> {
-    let edges = lease.entry_count(CfId::Edges)?;
-    let nodes = lease.entry_count(CfId::Nodes)?;
-    let stored_nodes = crate::read::meta_u64(lease, M_NODE_COUNT)?;
-    let stored_edges = crate::read::meta_u64(lease, M_EDGE_COUNT)?;
-
-    let check = |name: &str, a: u64, b: u64| -> Result<(), StorageError> {
-        if a == b {
-            Ok(())
-        } else {
-            Err(StorageError::Corrupt(format!(
-                "consistency: {name} ({a}) != expected ({b})"
-            )))
-        }
-    };
-    // stored count == actual record count
-    check("node_count vs NODES.len", stored_nodes, nodes)?;
-    check("edge_count vs EDGES.len", stored_edges, edges)?;
-    // every edge has exactly its three adjacency entries (B out/in + one E pair) — no torn create
-    check(
-        "out_adj.len vs edges",
-        lease.entry_count(CfId::OutAdj)?,
-        edges,
-    )?;
-    check(
-        "in_adj.len vs edges",
-        lease.entry_count(CfId::InAdj)?,
-        edges,
-    )?;
-    check(
-        "out_pair.len vs edges",
-        lease.entry_count(CfId::OutPair)?,
-        edges,
-    )?;
-    // degree counters: every edge contributes one out-degree and one in-degree
-    let degree_sum = |dir: u8| -> Result<u64, StorageError> {
-        let mut cursor = lease.traverse(CfId::Degree, TraversalBounds::UNBOUNDED)?;
-        let mut sum = 0u64;
-        while let Some(entry) = cursor.next_entry()? {
-            if crate::fixed_key::<13>(CfId::Degree, entry.key())?[8] == dir {
-                let value: [u8; 8] = entry
-                    .value()
-                    .try_into()
-                    .map_err(|_| StorageError::Codec("degree value not 8 bytes".to_owned()))?;
-                sum = sum
-                    .checked_add(u64::from_be_bytes(value))
-                    .ok_or(StorageError::CounterOverflow("degree_sum"))?;
-            }
-        }
-        Ok(sum)
-    };
-    check("out-degree sum vs edges", degree_sum(0)?, edges)?;
-    check("in-degree sum vs edges", degree_sum(1)?, edges)?;
-    // reltype counts sum to the edge total
-    let mut rc_sum = 0u64;
-    let mut cursor = lease.traverse(CfId::StatReltypeCount, TraversalBounds::UNBOUNDED)?;
-    while let Some(entry) = cursor.next_entry()? {
-        let value: [u8; 8] = entry
-            .value()
-            .try_into()
-            .map_err(|_| StorageError::Codec("stat_reltype_count value not 8 bytes".to_owned()))?;
-        rc_sum = rc_sum
-            .checked_add(u64::from_be_bytes(value))
-            .ok_or(StorageError::CounterOverflow("reltype_sum"))?;
-    }
-    check("reltype_count sum vs edges", rc_sum, edges)?;
-    Ok(())
 }
 
 /// Every durable row of the index definition and job families, read through the one lease `lease`.
@@ -8002,8 +8045,7 @@ fn run_create_segment(
         }
         let node = nodes[position];
         position += 1;
-        let rec = read_node_rec_neutral(tables, NodeId(node))?
-            .ok_or(StorageError::MissingNode(NodeId(node)))?;
+        let key = node_index_key(tables, node, job.prop)?;
         // A node is passed only if the progress rows at it still fit, else the segment ends at the
         // last node it could afford. The first node is charged exactly, not pre-judged.
         let advanced = watermark != row.watermark;
@@ -8018,7 +8060,7 @@ fn run_create_segment(
                 _ => false,
             })
         };
-        let Some(value) = rec.props.get(&job.prop) else {
+        let Some(key) = key.transpose() else {
             if advanced
                 && !budget.finalization_fits(create_rows_cost(row, job, node, None)?)
                 && stop_fits(budget, watermark)?
@@ -8029,7 +8071,7 @@ fn run_create_segment(
             watermark = Some(node);
             continue;
         };
-        match order_key::encode(value) {
+        match key {
             Ok(enc) => {
                 // The entry key is `8 + enc + 8` bytes and its value's count as many, both known
                 // before anything is written.
@@ -8069,8 +8111,8 @@ fn run_create_segment(
                     break;
                 }
             }
-            Err(e) => {
-                let error = Some(format!("node {node}: {e}"));
+            Err(failure) => {
+                let error = Some(failure);
                 if advanced
                     && !budget.finalization_fits(create_rows_cost(
                         row,
@@ -11304,7 +11346,7 @@ mod phase5_tests {
 
         let refused = Database::run_prune_admitted_phase(w, 0, scope, None)
             .map(|(deleted, _)| deleted)
-            .map_err(StorageError::from);
+            .map_err(|failure| failure.error);
 
         assert!(
             matches!(refused, Err(StorageError::Corrupt(_))),
@@ -11742,6 +11784,105 @@ mod phase5_tests {
         );
         drop(view);
         owned.close().unwrap();
+    }
+
+    /// However often a transaction interns a name, the shared cache is charged for it once.
+    #[test]
+    fn a_name_interned_again_in_one_transaction_is_cached_and_charged_once() {
+        let owned = owned_db("intern-repeated-name");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let first = w.intern_label("Person").unwrap();
+        for _ in 0..100 {
+            assert_eq!(w.intern_label("Person").unwrap(), first);
+            w.intern_reltype("KNOWS").unwrap();
+            w.intern_propkey("email").unwrap();
+        }
+        assert_eq!(w.overlay.borrow().len(), 3);
+        w.commit().unwrap();
+
+        let entries: usize = ["Person", "KNOWS", "email"]
+            .iter()
+            .map(|name| name.len() + 24)
+            .sum();
+        assert_eq!(db.dict_cache_used_bytes_for_test(), entries);
+        db.core.dict.publish(DictKind::Label, "Person", first.get());
+        assert_eq!(db.dict_cache_used_bytes_for_test(), entries);
+        owned.close().unwrap();
+    }
+
+    /// Names of every kind, each interned twice, reach the cache in the order first interned.
+    #[test]
+    fn interned_names_publish_in_the_order_they_were_first_interned() {
+        let owned = owned_db("intern-publish-order");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let mut first_interned = Vec::new();
+        for i in 0..20 {
+            let name = format!("name{i}");
+            let kind = [DictKind::PropKey, DictKind::Label, DictKind::RelType][i % 3];
+            for _ in 0..2 {
+                match kind {
+                    DictKind::Label => drop(w.intern_label(&name).unwrap()),
+                    DictKind::RelType => drop(w.intern_reltype(&name).unwrap()),
+                    DictKind::PropKey => drop(w.intern_propkey(&name).unwrap()),
+                }
+            }
+            first_interned.push((kind, name));
+        }
+        w.commit().unwrap();
+
+        assert_eq!(db.core.dict.published_for_test(), first_interned);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn a_create_flushes_the_folder_that_holds_the_new_store() {
+        use crate::kv::lifecycle::FLUSHED_PARENTS_OF;
+        FLUSHED_PARENTS_OF.with_borrow_mut(Vec::clear);
+        let owned = owned_db("create-parent-flush");
+        let flushed = FLUSHED_PARENTS_OF.with_borrow(Clone::clone);
+        assert_eq!(flushed, [owned.handle().core.path.clone()]);
+        owned.close().unwrap();
+    }
+
+    /// The set of relationship ids is read while they are deleted, so its bytes stay charged.
+    #[test]
+    fn a_detach_delete_charges_its_id_set_while_it_deletes() {
+        const EDGES: usize = 100;
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("detach-id-set-charge").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        let hub = db.create_node(vec![], PropMap::new()).unwrap();
+        for _ in 0..EDGES {
+            let other = db.create_node(vec![], PropMap::new()).unwrap();
+            db.create_edge(hub, other, RelTypeId(1), PropMap::new())
+                .unwrap();
+        }
+
+        // The first read of an edge is the first delete's.
+        let held = Arc::new(AtomicU64::new(0));
+        let (seen, theirs) = (held.clone(), db.clone());
+        crate::kv::read_fault::arm(
+            CfId::Edges,
+            0,
+            StorageError::Io("planted read failure".to_owned()),
+            move || {
+                let bytes = theirs.governor().in_use_by(MemoryOwner::DetachStaging);
+                seen.store(bytes as u64, Ordering::Release);
+            },
+        );
+        let refused = db.detach_delete(hub);
+        crate::kv::read_fault::disarm();
+
+        assert!(matches!(refused, Err(StorageError::Io(_))), "{refused:?}");
+        // A hundred ids take a table of 128 buckets, each an id and a control byte.
+        assert!(held.load(Ordering::Acquire) >= 128 * 9, "{held:?}");
+        assert_eq!(db.governor().in_use_by(MemoryOwner::DetachStaging), 0);
     }
 
     /// `index_ddl_rows_for_test` lists every row of both families, unfiltered, in the stored

@@ -174,6 +174,17 @@ impl RocksDatabaseOwner {
         let [keyspace_flushes] = self.report_totals([Counted::Flushes]);
         let [stall_delays, stall_stops] =
             self.report_totals([Counted::StallDelays, Counted::StallStops]);
+        // Three figures add up the table-file sizes. Each family is asked once.
+        let mut table_files = self.family_readings(Summed::TableFiles);
+        let every_table_file = table_files.sum(&CfId::ALL);
+        let stored_table_files = table_files.sum(&STORED_BYTES_FAMILIES);
+        // Both figures are finished at once, the memtables read next to the table files, so that
+        // little can move from a memtable to a table file in between.
+        let stored_bytes = self.stored_bytes_signal(stored_table_files);
+        let reclaimable_estimate_bytes = required(
+            self.reclaimable_figure(every_table_file.clone()),
+            "reclaimable estimate",
+        );
         StoreSignals {
             pending_compaction_bytes: required(
                 self.sum_over_families(Summed::PendingCompaction),
@@ -188,9 +199,9 @@ impl RocksDatabaseOwner {
                 self.sum_over_families(Summed::LiveTableFiles),
                 "live table size",
             ),
-            total_table_bytes: required(self.sum_over_families(Summed::TableFiles), "table size"),
-            stored_bytes: self.stored_bytes_signal(),
-            reclaimable_estimate_bytes: required(self.reclaimable_figure(), "reclaimable estimate"),
+            total_table_bytes: required(every_table_file, "table size"),
+            stored_bytes,
+            reclaimable_estimate_bytes,
             running_compactions: one(NUM_RUNNING_COMPACTIONS),
             running_flushes: one(NUM_RUNNING_FLUSHES),
             keyspace_flushes,
@@ -287,13 +298,15 @@ impl RocksDatabaseOwner {
     }
 
     /// The table files and memtables of the families whose bytes are the backend's stored bytes.
-    fn stored_bytes_signal(&self) -> Figure<u64> {
-        let sum = |property| match self.sum_over(property, &STORED_BYTES_FAMILIES)? {
+    fn stored_bytes_signal(&self, table_files: MaintenanceFigure) -> Figure<u64> {
+        let bytes = |figure: MaintenanceFigure| match figure? {
             MeasurementAvailability::Available(bytes) => Ok(bytes),
             MeasurementAvailability::Unavailable => Err(no_value("stored size")),
         };
-        sum(Summed::TableFiles)?
-            .checked_add(sum(Summed::Memtables)?)
+        bytes(table_files)?
+            .checked_add(bytes(
+                self.sum_over(Summed::Memtables, &STORED_BYTES_FAMILIES),
+            )?)
             .map(Availability::Available)
             .ok_or(StorageError::CounterOverflow("stored bytes"))
     }

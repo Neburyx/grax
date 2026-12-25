@@ -12,7 +12,7 @@ use grax_topology::Topology;
 use crate::cell::EvalCell;
 use crate::cursor::{self, Counted};
 use crate::error::TraverseError;
-use crate::exec::{ExecCtx, OpId, Operator};
+use crate::exec::{ExecCtx, OpId, Operator, Pace};
 use crate::frame::Frame;
 use crate::profile::ProfileSink;
 
@@ -75,8 +75,8 @@ pub enum IntoTarget {
 }
 
 /// For each input row, binds into `edge_slot` every relationship (in `direction`, optionally of one
-/// type) joining the node in `from` to the target, in the topology's order. A relationship already
-/// bound in the current uniqueness scope is examined but skipped (ADR-040), as is one whose other
+/// type) joining the node in `from` to the target, in the topology's order. A relationship its
+/// clause has already bound is examined but skipped (ADR-040), as is one whose other
 /// end is not a member of a set target.
 ///
 /// The relationship stream opens lazily per input row and is dropped at its end. After the input
@@ -93,6 +93,8 @@ pub struct ExpandInto<'t, P, T: Topology + ?Sized> {
     target: Option<IntoTarget>,
     stream: Option<Counted<T::Neighbors<'t>>>,
     pushed: bool,
+    clause: u32,
+    pace: Pace,
 }
 
 impl<'t, P, T: Topology + ?Sized> ExpandInto<'t, P, T> {
@@ -118,7 +120,16 @@ impl<'t, P, T: Topology + ?Sized> ExpandInto<'t, P, T> {
             target: Some(target),
             stream: None,
             pushed: false,
+            clause: 0,
+            pace: Pace::default(),
         }
+    }
+
+    /// The `MATCH` clause this expansion belongs to (0 unless set): it skips only relationships
+    /// that clause has bound.
+    pub fn in_clause(mut self, clause: u32) -> Self {
+        self.clause = clause;
+        self
     }
 
     fn release(&mut self) {
@@ -159,11 +170,16 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for ExpandInto<'_, P, T> 
             frame.pop_edge();
         }
         loop {
+            if self.input.is_some() {
+                if let Err(e) = self.pace.turn(ctx) {
+                    return Err(self.fuse(e));
+                }
+            }
             if let Some(stream) = self.stream.as_mut() {
                 match stream.next() {
                     Some(Ok(rel)) => {
                         ctx.profile().record_work(self.id, 1);
-                        if frame.edge_in_scope(rel.edge) {
+                        if frame.edge_in_scope(rel.edge, self.clause) {
                             continue;
                         }
                         if let Some(IntoTarget::Set { set, to_slot }) = &self.target {
@@ -173,7 +189,7 @@ impl<P: ProfileSink, T: Topology + ?Sized> Operator<P> for ExpandInto<'_, P, T> 
                             frame.set_slot(*to_slot, EvalCell::NodeRef(rel.other));
                         }
                         frame.set_slot(self.edge_slot, EvalCell::EdgeRef(rel.edge));
-                        frame.push_edge(rel.edge);
+                        frame.push_edge(rel.edge, self.clause);
                         self.pushed = true;
                         ctx.profile().record_row(self.id);
                         return Ok(true);

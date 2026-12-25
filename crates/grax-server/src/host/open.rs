@@ -24,13 +24,16 @@ const SETTLEMENT_PAUSE: Duration = Duration::from_secs(1);
 pub(super) struct Holder {
     /// The storage handle until the facade is built over it, then the facade.
     database: Option<(RetainedDatabase, CloseLimits)>,
-    /// What the open reported; `None` for a database this run created. It is for the startup
-    /// report, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// What the open reported, for the startup report; `None` for a database this run created.
     pub(super) open_report: Option<OpenReport>,
 }
 
 impl Holder {
+    /// Whether there is a database still to be closed.
+    pub(super) fn holds_database(&self) -> bool {
+        self.database.is_some()
+    }
+
     /// The facade, once it is built.
     pub(super) fn facade(&self) -> Option<Database> {
         match &self.database.as_ref()?.0 {
@@ -56,7 +59,7 @@ impl Holder {
 /// Open the database at the validated path, or create it where there is none, and build the facade
 /// into `holder`. Says which of the two happened. A failure or a panic leaves in `holder` whatever
 /// there is by then to close.
-#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+#[cfg_attr(not(any(test, feature = "host-selectors")), allow(unused_variables))] // the probes are a test's
 pub(super) fn acquire(
     plan: &ValidatedBootstrapPlan,
     holder: &mut Holder,
@@ -75,16 +78,16 @@ pub(super) fn acquire(
     // The facade is given a share. One that fails or panics releases it and settles its own
     // scheduler, and this one is still here to close.
     holder.database = Some((RetainedDatabase::Storage(storage.clone()), limits));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     if let Some(probe) = probes.before_construction.take() {
         probe(&storage);
     }
     let database = Database::from_storage(storage, SchedulerConfig::default())
         .map_err(|error| refused_construction(&error))?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     let probed = database.clone();
     holder.database = Some((RetainedDatabase::Facade(database), limits));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     if let Some(probe) = probes.after_construction.take() {
         probe(&probed);
     }
@@ -93,14 +96,14 @@ pub(super) fn acquire(
 
 /// Open the database that is there, keeping the report of the open in `holder`. `target` is what
 /// its shape said before the open.
-#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+#[cfg_attr(not(any(test, feature = "host-selectors")), allow(unused_variables))] // the probes are a test's
 fn open_existing(
     path: &Path,
     target: &DetectedIdentity,
     holder: &mut Holder,
     probes: &Probes,
 ) -> Result<Storage, Failure> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     if let Some(plan) = &probes.fault_plan {
         return Storage::open_with_fault_plan_for_test(path, plan.clone())
             .map_err(|error| refused_storage(&error));
@@ -119,9 +122,9 @@ fn open_existing(
 }
 
 /// Create the database. A create that loses a race keeps its own refusal, and nothing is removed.
-#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+#[cfg_attr(not(any(test, feature = "host-selectors")), allow(unused_variables))] // the probes are a test's
 fn create_new(path: &Path, probes: &Probes) -> Result<Storage, Failure> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     if let Some(plan) = &probes.fault_plan {
         return Storage::create_with_fault_plan_for_test(path, plan.clone())
             .map_err(|error| refused_storage(&error));
@@ -183,6 +186,7 @@ fn refused_storage(error: &StorageError) -> Failure {
         | StorageError::BackgroundFailure(_)
         | StorageError::WriteStopped
         | StorageError::CommitSequenceExhausted
+        | StorageError::CommitUnknown { .. }
         // Whatever the earlier failure was, the line claims nothing of it.
         | StorageError::WriteRefused { .. } => (ExitClass::StorageRefused, "io"),
     };
@@ -392,13 +396,13 @@ pub(super) fn close_held(
     probes: &mut Probes,
 ) -> Option<Release> {
     let (database, limits) = holder.database.take()?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     let probe = probes.close.take();
     // The close catches its own panic; this boundary covers what is around it.
     let closed = contained(move || {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         let mut limits = limits;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         if let Some(probe) = probe {
             probe(&mut limits);
         }
@@ -415,6 +419,8 @@ pub(super) fn close_held(
         settlement_retried: settlement.retried,
         worker_panicked: settlement.worker_panicked,
     };
+    // The close has returned, so what blocks from here on may be ended by force.
+    diagnostics.watchdog.arm();
     // A notice: the class is decided by what happened, not by whether it can be said.
     let _ = diagnostics.write(format_args!("{}", release.line()));
     Some(release)

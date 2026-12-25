@@ -132,6 +132,18 @@ pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)
     }
 }
 
+/// [`plant_rows_for_test`] for a row that must be gone.
+#[cfg(test)]
+pub(crate) fn remove_row_for_test(store: &Path, family: CfId, key: &[u8]) {
+    let native = definitions::open_native(
+        store,
+        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+        &definitions::default_resources(),
+    )
+    .unwrap();
+    fixtures::raw_delete(&native, family, key);
+}
+
 /// Writes one row whose key is nine `0xff` bytes into the `Nodes` family of an existing, closed
 /// store. Every valid node key is an eight-byte big-endian id, so this key sorts after all of them
 /// and fails width decoding. A missing store is refused, never created.

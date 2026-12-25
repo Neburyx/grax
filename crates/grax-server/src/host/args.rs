@@ -39,6 +39,20 @@ const RESERVED_PREFIXES: [&str; 6] = [
     "GRAX_STORAGE_",
 ];
 
+/// The two command-line flags.
+const CONFIG_FLAG: &str = "--config";
+const SET_FLAG: &str = "--set";
+
+/// Every environment variable and reserved prefix the host reads, and its command-line flags.
+pub(crate) fn surface_names() -> Vec<&'static str> {
+    VARIABLES
+        .iter()
+        .map(|(variable, _)| *variable)
+        .chain(RESERVED_PREFIXES)
+        .chain([CONFIG_FLAG, SET_FLAG])
+        .collect()
+}
+
 /// The accepted command line.
 pub(super) struct Invocation {
     pub(super) config: Option<PathBuf>,
@@ -63,13 +77,13 @@ pub(super) fn parse_arguments(arguments: Vec<OsString>) -> Result<Invocation, Ar
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
-            Some("--config") => {
+            Some(CONFIG_FLAG) => {
                 let file = arguments.next().ok_or(ArgumentError::MissingValue)?;
                 if invocation.config.replace(file.into()).is_some() {
                     return Err(ArgumentError::RepeatedConfig);
                 }
             }
-            Some("--set") => {
+            Some(SET_FLAG) => {
                 let pair = arguments.next().ok_or(ArgumentError::MissingValue)?;
                 let pair = pair.into_string().map_err(|_| ArgumentError::NotText)?;
                 let (key, value) = pair

@@ -5638,7 +5638,7 @@ mod write_record_tests {
                 };
                 let mut count = 0;
                 while let Some(batch) = rows.next_batch().await.expect("batch") {
-                    count += batch.rows.len();
+                    count += batch.rows().len();
                 }
                 count
             })

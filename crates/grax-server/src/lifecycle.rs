@@ -1191,7 +1191,7 @@ struct ShutdownRun {
     /// Read from it as the result is published, like `steps_finished_late`.
     durable_work_settled: Option<bool>,
     steps_finished_late: Option<Vec<ShutdownStep>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     faults: Vec<FaultPoint>,
     /// Entered by the first fault to fire, before it panics.
     #[cfg(test)]
@@ -1212,7 +1212,7 @@ enum StepProgress {
 }
 
 /// Where a test can make the coordinator itself panic. Each armed point fires once.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FaultPoint {
     Leadership,
@@ -1284,7 +1284,7 @@ impl ShutdownCoordinator {
                     missed: Vec::new(),
                     durable_work_settled: None,
                     steps_finished_late: None,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "host-selectors"))]
                     faults: Vec::new(),
                     #[cfg(test)]
                     fault_hold: None,
@@ -1424,7 +1424,7 @@ impl ShutdownCoordinator {
         *actions.slot(step) = Some(action);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     pub(crate) fn arm_fault_for_test(&self, point: FaultPoint) {
         lock_run(&self.inner).faults.push(point);
     }
@@ -1444,24 +1444,29 @@ impl ShutdownCoordinator {
         lock_run(&self.inner).faults.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     fn fault_point(&self, point: FaultPoint) {
-        let hold = {
+        {
             let mut run = lock_run(&self.inner);
             let Some(index) = run.faults.iter().position(|armed| *armed == point) else {
                 return;
             };
             run.faults.remove(index);
-            run.fault_hold.take()
-        };
-        if let Some(gate) = hold {
-            gate.enter();
+            #[cfg(test)]
+            if let Some(gate) = run.fault_hold.take() {
+                drop(run);
+                gate.enter();
+            }
         }
-        panic!("injected coordinator panic at {point:?}");
+        #[cfg(feature = "host-selectors")]
+        let what = std::hint::black_box(crate::host::seam_texts::COORDINATOR_PANIC);
+        #[cfg(not(feature = "host-selectors"))]
+        let what = "injected coordinator panic";
+        panic!("{what} at {point:?}");
     }
 
     /// Let `step` do its work and then report that it failed. Only before shutdown has begun.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     pub(crate) fn fail_step_for_test(&self, step: ShutdownStep) {
         let mut run = lock_run(&self.inner);
         let actions = run.actions.as_mut().expect("shutdown has not begun");
@@ -1469,7 +1474,11 @@ impl ShutdownCoordinator {
         let mut real = slot.take().expect("every step has its action");
         *slot = Some(Box::new(move || {
             real()?;
-            Err(ShutdownActionError::new("injected"))
+            #[cfg(feature = "host-selectors")]
+            let what = std::hint::black_box(crate::host::seam_texts::STEP_FAILURE);
+            #[cfg(not(feature = "host-selectors"))]
+            let what = "injected";
+            Err(ShutdownActionError::new(what))
         }));
     }
 
@@ -1549,7 +1558,7 @@ impl ShutdownCoordinator {
         // Leader: drive all nine steps outside the `run` lock, then publish and store the result.
         let guard = LeaderGuard(self);
         let first = catch_unwind(AssertUnwindSafe(|| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "host-selectors"))]
             self.fault_point(FaultPoint::Leadership);
             self.run_shutdown(&mut actions, None)
         }));
@@ -1584,11 +1593,11 @@ impl ShutdownCoordinator {
             };
             let outcome = match progress {
                 StepProgress::NotStarted => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "host-selectors"))]
                     self.fault_point(FaultPoint::BeforeCore(step));
                     let core_ok = self.run_core(step);
                     lock_run(&self.inner).progress = StepProgress::CoreDone(core_ok);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "host-selectors"))]
                     self.fault_point(FaultPoint::AfterCore(step));
                     self.invoke(step, core_ok, actions)
                 }
@@ -1597,10 +1606,10 @@ impl ShutdownCoordinator {
                 StepProgress::Started => ShutdownStepOutcome::Panicked,
                 StepProgress::Returned(outcome) => outcome,
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "host-selectors"))]
             self.fault_point(FaultPoint::BeforeBarrier(step));
             let outcome = self.finish_step(step, outcome);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "host-selectors"))]
             self.fault_point(FaultPoint::AfterFinish(step));
             self.record_barrier(step, outcome);
         }
@@ -1641,7 +1650,7 @@ impl ShutdownCoordinator {
         } else {
             ShutdownStepOutcome::Panicked
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         self.fault_point(FaultPoint::ActionReturned(step));
         lock_run(&self.inner).progress = StepProgress::Returned(outcome.clone());
         outcome
@@ -1810,12 +1819,11 @@ impl ShutdownCoordinator {
             run.progress = StepProgress::NotStarted;
         }
         #[cfg(test)]
-        {
-            self.inner
-                .lifecycle
-                .emit_event(TestEvent::BarrierRecorded(barrier));
-            self.fault_point(FaultPoint::BarrierRecorded(step));
-        }
+        self.inner
+            .lifecycle
+            .emit_event(TestEvent::BarrierRecorded(barrier));
+        #[cfg(any(test, feature = "host-selectors"))]
+        self.fault_point(FaultPoint::BarrierRecorded(step));
     }
 
     /// Construct a coordinator around a fresh, standalone, hook-bearing `Lifecycle`. Phase 5 Slice

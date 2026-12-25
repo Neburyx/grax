@@ -200,13 +200,15 @@ fn check_reserved(reserved: &BTreeMap<String, String>) -> Result<(), WireError> 
     }
 }
 
+pub(crate) const RESERVED_KEY: &str = "reserved";
+
 /// The `{"reserved":{..}}` decode shared by both metadata carriers; the caller applies the bounds.
 fn decode_reserved(text: &str, not_object: &str) -> Result<BTreeMap<String, String>, WireError> {
     let RawJson::Object(members) = parse_level(text)? else {
         return Err(WireError::Codec(not_object.to_owned()));
     };
     let reserved = members
-        .get("reserved")
+        .get(RESERVED_KEY)
         .ok_or_else(|| WireError::Codec("missing member `reserved`".to_owned()))?;
     let RawJson::Object(entries) = parse_level(reserved.get())? else {
         return Err(WireError::Codec(

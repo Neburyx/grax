@@ -27,6 +27,7 @@ use grax_wire::{
     WireEffectiveDeadline, WireError, WireNdjsonRecord, WireQueryHandle, WireRequestedDeadline,
     WireValue, WireVersion,
 };
+use grax_wire::{decode_backup_report, decode_backup_request};
 use grax_wire::{decode_compaction_report, decode_compaction_request, decode_operation_refusal};
 use prost::Message;
 use syn::visit::{self, Visit};
@@ -107,11 +108,13 @@ fn json_round_trip(case: &FixtureCase) -> JsonRoundTrip {
         (Health, "readiness_populated") => |b| to_json(&decode_readiness_response(b)?),
         (Health, _) => |b| to_json(&decode_health_response(b)?),
         (Admin, "index_ddl_request") => |b| to_json(&decode_index_ddl_request(b)?),
-        (Admin, "index_job") => |b| to_json(&decode_index_job(b)?),
+        (Admin, "index_job" | "index_job_failed") => |b| to_json(&decode_index_job(b)?),
         (Admin, "index_list") => |b| to_json(&decode_index_list(b)?),
         (Admin, "schema") => |b| to_json(&decode_schema_response(b)?),
         (Admin, "operation_refusal_busy_reads") => |b| to_json(&decode_operation_refusal(b)?),
         (Admin, "operation_refusal_failed") => |b| to_json(&decode_operation_refusal(b)?),
+        (Admin, "backup_request") => |b| to_json(&decode_backup_request(b)?),
+        (Admin, "backup_report") => |b| to_json(&decode_backup_report(b)?),
         (Admin, "compaction_request") => |b| to_json(&decode_compaction_request(b)?),
         (Admin, "compaction_report_completed") => |b| to_json(&decode_compaction_report(b)?),
         (Admin, "compaction_report_stopped") => |b| to_json(&decode_compaction_report(b)?),
@@ -158,8 +161,8 @@ fn valid_json_cases_round_trip_through_their_canonical_decoders() {
         );
         count += 1;
     }
-    // 113 valid JSON cases, 8 of them streams, which this loop skips.
-    assert_eq!(count, 105);
+    // 118 valid JSON cases, 8 of them streams, which this loop skips.
+    assert_eq!(count, 110);
 }
 
 /// One record per newline-terminated line.
@@ -384,8 +387,8 @@ fn valid_protobuf_cases_round_trip_through_their_converters() {
         );
         count += 1;
     }
-    // 93 valid protobuf cases.
-    assert_eq!(count, 93);
+    // 95 valid protobuf cases.
+    assert_eq!(count, 95);
 }
 
 // ---- 1c: invalid cases are rejections ----------------------------------------------------------
@@ -402,7 +405,7 @@ type Refuses = fn(&[u8]) -> Result<(), String>;
 /// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
 /// refuses a version other than `CURRENT`. Copied from `tests/fixture_producer.rs:1265-1309`
 /// (the twin-fold tests below reuse these rows for their unsupported-version twins).
-const JSON_VERSIONED: [(&str, &str, Refuses); 17] = [
+const JSON_VERSIONED: [(&str, &str, Refuses); 19] = [
     ("request", "request.mode_read", |b| {
         refusal(decode_request(b))
     }),
@@ -460,6 +463,12 @@ const JSON_VERSIONED: [(&str, &str, Refuses); 17] = [
         "admin.compaction_report_completed",
         |b| refusal(decode_compaction_report(b)),
     ),
+    ("backup_request", "admin.backup_request", |b| {
+        refusal(decode_backup_request(b))
+    }),
+    ("backup_report", "admin.backup_report", |b| {
+        refusal(decode_backup_report(b))
+    }),
 ];
 
 /// Copied from `tests/fixture_producer.rs:1311-1339`; this binary's `decoded` returns a `Result`,
@@ -572,8 +581,8 @@ fn invalid_cases_are_rejected_with_their_exact_errors() {
         );
         count += 1;
     }
-    // 6 refusals, 9 non-canonical, 3 one-over, 17 + 7 unsupported-version.
-    assert_eq!(count, 42);
+    // 6 refusals, 9 non-canonical, 3 one-over, 19 + 7 unsupported-version.
+    assert_eq!(count, 44);
 
     // Every class row has its case, and its decoder accepts the valid case it rewrites.
     let find = |id: &str| {
@@ -607,11 +616,11 @@ fn every_case_is_classified_exactly_once() {
         }
         *counts.entry(format!("{:?}", class(case))).or_insert(0) += 1;
     }
-    // 113 + 93 + 42 = 248.
-    let expected = [("Invalid", 42), ("ValidJson", 113), ("ValidProtobuf", 93)];
+    // 118 + 95 + 44 = 257.
+    let expected = [("Invalid", 44), ("ValidJson", 118), ("ValidProtobuf", 95)];
     let expected = expected.map(|(class, count)| (class.to_owned(), count));
     assert_eq!(counts, BTreeMap::from(expected));
-    assert_eq!(cases.len(), 248);
+    assert_eq!(cases.len(), 257);
 }
 
 // ---- 1c: the versioned-class guard -------------------------------------------------------------
@@ -626,7 +635,19 @@ enum Check {
 
 /// `(file under src/, enclosing fn, ordinal of the call in it, target)`: every `check_version(`
 /// call in the crate. `frame_handle` is private, reached from `consume_proto_run`.
-const SITES: [(&str, &str, usize, Check); 28] = [
+const SITES: [(&str, &str, usize, Check); 30] = [
+    (
+        "operator.rs",
+        "decode_backup_request",
+        0,
+        Check::Json("backup_request"),
+    ),
+    (
+        "operator.rs",
+        "decode_backup_report",
+        0,
+        Check::Json("backup_report"),
+    ),
     (
         "operator.rs",
         "decode_compaction_request",
@@ -882,11 +903,11 @@ fn versioned_classes_match_the_strict_check_sites() {
         .iter()
         .map(|(file, (calls, _))| (file.as_str(), *calls))
         .collect();
-    // 17 JSON, 5 protobuf and 6 consumer sites, and no other file.
+    // 19 JSON, 5 protobuf and 6 consumer sites, and no other file.
     let expected = BTreeMap::from([
         ("codec.rs", 14),
         ("consumer.rs", 6),
-        ("operator.rs", 3),
+        ("operator.rs", 5),
         ("proto.rs", 5),
     ]);
     assert_eq!(counts, expected);
@@ -1243,16 +1264,16 @@ fn every_protobuf_case_has_its_json_twin_except_three() {
         };
         *counts.entry(key).or_insert(0) += 1;
     }
-    // 92 valid pairs and 6 unsupported-version pairs.
+    // 94 valid pairs and 6 unsupported-version pairs.
     let expected = BTreeMap::from([
         ("admin", 1),
         ("cell", 12),
         ("control", 13),
-        ("error", 42),
+        ("error", 43),
         ("health", 2),
         ("ndjson", 3),
         ("request", 6),
-        ("response", 4),
+        ("response", 5),
         ("unsupported_version", 6),
         ("value", 9),
     ]);
@@ -1266,7 +1287,7 @@ fn json_and_protobuf_twins_fold_equal() {
     for (json, pb) in &pairs {
         assert_eq!(twins_fold(json, &pb.bytes), Ok(true), "{}", pb.id);
     }
-    assert_eq!(pairs.len(), 98);
+    assert_eq!(pairs.len(), 100);
 
     // D3: within a group, a JSON case folded against the next pair's twin is not equal.
     let mut groups: BTreeMap<&str, Vec<_>> = BTreeMap::new();
@@ -1296,6 +1317,6 @@ fn json_and_protobuf_twins_fold_equal() {
             rotated += 1;
         }
     }
-    // 92 valid pairs less 4 control documents, 1 admin.
-    assert_eq!(rotated, 87);
+    // 94 valid pairs less 4 control documents, 1 admin.
+    assert_eq!(rotated, 89);
 }

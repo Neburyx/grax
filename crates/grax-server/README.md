@@ -557,6 +557,8 @@ shutdown has closed admission.
 - `store_signal_unimplemented` names the signals that are not published at all.
 - Counters start again from zero when the database is opened again, except the `store_operator_`
   ones, which count since the process started.
+- From the start of a shutdown on, the scheduler figures are the last ones seen. Read
+  `store_service_state` first.
 
 | Metric | Meaning |
 |---|---|
@@ -700,7 +702,9 @@ destination, and neither the caller nor the log is told of it.
 If a shutdown found a compaction or a backup running, `ShutdownReport::operation_at_shutdown` gives
 how long it waited from the cancellation and how the operation ended, or that it had not ended. The
 wait includes a compaction's reading of figures; the time of the step that could not be interrupted
-is not measured.
+is not measured. The binary's exit watchdog never ends the process over a compaction or a backup:
+its limit starts only once the shutdown has waited for the operation's thread, whether or not the
+database is then closed.
 
 `clean()` is true only if the report is `Stopped` and every listener given to the call stopped.
 What a run that could not finish leaves:

@@ -59,6 +59,7 @@ pub enum Cond {
     NotNull(usize, &'static str),
     Not(Box<Cond>),
     Either(Box<Cond>, Box<Cond>),
+    Both(Box<Cond>, Box<Cond>),
 }
 
 #[derive(Clone)]
@@ -110,6 +111,8 @@ pub enum Write {
     Remove(usize, &'static str),
     RemoveLabel(usize, &'static str),
     DeleteRel(usize),
+    /// `CREATE` of one node that the statement can name afterwards.
+    Declare(usize, &'static str, i64),
     Delete(usize, bool),
     Create(End, Option<(End, &'static str)>),
 }
@@ -168,6 +171,7 @@ pub fn cond_text(c: &Cond) -> String {
         Cond::NotNull(v, key) => format!("{}.{key} IS NOT NULL", VARS[*v]),
         Cond::Not(c) => format!("NOT ({})", cond_text(c)),
         Cond::Either(a, b) => format!("({} OR {})", cond_text(a), cond_text(b)),
+        Cond::Both(a, b) => format!("({} AND {})", cond_text(a), cond_text(b)),
     }
 }
 
@@ -182,6 +186,7 @@ pub fn write_text(write: &Write) -> String {
         Write::Remove(a, k) => format!("REMOVE {}.{k} ", v(a)),
         Write::RemoveLabel(a, l) => format!("REMOVE {}:{l} ", v(a)),
         Write::DeleteRel(r) => format!("DELETE r{r} "),
+        Write::Declare(a, l, k) => format!("CREATE ({}:{l} {{k: {k}}}) ", v(a)),
         Write::Delete(a, false) => format!("DELETE {} ", v(a)),
         Write::Delete(a, true) => format!("DETACH DELETE {} ", v(a)),
         Write::Create(from, None) => format!("CREATE {} ", end_text(from)),

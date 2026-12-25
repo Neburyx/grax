@@ -37,7 +37,7 @@ impl Gen<'_> {
             }
         }
         if self.rng.chance(4) {
-            labels.push(self.rng.pick(&LABELS[..2]));
+            labels.push(self.rng.pick(&LABELS));
             labels.dedup();
         }
         let mut map = Vec::new();
@@ -49,6 +49,9 @@ impl Gen<'_> {
             from.push(Operand::Scalar);
         }
         from.extend(self.fresh.map(|(v, key)| Operand::Prop(v, key)));
+        if !self.carried.is_empty() && self.rng.chance(6) {
+            from.push(Operand::Prop(self.rng.pick(&self.carried), "k"));
+        }
         if !again && !from.is_empty() && self.rng.chance(50) {
             // A lookup by a carried value; a label makes an index able to serve it.
             if labels.is_empty() || self.rng.chance(50) {
@@ -65,6 +68,10 @@ impl Gen<'_> {
                 Operand::Lit(self.witness_value(var, key))
             };
             map.push((key, value));
+            if key != "l" && self.rng.chance(30) {
+                let other = if key == "k" { "j" } else { "k" };
+                map.push((other, Operand::Lit(self.witness_value(var, other))));
+            }
         }
         if !again {
             self.bound.push(var);
@@ -96,7 +103,7 @@ impl Gen<'_> {
     pub fn cond(&mut self, depth: usize) -> Cond {
         let var = self.rng.pick(&self.bound);
         let key = self.rng.pick(&["k", "j"]);
-        match self.rng.below(if depth == 0 { 4 } else { 6 }) {
+        match self.rng.below(if depth == 0 { 4 } else { 7 }) {
             0 | 1 => {
                 let op = self.rng.pick(&["=", "=", "<>"]);
                 let rhs = if self.rng.chance(30) {
@@ -109,7 +116,8 @@ impl Gen<'_> {
             2 => Cond::HasLabel(var, self.rng.pick(&LABELS[..2])),
             3 => Cond::NotNull(var, self.rng.pick(&["k", "j", "l"])),
             4 => Cond::Not(Box::new(self.cond(depth - 1))),
-            _ => Cond::Either(Box::new(self.cond(0)), Box::new(self.cond(0))),
+            5 => Cond::Either(Box::new(self.cond(0)), Box::new(self.cond(0))),
+            _ => Cond::Both(Box::new(self.cond(0)), Box::new(self.cond(0))),
         }
     }
 
@@ -187,6 +195,10 @@ impl Gen<'_> {
             from.push(Operand::Scalar);
         }
         from.extend(self.fresh.map(|(v, key)| Operand::Prop(v, key)));
+        // Without an index such a lookup is refused, so it is not asked for often.
+        if self.rng.chance(15) {
+            from.extend(self.carried.iter().map(|&v| Operand::Prop(v, "k")));
+        }
         let free: Vec<usize> = (0..4).filter(|v| !self.bound.contains(v)).collect();
         if from.is_empty() || free.is_empty() || !self.rng.chance(50) {
             return None;
@@ -280,6 +292,13 @@ impl Gen<'_> {
                     writes.push(write);
                 }
             }
+        }
+        let free: Vec<usize> = (0..4).filter(|v| !self.bound.contains(v)).collect();
+        if !last && self.writes && !free.is_empty() && self.rng.chance(25) {
+            let var = self.rng.pick(&free);
+            let label = self.rng.pick(&LABELS[..2]);
+            writes.push(Write::Declare(var, label, self.rng.below(3) as i64));
+            self.bound.push(var);
         }
         let with = (!last).then(|| self.with());
         Part {

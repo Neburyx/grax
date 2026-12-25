@@ -53,6 +53,9 @@ fn health_cases(cases: &mut Vec<FixtureCase>) {
         scheduler_id: 7,
         config_fingerprint: 0xDEAD_BEEF,
         capabilities,
+        storage_engine: "rocksdb".to_owned(),
+        schema_version: 5,
+        build_version: "0.1.0".to_owned(),
     };
     let documents = [
         ("capability_default", WireCapabilityAdvertisement::default()),

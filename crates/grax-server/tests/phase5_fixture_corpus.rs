@@ -188,6 +188,7 @@ mod phase5_fixture_corpus {
     async fn http_post_query(app: axum::Router, req: &WireRequest) -> (StatusCode, Vec<u8>) {
         let body = to_json(req).expect("encode request");
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(header::CONTENT_TYPE, "application/json")
@@ -318,6 +319,7 @@ mod phase5_fixture_corpus {
         let service = fresh_service("http-health");
         let app = router(service.clone(), 1_000_000);
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri("/health")
             .body(axum::body::Body::empty())
@@ -405,6 +407,7 @@ mod phase5_fixture_corpus {
             control: grax_wire::WireControlMetadata::default(),
         };
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query/cancel")
             .header(header::CONTENT_TYPE, "application/json")
@@ -493,6 +496,7 @@ mod phase5_fixture_corpus {
         );
         let body = to_json(&req).expect("encode request");
         let request = HttpRequest::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(header::CONTENT_TYPE, "application/json")

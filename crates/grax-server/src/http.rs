@@ -98,6 +98,8 @@ pub fn http_status_for(code: ErrorCode) -> StatusCode {
         | ErrorCode::DdlRequiresAutoCommit
         | ErrorCode::MissingEndpoint
         | ErrorCode::IndexEncodingError => StatusCode::BAD_REQUEST,
+        // 403 Forbidden.
+        ErrorCode::NotPermitted => StatusCode::FORBIDDEN,
         // 404 Not Found.
         ErrorCode::NodeNotFound
         | ErrorCode::EdgeNotFound
@@ -113,11 +115,13 @@ pub fn http_status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::RequestTooLarge | ErrorCode::WriteTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         // 429 Too Many Requests — distinct from the 503 capacity/contention family.
         ErrorCode::Busy => StatusCode::TOO_MANY_REQUESTS,
-        // 503 Service Unavailable — server-side capacity/contention/unavailability, retryable.
+        // 503 Service Unavailable — server-side capacity/contention/unavailability. All but
+        // `StorageUnavailable`, which lasts until a restart, may be retried.
         ErrorCode::ResourceLimit
         | ErrorCode::DatabaseBusy
         | ErrorCode::Cancelled
-        | ErrorCode::MigrationRequired => StatusCode::SERVICE_UNAVAILABLE,
+        | ErrorCode::MigrationRequired
+        | ErrorCode::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         // 504 Gateway Timeout.
         ErrorCode::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
         // 500 Internal Server Error — server-side/systemic; nothing the client can fix by changing
@@ -634,6 +638,7 @@ impl HttpAdapter {
             .route("/query", post(handle_query))
             .route("/query/cancel", post(handle_cancel))
             .route("/health", get(handle_health))
+            .route("/metrics", crate::metrics::route())
             // Phase 5 Slice 18.1: the committing index-DDL convenience wrappers + the job status read.
             // Phase 5 Slice 18.2 adds the read-only `GET /indexes` enumeration on the same route.
             .route(
@@ -739,6 +744,7 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
             return Err(HttpAdapterError::Capability(*code));
         }
     };
+    let identity = grax::build_identity();
     let health = WireHealthResponse {
         format_version: WIRE_VERSION,
         state: crate::admin::health_service_state_to_wire(svc.state()),
@@ -749,6 +755,9 @@ fn health_response(state: &AppState) -> Result<Response, HttpAdapterError> {
         scheduler_id: svc.scheduler_id(),
         config_fingerprint: svc.config_fingerprint(),
         capabilities,
+        storage_engine: identity.storage_engine.persisted_name().to_owned(),
+        schema_version: identity.schema_version,
+        build_version: identity.build_version.to_owned(),
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;
@@ -1743,6 +1752,7 @@ mod phase5_tests {
 
     fn json_post(uri: &str, body: String) -> Request {
         Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")
@@ -1775,6 +1785,7 @@ mod phase5_tests {
         framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         framed.extend_from_slice(&payload);
         let request = axum::http::Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .version(axum::http::Version::HTTP_2)
             .uri("/grax.v1.Grax/Cancel")
@@ -1830,6 +1841,7 @@ mod phase5_tests {
         framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         framed.extend_from_slice(&payload);
         let request = axum::http::Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .version(axum::http::Version::HTTP_2)
             .uri("/grax.v1.Grax/Run")

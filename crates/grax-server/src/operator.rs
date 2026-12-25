@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use grax::{MaintenanceEnd, MaintenanceError, MaintenanceLimits, MaintenanceReport};
+use grax::{
+    CancellationToken, Database, MaintenanceEnd, MaintenanceError, MaintenanceLimits,
+    MaintenanceReport,
+};
 use tokio::sync::oneshot;
 
 use crate::lifecycle::{isolate, WorkRegistration};
@@ -55,15 +58,34 @@ impl std::error::Error for CompactionError {
     }
 }
 
+/// Why the operator started nothing.
+#[derive(Clone, Copy)]
+pub(crate) enum Unstarted {
+    ShuttingDown,
+    AlreadyRunning,
+    NotStarted,
+}
+
+impl From<Unstarted> for CompactionError {
+    fn from(unstarted: Unstarted) -> Self {
+        match unstarted {
+            Unstarted::ShuttingDown => Self::ShuttingDown,
+            Unstarted::AlreadyRunning => Self::AlreadyRunning,
+            Unstarted::NotStarted => Self::NotStarted,
+        }
+    }
+}
+
 /// An operation that was running when a hosted shutdown came to cancel it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct OperationAtShutdown {
     pub kind: OperationKind,
     /// From the cancellation until the operation had ended and let go of the database, or, if it
-    /// had not ended ([`OperationOutcome::Unfinished`]), until the report was made. It includes
-    /// storage's reading of the figures of its report. The time of the step which was under way,
-    /// and could not be interrupted, is not measured on its own.
+    /// had not ended ([`OperationOutcome::Unfinished`]), until the report was made. It includes a
+    /// compaction's reading of the figures of its report. The time of the step which was under way,
+    /// and could not be interrupted, is not measured on its own: a step of a compaction, or the
+    /// engine's checkpoint for a backup, which copies every file when the root is on another device.
     pub waited: Duration,
     pub outcome: OperationOutcome,
 }
@@ -72,25 +94,38 @@ pub struct OperationAtShutdown {
 #[non_exhaustive]
 pub enum OperationKind {
     Compaction,
+    Backup,
+}
+
+impl OperationKind {
+    /// As the log names it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Compaction => "compaction",
+            Self::Backup => "backup",
+        }
+    }
 }
 
 /// How an operation that shutdown cancelled ended, as of when the report was made.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum OperationOutcome {
-    /// It ran to its own end: its passes left nothing more to change, or reached their limit.
+    /// It ran to its own end: a compaction's passes left nothing more to change, or reached their
+    /// limit; a backup was made.
     Completed,
-    /// It ended early, with a report.
+    /// The cancellation ended it early: a compaction with a report, a backup with none.
     Stopped,
-    /// It ended with no report: storage refused or failed it, or it was cancelled before it began.
+    /// It ended with no report: storage refused or failed it, or a compaction was cancelled before
+    /// it began.
     Refused,
     Panicked,
     /// It had not ended.
     Unfinished,
 }
 
-/// What the caller of a compaction is sent.
-pub(crate) type Compacted = Result<MaintenanceReport, CompactionError>;
+/// What the caller of a compaction is sent: nothing in it if the run panicked.
+pub(crate) type Compacted = Option<Result<MaintenanceReport, MaintenanceError>>;
 
 /// A test's one-time step inside the operator.
 #[cfg(test)]
@@ -119,7 +154,8 @@ pub(crate) struct Operator {
 
 #[derive(Default)]
 struct Slot {
-    busy: bool,
+    /// The operation that holds the slot.
+    running: Option<OperationKind>,
     /// The last operation's thread, until it is joined. One replaced here had given up its share of
     /// the database before the slot was free.
     thread: Option<JoinHandle<()>>,
@@ -130,31 +166,62 @@ struct Slot {
 /// When shutdown cancelled the running operation, and when and how that ended.
 #[derive(Clone, Copy)]
 struct Cancelled {
+    kind: OperationKind,
     at: Instant,
     ended: Option<(Instant, OperationOutcome)>,
 }
 
 impl Operator {
-    /// Start a compaction, cancelled by the token of `registration`, unless an operation is running.
-    ///
-    /// The caller holds a won submission until this returns, so whoever sees admission sealed finds
-    /// the thread here.
+    /// Start a compaction. See [`Operator::start`].
     pub(crate) fn start_compaction(
         self: &Arc<Self>,
         cell: &DatabaseCell,
         guard: &ActiveServiceGuardCell,
         registration: WorkRegistration,
-    ) -> Result<oneshot::Receiver<Compacted>, CompactionError> {
+    ) -> Result<oneshot::Receiver<Compacted>, Unstarted> {
+        let compact = |database: &Database, stop: &CancellationToken| {
+            let ran = database.maintain_with_cancel(MaintenanceLimits::default(), stop);
+            let outcome = match &ran {
+                Ok(report) => match report.end {
+                    MaintenanceEnd::Completed(_) => OperationOutcome::Completed,
+                    _ => OperationOutcome::Stopped,
+                },
+                Err(_) => OperationOutcome::Refused,
+            };
+            (ran, outcome)
+        };
+        self.start(
+            OperationKind::Compaction,
+            cell,
+            guard,
+            registration,
+            compact,
+        )
+    }
+
+    /// Run `operation` on a thread of its own, cancelled by the token of `registration`, unless an
+    /// operation is running. The receiver is sent what it gave, or `None` if it panicked.
+    ///
+    /// The caller holds a won submission until this returns, so whoever sees admission sealed finds
+    /// the thread here.
+    pub(crate) fn start<T: Send + 'static>(
+        self: &Arc<Self>,
+        kind: OperationKind,
+        cell: &DatabaseCell,
+        guard: &ActiveServiceGuardCell,
+        registration: WorkRegistration,
+        operation: impl FnOnce(&Database, &CancellationToken) -> (T, OperationOutcome) + Send + 'static,
+    ) -> Result<oneshot::Receiver<Option<T>>, Unstarted> {
         #[cfg(test)]
         run_probe(&self.before_spawn);
         // Dropped after the slot lock, as its last share takes the lifecycle lock.
         let held = registration.clone();
         let (done, result) = oneshot::channel();
         let mut slot = self.lock();
-        if slot.busy {
-            return Err(CompactionError::AlreadyRunning);
+        if slot.running.is_some() {
+            return Err(Unstarted::AlreadyRunning);
         }
-        let (db, share) = cell.acquire(guard).ok_or(CompactionError::ShuttingDown)?;
+        let (db, share) = cell.acquire(guard).ok_or(Unstarted::ShuttingDown)?;
         let operator = Arc::clone(self);
         let thread = std::thread::Builder::new()
             .name("grax-operator".to_owned())
@@ -168,15 +235,11 @@ impl Operator {
                     #[cfg(test)]
                     run_probe(&operator.before_run);
                     let stop = registration.cancellation();
-                    ran = Some(db.maintain_with_cancel(MaintenanceLimits::default(), stop));
+                    ran = Some(operation(&db, stop));
                 });
-                let outcome = match &ran {
-                    Some(Ok(report)) => match report.end {
-                        MaintenanceEnd::Completed(_) => OperationOutcome::Completed,
-                        _ => OperationOutcome::Stopped,
-                    },
-                    Some(Err(_)) => OperationOutcome::Refused,
-                    None => OperationOutcome::Panicked,
+                let (ran, outcome) = match ran {
+                    Some((ran, outcome)) => (Some(ran), outcome),
+                    None => (None, OperationOutcome::Panicked),
                 };
                 // The close needs the only handle, so these go before anyone can see this ended.
                 // A panic in either is contained, so that the end is still recorded.
@@ -193,32 +256,28 @@ impl Operator {
                     } else {
                         "operation_panicked"
                     };
-                    log_panic(error_kind, location.as_deref().unwrap_or(""));
+                    log_panic(kind, error_kind, location.as_deref().unwrap_or(""));
                 }
                 drop(registration);
-                let ran = match ran {
-                    Some(ran) => ran.map_err(CompactionError::Refused),
-                    None => Err(CompactionError::Panicked),
-                };
                 // A caller that stopped waiting is not an error.
                 drop(done.send(ran));
                 #[cfg(test)]
                 run_probe(&operator.before_end);
             });
         let started = thread.map(|thread| {
-            slot.busy = true;
+            slot.running = Some(kind);
             slot.thread = Some(thread);
         });
         drop(slot);
         drop(held);
-        started.map_err(|_| CompactionError::NotStarted)?;
+        started.map_err(|_| Unstarted::NotStarted)?;
         Ok(result)
     }
 
     /// Free the slot, and record the end of an operation that shutdown cancelled.
     fn end(&self, outcome: OperationOutcome) {
         let mut slot = self.lock();
-        slot.busy = false;
+        slot.running = None;
         if let Some(cancelled) = &mut slot.cancelled {
             cancelled.ended = Some((Instant::now(), outcome));
         }
@@ -227,8 +286,9 @@ impl Operator {
     /// Note that shutdown is about to cancel the running operation, if there is one.
     pub(crate) fn note_cancellation(&self) {
         let mut slot = self.lock();
-        if slot.busy {
+        if let Some(kind) = slot.running {
             slot.cancelled.get_or_insert(Cancelled {
+                kind,
                 at: Instant::now(),
                 ended: None,
             });
@@ -242,7 +302,7 @@ impl Operator {
             .ended
             .unwrap_or_else(|| (Instant::now(), OperationOutcome::Unfinished));
         Some(OperationAtShutdown {
-            kind: OperationKind::Compaction,
+            kind: cancelled.kind,
             waited: ended.saturating_duration_since(cancelled.at),
             outcome,
         })
@@ -265,12 +325,12 @@ impl Operator {
 
 /// Log a contained panic of an operation, without its payload. The subscriber may be another
 /// program's and may panic, which is contained too.
-fn log_panic(error_kind: &str, location: &str) {
+fn log_panic(kind: OperationKind, error_kind: &str, location: &str) {
     let _guard = ExecutionUnitPanicGuard::new();
     isolate(|| {
         tracing::warn!(
             target: "grax_server::operation",
-            operation = "compaction",
+            operation = kind.name(),
             error_kind,
             panic_location = location,
         );

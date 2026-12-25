@@ -10,6 +10,7 @@ use std::convert::Infallible;
 use grax_core::{DatabaseId, EdgeId, NodeId};
 
 use crate::cell::deeper;
+use crate::codec::check_health_identity;
 use crate::plan::{canonical_time_coarse, NON_CANONICAL_TIME_COARSE};
 use crate::{
     WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
@@ -502,6 +503,12 @@ pub struct HealthResponse {
     pub config_fingerprint: u64,
     #[prost(message, optional, tag = "9")]
     pub capabilities: Option<CapabilityAdvertisement>,
+    #[prost(string, tag = "10")]
+    pub storage_engine: String,
+    #[prost(uint32, tag = "11")]
+    pub schema_version: u32,
+    #[prost(string, tag = "12")]
+    pub build_version: String,
 }
 
 /// The service lifecycle state; `Unspecified` (0) is rejected.
@@ -573,6 +580,8 @@ pub enum ErrorCode {
     InternalError = 37,
     ResponseBufferOverflow = 38,
     SchedulerStopped = 39,
+    StorageUnavailable = 40,
+    NotPermitted = 41,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -621,6 +630,8 @@ pub fn wire_error_code_to_proto(code: WireErrorCode) -> ErrorCode {
         WireErrorCode::InternalError => ErrorCode::InternalError,
         WireErrorCode::ResponseBufferOverflow => ErrorCode::ResponseBufferOverflow,
         WireErrorCode::SchedulerStopped => ErrorCode::SchedulerStopped,
+        WireErrorCode::StorageUnavailable => ErrorCode::StorageUnavailable,
+        WireErrorCode::NotPermitted => ErrorCode::NotPermitted,
     }
 }
 
@@ -667,6 +678,8 @@ pub fn proto_error_code_to_wire(code: ErrorCode) -> Result<WireErrorCode, WireEr
         ErrorCode::InternalError => WireErrorCode::InternalError,
         ErrorCode::ResponseBufferOverflow => WireErrorCode::ResponseBufferOverflow,
         ErrorCode::SchedulerStopped => WireErrorCode::SchedulerStopped,
+        ErrorCode::StorageUnavailable => WireErrorCode::StorageUnavailable,
+        ErrorCode::NotPermitted => WireErrorCode::NotPermitted,
     })
 }
 
@@ -927,6 +940,9 @@ pub fn wire_health_to_proto(health: &WireHealthResponse) -> HealthResponse {
         scheduler_id: health.scheduler_id,
         config_fingerprint: health.config_fingerprint,
         capabilities: Some(wire_capability_advertisement_to_proto(&health.capabilities)),
+        storage_engine: health.storage_engine.clone(),
+        schema_version: health.schema_version,
+        build_version: health.build_version.clone(),
     }
 }
 
@@ -940,7 +956,7 @@ pub fn proto_health_to_wire(health: &HealthResponse) -> Result<WireHealthRespons
             .as_ref()
             .ok_or(WireError::InvalidEnvelope)?,
     )?;
-    Ok(WireHealthResponse {
+    let health = WireHealthResponse {
         format_version: WireVersion::CURRENT,
         state: proto_service_state_to_wire(health.state)?,
         active_reads: health.active_reads,
@@ -950,7 +966,12 @@ pub fn proto_health_to_wire(health: &HealthResponse) -> Result<WireHealthRespons
         scheduler_id: health.scheduler_id,
         config_fingerprint: health.config_fingerprint,
         capabilities,
-    })
+        storage_engine: health.storage_engine.clone(),
+        schema_version: health.schema_version,
+        build_version: health.build_version.clone(),
+    };
+    check_health_identity(&health)?;
+    Ok(health)
 }
 
 /// The protobuf advertisement, stamped `CURRENT`, entries and metadata in ascending order.

@@ -24,7 +24,7 @@ pub fn http(address: SocketAddr, call: u8, statement: &str, mode: &str) -> Strin
     stream.set_read_timeout(Some(BOUND)).unwrap();
     let length = body.len();
     let request = format!(
-        "POST /query HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
+        "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
     );
     stream.write_all(request.as_bytes()).unwrap();

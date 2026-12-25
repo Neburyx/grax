@@ -1,0 +1,366 @@
+//! The exposition is parsed back and checked, empty and filled.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use super::catalogue::{Group, Kind, Signal, Unit, METRICS};
+use super::registry::{header, sample, Reading, Reason, Registry};
+
+/// One parsed sample: name, labels unescaped, value.
+#[derive(Debug, Clone)]
+struct Sample {
+    name: String,
+    labels: BTreeMap<String, String>,
+    value: f64,
+}
+
+struct Exposition {
+    types: BTreeMap<String, String>,
+    helps: BTreeMap<String, String>,
+    samples: Vec<Sample>,
+}
+
+fn is_name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A label value after its opening quote: the value and what follows the closing quote.
+fn label_value(text: &str) -> (String, &str) {
+    let mut value = String::new();
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return (value, &text[at + 1..]),
+            '\\' => value.push(match chars.next().expect("an escape").1 {
+                'n' => '\n',
+                c @ ('\\' | '"') => c,
+                c => panic!("unknown escape \\{c}"),
+            }),
+            c => value.push(c),
+        }
+    }
+    panic!("an unclosed label value: {text}");
+}
+
+fn parse_sample(line: &str) -> Sample {
+    let end = line.find(['{', ' ']).expect("a value");
+    let (name, mut rest) = line.split_at(end);
+    assert!(is_name(name), "{line}");
+    let mut labels = BTreeMap::new();
+    if let Some(mut inside) = rest.strip_prefix('{') {
+        loop {
+            let (label, after) = inside.split_once("=\"").expect("a label");
+            assert!(is_name(label), "{line}");
+            let (value, after) = label_value(after);
+            assert!(labels.insert(label.to_owned(), value).is_none(), "{line}");
+            match after.strip_prefix(',') {
+                Some(next) => inside = next,
+                None => {
+                    rest = after.strip_prefix('}').expect("a closing brace");
+                    break;
+                }
+            }
+        }
+    }
+    let value = rest.strip_prefix(' ').expect("a space before the value");
+    Sample {
+        name: name.to_owned(),
+        labels,
+        value: value.parse().expect("a number"),
+    }
+}
+
+/// Parses `text`, holding it to the format: each metric's HELP and TYPE once and before its
+/// samples, its samples together, and no series twice.
+fn parse(text: &str) -> Exposition {
+    assert!(text.ends_with('\n'));
+    let mut found = Exposition {
+        types: BTreeMap::new(),
+        helps: BTreeMap::new(),
+        samples: Vec::new(),
+    };
+    let mut series = BTreeSet::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let (name, help) = rest.split_once(' ').expect("a help text");
+            assert!(is_name(name), "{line}");
+            let old = found.helps.insert(name.to_owned(), help.to_owned());
+            assert!(old.is_none(), "two HELP lines for {name}");
+            current = name.to_owned();
+        } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let (name, kind) = rest.split_once(' ').expect("a type");
+            assert_eq!(name, current, "TYPE follows its HELP");
+            assert!(matches!(kind, "gauge" | "counter"), "{line}");
+            let old = found.types.insert(name.to_owned(), kind.to_owned());
+            assert!(old.is_none(), "two TYPE lines for {name}");
+        } else {
+            let sample = parse_sample(line);
+            assert_eq!(sample.name, current, "a sample outside its metric");
+            assert!(found.types.contains_key(&current), "{line}");
+            assert!(
+                series.insert((sample.name.clone(), sample.labels.clone())),
+                "a series twice: {line}"
+            );
+            found.samples.push(sample);
+        }
+    }
+    found
+}
+
+impl Exposition {
+    fn named(&self, name: &str) -> Vec<&Sample> {
+        self.samples
+            .iter()
+            .filter(|sample| sample.name == name)
+            .collect()
+    }
+
+    /// The `(metric, series)` pairs the meta-metric `name` lists, with their reasons.
+    fn listed(&self, name: &str) -> BTreeMap<(String, String), String> {
+        self.named(name)
+            .into_iter()
+            .map(|sample| {
+                assert_eq!(sample.value, 1.0);
+                let text = |label: &str| sample.labels.get(label).cloned().unwrap_or_default();
+                ((text("metric"), text("series")), text("reason"))
+            })
+            .collect()
+    }
+}
+
+/// A number that differs for every signal.
+fn distinct(signal: Signal) -> u64 {
+    match signal {
+        Signal::PendingCompactionBytes => 101,
+        Signal::EstimatedEntries => 102,
+        Signal::EstimatedLiveBytes => 103,
+        Signal::LiveTableBytes => 104,
+        Signal::HeldTableBytes => 105,
+        Signal::StoredBytes => 106,
+        Signal::ReclaimableBytes => 107,
+        Signal::RunningCompactions => 108,
+        Signal::RunningFlushes => 109,
+        Signal::KeyspaceFlushes => 110,
+        Signal::WriteStopped => 111,
+        Signal::DelayedWriteRate => 112,
+        Signal::StallDelays => 113,
+        Signal::StallStops => 114,
+        Signal::LevelFiles(level) => 200 + level as u64,
+        Signal::Level0FilesLargestKeyspace => 115,
+        Signal::Snapshots => 116,
+        Signal::OldestSnapshotTime => 117,
+        Signal::WalBytes => 118,
+        Signal::PhysicalBytes => 119,
+        Signal::LiveTableFiles => 120,
+        Signal::DiskFreeBytes => u64::MAX,
+    }
+}
+
+fn series_count() -> usize {
+    METRICS.iter().map(|metric| metric.series.len()).sum()
+}
+
+#[test]
+fn a_fresh_registry_gives_no_value_and_says_every_series_is_not_sampled() {
+    let found = parse(&Registry::new().render(Instant::now()));
+    for metric in METRICS {
+        assert!(found.types.contains_key(metric.name));
+        assert!(found.named(metric.name).is_empty(), "{}", metric.name);
+    }
+    assert!(found.named("store_sample_age_seconds").is_empty());
+    let unavailable = found.listed("store_metric_unavailable");
+    assert_eq!(unavailable.len(), series_count());
+    assert!(unavailable.values().all(|reason| reason == "not_sampled"));
+    let stall = ("store_write_stalls_total".into(), "kind=stop".into());
+    assert!(unavailable.contains_key(&stall));
+    let plain = ("store_wal_bytes".into(), String::new());
+    assert!(unavailable.contains_key(&plain));
+
+    let info = found.named("store_engine_info");
+    assert_eq!(info.len(), 1);
+    assert_eq!(info[0].labels["engine"], "rocksdb");
+    let gaps: Vec<_> = found
+        .named("store_signal_unimplemented")
+        .iter()
+        .map(|sample| sample.labels["signal"].as_str())
+        .collect();
+    let mut wanted = vec![
+        "compaction_work_memory",
+        "read_reservation_bytes",
+        "pinned_bytes_outside_shared_cache",
+        "native_memory_beyond_table_readers",
+        "exact_engine_memory_peak",
+        "replayed_log_volume",
+        "recovery_flush_count",
+    ];
+    if !cfg!(target_os = "linux") {
+        wanted.push("process_resident_memory");
+    }
+    assert_eq!(gaps, wanted);
+}
+
+#[test]
+fn every_series_shows_the_value_published_for_it() {
+    let registry = Registry::new();
+    let start = Instant::now();
+    for group in Group::ALL {
+        registry.publish(group, start, |signal| Reading::Value(distinct(signal)));
+    }
+    let text = registry.render(start);
+    assert!(text.len() < 64 * 1024, "{}", text.len());
+    let found = parse(&text);
+    // Written out, not taken from the catalogue, so a series that is dropped, renamed or fed from
+    // the wrong reading shows.
+    let meta = [
+        "store_engine_info",
+        "store_sample_age_seconds",
+        "store_signal_unimplemented",
+    ];
+    let shown: BTreeSet<String> = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter(|line| !meta.iter().any(|name| line.starts_with(name)))
+        .map(str::to_owned)
+        .collect();
+    let wanted: BTreeSet<String> = [
+        "store_compaction_pending_bytes 101",
+        "store_entries_estimate 102",
+        "store_live_data_bytes_estimate 103",
+        "store_live_table_bytes 104",
+        "store_held_table_bytes 105",
+        "store_stored_bytes 106",
+        "store_reclaimable_bytes_estimate 107",
+        "store_compactions_running 108",
+        "store_flushes_running 109",
+        "store_keyspace_flushes_total 110",
+        "store_write_stopped 111",
+        "store_write_delay_rate_bytes_per_second 112",
+        "store_write_stalls_total{kind=\"delay\"} 113",
+        "store_write_stalls_total{kind=\"stop\"} 114",
+        "store_level_files{level=\"0\"} 200",
+        "store_level_files{level=\"1\"} 201",
+        "store_level_files{level=\"2\"} 202",
+        "store_level_files{level=\"3\"} 203",
+        "store_level_files{level=\"4\"} 204",
+        "store_level_files{level=\"5\"} 205",
+        "store_level_files{level=\"6\"} 206",
+        "store_level0_files_largest_keyspace 115",
+        "store_snapshots 116",
+        "store_oldest_snapshot_timestamp_seconds 117",
+        "store_wal_bytes 118",
+        "store_physical_bytes 119",
+        "store_sst_count 120",
+        "store_disk_free_bytes 18446744073709551615",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(shown, wanted);
+    assert!(found.listed("store_metric_unavailable").is_empty());
+    assert!(found.listed("store_metric_partial").is_empty());
+}
+
+#[test]
+fn an_unreadable_series_has_no_sample_and_a_partial_one_is_flagged() {
+    let registry = Registry::new();
+    let start = Instant::now();
+    registry.publish(Group::Files, start, |signal| match signal {
+        Signal::WalBytes => Reading::Unavailable(Reason::ReadFailed),
+        Signal::PhysicalBytes => Reading::Partial(7),
+        Signal::DiskFreeBytes => Reading::Unavailable(Reason::UnsupportedPlatform),
+        _ => Reading::Value(0),
+    });
+    let found = parse(&registry.render(start));
+    assert!(found.named("store_wal_bytes").is_empty());
+    assert!(found.named("store_disk_free_bytes").is_empty());
+    assert_eq!(found.named("store_physical_bytes")[0].value, 7.0);
+    // A zero that was read is a value.
+    assert_eq!(found.named("store_sst_count")[0].value, 0.0);
+    let unavailable = found.listed("store_metric_unavailable");
+    let reason = |metric: &str| unavailable[&(metric.to_owned(), String::new())].as_str();
+    assert_eq!(reason("store_wal_bytes"), "read_failed");
+    assert_eq!(reason("store_disk_free_bytes"), "unsupported_platform");
+    // The group that was not published is untouched.
+    assert_eq!(reason("store_snapshots"), "not_sampled");
+    let partial: Vec<_> = found.listed("store_metric_partial").into_keys().collect();
+    assert_eq!(partial, [("store_physical_bytes".into(), String::new())]);
+}
+
+#[test]
+fn a_failed_group_loses_its_values_and_keeps_its_age() {
+    let registry = Registry::new();
+    let start = Instant::now();
+    registry.publish(Group::Engine, start, |_| Reading::Value(5));
+    registry.fail(Group::Engine, Reason::TimedOut);
+    let found = parse(&registry.render(start + Duration::from_millis(2500)));
+    assert!(found.named("store_snapshots").is_empty());
+    let unavailable = found.listed("store_metric_unavailable");
+    let key = ("store_snapshots".to_owned(), String::new());
+    assert_eq!(unavailable[&key], "timed_out");
+    let ages = found.named("store_sample_age_seconds");
+    assert_eq!(ages.len(), 1);
+    assert_eq!(ages[0].labels["group"], "engine");
+    assert_eq!(ages[0].value, 2.5);
+}
+
+#[test]
+fn help_and_label_text_is_escaped() {
+    let mut out = String::new();
+    let odd = "a\\b \"c\"\nd";
+    header(&mut out, "m", "gauge", odd);
+    sample(&mut out, "m", &[("first", odd), ("second", "x,y=z}")], 3);
+    assert_eq!(out.lines().count(), 3, "{out}");
+    let found = parse(&out);
+    assert_eq!(found.helps["m"], r#"a\\b "c"\nd"#);
+    assert_eq!(found.samples[0].labels["first"], odd);
+    assert_eq!(found.samples[0].labels["second"], "x,y=z}");
+}
+
+#[test]
+fn names_say_their_type_and_unit_and_no_engine() {
+    let mut names = BTreeSet::new();
+    for metric in METRICS {
+        assert!(names.insert(metric.name), "{}", metric.name);
+        assert!(is_name(metric.name) && metric.name.starts_with("store_"));
+        assert_eq!(
+            metric.name.ends_with("_total"),
+            metric.kind == Kind::Counter,
+            "{}",
+            metric.name
+        );
+        let unit = match metric.unit {
+            Unit::Bytes => "bytes",
+            Unit::BytesPerSecond => "bytes_per_second",
+            Unit::Seconds => "seconds",
+            Unit::Count => "",
+        };
+        assert!(metric.name.contains(unit), "{}", metric.name);
+        if metric.unit == Unit::Count {
+            let unit_word = ["bytes", "seconds"]
+                .iter()
+                .any(|word| metric.name.split('_').any(|part| part == *word));
+            assert!(!unit_word, "{}", metric.name);
+        }
+        for series in metric.series {
+            let labels: Vec<_> = series.labels.iter().map(|(name, _)| name).collect();
+            assert!(labels.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+    }
+
+    let registry = Registry::new();
+    let start = Instant::now();
+    for group in Group::ALL {
+        registry.publish(group, start, |_| Reading::Partial(1));
+    }
+    let filled = registry.render(start);
+    for text in [filled, Registry::new().render(start)] {
+        let rest = text.replace("engine=\"rocksdb\"", "").to_lowercase();
+        // Whole words, as ordinary words can hold a brand's letters.
+        for word in rest.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let brands = ["rocksdb", "redb", "leveldb", "sled", "lmdb"];
+            assert!(!brands.contains(&word), "{word}");
+        }
+    }
+}

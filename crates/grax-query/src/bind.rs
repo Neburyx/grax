@@ -116,6 +116,8 @@ pub struct IndependentAnchorAdmission {
     pub span: Span,
     pub bridge: Option<(Slot, Slot)>,
     pub value_anchors: Vec<BoundValueAnchor>,
+    /// Anchored properties whose name the catalog does not have, with the node each is on.
+    pub unknown_properties: Vec<(Slot, String)>,
 }
 
 /// A bind-time failure. Like [`crate::ParseError`], always span-tracked. Does not derive
@@ -168,14 +170,6 @@ pub enum BindError {
     /// actually happens.
     #[error("variable-length relationships cannot be created at {span}")]
     VarLengthNotAllowedInCreate { span: Span },
-    /// Core-P6B ADR-083: `UNWIND`'s source-expression shapes are a bare statement parameter or a
-    /// `PropertyAccess` whose base is a bare `UNWIND`-origin `Variable`, as identified by
-    /// `cap.a4.unwind.subset` and `cap.a4.plan_shape.unwind_generator`.
-    /// The structural check covers every other shape -- including a bare variable alone, a deeper
-    /// property chain, a list literal, or a computed alias that lost its origin -- without letting
-    /// one hide inside a permitted sub-expression.
-    #[error("unsupported UNWIND source expression at {span}")]
-    UnsupportedUnwindSource { span: Span },
     /// A label test on a literal, a list or a variable-length relationship's variable, none of
     /// which can be a node or a relationship. Any other value is checked when the statement runs.
     #[error("a label test takes a node or a relationship, at {span}")]
@@ -198,7 +192,6 @@ impl BindError {
             BindError::WithItemNeedsAlias { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::VariableAlreadyBound { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::VarLengthNotAllowedInCreate { .. } => grax_core::ErrorCode::InvalidQuery,
-            BindError::UnsupportedUnwindSource { .. } => grax_core::ErrorCode::UnsupportedStatement,
             BindError::LabelTestOnNonEntity { .. } => grax_core::ErrorCode::TypeError,
             BindError::Storage(source) => source.code(),
         }
@@ -445,10 +438,8 @@ pub struct BoundMatchClause {
     pub span: Span,
 }
 
-/// A bound `UNWIND source AS name` — ADR-083's admitted-source-shape proof already ran (Core-P6B
-/// sub-slice 4a Story 2); `source` is retained, not evaluated or cloned into a value, for Story 3's
-/// parameter walk and 4b's by-reference evaluation. No row generation happens here — Story 3 owns
-/// the plan shape, 4b owns execution.
+/// A bound `UNWIND source AS name`. `source` calls no aggregate; it is evaluated when the
+/// statement runs.
 #[derive(Clone, Debug)]
 pub struct BoundApplyUnwind {
     pub source: Expr,
@@ -689,14 +680,6 @@ struct Binder<'c, C: Catalog> {
     /// separate dedup step is needed either — both properties hold by construction, not by extra
     /// code.
     diagnostics: Vec<Diagnostic>,
-    /// Core-P6B ADR-083's own, new, orthogonal provenance marker — explicitly not
-    /// `node_provenance` above, which is node-slot-only and serves a different, pre-existing
-    /// purpose. Set exactly once, when `bind_unwind_clause` mints the fresh output slot. Preserved
-    /// across a bare-variable `WITH` re-projection "for free": `bind_with_clause`'s bare-variable/
-    /// rename branch reuses the identical `Slot` value, so this set's membership test needs no
-    /// separate propagation logic; a computed projection mints a fresh `Slot` never inserted here,
-    /// so provenance is lost exactly where ADR-083 requires it to be.
-    unwind_origin_slots: HashSet<Slot>,
 }
 
 impl<'c, C: Catalog> Binder<'c, C> {
@@ -709,7 +692,6 @@ impl<'c, C: Catalog> Binder<'c, C> {
             whole_query_match_edges: Vec::new(),
             other_slot_sources: HashMap::new(),
             diagnostics: Vec::new(),
-            unwind_origin_slots: HashSet::new(),
         }
     }
 
@@ -899,7 +881,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         let Some(u) = unwind else {
             return Ok((None, scope.clone()));
         };
-        self.bind_unwind_source(&u.source, scope)?;
+        Self::validate_non_aggregating(&u.source, scope, "UNWIND")?;
         if scope.by_name.contains_key(&u.name) {
             return Err(BindError::VariableAlreadyBound {
                 name: u.name.clone(),
@@ -907,7 +889,9 @@ impl<'c, C: Catalog> Binder<'c, C> {
             });
         }
         let slot = self.fresh_slot();
-        self.unwind_origin_slots.insert(slot);
+        // A value computed from a node is derived from it, as a computed `WITH` item is.
+        let sources = expr_free_reference_node_slots(&u.source, scope, &self.other_slot_sources);
+        self.other_slot_sources.insert(slot, sources);
         let mut next = scope.clone();
         next.by_name
             .insert(u.name.clone(), (slot, ScopeKind::Other));
@@ -920,28 +904,6 @@ impl<'c, C: Catalog> Binder<'c, C> {
             }),
             next,
         ))
-    }
-
-    /// ADR-083's exact admitted-shape contract, checked structurally — not merely by top-level
-    /// `ExprKind` tag, so a rejected variant cannot hide inside an admitted one's own
-    /// sub-expression: this never recurses into a rejected shape looking for a different error
-    /// underneath. Ordinary parameter existence is deliberately **not** checked here (this
-    /// module's own top doc: bind time has no parameter map at all) — that is Story 3's
-    /// `collect_params_op`/`ExecError::UnknownParameter` contract, at execution time.
-    fn bind_unwind_source(&self, expr: &Expr, scope: &Scope) -> Result<(), BindError> {
-        match &expr.kind {
-            ExprKind::Parameter(_) => Ok(()),
-            ExprKind::PropertyAccess(base, _) => {
-                if let ExprKind::Variable(name) = &base.kind {
-                    let slot = self.lookup_bound_variable(name, scope, base.span)?;
-                    if self.unwind_origin_slots.contains(&slot) {
-                        return Ok(());
-                    }
-                }
-                Err(BindError::UnsupportedUnwindSource { span: expr.span })
-            }
-            _ => Err(BindError::UnsupportedUnwindSource { span: expr.span }),
-        }
     }
 
     // ============================================================================================
@@ -2097,6 +2059,7 @@ fn where_clause_anchor_source<'e>(
 struct ComponentValueAnchors {
     span: Span,
     facts: Vec<BoundValueAnchor>,
+    unknown: Vec<(Slot, String)>,
 }
 
 fn component_value_anchors(
@@ -2109,6 +2072,7 @@ fn component_value_anchors(
 ) -> Result<Option<ComponentValueAnchors>, StorageError> {
     let mut first_span = None;
     let mut facts = Vec::new();
+    let mut unknown = Vec::new();
     for n in &graph.nodes {
         if !members.contains(&n.slot) {
             continue;
@@ -2118,13 +2082,14 @@ fn component_value_anchors(
                 continue;
             };
             first_span.get_or_insert(n.span);
-            if let BoundPropKey::Known(target_property) = target {
-                facts.push(BoundValueAnchor {
+            match target {
+                BoundPropKey::Known(target_property) => facts.push(BoundValueAnchor {
                     target_slot: n.slot,
                     target_property: *target_property,
                     source,
                     span: n.span,
-                });
+                }),
+                BoundPropKey::Unknown(name) => unknown.push((n.slot, name.clone())),
             }
         }
         for (where_expr, own_slots) in owned_where_clauses {
@@ -2148,10 +2113,16 @@ fn component_value_anchors(
                     source,
                     span: n.span,
                 });
+            } else {
+                unknown.push((n.slot, target_name.to_string()));
             }
         }
     }
-    Ok(first_span.map(|span| ComponentValueAnchors { span, facts }))
+    Ok(first_span.map(|span| ComponentValueAnchors {
+        span,
+        facts,
+        unknown,
+    }))
 }
 
 /// Core-P6B ADR-082 clause 4, both the **direct** case (Story 4) and the **recursive**, `WITH`-derived
@@ -2623,6 +2594,7 @@ fn resolve_connectivity(
             // `writes` is already scoped to the one part that lexically contains this qualifying
             // CreateClause, so no further part-locality check is needed.
             let mut value_anchors = Vec::new();
+            let mut unknown_properties = Vec::new();
             for members in &this_part_components {
                 if members.iter().any(|slot| carried.contains(slot)) {
                     continue;
@@ -2636,12 +2608,14 @@ fn resolve_connectivity(
                     catalog,
                 )? {
                     value_anchors.extend(component.facts);
+                    unknown_properties.extend(component.unknown);
                 }
             }
             return Ok(Some(IndependentAnchorAdmission {
                 span,
                 bridge: Some(endpoints),
                 value_anchors,
+                unknown_properties,
             }));
         }
     }
@@ -2701,6 +2675,7 @@ fn resolve_connectivity(
             span: found.span,
             bridge: None,
             value_anchors: found.facts,
+            unknown_properties: found.unknown,
         }));
     }
     Ok(None)

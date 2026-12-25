@@ -266,144 +266,51 @@ fn bare_variable_pass_through_and_rename_preserve_provenance_across_multiple_wit
     owned.close().unwrap();
 }
 
+/// Every expression without an aggregate is a source.
 #[test]
-fn computed_projection_allocates_a_new_slot_and_loses_unwind_origin() {
-    let authority = TemporaryCleanupAuthority::new(
-        TemporaryDatabaseTarget::reserve("computed-loses-origin").unwrap(),
-    );
+fn any_expression_without_an_aggregate_binds_as_a_source() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("any-source").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
     let db = owned.handle();
 
-    // `WITH r.x AS y` is a *computed* projection (not a bare variable), so `y` is a fresh slot with
-    // no UNWIND-origin -- using it as the next UNWIND's source must be rejected.
-    let err = bind_only(
-        db,
+    for src in [
+        "UNWIND 5 AS x RETURN x",
+        "UNWIND [$a,$b] AS x RETURN x",
+        "UNWIND $rows AS r WITH r UNWIND r AS x RETURN x",
+        "UNWIND $rows AS r WITH r UNWIND r.a.b AS x RETURN x",
         "UNWIND $rows AS r WITH r.x AS y UNWIND y.items AS item RETURN item",
-    )
-    .expect_err("a computed projection must not preserve UNWIND-origin provenance");
-    match err {
-        BindError::UnsupportedUnwindSource { span } => {
-            assert_eq!(
-                (span.start, span.end),
-                (39, 46),
-                "exact source span mismatch"
-            );
-        }
-        other => panic!("expected UnsupportedUnwindSource, got {other:?}"),
+        "MATCH (n) WITH n UNWIND n.tags AS t RETURN t",
+        "UNWIND $a.x AS y RETURN y",
+        "UNWIND coalesce($a,$b) AS x RETURN x",
+        "UNWIND -$a AS x RETURN x",
+        "UNWIND $a + $b AS x RETURN x",
+        "UNWIND $a IS NULL AS x RETURN x",
+        "UNWIND $a IN [$b] AS x RETURN x",
+    ] {
+        bind_only(db, src).unwrap_or_else(|error| panic!("{src}: {error}"));
+    }
+    for src in [
+        "UNWIND count(1) AS x RETURN x",
+        "UNWIND [1, max(2)] AS x RETURN x",
+    ] {
+        let err = bind_only(db, src).expect_err(src);
+        assert!(
+            matches!(
+                err,
+                BindError::AggregateNotAllowed {
+                    place: "UNWIND",
+                    ..
+                }
+            ),
+            "{src}: {err:?}"
+        );
     }
 
     owned.close().unwrap();
 }
 
-/// Every ADR-083-excluded source shape, each asserted as `UnsupportedUnwindSource` with the
-/// source expression's own exact span.
-#[test]
-fn every_excluded_source_shape_is_rejected_under_the_exact_contract() {
-    let authority = TemporaryCleanupAuthority::new(
-        TemporaryDatabaseTarget::reserve("excluded-shapes").unwrap(),
-    );
-    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
-    let db = owned.handle();
-    {
-        let w = db.begin_write().unwrap();
-        w.intern_propkey("tags").unwrap();
-        w.commit().unwrap();
-    }
-
-    let cases: &[(&str, std::ops::Range<usize>)] = &[
-        // A bare literal.
-        ("UNWIND 5 AS x RETURN x", 7..8),
-        // A list literal.
-        ("UNWIND [$a,$b] AS x RETURN x", 7..14),
-        // A bare carried variable -- even one that IS UNWIND-origin, ADR-083 never admits a bare
-        // variable alone as the whole source.
-        ("UNWIND $rows AS r WITH r UNWIND r AS x RETURN x", 32..33),
-        // A deeper property chain: `r.a.b`'s own base is itself a PropertyAccess, not a bare
-        // Variable.
-        (
-            "UNWIND $rows AS r WITH r UNWIND r.a.b AS x RETURN x",
-            32..37,
-        ),
-        // An arbitrary carried vertex property -- `n` is a MATCH node, never UNWIND-origin.
-        ("MATCH (n) WITH n UNWIND n.tags AS t RETURN t", 24..30),
-        // Property access rooted in a non-`Variable` base at all (not just a deeper chain) -- a
-        // bare `Parameter` base.
-        ("UNWIND $a.x AS y RETURN y", 7..11),
-        // A label test.
-        (
-            "UNWIND $rows AS r WITH r UNWIND r:Foo AS x RETURN x",
-            32..37,
-        ),
-        // A function call.
-        ("UNWIND coalesce($a,$b) AS x RETURN x", 7..22),
-        // A unary expression.
-        ("UNWIND -$a AS x RETURN x", 7..10),
-        // A binary expression.
-        ("UNWIND $a + $b AS x RETURN x", 7..14),
-        // `IS NULL`.
-        ("UNWIND $a IS NULL AS x RETURN x", 7..17),
-        // `IN`.
-        ("UNWIND $a IN [$b] AS x RETURN x", 7..17),
-    ];
-    for (src, span) in cases {
-        let err = bind_only(db, src).unwrap_err();
-        match err {
-            BindError::UnsupportedUnwindSource { span: got } => {
-                assert_eq!(
-                    (got.start, got.end),
-                    (span.start, span.end),
-                    "case `{src}`: exact source span mismatch"
-                );
-            }
-            other => panic!("case `{src}`: expected UnsupportedUnwindSource, got {other:?}"),
-        }
-    }
-
-    owned.close().unwrap();
-}
-
-/// `ExprKind::Wildcard` is ADR-083's own explicitly-named excluded shape, but no `UNWIND` source
-/// position the parser reaches can ever produce a bare `Wildcard` (`count(*)`'s own argument is
-/// the only place the grammar admits one) — proving its rejection therefore requires bypassing the
-/// parser and hand-mutating an otherwise-valid `UnwindClause.source` (every field is `pub`).
-#[test]
-fn wildcard_source_is_rejected_even_though_the_parser_can_never_produce_it() {
-    let authority = TemporaryCleanupAuthority::new(
-        TemporaryDatabaseTarget::reserve("wildcard-source").unwrap(),
-    );
-    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
-    let db = owned.handle();
-
-    {
-        let mut parsed = parse_statement("UNWIND $rows AS x RETURN x").expect("must parse");
-        let grax_query::Statement::Query(q) = &mut parsed.statement else {
-            panic!("fixture is a Query statement")
-        };
-        let unwind = q.unwind.as_mut().expect("fixture has a leading UNWIND");
-        let original_span = unwind.source.span;
-        unwind.source = grax_query::Expr {
-            kind: grax_query::ExprKind::Wildcard,
-            span: original_span,
-        };
-
-        let catalog = db.catalog().unwrap();
-        let err = bind_statement(&parsed, &catalog).expect_err("Wildcard must be rejected");
-        match err {
-            BindError::UnsupportedUnwindSource { span } => {
-                assert_eq!(
-                    (span.start, span.end),
-                    (original_span.start, original_span.end)
-                );
-            }
-            other => panic!("expected UnsupportedUnwindSource, got {other:?}"),
-        }
-    }
-    owned.close().unwrap();
-}
-
-/// Parsing `$rows[0]` as an `UNWIND` source returns the ordinary structural parse error before
-/// binding. Consequently this input never reaches `BindError::UnsupportedUnwindSource`; the parser
-/// constructs no list-index expression for the binder (`crates/grax-query/src/ast.rs`).
+/// The grammar has no list index, so `$rows[0]` is an ordinary parse error.
 #[test]
 fn list_index_syntax_does_not_exist_and_is_rejected_structurally_before_binding() {
     let err = parse_statement("UNWIND $rows[0] AS x RETURN x").unwrap_err();
@@ -451,14 +358,6 @@ fn conflicting_output_name_reuses_variable_already_bound() {
     }
 
     owned.close().unwrap();
-}
-
-#[test]
-fn unsupported_unwind_source_classifies_as_unsupported_statement() {
-    let err = BindError::UnsupportedUnwindSource {
-        span: grax_query::Span::new(0, 1),
-    };
-    assert_eq!(err.code(), ErrorCode::UnsupportedStatement);
 }
 
 // ============================================================================================

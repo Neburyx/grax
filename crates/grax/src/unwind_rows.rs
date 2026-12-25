@@ -20,8 +20,8 @@ use grax_traverse::TraverseError;
 use crate::{Error, Result, Session};
 
 /// The fixed prefix every synthesized `run_unwind_rows` statement begins with. Always valid
-/// grammar entirely on its own (a bare `$rows` parameter is one of `UNWIND`'s two ADR-083-admitted
-/// source shapes), so no parse/bind span the engine ever produces for the synthesized statement can
+/// grammar entirely on its own (a bare `$rows` parameter is an `UNWIND`
+/// source), so no parse/bind span the engine ever produces for the synthesized statement can
 /// fall strictly inside it -- every span is confined to the caller's own `consumer_clause` text,
 /// shifted back by this exact byte length before any diagnostic or error crosses back out of this
 /// module, since every caller (the `grax-cli` worker, a future `RemoteBackend`) only ever retains
@@ -182,9 +182,6 @@ fn shift_bind_error(error: BindError, prefix_len: usize) -> BindError {
             span: shift_span(span, prefix_len),
         },
         BindError::VarLengthNotAllowedInCreate { span } => BindError::VarLengthNotAllowedInCreate {
-            span: shift_span(span, prefix_len),
-        },
-        BindError::UnsupportedUnwindSource { span } => BindError::UnsupportedUnwindSource {
             span: shift_span(span, prefix_len),
         },
         BindError::LabelTestOnNonEntity { span } => BindError::LabelTestOnNonEntity {

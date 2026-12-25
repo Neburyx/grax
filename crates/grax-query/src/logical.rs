@@ -31,7 +31,8 @@ use crate::bind::{
     BoundCreateClause, BoundCreateIndexStatement, BoundDeleteClause, BoundDropIndexStatement,
     BoundLabel, BoundNode, BoundParsedStatement, BoundPatternGraph, BoundProjection, BoundPropKey,
     BoundQuery, BoundRelType, BoundRemoveClause, BoundSegment, BoundSetClause, BoundStatement,
-    BoundValueAnchor, BoundValueAnchorSource, BoundWriteClause, NodeBinding, Slot,
+    BoundValueAnchor, BoundValueAnchorSource, BoundWriteClause, IndependentAnchorAdmission,
+    NodeBinding, Slot,
 };
 use crate::optimize::{
     match_pushed_equality, match_pushed_prefix, match_pushed_range, referenced_slots,
@@ -281,6 +282,8 @@ pub enum LogicalPlan {
     /// for an ordinary pattern).
     Unsupported {
         reason: &'static str,
+        /// As [`crate::PhysicalOp::Unsupported`]'s own field.
+        unindexed: Vec<(BoundLabel, BoundPropKey)>,
         driving: Option<Box<LogicalPlan>>,
         span: Span,
     },
@@ -1182,6 +1185,29 @@ fn value_anchor_source_slot(anchor: &BoundValueAnchor) -> Slot {
     }
 }
 
+/// The pairs for an anchor on a property name that no node has yet, which therefore no index
+/// covers.
+fn unknown_anchor_properties(
+    pattern: &BoundPatternGraph,
+    admission: &IndependentAnchorAdmission,
+) -> Vec<(BoundLabel, BoundPropKey)> {
+    if !admission.value_anchors.is_empty() {
+        return Vec::new();
+    }
+    admission
+        .unknown_properties
+        .iter()
+        .flat_map(|(slot, name)| {
+            pattern
+                .nodes
+                .iter()
+                .filter(move |node| node.slot == *slot)
+                .flat_map(|node| node.labels.iter())
+                .map(move |label| (label.clone(), BoundPropKey::Unknown(name.clone())))
+        })
+        .collect()
+}
+
 fn lower_segment(segments: &[BoundSegment], idx: usize) -> LogicalPlan {
     let seg = &segments[idx];
     // Core-P6B sub-slice 4a: this segment/part's own opening generator, if any, threaded in
@@ -1270,6 +1296,7 @@ fn lower_segment(segments: &[BoundSegment], idx: usize) -> LogicalPlan {
                 } else {
                     LogicalPlan::Unsupported {
                         reason: INDEPENDENT_ANCHOR_UNSUPPORTED,
+                        unindexed: unknown_anchor_properties(&seg.pattern, admission),
                         driving,
                         span: admission.span,
                     }

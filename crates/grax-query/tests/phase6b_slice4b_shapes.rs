@@ -13,7 +13,7 @@
 //! | missing nested field | `grax-traverse` unit `resolve_property_absent_key_is_null` | `missing_nested_field_yields_zero_rows_end_to_end` |
 //! | non-map nested base | `grax-traverse` unit `resolve_property_non_map_base_is_null` | `non_map_nested_base_yields_zero_rows_end_to_end` |
 //! | bare-alias preservation | bind level, `phase6b_slice4a.rs` | `bare_alias_preserves_provenance_through_multiple_with_hops_live` |
-//! | computed-alias rejection | bind level, same file | `computed_alias_is_rejected_as_a_statement_level_diagnostic` |
+//! | computed alias | bind level, same file | `a_property_of_a_computed_alias_that_is_no_map_yields_no_row` |
 //!
 //! (A rename chain across multiple `WITH` hops is the *mechanism* the bare-alias test uses, not a
 //! separate facet — an earlier draft miscounted it as one.)
@@ -265,53 +265,26 @@ fn bare_alias_preserves_provenance_through_multiple_with_hops_live() {
     owned.close().unwrap();
 }
 
-/// The reserved exclusion at the **real statement boundary**, not merely at `bind_statement`.
-///
-/// Round-1 review finding: an earlier draft called a second direct `bind_statement` assertion
-/// "statement-level", which it is not — that is the same layer `phase6b_slice4a.rs` already covers.
-/// This drives the complete source through `grax_query::execute_statement`, the parse → dispatch →
-/// execute entry point, and asserts the classification a caller actually receives. The bind-level
-/// assertion is retained alongside it, because `StatementFailure` carries only an `ErrorCode` — so
-/// the boundary proves *what the user sees* and the bind call proves *which variant produced it*.
+/// A property of a computed value that is no map yields no row in a statement that only reads.
 #[test]
-fn computed_alias_is_rejected_as_a_statement_level_diagnostic() {
+fn a_property_of_a_computed_alias_that_is_no_map_yields_no_row() {
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("computed-alias").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
     let borrowed = owned.borrow();
     let db = borrowed.handle();
 
-    let src = "UNWIND $rows AS r WITH r + 1 AS q UNWIND q.x AS z RETURN z";
-
-    // (a) at the real statement boundary: the caller-visible classification.
-    let gov = MemoryGovernor::new(1 << 20);
-    let failure = grax_query::execute_statement(
+    let got = run(
         db,
-        src,
+        "UNWIND $rows AS r WITH r + 1 AS q UNWIND q.x AS z RETURN z",
         &rows(vec![Value::Int(1)]),
-        &gov,
-        Caps::default(),
-        grax_query::QueryLogCtx::with_request_id(None),
     )
-    .expect_err("a computed alias must not be admitted as a nested UNWIND source");
-    assert_eq!(
-        failure.code,
-        ErrorCode::UnsupportedStatement,
-        "the exclusion must surface to a caller as an unsupported-statement diagnostic"
-    );
-
-    // (b) and the precise variant behind it, which the boundary's `ErrorCode` erases.
-    let err = bind_only(db, src).expect_err("must not bind");
-    assert!(
-        matches!(err, BindError::UnsupportedUnwindSource { .. }),
-        "expected UnsupportedUnwindSource, got {err:?}"
-    );
-    assert_eq!(err.code(), ErrorCode::UnsupportedStatement);
+    .expect("runs");
+    assert!(got.rows.is_empty());
 
     drop(borrowed);
     owned.close().unwrap();
 }
-
 // ================================================================================================
 // The whole admitted matrix as one consolidated acceptance table. Overlaps Pass 6's isolated
 // per-rule tests by design; see the test's own doc for what it does and does not prove.

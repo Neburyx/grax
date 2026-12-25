@@ -138,7 +138,7 @@ Defined in [`spec/query-language.md`](spec/query-language.md). Supported, per th
 | Area | Supported |
 |---|---|
 | Reading | `MATCH` with `WHERE` (5.2). The parser accepts comma-separated patterns. The binder requires connected patterns and rejects general disjoint ones. It admits specific correlated and uncorrelated cases, for example two independently matched nodes that a following `CREATE` connects with a relationship |
-| Generators | `UNWIND $list AS x`, or `UNWIND r.key AS x` where `r` comes from an earlier `UNWIND`; only as the first clause or directly after `WITH` (5.3) |
+| Generators | `UNWIND [1, 2, 3] AS x`, `UNWIND $list AS x`, or any list expression without an aggregate; only as the first clause or directly after `WITH` (5.3) |
 | Projection | `WITH` and `RETURN` with `DISTINCT`, `AS`, `ORDER BY`, `SKIP`, `LIMIT` (5.4) |
 | Writing | `CREATE`, `SET` (property, labels, `=` and `+=` maps), `REMOVE`, `DELETE`, `DETACH DELETE` (5.5) |
 | Indexes | `CREATE INDEX ON :Label(property)` and `DROP INDEX ON :Label(property)` (5.7) |
@@ -147,7 +147,7 @@ Defined in [`spec/query-language.md`](spec/query-language.md). Supported, per th
 | Not supported | `MERGE`, `CALL`, `OPTIONAL MATCH` (rejected as unsupported, 6.1.1); comments; backtick-quoted names (2.1, 2.3); among others, `UNION`, `CASE`, `RETURN *`, `count(DISTINCT x)`, `[:A\|B]`, `-->`, named paths, map literals as values, `x[0]` and a `;` ending the query text sent to the server or the library (3.2, 4, 9) |
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` needs an online index on that
-label and property; without one the statement is refused. Create the index first and wait until it is
+label and property; without one the statement is refused with an error that names them. Create the index first and wait until it is
 online.
 
 Value, result and aggregate semantics are pinned in

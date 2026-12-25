@@ -38,7 +38,8 @@ use grax_index::{Index, IndexKey, SelectedIndex};
 use crate::ast::Expr;
 use crate::bind::{
     BoundCreateClause, BoundCreateIndexStatement, BoundDeleteClause, BoundDropIndexStatement,
-    BoundPropKey, BoundRelType, BoundRemoveClause, BoundSetClause, BoundValueAnchor, Slot,
+    BoundLabel, BoundPropKey, BoundRelType, BoundRemoveClause, BoundSetClause, BoundValueAnchor,
+    Slot,
 };
 use crate::logical::{
     AggregateItem, LogicalParsedStatement, LogicalPlan, LogicalQuery, LogicalRelationship,
@@ -151,6 +152,9 @@ pub enum PhysicalOp {
     /// marker-routed shape refusing).
     Unsupported {
         reason: &'static str,
+        /// The label and property pairs, any of which an online index would have to cover; empty
+        /// when the refusal is not for want of an index.
+        unindexed: Vec<(BoundLabel, BoundPropKey)>,
         child: Option<Box<PhysicalOp>>,
         span: Span,
     },
@@ -458,10 +462,12 @@ fn lower_physical_plan(plan: LogicalPlan, index: &impl Index) -> PhysicalPlan {
         // `max_slot_op`/`collect_params_op`/`EXPLAIN`.
         LogicalPlan::Unsupported {
             reason,
+            unindexed,
             driving,
             span,
         } => PhysicalPlan::Scan(PhysicalOp::Unsupported {
             reason,
+            unindexed,
             child: lower_driving_unwind(&driving).map(Box::new),
             span,
         }),
@@ -539,6 +545,7 @@ fn lower_physical_plan(plan: LogicalPlan, index: &impl Index) -> PhysicalPlan {
             } else if !value_anchor_selection_is_exact(&graph, &value_anchors) {
                 PhysicalPlan::Scan(PhysicalOp::Unsupported {
                     reason: crate::logical::INDEPENDENT_ANCHOR_UNSUPPORTED,
+                    unindexed: unindexed_anchors(&graph, &value_anchors, index),
                     // A same-segment generator must remain structurally visible on the refusal
                     // path too: missing/offline index selection cannot erase its parameter/slot
                     // from prevalidation, EXPLAIN, or bounded-plan walks.
@@ -677,6 +684,39 @@ fn value_anchor_selection_is_exact(graph: &PatternGraphPlan, anchors: &[BoundVal
         && seeds
             .iter()
             .all(|slot| value_anchor_winner_is_exact(graph, anchors, *slot))
+}
+
+/// For each anchored node that no online index covers, the pairs that would serve it.
+fn unindexed_anchors(
+    graph: &PatternGraphPlan,
+    anchors: &[BoundValueAnchor],
+    index: &impl Index,
+) -> Vec<(BoundLabel, BoundPropKey)> {
+    let mut wanted = Vec::new();
+    for anchor in anchors {
+        let slot = anchor.target_slot;
+        let labels = graph
+            .scans
+            .iter()
+            .filter(|scan| scan.slot == slot)
+            .flat_map(|scan| scan.labels.iter());
+        let served = anchors
+            .iter()
+            .filter(|other| other.target_slot == slot)
+            .any(|other| {
+                slot_known_labels(graph, slot).into_iter().any(|label| {
+                    index.is_online(IndexKey {
+                        label,
+                        prop: other.target_property,
+                    })
+                })
+            });
+        if !served {
+            let property = BoundPropKey::Known(anchor.target_property);
+            wanted.extend(labels.map(|label| (label.clone(), property.clone())));
+        }
+    }
+    wanted
 }
 
 fn to_topology_direction(d: PatternDirection) -> TopoDirection {

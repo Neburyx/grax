@@ -26,6 +26,7 @@ async fn http_health(service: &Arc<ExecutionService>) -> WireHealthResponse {
     let request = Request::builder()
         .method("GET")
         .uri("/health")
+        .header("host", "localhost")
         .body(Body::empty())
         .unwrap();
     let response = router(service.clone(), 1_000_000)

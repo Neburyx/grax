@@ -15,7 +15,7 @@ use grax_server::{ExecutionService, ServerConfig};
 use grax_storage::{Database as StorageDatabase, FaultSite, FaultStatusKind, StallSignal};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-use surfaces::{all_say, field, Expected, Log};
+use surfaces::{field, Expected, Log, Walk};
 
 const READY: Expected = Expected {
     readiness: Readiness::Ready,
@@ -70,45 +70,47 @@ async fn every_surface_gives_one_answer_in_each_state_of_the_store_and_its_memor
             .try_reserve(MemoryOwner::Query, most.saturating_sub(governor.in_use()))
             .unwrap()
     };
-    let say = |expected| all_say(&service, &log, expected);
+    let mut walk = Walk::new(&service, &log);
 
-    say(READY).await;
+    // The first poll's line may be followed by readings that raise no line.
+    walk.not_above(READY).await;
 
     storage.force_stall_signal_for_test(Some(StallSignal::Unknown));
-    say(health(
+    walk.same(health(
         Health::Unknown,
         not_ready(&[Reason::StorageUnknown]),
     ))
     .await;
 
     storage.force_stall_signal_for_test(Some(StallSignal::Stalled));
-    say(health(Health::Stalled, not_ready(STALLED))).await;
+    walk.same(health(Health::Stalled, not_ready(STALLED))).await;
 
     storage.force_stall_signal_for_test(None);
-    say(Expected {
+    walk.not_above(Expected {
         held: &[(Reason::Stalled, Absent)],
         ..not_ready(STALLED)
     })
     .await;
     // The hold runs out.
-    say(READY).await;
+    walk.same(READY).await;
 
     let reserved = press();
-    say(Expected {
+    walk.same(Expected {
         pressure: Some(PressureState::Pressure),
         ..not_ready(PRESSED)
     })
     .await;
 
     drop(reserved);
-    say(Expected {
+    walk.not_above(Expected {
         held: &[(Reason::MemoryPressure, Absent)],
         ..not_ready(PRESSED)
     })
     .await;
 
+    // A stall while pressure is still held, then both held.
     storage.force_stall_signal_for_test(Some(StallSignal::Stalled));
-    say(health(
+    walk.not_above(health(
         Health::Stalled,
         Expected {
             held: &[(Reason::MemoryPressure, Absent)],
@@ -118,14 +120,14 @@ async fn every_surface_gives_one_answer_in_each_state_of_the_store_and_its_memor
     .await;
 
     storage.force_stall_signal_for_test(None);
-    say(Expected {
+    walk.not_above(Expected {
         held: &[(Reason::Stalled, Absent), (Reason::MemoryPressure, Absent)],
         ..not_ready(BOTH)
     })
     .await;
 
     storage.force_stall_signal_for_test(Some(StallSignal::Unknown));
-    say(health(
+    walk.not_above(health(
         Health::Unknown,
         Expected {
             held: &[(Reason::Stalled, Unknown), (Reason::MemoryPressure, Absent)],
@@ -139,21 +141,26 @@ async fn every_surface_gives_one_answer_in_each_state_of_the_store_and_its_memor
     .await;
 
     storage.force_stall_signal_for_test(None);
-    say(READY).await;
+    walk.same(READY).await;
 
     let _ = storage.report_status_for_test(FaultStatusKind::Io, "IO error: x", FaultSite::Flush);
-    say(health(
+    walk.not_above(health(
         Health::WriteUnavailable,
         not_ready(&[Reason::WriteUnavailable]),
     ))
     .await;
 
+    // The read check refuses a store whose corruption is on record.
     let _ = storage.report_status_for_test(
         FaultStatusKind::Corruption,
         "Corruption: x",
         FaultSite::Read,
     );
-    say(health(Health::Failed, not_ready(&[Reason::StorageFailed]))).await;
+    walk.same(health(
+        Health::Failed,
+        not_ready(&[Reason::StorageFailed, Reason::ReadCheckFailing]),
+    ))
+    .await;
 
     let generations: Vec<u64> = log
         .changes()

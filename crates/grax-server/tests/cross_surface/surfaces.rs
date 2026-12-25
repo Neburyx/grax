@@ -191,6 +191,7 @@ fn check_health(
     health: &Value,
     expected: &Expected,
     snapshot: &ReadinessSnapshot,
+    background_errors: u64,
 ) {
     assert_eq!(health["generation"], snapshot.generation, "{transport}");
     let holds: Vec<_> = expected
@@ -223,6 +224,8 @@ fn check_health(
     );
     let observed = health_name(expected.observed);
     assert_eq!(storage["observed_state"], observed, "{transport}");
+    let errors = &storage["background_errors"];
+    assert_eq!(*errors, background_errors, "{transport}");
     let age = storage["observed_age_ms"].as_u64().expect("an age");
     assert!(u128::from(age) < FRESHNESS.as_millis(), "{transport} {age}");
 }
@@ -338,38 +341,84 @@ fn is_told(line: &str, expected: &Expected) -> bool {
         && field(line, "held") == held
 }
 
-/// Waits for one round in which the service gives `expected`, the last logged change says so and
-/// the generation is the same before and after every surface was asked; then holds each surface to
-/// it. A round that a change cut through compares nothing and is taken again.
-pub async fn all_say(service: &Arc<ExecutionService>, log: &Log, expected: Expected) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let before = service.readiness();
-        let line = log.changes().pop();
-        if let Some(line) = line.filter(|line| is_told(line, &expected)) {
-            if is_expected(&before, &expected) {
-                let http: Value = serde_json::from_str(&get(service, "/health").await).unwrap();
-                let grpc = grpc_health(service).await;
-                let metrics = get(service, "/metrics").await;
-                if service.readiness().generation == before.generation {
-                    check_health("HTTP", &http, &expected, &before);
-                    check_health("gRPC", &grpc, &expected, &before);
-                    let errors = &http["storage_health"]["background_errors"];
-                    assert_eq!(*errors, grpc["storage_health"]["background_errors"]);
-                    let errors = errors.as_u64().expect("a count of background errors");
-                    check_metrics(&metrics, &expected, &before, errors);
-                    assert_eq!(field(&line, "engine_identity"), "rocksdb");
-                    let told: u64 = field(&line, "generation").parse().unwrap();
-                    assert!(told <= before.generation, "{line}");
-                    return;
+/// What the generation of the logged change is held to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    /// The change is all one poll brought and nothing is held, so nothing has moved since.
+    AtTheAnswer,
+    /// The answer has risen since without a line, as a hold counts down or a later poll reads more.
+    NotAbove,
+}
+
+/// One service and its log, walked from condition to condition.
+pub struct Walk<'a> {
+    service: &'a Arc<ExecutionService>,
+    log: &'a Log,
+    /// The generation at which the condition before was compared.
+    last: u64,
+}
+
+impl<'a> Walk<'a> {
+    pub fn new(service: &'a Arc<ExecutionService>, log: &'a Log) -> Self {
+        Walk {
+            service,
+            log,
+            last: 0,
+        }
+    }
+
+    /// Holds every surface to `expected`, the logged change at the generation of the others.
+    pub async fn same(&mut self, expected: Expected) {
+        self.all_say(expected, Line::AtTheAnswer).await;
+    }
+
+    /// Holds every surface to `expected`, the logged change at a generation no higher than the
+    /// others'.
+    pub async fn not_above(&mut self, expected: Expected) {
+        self.all_say(expected, Line::NotAbove).await;
+    }
+
+    /// Waits for one round in which the service gives `expected`, the last logged change says so
+    /// and the generation is the same before and after every surface was asked; then holds each
+    /// surface to it. A round that a change cut through compares nothing and is taken again. The
+    /// logged change is always a later one than the condition before was compared at.
+    async fn all_say(&mut self, expected: Expected, at: Line) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let before = self.service.readiness();
+            let line = self.log.changes().pop();
+            if let Some(line) = line.filter(|line| is_told(line, &expected)) {
+                let told: u64 = field(&line, "generation").parse().unwrap();
+                if told > self.last && is_expected(&before, &expected) {
+                    let health = get(self.service, "/health").await;
+                    let http: Value = serde_json::from_str(&health).unwrap();
+                    let grpc = grpc_health(self.service).await;
+                    let metrics = get(self.service, "/metrics").await;
+                    if self.service.readiness().generation == before.generation {
+                        let errors = before
+                            .last_reading
+                            .and_then(|last| last.background_errors)
+                            .expect("a count of background errors");
+                        check_health("HTTP", &http, &expected, &before, errors);
+                        check_health("gRPC", &grpc, &expected, &before, errors);
+                        check_metrics(&metrics, &expected, &before, errors);
+                        assert_eq!(field(&line, "engine_identity"), "rocksdb");
+                        match at {
+                            Line::AtTheAnswer => assert_eq!(told, before.generation, "{line}"),
+                            Line::NotAbove => assert!(told <= before.generation, "{line}"),
+                        }
+                        self.last = before.generation;
+                        return;
+                    }
                 }
             }
+            assert!(
+                Instant::now() < deadline,
+                "after {}: {expected:?}\n{before:?}\n{:?}",
+                self.last,
+                self.log.changes().last()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(
-            Instant::now() < deadline,
-            "{expected:?}\n{before:?}\n{:?}",
-            log.changes().last()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

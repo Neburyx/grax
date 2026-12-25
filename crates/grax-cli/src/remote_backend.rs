@@ -307,8 +307,23 @@ fn connect_candidates_within(
     }))
 }
 
-/// How long an administration `GET` waits for the server on each send and receive.
-const ADMIN_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long one administration `GET` may take after it has connected.
+const ADMIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+thread_local! {
+    static ADMIN_TIMEOUT_OVERRIDE_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`ADMIN_TIMEOUT`], or the override a test armed on this thread.
+fn admin_timeout_bound() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(overridden) = ADMIN_TIMEOUT_OVERRIDE_FOR_TEST.with(std::cell::Cell::get) {
+        return overridden;
+    }
+    ADMIN_TIMEOUT
+}
 
 pub(crate) struct RemoteBackend {
     url: String,
@@ -1938,34 +1953,51 @@ fn run_get(
     let host = authority(url).map_err(BackendError::Remote)?;
     let mut stream = connect_with_bounded_timeout(host)
         .map_err(|error| BackendError::Remote(format!("failed to connect to {url}: {error}")))?;
-    let prepared = stream
-        .set_read_timeout(Some(ADMIN_IO_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(ADMIN_IO_TIMEOUT)))
-        .and_then(|()| stream.try_clone());
-    let clone = prepared.map_err(|error| {
+    let cannot_prepare = |error: std::io::Error| {
         BackendError::Remote(format!("failed to prepare the request to {url}: {error}"))
-    })?;
-    if owner.attach(clone).is_err() {
+    };
+    if owner
+        .attach(stream.try_clone().map_err(cannot_prepare)?)
+        .is_err()
+    {
         return Err(BackendError::Remote(format!(
             "the request to {url} was cancelled; nothing was changed"
         )));
     }
-    let started = std::time::Instant::now();
-    // A timed-out socket call reports a platform-dependent error, so the elapsed time decides.
-    let failed = |what: &str, error: String| {
-        BackendError::Remote(if started.elapsed() >= ADMIN_IO_TIMEOUT {
+    // One deadline for the whole exchange: a socket timeout would restart with every byte received.
+    // The watchdog ends a blocked call the way Ctrl-C does, by shutting the socket down.
+    let watched = stream.try_clone().map_err(cannot_prepare)?;
+    let bound = admin_timeout_bound();
+    let expired = std::sync::atomic::AtomicBool::new(false);
+    let response = std::thread::scope(|scope| {
+        let (done, waiting) = std::sync::mpsc::channel::<()>();
+        let expired = &expired;
+        scope.spawn(move || {
+            if waiting.recv_timeout(bound) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                expired.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = watched.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let response = write_get_request(&mut stream, host, path)
+            .map_err(|error| format!("failed to send the request to {url}{path}: {error}"))
+            .and_then(|()| {
+                read_response(&mut stream, MAX_RESPONSE_BYTES).map_err(|error| {
+                    format!("failed to read the response from {url}{path}: {error}")
+                })
+            });
+        drop(done);
+        response
+    });
+    response.map_err(|error| {
+        BackendError::Remote(if expired.load(std::sync::atomic::Ordering::SeqCst) {
             format!(
-                "no answer from {url} within {} s; nothing was changed",
-                ADMIN_IO_TIMEOUT.as_secs()
+                "no complete answer from {url} within {} s; nothing was changed",
+                bound.as_secs()
             )
         } else {
-            format!("failed to {what} {url}{path}: {error}")
+            error
         })
-    };
-    write_get_request(&mut stream, host, path)
-        .map_err(|error| failed("send the request to", error.to_string()))?;
-    read_response(&mut stream, MAX_RESPONSE_BYTES)
-        .map_err(|error| failed("read the response from", error.to_string()))
+    })
 }
 
 /// The exhaustive classification of a within-cap HTTP status/body pair for one administration GET
@@ -5577,6 +5609,68 @@ mod tests {
             elapsed < short_bound + std::time::Duration::from_secs(5),
             "the call must return close to the short overridden bound ({short_bound:?}), not the OS's \
              own much longer default; took {elapsed:?}"
+        );
+    }
+
+    /// Run `:schema`'s request under a one-second bound against a peer that reads the request and
+    /// then does `answer`, and return the failure.
+    fn bounded_schema_failure(answer: fn(std::net::TcpStream)) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("loopback address")
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the request");
+            read_http_request(&mut stream);
+            answer(stream);
+        });
+        let (done, result) = std::sync::mpsc::channel();
+        let target = url.clone();
+        std::thread::spawn(move || {
+            super::ADMIN_TIMEOUT_OVERRIDE_FOR_TEST
+                .with(|cell| cell.set(Some(std::time::Duration::from_secs(1))));
+            let _ = done.send(RemoteBackend::new(target).unwrap().schema());
+        });
+        let failure = result
+            .recv_timeout(std::time::Duration::from_secs(8))
+            .expect("the request must end at its bound")
+            .expect_err("no complete answer was sent");
+        failure.to_string().replace(&url, "URL")
+    }
+
+    /// The bound covers the whole exchange: a peer that keeps every single read alive does not
+    /// extend it.
+    #[test]
+    fn administration_request_ends_at_its_bound_when_the_answer_trickles() {
+        let failure = bounded_schema_failure(|mut stream| {
+            use std::io::Write as _;
+            for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
+                .iter()
+                .chain([b' '; 100].iter())
+            {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        assert_eq!(
+            failure,
+            "no complete answer from URL within 1 s; nothing was changed"
+        );
+    }
+
+    /// An invalid answer is reported as what it is, not as a timeout.
+    #[test]
+    fn administration_request_reports_an_invalid_answer_as_itself() {
+        let failure = bounded_schema_failure(|mut stream| {
+            use std::io::Write as _;
+            let _ = stream.write_all(b"not an HTTP status line\r\n\r\n");
+        });
+        assert!(
+            failure.starts_with("failed to read the response from URL/schema: "),
+            "got {failure:?}"
         );
     }
 

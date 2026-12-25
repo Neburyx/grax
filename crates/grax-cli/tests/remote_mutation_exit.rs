@@ -326,6 +326,6 @@ fn command_mode_administration_command_ends_when_the_server_never_answers() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        format!("error: :schema failed: no answer from {url} within 30 s; nothing was changed\n")
+        format!("error: :schema failed: no complete answer from {url} within 30 s; nothing was changed\n")
     );
 }

@@ -1,1 +1,59 @@
 /* The rules of the download of a result. */
+.formats {
+  margin: 10px 0;
+  padding: 0;
+  border: 0;
+}
+
+.formats legend {
+  padding: 0;
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.choice:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.choice input {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.choice input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.choice b,
+.choice .about {
+  display: block;
+}
+
+.choice .about {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.making {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.making:not(:empty) {
+  margin-bottom: 8px;
+}

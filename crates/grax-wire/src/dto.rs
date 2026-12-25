@@ -765,6 +765,26 @@ pub enum WireReadinessReason {
     SchedulerFailing,
 }
 
+/// What the latest observation says about a condition that is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireConditionObserved {
+    /// The observation is current and shows the condition gone.
+    Absent,
+    /// The condition could not be read, or the observation is too old to show that it has gone.
+    Unknown,
+}
+
+/// A condition that still counts although it was last not seen: how much longer it must be seen to
+/// be clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireReadinessHold {
+    pub reason: WireReadinessReason,
+    pub condition_observed: WireConditionObserved,
+    /// Rounded up.
+    pub remaining_ms: u64,
+}
+
 /// The `GET /health` response; field order is the wire key order. Always encodes `CURRENT`;
 /// [`crate::decode_health_response`] is the strict decoder. The derived decode is lax except for
 /// the advertisement, so `"capabilities":null` is refused on both paths.
@@ -794,4 +814,7 @@ pub struct WireHealthResponse {
     /// Within one run of the server, answers of one generation say the same. It starts again after
     /// a restart.
     pub generation: u64,
+    /// The reasons that are held, in the order of `reasons`. A listed reason without an entry is
+    /// active or could not be read.
+    pub holds: Vec<WireReadinessHold>,
 }

@@ -43,6 +43,11 @@ built on top.
 | Clean startup / post-crash recovery | seconds-scale at target DB sizes |
 | Neo4j comparison | reported per release on the workload set — **an aspirational lens, never a v1 gate.** Two narrow, real exceptions: one gate is on Grax's *own* measured adjacency-throughput floors (defer/adopt/blocked), not on beating Neo4j; another is on the *completeness* of the published comparison (every declared-publishable cell has a real number), not its outcome. Neither requires Grax to win — this row's "win or lose, published" framing (above) still holds. |
 
+**Condition on the next use of `perf-gate` and the Neo4j comparison report.** The records these read do
+not name the storage engine they were measured on. Neither is used for a new decision, claim or
+published figure until the programs that feed it record the storage engine and both `perf-gate` and the
+report refuse a record without one.
+
 ## 3. Target datasets (the benchmarks use these)
 
 - **Sizes**: small (~1e5 nodes), medium (~1e7), large (~1e8+ edges).
@@ -227,4 +232,4 @@ storage amplification**, each tagged hard-floor or aspirational per §1–§2.
 Separate **in-process vs server vs protocol** overhead; **warm vs cold** cache; pinned
 Neo4j/JVM/heap/GC/config; pinned dataset **seed**; index definitions; batch sizes; client concurrency;
 hardware/storage medium. Micro-benches (`criterion`) carry saved baselines with a regression gate on
-the bench host; the macro **vs-Neo4j** report is published per release — **win or lose**.
+the bench host; the macro **vs-Neo4j** report is published per release — **win or lose** — subject to the condition in §2.

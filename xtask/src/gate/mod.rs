@@ -3,6 +3,7 @@
 //! Every accepted form runs one recipe. The phase is only a label: [`stages`] takes no phase, so
 //! no form can run a different check. Anything else is a usage error that runs nothing.
 
+pub mod branch_diff;
 pub mod census;
 pub mod coverage;
 pub mod doctest;
@@ -16,6 +17,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
+use crate::coverage_qualifier::a5_policy::A5_EXPORT;
 use crate::coverage_qualifier::provenance::GIT_LOCATION_ENV;
 use crate::feature_policy::workspace_root;
 use crate::wire_contract::CORPUS_DIR;
@@ -441,7 +443,12 @@ fn coverage() -> Result<(), String> {
     for line in &err {
         eprintln!("{line}");
     }
-    coverage::check(code, &out, &err)
+    coverage::check(code, &out, &err)?;
+    let base = std::env::var(branch_diff::BASE_ENV).ok();
+    for line in branch_diff::report(&root, A5_EXPORT, base.as_deref()) {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 /// Runs the census check, capturing stderr; any target that fails to compile fails the stage.

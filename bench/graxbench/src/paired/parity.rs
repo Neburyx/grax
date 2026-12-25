@@ -9,7 +9,7 @@ use super::{
     gate::Run,
     identity::sha256_hex,
     prefix,
-    record::Record,
+    record::{BaseCheck, Record},
     second::{Base, Edge, Property, Stream, RELATION_TYPES},
     Outcome,
 };
@@ -321,6 +321,11 @@ fn hold_record(text: &str, arm: &str, run: &Run, expected: &Expected) -> Outcome
     }
     if record.scope != run.scope || record.repetition != run.repetition {
         return Err(format!("the {arm} record is of another scope or repetition").into());
+    }
+    if record.base_check != Some(BaseCheck::of(run, expected, arm)?) {
+        return Err(
+            format!("the {arm} record's base was not checked for this run and input").into(),
+        );
     }
     let last: Base = expected
         .after
@@ -771,6 +776,7 @@ mod tests {
             let records = ARMS.map(|arm| {
                 let mut record: Record = serde_json::from_value(record.clone()).unwrap();
                 crate::paired::record::tests::as_engine(&mut record, arm);
+                record.base_check = Some(BaseCheck::of(&run, &expected, arm).unwrap());
                 serde_json::to_string(&record).unwrap()
             });
             let compare = |end: [&str; 2], records: [&str; 2]| {
@@ -872,8 +878,16 @@ mod tests {
         for (change, told) in [
             (("/cell/name", json!("another")), "another cell"),
             (("/scope", json!("another")), "scope"),
-            (("/repetition", json!(1)), "repetition"),
+            (("/repetition", json!(1)), "for this run"),
             (("/base_commits", json!(expected.base.commits + 1)), "base"),
+            (
+                ("/base_check/expected_sha256", json!("1".repeat(64))),
+                "not checked for this run and input",
+            ),
+            (
+                ("/base_check/session", json!("another")),
+                "not checked for this run and input",
+            ),
             (
                 (
                     "/end/commits",

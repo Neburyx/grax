@@ -8,7 +8,7 @@ use std::{
     ops::Range,
     path::Path,
     time::Duration,
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 
 use grax_core::{EdgeId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     disk, engine_log, engine_records,
     gate::{Mode, Run},
-    identity::Host,
+    identity::{sha256_hex, Host},
     latency::{self, Histogram},
     lookup::{check_sample, expected_answers, read_sample, Answers, Observation, Since},
     mapping, memory,
@@ -28,9 +28,10 @@ use super::{
     record::publishable,
     record::CLOCK_FIGURES,
     record::{
-        measured_identity, require_figures, ApplyDetails, Build, Environment, Figure, Figures,
-        Filter, MaintainDetails, PhaseRecord, QuiesceDetails, Record, RunMode, SkippedLookup,
-        TakenLookup, GAP_FIGURE, LOOKUP_FIGURE, RUN_FIGURES,
+        measured_identity, require_figures, ApplyDetails, BaseCheck, Build, Environment, Figure,
+        Figures, Filter, MaintainDetails, PhaseRecord, QuiesceDetails, Record, RunMode,
+        SkippedLookup, TakenLookup, BASE_CHECKED, GAP_FIGURE, LOOKUP_FIGURE, NO_THROUGHPUT,
+        RUN_FIGURES, THROUGHPUT_FIGURE,
     },
     second::{
         Base, Edge, Grouping, Interval, Loaded, Payload, Property, State, StateBuilder, Stream,
@@ -540,14 +541,31 @@ fn stream_commits(sequence: u64, own_commits: u64) -> Outcome<u64> {
         .ok_or("the store was not loaded by this driver")?)
 }
 
+impl BaseCheck {
+    /// What a check of `arm`'s base against `expected`, made for `run`, states. Only [`verify`]
+    /// makes it of a store.
+    pub(super) fn of(run: &Run, expected: &Expected, arm: &str) -> Outcome<Self> {
+        Ok(BaseCheck {
+            arm: arm.into(),
+            session: run.session.clone(),
+            repetition: run.repetition,
+            expected_sha256: sha256_hex(serde_json::to_string(expected)?.as_bytes()),
+            base: expected.base,
+            when: BASE_CHECKED.into(),
+        })
+    }
+}
+
 /// Checks a base store against the input. It reads the whole store, so it belongs before the
-/// caches are dropped and before the process that is measured.
-pub fn verify(path: &Path, settings: &Requested, expected: &Expected) -> Outcome<()> {
+/// caches are dropped and before the process that is measured, which is given what it returns.
+pub fn verify(path: &Path, run: &Run, expected: &Expected) -> Outcome<BaseCheck> {
     let nodes = expected.input.stream()?.nodes();
-    let database = arm::open(path, settings)?;
+    let database = arm::open(path, &run.cell.settings)?;
     let own = expected.input.own_commits();
     expected.base.check(observed(&database, nodes, own)?)?;
-    Ok(())
+    // The store is closed, or the check has failed, before the check is handed out.
+    arm::close(database, arm::CLOSE_LIMIT)?;
+    BaseCheck::of(run, expected, arm::ARM)
 }
 
 /// What the process that runs knows of itself, beside its run file.
@@ -557,6 +575,8 @@ pub struct Context<'a> {
     pub commit: Option<&'a str>,
     pub host: Option<Host>,
     pub filter: Option<Filter>,
+    /// What `verify` returned of the base store.
+    pub base_check: Option<BaseCheck>,
 }
 
 /// What one commit's time spans. An earlier comparison of these engines timed `commit` alone.
@@ -624,6 +644,11 @@ pub fn drive(
     if run.runs == 0 {
         return Err("no run stands behind the result".into());
     }
+    let base_check = context.base_check.clone();
+    let base_check = base_check.ok_or("no base check: a base is verified before a run")?;
+    if base_check != BaseCheck::of(run, expected, arm::ARM)? {
+        return Err("the base check is of another arm, input, session or repetition".into());
+    }
     let build = Build {
         engine: arm::ARM.into(),
         commit: context.commit.map(str::to_owned),
@@ -673,6 +698,7 @@ pub fn drive(
     };
     let opening = Sources {
         clock: &mut *sources.clock,
+        wall: &mut *sources.wall,
         read: sources.read,
         pause: &mut *sources.pause,
     };
@@ -754,6 +780,10 @@ pub fn drive(
                     quiesce::step("backlog");
                     figures = arm::backlog(&database);
                     figures.extend(histogram.figures());
+                    let empty = Figure::Inapplicable {
+                        reason: NO_THROUGHPUT.into(),
+                    };
+                    figures.insert(THROUGHPUT_FIGURE.into(), empty);
                     quiesce::step("apply memory");
                     let (engine, read) = arm::engine_memory(&database)?;
                     figures.extend(engine);
@@ -870,7 +900,7 @@ pub fn drive(
         (Some(_), Some(stopped)) => {
             quiesce::step("sample open");
             let before = disk::sample_open(path, sources.read)?;
-            let mark = SystemTime::now();
+            let mark = (sources.wall)();
             Some((before, mark, stopped, (sources.clock)()))
         }
         _ => None,
@@ -880,7 +910,7 @@ pub fn drive(
     // The end of the run's bytes: closed, and not yet reopened.
     if let (Some(started), Some((before, mark, stopped, closing))) = (started, closing) {
         let closed = (sources.clock)();
-        let wall = SystemTime::now().duration_since(mark).ok();
+        let wall = (sources.wall)().duration_since(mark).ok();
         let mark = u64::try_from(mark.duration_since(UNIX_EPOCH)?.as_micros())?;
         let end = disk::sample(path, sources.read)?;
         let edges = from - cell.input.loaded;
@@ -945,6 +975,7 @@ pub fn drive(
         settings,
         warm_up,
         base_commits,
+        base_check: Some(base_check),
         end: found,
         figures,
         commit_interval: (run_mode == RunMode::Measure).then(|| COMMIT_INTERVAL.into()),
@@ -969,7 +1000,7 @@ pub(in crate::paired) mod tests {
     use std::{
         fs, io,
         sync::atomic::{AtomicU32, Ordering},
-        time::Duration,
+        time::{Duration, SystemTime},
     };
 
     use super::{
@@ -1097,7 +1128,7 @@ pub(in crate::paired) mod tests {
                 assert_eq!((end.smallest_group, end.largest_group), (smallest, largest));
                 let scratch = Scratch::new("prefix");
                 let store = loaded(&scratch, &cell);
-                verify(&store, &cell.settings, &expected).unwrap();
+                verify(&store, &self::asked(&cell), &expected).unwrap();
                 let record = check(&store, &cell, &expected).unwrap();
                 assert_eq!(
                     (record.base_commits, record.end),
@@ -1119,10 +1150,10 @@ pub(in crate::paired) mod tests {
             let cell = on_prefix(payload, 1_001, Vec::new());
             let scratch = Scratch::new("prefix-whole");
             let store = loaded(&scratch, &cell);
-            verify(&store, &cell.settings, &expected(&cell)).unwrap();
+            verify(&store, &self::asked(&cell), &expected(&cell)).unwrap();
             // The other payload's edges are not these.
             let other = expected(&on_prefix(other, 1_001, Vec::new()));
-            let refused = verify(&store, &cell.settings, &other)
+            let refused = verify(&store, &self::asked(&cell), &other)
                 .unwrap_err()
                 .to_string();
             assert!(refused.contains("restored base"), "{refused}");
@@ -1160,7 +1191,7 @@ pub(in crate::paired) mod tests {
         let scratch = Scratch::new("prefix-short");
         let short = on_prefix(Payload::OneProperty, 499, Vec::new());
         let store = loaded(&scratch, &short);
-        assert!(verify(&store, &cell.settings, &expected(&cell)).is_err());
+        assert!(verify(&store, &self::asked(&cell), &expected(&cell)).is_err());
     }
 
     fn asked(cell: &Cell) -> Run {
@@ -1181,6 +1212,7 @@ pub(in crate::paired) mod tests {
                 launcher: None,
                 engine_log: None,
                 record: None,
+                base_check: None,
             },
         }
     }
@@ -1195,8 +1227,81 @@ pub(in crate::paired) mod tests {
         std::thread::sleep(Duration::from_millis(1));
     }
 
+    #[test]
+    fn a_run_without_the_check_of_its_own_base_is_refused_before_the_store_is_touched() {
+        let scratch = Scratch::new("base-check");
+        let cell = cell(false);
+        let path = loaded(&scratch, &cell);
+        let expected = expected(&cell);
+        let made = verify(&path, &self::asked(&cell), &expected).unwrap();
+        assert_eq!(
+            made,
+            BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()
+        );
+
+        let mut other = cell.clone();
+        other.input.loaded -= 1;
+        let of_another_input =
+            BaseCheck::of(&self::asked(&cell), &self::expected(&other), arm::ARM).unwrap();
+        let mut of_another_arm = made.clone();
+        of_another_arm.arm = "another".into();
+        let mut of_another_base = made.clone();
+        of_another_base.base.commits += 1;
+        // Made of this store, for another run of the same input.
+        let mut later = asked(&cell);
+        later.repetition += 1;
+        let of_another_repetition = verify(&path, &later, &expected).unwrap();
+        let mut of_another_session = made.clone();
+        of_another_session.session = "another".into();
+        let absent = scratch.0.join("no-store");
+        for (given, told) in [
+            (None, "no base check"),
+            (Some(of_another_input), "another arm, input"),
+            (Some(of_another_arm), "another arm, input"),
+            (Some(of_another_base), "another arm, input"),
+            (Some(of_another_repetition), "session or repetition"),
+            (Some(of_another_session), "session or repetition"),
+        ] {
+            let sources = Sources {
+                wall: &mut steady(),
+                clock: &mut || Duration::ZERO,
+                pause: &mut pause,
+                read: &|_| Err(io::ErrorKind::NotFound.into()),
+            };
+            let context = Context {
+                base_check: given,
+                ..Context::default()
+            };
+            let ended = &mut || Ok(());
+            let asked = asked(&cell);
+            let refused = drive(
+                &absent,
+                &asked,
+                &expected,
+                &Mode::Check,
+                context,
+                sources,
+                ended,
+            );
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(told), "{refused}");
+            assert!(!fs::exists(&absent).unwrap());
+        }
+        let record = check(&path, &cell, &expected).unwrap();
+        assert_eq!(record.base_check, Some(made));
+    }
+
+    /// What a run is given that was started on a verified base.
+    fn checked(cell: &Cell, expected: &Expected) -> Context<'static> {
+        Context {
+            base_check: Some(BaseCheck::of(&self::asked(cell), expected, arm::ARM).unwrap()),
+            ..Context::default()
+        }
+    }
+
     fn check(path: &Path, cell: &Cell, expected: &Expected) -> Outcome<Record> {
         let sources = Sources {
+            wall: &mut steady(),
             clock: &mut || Duration::ZERO,
             pause: &mut pause,
             read: &|_| Err(io::ErrorKind::NotFound.into()),
@@ -1207,7 +1312,7 @@ pub(in crate::paired) mod tests {
             &asked,
             expected,
             &Mode::Check,
-            Context::default(),
+            checked(cell, expected),
             sources,
             &mut || Ok(()),
         )
@@ -1223,14 +1328,33 @@ pub(in crate::paired) mod tests {
         run
     }
 
-    /// A measuring run with the given clock.
+    /// A wall clock that stands still, as most of these tests' monotonic clocks do: it gives the
+    /// time of its first reading again, so that a close that takes long does not look like a
+    /// clock that was set.
+    fn steady() -> impl FnMut() -> SystemTime {
+        let mut first = None;
+        move || *first.get_or_insert_with(SystemTime::now)
+    }
+
+    /// A measuring run with the given clock and a wall clock that stands still.
     pub(in crate::paired) fn measure(
         path: &Path,
         cell: &Cell,
         expected: &Expected,
         clock: &mut dyn FnMut() -> Duration,
     ) -> Outcome<Record> {
+        measure_by(path, cell, expected, clock, &mut steady())
+    }
+
+    fn measure_by(
+        path: &Path,
+        cell: &Cell,
+        expected: &Expected,
+        clock: &mut dyn FnMut() -> Duration,
+        wall: &mut dyn FnMut() -> SystemTime,
+    ) -> Outcome<Record> {
         let sources = Sources {
+            wall,
             clock,
             read: &proc,
             pause: &mut pause,
@@ -1244,6 +1368,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
+            base_check: Some(BaseCheck::of(&self::asked(cell), expected, arm::ARM).unwrap()),
         };
         drive(
             path,
@@ -1311,7 +1436,7 @@ pub(in crate::paired) mod tests {
         assert_eq!(commits, [8, 11]);
 
         let path = loaded(&scratch, &cell);
-        verify(&path, &cell.settings, &expected).unwrap();
+        verify(&path, &self::asked(&cell), &expected).unwrap();
         let record = check(&path, &cell, &expected).unwrap();
         let applied: Vec<_> = details::<ApplyDetails>(&record, "apply")
             .into_iter()
@@ -1329,7 +1454,7 @@ pub(in crate::paired) mod tests {
         // It is no longer the base, and a second run is refused before it writes.
         let refused = check(&path, &cell, &expected).unwrap_err().to_string();
         assert!(refused.contains("not the base"), "{refused}");
-        assert!(verify(&path, &cell.settings, &expected).is_err());
+        assert!(verify(&path, &self::asked(&cell), &expected).is_err());
     }
 
     #[test]
@@ -1351,7 +1476,7 @@ pub(in crate::paired) mod tests {
         // 5 nodes in twos and 31 edges in sevens; then 29 edges in nines and 40 in eights.
         assert_eq!(expected.base.commits, 8);
         let path = loaded(&scratch, &cell);
-        verify(&path, &cell.settings, &expected).unwrap();
+        verify(&path, &self::asked(&cell), &expected).unwrap();
         let record = check(&path, &cell, &expected).unwrap();
         let applied: Vec<_> = details::<ApplyDetails>(&record, "apply")
             .into_iter()
@@ -1405,14 +1530,14 @@ pub(in crate::paired) mod tests {
             .to_string();
         assert!(refused.contains("another input"), "{refused}");
         // Refused before anything was written.
-        verify(&path, &cell.settings, &expected(&cell)).unwrap();
+        verify(&path, &self::asked(&cell), &expected(&cell)).unwrap();
         let mut wrong = expected(&cell);
         wrong.after[1].at.state.rows ^= 1;
         assert!(check(&path, &cell, &wrong).is_err());
         // Another payload shape: the same counts and other rows.
         let mut other = cell.clone();
         other.input.payload = Payload::OneProperty;
-        assert!(verify(&path, &cell.settings, &expected(&other)).is_err());
+        assert!(verify(&path, &self::asked(&cell), &expected(&other)).is_err());
     }
 
     fn lookup(observation: Observation, seed: u64) -> Phase {
@@ -1678,7 +1803,7 @@ pub(in crate::paired) mod tests {
         let cell = cell(false);
         let scratch = Scratch::new("reopened-clean");
         let path = loaded(&scratch, &cell);
-        verify(&path, &cell.settings, &expected(&cell)).unwrap();
+        verify(&path, &self::asked(&cell), &expected(&cell)).unwrap();
         engine_log::reopened_clean(&path, 1).unwrap();
         // The log read must be of the open in question, neither an earlier nor a later one.
         for old_logs in [0, 2] {
@@ -1693,7 +1818,7 @@ pub(in crate::paired) mod tests {
         engine_log::reopened_clean(&path, 0).unwrap();
         assert!(engine_log::reopened_clean(&path, 1).is_err());
         // The next open has the log to replay.
-        verify(&path, &cell.settings, &expected(&cell)).unwrap();
+        verify(&path, &self::asked(&cell), &expected(&cell)).unwrap();
         let refused = engine_log::reopened_clean(&path, 1).unwrap_err();
         assert!(refused.contains("not closed"), "{refused}");
 
@@ -1792,6 +1917,7 @@ pub(in crate::paired) mod tests {
         let scratch = Scratch::new("opened-again");
         let path = loaded(&scratch, &cell);
         let sources = Sources {
+            wall: &mut steady(),
             clock: &mut || Duration::ZERO,
             pause: &mut pause,
             read: &|_| Err(io::ErrorKind::NotFound.into()),
@@ -1802,7 +1928,7 @@ pub(in crate::paired) mod tests {
             &asked,
             &expected(&cell),
             &Mode::Check,
-            Context::default(),
+            checked(&cell, &expected(&cell)),
             sources,
             &mut || {
                 drop(arm::open(&path, &cell.settings)?);
@@ -1889,6 +2015,7 @@ pub(in crate::paired) mod tests {
             proc(file)
         };
         let sources = Sources {
+            wall: &mut steady(),
             clock: &mut || Duration::ZERO,
             pause: &mut pause,
             read: &read,
@@ -1902,6 +2029,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
+            base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
         };
         let asked = asked_at(&path, &cell);
         let mut told = 0;
@@ -1948,6 +2076,7 @@ pub(in crate::paired) mod tests {
             }
         };
         let sources = Sources {
+            wall: &mut steady(),
             clock: &mut || Duration::ZERO,
             pause: &mut pause,
             read: &read,
@@ -1961,6 +2090,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
+            base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
         };
         let asked = asked_at(&path, &cell);
         let (mode, ended) = (measuring(&cell), &mut || Ok(()));
@@ -2031,6 +2161,7 @@ pub(in crate::paired) mod tests {
         }]);
         let mode = authorised(&cell, &filter, Some(&proofs.to_string()));
         let sources = Sources {
+            wall: &mut steady(),
             clock: &mut || Duration::ZERO,
             pause: &mut pause,
             read: &proc,
@@ -2044,6 +2175,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
+            base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
         };
         let mut asked = asked_at(&path, &cell);
         asked.runs = 3;
@@ -2062,23 +2194,45 @@ pub(in crate::paired) mod tests {
     }
 
     #[test]
-    fn a_close_the_wall_clock_does_not_bear_out_has_no_tables_of_its_own() {
+    fn only_a_wall_clock_that_was_set_takes_the_close_s_tables_from_a_run() {
         if !arm::HAS_ENGINE_LOG {
             return;
         }
-        let scratch = Scratch::new("stepped");
         let cell = cell(false);
         let expected = expected(&cell);
-        let path = loaded(&scratch, &cell);
-        // Each reading is a minute after the one before, so the close seems to take one.
-        let mut minutes = 0;
-        let mut clock = || {
-            minutes += 1;
-            Duration::from_secs(60 * minutes)
-        };
-        let record = measure(&path, &cell, &expected, &mut clock).unwrap();
-        let figure = &record.figures["close_engine_flushed_bytes"];
-        assert!(matches!(figure, Figure::Inapplicable { .. }), "{figure:?}");
+        // The seconds from one reading of the monotonic clock to the next, which the close takes
+        // one of, the seconds the wall clock moves over the close, and whether the two agree.
+        for (name, step, moved, agrees) in [
+            ("slow", 60, 60_i64, true),
+            ("set-on", 0, 3_600, false),
+            ("set-back", 0, -3_600, false),
+            ("slow-and-set", 60, 3_660, false),
+        ] {
+            let scratch = Scratch::new(name);
+            let path = loaded(&scratch, &cell);
+            let mut readings = 0;
+            let mut clock = || {
+                readings += 1;
+                Duration::from_secs(step * readings)
+            };
+            let start = SystemTime::now();
+            let mut wall_readings = 0;
+            let mut wall = || {
+                wall_readings += 1;
+                let span = Duration::from_secs(moved.unsigned_abs());
+                match wall_readings {
+                    1 => start,
+                    _ if moved < 0 => start - span,
+                    _ => start + span,
+                }
+            };
+            // The run stands either way: only the telling of the close's tables is at stake.
+            let record = measure_by(&path, &cell, &expected, &mut clock, &mut wall).unwrap();
+            assert_eq!(wall_readings, 2, "{name}");
+            let figure = &record.figures["close_engine_flushed_bytes"];
+            let told = matches!(figure, Figure::Measured { .. });
+            assert_eq!(told, agrees, "{name}: {figure:?}");
+        }
     }
 
     #[test]
@@ -2098,6 +2252,7 @@ pub(in crate::paired) mod tests {
             other => proc(other),
         };
         let sources = Sources {
+            wall: &mut steady(),
             clock: &mut || Duration::ZERO,
             pause: &mut pause,
             read: &still,
@@ -2111,6 +2266,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
+            base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
         };
         let mode = measuring(&cell);
         let asked = asked_at(&path, &cell);
@@ -2174,12 +2330,14 @@ pub(in crate::paired) mod tests {
         ];
         for (commit, read, reason) in cases {
             let sources = Sources {
+                wall: &mut steady(),
                 clock: &mut || Duration::ZERO,
                 pause: &mut pause,
                 read,
             };
             let context = Context {
                 commit: Some(commit),
+                base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
                 ..Context::default()
             };
             let mode = measuring(&cell);
@@ -2188,7 +2346,7 @@ pub(in crate::paired) mod tests {
             let refused = drive(&path, &asked, &expected, &mode, context, sources, ended);
             let refused = refused.unwrap_err().to_string();
             assert!(refused.contains(reason), "{refused}");
-            verify(&path, &cell.settings, &expected).unwrap();
+            verify(&path, &self::asked(&cell), &expected).unwrap();
         }
         // A record needs a new place outside the store, and a result at least one run.
         let record_at = |name: PathBuf| {
@@ -2229,12 +2387,14 @@ pub(in crate::paired) mod tests {
                 }
             }
             let sources = Sources {
+                wall: &mut steady(),
                 clock: &mut || Duration::ZERO,
                 pause: &mut pause,
                 read: &proc,
             };
             let context = Context {
                 commit: Some(&ours),
+                base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
                 ..Context::default()
             };
             let mode = measuring(&cell);
@@ -2242,7 +2402,7 @@ pub(in crate::paired) mod tests {
             let refused = drive(&path, &asked, &expected, &mode, context, sources, ended);
             let refused = refused.unwrap_err().to_string();
             assert!(refused.contains(reason), "{refused}");
-            verify(&path, &cell.settings, &expected).unwrap();
+            verify(&path, &self::asked(&cell), &expected).unwrap();
         }
     }
 
@@ -2267,6 +2427,7 @@ pub(in crate::paired) mod tests {
         let before = set_aside();
         let read_under = std::cell::Cell::new(0);
         let sources = Sources {
+            wall: &mut steady(),
             clock: &mut || Duration::ZERO,
             pause: &mut pause,
             read: &|source| {
@@ -2285,6 +2446,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
+            base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
         };
         let mode = measuring(&cell);
         let asked = asked_at(&path, &cell);

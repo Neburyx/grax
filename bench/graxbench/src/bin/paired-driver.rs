@@ -73,7 +73,8 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
         }
         (Some("verify"), [run, expected]) => {
             let run: paired::Run = read_json(run)?;
-            paired::verify(store, &run.cell.settings, &read_json(expected)?)
+            let check = paired::verify(store, &run, &read_json(expected)?)?;
+            print(&(serde_json::to_string(&check)? + "\n"))
         }
         (Some("check"), [run, expected]) => drive(store, run, expected, None),
         (Some("measure"), [run, expected, go_ahead]) => {
@@ -125,6 +126,9 @@ fn drive(
         commit: option_env!("PAIRED_BUILD_COMMIT"),
         ..paired::Context::default()
     };
+    if let Some(path) = &run.supplied.base_check {
+        context.base_check = Some(read_json(&OsString::from(path))?);
+    }
     let mode = match permission {
         None => {
             // A check needs no filter state, and not every system has a process status.
@@ -154,6 +158,7 @@ fn drive(
     let start = Instant::now();
     let sources = paired::Sources {
         clock: &mut || start.elapsed(),
+        wall: &mut std::time::SystemTime::now,
         read: &|path| fs::read_to_string(path),
         pause: &mut std::thread::sleep,
     };
@@ -310,11 +315,20 @@ mod tests {
             },
             "supplied": {"record": record}
         });
+        let mut asked = asked;
+        let base_check = file("base-check");
+        asked["supplied"]["base_check"] = base_check.clone().into();
         fs::write(&run_file, asked.to_string()).unwrap();
         let asked: paired::Run = serde_json::from_value(asked).unwrap();
         let made = paired::expect(&asked.cell.input, &asked.cell.phases).unwrap();
         fs::write(&expected, serde_json::to_string(&made).unwrap()).unwrap();
-        let load = || paired::load(Path::new(&store), &asked.cell.settings, &asked.cell.input);
+        let load = || {
+            let store = Path::new(&store);
+            paired::load(store, &asked.cell.settings, &asked.cell.input)?;
+            let made = paired::verify(store, &asked, &made)?;
+            fs::write(&base_check, serde_json::to_string(&made)?)?;
+            Ok::<_, Box<dyn Error>>(())
+        };
         let check = ["check", &store, &run_file, &expected];
         let (published, unfinished) = (Path::new(&record), folder.join("record.part"));
 

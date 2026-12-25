@@ -1,7 +1,11 @@
 //! A fresh open of an existing store: its settings, what opening cost when measuring, and the
 //! read-only warm-up.
 
-use std::{io, path::Path, time::Duration};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use grax_core::NodeId;
 use grax_storage::Database;
@@ -28,6 +32,8 @@ pub(super) fn warm_up_nodes(nodes: u64) -> impl Iterator<Item = u64> {
 pub struct Sources<'a> {
     /// Time since any fixed point.
     pub clock: &'a mut dyn FnMut() -> Duration,
+    /// The wall clock, read on either side of a measured close.
+    pub wall: &'a mut dyn FnMut() -> SystemTime,
     pub read: &'a dyn Fn(&str) -> io::Result<String>,
     pub pause: &'a mut dyn FnMut(Duration),
 }
@@ -285,6 +291,7 @@ mod tests {
         store(&path, 4);
         let sources = Sources {
             clock: &mut || panic!("checking read the clock"),
+            wall: &mut || panic!("an open reads no wall clock"),
             pause: &mut |_| panic!("an open waits for nothing"),
             read: &|path| panic!("checking read {path}"),
         };
@@ -310,6 +317,7 @@ mod tests {
         let mut ticks = [7, 12].into_iter().map(Duration::from_nanos);
         let sources = Sources {
             clock: &mut || ticks.next().unwrap(),
+            wall: &mut SystemTime::now,
             pause: &mut |_| panic!("an open waits for nothing"),
             read: &|path| match path {
                 "/proc/self/status" => Ok("Name:\tx\nVmRSS:\t  3 kB\nRssFile:\t2 kB\n".into()),
@@ -370,6 +378,7 @@ mod tests {
         let names = store(&path, 4);
         let sources = Sources {
             clock: &mut || Duration::ZERO,
+            wall: &mut SystemTime::now,
             pause: &mut |_| panic!("an open waits for nothing"),
             read: &|_| Ok(String::new()),
         };

@@ -6,14 +6,15 @@
 
 use grax_core::{DatabaseId, EdgeId, LabelId, MemoryOwner, NodeId, PropKeyId, RelTypeId, Value};
 use grax_storage::{
-    CatalogRow, Database, DictKind, IndexReadProduct, IndexState, JobKind, JobRecord, JobStatus,
-    LocalRead, LocalTraversalReadProduct, QueryReadProduct, StorageError, TopologyReadProduct,
-    TraversalScanProduct, WriteLimits,
+    order_key, Catalog, CatalogRow, Database, DictKind, IndexReadProduct, IndexState, JobKind,
+    JobRecord, JobStatus, LocalRead, LocalTraversalReadProduct, QueryReadProduct, StorageError,
+    TopologyReadProduct, TraversalScanProduct, WriteLimits, WriteTxn,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use std::collections::BTreeMap;
 
 type Props = BTreeMap<PropKeyId, Value>;
+type StoreRows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
 
 fn build_via_loop(db: &Database, n: u64) -> (Vec<NodeId>, Vec<EdgeId>) {
     let w = db.begin_write().unwrap();
@@ -1497,5 +1498,177 @@ fn local_read_rejects_torn_edge_view_after_mid_create_edge_counter_poisoning() {
     ));
     assert!(matches!(w.commit(), Err(StorageError::Resource(_))));
 
+    owned.close().unwrap();
+}
+
+fn fresh(tag: &str) -> OwnedTemporaryDatabase<Database> {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap()
+}
+
+/// A batch's edge counters are not in the store until it ends, so a delete inside the closure
+/// would lower counters that are not there yet.
+#[test]
+fn deleting_an_edge_inside_an_ingest_closure_is_refused_and_leaves_the_counters_true() {
+    for (tag, detach) in [("ingest-delete", false), ("ingest-detach", true)] {
+        let owned = fresh(tag);
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let refused = w
+            .ingest(|batch| {
+                let a = batch.create_node(vec![], Props::new())?;
+                let b = batch.create_node(vec![], Props::new())?;
+                let edge = batch.create_edge(a, b, RelTypeId(0), Props::new())?;
+                Ok(match detach {
+                    true => w.detach_delete(a),
+                    false => w.delete_edge(edge),
+                })
+            })
+            .unwrap();
+        w.commit().unwrap();
+
+        db.verify_consistency_for_test()
+            .unwrap_or_else(|error| panic!("{tag}: {error}"));
+        assert!(
+            matches!(refused, Err(StorageError::BulkIngestActive)),
+            "{tag}: {refused:?}"
+        );
+        owned.close().unwrap();
+    }
+}
+
+type AddEdge<'a> = dyn FnMut(NodeId, NodeId) -> Result<EdgeId, StorageError> + 'a;
+
+/// Every write a transaction still takes while a batch is open, beside edges added by `add_edge`
+/// between the same nodes. `nodes` are committed, the last one with no edge, and `edge` is one of
+/// theirs.
+fn writes_beside_a_batch(
+    w: &WriteTxn<'_>,
+    add_edge: &mut AddEdge<'_>,
+    nodes: [NodeId; 3],
+    edge: EdgeId,
+) -> Result<(), StorageError> {
+    let [a, b, lone] = nodes;
+    let (label, prop, ty) = (LabelId(1), PropKeyId(1), RelTypeId(0));
+    add_edge(a, b)?;
+    add_edge(a, a)?;
+    w.create_edge(a, b, ty, Props::new())?;
+    w.create_edge(b, b, ty, Props::new())?;
+    let made = w.create_node(vec![label], Props::from([(prop, Value::Int(7))]))?;
+    add_edge(made, a)?;
+    assert!(matches!(
+        w.delete_node(made),
+        Err(StorageError::NodeHasEdges(_))
+    ));
+    w.delete_node(lone)?;
+    w.add_label(a, LabelId(2))?;
+    w.remove_label(b, label)?;
+    w.set_node_prop(a, prop, Value::Int(9))?;
+    w.remove_node_prop(b, prop)?;
+    w.set_edge_prop(edge, prop, Value::Int(3))?;
+    w.set_edge_prop(edge, PropKeyId(2), Value::Int(4))?;
+    w.remove_edge_prop(edge, PropKeyId(2))?;
+
+    let index = w.next_index_id()?;
+    let generation = w.next_generation(index)?;
+    let job = w.next_index_job_id()?;
+    w.set_index_definition(label, prop, index, generation)?;
+    let row = CatalogRow {
+        state: IndexState::Building,
+        error: None,
+        watermark: None,
+        job_id: Some(job),
+    };
+    w.set_index_catalog(index, generation, &row)?;
+    let record = JobRecord {
+        kind: JobKind::Create,
+        index_id: index,
+        generation,
+        label,
+        prop,
+        status: JobStatus::Building,
+        error: None,
+        progress: None,
+    };
+    w.set_index_job(job, &record)?;
+    let key = order_key::encode(&Value::Int(9)).unwrap();
+    w.prop_index_insert(index, generation, &key, a)?;
+    w.prop_index_insert(index, generation, &key, b)?;
+    w.prop_index_remove(index, generation, &key, b)?;
+    assert!(!w.is_poisoned());
+    assert!(w.mutation_progress().0 > 0);
+    Ok(())
+}
+
+/// The rows of a store after `writes_beside_a_batch`, run inside an ingest closure or outside one.
+fn rows_after_writes(tag: &str, inside: bool) -> StoreRows {
+    let owned = fresh(tag);
+    let db = owned.handle();
+    let w = db.begin_write().unwrap();
+    let props = Props::from([(PropKeyId(1), Value::Int(1))]);
+    let nodes = [(); 3].map(|()| w.create_node(vec![LabelId(1)], props.clone()).unwrap());
+    let edge = w
+        .create_edge(nodes[0], nodes[1], RelTypeId(0), Props::new())
+        .unwrap();
+    w.commit().unwrap();
+
+    let w = db.begin_write().unwrap();
+    let ty = RelTypeId(0);
+    if inside {
+        w.ingest(|batch| {
+            let mut add = |a, b| batch.create_edge(a, b, ty, Props::new());
+            writes_beside_a_batch(&w, &mut add, nodes, edge)
+        })
+        .unwrap();
+    } else {
+        let mut add = |a, b| w.create_edge(a, b, ty, Props::new());
+        writes_beside_a_batch(&w, &mut add, nodes, edge).unwrap();
+    }
+    w.commit().unwrap();
+    db.verify_consistency_for_test()
+        .unwrap_or_else(|error| panic!("{tag}: {error}"));
+
+    let mut rows = db.store_rows_for_test().unwrap();
+    // The store's own id differs from one store to the next.
+    for (family, family_rows) in &mut rows {
+        if *family == "meta" {
+            family_rows.retain(|(key, _)| key != b"uuid");
+        }
+    }
+    owned.close().unwrap();
+    rows
+}
+
+#[test]
+fn the_writes_allowed_inside_an_ingest_closure_store_what_they_store_outside_one() {
+    let inside = rows_after_writes("ingest-inside", true);
+    let outside = rows_after_writes("ingest-outside", false);
+    assert_eq!(inside, outside);
+}
+
+#[test]
+fn the_calls_that_intern_a_name_are_refused_inside_an_ingest_closure() {
+    let owned = fresh("ingest-intern");
+    let db = owned.handle();
+    let w = db.begin_write().unwrap();
+    w.ingest(|_| {
+        for refused in [
+            w.intern_label("Person").map(drop),
+            w.intern_reltype("KNOWS").map(drop),
+            w.intern_propkey("name").map(drop),
+            w.create_index_named_for_test("Person", "name").map(drop),
+            w.catalog().label_id("Person").map(drop),
+            w.ingest(|_| Ok(())),
+        ] {
+            assert!(
+                matches!(refused, Err(StorageError::BulkIngestActive)),
+                "{refused:?}"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+    w.commit().unwrap();
+    db.verify_consistency_for_test().unwrap();
     owned.close().unwrap();
 }

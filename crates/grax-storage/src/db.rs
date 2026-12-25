@@ -16,12 +16,12 @@ use crate::kv::identity::{
     refuse_unresolved_target, CompatibilityMismatch, DetectedIdentity, IntendedIdentity,
     LayoutFinding, RecordedEngine,
 };
-#[cfg(any(test, feature = "fault-injection"))]
-use crate::kv::lifecycle::MaintenanceOutcome;
 use crate::kv::lifecycle::{
     database_physical_bytes, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
     MeasurementAvailability, SelectedDatabaseLifecycle,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::lifecycle::{flush_parent, MaintenanceOutcome};
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::owner::TableSettingsForTest;
 use crate::kv::owner::{
@@ -58,7 +58,7 @@ use grax_core::{
     ActiveServiceClaim, CancellationToken, DatabaseId, Deadline, EdgeId, EdgeSnapshot, LabelId,
     MemoryGovernor, MemoryOwner, NodeId, NodeSnapshot, PropKeyId, RelTypeId, Reservation, Value,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "fault-injection"))]
 use std::sync::atomic::AtomicUsize;
@@ -986,6 +986,8 @@ impl Database {
         initialize_fresh_database(&owner, uuid)?;
         after_initialization(&owner)?;
         let path = admission.target().lock_identity().to_path_buf();
+        // The engine flushes the store's own directory, not the entry that names it.
+        flush_parent(&path)?;
         let path_lock = admission.into_path_lock();
 
         Ok(Self::assemble(
@@ -2462,7 +2464,7 @@ impl Database {
             governor: &self.core.governor,
             limits: self.core.limits,
             effects_sink: self.core.effects_sink.as_ref(),
-            overlay: std::cell::RefCell::new(Vec::new()),
+            overlay: Default::default(),
             mutation_count: std::cell::Cell::new(0),
             byte_count: std::cell::Cell::new(0),
             poisoned: std::cell::RefCell::new(None),
@@ -4753,7 +4755,7 @@ pub struct WriteTxn<'db> {
     effects_sink: &'db dyn EffectsSink,
     /// Names/ids interned in this txn, merged into the shared cache only after a successful
     /// commit (ADR-041) — never mutated on rollback/abort.
-    overlay: std::cell::RefCell<Vec<(DictKind, String, u32)>>,
+    overlay: std::cell::RefCell<HashMap<(DictKind, String), u32>>,
     /// Cumulative logical mutation/byte counts, checked against `limits` on every mutating call.
     mutation_count: std::cell::Cell<u64>,
     byte_count: std::cell::Cell<u64>,
@@ -4847,6 +4849,7 @@ impl<'db> WriteTxn<'db> {
     /// already covers every poison reason, including the ones
     /// [`crate::read::LocalRead::check_ingest_policy`] specifically matches on) — dictionary
     /// interning already calls `check_not_poisoned`, so the only piece it was missing is this one.
+    /// The edge deletes are refused too: they would lower counters the batch has yet to write.
     fn check_ingest_active(&self) -> Result<(), StorageError> {
         if self.ingest_active.get() {
             return Err(StorageError::BulkIngestActive);
@@ -5101,6 +5104,15 @@ impl<'db> WriteTxn<'db> {
         StoreCatalog::from_local(self.dict, self.local_read())
     }
 
+    /// The id of `name` without a read of the store: from the shared cache, or from this
+    /// transaction's own earlier call.
+    fn known_id(&self, kind: DictKind, name: &str) -> Option<u32> {
+        self.dict.get_id(kind, name).or_else(|| {
+            let overlay = self.overlay.borrow();
+            overlay.get(&(kind, name.to_owned())).copied()
+        })
+    }
+
     /// Intern a label name, allocating a fresh `LabelId` if unseen (cache fast path; falls back to
     /// / writes the durable dictionary tables; recorded in the overlay for post-commit publish).
     /// A new interning is charged against the write caps like any other mutation (governs the
@@ -5108,7 +5120,7 @@ impl<'db> WriteTxn<'db> {
     pub fn intern_label(&self, name: &str) -> Result<LabelId, StorageError> {
         self.check_ingest_active()?;
         self.check_not_poisoned()?;
-        if let Some(id) = self.dict.get_id(DictKind::Label, name) {
+        if let Some(id) = self.known_id(DictKind::Label, name) {
             return Ok(LabelId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
@@ -5118,14 +5130,14 @@ impl<'db> WriteTxn<'db> {
         self.charge(cost)?;
         self.overlay
             .borrow_mut()
-            .push((DictKind::Label, name.to_string(), id));
+            .insert((DictKind::Label, name.to_string()), id);
         Ok(LabelId(id))
     }
     /// Intern a relationship-type name (same contract as [`WriteTxn::intern_label`]).
     pub fn intern_reltype(&self, name: &str) -> Result<RelTypeId, StorageError> {
         self.check_ingest_active()?;
         self.check_not_poisoned()?;
-        if let Some(id) = self.dict.get_id(DictKind::RelType, name) {
+        if let Some(id) = self.known_id(DictKind::RelType, name) {
             return Ok(RelTypeId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
@@ -5141,14 +5153,14 @@ impl<'db> WriteTxn<'db> {
         self.charge(cost)?;
         self.overlay
             .borrow_mut()
-            .push((DictKind::RelType, name.to_string(), id));
+            .insert((DictKind::RelType, name.to_string()), id);
         Ok(RelTypeId(id))
     }
     /// Intern a property-key name (same contract as [`WriteTxn::intern_label`]).
     pub fn intern_propkey(&self, name: &str) -> Result<PropKeyId, StorageError> {
         self.check_ingest_active()?;
         self.check_not_poisoned()?;
-        if let Some(id) = self.dict.get_id(DictKind::PropKey, name) {
+        if let Some(id) = self.known_id(DictKind::PropKey, name) {
             return Ok(PropKeyId(id));
         }
         let session = self.session.as_ref().expect("write txn already finished");
@@ -5164,7 +5176,7 @@ impl<'db> WriteTxn<'db> {
         self.charge(cost)?;
         self.overlay
             .borrow_mut()
-            .push((DictKind::PropKey, name.to_string(), id));
+            .insert((DictKind::PropKey, name.to_string()), id);
         Ok(PropKeyId(id))
     }
 
@@ -5203,6 +5215,7 @@ impl<'db> WriteTxn<'db> {
         Ok(id)
     }
     pub fn delete_edge(&self, edge: EdgeId) -> Result<(), StorageError> {
+        self.check_ingest_active()?;
         self.check_not_poisoned()?;
         let mut tables = self.batch_core()?;
         let endpoints = batch_read_edge_rec(&tables, edge)?.map(|r| (r.src, r.dst));
@@ -5231,6 +5244,7 @@ impl<'db> WriteTxn<'db> {
     /// (`MemoryOwner::DetachStaging`) so an oversized scan surfaces as a resource error rather than
     /// an unbounded `Vec` — durability.md §5.
     pub fn detach_delete(&self, node: NodeId) -> Result<(), StorageError> {
+        self.check_ingest_active()?;
         self.check_not_poisoned()?;
         let mut tables = self.batch()?;
         let cost = self.all_or_nothing(|| {
@@ -5608,7 +5622,7 @@ impl<'db> WriteTxn<'db> {
         // crate-only test fault seam is caught, the affected entry invalidated, and its budget rolled
         // back) — so a skipped or catchably-failed publish leaves the cache safely behind durable
         // state and can never suppress the wake below or deny the caller its committed result.
-        for (kind, name, id) in self.overlay.borrow().iter() {
+        for ((kind, name), id) in self.overlay.borrow().iter() {
             self.dict.publish(*kind, name, *id);
         }
         let accum = self.effects.borrow();
@@ -6484,6 +6498,28 @@ fn read_node_rec_neutral(
     Ok(Some(decode(bytes)?))
 }
 
+/// What an index build reads at `node`: the key of its `prop` value, nothing if it has none, or
+/// the message that fails the build. That message is short, to fit the room
+/// [`create_segment_reserve`] keeps, and holds no decoder text. A read that fails in the engine is
+/// returned as the store's error.
+fn node_index_key(
+    reader: &impl PointRead,
+    node: u64,
+    prop: PropKeyId,
+) -> Result<Result<Option<Vec<u8>>, String>, StorageError> {
+    let problem = match read_node_rec_neutral(reader, NodeId(node)) {
+        Ok(Some(record)) => match record.props.get(&prop).map(order_key::encode).transpose() {
+            Ok(key) => return Ok(Ok(key)),
+            Err(error) => error.to_string(),
+        },
+        Ok(None) => "record is missing".to_owned(),
+        // Only a row's own bytes make a `Codec`: the engine's statuses never become one.
+        Err(StorageError::Codec(_)) => "record is unreadable".to_owned(),
+        Err(error) => return Err(error),
+    };
+    Ok(Err(format!("node {node}: {problem}")))
+}
+
 /// The neutral inverse-composition of Pass 2's deletion helpers (Phase R Slice 5 sub-slice 5b
 /// Story 5): identical governed preflight (governor-reserved dedup scan, distinct-edge cap, early
 /// stop, self-loop dedup via `HashSet`) over `BorrowingTraversal` instead of raw selected-engine
@@ -6524,7 +6560,7 @@ fn batch_apply_detach_delete(
                 .map_err(|_| StorageError::Corrupt("out_adj key not 20 bytes".to_owned()))?;
             let (_, e) = split_out(key);
             if edge_ids.insert(e) {
-                reservation.try_grow(8)?;
+                charge_id_set(&mut reservation, &edge_ids)?;
             }
             if edge_ids.len() as u64 > max_detach_relationships {
                 break;
@@ -6540,7 +6576,7 @@ fn batch_apply_detach_delete(
                 .map_err(|_| StorageError::Corrupt("in_adj key not 20 bytes".to_owned()))?;
             let (_, e) = split_out(key);
             if edge_ids.insert(e) {
-                reservation.try_grow(8)?;
+                charge_id_set(&mut reservation, &edge_ids)?;
             }
             if edge_ids.len() as u64 > max_detach_relationships {
                 break;
@@ -6555,13 +6591,28 @@ fn batch_apply_detach_delete(
             ),
         });
     }
-    drop(reservation); // preflight buffer no longer needed once we proceed to mutate
     let mut cost = WriteCost::default();
     for e in edge_ids {
         cost.merge(batch_apply_delete_edge(tables, EdgeId(e))?);
     }
+    drop(reservation); // the loop consumed the set; its table is freed
     cost.merge(batch_apply_delete_node(tables, node)?);
     Ok(cost)
+}
+
+/// Grows `reservation` to the size of `ids`' table: a power of two of buckets, at most seven eighths
+/// of them in use, each an id and a control byte.
+fn charge_id_set(
+    reservation: &mut Reservation,
+    ids: &std::collections::HashSet<u64>,
+) -> Result<(), StorageError> {
+    let buckets = (ids.capacity() * 8 / 7).next_power_of_two();
+    let bytes = buckets * (size_of::<u64>() + 1);
+    let more = bytes.saturating_sub(reservation.bytes());
+    if more > 0 {
+        reservation.try_grow(more)?;
+    }
+    Ok(())
 }
 
 /// The neutral label-mutation implementation (Phase R Slice 5 sub-slice 5b Story 6): idempotent
@@ -7934,8 +7985,7 @@ fn run_create_segment(
         }
         let node = nodes[position];
         position += 1;
-        let rec = read_node_rec_neutral(tables, NodeId(node))?
-            .ok_or(StorageError::MissingNode(NodeId(node)))?;
+        let key = node_index_key(tables, node, job.prop)?;
         // A node is passed only if the progress rows at it still fit, else the segment ends at the
         // last node it could afford. The first node is charged exactly, not pre-judged.
         let advanced = watermark != row.watermark;
@@ -7950,7 +8000,7 @@ fn run_create_segment(
                 _ => false,
             })
         };
-        let Some(value) = rec.props.get(&job.prop) else {
+        let Some(key) = key.transpose() else {
             if advanced
                 && !budget.finalization_fits(create_rows_cost(row, job, node, None)?)
                 && stop_fits(budget, watermark)?
@@ -7961,7 +8011,7 @@ fn run_create_segment(
             watermark = Some(node);
             continue;
         };
-        match order_key::encode(value) {
+        match key {
             Ok(enc) => {
                 // The entry key is `8 + enc + 8` bytes and its value's count as many, both known
                 // before anything is written.
@@ -8001,8 +8051,8 @@ fn run_create_segment(
                     break;
                 }
             }
-            Err(e) => {
-                let error = Some(format!("node {node}: {e}"));
+            Err(failure) => {
+                let error = Some(failure);
                 if advanced
                     && !budget.finalization_fits(create_rows_cost(
                         row,
@@ -11674,6 +11724,80 @@ mod phase5_tests {
         );
         drop(view);
         owned.close().unwrap();
+    }
+
+    /// However often a transaction interns a name, the shared cache is charged for it once.
+    #[test]
+    fn a_name_interned_again_in_one_transaction_is_cached_and_charged_once() {
+        let owned = owned_db("intern-repeated-name");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let first = w.intern_label("Person").unwrap();
+        for _ in 0..100 {
+            assert_eq!(w.intern_label("Person").unwrap(), first);
+            w.intern_reltype("KNOWS").unwrap();
+            w.intern_propkey("email").unwrap();
+        }
+        assert_eq!(w.overlay.borrow().len(), 3);
+        w.commit().unwrap();
+
+        let entries: usize = ["Person", "KNOWS", "email"]
+            .iter()
+            .map(|name| name.len() + 24)
+            .sum();
+        assert_eq!(db.dict_cache_used_bytes_for_test(), entries);
+        db.core.dict.publish(DictKind::Label, "Person", first.get());
+        assert_eq!(db.dict_cache_used_bytes_for_test(), entries);
+        owned.close().unwrap();
+    }
+
+    #[test]
+    fn a_create_flushes_the_folder_that_holds_the_new_store() {
+        use crate::kv::lifecycle::FLUSHED_PARENTS_OF;
+        FLUSHED_PARENTS_OF.with_borrow_mut(Vec::clear);
+        let owned = owned_db("create-parent-flush");
+        let flushed = FLUSHED_PARENTS_OF.with_borrow(Clone::clone);
+        assert_eq!(flushed, [owned.handle().core.path.clone()]);
+        owned.close().unwrap();
+    }
+
+    /// The set of relationship ids is read while they are deleted, so its bytes stay charged.
+    #[test]
+    fn a_detach_delete_charges_its_id_set_while_it_deletes() {
+        const EDGES: usize = 100;
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve("detach-id-set-charge").unwrap(),
+        );
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path).map(Arc::new))
+                .unwrap();
+        let db = owned.handle();
+        let hub = db.create_node(vec![], PropMap::new()).unwrap();
+        for _ in 0..EDGES {
+            let other = db.create_node(vec![], PropMap::new()).unwrap();
+            db.create_edge(hub, other, RelTypeId(1), PropMap::new())
+                .unwrap();
+        }
+
+        // The first read of an edge is the first delete's.
+        let held = Arc::new(AtomicU64::new(0));
+        let (seen, theirs) = (held.clone(), db.clone());
+        crate::kv::read_fault::arm(
+            CfId::Edges,
+            0,
+            StorageError::Io("planted read failure".to_owned()),
+            move || {
+                let bytes = theirs.governor().in_use_by(MemoryOwner::DetachStaging);
+                seen.store(bytes as u64, Ordering::Release);
+            },
+        );
+        let refused = db.detach_delete(hub);
+        crate::kv::read_fault::disarm();
+
+        assert!(matches!(refused, Err(StorageError::Io(_))), "{refused:?}");
+        // A hundred ids take a table of 128 buckets, each an id and a control byte.
+        assert!(held.load(Ordering::Acquire) >= 128 * 9, "{held:?}");
+        assert_eq!(db.governor().in_use_by(MemoryOwner::DetachStaging), 0);
     }
 
     /// `index_ddl_rows_for_test` lists every row of both families, unfiltered, in the stored

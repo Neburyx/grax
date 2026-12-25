@@ -14,6 +14,7 @@ use tower::ServiceExt;
 use super::catalogue::{Group, Signal, METRICS};
 use super::registry::{Reading, Reason as Unread, Registry};
 use super::sampler::over_ceiling;
+use crate::admin::health_holds_to_wire;
 use crate::readiness::{HeldCondition, ObservedCondition, Readiness, ReadinessSnapshot, Reason};
 use crate::{router, ExecutionService, ServerConfig, ServiceState};
 
@@ -150,8 +151,98 @@ fn every_reason_has_one_series_in_order_of_severity() {
     assert_eq!(places, (0..15).collect::<Vec<_>>());
 }
 
+// A new value of one of these does not compile until it has a place, and then its list is short
+// until it has a series.
+fn readiness_place(readiness: Readiness) -> usize {
+    match readiness {
+        Readiness::Ready => 0,
+        Readiness::Degraded => 1,
+        Readiness::NotReady => 2,
+    }
+}
+
+fn state_place(state: ServiceState) -> usize {
+    match state {
+        ServiceState::Running => 0,
+        ServiceState::Draining => 1,
+        ServiceState::Stopping => 2,
+        ServiceState::Stopped => 3,
+        ServiceState::Failed => 4,
+    }
+}
+
+fn observed_place(observed: ObservedCondition) -> usize {
+    match observed {
+        ObservedCondition::Absent => 0,
+        ObservedCondition::Unknown => 1,
+    }
+}
+
+#[test]
+fn every_readiness_state_and_observation_has_one_series() {
+    let signals = || {
+        METRICS
+            .iter()
+            .flat_map(|metric| metric.series)
+            .map(|series| series.signal)
+    };
+    let readiness: Vec<_> = signals()
+        .filter_map(|signal| match signal {
+            Signal::ReadinessIs(value) => Some(readiness_place(value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(readiness, [0, 1, 2]);
+    let states: Vec<_> = signals()
+        .filter_map(|signal| match signal {
+            Signal::ServiceStateIs(value) => Some(state_place(value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states, [0, 1, 2, 3, 4]);
+    let observed: Vec<_> = signals()
+        .filter_map(|signal| match signal {
+            Signal::HoldObserved(_, value) => Some(observed_place(value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(observed, [0, 1, 0, 1]);
+}
+
+/// The hold series the exposition must show for what health answers.
+fn as_health_holds(snapshot: &ReadinessSnapshot) -> Vec<String> {
+    let mut wanted = Vec::new();
+    for hold in health_holds_to_wire(snapshot) {
+        let condition = serde_json::to_value(hold.reason).unwrap();
+        let condition = condition.as_str().unwrap();
+        let observed = serde_json::to_value(hold.condition_observed).unwrap();
+        for of in ["absent", "unknown"] {
+            let value = u8::from(observed == of);
+            wanted.push(format!(
+                "store_readiness_hold_condition_observed{{condition=\"{condition}\",\
+                 observed=\"{of}\"}} {value}"
+            ));
+        }
+        wanted.push(format!(
+            "store_readiness_hold_remaining_seconds{{condition=\"{condition}\"}} {}.{:03}",
+            hold.remaining_ms / 1000,
+            hold.remaining_ms % 1000
+        ));
+    }
+    wanted.sort();
+    wanted
+}
+
+fn hold_lines(snapshot: &ReadinessSnapshot) -> Vec<String> {
+    shown(snapshot)
+        .iter()
+        .filter(|(series, _)| series.starts_with("store_readiness_hold"))
+        .map(|(series, value)| format!("{series} {value}"))
+        .collect()
+}
+
 #[tokio::test]
-async fn a_held_condition_shows_as_health_shows_it_and_one_not_held_not_at_all() {
+async fn held_conditions_show_as_health_shows_them_and_one_not_held_not_at_all() {
     let (_database, service) = service("readiness-holds").await;
     let mut snapshot = service.readiness();
 
@@ -160,29 +251,24 @@ async fn a_held_condition_shows_as_health_shows_it_and_one_not_held_not_at_all()
         .lines()
         .any(|line| !line.starts_with('#') && line.contains("readiness_hold")));
 
-    snapshot.evaluation.held = vec![HeldCondition {
-        reason: Reason::MemoryPressure,
-        observed: ObservedCondition::Unknown,
-        remaining: Duration::from_micros(1500),
-    }];
-    let found = shown(&snapshot);
-    let held: Vec<_> = found
-        .iter()
-        .filter(|(series, _)| series.contains("readiness_hold"))
-        .map(|(series, value)| format!("{series} {value}"))
-        .collect();
-    assert_eq!(
-        held,
-        [
-            "store_readiness_hold_condition_observed{condition=\"memory_pressure\",observed=\"absent\"} 0",
-            "store_readiness_hold_condition_observed{condition=\"memory_pressure\",observed=\"unknown\"} 1",
-            "store_readiness_hold_remaining_seconds{condition=\"memory_pressure\"} 0.002",
-        ]
-    );
-    assert_eq!(
-        crate::admin::health_holds_to_wire(&snapshot)[0].remaining_ms,
-        2
-    );
+    let held = |reason, observed, micros| HeldCondition {
+        reason,
+        observed,
+        remaining: Duration::from_micros(micros),
+    };
+    snapshot.evaluation.held = vec![
+        held(Reason::Stalled, ObservedCondition::Absent, 9_000_000),
+        held(Reason::MemoryPressure, ObservedCondition::Unknown, 1500),
+    ];
+    let found = hold_lines(&snapshot);
+    assert_eq!(found, as_health_holds(&snapshot));
+    assert_eq!(found.len(), 6);
+    let rounded_up = "store_readiness_hold_remaining_seconds{condition=\"memory_pressure\"} 0.002";
+    assert!(found.iter().any(|line| line == rounded_up), "{found:?}");
+
+    snapshot.evaluation.held.remove(0);
+    assert_eq!(hold_lines(&snapshot), as_health_holds(&snapshot));
+    assert_eq!(hold_lines(&snapshot).len(), 3);
     crate::shutdown(service).await.unwrap();
 }
 

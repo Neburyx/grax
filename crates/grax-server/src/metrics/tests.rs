@@ -3,11 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use grax_storage::MemoryClassName;
+use grax::{Database, ErrorCode, FailureSubject, SchedulerFailure, SchedulerFailures};
+use grax_storage::{IndexJobId, MemoryClassName};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 use super::catalogue::{Group, Kind, Signal, Unit, METRICS};
 use super::registry::{header, sample, Reading, Reason, Registry};
-use crate::readiness::Reason as Served;
+use super::scheduler::{self, SchedulerReport};
+use crate::readiness::{HeldCondition, ObservedCondition, Reason as Served};
+use crate::{ExecutionService, ServerConfig};
 
 /// One parsed sample: name, labels unescaped, value.
 #[derive(Debug, Clone)]
@@ -517,11 +521,63 @@ fn names_say_their_type_and_unit_and_no_engine() {
     }
     let filled = registry.render(start);
     for text in [filled, Registry::new().render(start)] {
-        let rest = text.replace("engine=\"rocksdb\"", "").to_lowercase();
-        // Whole words, as ordinary words can hold a brand's letters.
-        for word in rest.split(|c: char| !c.is_ascii_alphanumeric()) {
-            let brands = ["rocksdb", "redb", "leveldb", "sled", "lmdb"];
-            assert!(!brands.contains(&word), "{word}");
-        }
+        names_no_engine(&text);
     }
+}
+
+/// The one place an engine may be named is the label of `store_engine_info`.
+fn names_no_engine(text: &str) {
+    let rest = text.replace("engine=\"rocksdb\"", "").to_lowercase();
+    // Whole words, as ordinary words can hold a brand's letters.
+    for word in rest.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let brands = ["rocksdb", "redb", "leveldb", "sled", "lmdb"];
+        assert!(!brands.contains(&word), "{word}");
+    }
+}
+
+/// The body as the route writes it: what the registry renders, then the scheduler's families.
+#[tokio::test]
+async fn the_whole_answer_of_the_route_parses_and_names_no_engine() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("metrics-body").unwrap());
+    let database =
+        OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let service =
+        ExecutionService::start(database.handle().clone(), ServerConfig::default()).unwrap();
+    service.first_observation().await;
+    let mut snapshot = service.readiness();
+    snapshot.evaluation.held = [Served::Stalled, Served::MemoryPressure]
+        .map(|reason| HeldCondition {
+            reason,
+            observed: ObservedCondition::Absent,
+            remaining: Duration::from_secs(1),
+        })
+        .to_vec();
+    let report = SchedulerReport {
+        failures: SchedulerFailures {
+            entries: vec![SchedulerFailure {
+                subject: FailureSubject::Job(IndexJobId(1)),
+                code: ErrorCode::WriteTooLarge,
+                consecutive: 1,
+            }],
+            truncated: false,
+            ended_by: Some(ErrorCode::IoError),
+        },
+        segments_started: 1,
+        idle_waits: 1,
+    };
+
+    let registry = Registry::new();
+    let start = Instant::now();
+    for group in Group::ALL {
+        registry.publish(group, start, |_| Reading::Partial(1));
+    }
+    let mut body = registry.render_with(start, Some(&snapshot));
+    scheduler::write(&mut body, snapshot.scheduler, Some(&report));
+    let found = parse(&body);
+    assert!(found.types.keys().all(|name| name.starts_with("store_")));
+    assert_eq!(found.named("store_scheduler_failing_subjects").len(), 1);
+    assert!(!found.named("store_readiness").is_empty());
+    names_no_engine(&body);
+    crate::shutdown(service).await.unwrap();
 }

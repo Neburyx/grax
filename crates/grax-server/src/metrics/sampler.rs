@@ -419,7 +419,16 @@ fn engine_reading(signals: &StoreSignals, signal: Signal) -> Reading {
         | Signal::RecoveryOpenTime
         | Signal::RecoveryLogBytes
         | Signal::HealthState(_)
-        | Signal::BackgroundErrors => Reading::Unavailable(Reason::NotSampled),
+        | Signal::BackgroundErrors
+        | Signal::ReadinessIs(_)
+        | Signal::ReasonHolds(_)
+        | Signal::ReadinessGeneration
+        | Signal::ServiceStateIs(_)
+        | Signal::PressureIs(_)
+        | Signal::ObservedHealth(_)
+        | Signal::HoldObserved(..)
+        | Signal::HoldRemaining(_)
+        | Signal::ResidentOverCeiling => Reading::Unavailable(Reason::NotSampled),
         // Read by `memory_reading`.
         Signal::ClassInfo(_)
         | Signal::ClassBound(_)
@@ -490,6 +499,15 @@ fn file_reading(signals: &StoreFileSignals, signal: Signal) -> Reading {
         | Signal::RecoveryOpenTime
         | Signal::RecoveryLogBytes
         | Signal::HealthState(_)
-        | Signal::BackgroundErrors => Reading::Unavailable(Reason::NotSampled),
+        | Signal::BackgroundErrors
+        | Signal::ReadinessIs(_)
+        | Signal::ReasonHolds(_)
+        | Signal::ReadinessGeneration
+        | Signal::ServiceStateIs(_)
+        | Signal::PressureIs(_)
+        | Signal::ObservedHealth(_)
+        | Signal::HoldObserved(..)
+        | Signal::HoldRemaining(_)
+        | Signal::ResidentOverCeiling => Reading::Unavailable(Reason::NotSampled),
     }
 }

@@ -469,7 +469,8 @@ involved.
 (ready, but the index scheduler keeps failing) or `not ready`, with every reason that holds. `Health`
 carries the answer, the reasons and, for a condition that is held, the time left over HTTP and gRPC
 (`spec/wire-format.md`). The service looks about
-once a second and logs a change it finds as `readiness changed`, so one that comes and goes between two
+once a second and logs a change it finds as `readiness changed`, with the generation of the answer
+it saw and the storage engine's name (`engine_identity`), so one that comes and goes between two
 looks, as a short compaction can, is not logged; in a shutdown the last such line is the one that says
 the service is draining.
 
@@ -514,20 +515,23 @@ slow:
 | `process` | the process's memory and the open reads | every 10 s |
 | `recovery` | what the open of the database reported | once, when the server starts; there is none for a database that start created, or for a service handed an open one |
 | `health` | the store's health and its background-error count, from a poll about once a second | at each scrape, from the latest poll and any failure recorded since |
+| `readiness` | the readiness answer, the service's state, memory pressure and the holds | at each scrape; nothing is stored |
 
 One thread reads the `engine`, `files`, `index` and `process` groups. No new read starts once a
 shutdown has closed admission.
 
 - Store figures have names starting `store_`. The `# HELP` line of each says what it leaves out;
   several are estimates.
-- `store_sample_age_seconds` gives the age of each group. The age of `recovery` is the time since
-  the open was reported, so it only grows.
+- `store_sample_age_seconds` gives the age of each group but `readiness`, whose figures are the
+  answer at the scrape. The age of `recovery` is the time since the open was reported, so it only
+  grows.
 - The age of `health` is that of the latest poll. When that poll is more than 5 s old, `store_health_state`
   turns `unknown`, unless a failure is on record; `store_background_errors` keeps its last value.
 - A series with no value is left out and listed in `store_metric_unavailable`, with the reason
   `not_sampled`, `read_failed`, `busy` (the store takes no new read now: no read slot is free, or a
   compaction is running), `timed_out`, `unsupported_platform`, `unreadable_rows` or `row_budget`
-  (one read of the index figures walks at most 100,000 rows).
+  (one read of the index figures walks at most 100,000 rows). The two hold figures are the
+  exception: for a condition that is not held they have no series and are not listed.
 - `store_metric_partial` lists a series whose value leaves something uncounted.
 - `store_signal_unimplemented` names the signals that are not published at all.
 - Counters start again from zero when the database is opened again.

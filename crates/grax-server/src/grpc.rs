@@ -78,7 +78,7 @@ use crate::query_registry::{QueryHandle, QueryRegistration, QueryTerminalOutcome
 use crate::read_executor::ServerReadBatch;
 use crate::resolver::ResolvedStatementOutcome;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome};
-use crate::stall_guard::{Guarded, Paced, Progress, StreamedRead};
+use crate::stall_guard::{Abandoned, Ending, Guarded, Paced, Progress, StreamedRead};
 use crate::write_limit::{Call, ConnectionHandle, WriteLimited};
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadHandle};
 
@@ -700,6 +700,8 @@ struct AccessLog {
     /// clean completion or a client-abandon, which carry no Grax error).
     grax_code: Option<ErrorCode>,
     reached_terminal: bool,
+    /// Holds the line back until the response has been sent or given up.
+    progress: Arc<Progress>,
 }
 
 impl Drop for AccessLog {
@@ -710,14 +712,12 @@ impl Drop for AccessLog {
             // Dropped before any terminal with no error observed → the client abandoned the stream.
             Code::Cancelled
         };
-        emit_access_event(
-            &self.request_id,
-            self.rpc,
-            self.lane,
-            code,
-            self.grax_code,
-            self.start,
-        );
+        let request_id = std::mem::take(&mut self.request_id);
+        let (rpc, lane, grax_code, start) = (self.rpc, self.lane, self.grax_code, self.start);
+        self.progress.log(Box::new(move |sent| {
+            let (code, grax_code) = sent.unwrap_or((code, grax_code));
+            emit_access_event(&request_id, rpc, lane, code, grax_code, start);
+        }));
     }
 }
 
@@ -876,6 +876,7 @@ impl RunStream {
                 status: Code::Ok,
                 grax_code: None,
                 reached_terminal: false,
+                progress: Arc::clone(&progress),
             },
         }
     }
@@ -1064,6 +1065,10 @@ impl Stream for RunStream {
                     if let Some(grax_code) = error_grax_code {
                         this.access.status = grpc_code_for(grax_code);
                         this.access.grax_code = Some(grax_code);
+                        this.access.progress.failed(Ending {
+                            status: status_for(grax_code, &this.access.request_id, None),
+                            code: Some(grax_code),
+                        });
                     }
                     this.access.reached_terminal = true;
                 }
@@ -1327,7 +1332,7 @@ impl StreamedRead for ReadState {
         self.handle.as_ref()
     }
 
-    fn abandon(mut self, outcome: QueryTerminalOutcome) -> VecDeque<Self::Item> {
+    fn abandon(mut self, outcome: QueryTerminalOutcome) -> Abandoned<Self::Item> {
         let mut ending = VecDeque::new();
         if self.phase == ReadPhase::Header {
             let header = cap_or_overflow(
@@ -1351,7 +1356,13 @@ impl StreamedRead for ReadState {
         if let Poll::Ready(Some(item)) = self.finish_with_terminal(outcome) {
             ending.push_back((item, self.last_error_code));
         }
-        ending
+        let code = crate::http::admitted_error_code(outcome);
+        let status = status_for(code, &self.request_id, None);
+        let code = Some(code);
+        Abandoned {
+            ending,
+            recorded: Some((outcome, Ending { status, code })),
+        }
     }
 }
 

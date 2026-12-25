@@ -474,15 +474,16 @@ shows it.
 A client that stops reading or disconnects does not hold a read indefinitely, though reclamation
 timing differs by where in the lifecycle the read is. A streamed result whose next piece the client
 has not taken for `slow_client_timeout` (over HTTP/1, a quarter as long again after the socket last
-took bytes) gives up its execution slot, inflight slot, memory and snapshot; one past its deadline
-or cancelled does so within about a second. A released gRPC stream drops what it had still to send.
-Once the client makes room, it ends with its terminal message where all the server had handed over
-for sending had been sent, and otherwise with the status `CANCELLED` (`DEADLINE_EXCEEDED` for a
-deadline) and no terminal message. It is never a complete result. A read handle consumed directly is
-cancelled when its consumer leaves the row channel full for `slow_client_timeout`; the HTTP and gRPC
-transports do not apply that limit to the reads they stream. A read's buffered JSON answer keeps its
-inflight slot, and the charge for its own bytes, until it is sent; an answer that does not fit the
-memory ceiling is refused with `ResourceLimit`.
+took bytes) gives up its execution slot, inflight slot, memory and snapshot; one past its deadline,
+cancelled or failed does so within about a second. A released gRPC stream drops what it had still to
+send. Once the client makes room, it ends with its terminal message where all the server had handed
+over for sending had been sent, and otherwise with no terminal message and a gRPC status saying what
+ended the read: a failed read's own code and message, `DEADLINE_EXCEEDED` for a deadline,
+`CANCELLED` for a cancel or for a client that only stopped taking it. It is never a complete result.
+A read handle consumed directly is cancelled when its consumer leaves the row channel full for
+`slow_client_timeout`; the HTTP and gRPC transports do not apply that limit to the reads they
+stream. A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes,
+until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`.
 
 A read cancelled **while still queued** (not yet holding an execution permit) releases its inflight
 permit and channel-slot reservation immediately, and the next FIFO waiter proceeds right away; a

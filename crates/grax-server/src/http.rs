@@ -79,7 +79,7 @@ use crate::lifecycle::ShutdownResult;
 use crate::query_registry::{QueryHandle, QueryTerminalOutcome};
 use crate::read_executor::ServerReadBatch;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome, ServerAdminError};
-use crate::stall_guard::{Guarded, Progress, StreamedRead};
+use crate::stall_guard::{Abandoned, Guarded, Progress, StreamedRead};
 use crate::write_limit::{CallTurn, ConnectionHandle};
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadError};
 
@@ -607,7 +607,7 @@ impl StreamedRead for NdjsonBody {
         self.handle.as_ref()
     }
 
-    fn abandon(mut self, outcome: QueryTerminalOutcome) -> VecDeque<Self::Item> {
+    fn abandon(mut self, outcome: QueryTerminalOutcome) -> Abandoned<Self::Item> {
         let mut ending = VecDeque::new();
         if let Some(chunk) = self.primed_chunk.take() {
             ending.push_back(Ok(Frame::data(chunk)));
@@ -624,7 +624,10 @@ impl StreamedRead for NdjsonBody {
         if let Poll::Ready(Some(item)) = self.finish_as(outcome) {
             ending.push_back(item);
         }
-        ending
+        Abandoned {
+            ending,
+            recorded: None,
+        }
     }
 }
 

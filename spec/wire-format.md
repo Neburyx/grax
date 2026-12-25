@@ -1173,25 +1173,27 @@ connection closed first ends the body short. Over HTTP the response then ends wi
 terminal, a `deadline` terminal once the deadline has passed, or the recorded outcome where another
 had already ended the query. Over gRPC the stream drops what it had still to send and, once the
 client makes room, ends with that terminal where all that had been handed over for sending had been
-sent, and otherwise with the status `CANCELLED` (`DEADLINE_EXCEEDED` for a deadline) and no terminal
-message: it is never a complete result. A connection whose socket takes nothing for that timeout
-while the server has bytes for it is closed. So is an HTTP/2 connection, on either port, with calls
-that all wait for their client, of which the client takes nothing for that timeout. Until then a
-released stream holds a task, its stream state and at most two 16 KiB pieces. A connection has at
-most 200 streams open; further calls, a `Cancel` among them, wait in the client, so a program with
-that many open results cancels from a second connection or drops the streams. While a listener is
-stopping, the limit on a blocked write is that timeout or a quarter of the transport join deadline,
-whichever is less, and a connection with no call the server is still working on, on which nothing
-moves for as long, is closed too (pings and window updates of an HTTP/2 connection that has calls do
-not count as moving). Client disconnect (body drop) drops the stream, which drops the read handle,
-cancels the producer, and releases its snapshot/permit/reservations. The effective normalized
-request deadline (from HTTP input, gRPC metadata/protobuf input, or server default) bounds BOTH the
-wait for an execution permit (a read still QUEUED behind saturated permits) and the first-columns
-wait: an expiry in either stage yields `DeadlineExceeded` and reclaims admission (the wait is
-cancelled; a still-running background producer retains its admission until it actually finishes). An
-expiry during streaming ends the stream with a terminal message of reason `deadline` and gRPC status
-OK (unless the client had stopped taking it): the rows received are partial, so a client must always
-read the terminal before treating them as complete.
+sent, and otherwise with no terminal message and a gRPC status for what ended the read, a failed
+read's with its code, message and `ErrorDetail` as `status_for` builds them, `DEADLINE_EXCEEDED` for
+a deadline, `CANCELLED` for a cancel or for the client's own stall: it is never a complete result. A
+connection whose socket takes nothing for that timeout while the server has bytes for it is closed.
+So is an HTTP/2 connection, on either port, with calls that all wait for their client, of which the
+client takes nothing for that timeout. Until then a released stream holds a task, its stream state
+and at most two 16 KiB pieces. A connection has at most 200 streams open; further calls, a `Cancel`
+among them, wait in the client, so a program with that many open results cancels from a second
+connection or drops the streams. While a listener is stopping, the limit on a blocked write is that
+timeout or a quarter of the transport join deadline, whichever is less, and a connection with no
+call the server is still working on, on which nothing moves for as long, is closed too (pings and
+window updates of an HTTP/2 connection that has calls do not count as moving). Client disconnect
+(body drop) drops the stream, which drops the read handle, cancels the producer, and releases its
+snapshot/permit/reservations. The effective normalized request deadline (from HTTP input, gRPC
+metadata/protobuf input, or server default) bounds BOTH the wait for an execution permit (a read
+still QUEUED behind saturated permits) and the first-columns wait: an expiry in either stage yields
+`DeadlineExceeded` and reclaims admission (the wait is cancelled; a still-running background
+producer retains its admission until it actually finishes). An expiry during streaming ends the
+stream with a terminal message of reason `deadline` and gRPC status OK (unless the client had
+stopped taking it): the rows received are partial, so a client must always read the terminal before
+treating them as complete.
 
 A non-read result is exactly one terminal `RowBatch` carrying the echoed query handle plus
 `write_result`, `ddl_result`, `plan`, or `committed`, bounded by

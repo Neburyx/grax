@@ -311,8 +311,9 @@ item   := expr [AS ident]        order := expr [ASC | DESC]
 - `ORDER BY` reads the names its clause introduces. A sort key written exactly as an item sorts by that item's value,
   also where a computed alias reuses a name in it (`a.k AS a ... ORDER BY a.k`). Where a variable is renamed onto a
   name (`b AS a ... ORDER BY a.k`), a key reads the new variable; if the projection aggregates, only when it projects
-  all the key's names. After an aggregate, any other key may read only the names the clause projects, and may not
-  take a property, label or function result from a computed alias that reuses a variable's name. [Grax decision]
+  all the key's names. After an aggregate, any other key may read only the names the clause projects. In every
+  `RETURN` and `WITH`, a key not so written that takes a property, label or function result from a computed alias that
+  reuses a variable's name is refused with an error naming it. [Grax decision]
 - Order direction defaults to ascending. [oC]
 - `RETURN *`, `WITH *` and the spellings `ASCENDING`/`DESCENDING` of openCypher are not accepted.
   [Grax decision (§9.11)]

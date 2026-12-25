@@ -150,6 +150,13 @@ pub enum ExecError {
     /// A plan shape a later slice owns (see this module's top doc).
     #[error("unsupported in this slice: {0}")]
     Unsupported(&'static str),
+    /// A sort key takes a property, label or function result from a name that a computed item of
+    /// the same clause hides (`a.k AS a ... ORDER BY a.k + 1`), and is not written as an item.
+    #[error(
+        "ORDER BY reads '{0}', which this clause gives a computed value: write the sort key \
+         exactly as an item, or give that item another alias"
+    )]
+    HiddenSortName(String),
     /// `CREATE INDEX`/`DROP INDEX` was attempted through a `WriteTxn`-mediated entrypoint
     /// (`execute_write`/`execute_write_and_commit`) instead of [`crate::execute_ddl`]. V1
     /// index DDL is auto-commit only —
@@ -175,7 +182,9 @@ impl ExecError {
         match self {
             ExecError::UnknownParameter(_) => grax_core::ErrorCode::UnknownParameter,
             ExecError::InvalidSkipLimit(_) => grax_core::ErrorCode::InvalidArgument,
-            ExecError::Unsupported(_) => grax_core::ErrorCode::UnsupportedStatement,
+            ExecError::Unsupported(_) | ExecError::HiddenSortName(_) => {
+                grax_core::ErrorCode::UnsupportedStatement
+            }
             ExecError::DdlRequiresAutoCommit => grax_core::ErrorCode::DdlRequiresAutoCommit,
             ExecError::Traverse(source) => source.code(),
             ExecError::Storage(source) => source.code(),
@@ -4286,7 +4295,8 @@ where
     /// key that reads a renamed variable (`b AS a ... ORDER BY a.k`) does not match by expression,
     /// because the items are written in the old names. It, and a key matching no column, is
     /// evaluated against the output columns where they hold all its names. A key that fits neither
-    /// is surfaced as [`ExecError::Unsupported`], never silently ordered by `NULL`.
+    /// is surfaced as [`ExecError::Unsupported`], never silently ordered by `NULL`; nor is a key
+    /// that reads a hidden name, which [`Self::refuse_hidden_sort_name`] rejects first.
     fn compile_order_by(
         &mut self,
         group: usize,
@@ -4294,6 +4304,7 @@ where
         input: &PhysicalPlan,
         items: &[OrderItem],
     ) -> Result<BoxedOp<'t, P>, ExecError> {
+        self.refuse_hidden_sort_name(input, items)?;
         let cols: Vec<SortColumn<'t>> = if let PhysicalPlan::Aggregate {
             items: agg_items, ..
         } = input
@@ -4314,24 +4325,15 @@ where
                     name,
                 )
             };
-            // A computed alias that hides an incoming variable: `a.k AS a`.
-            let hidden = |name: &str| {
-                self.cur_scope.contains_key(name)
-                    && columns.iter().any(|(e, alias, _)| {
-                        alias.as_deref() == Some(name) && !matches!(e.kind, ExprKind::Variable(_))
-                    })
-            };
             items
                 .iter()
                 .map(|it| {
                     // The identical item, unless a name in the key was handed to another variable.
-                    // Any other key is read in the new names, except that it may take nothing from
-                    // a hidden variable's new value, which would read as `NULL`.
+                    // Any other key is read in the new names.
                     let item = match_projected(&it.expr, &columns);
                     let new_names = (item.is_none() || reads_name(&it.expr, &moved))
                         && !crate::logical::expr_contains_aggregate(&it.expr)
-                        && !reads_name(&it.expr, &|name| !output_scope.contains_key(name))
-                        && !takes_from(&it.expr, &hidden);
+                        && !reads_name(&it.expr, &|name| !output_scope.contains_key(name));
                     let key = match item {
                         _ if new_names => {
                             self.project_fn_scoped(it.expr.clone(), output_scope.clone())
@@ -4379,6 +4381,46 @@ where
         };
         let id = self.fresh_id_for(group);
         Ok(self.maybe_timed(id, Box::new(Sort::new(id, child, cols, self.db))))
+    }
+
+    /// Refuse a sort key that takes a property, label or function result from a name a computed
+    /// item of this clause hides: the name holds the item's value there, and the read would be
+    /// `NULL`. A key written exactly as an item sorts by that item instead, unless it also reads a
+    /// name handed to another variable, which puts the whole key in the new names.
+    fn refuse_hidden_sort_name(
+        &self,
+        input: &PhysicalPlan,
+        keys: &[OrderItem],
+    ) -> Result<(), ExecError> {
+        let names: Vec<(Option<&str>, &Expr)> = match input {
+            PhysicalPlan::Projection { items, .. } => items
+                .iter()
+                .map(|i| (i.alias.as_deref(), &i.expr))
+                .collect(),
+            PhysicalPlan::Aggregate { items, .. } => items
+                .iter()
+                .map(|i| (i.alias.as_deref(), &i.expr))
+                .collect(),
+            _ => return Ok(()),
+        };
+        let moved = |name: &str| renames(names.iter().copied(), name);
+        for key in keys {
+            let as_item = names.iter().any(|(_, e)| expr_struct_eq(e, &key.expr))
+                && !reads_name(&key.expr, &moved);
+            if as_item {
+                continue;
+            }
+            let taken = names.iter().find_map(|&(alias, e)| {
+                let alias = alias.filter(|a| {
+                    !matches!(e.kind, ExprKind::Variable(_)) && self.cur_scope.contains_key(*a)
+                })?;
+                takes_from(&key.expr, &|name| name == alias).then_some(alias)
+            });
+            if let Some(name) = taken {
+                return Err(ExecError::HiddenSortName(name.to_owned()));
+            }
+        }
+        Ok(())
     }
 
     /// The slot of the projected item written exactly as `key`, where a computed item's alias hides

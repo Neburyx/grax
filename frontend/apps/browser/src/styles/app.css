@@ -126,6 +126,14 @@ main {
   flex-wrap: wrap;
 }
 
+/* The limit's label, choice and sentence. */
+.actions .limit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
 select {
   height: 30px;
   padding: 0 8px;

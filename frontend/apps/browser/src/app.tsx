@@ -12,8 +12,9 @@ import {
 import { Editor, type EditorHandle } from './editor.tsx';
 import { PRODUCT } from './name.ts';
 import { type Controller, press } from './state/controller.ts';
-import { get as rowsNow, subscribe as onRows, read, type Row } from './state/params.ts';
-import { get as schemaNow, subscribe as onSchema } from './state/schema.ts';
+import type { Prefix } from './state/explain.ts';
+import { subscribe as onRows, type Row, read, get as rowsNow } from './state/params.ts';
+import { subscribe as onSchema, get as schemaNow } from './state/schema.ts';
 import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
 import { DownloadDialog } from './views/download.tsx';
@@ -102,8 +103,8 @@ export function App({ controller }: { controller: Controller }) {
   const schema = useSyncExternalStore(onSchema, schemaNow, schemaNow);
   // Stable: the editor is made again, and its text lost, when this changes.
   const ask = useCallback(
-    (statement: string) => {
-      const pressed = press(controller, statement, read);
+    (statement: string, prefix?: Prefix) => {
+      const pressed = press(controller, statement, read, prefix);
       setLast({ said: pressed.problem ?? '', rows: rowsNow() });
       if (pressed.asked) setAsked(pressed.asked);
     },

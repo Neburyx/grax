@@ -87,6 +87,8 @@ test('every control is reached by Tab, is named, and shows where the focus is', 
     expect(stops, colorScheme).toEqual([
       'Statement',
       'Run',
+      'Explain',
+      'Profile',
       'Read-only',
       'Time limit',
       'Save statement',

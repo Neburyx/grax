@@ -40,7 +40,14 @@ export function ConfirmProfile({ asked, answer }: Props) {
         <button type="button" onClick={() => close(undefined)}>
           Cancel
         </button>
-        <button type="button" className="run" onClick={() => close(asked?.statement)}>
+        <button
+          type="button"
+          className="run"
+          // The second click of a pair on what asked may land here: it is no answer.
+          onClick={({ detail }) => {
+            if (detail <= 1) close(asked?.statement);
+          }}
+        >
           Run and measure
         </button>
       </div>

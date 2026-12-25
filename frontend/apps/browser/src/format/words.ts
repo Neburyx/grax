@@ -38,6 +38,7 @@ export interface Sent {
 }
 
 const NONE = 'The statement completed with no rows to show.';
+const PARTIAL = 'The plan shows what was measured up to then.';
 /** Said beside the code a refused change has, which other statements get too: not as the cause. */
 const READ_REFUSES = 'This run was read-only: a statement that changes data is refused.';
 const NARROW = 'The console asks for up to 5 minutes. Narrow the statement or add a LIMIT.';
@@ -160,8 +161,9 @@ function ended(result: RunResult, sent: Sent, rows: number): string[] {
       return closed(body, limited(sent, effectiveDeadline?.timeoutMs), rows);
     }
     case 'refused': {
-      const { code, message } = result.error;
-      return [coded(code, message, limited(sent, undefined))];
+      const { code, message, partialPlan } = result.error;
+      const said = coded(code, message, limited(sent, undefined));
+      return partialPlan ? [said, PARTIAL] : [said];
     }
     case 'version-mismatch':
       return [VERSIONS];

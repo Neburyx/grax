@@ -6,6 +6,7 @@ import { readSchema } from '@grax/client';
 import type { Schema } from '@grax/wire';
 import type { Mark } from '../format/words.ts';
 import type { Controller } from './controller.ts';
+import { profiles } from './profile.ts';
 
 export type Read =
   { readonly state: 'unread' | 'failed' } | ({ readonly state: 'read' } & Readonly<Schema>);
@@ -16,8 +17,9 @@ export type Outcome = 'changed' | 'same' | 'failed' | 'none';
 const UNREAD: Read = Object.freeze({ state: 'unread' });
 const FAILED: Read = Object.freeze({ state: 'failed' });
 /**
- * The ends of a run after which it is read again by itself. A `PROFILE` of a write, and a run whose
- * outcome is unknown, may have added names too: for those, `reload` is there to be asked.
+ * The ends of a run after which it is read again by itself. A `PROFILE` runs what it measures, so it
+ * is read again after one however it ended, unless it was sent read-only. Another run whose outcome is
+ * unknown may have added names too: for that, `reload` is there to be asked.
  */
 const CHANGED: ReadonlySet<Mark> = new Set<Mark>(['Saved', 'Saved, no details']);
 
@@ -100,8 +102,9 @@ export function watch(controller: Pick<Controller, 'get' | 'subscribe' | 'outdat
       tell();
     }
     let changed = false;
-    for (const { id, end } of controller.get().entries) {
-      if (!end || !CHANGED.has(end.mark) || done.has(id)) continue;
+    for (const { id, end, statement, readOnly } of controller.get().entries) {
+      if (!end || done.has(id)) continue;
+      if (!CHANGED.has(end.mark) && (readOnly || !profiles(statement))) continue;
       done.add(id);
       changed = true;
     }

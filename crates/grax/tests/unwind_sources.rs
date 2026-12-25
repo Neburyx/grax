@@ -34,11 +34,11 @@ fn with_db(setup: &[&str], test: impl FnOnce(&Database)) {
     owned.close().unwrap();
 }
 
-fn cell(cell: &ResultCell) -> String {
-    match cell {
+fn shown(result: &ResultCell) -> String {
+    match result {
         ResultCell::Value(value) => text(value),
         ResultCell::List(items) => {
-            let items: Vec<String> = items.iter().map(cell).collect();
+            let items: Vec<String> = items.iter().map(shown).collect();
             format!("[{}]", items.join(","))
         }
         ResultCell::Node(_) => "node".to_owned(),
@@ -71,7 +71,7 @@ fn run(
             result
                 .rows
                 .iter()
-                .map(|row| row.iter().map(cell).collect::<Vec<_>>().join("|"))
+                .map(|row| row.iter().map(shown).collect::<Vec<_>>().join("|"))
                 .collect()
         })
         .map_err(|error| error.to_string())

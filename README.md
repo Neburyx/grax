@@ -5,10 +5,12 @@ comes with an interactive REPL (`grax`, from `grax-cli`), and uses a Cypher-styl
 It is a server, not an embeddable database.
 
 The storage engine is RocksDB, behind a backend-neutral boundary, and a database is a directory. A
-commit returns only after it has been synced to disk ([`spec/durability.md`](spec/durability.md)).
+commit returns only after it has been synced to disk ([`spec/durability.md`](spec/durability.md));
+on macOS that sync does not flush the drive's own cache.
 
 `main` is a pre-release line. Grax is not yet production-qualified. A closed database can be copied on Apple,
 Linux and Android platforms, and an open one can be backed up (`Database::backup`); writers wait while the checkpoint is made and inspected, and resume before publication.
+These are library calls: the `grax-server` binary has no request for either.
 
 ## Key properties
 
@@ -130,7 +132,7 @@ and [`aggregate-semantics.md`](spec/aggregate-semantics.md).
 
 | What | Where |
 |---|---|
-| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /metrics`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) (its route table omits `POST /query/cancel`; see the cancellation section of [`spec/wire-format.md`](spec/wire-format.md)) |
+| HTTP routes (`POST /query`, `POST /query/cancel`, `GET /health`, `GET /metrics`, `GET /indexes`, `POST`/`DELETE /indexes`, `GET /index-jobs/{id}`, `GET /schema`) | [`crates/grax-server/README.md`](crates/grax-server/README.md) |
 | JSON and protobuf contract, value encoding, errors | [`spec/wire-format.md`](spec/wire-format.md) |
 | gRPC service `Grax` (exactly four RPCs: `Run`, `Schema`, `Health`, `Cancel`) | [`crates/grax-server/proto/grax.proto`](crates/grax-server/proto/grax.proto) |
 | In-process Rust API (`Database`, `Session`, `ReadTxn`, `WriteTxn`) | [`crates/grax/README.md`](crates/grax/README.md) |

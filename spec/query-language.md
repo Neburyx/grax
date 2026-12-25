@@ -299,9 +299,10 @@ starts from, and the order it matches them in, do not change the rows.
 
 A relationship variable that an earlier clause or `WITH` bound, named again in a later clause, stands
 for that same relationship. Naming it twice in one clause is an error, as is naming a variable-length
-variable again. A later clause must also share a node variable, or be anchored by a value taken from
-`UNWIND` or `WITH` (a literal does not count), because a shared relationship variable alone does not
-connect it.
+variable again.
+A later clause's pattern must also be connected to the others by a node variable, or be the one
+pattern of its part that a value from `UNWIND` or `WITH` anchors (a literal does not count): a shared
+relationship variable alone does not connect it.
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` (`{key: r.s}`, or the same
 equality in `WHERE`) needs an online index on that label and property. Without one the statement is

@@ -190,10 +190,12 @@ impl Serialize for WireCompactionRequest {
     }
 }
 
+const COMPACTION_REQUEST_MEMBERS: [&str; 1] = [VERSION];
+
 pub fn decode_compaction_request(bytes: &[u8]) -> Result<WireCompactionRequest, WireError> {
     let text = utf8(bytes)?;
     crate::codec::check_version(text)?;
-    members(text, &[VERSION])?;
+    members(text, &COMPACTION_REQUEST_MEMBERS)?;
     Ok(WireCompactionRequest)
 }
 
@@ -347,10 +349,12 @@ impl Serialize for WireBackupRequest {
     }
 }
 
+const BACKUP_REQUEST_MEMBERS: [&str; 2] = [VERSION, "label"];
+
 pub fn decode_backup_request(bytes: &[u8]) -> Result<WireBackupRequest, WireError> {
     let text = utf8(bytes)?;
     crate::codec::check_version(text)?;
-    let members = members(text, &[VERSION, "label"])?;
+    let members = members(text, &BACKUP_REQUEST_MEMBERS)?;
     Ok(WireBackupRequest {
         label: string_member(&members, "label")?,
     })

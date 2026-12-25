@@ -7,7 +7,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { App, bring, newestOf } from '../src/app.tsx';
 import { Editor, insertion } from '../src/editor.tsx';
-import { CAP, createController, type Entry, KEPT, press } from '../src/state/controller.ts';
+import { CAP, createController, type Entry, KEPT, PINS, press } from '../src/state/controller.ts';
+import * as past from '../src/state/history.ts';
 import type { Read } from '../src/state/params.ts';
 import type { Read as SchemaRead } from '../src/state/schema.ts';
 import { Card } from '../src/views/card.tsx';
@@ -853,5 +854,249 @@ describe('the page around its cards', () => {
     // The first: the top of the feed, with what is said above it.
     bring(feed as unknown as HTMLElement, 0);
     expect([shown, feed.scrollTop]).toEqual([[2], 0]);
+  });
+});
+
+describe('pinned results', () => {
+  const MIB = CAP / 150;
+  const NO_SIXTH = 'Not pinned: 5 results are pinned, the most this page allows. Unpin one first.';
+  const NO_PIN =
+    'Not pinned: pinned results must leave room within 150 MiB of streamed result data for the next run and each running one. Unpin a result, or wait for a run to end.';
+  const NO_ROOM =
+    'Not sent: the pinned results leave no room for this run within 150 MiB of streamed result data. Unpin a result, or wait for a run to end.';
+
+  function page() {
+    const made = fake();
+    const { controller, sinks, sent, end } = made;
+    /** Sends a run, which stays running, with so many streamed bytes. Gives its number. */
+    const start = (bytes?: number) => {
+      controller.run('a');
+      const n = sent.length;
+      if (bytes !== undefined) {
+        sinks[n - 1]?.header(['a'], 0);
+        sinks[n - 1]?.rows([[null]], [bytes]);
+      }
+      return n;
+    };
+    /** A run that has ended and given up its place. */
+    const ended = async (bytes?: number) => {
+      const n = start(bytes);
+      await end(n);
+      return n;
+    };
+    const many = async (count: number) => {
+      for (let n = 0; n < count; n++) await ended();
+    };
+    const ids = () => controller.get().entries.map(({ id }) => id);
+    const pinned = () => controller.get().entries.flatMap((each) => (each.pinned ? each.id : []));
+    return { ...made, start, ended, many, ids, pinned };
+  }
+
+  it(`are at most ${PINS}: one more is refused, until one is released`, async () => {
+    const { controller, many, pinned } = page();
+    await many(PINS + 1);
+    for (let id = 1; id <= PINS; id++) controller.pin(id);
+    controller.pin(PINS + 1);
+    expect(pinned()).toEqual([5, 4, 3, 2, 1]);
+    expect(controller.get().pinRefused).toEqual({ id: 6, said: NO_SIXTH });
+    controller.unpin(2);
+    expect(controller.get().pinRefused).toBeUndefined();
+    controller.pin(6);
+    expect(pinned()).toEqual([6, 5, 4, 3, 1]);
+  });
+
+  it('are only results that have ended and are there', async () => {
+    const { controller, ended, start } = page();
+    await ended();
+    start();
+    const before = controller.get();
+    controller.pin(2);
+    controller.pin(9);
+    controller.unpin(1);
+    controller.unpin(9);
+    expect(controller.get()).toBe(before);
+    controller.pin(1);
+    const pinned = controller.get();
+    controller.pin(1);
+    expect(controller.get()).toBe(pinned);
+  });
+
+  // With so many running, the pinned results may hold this much.
+  it.each([
+    [0, 100],
+    [1, 50],
+    [2, 0],
+  ])('are taken, with %i running, up to %i MiB and not a byte more', async (running, most) => {
+    for (const over of [0, 1]) {
+      const { controller, ended, start, pinned } = page();
+      const half = (most / 2) * MIB;
+      await ended(half);
+      await ended(most * MIB - half + over);
+      controller.pin(1);
+      for (let n = 0; n < running; n++) start();
+      controller.pin(2);
+      expect(pinned()).toEqual(over ? [1] : [2, 1]);
+      expect(controller.get().pinRefused).toEqual(over ? { id: 2, said: NO_PIN } : undefined);
+    }
+  });
+
+  it('are not taken while three run, though the result holds nothing', async () => {
+    const { controller, ended, start, pinned } = page();
+    await ended();
+    for (let n = 0; n < 3; n++) start();
+    controller.pin(1);
+    expect([pinned(), controller.get().pinRefused?.said]).toEqual([[], NO_PIN]);
+  });
+
+  it.each([
+    [0, 100],
+    [1, 50],
+    [2, 0],
+  ])('let a run go, with %i running, up to %i MiB of them', async (running, most) => {
+    for (const over of [0, 1]) {
+      // With none running, more than the most cannot be pinned.
+      if (over && running === 0) continue;
+      const { controller, ended, start, sent } = page();
+      await ended(most * MIB + over);
+      controller.pin(1);
+      for (let n = 0; n < running; n++) start();
+      expect(sent).toHaveLength(1 + running);
+      controller.setLimit(60_000);
+      start();
+      expect(sent).toHaveLength(over ? 1 + running : 2 + running);
+      expect(controller.get().refused).toBe(over ? NO_ROOM : '');
+      // A run that was not sent has not used the limit, or a number.
+      expect(controller.get().limitMs).toBe(over ? 60_000 : 20_000);
+      expect(controller.get().entries).toHaveLength(over ? 1 + running : 2 + running);
+    }
+  });
+
+  it('count a run that is stopping as running', async () => {
+    const { controller, ended, start, sent } = page();
+    await ended(51 * MIB);
+    controller.pin(1);
+    controller.stop(start());
+    start();
+    expect([sent.length, controller.get().refused]).toEqual([2, NO_ROOM]);
+  });
+
+  it('are kept beside the ten others', async () => {
+    const { controller, many, ids, pinned } = page();
+    await many(PINS);
+    for (let id = 1; id <= PINS; id++) controller.pin(id);
+    await many(KEPT);
+    expect(ids()).toHaveLength(KEPT + PINS);
+    expect(controller.get().removed).toBe('');
+    await many(1);
+    expect(ids()).toEqual([5, 4, 3, 2, 1, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7]);
+    expect(pinned()).toEqual([5, 4, 3, 2, 1]);
+    expect(controller.get().removed).toBe('The oldest result was removed. This page keeps 10.');
+  });
+
+  it('are not let go for their bytes: the next oldest goes', async () => {
+    const { controller, ended, start, sinks, ids } = page();
+    await ended(50 * MIB);
+    await ended(50 * MIB);
+    controller.pin(1);
+    const n = start(50 * MIB);
+    expect(ids()).toEqual([1, 3, 2]);
+    sinks[n - 1]?.rows([[null]], [1]);
+    expect(ids()).toEqual([1, 3]);
+    // Past the client's bound, which it does not pass: the pinned one stays even so.
+    sinks[n - 1]?.rows([[null]], [100 * MIB]);
+    expect(ids()).toEqual([1, 3]);
+  });
+
+  it('are listed first, and go back to their place by number once released', async () => {
+    const { controller, many, ids } = page();
+    await many(4);
+    controller.pin(1);
+    controller.pin(3);
+    expect(ids()).toEqual([3, 1, 4, 2]);
+    await many(1);
+    expect(ids()).toEqual([3, 1, 5, 4, 2]);
+    controller.unpin(3);
+    expect(ids()).toEqual([1, 5, 4, 3, 2]);
+    expect(controller.get().entries[3]).not.toHaveProperty('pinned');
+  });
+
+  it('once released drop nothing until the next run, which drops all that is over', async () => {
+    const { controller, many, ids } = page();
+    await many(1);
+    controller.pin(1);
+    await many(KEPT);
+    controller.unpin(1);
+    expect(ids()).toHaveLength(KEPT + 1);
+    expect(controller.get().removed).toBe('');
+    await many(1);
+    expect(ids()).toEqual([12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
+    expect(controller.get().removed).toBe('The oldest results were removed. This page keeps 10.');
+  });
+
+  it('that are closed give up their pin and their bytes', async () => {
+    const { controller, many, pinned } = page();
+    await many(PINS + 1);
+    for (let id = 1; id <= PINS; id++) controller.pin(id);
+    controller.close(1);
+    controller.pin(6);
+    expect(pinned()).toEqual([6, 5, 4, 3, 2]);
+  });
+
+  it.each(['close', 'unpin'] as const)(
+    'no longer have a run refused for them after %s',
+    async (release) => {
+      const { controller, ended, start, sent } = page();
+      await ended(100 * MIB);
+      controller.pin(1);
+      start();
+      start();
+      expect([sent.length, controller.get().refused]).toEqual([2, NO_ROOM]);
+      controller[release](1);
+      expect(controller.get().refused).toBe('');
+      start();
+      expect(sent).toHaveLength(3);
+    },
+  );
+
+  it('no longer have a run refused for them after a run has ended', async () => {
+    const { controller, ended, start, end } = page();
+    await ended(100 * MIB);
+    controller.pin(1);
+    const first = start();
+    start();
+    expect(controller.get().refused).toBe(NO_ROOM);
+    await end(first);
+    expect(controller.get().refused).toBe('');
+  });
+
+  it('say no more why a pin was refused once a run has ended or been sent', async () => {
+    const { controller, ended, start, end } = page();
+    await ended();
+    const running = [start(), start(), start()];
+    controller.pin(1);
+    expect(controller.get().pinRefused).toBeDefined();
+    await end(running[0]);
+    expect(controller.get().pinRefused).toBeUndefined();
+    start();
+    controller.pin(1);
+    expect(controller.get().pinRefused).toBeDefined();
+    await end(running[1]);
+    controller.pin(1);
+    start();
+    expect(controller.get().pinRefused).toBeUndefined();
+  });
+
+  it('leave the history listing each statement once, in the order of its run', async () => {
+    const { controller, give, release } = page();
+    past.clear();
+    const stop = past.watch(controller);
+    for (const statement of ['one', 'two', 'three']) {
+      controller.run(statement);
+      await give({ kind: 'failure', failure: 'network' } as RunResult);
+      await release();
+      if (statement === 'two') controller.pin(1);
+    }
+    expect(past.get().entries.map(({ statement }) => statement)).toEqual(['one', 'two', 'three']);
+    stop();
   });
 });

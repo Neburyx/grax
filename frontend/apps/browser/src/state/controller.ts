@@ -8,10 +8,19 @@ import { profiles } from './profile.ts';
 
 /** The most results the page keeps. */
 export const KEPT = 10;
+/** The most results that can be pinned, beside those the page keeps. */
+export const PINS = 5;
 /** As many runs as the client has places for. */
 const PLACES = 3;
 /** The most bytes of streamed headers and rows that the results keep between them. */
 export const CAP = 150 * 1024 * 1024;
+/** The most bytes that one run can stream, by the client's own bound. */
+const RUN = CAP / PLACES;
+const NO_SIXTH = `Not pinned: ${PINS} results are pinned, the most this page allows. Unpin one first.`;
+const NO_PIN =
+  'Not pinned: pinned results must leave room within 150 MiB of streamed result data for the next run and each running one. Unpin a result, or wait for a run to end.';
+const NO_ROOM =
+  'Not sent: the pinned results leave no room for this run within 150 MiB of streamed result data. Unpin a result, or wait for a run to end.';
 const TRIMMED =
   'The oldest streamed results were removed. This page keeps at most 150 MiB of streamed result data.';
 /** Where the switch "Read-only" is kept, for the tab. */
@@ -35,10 +44,16 @@ export interface Entry {
   plan?: Plan;
   /** Stop has been asked for, and it has not ended yet. */
   stopping?: boolean;
+  /** Kept beside the others until it is released. Only an ended result has it. */
+  pinned?: true;
 }
 
+/** The pinned first, then the rest, each the newest first. */
+const ordered = (entries: Entry[]) =>
+  entries.sort((a, b) => Number(b.pinned ?? false) - Number(a.pinned ?? false) || b.id - a.id);
+
 export interface Snapshot {
-  /** The newest first. */
+  /** The pinned first, then the rest, each the newest first. */
   entries: readonly Entry[];
   /** Whether a press would send nothing: every place is taken. */
   full: boolean;
@@ -46,6 +61,8 @@ export interface Snapshot {
   refused: string;
   /** Said once a result has been let go. */
   removed: string;
+  /** Why the last press of Pin did nothing, and on which result. */
+  pinRefused?: { id: number; said: string } | undefined;
   /** Whether the next run is sent in read mode. */
   readOnly: boolean;
   /** The time limit of the next run, if it may write: the usual one but for a run that it was raised for. */
@@ -132,14 +149,15 @@ export function createController(
   };
   /**
    * The oldest ended results that hold streamed bytes go while there are too many of them. A running
-   * one stays: three of them hold at most the whole cap, by the client's own bounds.
+   * one stays, and a pinned one: a run or a pin is let in only while the pinned ones and the running
+   * ones, at their most, hold at most the whole cap.
    */
   const trim = () => {
     let total = 0;
     for (const { bytes } of streams.values()) total += bytes;
     const entries = [...shown.entries];
     while (total > CAP) {
-      const at = entries.findLastIndex(({ id, end }) => end && streams.has(id));
+      const at = entries.findLastIndex(({ id, end, pinned }) => end && !pinned && streams.has(id));
       const oldest = entries[at];
       if (!oldest) break;
       total -= streams.get(oldest.id)?.bytes ?? 0;
@@ -176,6 +194,22 @@ export function createController(
   const change = (id: number, to: (entry: Entry) => Entry) =>
     publish({ entries: shown.entries.map((entry) => (entry.id === id ? to(entry) : entry)) });
 
+  /** The streamed bytes of the pinned results. */
+  const held = () =>
+    shown.entries.reduce(
+      (sum, { id, pinned }) => sum + (pinned ? (streams.get(id)?.bytes ?? 0) : 0),
+      0,
+    );
+  /** What the running results may hold at their most. */
+  const running = () => shown.entries.filter(({ end }) => !end).length * RUN;
+  /** A refusal that was for want of room is not left standing once room may have been made. */
+  const freed = () => (shown.refused === NO_ROOM ? '' : shown.refused);
+  /** Releases or takes a pin, and puts the result in its place. */
+  const place = (id: number, to: (entry: Entry) => Entry) => {
+    const entries = ordered(shown.entries.map((entry) => (entry.id === id ? to(entry) : entry)));
+    publish({ entries, pinRefused: undefined });
+  };
+
   /** What the answer to its cancel said of a result, once, if the result is still there. */
   const outdated = (entry: Entry): Entry =>
     !entry.end || entry.end.said.includes(VERSIONS)
@@ -196,6 +230,11 @@ export function createController(
      */
     run(statement: string, params?: Map<string, Cell>) {
       if (shown.stale || places >= PLACES) return;
+      // The last term is this run's own.
+      if (held() + running() + RUN > CAP) {
+        publish({ refused: NO_ROOM, pinRefused: undefined });
+        return;
+      }
       let made: ReturnType<typeof start>;
       const id = ids + 1;
       // Where it was not raised, the client's own default is left to hold.
@@ -216,18 +255,21 @@ export function createController(
       ids = id;
       stops.set(id, made.stop);
       const first: Entry = { id, statement, ...(made.mode === 'read' && { readOnly: true }) };
-      const entries: Entry[] = [first, ...shown.entries];
-      // The oldest that has ended goes: with three places at most, there is always one.
-      const over = entries.length > KEPT;
-      if (over) {
-        const at = entries.findLastIndex(({ end }) => end);
-        for (const gone of entries.splice(at, 1)) drop(gone.id);
+      const entries = ordered([first, ...shown.entries]);
+      // The oldest ended ones that are not pinned go: with three places, there is always one. More
+      // than one goes only after pins have been released.
+      let gone = 0;
+      while (entries.filter(({ pinned }) => !pinned).length > KEPT) {
+        const at = entries.findLastIndex(({ end, pinned }) => end && !pinned);
+        for (const { id } of entries.splice(at, 1)) drop(id);
+        gone++;
       }
-      const removed = over
-        ? `The oldest result was removed. This page keeps ${KEPT}.`
-        : shown.removed;
+      let { removed } = shown;
+      if (gone === 1) removed = `The oldest result was removed. This page keeps ${KEPT}.`;
+      else if (gone > 1) removed = `The oldest results were removed. This page keeps ${KEPT}.`;
       // A raised limit is for one run, and this was it.
-      publish({ entries, refused: '', removed, limitMs: DEFAULT_DEADLINE_MS });
+      const limitMs = DEFAULT_DEADLINE_MS;
+      publish({ entries, refused: '', pinRefused: undefined, removed, limitMs });
       void made.done.then((result) => {
         stops.delete(id);
         const stream = streams.get(id);
@@ -239,7 +281,8 @@ export function createController(
         const entries = shown.entries.map((entry) =>
           entry.id === id ? { ...first, end, ...content } : entry,
         );
-        publish({ entries, stale: shown.stale || result.kind === 'version-mismatch' });
+        const stale = shown.stale || result.kind === 'version-mismatch';
+        publish({ entries, stale, refused: freed(), pinRefused: undefined });
       });
       void made.released.then(({ cancel }) => {
         places--;
@@ -280,7 +323,24 @@ export function createController(
     close(id: number) {
       if (!shown.entries.some((entry) => entry.id === id && entry.end)) return;
       drop(id);
-      publish({ entries: shown.entries.filter((entry) => entry.id !== id) });
+      const entries = shown.entries.filter((entry) => entry.id !== id);
+      publish({ entries, refused: freed(), pinRefused: undefined });
+    },
+    /** Pins an ended result, if there is a pin and room left. */
+    pin(id: number) {
+      const entry = shown.entries.find((each) => each.id === id);
+      if (!entry?.end || entry.pinned) return;
+      const refuse = (said: string) => publish({ pinRefused: { id, said } });
+      if (shown.entries.filter(({ pinned }) => pinned).length >= PINS) return refuse(NO_SIXTH);
+      // The last term leaves room for a next run.
+      if (held() + (streams.get(id)?.bytes ?? 0) + running() + RUN > CAP) return refuse(NO_PIN);
+      place(id, (each) => ({ ...each, pinned: true }));
+    },
+    /** Releases a pin. Nothing is let go until the next run. */
+    unpin(id: number) {
+      if (!shown.entries.some((entry) => entry.id === id && entry.pinned)) return;
+      place(id, ({ pinned: _, ...rest }) => rest);
+      publish({ refused: freed() });
     },
   };
 }

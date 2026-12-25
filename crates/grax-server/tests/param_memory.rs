@@ -1,19 +1,15 @@
 //! The estimate of what request parameters hold, against what a counting allocator sees them hold.
 //!
-//! The estimate is private to the server, so its source is compiled into this binary. The
-//! allocator needs `unsafe`, which the crates forbid and this test binary does not. It counts per
-//! thread, so tests running beside each other do not see each other's memory.
-
-#[path = "../src/param_bytes.rs"]
-mod param_bytes;
+//! The allocator needs `unsafe`, which the crates forbid and this test binary does not. It counts
+//! per thread, so tests running beside each other do not see each other's memory.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
 use grax_core::Value;
+use grax_server::param_bytes_estimate;
 use grax_wire::{convert_wire_params, WireCell};
-use param_bytes::param_bytes;
 
 thread_local! {
     /// Bytes this thread has asked for and not given back.
@@ -58,7 +54,7 @@ fn counted(wire: &BTreeMap<String, WireCell>) -> (HashMap<String, Value>, usize)
 
 fn check(shape: &str, wire: &BTreeMap<String, WireCell>) {
     let (params, held) = counted(wire);
-    let estimate = param_bytes(&params);
+    let estimate = param_bytes_estimate(&params);
     assert!(
         (held..=2 * held).contains(&estimate),
         "{shape}: estimated {estimate}, held {held}"
@@ -96,6 +92,8 @@ fn the_estimate_is_at_least_what_is_held_and_at_most_twice_it() {
     check("bytes", &one(list(WireCell::Bytes(vec![1; 3]), 1000)));
     check("integers", &one(list(WireCell::Int(1), 1025)));
     check("empty maps", &one(list(map(0), 1000)));
+    let maps_in_a_map = (0..100).map(|i| (format!("k{i:05}"), map(1))).collect();
+    check("maps inside a map", &one(WireCell::Map(maps_in_a_map)));
     // Either side of where a map takes another node.
     for entries in [11, 12, 23, 24, 143, 144, 100_000] {
         check(&format!("a map of {entries}"), &one(map(entries)));

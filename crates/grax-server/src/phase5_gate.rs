@@ -554,7 +554,8 @@ async fn post_query(app: axum::Router, request: &WireRequest) -> (StatusCode, Ve
 /// the read: a terminal object under the status of its code, which is also the recorded outcome.
 #[tokio::test]
 async fn a_buffered_answer_with_no_room_to_be_held_is_refused() {
-    const ROWS: u64 = 1_100;
+    // Many small rows: no batch of them is large, their answer is.
+    const ROWS: u64 = 16_384;
     // Room for the read and its batches, not for the whole answer beside them.
     const FREE: usize = 6 << 20;
     let path = tmp_path("unheld-answer");
@@ -576,7 +577,25 @@ async fn a_buffered_answer_with_no_room_to_be_held_is_refused() {
         .expect("fill the governor");
     let before = governor.in_use();
 
-    let statement = format!("MATCH (p:Person) RETURN '{}' AS s", "x".repeat(8 << 10));
+    let statement = format!("MATCH (p:Person) RETURN '{}' AS s", "x".repeat(512));
+    // Streamed, the same rows are read in the same room: only holding them all at once needs more.
+    let streamed = WireRequest {
+        framing: WireFramingPreference::Ndjson,
+        ..wire_request(&statement, BTreeMap::new(), WireExecutionMode::Read)
+    };
+    let (status, body) = post_query(router(service.clone(), 64 << 20), &streamed).await;
+    assert_eq!(status, StatusCode::OK);
+    let last = std::str::from_utf8(&body)
+        .expect("UTF-8")
+        .lines()
+        .last()
+        .expect("a terminal record");
+    assert!(last.contains(r#""kind":"clean""#), "got {last}");
+    assert!(
+        wait_until(|| governor.in_use() == before),
+        "the streamed read is still charged"
+    );
+
     let request = wire_request(&statement, BTreeMap::new(), WireExecutionMode::Read);
     let handle = QueryHandle::from_wire(request.query_handle.clone());
     let (status, body) = post_query(router(service.clone(), 64 << 20), &request).await;
@@ -612,6 +631,11 @@ async fn a_buffered_answer_with_no_room_to_be_held_is_refused() {
     assert!(followup.is_ok(), "the refused read kept its in-flight slot");
 
     drop(followup);
+    // A dropped read lets go of the database on its own thread; the path is removed after that.
+    assert!(
+        wait_until(|| service.active_reads() == 0),
+        "a read is still running"
+    );
     drop(held);
     drop(service);
 }

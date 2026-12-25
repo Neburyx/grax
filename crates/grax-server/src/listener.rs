@@ -363,6 +363,17 @@ pub async fn bind_listener(cfg: &HttpConfig) -> Result<(TcpListener, SocketAddr)
     Ok((listener, real_addr))
 }
 
+/// The router of a listener opened with `cfg`. It answers the operator's requests only where no
+/// address but a loopback one can be bound.
+fn router_of(service: Arc<ExecutionService>, cfg: &HttpConfig) -> axum::Router {
+    router_with_request_limit(
+        service,
+        cfg.max_response_bytes,
+        cfg.max_request_bytes,
+        !cfg.allow_insecure_remote,
+    )
+}
+
 /// The one graceful `axum::serve` composition shared by [`serve_http`] and [`spawn_http_listener`]
 /// (Phase 5 Slice 20.2-S3j, eager-subscribe fix). This is deliberately a PLAIN (non-`async`) function
 /// that RETURNS the composed future rather than awaiting it: the subscribe to `service`'s S3i
@@ -392,7 +403,7 @@ fn build_http_graceful(
         listeners: service.listener_control().clone(),
         stopping_limit: service.stopping_limit(),
     };
-    let router = router_with_request_limit(service, cfg.max_response_bytes, cfg.max_request_bytes);
+    let router = router_of(service, cfg);
     let served = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<ConnectionHandle>(),
@@ -441,7 +452,7 @@ fn build_http_graceful_observed(
         listeners: service.listener_control().clone(),
         stopping_limit: service.stopping_limit(),
     };
-    let router = router_with_request_limit(service, cfg.max_response_bytes, cfg.max_request_bytes);
+    let router = router_of(service, cfg);
     let served = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<ConnectionHandle>(),

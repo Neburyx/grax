@@ -4,6 +4,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use prost::Message as _;
@@ -55,9 +56,11 @@ pub fn connect(address: SocketAddr) -> TcpStream {
     stream
 }
 
+/// A handle of its own for each request: a server refuses one it has already seen.
 pub fn handle() -> WireQueryHandle {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut bytes = [0; 16];
-    bytes[15] = 1;
+    bytes[8..].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
     WireQueryHandle::from_bytes(bytes)
 }
 
@@ -73,8 +76,8 @@ pub fn read_some(stream: &mut TcpStream, into: &mut [u8]) -> usize {
 
 // ---- HTTP -------------------------------------------------------------------------------------
 
-pub fn send_http(address: SocketAddr, framing: WireFramingPreference) -> TcpStream {
-    let body = to_json(&WireRequest {
+fn query_body(framing: WireFramingPreference) -> String {
+    to_json(&WireRequest {
         query_handle: handle(),
         requested_deadline: None,
         statement: SCAN.to_owned(),
@@ -83,7 +86,11 @@ pub fn send_http(address: SocketAddr, framing: WireFramingPreference) -> TcpStre
         framing,
         format_version: WIRE_VERSION,
     })
-    .unwrap();
+    .unwrap()
+}
+
+pub fn send_http(address: SocketAddr, framing: WireFramingPreference) -> TcpStream {
+    let body = query_body(framing);
     let mut stream = connect(address);
     write!(
         stream,
@@ -159,7 +166,7 @@ pub const DATA: u8 = 0;
 pub const HEADERS: u8 = 1;
 pub const RST_STREAM: u8 = 3;
 pub const SETTINGS: u8 = 4;
-const PING: u8 = 6;
+pub const PING: u8 = 6;
 pub const WINDOW_UPDATE: u8 = 8;
 pub const END_STREAM: u8 = 1;
 pub const END_HEADERS: u8 = 4;
@@ -190,21 +197,6 @@ pub fn send_grpc(address: SocketAddr) -> TcpStream {
 
 /// As [`send_grpc`], with another initial window for the call.
 fn send_grpc_with_window(address: SocketAddr, window: Option<u32>) -> TcpStream {
-    let mut block = Vec::new();
-    for (name, value) in [
-        (":method", "POST"),
-        (":scheme", "http"),
-        (":path", "/grax.v1.Grax/Run"),
-        (":authority", "localhost"),
-        ("content-type", "application/grpc"),
-        ("te", "trailers"),
-    ] {
-        block.push(0);
-        for text in [name, value] {
-            block.push(u8::try_from(text.len()).unwrap());
-            block.extend_from_slice(text.as_bytes());
-        }
-    }
     let request = proto::RunRequest {
         format_version: WIRE_VERSION.0,
         statement: SCAN.to_owned(),
@@ -220,11 +212,79 @@ fn send_grpc_with_window(address: SocketAddr, window: Option<u32>) -> TcpStream 
     if let Some(window) = window {
         bytes.extend(frame(SETTINGS, 0, 0, &initial_window(window)));
     }
-    bytes.extend(frame(HEADERS, END_HEADERS, 1, &block));
+    let grpc = [("content-type", "application/grpc"), ("te", "trailers")];
+    bytes.extend(request_head("/grax.v1.Grax/Run", &grpc));
     bytes.extend(frame(DATA, END_STREAM, 1, &message));
     let mut stream = connect(address);
     stream.write_all(&bytes).unwrap();
     stream
+}
+
+/// The headers of a `POST` as the first call of a connection.
+fn request_head(path: &str, headers: &[(&str, &str)]) -> Vec<u8> {
+    let mut block = Vec::new();
+    let pseudo = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", path),
+        (":authority", "localhost"),
+    ];
+    for (name, value) in pseudo.iter().chain(headers) {
+        block.push(0);
+        for text in [name, value] {
+            block.push(u8::try_from(text.len()).unwrap());
+            block.extend_from_slice(text.as_bytes());
+        }
+    }
+    frame(HEADERS, END_HEADERS, 1, &block)
+}
+
+/// A buffered `/query` read over HTTP/2, all of it but the last `held` bytes of its body, which are
+/// returned to be sent.
+pub fn send_h2_query(
+    address: SocketAddr,
+    window: Option<u32>,
+    held: usize,
+) -> (TcpStream, Vec<u8>) {
+    let body = query_body(WireFramingPreference::Json).into_bytes();
+    let (sent, rest) = body.split_at(body.len() - held);
+    let mut bytes = preface();
+    if let Some(window) = window {
+        bytes.extend(frame(SETTINGS, 0, 0, &initial_window(window)));
+    }
+    let json = [("content-type", "application/json")];
+    bytes.extend(request_head("/query", &json));
+    let end = if rest.is_empty() { END_STREAM } else { 0 };
+    bytes.extend(frame(DATA, end, 1, sent));
+    let mut stream = connect(address);
+    stream.write_all(&bytes).unwrap();
+    (stream, rest.to_vec())
+}
+
+/// Read to the response headers, which show the answer has been built.
+pub fn read_to_h2_headers(stream: &mut TcpStream) {
+    while !matches!(read_frame(stream).expect("a response"), (HEADERS, _, 1, _)) {}
+}
+
+/// The length of the call's response body, or nothing if it was reset or cut short.
+pub fn read_h2_body(stream: &mut TcpStream, pace: Pace) -> Option<usize> {
+    let mut read = 0;
+    let began = Instant::now();
+    loop {
+        match read_frame(stream) {
+            None | Some((RST_STREAM, _, 1, _)) => return None,
+            Some((DATA, flags, 1, body)) => {
+                read += body.len();
+                keep_pace(pace, began, body.len());
+                grant(stream, u32::try_from(body.len()).unwrap());
+                if flags & END_STREAM != 0 {
+                    return Some(read);
+                }
+            }
+            Some((HEADERS, flags, 1, _)) if flags & END_STREAM != 0 => return Some(read),
+            Some(_) => {}
+        }
+    }
 }
 
 pub fn read_frame(stream: &mut TcpStream) -> Option<(u8, u8, u8, Vec<u8>)> {

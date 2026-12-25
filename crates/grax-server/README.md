@@ -45,7 +45,7 @@ The command line overrides the environment, which overrides the file.
 | `query.max_deadline_ms` | 300000 |
 
 A maximum set below 30000 lowers the default deadline with it, unless the default is set as well; a
-default set above the maximum is refused.
+default set above the maximum is refused, and the refusal names both keys.
 
 `server.listen` and `server.grpc_listen` must be loopback addresses; the binary refuses any other.
 
@@ -74,12 +74,11 @@ blocked in an uninterruptible disk call ends only when that call returns, even w
 `storage.backup_root`, the directory that backups go under, is also set in the configuration file only,
 with no default. It must be an existing directory that is not a symlink, outside the database
 directory; a relative path is resolved like `database.path`. Otherwise the server refuses to start,
-naming the key and not the path. The binary has no
-request that takes a backup or compacts the database: no HTTP route, gRPC call or command does
-either. Code that starts its own service reads the setting from
-`ValidatedBootstrapPlan::backup_root` and gives it to a hosted service with
-`ExecutionService::adopt_backup_root`. Backups are taken under it as described in "Hosted shutdown".
-Only Rust code can take a backup or a copy, so with this binary the setting alone does nothing.
+naming the key and not the path. The binary takes
+backups under it for `POST /admin/backup` (below), which without it answers `not_configured`. Code
+that starts its own service reads the setting from `ValidatedBootstrapPlan::backup_root` and gives it
+to a hosted service with `ExecutionService::adopt_backup_root`. Backups are taken under it as
+described in "Hosted shutdown".
 
 ```toml
 config_version = 1
@@ -147,9 +146,10 @@ with the exit class, `result` for the shutdown itself and `release` for the data
 started no service gets no `event=exit`. These lines can be lost when a log did not close in time
 or how it closed is not known. A standard error that is blocked otherwise holds the exit until the limit described below
 ends the process. If the thread that reads the signals panics, the server shuts down as for a stop
-and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure, such as a
-listener that panicked, the class is already decided and no `detail=signals` line is added. That
-stop waits for the panic's own line, so a blocked standard error delays it
+and exits with `6`, writing `event=failed ... detail=signals`; after an earlier failure that keeps
+its class, such as a listener that panicked, no `detail=signals` line is added, while one that would
+have exited with `7` now exits with `6` and the line is written. That stop waits for the panic's own
+line, so a blocked standard error delays it
 too. A database that cannot be opened or created exits with `3`, or with `4` when the refusal is a
 resource limit or the memory settings. The line of a refusal names what was detected where that is
 known: the engine, the layout finding, and in `detected_schema` the schema number the store holds. A
@@ -175,9 +175,10 @@ memory budget, so a very small memory setting now exits with `4`. A run that wou
 exits with `7` if its log did not close cleanly and in time. A run that would otherwise exit with
 `0` or `7` exits with `6` if one of the server's own threads or tasks panicked between the start of
 the run and the decision to stop, or if the signal thread or the log's writer panicked at any time.
-A panic inside a read's or a write's execution, which the server catches there and answers with an
-error, does not count. A panic anywhere else on one of its threads counts, even if the request was
-answered, and a panic in a step of the shutdown gives `7`. Diagnostics name keys, error kinds, what
+A panic inside the execution of a read, a write, a compaction or a backup, which the server catches
+there and answers with an error, does not count. A panic anywhere else on one of its threads counts,
+even if the request was answered, and a panic in a step of the shutdown gives `7`. Diagnostics name
+keys, error kinds, what
 was detected of a refused database and, for a panic, the code location, never your configuration
 values or paths, stored data or panic messages. The two values from outside that they do show are
 the addresses the server listens on and the request id of a write awaited at shutdown. The server
@@ -283,6 +284,19 @@ convenience `router` wrapper) build the complete route surface:
 | `DELETE` | `/indexes` | Drop an index (committing) |
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
+| `POST` | `/admin/compaction` | Compact the database and answer with the report when the run has ended (below) |
+| `POST` | `/admin/backup` | Back the database up and answer with the report when the backup has ended (below) |
+
+The two `/admin` routes answer only on the server's own HTTP listener, and only if that listener was
+opened without `allow_insecure_remote`; otherwise, and on a router built with `router` or
+`HttpAdapter`, the answer is `403` with code `NOT_PERMITTED`. **There is no authentication:** whoever
+reaches the listener can compact and back up, so forwarding its port, by a proxy or a tunnel, exposes
+both to everyone who can reach the forwarder. The requests are `{"format_version":3}` and
+`{"format_version":3,"label":"nightly-1"}`, within the request-size limit: a label and never a path.
+The documents and statuses are in `spec/wire-format.md`, "Operator documents". The server sets no
+time limit on either request, and a caller that goes away does not stop the run. They do what
+`ExecutionService::compact` and `backup` do ("Hosted shutdown"), and a service that was not started
+hosted refuses them.
 
 A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
 `:authority`. A server on another machine is reached by its IP address. A request with an `Origin`
@@ -424,7 +438,9 @@ The single writer lane is one dedicated `grax-writer` thread draining a bounded 
 queue (`max_write_queue_depth`) — never `spawn_blocking`, since a durable commit's fsync must
 never run on an async runtime worker. The estimated size of a queued write's parameters,
 and of a read's while it waits and runs, is charged to the memory ceiling; a request whose parameters
-do not fit is refused with `ResourceLimit`. Every read runs against its own MVCC snapshot.
+do not fit is refused with `ResourceLimit`. Parameters are charged at the memory they take, which for
+lists of small maps is many times their size on the wire, so several such requests at once can get
+`ResourceLimit`. Every read runs against its own MVCC snapshot.
 
 Read admission has two independent bounds: `max_inflight_reads` caps **total** in-flight reads —
 queued, actively executing, and those whose buffered answer has not been sent yet, together — while `max_read_concurrency` caps only **actively
@@ -459,13 +475,11 @@ A client that stops reading or disconnects does not hold a read indefinitely, th
 timing differs by where in the lifecycle the read is. A streamed result whose next piece the client
 has not taken for `slow_client_timeout` gives up its execution slot, inflight slot, memory and
 snapshot; one past its deadline or cancelled does so within about a second. A gRPC client that takes
-none of what is left for another such timeout has its connection closed, with every call on it. A read
-handle consumed directly is cancelled when its consumer leaves the row channel full for
-`slow_client_timeout`; the HTTP and gRPC transports do not apply that limit to the reads they stream.
-A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes, until it is
-sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`. One case has no
-limit: over HTTP/2 on the HTTP port, a client that grants no flow-control window gives the server
-nothing to write, so the answer and its slot stay held for as long as it keeps the connection.
+none of what is left for another such timeout has its connection closed, with every call on it. A
+read handle consumed directly is cancelled when its consumer leaves the row channel full for
+`slow_client_timeout`; the HTTP and gRPC transports do not apply that limit to the reads they
+stream. A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes,
+until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`.
 
 A read cancelled **while still queued** (not yet holding an execution permit) releases its inflight
 permit and channel-slot reservation immediately, and the next FIFO waiter proceeds right away; a
@@ -473,6 +487,13 @@ dropped handle on an **active** read cancels its token immediately, but the `spa
 is not force-abortable — it keeps its execution permit and snapshot until it observes the cancellation
 at its next checkpoint and unwinds, so that release is **eventual**, not instantaneous. Either way, no
 lock and no manual ticket table are involved.
+
+Over HTTP/2 the HTTP listener also closes a connection on which every call waits for its client and
+the client takes nothing of any of them for `slow_client_timeout`, so that an answer it holds is
+given back. A connection with no call stays open, and one with a call the server is still working on,
+or whose request body is still arriving, is not closed for this. The client must return flow-control
+credit within the limit: with a 2 MiB window, returned in halves, that is about 35 KiB/s at the
+default.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the
@@ -491,19 +512,18 @@ whose client returns none for the limit is released. With a 2 MiB window that is
 default.
 
 Once a listener is stopping, the limit on a blocked write becomes `slow_client_timeout` or a quarter
-of the transport join deadline, whichever is less, and gRPC gains a second bound: a connection with
-no call the server is still working on, on which nothing moves for that long, is failed. A call whose
-client makes no room for its response does not count. The row channel's limit does not change.
+of the transport join deadline, whichever is less, and each listener gains a second bound: a
+connection with no call the server is still working on, on which nothing moves for that long, is
+failed (over HTTP/2 on the HTTP port, while it has calls, only what is taken of their answers
+counts: pings and window updates do not). A request is a call from its head on, so one whose body is
+still arriving counts; a call whose client makes no room for its response does not. The limits on
+releasing a read do not change.
 
 So the slowest client that is not cut is faster while stopping. At the defaults the bound is 7.5 s
-instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and
-220 KiB/s with a macOS client, from the same loopback measurements. Over gRPC the client must also
-return flow-control credit within the bound: with hyper's 2 MiB window, returned in 1 MiB steps, a
-client below about 140 KiB/s is cut part-way.
-
-The second bound is the gRPC listener's alone. The HTTP listener also speaks HTTP/2 and counts no
-calls there, so a client that is silent on such a connection can hold its shutdown until the join
-deadline.
+instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and 220
+KiB/s with a macOS client, from the same loopback measurements. Over gRPC, and over HTTP/2 on the
+HTTP port, the client must also return flow-control credit within the bound: with hyper's 2 MiB
+window, returned in 1 MiB steps, a client below about 140 KiB/s is cut part-way.
 
 ## Lifecycle
 

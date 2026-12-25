@@ -14,6 +14,7 @@ use super::open_tests::{in_module_child, input, Captured, Fixture};
 use super::{run_host, ExitClass, HostInput, HostRun};
 use crate::host_log::LogOutcome;
 use crate::lifecycle::ShutdownActionError;
+use crate::metrics::plant_sample_hook;
 use crate::panic_hook::reported_panics;
 use crate::read_executor::TestHook;
 use crate::writer::{Latch, WriterHook};
@@ -297,6 +298,36 @@ fn contained_read() {
     assert_eq!(reported_panics(), 0);
     let failed = lines.iter().any(|line| line.starts_with("event=failed "));
     assert!(!failed, "{lines:?}");
+}
+
+in_a_child!(
+    a_sampler_that_panics_while_serving_fails_the_run,
+    sampler_read,
+    |shown| assert_one_line(shown, "grax-metrics-sample", "panic_class_tests.rs")
+);
+
+/// The first read of the metrics thread panics; it is caught there and the server serves on.
+fn sampler_read() {
+    let mut first = true;
+    plant_sample_hook(
+        move || assert!(!std::mem::take(&mut first), "{SECRET}"),
+        Duration::from_secs(10),
+    );
+    let (run, lines) = run("class-sampler", |input, _| {
+        serving(input, |_| async {
+            // The hook counts the panic on the sampler's thread.
+            let until = Instant::now() + Duration::from_secs(20);
+            while reported_panics() == 0 {
+                assert!(Instant::now() < until, "the read did not panic");
+                tokio::task::yield_now().await;
+            }
+        });
+    });
+    assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{lines:?}");
+    assert_run(
+        &lines,
+        "event=failed exit=task_panicked detail=panic source=thread health=healthy",
+    );
 }
 
 /// Make the next operation of `service` panic on its thread.

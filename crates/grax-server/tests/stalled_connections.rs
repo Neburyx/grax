@@ -29,8 +29,19 @@ const BUFFERED_ROWS: i64 = 1_100;
 const ANSWER: usize = BUFFERED_ROWS as usize * BLOB;
 /// The slow client's limit and its rate.
 const SLOW_LIMIT: Duration = Duration::from_secs(2);
-/// Slow for several times the limit, then as fast as it comes.
-const SLOW: Pace = Some((256 * 1024, Duration::from_secs(12)));
+/// Slow for several times the limit, then as fast as it comes. The server's socket accepts more only
+/// in the steps in which the client's kernel reopens its window, up to 1.6 MB on macOS loopback, so
+/// there the rate is raised to bring a step well inside the limit. At that rate these tests do not
+/// catch progress counted per gRPC message, or the loss of the direct send; only the lower rate,
+/// used everywhere else, does.
+const SLOW: Pace = Some((
+    if cfg!(target_os = "macos") {
+        1024 * 1024
+    } else {
+        256 * 1024
+    },
+    Duration::from_secs(12),
+));
 /// Windows wider than the whole result, so that the socket is what holds the server back.
 const WIDE_WINDOW: u32 = 64 * 1024 * 1024;
 

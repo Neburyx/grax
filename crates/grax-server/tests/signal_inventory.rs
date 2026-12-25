@@ -538,9 +538,11 @@ async fn answers() -> (String, Value) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let exposition = loop {
         let text = get(&service, "/metrics").await;
-        let sampled = ["engine", "files", "process"].iter().all(|group| {
-            text.contains(&format!("\nstore_sample_age_seconds{{group=\"{group}\"}} "))
-        });
+        let sampled = ["engine", "files", "process", "health"]
+            .iter()
+            .all(|group| {
+                text.contains(&format!("\nstore_sample_age_seconds{{group=\"{group}\"}} "))
+            });
         if sampled
             && text.contains("\nstore_scheduler_state{")
             && text.contains("\nstore_scheduler_segments_started_total ")

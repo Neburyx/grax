@@ -30,7 +30,7 @@ use grax_core::{LabelId, PropKeyId, Value};
 use grax_index::{EstimateBasis, Index, IndexKey, Predicate, SelectedIndex};
 use grax_storage::{Catalog, GraphStats, StorageError};
 
-use crate::ast::{BinaryOp, Expr, ExprKind};
+use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
 use crate::bind::{
     BoundLabel, BoundPropKey, BoundRelType, BoundValueAnchor, BoundValueAnchorSource, Slot,
 };
@@ -38,6 +38,7 @@ use crate::logical::{
     LogicalParsedStatement, LogicalPlan, LogicalQuery, LogicalStatement, PatternGraphPlan,
     PlanStep, SeedKind, SelectionState, Winner,
 };
+#[cfg(test)]
 use crate::span::Span;
 
 /// Runs filter pushdown over every segment of `stmt`'s query (a no-op for a DDL statement, which
@@ -1792,22 +1793,9 @@ pub(crate) fn split_conjuncts(expr: Expr) -> Vec<Expr> {
     }
 }
 
-fn combine_conjuncts(mut conjuncts: Vec<Expr>) -> Option<Expr> {
-    let first = conjuncts.pop()?;
-    Some(conjuncts.into_iter().rev().fold(first, |acc, e| {
-        let span = Span::new(
-            e.span.start.min(acc.span.start),
-            e.span.end.max(acc.span.end),
-        );
-        Expr {
-            kind: ExprKind::Binary {
-                op: BinaryOp::And,
-                lhs: Box::new(e),
-                rhs: Box::new(acc),
-            },
-            span,
-        }
-    }))
+fn combine_conjuncts(conjuncts: Vec<Expr>) -> Option<Expr> {
+    let operands: Vec<_> = conjuncts.into_iter().map(|e| (e, 1)).collect();
+    (!operands.is_empty()).then(|| balanced_chain(BinaryOp::And, operands).0)
 }
 
 fn collect_variable_names(expr: &Expr, out: &mut HashSet<String>) {

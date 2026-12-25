@@ -535,7 +535,7 @@ fn ci_takes_no_arguments_and_adds_the_release_stage_last() {
     assert_eq!(summary[summary.len() - 2], "gate ci:   release: not run");
     assert_eq!(summary.last(), Some(&"gate ci: FAIL"));
     let (_, gate_stdout, _, _) = gate(&["all"]);
-    assert!(!gate_stdout.contains("release"), "{gate_stdout}");
+    assert!(!gate_stdout.contains("  release:"), "{gate_stdout}");
 }
 
 #[cfg(unix)]

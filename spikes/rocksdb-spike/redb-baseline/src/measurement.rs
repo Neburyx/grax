@@ -676,21 +676,21 @@ mod tests {
 
     #[test]
     fn mount_resolution_is_component_aware_and_decodes_escapes() {
-        let input = "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 259:1 / /ins rw - ext4 /dev/nvme1n1 rw\n3 1 7:1 / /ins-other rw - ext4 /dev/loop1 rw";
+        let input = "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 259:1 / /bench rw - ext4 /dev/nvme1n1 rw\n3 1 7:1 / /bench-other rw - ext4 /dev/loop1 rw";
         assert_eq!(
-            resolve_mount(input, Path::new("/ins/db.redb")).unwrap(),
+            resolve_mount(input, Path::new("/bench/db.redb")).unwrap(),
             (259, 1)
         );
         assert_eq!(decode_mount_field("/a\\040b").unwrap(), "/a b");
         assert!(decode_mount_field("/a\\999b").is_err());
         assert!(resolve_mount("1 0 8:1 / / rw", Path::new("/x")).is_err());
         assert!(resolve_mount(
-            "1 0 8:1 / /ins rw - ext4 /dev/a rw\n2 0 8:2 / /ins rw - ext4 /dev/b rw",
-            Path::new("/ins/db")
+            "1 0 8:1 / /bench rw - ext4 /dev/a rw\n2 0 8:2 / /bench rw - ext4 /dev/b rw",
+            Path::new("/bench/db")
         )
         .is_err());
         assert!(resolve_mount(
-            "2 1 259:1 / /ins rw - ext4 /dev/nvme1n1 rw",
+            "2 1 259:1 / /bench rw - ext4 /dev/nvme1n1 rw",
             Path::new("/outside/db")
         )
         .is_err());

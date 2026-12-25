@@ -169,7 +169,7 @@ fn spawn_execution_worker_with_hook(
 ) -> std::thread::JoinHandle<WorkerOutcome> {
     let database = database.clone();
     let control = control.clone();
-    std::thread::spawn(move || {
+    crate::spawn_statement_thread(move || {
         control.begin_running(generation);
         before_execute();
         let (outcome, engine_ok, class) =
@@ -654,7 +654,7 @@ fn spawn_unwind_rows_worker_with_hook(
 ) -> std::thread::JoinHandle<WorkerOutcome> {
     let database = database.clone();
     let control = control.clone();
-    std::thread::spawn(move || {
+    crate::spawn_statement_thread(move || {
         control.begin_running(generation);
         before_execute();
         let (outcome, engine_ok, class) = run_unwind_rows_and_render(

@@ -161,27 +161,27 @@ fn rows_and_work_are_those_of_a_copy_on_every_occurrence() {
 /// For each case: cost-based, then naive.
 const RECORDED: &[[&str; 2]] = &[
     [
-        "[1, 3];[3, 1] | Projection:2/0 Expand:2/4 Expand:2/2 IndexSeekScan:1/4",
-        "[1, 3];[3, 1] | Projection:2/0 Expand:2/4 Expand:2/2 LabelScan:1/8",
+        "[1, 1];[1, 3];[3, 1];[3, 3] | Projection:4/0 Expand:4/4 Expand:2/2 IndexSeekScan:1/4",
+        "[1, 1];[1, 3];[3, 1];[3, 3] | Projection:4/0 Expand:4/4 Expand:2/2 LabelScan:1/8",
     ],
     [
-        "[1, 3];[3, 1] | Projection:2/0 Expand:2/4 Expand:2/2 LabelScan:1/8",
-        "[1, 3];[3, 1] | Projection:2/0 Expand:2/4 Expand:2/2 LabelScan:1/8",
+        "[1, 1];[1, 3];[3, 1];[3, 3] | Projection:4/0 Expand:4/4 Expand:2/2 LabelScan:1/8",
+        "[1, 1];[1, 3];[3, 1];[3, 3] | Projection:4/0 Expand:4/4 Expand:2/2 LabelScan:1/8",
     ],
     [
-        "[1, 3];[3, 1] | Projection:0/0 IndexSeekScan:2/4 Projection:2/0 Expand:2/4 Expand:2/2 ResidualFilter:1/2 Unit:2/0",
-        "[1, 3];[3, 1] | Projection:0/0 LabelScan:2/8 Projection:2/0 Expand:2/4 Expand:2/2 ResidualFilter:1/2 Unit:2/0",
+        "[1, 1];[1, 3];[3, 1];[3, 3] | Projection:0/0 IndexSeekScan:2/4 Projection:4/0 Expand:4/4 Expand:2/2 ResidualFilter:1/2 Unit:2/0",
+        "[1, 1];[1, 3];[3, 1];[3, 3] | Projection:0/0 LabelScan:2/8 Projection:4/0 Expand:4/4 Expand:2/2 ResidualFilter:1/2 Unit:2/0",
     ],
     [
-        "[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:4/0 Expand:4/6 Expand:3/6 Expand:3/6 IndexSeekScan:1/2",
-        "[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:4/0 Expand:4/6 Expand:3/19 Expand:7/7 LabelScan:4/4",
+        "[1, 2, 1];[1, 2, 2];[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:6/0 Expand:6/6 Expand:3/6 Expand:3/6 IndexSeekScan:1/2",
+        "[1, 2, 1];[1, 2, 2];[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:6/0 Expand:6/6 Expand:3/19 Expand:7/7 LabelScan:4/4",
     ],
     [
-        "[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:4/0 Expand:4/6 Expand:3/19 Expand:7/7 LabelScan:4/4",
-        "[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:4/0 Expand:4/6 Expand:3/19 Expand:7/7 LabelScan:4/4",
+        "[1, 2, 1];[1, 2, 2];[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:6/0 Expand:6/6 Expand:3/19 Expand:7/7 LabelScan:4/4",
+        "[1, 2, 1];[1, 2, 2];[2, 2, 1];[2, 2, 2];[2, 3, 1];[2, 3, 2] | Projection:6/0 Expand:6/6 Expand:3/19 Expand:7/7 LabelScan:4/4",
     ],
     [
-        "[1, 2] | Projection:1/0 ExpandInto:1/3 Expand:2/2 IndexSeekScan:1/2",
-        "[1, 2] | Projection:1/0 ExpandInto:1/3 Expand:2/2 LabelScan:1/8",
+        "[1, 1];[1, 2] | Projection:2/0 ExpandInto:2/4 Expand:2/2 IndexSeekScan:1/2",
+        "[1, 1];[1, 2] | Projection:2/0 ExpandInto:2/4 Expand:2/2 LabelScan:1/8",
     ],
 ];

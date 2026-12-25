@@ -4750,6 +4750,10 @@ impl Batch<'_, '_> {
 
 // ---- explicit write transaction -----------------------------------------------------------
 
+/// The names a transaction interned, each with its id and its place in the order of first
+/// interning.
+type NameOverlay = HashMap<(DictKind, String), (u32, usize)>;
+
 /// An explicit multi-statement write transaction (ADR-065). Holds the `WriteGate` permit and the
 /// selected write session; reads via [`WriteTxn::local_read`] observe uncommitted same-txn writes.
 /// Dropping without `commit` aborts.
@@ -4766,7 +4770,7 @@ pub struct WriteTxn<'db> {
     effects_sink: &'db dyn EffectsSink,
     /// Names/ids interned in this txn, merged into the shared cache only after a successful
     /// commit (ADR-041) — never mutated on rollback/abort.
-    overlay: std::cell::RefCell<HashMap<(DictKind, String), u32>>,
+    overlay: std::cell::RefCell<NameOverlay>,
     /// Cumulative logical mutation/byte counts, checked against `limits` on every mutating call.
     mutation_count: std::cell::Cell<u64>,
     byte_count: std::cell::Cell<u64>,
@@ -5085,8 +5089,15 @@ impl<'db> WriteTxn<'db> {
     fn known_id(&self, kind: DictKind, name: &str) -> Option<u32> {
         self.dict.get_id(kind, name).or_else(|| {
             let overlay = self.overlay.borrow();
-            overlay.get(&(kind, name.to_owned())).copied()
+            overlay.get(&(kind, name.to_owned())).map(|&(id, _)| id)
         })
+    }
+
+    /// Holds `name` for publication after the commit. Only for a name `known_id` does not know.
+    fn record_name(&self, kind: DictKind, name: &str, id: u32) {
+        let mut overlay = self.overlay.borrow_mut();
+        let at = overlay.len();
+        overlay.insert((kind, name.to_owned()), (id, at));
     }
 
     /// Intern a label name, allocating a fresh `LabelId` if unseen (cache fast path; falls back to
@@ -5104,9 +5115,7 @@ impl<'db> WriteTxn<'db> {
             intern_neutral(session, CfId::LabelFwd, CfId::LabelRev, M_NEXT_LABEL, name)
         })?;
         self.charge(cost)?;
-        self.overlay
-            .borrow_mut()
-            .insert((DictKind::Label, name.to_string()), id);
+        self.record_name(DictKind::Label, name, id);
         Ok(LabelId(id))
     }
     /// Intern a relationship-type name (same contract as [`WriteTxn::intern_label`]).
@@ -5127,9 +5136,7 @@ impl<'db> WriteTxn<'db> {
             )
         })?;
         self.charge(cost)?;
-        self.overlay
-            .borrow_mut()
-            .insert((DictKind::RelType, name.to_string()), id);
+        self.record_name(DictKind::RelType, name, id);
         Ok(RelTypeId(id))
     }
     /// Intern a property-key name (same contract as [`WriteTxn::intern_label`]).
@@ -5150,9 +5157,7 @@ impl<'db> WriteTxn<'db> {
             )
         })?;
         self.charge(cost)?;
-        self.overlay
-            .borrow_mut()
-            .insert((DictKind::PropKey, name.to_string()), id);
+        self.record_name(DictKind::PropKey, name, id);
         Ok(PropKeyId(id))
     }
 
@@ -5600,8 +5605,12 @@ impl<'db> WriteTxn<'db> {
         // crate-only test fault seam is caught, the affected entry invalidated, and its budget rolled
         // back) — so a skipped or catchably-failed publish leaves the cache safely behind durable
         // state and can never suppress the wake below or deny the caller its committed result.
-        for ((kind, name), id) in self.overlay.borrow().iter() {
-            self.dict.publish(*kind, name, *id);
+        // Promised: names publish in the order the transaction first interned them.
+        let overlay = self.overlay.borrow();
+        let mut names: Vec<_> = overlay.iter().collect();
+        names.sort_unstable_by_key(|(_, &(_, at))| at);
+        for ((kind, name), &(id, _)) in names {
+            self.dict.publish(*kind, name, id);
         }
         let accum = self.effects.borrow();
         self.effects_sink.consume(CommitEffects {
@@ -11744,6 +11753,31 @@ mod phase5_tests {
         assert_eq!(db.dict_cache_used_bytes_for_test(), entries);
         db.core.dict.publish(DictKind::Label, "Person", first.get());
         assert_eq!(db.dict_cache_used_bytes_for_test(), entries);
+        owned.close().unwrap();
+    }
+
+    /// Names of every kind, each interned twice, reach the cache in the order first interned.
+    #[test]
+    fn interned_names_publish_in_the_order_they_were_first_interned() {
+        let owned = owned_db("intern-publish-order");
+        let db = owned.handle();
+        let w = db.begin_write().unwrap();
+        let mut first_interned = Vec::new();
+        for i in 0..20 {
+            let name = format!("name{i}");
+            let kind = [DictKind::PropKey, DictKind::Label, DictKind::RelType][i % 3];
+            for _ in 0..2 {
+                match kind {
+                    DictKind::Label => drop(w.intern_label(&name).unwrap()),
+                    DictKind::RelType => drop(w.intern_reltype(&name).unwrap()),
+                    DictKind::PropKey => drop(w.intern_propkey(&name).unwrap()),
+                }
+            }
+            first_interned.push((kind, name));
+        }
+        w.commit().unwrap();
+
+        assert_eq!(db.core.dict.published_for_test(), first_interned);
         owned.close().unwrap();
     }
 

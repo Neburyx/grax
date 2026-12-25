@@ -82,6 +82,9 @@ pub struct DictCache {
     /// non-`cfg(test)` library). Armed/observed only by focused unit tests; no public API.
     #[cfg(test)]
     fail_next_publish: std::sync::atomic::AtomicBool,
+    /// Every name handed to [`DictCache::publish`], in the order of the calls.
+    #[cfg(test)]
+    published: Mutex<Vec<(DictKind, String)>>,
 }
 
 impl DictCache {
@@ -98,6 +101,8 @@ impl DictCache {
             propkeys: Mutex::new(CacheMaps::default()),
             #[cfg(test)]
             fail_next_publish: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            published: Mutex::default(),
         })
     }
 
@@ -167,6 +172,8 @@ impl DictCache {
     /// its committed result (Slice 04c) — hence the isolation lives here, in the one narrow
     /// publication operation, never around the durable commit / effects / the wake.
     pub fn publish(&self, kind: DictKind, name: &str, id: u32) {
+        #[cfg(test)]
+        self.published.lock().unwrap().push((kind, name.to_owned()));
         // Another transaction may have published it: an entry is charged once.
         if lock_maps(self.maps(kind)).fwd.contains_key(name) {
             return;
@@ -221,6 +228,12 @@ impl DictCache {
         {
             panic!("injected cache-publication panic (test)");
         }
+    }
+
+    /// The names published so far, in order.
+    #[cfg(test)]
+    pub(crate) fn published_for_test(&self) -> Vec<(DictKind, String)> {
+        self.published.lock().unwrap().clone()
     }
 
     /// Current reserved cache bytes (test-only accounting observer; see the injected-panic unit test).

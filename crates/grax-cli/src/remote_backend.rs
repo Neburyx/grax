@@ -308,8 +308,28 @@ fn connect_candidates_within(
     }))
 }
 
+/// How long one administration `GET` may take after it has connected.
+const ADMIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+thread_local! {
+    static ADMIN_TIMEOUT_OVERRIDE_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`ADMIN_TIMEOUT`], or the override a test armed on this thread.
+fn admin_timeout_bound() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(overridden) = ADMIN_TIMEOUT_OVERRIDE_FOR_TEST.with(std::cell::Cell::get) {
+        return overridden;
+    }
+    ADMIN_TIMEOUT
+}
+
 pub(crate) struct RemoteBackend {
     url: String,
+    /// The shell's cancel registry, so that Ctrl-C reaches an administration request.
+    control: std::sync::OnceLock<ControlRegistry>,
 }
 
 impl RemoteBackend {
@@ -321,7 +341,39 @@ impl RemoteBackend {
     /// otherwise creates remote request state.
     pub(crate) fn new(url: String) -> Result<Self, String> {
         authority(&url)?;
-        Ok(Self { url })
+        Ok(Self {
+            url,
+            control: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// One administration `GET`, registered in the cancel registry like a statement while it is in
+    /// flight. All of them only read, so a failed one has changed nothing.
+    fn admin_get(&self, path: &str) -> Result<(u16, Vec<u8>), BackendError> {
+        let owner = std::sync::Arc::new(RemoteRequestOwner::new(RequestAttempt::new()));
+        let Some(control) = self.control.get() else {
+            return run_get(&self.url, path, &owner);
+        };
+        let interrupted = || {
+            BackendError::Remote(format!(
+                "interrupted before {} answered; nothing was changed",
+                self.url
+            ))
+        };
+        let (generation, _) = control.publish_pending();
+        let action = std::sync::Arc::clone(&owner) as std::sync::Arc<dyn CancelAction>;
+        let Ok(displaced) = control.begin_running_with_replacement(generation, action) else {
+            control.clear(generation);
+            return Err(interrupted());
+        };
+        drop(displaced);
+        let response = run_get(&self.url, path, &owner);
+        let cancelled = !control.publish_terminal(generation);
+        control.clear(generation);
+        match response {
+            Err(_) if cancelled => Err(interrupted()),
+            response => response,
+        }
     }
 
     /// One `BackendError::Unsupported` value naming both the operation and this connection's own
@@ -1894,19 +1946,58 @@ fn classify_response(status: u16, body: &[u8]) -> ResponseClassification {
 /// body instead of `POST /query`, and returns the raw `(status, body)` pair for
 /// `classify_admin_response` to interpret, rather than decoding here -- the three admin methods each
 /// decode into a different success DTO, so decoding does not belong in this shared plumbing.
-fn run_get(url: &str, path: &str) -> Result<(u16, Vec<u8>), BackendError> {
+fn run_get(
+    url: &str,
+    path: &str,
+    owner: &RemoteRequestOwner,
+) -> Result<(u16, Vec<u8>), BackendError> {
     let host = authority(url).map_err(BackendError::Remote)?;
     let mut stream = connect_with_bounded_timeout(host)
         .map_err(|error| BackendError::Remote(format!("failed to connect to {url}: {error}")))?;
-    write_get_request(&mut stream, host, path).map_err(|error| {
-        BackendError::Remote(format!(
-            "failed to send the request to {url}{path}: {error}"
-        ))
-    })?;
-    read_response(&mut stream, MAX_RESPONSE_BYTES).map_err(|error| {
-        BackendError::Remote(format!(
-            "failed to read the response from {url}{path}: {error}"
-        ))
+    let cannot_prepare = |error: std::io::Error| {
+        BackendError::Remote(format!("failed to prepare the request to {url}: {error}"))
+    };
+    if owner
+        .attach(stream.try_clone().map_err(cannot_prepare)?)
+        .is_err()
+    {
+        return Err(BackendError::Remote(format!(
+            "the request to {url} was cancelled; nothing was changed"
+        )));
+    }
+    // One deadline for the whole exchange: a socket timeout would restart with every byte received.
+    // The watchdog ends a blocked call the way Ctrl-C does, by shutting the socket down.
+    let watched = stream.try_clone().map_err(cannot_prepare)?;
+    let bound = admin_timeout_bound();
+    let expired = std::sync::atomic::AtomicBool::new(false);
+    let response = std::thread::scope(|scope| {
+        let (done, waiting) = std::sync::mpsc::channel::<()>();
+        let expired = &expired;
+        scope.spawn(move || {
+            if waiting.recv_timeout(bound) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                expired.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = watched.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let response = write_get_request(&mut stream, host, path)
+            .map_err(|error| format!("failed to send the request to {url}{path}: {error}"))
+            .and_then(|()| {
+                read_response(&mut stream, MAX_RESPONSE_BYTES).map_err(|error| {
+                    format!("failed to read the response from {url}{path}: {error}")
+                })
+            });
+        drop(done);
+        response
+    });
+    response.map_err(|error| {
+        BackendError::Remote(if expired.load(std::sync::atomic::Ordering::SeqCst) {
+            format!(
+                "no complete answer from {url} within {} s; nothing was changed",
+                bound.as_secs()
+            )
+        } else {
+            error
+        })
     })
 }
 
@@ -2051,6 +2142,10 @@ fn render_decoded_outcome(
 }
 
 impl Backend for RemoteBackend {
+    fn interrupt_admin_through(&self, control: &ControlRegistry) {
+        self.control.get_or_init(|| control.clone());
+    }
+
     fn execute_idle_statement(
         &self,
         executable: String,
@@ -2208,7 +2303,7 @@ impl Backend for RemoteBackend {
     }
 
     fn schema(&self) -> Result<WireSchemaResponse, BackendError> {
-        let (status, body) = run_get(&self.url, "/schema")?;
+        let (status, body) = self.admin_get("/schema")?;
         match classify_admin_response(status, &body, grax_wire::decode_schema_response) {
             AdminClassification::Success(schema) => Ok(schema),
             AdminClassification::ServerFailure(failure) => Err(BackendError::Remote(format!(
@@ -2223,7 +2318,7 @@ impl Backend for RemoteBackend {
     }
 
     fn indexes(&self) -> Result<WireIndexList, BackendError> {
-        let (status, body) = run_get(&self.url, "/indexes")?;
+        let (status, body) = self.admin_get("/indexes")?;
         match classify_admin_response(status, &body, grax_wire::decode_index_list) {
             AdminClassification::Success(indexes) => Ok(indexes),
             AdminClassification::ServerFailure(failure) => Err(BackendError::Remote(format!(
@@ -2238,7 +2333,7 @@ impl Backend for RemoteBackend {
     }
 
     fn index_job(&self, job_id: u32) -> Result<Option<WireIndexJob>, BackendError> {
-        let (status, body) = run_get(&self.url, &format!("/index-jobs/{job_id}"))?;
+        let (status, body) = self.admin_get(&format!("/index-jobs/{job_id}"))?;
         match classify_admin_response(status, &body, grax_wire::decode_index_job) {
             AdminClassification::Success(job) => Ok(Some(job)),
             // Only a definitive, well-formed `IndexJobNotFound` failure maps to `Ok(None)` --
@@ -5526,6 +5621,68 @@ mod tests {
         );
     }
 
+    /// Run `:schema`'s request under a one-second bound against a peer that reads the request and
+    /// then does `answer`, and return the failure.
+    fn bounded_schema_failure(answer: fn(std::net::TcpStream)) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("loopback address")
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the request");
+            read_http_request(&mut stream);
+            answer(stream);
+        });
+        let (done, result) = std::sync::mpsc::channel();
+        let target = url.clone();
+        std::thread::spawn(move || {
+            super::ADMIN_TIMEOUT_OVERRIDE_FOR_TEST
+                .with(|cell| cell.set(Some(std::time::Duration::from_secs(1))));
+            let _ = done.send(RemoteBackend::new(target).unwrap().schema());
+        });
+        let failure = result
+            .recv_timeout(std::time::Duration::from_secs(8))
+            .expect("the request must end at its bound")
+            .expect_err("no complete answer was sent");
+        failure.to_string().replace(&url, "URL")
+    }
+
+    /// The bound covers the whole exchange: a peer that keeps every single read alive does not
+    /// extend it.
+    #[test]
+    fn administration_request_ends_at_its_bound_when_the_answer_trickles() {
+        let failure = bounded_schema_failure(|mut stream| {
+            use std::io::Write as _;
+            for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
+                .iter()
+                .chain([b' '; 100].iter())
+            {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        assert_eq!(
+            failure,
+            "no complete answer from URL within 1 s; nothing was changed"
+        );
+    }
+
+    /// An invalid answer is reported as what it is, not as a timeout.
+    #[test]
+    fn administration_request_reports_an_invalid_answer_as_itself() {
+        let failure = bounded_schema_failure(|mut stream| {
+            use std::io::Write as _;
+            let _ = stream.write_all(b"not an HTTP status line\r\n\r\n");
+        });
+        assert!(
+            failure.starts_with("failed to read the response from URL/schema: "),
+            "got {failure:?}"
+        );
+    }
+
     /// An administration `GET` goes through the same bounded connect as a statement. The override is
     /// armed at zero, so the budget is spent before the first attempt: a bounded connect fails without
     /// dialing, on every host and instantly, while an unbounded one would reach the listener.
@@ -5548,7 +5705,8 @@ mod tests {
         let silent = LoopbackServer::start_as_trap();
         let accepted = silent.accepted_connections_handle();
         let started = std::time::Instant::now();
-        let result = run_get(&silent.url, "/schema");
+        let owner = RemoteRequestOwner::new(RequestAttempt::new());
+        let result = run_get(&silent.url, "/schema", &owner);
         let elapsed = started.elapsed();
 
         let Err(BackendError::Remote(message)) = result else {

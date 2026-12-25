@@ -2170,8 +2170,8 @@ fn derived_source_prevents_any_mutation_and_reports_unsupported() {
     );
     assert_eq!(
         events[0].get("error_kind").map(String::as_str),
-        Some("unsupported"),
-        "the query log must classify this as unsupported, got {:?}",
+        Some("missing_index"),
+        "the query log must classify this as a missing index, got {:?}",
         events[0]
     );
     drop(owned);

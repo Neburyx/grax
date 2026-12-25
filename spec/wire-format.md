@@ -792,6 +792,29 @@ JSON only, with no protobuf form. Each starts with `format_version` and is decod
 first, then no member but the document's own. An absent member is omitted, never `null`. A 64-bit member
 is a JSON integer, read exactly.
 
+### Compaction
+
+The request is `{"format_version":3}`. The report:
+
+```json
+{"format_version":3,"end":"completed","work":"performed","waited_ms":12,"duration_ms":40,"reclaimable_estimate_bytes":{"status":"available","bytes":4096},"pending_compaction_bytes":{"status":"unavailable"},"disk_headroom_bytes":{"status":"failed"},"cancellation":"before_each_step"}
+```
+
+- `end` is `completed` or `stopped`.
+- `work`, `performed` or `already_compact`, is required with `completed` and refused with `stopped`.
+- `files_changed`, `yes`, `no` or `unknown`, is required with `stopped` and refused with `completed`.
+- `waited_ms` is the time from the call until the run began. `duration_ms` is counted from the same instant,
+  so it includes that wait, the run and reading the figures: the two are not added. Both are whole
+  milliseconds, fractions cut.
+- Each of the three figures is `{"status":"available","bytes":N}`, `{"status":"unavailable"}` or
+  `{"status":"failed"}`, the last with no cause. A figure is an estimate or a file-system reading.
+- `cancellation` is `before_each_step`: a run can be stopped only between its steps.
+
+**`completed` with `performed` does not show that the store is fully compacted:** the run also ends when
+it reaches its limit of passes. Ask again, or read the figures. `already_compact` says that the first pass
+left the table files as it found them; it does not prove that nothing was left to compact. `stopped` with
+`files_changed` `unknown` shows neither that files changed nor that they did not.
+
 ### Refusal
 
 The one answer of both operations when they give no report:

@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use grax_wire::decode_operation_refusal;
 use grax_wire::fixtures::{all_cases, FixtureCase, FixtureEncoding, FixtureFamily};
 use grax_wire::proto::{
     self, row_batch, CancelRequest, CancelResponse, CapabilityAdvertisement, EffectiveDeadline,
@@ -28,6 +27,7 @@ use grax_wire::{
     WireEffectiveDeadline, WireError, WireNdjsonRecord, WireQueryHandle, WireRequestedDeadline,
     WireValue, WireVersion,
 };
+use grax_wire::{decode_compaction_report, decode_compaction_request, decode_operation_refusal};
 use prost::Message;
 use syn::visit::{self, Visit};
 
@@ -112,6 +112,9 @@ fn json_round_trip(case: &FixtureCase) -> JsonRoundTrip {
         (Admin, "schema") => |b| to_json(&decode_schema_response(b)?),
         (Admin, "operation_refusal_busy_reads") => |b| to_json(&decode_operation_refusal(b)?),
         (Admin, "operation_refusal_failed") => |b| to_json(&decode_operation_refusal(b)?),
+        (Admin, "compaction_request") => |b| to_json(&decode_compaction_request(b)?),
+        (Admin, "compaction_report_completed") => |b| to_json(&decode_compaction_report(b)?),
+        (Admin, "compaction_report_stopped") => |b| to_json(&decode_compaction_report(b)?),
         (Control, "query_handle") => |b| to_json(&from_json::<WireQueryHandle>(text(b))?),
         (Control, "cancel_request") => |b| to_json(&decode_cancel_request(b)?),
         // No strict JSON decoder exists (U-62).
@@ -155,8 +158,8 @@ fn valid_json_cases_round_trip_through_their_canonical_decoders() {
         );
         count += 1;
     }
-    // 110 valid JSON cases, 8 of them streams, which this loop skips.
-    assert_eq!(count, 102);
+    // 113 valid JSON cases, 8 of them streams, which this loop skips.
+    assert_eq!(count, 105);
 }
 
 /// One record per newline-terminated line.
@@ -399,7 +402,7 @@ type Refuses = fn(&[u8]) -> Result<(), String>;
 /// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
 /// refuses a version other than `CURRENT`. Copied from `tests/fixture_producer.rs:1265-1309`
 /// (the twin-fold tests below reuse these rows for their unsupported-version twins).
-const JSON_VERSIONED: [(&str, &str, Refuses); 15] = [
+const JSON_VERSIONED: [(&str, &str, Refuses); 17] = [
     ("request", "request.mode_read", |b| {
         refusal(decode_request(b))
     }),
@@ -448,6 +451,14 @@ const JSON_VERSIONED: [(&str, &str, Refuses); 15] = [
         "operation_refusal",
         "admin.operation_refusal_busy_reads",
         |b| refusal(decode_operation_refusal(b)),
+    ),
+    ("compaction_request", "admin.compaction_request", |b| {
+        refusal(decode_compaction_request(b))
+    }),
+    (
+        "compaction_report",
+        "admin.compaction_report_completed",
+        |b| refusal(decode_compaction_report(b)),
     ),
 ];
 
@@ -561,8 +572,8 @@ fn invalid_cases_are_rejected_with_their_exact_errors() {
         );
         count += 1;
     }
-    // 6 refusals, 9 non-canonical, 3 one-over, 15 + 7 unsupported-version.
-    assert_eq!(count, 40);
+    // 6 refusals, 9 non-canonical, 3 one-over, 17 + 7 unsupported-version.
+    assert_eq!(count, 42);
 
     // Every class row has its case, and its decoder accepts the valid case it rewrites.
     let find = |id: &str| {
@@ -596,11 +607,11 @@ fn every_case_is_classified_exactly_once() {
         }
         *counts.entry(format!("{:?}", class(case))).or_insert(0) += 1;
     }
-    // 110 + 93 + 40 = 243.
-    let expected = [("Invalid", 40), ("ValidJson", 110), ("ValidProtobuf", 93)];
+    // 113 + 93 + 42 = 248.
+    let expected = [("Invalid", 42), ("ValidJson", 113), ("ValidProtobuf", 93)];
     let expected = expected.map(|(class, count)| (class.to_owned(), count));
     assert_eq!(counts, BTreeMap::from(expected));
-    assert_eq!(cases.len(), 243);
+    assert_eq!(cases.len(), 248);
 }
 
 // ---- 1c: the versioned-class guard -------------------------------------------------------------
@@ -615,7 +626,19 @@ enum Check {
 
 /// `(file under src/, enclosing fn, ordinal of the call in it, target)`: every `check_version(`
 /// call in the crate. `frame_handle` is private, reached from `consume_proto_run`.
-const SITES: [(&str, &str, usize, Check); 26] = [
+const SITES: [(&str, &str, usize, Check); 28] = [
+    (
+        "operator.rs",
+        "decode_compaction_request",
+        0,
+        Check::Json("compaction_request"),
+    ),
+    (
+        "operator.rs",
+        "decode_compaction_report",
+        0,
+        Check::Json("compaction_report"),
+    ),
     (
         "operator.rs",
         "decode_operation_refusal",
@@ -859,11 +882,11 @@ fn versioned_classes_match_the_strict_check_sites() {
         .iter()
         .map(|(file, (calls, _))| (file.as_str(), *calls))
         .collect();
-    // 15 JSON, 5 protobuf and 6 consumer sites, and no other file.
+    // 17 JSON, 5 protobuf and 6 consumer sites, and no other file.
     let expected = BTreeMap::from([
         ("codec.rs", 14),
         ("consumer.rs", 6),
-        ("operator.rs", 1),
+        ("operator.rs", 3),
         ("proto.rs", 5),
     ]);
     assert_eq!(counts, expected);

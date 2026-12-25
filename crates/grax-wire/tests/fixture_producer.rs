@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use grax_core::{DatabaseId, ErrorCode};
-use grax_wire::decode_operation_refusal;
 use grax_wire::fixtures::{all_cases, FixtureCase, FixtureEncoding, FixtureFamily};
 use grax_wire::proto::{self, row_batch, RowBatch, RunRequest};
 use grax_wire::{
@@ -23,6 +22,7 @@ use grax_wire::{
     WireQueryHandle, WireRequestedDeadline, WireResponseBody, WireStats, WireTerminalBody,
     WireTerminalReason, WireValue, WireVersion, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
 };
+use grax_wire::{decode_compaction_report, decode_compaction_request, decode_operation_refusal};
 use prost::Message;
 
 // ---- the naming rule ---------------------------------------------------------------------------
@@ -899,7 +899,16 @@ fn health_and_admin_cases_decode_with_their_twins() {
         expected.iter().map(String::as_str).collect()
     );
     // (name, decoder); only the schema has a `grax.v1` message, so only it has a twin.
-    let admin: [(&str, Decodes); 6] = [
+    let admin: [(&str, Decodes); 9] = [
+        ("compaction_request", |b| {
+            decode_compaction_request(b).is_ok()
+        }),
+        ("compaction_report_completed", |b| {
+            decode_compaction_report(b).is_ok()
+        }),
+        ("compaction_report_stopped", |b| {
+            decode_compaction_report(b).is_ok()
+        }),
         ("operation_refusal_busy_reads", |b| {
             decode_operation_refusal(b).is_ok()
         }),
@@ -927,6 +936,15 @@ fn health_and_admin_cases_decode_with_their_twins() {
             r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown"},"memory_pressure":"unknown","readiness":"not_ready","reasons":["storage_unknown","memory_pressure"],"generation":1,"holds":[]}"#,
         ),
         ("health.capability_populated", HEALTH_POPULATED),
+        ("admin.compaction_request", r#"{"format_version":3}"#),
+        (
+            "admin.compaction_report_completed",
+            r#"{"format_version":3,"end":"completed","work":"performed","waited_ms":12,"duration_ms":9007199254740993,"reclaimable_estimate_bytes":{"status":"available","bytes":4096},"pending_compaction_bytes":{"status":"unavailable"},"disk_headroom_bytes":{"status":"failed"},"cancellation":"before_each_step"}"#,
+        ),
+        (
+            "admin.compaction_report_stopped",
+            r#"{"format_version":3,"end":"stopped","files_changed":"unknown","waited_ms":12,"duration_ms":9007199254740993,"reclaimable_estimate_bytes":{"status":"available","bytes":4096},"pending_compaction_bytes":{"status":"unavailable"},"disk_headroom_bytes":{"status":"failed"},"cancellation":"before_each_step"}"#,
+        ),
         (
             "health.readiness_populated",
             r#"{"format_version":3,"readiness":"not_ready","reasons":["maintenance","stalled","memory_pressure"],"holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":9007199254740993},{"reason":"memory_pressure","condition_observed":"unknown","remaining_ms":4000}],"generation":9007199254740993}"#,
@@ -1292,7 +1310,7 @@ type Refuses = fn(&[u8]) -> Result<(), String>;
 
 /// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
 /// refuses a version other than `CURRENT`.
-const JSON_VERSIONED: [(&str, &str, Refuses); 15] = [
+const JSON_VERSIONED: [(&str, &str, Refuses); 17] = [
     ("request", "request.mode_read", |b| {
         refusal(decode_request(b))
     }),
@@ -1341,6 +1359,14 @@ const JSON_VERSIONED: [(&str, &str, Refuses); 15] = [
         "operation_refusal",
         "admin.operation_refusal_busy_reads",
         |b| refusal(decode_operation_refusal(b)),
+    ),
+    ("compaction_request", "admin.compaction_request", |b| {
+        refusal(decode_compaction_request(b))
+    }),
+    (
+        "compaction_report",
+        "admin.compaction_report_completed",
+        |b| refusal(decode_compaction_report(b)),
     ),
 ];
 
@@ -1677,6 +1703,9 @@ fn producer_covers_every_family_twin_and_pinned_id() {
     // Value refusals and the `.ndjson` streams. The query handle is twinned.
     let twinless = [
         "health.readiness_populated",
+        "admin.compaction_request",
+        "admin.compaction_report_completed",
+        "admin.compaction_report_stopped",
         "admin.operation_refusal_busy_reads",
         "admin.operation_refusal_failed",
         "admin.index_ddl_request",

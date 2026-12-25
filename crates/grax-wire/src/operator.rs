@@ -173,3 +173,157 @@ pub fn decode_operation_refusal(bytes: &[u8]) -> Result<WireOperationRefusal, Wi
     only_members(&members, takes, "a member the refusal does not take")?;
     Ok(refusal)
 }
+
+// ---- compaction ---------------------------------------------------------------------------------
+
+/// Asks for a compaction: the version alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WireCompactionRequest;
+
+impl Serialize for WireCompactionRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut document = serializer.serialize_struct("WireCompactionRequest", 1)?;
+        document.serialize_field(VERSION, &WireVersion::CURRENT)?;
+        document.end()
+    }
+}
+
+pub fn decode_compaction_request(bytes: &[u8]) -> Result<WireCompactionRequest, WireError> {
+    let text = utf8(bytes)?;
+    crate::codec::check_version(text)?;
+    members(text, &[VERSION])?;
+    Ok(WireCompactionRequest)
+}
+
+/// What a completed compaction did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireCompactionWork {
+    Performed,
+    /// The first pass left the table files as it found them. It does not prove that nothing was left
+    /// to compact.
+    AlreadyCompact,
+}
+
+/// Whether a stopped compaction had changed any file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireFilesChanged {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// How a compaction ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireCompactionEnd {
+    Completed { work: WireCompactionWork },
+    Stopped { files_changed: WireFilesChanged },
+}
+
+/// One byte figure of a compaction report. A failed reading carries no cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WireFigure {
+    Available { bytes: u64 },
+    Unavailable,
+    Failed,
+}
+
+/// A compaction which ran. It can be stopped only between steps, which `cancellation` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireCompactionReport {
+    pub run_end: WireCompactionEnd,
+    pub waited_ms: u64,
+    pub duration_ms: u64,
+    pub reclaimable_figure: WireFigure,
+    pub pending_figure: WireFigure,
+    pub headroom_figure: WireFigure,
+}
+
+const BEFORE_EACH_STEP: &str = "before_each_step";
+
+impl Serialize for WireCompactionReport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut document = serializer.serialize_struct("WireCompactionReport", 9)?;
+        document.serialize_field(VERSION, &WireVersion::CURRENT)?;
+        match self.run_end {
+            WireCompactionEnd::Completed { work } => {
+                document.serialize_field("end", "completed")?;
+                document.serialize_field("work", &work)?;
+            }
+            WireCompactionEnd::Stopped { files_changed } => {
+                document.serialize_field("end", "stopped")?;
+                document.serialize_field("files_changed", &files_changed)?;
+            }
+        }
+        document.serialize_field("waited_ms", &self.waited_ms)?;
+        document.serialize_field("duration_ms", &self.duration_ms)?;
+        document.serialize_field("reclaimable_estimate_bytes", &self.reclaimable_figure)?;
+        document.serialize_field("pending_compaction_bytes", &self.pending_figure)?;
+        document.serialize_field("disk_headroom_bytes", &self.headroom_figure)?;
+        document.serialize_field("cancellation", BEFORE_EACH_STEP)?;
+        document.end()
+    }
+}
+
+fn figure(members: &Members<'_>, name: &str) -> Result<WireFigure, WireError> {
+    let figure = object_level(member(members, name)?.get(), "a figure must be an object")?;
+    let (value, known): (_, &[&str]) = match string_member(&figure, "status")?.as_str() {
+        "unavailable" => (WireFigure::Unavailable, &["status"]),
+        "failed" => (WireFigure::Failed, &["status"]),
+        "available" => {
+            let bytes = u64_member(&figure, "bytes")?;
+            (WireFigure::Available { bytes }, &["status", "bytes"])
+        }
+        _ => return Err(invalid("unknown figure status")),
+    };
+    only_members(&figure, known, "unknown figure member")?;
+    Ok(value)
+}
+
+const COMPACTION_REPORT_MEMBERS: [&str; 10] = [
+    VERSION,
+    "end",
+    "work",
+    "files_changed",
+    "waited_ms",
+    "duration_ms",
+    "reclaimable_estimate_bytes",
+    "pending_compaction_bytes",
+    "disk_headroom_bytes",
+    "cancellation",
+];
+
+/// Decodes a compaction report strictly. `work` is there exactly when it completed,
+/// `files_changed` exactly when it was stopped.
+pub fn decode_compaction_report(bytes: &[u8]) -> Result<WireCompactionReport, WireError> {
+    let text = utf8(bytes)?;
+    crate::codec::check_version(text)?;
+    let members = members(text, &COMPACTION_REPORT_MEMBERS)?;
+    let (run_end, other) = match string_member(&members, "end")?.as_str() {
+        "completed" => {
+            let work = enum_member(&members, "work")?;
+            (WireCompactionEnd::Completed { work }, "files_changed")
+        }
+        "stopped" => {
+            let files_changed = enum_member(&members, "files_changed")?;
+            (WireCompactionEnd::Stopped { files_changed }, "work")
+        }
+        _ => return Err(invalid("unknown compaction end")),
+    };
+    if members.contains_key(other) {
+        return Err(invalid("a member the compaction end does not take"));
+    }
+    if string_member(&members, "cancellation")? != BEFORE_EACH_STEP {
+        return Err(invalid("unknown cancellation boundary"));
+    }
+    Ok(WireCompactionReport {
+        run_end,
+        waited_ms: u64_member(&members, "waited_ms")?,
+        duration_ms: u64_member(&members, "duration_ms")?,
+        reclaimable_figure: figure(&members, "reclaimable_estimate_bytes")?,
+        pending_figure: figure(&members, "pending_compaction_bytes")?,
+        headroom_figure: figure(&members, "disk_headroom_bytes")?,
+    })
+}

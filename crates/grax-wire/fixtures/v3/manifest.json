@@ -2,6 +2,24 @@
   {
     "encoding": "json",
     "family": "admin",
+    "id": "admin.compaction_report_completed",
+    "path": "admin/compaction_report_completed.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.compaction_report_stopped",
+    "path": "admin/compaction_report_stopped.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.compaction_request",
+    "path": "admin/compaction_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
     "id": "admin.index_ddl_request",
     "path": "admin/index_ddl_request.json"
   },
@@ -514,6 +532,18 @@
     "family": "control",
     "id": "control.unsupported_version_capability_advertisement.protobuf",
     "path": "control/unsupported_version_capability_advertisement.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_compaction_report",
+    "path": "control/unsupported_version_compaction_report.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_compaction_request",
+    "path": "control/unsupported_version_compaction_request.json"
   },
   {
     "encoding": "json",

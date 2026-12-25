@@ -689,6 +689,25 @@ impl SegmentGate {
     }
 }
 
+/// **Test seam**: the in-segment barrier alone. It holds nothing of the database, so whoever keeps
+/// it does not keep the database from closing.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub struct SegmentGateForTest(Arc<SegmentGate>);
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl SegmentGateForTest {
+    /// How many segments have blocked at the barrier.
+    pub fn arrivals(&self) -> u64 {
+        self.0.arrivals()
+    }
+
+    /// Disarm it and wake the blocked segment.
+    pub fn release(&self) {
+        self.0.release();
+    }
+}
+
 #[cfg(any(test, feature = "fault-injection"))]
 type GapHook = Box<dyn FnOnce(&Database) + Send>;
 
@@ -789,7 +808,7 @@ struct DatabaseInner {
     post_commit_wakes: AtomicU64,
     /// In-segment barrier for deterministic cross-crate tests (always present; `_for_test` naming
     /// signals test-only use). Unused in production paths.
-    seg_gate: SegmentGate,
+    seg_gate: Arc<SegmentGate>,
     /// Test seam: a barrier between the scheduler's discovery batches, which holds no write lane.
     #[cfg(any(test, feature = "fault-injection"))]
     batch_gate: SegmentGate,
@@ -1874,7 +1893,7 @@ impl Database {
                 scheduler_gate: SchedulerGate::default(),
                 serving_claim: ActiveServiceClaim::new(),
                 post_commit_wakes: AtomicU64::new(0),
-                seg_gate: SegmentGate::new(),
+                seg_gate: Arc::new(SegmentGate::new()),
                 #[cfg(any(test, feature = "fault-injection"))]
                 batch_gate: SegmentGate::new(),
                 #[cfg(any(test, feature = "fault-injection"))]
@@ -1909,6 +1928,12 @@ impl Database {
     /// How many segments have blocked on the armed test barrier (observability for the unit tests).
     pub fn segment_gate_arrivals_for_test(&self) -> u64 {
         self.core.seg_gate.arrivals()
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn segment_gate_for_test(&self) -> SegmentGateForTest {
+        SegmentGateForTest(Arc::clone(&self.core.seg_gate))
     }
 
     /// How many discovery attempts the scheduler has made so far, whether the batch was collected or

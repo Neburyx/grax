@@ -956,6 +956,18 @@
   {
     "encoding": "json",
     "family": "error",
+    "id": "error.storage_unavailable",
+    "path": "error/storage_unavailable.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.storage_unavailable.protobuf",
+    "path": "error/storage_unavailable.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
     "id": "error.syntax_error",
     "path": "error/syntax_error.json"
   },

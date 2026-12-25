@@ -47,7 +47,7 @@ describe('flat error', () => {
       refuses(decodeErrorResponse, flat({ message }), 'non-canonical-message');
     }
     refuses(decodeErrorResponse, flat({ message: 'null' }), 'invalid-member');
-    expect(ERROR_CODES).toHaveLength(39);
+    expect(ERROR_CODES).toHaveLength(40);
   });
 
   it('has none of the members of a terminal error', () => {
@@ -95,6 +95,31 @@ describe('health', () => {
     refuses(decodeHealth, health({ state: '"Running"' }), 'invalid-member');
     refuses(decodeHealth, health({ extra: '1' }), 'unknown-member');
     expect(decodeHealth(health({})).capabilities).toEqual([]);
+  });
+
+  it.each([
+    ['storage_engine', 'storageEngine'],
+    ['build_version', 'buildVersion'],
+  ] as const)('reads %s as text of 1 to 64 bytes', (name, field) => {
+    for (const value of ['a', 'a'.repeat(64)]) {
+      expect(decodeHealth(health({ [name]: `"${value}"` }))[field]).toBe(value);
+    }
+    for (const value of ['', 'a'.repeat(65), 'é'.repeat(33)]) {
+      refuses(decodeHealth, health({ [name]: `"${value}"` }), 'invalid-metadata');
+    }
+    for (const value of ['null', '1', '["a"]']) {
+      refuses(decodeHealth, health({ [name]: value }), 'invalid-member');
+    }
+  });
+
+  it('reads schema_version as a u32 above zero', () => {
+    for (const value of ['1', '4294967295']) {
+      expect(decodeHealth(health({ schema_version: value })).schemaVersion).toBe(BigInt(value));
+    }
+    refuses(decodeHealth, health({ schema_version: '0' }), 'invalid-metadata');
+    for (const value of ['4294967296', '-1', '1.0', '"1"', 'null']) {
+      refuses(decodeHealth, health({ schema_version: value }), 'invalid-member');
+    }
   });
 
   it('judges the advertisement by its own version', () => {

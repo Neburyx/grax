@@ -181,7 +181,7 @@ describe('fixture cells', () => {
 
   it('lists every file, and every JSON case as handled or pending', () => {
     expect(partitionProblems(entries, corpusFiles(), HANDLED, [])).toEqual([]);
-    expect(HANDLED).toHaveLength(134);
+    expect(HANDLED).toHaveLength(135);
   });
 
   /** Each document that is sent, from what its own decoder reads out of it. */

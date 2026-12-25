@@ -306,7 +306,8 @@ pub enum StorageError {
     /// refused transaction, or the refused chunk of a maintenance call, did not reach the engine.
     /// Only reopening the store admits writes again, though after
     /// [`StorageError::CommitSequenceExhausted`] the admitted write's commit fails the same way.
-    /// `cause` is never itself `WriteRefused`, and [`StorageError::code`] gives its code.
+    /// `cause` is never itself `WriteRefused`. [`StorageError::code`] gives
+    /// [`grax_core::ErrorCode::StorageUnavailable`] whatever the cause, so read `cause` for why.
     #[error("writes are refused after an earlier failure: {cause}")]
     WriteRefused { cause: Box<StorageError> },
 }
@@ -409,8 +410,13 @@ impl StorageError {
     /// is by discriminant only, per [`grax_core::ErrorCode`]'s own contract.
     pub const fn code(&self) -> grax_core::ErrorCode {
         match self {
-            StorageError::PartialCompletion { cause, .. }
-            | StorageError::WriteRefused { cause } => cause.code(),
+            // Part of the call's work may be stored, so a refusal inside it does not say
+            // "not applied": it keeps the code of the failure that led to it.
+            StorageError::PartialCompletion { cause, .. } => match &**cause {
+                StorageError::WriteRefused { cause } => cause.code(),
+                other => other.code(),
+            },
+            StorageError::WriteRefused { .. } => grax_core::ErrorCode::StorageUnavailable,
             StorageError::Io(_) => grax_core::ErrorCode::IoError,
             StorageError::Codec(_) => grax_core::ErrorCode::CodecError,
             StorageError::Corrupt(_) => grax_core::ErrorCode::Corruption,

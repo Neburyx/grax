@@ -20,6 +20,7 @@ const FAILED: ErrorCode[] = [
   'DDL_REQUIRES_AUTO_COMMIT',
   'REQUEST_TOO_LARGE',
   'WRITE_TOO_LARGE',
+  'STORAGE_UNAVAILABLE',
   'ARITHMETIC_OVERFLOW',
   'NODE_NOT_FOUND',
   'EDGE_NOT_FOUND',
@@ -82,7 +83,7 @@ describe('the outcome table', () => {
   it('is expected to name every code and reason of the wire, each once', () => {
     expect(CODES.map(([code]) => code).sort()).toEqual([...ERROR_CODES].sort());
     expect(REASONS.map(([reason]) => reason).sort()).toEqual([...TERMINAL_REASONS].sort());
-    expect([FAILED.length, UNKNOWN.length, CODES.length, REASONS.length]).toEqual([19, 18, 39, 5]);
+    expect([FAILED.length, UNKNOWN.length, CODES.length, REASONS.length]).toEqual([20, 18, 40, 5]);
   });
 
   it.each(CODES)('has %s as %s when reading, else %s', (code, read, other) => {

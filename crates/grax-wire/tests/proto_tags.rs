@@ -6,7 +6,7 @@
 //!   checked against the spec's arm table, and the RPC types against tonic's bounds.
 //! - **Encode leg:** every message is encoded by prost with sentinel fields, exhaustively and one
 //!   field at a time, and the raw `(field number, wire type)` keys must be the descriptor's.
-//! - **`ErrorCode` order:** values 1..=39 follow `grax_core::ErrorCode`'s declaration order.
+//! - **`ErrorCode` order:** values 1..=40 follow `grax_core::ErrorCode`'s declaration order.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -21,7 +21,7 @@ const SPEC: &str = include_str!("../../../spec/wire-format.md");
 
 /// Criterion 1-ii's completeness counts: enum values per enum and arms per oneof.
 const ENUM_VALUES: [(&str, usize); 5] = [
-    ("ErrorCode", 40),
+    ("ErrorCode", 41),
     ("ExecutionMode", 4),
     ("IndexJobState", 7),
     ("ServiceState", 6),
@@ -742,7 +742,7 @@ fn proto_tag_numbers_match_descriptor_contract() {
     for (side, descriptor) in [("grax.proto", &proto), ("Rust", &rust)] {
         assert_eq!(descriptor.messages.len(), 41, "{side}: messages");
         let fields: usize = descriptor.messages.values().map(Vec::len).sum();
-        assert_eq!(fields, 114, "{side}: fields");
+        assert_eq!(fields, 117, "{side}: fields");
         let enums: Vec<(&str, usize)> = descriptor
             .enums
             .iter()
@@ -1313,6 +1313,9 @@ fn exhaustive_instances() -> Vec<(&'static str, Vec<u8>)> {
                 scheduler_id: 7,
                 config_fingerprint: 7,
                 capabilities: Some(d()),
+                storage_engine: s(),
+                schema_version: 7,
+                build_version: s(),
             }
             .encode_to_vec(),
         ),
@@ -1502,6 +1505,9 @@ fn per_field_instances() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         field!(HealthResponse, scheduler_id, 7),
         field!(HealthResponse, config_fingerprint, 7),
         field!(HealthResponse, capabilities, Some(d())),
+        field!(HealthResponse, storage_engine, s()),
+        field!(HealthResponse, schema_version, 7),
+        field!(HealthResponse, build_version, s()),
         field!(ErrorDetail, format_version, 7),
         field!(ErrorDetail, code, 1),
         field!(ErrorDetail, message, s()),
@@ -1561,8 +1567,8 @@ fn encode_leg_per_field_mode_sets_exactly_one_key() {
         .iter()
         .flat_map(|(m, fields)| fields.iter().map(move |f| (m.as_str(), f.name.as_str())))
         .collect();
-    assert_eq!(parsed.len(), 114);
-    assert_eq!(instances.len(), 114, "one row per field");
+    assert_eq!(parsed.len(), 117);
+    assert_eq!(instances.len(), 117, "one row per field");
     assert_eq!(
         covered, parsed,
         "the setters cover exactly the parsed fields"
@@ -1643,7 +1649,7 @@ fn encode_leg_comparator_rejects_wrong_keys() {
 // `ErrorCode` order
 // ---------------------------------------------------------------------------------------------
 
-const CORE_CODES: [grax_core::ErrorCode; 39] = {
+const CORE_CODES: [grax_core::ErrorCode; 40] = {
     use grax_core::ErrorCode::*;
     [
         SyntaxError,
@@ -1685,6 +1691,7 @@ const CORE_CODES: [grax_core::ErrorCode; 39] = {
         InternalError,
         ResponseBufferOverflow,
         SchedulerStopped,
+        StorageUnavailable,
     ]
 };
 
@@ -1710,7 +1717,7 @@ fn core_error_code_order() -> Vec<String> {
 #[test]
 fn error_code_order_is_grax_core_declaration_order() {
     let order = core_error_code_order();
-    assert_eq!(order.len(), 39);
+    assert_eq!(order.len(), 40);
     let runtime: Vec<String> = CORE_CODES.iter().map(|code| format!("{code:?}")).collect();
     assert_eq!(runtime, order, "the runtime list is the declaration order");
 
@@ -1719,7 +1726,7 @@ fn error_code_order_is_grax_core_declaration_order() {
         .iter()
         .map(|(name, number)| (name.as_str(), *number))
         .collect();
-    assert_eq!(parsed.len(), 40);
+    assert_eq!(parsed.len(), 41);
     assert_eq!(parsed.get("Unspecified"), Some(&0));
     for (position, (name, core)) in order.iter().zip(CORE_CODES).enumerate() {
         let number = i32::try_from(position + 1).expect("small");

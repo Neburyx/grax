@@ -110,7 +110,12 @@ fn an_injected_status_is_a_stable_outcome_and_only_a_store_failure_stops_writes(
                 "{:?}: {refusal:?}",
                 case.message
             );
-            assert_eq!(refusal.code(), case.code, "{:?}", case.message);
+            assert_eq!(
+                refusal.code(),
+                ErrorCode::StorageUnavailable,
+                "{:?}",
+                case.message
+            );
             assert!(
                 !format!("{refusal} {refusal:?}").contains(SENTINEL),
                 "{refusal:?}"

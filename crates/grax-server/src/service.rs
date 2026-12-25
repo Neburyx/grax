@@ -4143,8 +4143,7 @@ mod phase5_tests {
                     ),
                     "case {n}: {refusal:?}"
                 );
-                assert_eq!(refusal.code(), code, "case {n}");
-                assert_eq!(refusal.code().public_message(), public, "case {n}");
+                assert_eq!(refusal.code(), ErrorCode::StorageUnavailable, "case {n}");
                 assert_eq!(db.storage().commit_seq().unwrap(), sequence, "case {n}");
                 assert_eq!(
                     service.shutdown_coordinator().shutdown(),

@@ -113,6 +113,7 @@ fn spec_spelling(code: ErrorCode) -> &'static str {
         ErrorCode::InternalError => "INTERNAL_ERROR",
         ErrorCode::ResponseBufferOverflow => "RESPONSE_BUFFER_OVERFLOW",
         ErrorCode::SchedulerStopped => "SCHEDULER_STOPPED",
+        ErrorCode::StorageUnavailable => "STORAGE_UNAVAILABLE",
     }
 }
 
@@ -157,6 +158,7 @@ const CORE_CODES: &[ErrorCode] = &[
     ErrorCode::InternalError,
     ErrorCode::ResponseBufferOverflow,
     ErrorCode::SchedulerStopped,
+    ErrorCode::StorageUnavailable,
 ];
 
 /// The `(core name, wire spelling)` rows of the spec's error-code table, parsed at run time.

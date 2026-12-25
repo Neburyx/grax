@@ -258,6 +258,21 @@ the V2 loopback/anonymous owner, the response is the same sanitized `InvalidArgu
 existence or ownership detail, handle value, or control metadata appears in the response or access
 log.
 
+### Build identity
+
+`GET /health` (and `HealthResponse`, fields 10 to 12) also says what build is answering. The three
+members follow `capabilities` and all are required:
+
+| Member | JSON | Protobuf | Value |
+|---|---|---|---|
+| `storage_engine` | string | `string` | The storage engine of the server's build, 1 to 64 bytes. It is for display; a client does not branch on it. |
+| `schema_version` | integer | `uint32` | The storage schema version of the build, 1 to 4294967295. |
+| `build_version` | string | `string` | The server's version, 1 to 64 bytes. |
+
+A missing, `null`, wrong-type or out-of-bounds member refuses the whole document. Protobuf cannot tell an
+empty string or a zero from an absent field, so both forms refuse them. An open store is always of the
+build's engine and schema version, since both are checked at open.
+
 ### Capability advertisement
 
 The `GET /health` response (and its gRPC `HealthResponse` mirror) carries a `capabilities` field: a
@@ -608,9 +623,34 @@ enum with an individually pinned spelling:
 | `InternalError` | `INTERNAL_ERROR` |
 | `ResponseBufferOverflow` | `RESPONSE_BUFFER_OVERFLOW` |
 | `SchedulerStopped` | `SCHEDULER_STOPPED` |
+| `StorageUnavailable` | `STORAGE_UNAVAILABLE` |
 
 The mapping is one-to-one and exhaustive in both directions. Adding a core variant requires adding
 and pinning its wire spelling before the wire crate compiles.
+
+### Refused writes
+
+After a failure that shows the store can no longer write (for instance a full disk, or corruption
+reported by the engine), the store refuses every later write until it is opened again. A refused
+write, `PROFILE` write or index change, whichever route sent it, is answered with
+`STORAGE_UNAVAILABLE` (HTTP 503, gRPC `Unavailable`): "The store cannot accept writes. This request
+was not applied." The request whose failure caused this is not a refusal and keeps that failure's own
+code; it may or may not have been saved.
+
+Repeating a refused request is of no use until the server has been restarted, and a client must not
+repeat it on the status alone: 503 is also sent for conditions that pass. After the restart it is safe
+to repeat **only when no earlier copy of the same write lost its answer**, because the message speaks
+only of the request it answers. A resent copy that carries the same `query_handle` is refused for the
+handle (`InvalidArgument`) before the store is asked, for as long as the server remembers it. The
+server does not remember a handle
+
+- after a restart;
+- after its retention time: 60 seconds more than the maximum deadline or 300 seconds, whichever is
+  longer, from when the statement finished;
+- when more finished statements than its limit have followed, 100,000 by default.
+
+`POST /indexes` and `DELETE /indexes` carry no handle at all. In each of these cases a resent copy of
+a change that was saved can be answered `STORAGE_UNAVAILABLE`, so check before repeating it.
 
 ADR-064 partial PROFILE failures add `partial_plan` with the exact `WirePlanDocument` shape, **when
 that document is representable**. A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather
@@ -692,7 +732,7 @@ numbers are stable:
   `edges.len() + 1 == nodes.len()`.
 - `PlanProfile.time_coarse` is a canonical decimal total-nanoseconds string (identical grammar to the
   JSON plan document), because the core duration can exceed a `uint64` of nanoseconds.
-- `ErrorCode` occupies explicit stable nonzero values `1..=39` (declaration order mirrors
+- `ErrorCode` occupies explicit stable nonzero values `1..=40` (declaration order mirrors
   `grax_core::ErrorCode`); `ERROR_CODE_UNSPECIFIED = 0` is never emitted and is rejected on decode.
   Every other enum (`ExecutionMode`, `IndexJobState`, `ServiceState`) likewise reserves `0` for
   `_UNSPECIFIED` and rejects it.
@@ -777,7 +817,7 @@ returned. The settled `ErrorCode` → gRPC `Code` table (independent of the HTTP
 | DeadlineExceeded | DeadlineExceeded | | InvalidConfiguration | FailedPrecondition |
 | Busy | ResourceExhausted | | UnsupportedFile | FailedPrecondition |
 | DatabaseBusy | Unavailable | | MigrationRequired | FailedPrecondition |
-| SchedulerStopped | FailedPrecondition | | | |
+| SchedulerStopped | FailedPrecondition | | StorageUnavailable | Unavailable |
 
 Semantic separations are deliberate: `Busy` (ResourceExhausted) vs `DatabaseBusy` (Unavailable);
 `Cancelled` (Cancelled) vs `DeadlineExceeded` (DeadlineExceeded); corruption/codec (DataLoss) vs

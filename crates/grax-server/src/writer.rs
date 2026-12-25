@@ -5248,6 +5248,38 @@ mod write_record_tests {
     }
 
     #[test]
+    fn writes_sharing_a_commit_on_a_store_that_takes_none_are_each_told_so() {
+        bounded(|| {
+            let (_scratch, db, plan) = Scratch::create("refused-batch");
+            let first = Hold::new();
+            let members = Arc::new(Mutex::new(Vec::new()));
+            let hook = WriterHook {
+                entry_latch: first.share(),
+                all_member_handles: Some(Arc::clone(&members)),
+                mute_events: true,
+                ..WriterHook::default()
+            };
+            let service = ExecutionService::start_hosted_with_writer_hook(db, config(3, 3), hook)
+                .expect("start");
+            let _open_first = first.opener();
+
+            let failing = write(&service, "failing");
+            first.wait();
+            let (a, b) = (write(&service, "a"), write(&service, "b"));
+            plan.arm_next_commit_failure_with_status(
+                grax_storage::FaultStatusKind::Io,
+                "IO error: No space left on device".to_owned(),
+            );
+            first.open();
+
+            assert_eq!(finish(failing), Err(ErrorCode::IoError));
+            assert_eq!(finish(a), Err(ErrorCode::StorageUnavailable));
+            assert_eq!(finish(b), Err(ErrorCode::StorageUnavailable));
+            assert_eq!(members.lock().unwrap().len(), 2, "the two shared a commit");
+        });
+    }
+
+    #[test]
     fn every_write_awaited_at_shutdown_is_recorded() {
         bounded(|| {
             let (_scratch, db, plan) = Scratch::create("awaited");

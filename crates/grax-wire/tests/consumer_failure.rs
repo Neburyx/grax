@@ -20,7 +20,7 @@ use prost::Message;
 const NON_CANONICAL: &str = "time_coarse is not a canonical u128 decimal string";
 
 /// Every core code with its wire spelling, written out independently of the `From` impls.
-const CODES: [(ErrorCode, WireErrorCode); 39] = [
+const CODES: [(ErrorCode, WireErrorCode); 40] = [
     (ErrorCode::SyntaxError, WireErrorCode::SyntaxError),
     (
         ErrorCode::UnsupportedStatement,
@@ -96,6 +96,10 @@ const CODES: [(ErrorCode, WireErrorCode); 39] = [
         WireErrorCode::ResponseBufferOverflow,
     ),
     (ErrorCode::SchedulerStopped, WireErrorCode::SchedulerStopped),
+    (
+        ErrorCode::StorageUnavailable,
+        WireErrorCode::StorageUnavailable,
+    ),
 ];
 
 /// A uniformly profiled two-node core plan.
@@ -386,7 +390,7 @@ fn unsupported_versions_are_rejected_on_both_encodings() {
 
 #[test]
 fn unknown_protobuf_codes_are_rejected() {
-    for raw in [0, 40, -1, i32::MAX] {
+    for raw in [0, 41, -1, i32::MAX] {
         assert_eq!(
             consume_proto_failure(&detail(WIRE_VERSION.0, raw, "", None)),
             Err(ConsumerError::InvalidPayload(WireError::UnknownEnum)),
@@ -424,7 +428,7 @@ fn proto_failure_precedence() {
     );
     // code > plan
     assert_eq!(
-        consume_proto_failure(&detail(WIRE_VERSION.0, 40, "bad", Some(&mixed_plan()))),
+        consume_proto_failure(&detail(WIRE_VERSION.0, 41, "bad", Some(&mixed_plan()))),
         Err(ConsumerError::InvalidPayload(WireError::UnknownEnum))
     );
     // plan > message, for both the conversion and the plan check

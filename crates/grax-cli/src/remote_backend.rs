@@ -4081,6 +4081,13 @@ mod tests {
                 .to_string(),
             partial_plan: None,
         };
+        let previous = WireVersion::CURRENT.0 - 1;
+        let previous_version_response_json =
+            format!(r#"{{"format_version":{previous},"body":null}}"#);
+        let previous_version_failure = WireErrorResponse {
+            format_version: WireVersion(previous),
+            ..future_version_failure.clone()
+        };
         // A declared row count that disagrees with the delivered rows -- `ConsumerError::
         // RowCountMismatch`: structurally decodable as a `WireResponse`, but consumer-invalid.
         let consumer_shape_failure_body = WireResponse {
@@ -4236,6 +4243,18 @@ mod tests {
                 "unsupported version, failure shape",
                 500,
                 serde_json::to_vec(&future_version_failure).unwrap(),
+                |c| matches!(c, ResponseClassification::Malformed(_)),
+            ),
+            (
+                "previous version, success shape",
+                200,
+                previous_version_response_json.into_bytes(),
+                |c| matches!(c, ResponseClassification::Malformed(_)),
+            ),
+            (
+                "previous version, failure shape",
+                500,
+                serde_json::to_vec(&previous_version_failure).unwrap(),
                 |c| matches!(c, ResponseClassification::Malformed(_)),
             ),
             (

@@ -174,10 +174,10 @@ describe('the outcome of a run, from the bytes of its answer', () => {
     vi.unstubAllGlobals();
   });
 
-  const header = '{"kind":"header","format_version":2,"columns":["n"]}\n';
+  const header = '{"kind":"header","format_version":3,"columns":["n"]}\n';
   const row = '{"kind":"row","values":[1]}\n';
   const terminal = (handle: string, body: string) =>
-    `{"kind":"terminal","format_version":2,"handle":"${handle}","body":${body}}\n`;
+    `{"kind":"terminal","format_version":3,"handle":"${handle}","body":${body}}\n`;
   const error = (code: string, message: string) =>
     `{"kind":"error","code":"${code}","message":"${message}"}`;
   const argument = error('INVALID_ARGUMENT', 'The operation received an invalid argument.');
@@ -203,7 +203,7 @@ describe('the outcome of a run, from the bytes of its answer', () => {
     [
       'an error document of a refused argument',
       () =>
-        '{"format_version":2,"code":"INVALID_ARGUMENT","message":"The operation received an invalid argument."}',
+        '{"format_version":3,"code":"INVALID_ARGUMENT","message":"The operation received an invalid argument."}',
       { kind: 'refused', state: 'failed' },
       { kind: 'refused', state: 'unknown', text: TEXT },
     ],
@@ -239,7 +239,7 @@ describe('the outcome of a run, from the bytes of its answer', () => {
     ],
     [
       'a committed answer',
-      (h) => `{"format_version":2,"handle":"${h}","body":{"kind":"committed"}}\n`,
+      (h) => `{"format_version":3,"handle":"${h}","body":{"kind":"committed"}}\n`,
       { kind: 'response', state: 'committed' },
       { kind: 'response', state: 'committed' },
     ],

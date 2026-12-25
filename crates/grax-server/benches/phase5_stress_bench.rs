@@ -41,6 +41,8 @@
 //! `read_executor_throughput_by_concurrency` DOES exercise real parallel driving (each read holds
 //! its own execution permit and runs on its own blocking-pool thread), so throughput is expected
 //! to scale with concurrency up to the host's own hardware/backend limits.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use grax::Database;

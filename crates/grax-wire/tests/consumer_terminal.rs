@@ -3,6 +3,7 @@
 
 use grax_core::ErrorCode;
 use grax_wire::proto::{self, terminal_envelope};
+use grax_wire::WIRE_VERSION;
 use grax_wire::{
     consume_proto_terminal, decode_terminal_envelope, fold_terminal_envelope, to_json,
     ConsumerError, ConsumerFailure, ConsumerTerminal, TerminalFoldOutcome, WireEffectiveDeadline,
@@ -110,14 +111,14 @@ fn proto_envelope(version: u32, body: Option<terminal_envelope::Body>) -> proto:
 fn clean_and_reason_terminals_fold_with_their_row_counts() {
     for rows in [0, 1, u64::MAX] {
         assert_eq!(
-            fold_terminal_envelope(envelope(2, clean(rows))),
+            fold_terminal_envelope(envelope(WIRE_VERSION.0, clean(rows))),
             Ok(TerminalFoldOutcome::Terminal(ConsumerTerminal::Clean {
                 rows_returned: rows
             }))
         );
         for r in REASONS {
             assert_eq!(
-                fold_terminal_envelope(envelope(2, reason(r, rows))),
+                fold_terminal_envelope(envelope(WIRE_VERSION.0, reason(r, rows))),
                 Ok(TerminalFoldOutcome::Terminal(ConsumerTerminal::Reason {
                     reason: r,
                     rows_returned: rows,
@@ -130,7 +131,7 @@ fn clean_and_reason_terminals_fold_with_their_row_counts() {
 #[test]
 fn canonical_error_terminals_fold_to_failures() {
     for code in CODES {
-        let mut with_metadata = envelope(2, error(code, &public(code)));
+        let mut with_metadata = envelope(WIRE_VERSION.0, error(code, &public(code)));
         with_metadata.handle = Some(WireQueryHandle::from_bytes([1; 16]));
         with_metadata.effective_deadline = Some(WireEffectiveDeadline {
             timeout_ms: 5,
@@ -144,7 +145,7 @@ fn canonical_error_terminals_fold_to_failures() {
 fn non_canonical_error_terminal_is_rejected() {
     // remote_backend.rs:4109-4117.
     let malformed = envelope(
-        2,
+        WIRE_VERSION.0,
         error(
             WireErrorCode::DeadlineExceeded,
             "not the canonical public message",
@@ -161,7 +162,7 @@ fn non_canonical_error_terminal_is_rejected() {
     // Another code's message is not this code's message.
     assert_eq!(
         fold_terminal_envelope(envelope(
-            2,
+            WIRE_VERSION.0,
             error(WireErrorCode::Busy, &public(WireErrorCode::InternalError))
         )),
         Err(ConsumerError::NonCanonicalFailureMessage {
@@ -172,7 +173,7 @@ fn non_canonical_error_terminal_is_rejected() {
 
 #[test]
 fn terminal_version_is_checked_first() {
-    for version in [0, 1, 3, u32::MAX] {
+    for version in [0, 1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         for body in bodies()
             .into_iter()
             .chain([error(WireErrorCode::Busy, "bad")])
@@ -190,7 +191,7 @@ fn terminal_version_is_checked_first() {
 fn decoded_terminals_fold_from_json_bytes() {
     // remote_backend.rs:1817-1823: decode_terminal_envelope, then the fold.
     for body in bodies() {
-        let held = envelope(2, body);
+        let held = envelope(WIRE_VERSION.0, body);
         let text = to_json(&held).unwrap();
         let decoded = decode_terminal_envelope(text.as_bytes()).unwrap();
         assert_eq!(
@@ -198,7 +199,7 @@ fn decoded_terminals_fold_from_json_bytes() {
             fold_terminal_envelope(held)
         );
     }
-    let text = r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"error","code":"DEADLINE_EXCEEDED","message":"not the canonical public message"}}"#;
+    let text = r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"error","code":"DEADLINE_EXCEEDED","message":"not the canonical public message"}}"#;
     let decoded = decode_terminal_envelope(text.as_bytes()).unwrap();
     assert_eq!(
         fold_terminal_envelope(decoded).map_err(|e| e.to_string()),
@@ -222,7 +223,7 @@ fn proto_terminal_equals_conversion_then_fold() {
                 let wire = WireTerminalEnvelope {
                     handle: handle.clone(),
                     effective_deadline: deadline,
-                    ..envelope(2, body.clone())
+                    ..envelope(WIRE_VERSION.0, body.clone())
                 };
                 let t = proto::wire_terminal_envelope_to_proto(&wire);
                 let folded = consume_proto_terminal(&t);
@@ -242,7 +243,7 @@ fn proto_terminal_conversion_failures_route_through_the_mapping() {
         }))
     };
     // N9: the version fault is ConsumerError::UnsupportedVersion, not InvalidPayload.
-    for version in [0, 1, 3, u32::MAX] {
+    for version in [0, 1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         let t = proto_envelope(version, clean_body());
         assert_eq!(
             consume_proto_terminal(&t),
@@ -251,15 +252,18 @@ fn proto_terminal_conversion_failures_route_through_the_mapping() {
         assert_eq!(composed(&t), Err(ConsumerError::UnsupportedVersion));
     }
     let invalid = |e| Err(ConsumerError::InvalidPayload(e));
-    let mut bad_handle = proto_envelope(2, clean_body());
+    let mut bad_handle = proto_envelope(WIRE_VERSION.0, clean_body());
     bad_handle.handle = Some(proto::QueryHandle {
         value: "not-a-handle".to_owned(),
     });
     let faults = [
-        (proto_envelope(2, None), invalid(WireError::InvalidEnvelope)),
+        (
+            proto_envelope(WIRE_VERSION.0, None),
+            invalid(WireError::InvalidEnvelope),
+        ),
         (
             proto_envelope(
-                2,
+                WIRE_VERSION.0,
                 Some(terminal_envelope::Body::Reason(proto::TerminalReasonBody {
                     reason: proto::TerminalReason::Deadline as i32,
                     stats: None,
@@ -269,7 +273,7 @@ fn proto_terminal_conversion_failures_route_through_the_mapping() {
         ),
         (
             proto_envelope(
-                2,
+                WIRE_VERSION.0,
                 Some(terminal_envelope::Body::Reason(proto::TerminalReasonBody {
                     reason: 0,
                     stats: Some(proto::TerminalStats { rows_returned: 0 }),
@@ -279,7 +283,7 @@ fn proto_terminal_conversion_failures_route_through_the_mapping() {
         ),
         (
             proto_envelope(
-                2,
+                WIRE_VERSION.0,
                 Some(terminal_envelope::Body::Reason(proto::TerminalReasonBody {
                     reason: 6,
                     stats: Some(proto::TerminalStats { rows_returned: 0 }),
@@ -289,7 +293,7 @@ fn proto_terminal_conversion_failures_route_through_the_mapping() {
         ),
         (
             proto_envelope(
-                2,
+                WIRE_VERSION.0,
                 Some(terminal_envelope::Body::Error(proto::TerminalError {
                     code: 0,
                     message: String::new(),
@@ -299,7 +303,7 @@ fn proto_terminal_conversion_failures_route_through_the_mapping() {
         ),
         (
             proto_envelope(
-                2,
+                WIRE_VERSION.0,
                 Some(terminal_envelope::Body::Error(proto::TerminalError {
                     code: 40,
                     message: String::new(),
@@ -310,7 +314,7 @@ fn proto_terminal_conversion_failures_route_through_the_mapping() {
         (bad_handle, invalid(WireError::InvalidQueryHandle)),
         (
             proto_envelope(
-                2,
+                WIRE_VERSION.0,
                 Some(terminal_envelope::Body::Error(proto::TerminalError {
                     code: i32::from(proto::wire_error_code_to_proto(
                         WireErrorCode::DeadlineExceeded,
@@ -329,7 +333,7 @@ fn proto_terminal_conversion_failures_route_through_the_mapping() {
     }
     // The version is converted first, so it outranks every other fault.
     assert_eq!(
-        consume_proto_terminal(&proto_envelope(3, None)),
+        consume_proto_terminal(&proto_envelope(WIRE_VERSION.0 + 1, None)),
         Err(ConsumerError::UnsupportedVersion)
     );
 }

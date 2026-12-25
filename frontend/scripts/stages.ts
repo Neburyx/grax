@@ -199,7 +199,7 @@ async function testProject(project: (typeof TEST_PROJECTS)[number]): Promise<num
   const files = listed.map(({ file }) => relative(WORKSPACE, file));
   refuse(caseProblems(project, files, passed));
   if (project === 'fixtures') {
-    const manifest = join(REPOSITORY, 'crates/grax-wire/fixtures/v2/manifest.json');
+    const manifest = join(REPOSITORY, 'crates/grax-wire/fixtures/v3/manifest.json');
     const entries = JSON.parse(readFileSync(manifest, 'utf8')) as {
       id: string;
       encoding: string;

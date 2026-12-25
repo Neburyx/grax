@@ -709,6 +709,12 @@ pub(crate) fn router_with_request_limit(
 /// state addition, rather than a second independent match here. The service-owned capability state
 /// is validated once and the complete body is encoded beneath its dedicated health ceiling.
 async fn handle_health(State(state): State<AppState>) -> Response {
+    #[cfg(test)]
+    assert!(
+        !crate::listener::PANIC_IN_CONNECTION.load(std::sync::atomic::Ordering::SeqCst),
+        "{}",
+        crate::listener::MARKER
+    );
     // Correlation retrofit (Phase 5 Slice 18.1, decision D7): one `request_id`, an `x-request-id`
     // response header, and exactly one `grax_server::access` event — `/health`'s ENCODING is
     // otherwise unchanged. Snapshot validation or bounded encoding can now fail through the same
@@ -2601,7 +2607,7 @@ mod phase5_tests {
             assert!(response.headers().contains_key("x-request-id"));
             assert_eq!(
                 response_bytes(response).await,
-                Bytes::from_static(br#"{"format_version":2}"#)
+                Bytes::from_static(br#"{"format_version":3}"#)
             );
         }
 
@@ -3030,7 +3036,7 @@ mod phase5_tests {
             "params": {},
             "mode": "read",
             "framing": "json",
-            "format_version": 2
+            "format_version": 3
         })
         .to_string();
         let malformed_http = app
@@ -3071,7 +3077,7 @@ mod phase5_tests {
             "params": {},
             "mode": "read",
             "framing": "json",
-            "format_version": 2
+            "format_version": 3
         })
         .to_string();
         let noncanonical_http = app
@@ -3745,7 +3751,7 @@ mod phase5_tests {
             let handle = WireQueryHandle::from_bytes([index as u8 + 20; 16]);
             let before = service.query_registry_counts_for_test();
             let raw = format!(
-                r#"{{"query_handle":"{}","requested_deadline":{payload},"statement":"RETURN 1 AS n","params":{{}},"mode":"read","framing":"json","format_version":2}}"#,
+                r#"{{"query_handle":"{}","requested_deadline":{payload},"statement":"RETURN 1 AS n","params":{{}},"mode":"read","framing":"json","format_version":3}}"#,
                 handle.as_str()
             );
             let response = app

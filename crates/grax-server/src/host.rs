@@ -2,11 +2,42 @@
 //! diagnostic lines and an exit class out.
 
 mod args;
+mod logging;
 mod open;
 #[cfg(test)]
 mod open_tests;
 #[cfg(test)]
+mod panic_tests;
+#[cfg(test)]
+mod readiness_panic_tests;
+mod report;
+#[cfg(test)]
+mod report_tests;
+mod running;
+#[cfg(test)]
+mod selector_tests;
+#[cfg(feature = "host-selectors")]
+mod selectors;
+mod serve;
+#[cfg(test)]
+mod serve_tests;
+#[cfg(test)]
+mod service_tests;
+#[cfg(test)]
+mod serving_tests;
+#[cfg(unix)]
+mod signals;
+#[cfg(test)]
+mod start_tests;
+mod startup_readiness;
+#[cfg(test)]
+mod startup_readiness_tests;
+mod startup_report;
+mod stop;
+#[cfg(test)]
 mod tests;
+
+pub use stop::HostStop;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -14,6 +45,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use grax_storage::{DatabaseTargetKind, EngineIdentity, RecordedEngine};
 
@@ -21,10 +53,12 @@ use crate::bootstrap::{
     classify_bootstrap, BootstrapOverride, BootstrapRefusal, BootstrapResolutionContext,
     BootstrapValidationError, BootstrapValueSource, ValidatedBootstrapPlan,
 };
-use crate::hosted::{CloseDetail, ReleaseStatus, RetainedDatabase};
+use crate::host_log::LogOutcome;
+use crate::hosted::{CloseDetail, LateClose, ReleaseStatus, RetainedDatabase};
 use crate::panic_hook::{
-    install_sanitizing_panic_hook, take_stashed_location, ExecutionUnitPanicGuard,
+    install_sanitizing_panic_hook, take_stashed_location, ExecutionUnitPanicGuard, GraxThreadScope,
 };
+use crate::{ExecutionService, ListenerOutcome, ShutdownReport};
 
 /// Everything the host takes from its process, captured by the caller.
 pub struct HostInput {
@@ -33,38 +67,70 @@ pub struct HostInput {
     invocation_directory: Option<PathBuf>,
     output: Box<dyn Write + Send>,
     error: Box<dyn Write + Send>,
+    stop: HostStop,
+    /// Whether the run takes SIGINT and SIGTERM.
+    #[cfg(unix)]
+    signals: bool,
     /// Runs inside the startup path, so a test can make it fail there.
     #[cfg(test)]
     startup_probe: Option<fn()>,
+    /// Runs outside every guard, just before the run returns.
+    #[cfg(test)]
+    unguarded_probe: Option<fn()>,
     probes: Probes,
 }
 
 /// A test's one-time look at what the host holds.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 type Probe<T> = Box<dyn FnOnce(&T) + Send>;
 
 /// A test's one-time hand on the limits of the close.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 type CloseProbe = Box<dyn FnOnce(&mut grax_storage::CloseLimits) + Send>;
 
-/// Where a test can act on the database's acquisition and release. Empty outside tests.
+/// A test's part of the host's future, made once there is a service.
+#[cfg(any(test, feature = "host-selectors"))]
+type Serving = Box<
+    dyn FnOnce(Arc<ExecutionService>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
+        + Send,
+>;
+
+/// Where a test can act on the database's acquisition and release. Empty in a normal build.
 #[derive(Default)]
 struct Probes {
     /// Is attached to the store by the create or the open.
     #[cfg(test)]
     fault_plan: Option<grax_storage::FaultPlan>,
     /// Runs with the storage handle held, before the facade is built over it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     before_construction: Option<Probe<grax_storage::Database>>,
     /// Runs with the facade built and held.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     after_construction: Option<Probe<grax::Database>>,
     /// Runs inside each attempt to settle the scheduler.
     #[cfg(test)]
     settlement: Option<Box<dyn FnMut() + Send>>,
     /// Runs inside the boundary around the close, on the limits the close is then given.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     close: Option<CloseProbe>,
+    /// Runs in the host's own future, on its runtime, with the service before it is shut down.
+    #[cfg(any(test, feature = "host-selectors"))]
+    serving: Option<Serving>,
+    /// Runs with the service started and the log still in the host's hands.
+    #[cfg(any(test, feature = "host-selectors"))]
+    before_handover: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs in the host's own future once a failed start of the listeners is said.
+    #[cfg(test)]
+    stopping: Option<Box<dyn FnOnce() + Send>>,
+    /// Asks the run to stop once both listeners are bound.
+    #[cfg(test)]
+    stop_when_served: bool,
+    /// Starts no service, which leaves the run on the route of a start that fails before one.
+    #[cfg(test)]
+    no_service: bool,
+    /// Stands in for the registration of the signals, which then fails with this.
+    #[cfg(all(test, unix))]
+    refused_signals: Option<ErrorKind>,
 }
 
 impl HostInput {
@@ -83,10 +149,30 @@ impl HostInput {
             invocation_directory,
             output,
             error,
+            stop: HostStop::new(),
+            #[cfg(unix)]
+            signals: false,
             #[cfg(test)]
             startup_probe: None,
+            #[cfg(test)]
+            unguarded_probe: None,
             probes: Probes::default(),
         }
+    }
+
+    /// Let `stop` ask this run to stop.
+    pub fn with_stop(mut self, stop: HostStop) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    /// Make the run take SIGINT and SIGTERM as requests to stop. A run registers no signal
+    /// otherwise. Once it has returned a signal no longer ends the process, though a handler
+    /// installed earlier still runs: the handlers cannot be restored.
+    #[cfg(unix)]
+    pub fn with_signals(mut self) -> Self {
+        self.signals = true;
+        self
     }
 }
 
@@ -104,7 +190,8 @@ pub enum ExitClass {
     Clean,
     /// The arguments, environment, file or resolved configuration were refused.
     ConfigurationInvalid,
-    /// The database could not be opened or created.
+    /// The database could not be opened or created, or its store was found failed before anything
+    /// was bound.
     StorageRefused,
     /// The service could not be started.
     ServiceRefused,
@@ -152,10 +239,54 @@ pub struct HostRun {
     retained: Option<RetainedDatabase>,
     /// A refusal of the close of a kind not known here. It owns whatever was not given up.
     #[allow(dead_code)] // never read: kept for the ownership it holds
-    unrecognised: Option<grax::DatabaseCloseError>,
+    unrecognised: Option<Box<grax::DatabaseCloseError>>,
+    /// Set for a run that stopped a service. Boxed, so that a run stays small to move.
+    stopped: Option<Box<StoppedService>>,
+}
+
+/// What a run keeps of its service.
+#[derive(Debug)]
+struct StoppedService {
+    report: ShutdownReport,
+    late: Option<LateClose>,
+    http: Option<ListenerOutcome>,
+    grpc: Option<ListenerOutcome>,
+    /// The service of a run whose database was not released and gave back no handle: whatever it
+    /// still holds stays held for as long as this run does.
+    #[allow(dead_code)] // never read: kept for the ownership it holds
+    kept: Option<KeptService>,
+}
+
+/// A service that is only held.
+struct KeptService(#[allow(dead_code)] Arc<ExecutionService>);
+
+impl fmt::Debug for KeptService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExecutionService")
+    }
 }
 
 impl HostRun {
+    /// The report of the service's shutdown, or `None` if the run started no service.
+    pub fn shutdown_report(&self) -> Option<&ShutdownReport> {
+        self.stopped.as_ref().map(|stopped| &stopped.report)
+    }
+
+    /// How the HTTP listener ended, or `None` if none was served or the run lost track of it.
+    pub fn http_outcome(&self) -> Option<ListenerOutcome> {
+        self.stopped.as_ref()?.http
+    }
+
+    /// How the gRPC listener ended, or `None` if none was served or the run lost track of it.
+    pub fn grpc_outcome(&self) -> Option<ListenerOutcome> {
+        self.stopped.as_ref()?.grpc
+    }
+
+    /// What closing the database after unfinished work came to, or `None` if there was none left.
+    pub fn late_close(&self) -> Option<&LateClose> {
+        self.stopped.as_ref()?.late.as_ref()
+    }
+
     /// Why the run ended.
     pub fn exit_class(&self) -> ExitClass {
         self.exit_class
@@ -172,20 +303,62 @@ impl HostRun {
     }
 
     /// The handle a close that did not release the database gave back, once. Dropping this value or
-    /// the run that holds it releases that handle's share.
+    /// the run that holds it releases that handle's share. Releasing the last one waits, without
+    /// limit, for a disk operation of the database that is stuck.
     pub fn take_retained_database(&mut self) -> Option<RetainedDatabase> {
         self.retained.take()
     }
 }
 
 /// Read and validate the configuration, open the database or create it where there is none, report
-/// that on the error stream, and release it. No listener is bound.
+/// that on the error stream, start the service over it, serve it over HTTP on `server.listen` and
+/// over gRPC on `server.grpc_listen` until a stop is asked for, and shut it down.
 ///
-/// Once the database is acquired it is released whatever fails or panics afterwards. The scheduler
-/// is settled before the close; an attempt to settle it that panics is repeated every second, and
-/// until one returns nothing is closed and this function does not return. A run that failed keeps
-/// its class; a successful one whose database was not released, or whose scheduler panicked, ends
-/// as a failed shutdown step.
+/// A stop is asked for through [`HostInput::with_stop`] or by a signal; with neither, the run does
+/// not end. A stop is not a failure when it comes while the run is still starting: the start goes
+/// no further and what was acquired is released. It is looked for before the database is opened,
+/// after it is, after the log is installed, after the service has started and after each address is
+/// bound; a call under way is not interrupted. Where it is seen before both addresses are bound,
+/// `event=stopping phase=startup` says so. Where the service listens is said in a required line for
+/// each, `event=listening`, with the real port. Once both are bound, one more required line,
+/// `event=startup_report`, says whether the database was created or opened, the configuration's
+/// digest, both addresses, the store's health at its first check and, for a database that was
+/// opened, what the open measured. A second request changes nothing, and the shutdown of a service
+/// says so once. For a run that started a service, after the shutdown and the late close where one
+/// ran, the error stream gets each step, each listener's and each log's end, each write the
+/// shutdown waited for with the id of its request, what became of the database, `event=failed`
+/// where the shutdown is what failed the run (a failure of the start is said before the shutdown;
+/// every such line ends with the store's health as last observed, `unknown` before the first check)
+/// and, last, `event=exit` with the class, the shutdown's result and the release. A run that
+/// started no service gets no `event=exit`. An address that cannot be bound ends the run as a
+/// listener bind failure, and nothing stays bound. The shutdown waits for the requests of the
+/// listeners at most `shutdown.transport_join_ms`, and one still being served then ends the run as
+/// a failed shutdown step.
+///
+/// Once the database is open the process log is installed over the configured stream. The host then
+/// writes a line with the engine's identity and an id of the run, `event=identity`, to that stream
+/// and, when it is standard output, to the error stream too, in the configured format and whatever
+/// the filter; a failure of the start after it is written the same way. A process takes one log, so
+/// a later run that gets this far is refused as service refused, as is one whose log cannot be
+/// installed or whose service cannot be started. The service closes the log, within
+/// `shutdown.log_join_ms`, once its work is finished and before it closes the database. After a
+/// close that timed out, or one whose outcome is not known, a line that would wait for the stream the
+/// log may still be inside is dropped,
+/// and that stream is not released when this returns.
+///
+/// A service that was started is always shut down, whatever fails or panics afterwards, and this
+/// does not return before it holds the report: an attempt that unwinds is repeated every second.
+/// While accepted writes, the scheduler or the writer are unfinished it waits for them without
+/// limit, saying so, and closes nothing until they are done. A run that failed keeps its class; any
+/// other is clean only if the shutdown stopped with no failed step, released the database and left
+/// nothing to close afterwards, and ends as a failed shutdown step if not.
+///
+/// If the shutdown coordinator panics twice, the logs and the database can be left unclosed though
+/// the work is finished: the run then ends as a failed shutdown step and keeps the service, and
+/// log lines still queued can be lost.
+///
+/// Without a service the database is released the same way: the scheduler is settled, an attempt
+/// that panics repeated every second, then the log is closed and then the database.
 ///
 /// A line of the start that cannot be written ends the run as service refused, and a panic during
 /// the start, the writing of those lines included, ends it as task panicked. Once a failure has
@@ -193,95 +366,255 @@ impl HostRun {
 /// released, changes nothing. An interrupted write or flush is tried again, at most 16 times in a row
 /// without a byte written; no other returned error is retried.
 ///
-/// The first call installs the process panic hook that keeps a contained panic's payload off
-/// standard error. A hook installed later replaces it, and later runs then lose that protection and
-/// report the panic's location as unknown.
+/// The first call installs the process panic hook the server uses. A hook installed later replaces
+/// it: later runs then lose its protection and report a contained panic's location as unknown.
 ///
-/// Once installed, a panic on an index scheduler's thread, of any database in the process, does not
-/// reach a hook the embedding program installed earlier: only its thread and source location are
-/// written to standard error. Such a panic before the installation still reaches that hook.
+/// The run builds a runtime of its own, so it is not to be called from inside one. It ends that
+/// runtime once the service is shut down, waiting at most `shutdown.runtime_teardown_ms` for work
+/// still running on its threads.
+/// While a call into the storage engine is stuck, neither the run's class nor a limit on how long
+/// it or the process's exit takes is guaranteed yet.
+///
+/// Once installed, a panic on a thread whose name starts with `grax-` (a reserved prefix), or on
+/// the calling thread during this call, writes only the thread and the source location to standard
+/// error and does not reach a hook installed earlier; a panic the server contains writes nothing
+/// there. Other threads are unaffected, and a runtime the caller builds is the caller's. A panic
+/// that does unwind out of this function still carries its payload.
+///
+/// With [`HostInput::with_signals`], SIGINT and SIGTERM are registered right after the first line,
+/// and the thread that reads them is joined before this returns. A registration that fails ends the
+/// run as service refused. If the thread that reads the signals panics, later signals are swallowed
+/// without a word, and the process must then be killed.
+///
+/// Before it binds, the run waits at most 5 s for the service's first check of the store and writes
+/// one `event=readiness` line. A store found failed is refused, with nothing bound. A stop asked for
+/// by then ends the wait, and nothing is bound.
 pub fn run_host(input: HostInput) -> HostRun {
     install_sanitizing_panic_hook();
+    // Declared first, so that it covers the drop of everything declared after it.
+    let _grax_thread = GraxThreadScope::new();
     let HostInput {
         arguments,
         environment,
         invocation_directory,
         output,
         error,
+        stop,
+        #[cfg(unix)]
+        signals,
         #[cfg(test)]
         startup_probe,
+        #[cfg(test)]
+        unguarded_probe,
         mut probes,
     } = input;
+    let output = logging::SharedStream::new(output);
     let mut diagnostics = Diagnostics {
-        stream: error,
+        stream: logging::SharedStream::new(error),
+        abandoned: false,
+        required: None,
         engine: EngineIdentity::of_this_build().persisted_name(),
+        health: None,
     };
+    // Its own failure is said once the run has begun.
+    #[cfg(feature = "host-selectors")]
+    let selected = selectors::arm(&environment, &output, &diagnostics, &mut probes);
 
     // Outside every unwind boundary, so whatever the start acquired is still here afterwards.
     let mut holder = open::Holder::default();
+    let mut log = None;
+    #[cfg(unix)]
+    let mut signal_thread = None;
     let started = contained(|| {
         diagnostics.startup_line(format_args!("event=starting"))?;
+        #[cfg(unix)]
+        if signals {
+            signal_thread = Some(listen_for_signals(stop.clone(), &probes)?);
+        }
         #[cfg(test)]
         if let Some(probe) = startup_probe {
             probe();
         }
+        #[cfg(feature = "host-selectors")]
+        selected?;
         let plan = configure(arguments, environment, invocation_directory.as_deref())?;
+        if stopped_in_start(&stop, &mut diagnostics) {
+            return Ok(None);
+        }
         let state = open::acquire(&plan, &mut holder, &mut probes)?;
+        if stopped_in_start(&stop, &mut diagnostics) {
+            return Ok(None);
+        }
+        let governor = holder
+            .governor()
+            .expect("an acquired database has its facade");
+        let stream = &diagnostics.stream;
+        log = Some(logging::install(&plan, &governor, &output, stream)?);
+        diagnostics.required = Some(logging::RequiredLines::new(&plan, &output)?);
+        diagnostics.startup_required_line("event=identity")?;
         diagnostics.startup_line(format_args!("database={state}"))?;
-        report(&mut diagnostics, &plan)
+        report(&mut diagnostics, &plan)?;
+        let started = (!stopped_in_start(&stop, &mut diagnostics)).then_some((plan, state));
+        Ok(started)
     })
     .unwrap_or_else(|location| Err(Failure::panicked(location)));
 
-    let (exit_class, release) = match started {
-        Ok(()) => {
-            let release = open::release(&mut holder, &mut diagnostics, &mut probes);
-            match release.as_ref().and_then(open::Release::failure) {
-                Some(failure) => (report_failure(&mut diagnostics, failure), release),
-                None => (ExitClass::Clean, release),
-            }
-        }
-        Err(failure) => {
-            // The cause is said first: the release may have to wait.
-            let class = report_failure(&mut diagnostics, failure);
-            let release = open::release(&mut holder, &mut diagnostics, &mut probes);
-            (class, release)
-        }
+    // Outside the guard above, under which a panic in a task of the runtime would not be reported.
+    let served = match started {
+        Ok(Some((plan, state))) => running::serve(
+            &plan,
+            state,
+            &stop,
+            &mut holder,
+            &mut log,
+            &mut diagnostics,
+            &mut probes,
+        ),
+        // Stopped during the start: what was acquired is released, as after any run.
+        Ok(None) => running::Served::NoService(Ok(())),
+        Err(failure) => running::Served::NoService(Err(failure)),
     };
-    // Each stream is the caller's code, released on its own so that neither can unwind past the
-    // other. The result of the run is already decided.
-    let _ = contained(move || drop(diagnostics));
-    let _ = contained(move || drop(output));
+
     let mut run = HostRun {
-        exit_class,
+        exit_class: ExitClass::Clean,
         close_status: None,
         close_detail: None,
         retained: None,
         unrecognised: None,
+        stopped: None,
     };
-    if let Some(release) = release {
-        run.close_status = Some(release.closed.status);
-        run.close_detail = release.closed.detail;
-        run.retained = release.closed.retained;
-        run.unrecognised = release.closed.unrecognised;
+    match served {
+        running::Served::NoService(result) => {
+            let (exit_class, release) = match result {
+                Ok(()) => {
+                    let (closed, release) =
+                        wind_down(&mut holder, log, &mut diagnostics, &mut probes);
+                    let failure = release
+                        .as_ref()
+                        .and_then(open::Release::failure)
+                        .or_else(|| closed.and_then(log_failure));
+                    match failure {
+                        Some(failure) => (report_failure(&mut diagnostics, failure), release),
+                        None => (ExitClass::Clean, release),
+                    }
+                }
+                Err(failure) => {
+                    // The cause is said first: the release may have to wait.
+                    let class = report_failure(&mut diagnostics, failure);
+                    let (_, release) = wind_down(&mut holder, log, &mut diagnostics, &mut probes);
+                    (class, release)
+                }
+            };
+            run.exit_class = exit_class;
+            if let Some(release) = release {
+                run.close_status = Some(release.closed.status);
+                run.close_detail = release.closed.detail;
+                run.retained = release.closed.retained;
+                run.unrecognised = release.closed.unrecognised.map(Box::new);
+            }
+        }
+        running::Served::Stopped(stopped) => (*stopped).conclude(&mut diagnostics, &mut run),
+    }
+    #[cfg(unix)]
+    let _ = contained(move || drop(signal_thread));
+    // Each stream is the caller's code, released on its own so that neither can unwind past the
+    // other. The result of the run is already decided.
+    let _ = contained(move || drop(diagnostics));
+    let _ = contained(move || drop(output));
+    #[cfg(test)]
+    if let Some(probe) = unguarded_probe {
+        probe();
     }
     run
+}
+
+/// Whether a stop was asked for while the run is still starting, saying so where it was. The
+/// caller then goes no further with the start.
+fn stopped_in_start(stop: &HostStop, diagnostics: &mut Diagnostics) -> bool {
+    let requested = stop.is_requested();
+    if requested {
+        // A notice: the run ends the same way whether it can be said.
+        let _ = diagnostics.write(format_args!("event=stopping phase=startup"));
+    }
+    requested
+}
+
+/// Let go of what the run holds, in order: the scheduler is settled, then the log is closed, then
+/// the database. A log that did not close in time may still be inside its stream, so a line after
+/// it is dropped where it would have to wait for that stream.
+fn wind_down(
+    holder: &mut open::Holder,
+    log: Option<logging::Logging>,
+    diagnostics: &mut Diagnostics,
+    probes: &mut Probes,
+) -> (Option<LogOutcome>, Option<open::Release>) {
+    let settlement = open::settle_held(holder, diagnostics, probes);
+    // What is said from here on goes to the error stream alone.
+    diagnostics.required = None;
+    let closed = log.map(|log| contained(move || log.close()).unwrap_or(LogOutcome::Panicked));
+    diagnostics.abandoned = closed == Some(LogOutcome::TimedOut);
+    let release = open::close_held(holder, settlement, diagnostics, probes);
+    (closed, release)
+}
+
+/// What makes an otherwise successful run a failed one, if its log did not close cleanly.
+fn log_failure(closed: LogOutcome) -> Option<Failure> {
+    let outcome = match closed {
+        LogOutcome::Completed => return None,
+        LogOutcome::Failed => "failed",
+        LogOutcome::TimedOut => "timed_out",
+        LogOutcome::Panicked => "panicked",
+        LogOutcome::Absent => "absent",
+    };
+    Some(Failure {
+        class: ExitClass::ShutdownStepFailed,
+        detail: "log_close",
+        fields: format!("log={outcome}"),
+    })
+}
+
+/// Register the signals. Nothing has been acquired when this fails.
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(unused_variables))] // the probes are a test's
+fn listen_for_signals(stop: HostStop, probes: &Probes) -> Result<signals::SignalThread, Failure> {
+    #[cfg(test)]
+    if let Some(kind) = probes.refused_signals {
+        return Err(refused_signals(kind.into()));
+    }
+    signals::start(stop).map_err(refused_signals)
+}
+
+#[cfg(unix)]
+fn refused_signals(error: std::io::Error) -> Failure {
+    Failure::new("signals", error.kind()).with_class(ExitClass::ServiceRefused)
 }
 
 /// Say why the run failed, and return its class. The class is decided already, so a report that
 /// cannot be written changes nothing.
 fn report_failure(diagnostics: &mut Diagnostics, failure: Failure) -> ExitClass {
-    let _ = diagnostics.write(format_args!(
-        "event=failed exit={} detail={} {}",
+    let fields = format!(
+        "event=failed exit={} detail={} {} health={}",
         failure.class.label(),
         failure.detail,
-        failure.fields
-    ));
+        failure.fields,
+        diagnostics.health.unwrap_or("unknown"),
+    );
+    let _ = if diagnostics.required.is_some() {
+        diagnostics.required_line(&fields)
+    } else {
+        diagnostics.write(format_args!("{fields}"))
+    };
     failure.class
 }
 
 /// Run `work` and contain a panic in it, returning where it happened and nothing else of it.
 fn contained<T>(work: impl FnOnce() -> T) -> Result<T, Option<String>> {
     let _guard = ExecutionUnitPanicGuard::new();
+    caught(work)
+}
+
+/// As [`contained`], but the panic hook reports the panic unless something inside `work` guards it.
+fn caught<T>(work: impl FnOnce() -> T) -> Result<T, Option<String>> {
     // The hook leaves the location in a per-thread place. It is emptied on the way in and on the way
     // out, so that a panic that bypasses the hook is never given an earlier one's location.
     let _ = take_stashed_location();
@@ -360,31 +693,105 @@ fn ride_out(kind: ErrorKind, interruptions: &mut u32) -> Result<(), ErrorKind> {
     Ok(())
 }
 
-/// The diagnostic writer used before logging exists.
+/// The writer of the host's own lines, which go to the error stream whether or not there is a log.
 struct Diagnostics {
-    stream: Box<dyn Write + Send>,
+    stream: logging::SharedStream,
+    /// The log was given up inside a stream, which may be this one.
+    abandoned: bool,
+    /// While the log is open.
+    required: Option<logging::RequiredLines>,
     engine: &'static str,
+    /// The store's health as last observed, once the start has made its first check.
+    health: Option<&'static str>,
 }
 
 impl Diagnostics {
-    /// Write and flush one line. Every line of the host goes through here.
+    /// Write and flush one line to the error stream.
     fn write(&mut self, fields: fmt::Arguments<'_>) -> Result<(), WriteFault> {
         let text = format!("engine_identity={} {fields}\n", self.engine);
-        let stream = &mut self.stream;
-        // The errors are the caller's values too, so they are dropped in here.
-        contained(|| send(stream.as_mut(), text.as_bytes()))
-            .map_err(WriteFault::Panic)?
-            .map_err(WriteFault::Error)
+        write_line(&self.stream, self.abandoned, &text)
+    }
+
+    /// Take up what the service has observed since the first check. It reads what the service's
+    /// polls have stored and calls no engine.
+    fn observe_again(&mut self, service: &ExecutionService) {
+        if self.health.is_some() {
+            if let Some(found) = service.last_observed_health() {
+                self.health = Some(crate::readiness::health_name(found));
+            }
+        }
+    }
+
+    /// A writer of notices on the error stream that waits for nothing, for use beside this one.
+    fn beside(&self) -> Self {
+        Diagnostics {
+            stream: self.stream.clone(),
+            abandoned: true,
+            required: None,
+            engine: self.engine,
+            health: self.health,
+        }
+    }
+
+    /// Write one required line to the log destination and, where that is another stream, to the
+    /// error stream. Both are tried whatever the first does; a panic of either outranks an error.
+    fn required_line(&mut self, fields: &str) -> Result<(), WriteFault> {
+        let Some(required) = &self.required else {
+            return self.write(format_args!("{fields}"));
+        };
+        let text = required.line(self.engine, fields);
+        let first = required
+            .destination
+            .as_ref()
+            .map_or(Ok(()), |stream| write_line(stream, false, &text));
+        match (first, write_line(&self.stream, self.abandoned, &text)) {
+            (Err(panic @ WriteFault::Panic(_)), _) | (_, Err(panic @ WriteFault::Panic(_))) => {
+                Err(panic)
+            }
+            (first, second) => first.and(second),
+        }
+    }
+
+    fn startup_required_line(&mut self, fields: &str) -> Result<(), Failure> {
+        self.required_line(fields).map_err(startup_fault)
     }
 
     /// A line the start depends on: if it cannot be written, the start fails.
     fn startup_line(&mut self, fields: fmt::Arguments<'_>) -> Result<(), Failure> {
-        self.write(fields).map_err(|fault| match fault {
-            WriteFault::Error(kind) => {
-                Failure::new("logging", kind).with_class(ExitClass::ServiceRefused)
-            }
-            WriteFault::Panic(location) => Failure::panicked(location),
-        })
+        self.write(fields).map_err(startup_fault)
+    }
+}
+
+/// One line to one stream, the errors and the panic of the caller's stream contained.
+fn write_line(
+    stream: &logging::SharedStream,
+    abandoned: bool,
+    text: &str,
+) -> Result<(), WriteFault> {
+    // The errors are the caller's values too, so they are dropped in here.
+    contained(|| {
+        let mut stream = if abandoned {
+            // A line that would wait for the log's writer is dropped.
+            let Some(stream) = stream.try_lock() else {
+                return Ok(());
+            };
+            stream
+        } else {
+            stream.lock()
+        };
+        send(stream.as_mut(), text.as_bytes())
+    })
+    .map_err(WriteFault::Panic)?
+    .map_err(WriteFault::Error)
+}
+
+/// What a line the start depends on, and could not be written, ends the start with.
+fn startup_fault(fault: WriteFault) -> Failure {
+    match fault {
+        WriteFault::Error(kind) => {
+            Failure::new("logging", kind).with_class(ExitClass::ServiceRefused)
+        }
+        WriteFault::Panic(location) => Failure::panicked(location),
     }
 }
 

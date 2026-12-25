@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Attest the one safe R16 recovery point without mutating either database."""
+"""Attest the one safe R16 recovery point without mutating either database.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 from __future__ import annotations
 

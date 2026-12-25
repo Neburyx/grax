@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Validate R16 plans and compare every post-reopen multiset independently."""
+"""Validate R16 plans and compare every post-reopen multiset independently.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 import argparse
 import hashlib

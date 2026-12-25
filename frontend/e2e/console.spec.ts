@@ -1571,7 +1571,7 @@ test('an unknown outcome is offered nothing that runs it again', async ({
   expect(sent).toHaveLength(1);
 });
 
-const [OURS, THEIRS] = ['"format_version":2', '"format_version":3'];
+const [OURS, THEIRS] = ['"format_version":3', '"format_version":4'];
 const VERSIONS = 'This server and this page speak different wire versions. Reload the page.';
 const panel = (page: Page) => page.getByRole('alert');
 const PANEL =

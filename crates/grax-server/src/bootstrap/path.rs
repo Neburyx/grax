@@ -185,6 +185,64 @@ pub(crate) fn classify_database_path(
     Ok(ValidatedDatabasePath { target })
 }
 
+/// The configured backup root in resolved form, if it names a directory that is not a symlink
+/// and is neither the database directory nor inside it. A relative root is resolved as a relative
+/// database path is, and must stay inside the same base.
+pub(super) fn resolve_backup_root(
+    configured: &Path,
+    context: &DatabasePathContext,
+    database: &Path,
+) -> Option<PathBuf> {
+    if configured.as_os_str().is_empty() {
+        return None;
+    }
+    let base = if configured.is_absolute() {
+        None
+    } else {
+        Some(canonical_resolution_base(context).ok()?)
+    };
+    // Rebuilt from its components, which drops a trailing separator or `.`: either would make the
+    // look at the final entry follow a symlink.
+    let entry: PathBuf = configured.components().collect();
+    let entry = base
+        .as_ref()
+        .map_or_else(|| entry.clone(), |base| base.join(&entry));
+    // Of the entry itself, so a symlink is not a directory here.
+    if !fs::symlink_metadata(&entry).ok()?.is_dir() {
+        return None;
+    }
+    // Storage refuses a backup whose destination crosses any symlink, so none is kept.
+    let root = fs::canonicalize(&entry).ok()?;
+    let escapes = base.is_some_and(|base| !root.starts_with(base));
+    (!escapes && !may_be_within(&root, database)).then_some(root)
+}
+
+/// Whether `path`, which is canonical, may be the directory at `directory` or lie under it. A
+/// directory that does not exist holds nothing; any other failure to examine either side counts as
+/// inside, so that the root is refused.
+#[cfg(unix)]
+fn may_be_within(path: &Path, directory: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    // Compared as files and not by name: a file system may take two spellings for one directory,
+    // and the database path may itself be a symlink.
+    let identity = |path: &Path| fs::metadata(path).map(|found| (found.dev(), found.ino()));
+    let directory = match identity(directory) {
+        Ok(directory) => directory,
+        Err(error) => return error.kind() != ErrorKind::NotFound,
+    };
+    path.ancestors()
+        .any(|ancestor| identity(ancestor).map_or(true, |ancestor| ancestor == directory))
+}
+
+#[cfg(not(unix))]
+fn may_be_within(path: &Path, directory: &Path) -> bool {
+    match fs::canonicalize(directory) {
+        Ok(directory) => path.starts_with(directory),
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    }
+}
+
 fn validate_existing_target(target: &Path) -> Result<(), DatabasePathRefusal> {
     validate_existing_target_with(
         target,

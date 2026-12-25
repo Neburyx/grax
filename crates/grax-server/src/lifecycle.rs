@@ -30,12 +30,14 @@
 //! wiring carries its own narrow, individually justified `#[allow(dead_code)]`.
 
 use crate::host_log::{HostedLogs, LogOutcomes};
-use crate::hosted::{CloseDetail, DurableWork, Release, ReleaseStatus, RetainedDatabase};
+use crate::hosted::{
+    CloseDetail, DurableWork, LateCloseStatus, LateCloser, Release, ReleaseStatus, RetainedDatabase,
+};
 use crate::writer::{WriteRecord, WritesAtShutdown};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
@@ -301,6 +303,8 @@ struct LifecycleInner {
     /// drop, never on activation. Separate from `work_changed` so a handoff release never masquerades
     /// as a class-registry drain change; both share the same `state` mutex.
     handoff_changed: Condvar,
+    /// What [`Lifecycle::on_first_seal`] was given.
+    seal_hook: OnceLock<Box<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     hook: Option<TestHook>,
     #[cfg(test)]
@@ -318,6 +322,12 @@ pub(crate) enum DurableOp {
     Writer,
     /// After the release step's close, before the serving claim's shares go.
     Close,
+    /// In a late close, before its wait for readers.
+    LateDrain,
+    /// In a late close, before it closes the logs.
+    LateLogs,
+    /// In a late close, before it releases the database.
+    LateRelease,
 }
 
 #[cfg(test)]
@@ -425,6 +435,7 @@ impl Lifecycle {
                 }),
                 work_changed: Condvar::new(),
                 handoff_changed: Condvar::new(),
+                seal_hook: OnceLock::new(),
                 #[cfg(test)]
                 hook,
                 #[cfg(test)]
@@ -652,8 +663,20 @@ impl Lifecycle {
         true
     }
 
+    /// Has `hook` run when admission is first sealed; a second hook is ignored.
+    ///
+    /// It runs once, under the lifecycle lock, so whoever sees admission sealed sees what it did.
+    /// It must therefore not call back into the lifecycle, and the locks it takes come after this
+    /// one.
+    pub(crate) fn on_first_seal(&self, hook: impl Fn() + Send + Sync + 'static) {
+        let _ = self.inner.seal_hook.set(Box::new(hook));
+    }
+
     /// Seal admission, wait out the submissions already won, and publish `Running → Draining`.
     /// Safe to repeat in any state.
+    ///
+    /// The first call runs the [`Lifecycle::on_first_seal`] hook before it waits or publishes. The
+    /// answer is false only if the hook panicked in this call; admission is sealed all the same.
     ///
     /// Phase 5 Slice 20.3-Q02: sealing and publication are no longer one instant. Once `Running` is
     /// observed, `handoffs_sealed` is set FIRST (permanently — no later registration/handoff can ever
@@ -662,20 +685,23 @@ impl Lifecycle {
     /// before `Draining` becomes visible; a handoff that loses the seal race is rejected immediately
     /// and never waits or retries. Pending (not-yet-activated) handoffs are deliberately excluded from
     /// this predicate — see `LifecycleData::active_handoffs`'s own doc comment.
-    pub(crate) fn seal_admission(&self) {
+    pub(crate) fn seal_admission(&self) -> bool {
         #[cfg(test)]
         self.durable_fault_point(DurableOp::Seal);
         #[cfg(test)]
         let gate = self.closure_gate();
         #[cfg(test)]
         self.emit_event(TestEvent::ClosureLockAttempted);
-        {
+        let hook_completed = {
             let mut data = lock_state(&self.inner);
             #[cfg(test)]
             if let Some(gate) = &gate {
                 gate.enter();
             }
-            data.handoffs_sealed = true;
+            let first = !std::mem::replace(&mut data.handoffs_sealed, true);
+            // Contained: an unwind here would leave admission sealed and `Draining` unpublished.
+            let hook = self.inner.seal_hook.get().filter(|_| first);
+            let completed = hook.is_none_or(isolate);
             #[cfg(test)]
             self.emit_event(TestEvent::HandoffsSealed);
             while !data.active_handoffs.is_empty() {
@@ -686,9 +712,11 @@ impl Lifecycle {
             if data.state == LifecycleState::Running {
                 data.state = LifecycleState::Draining;
             }
-        }
+            completed
+        };
         #[cfg(test)]
         self.durable_ran(DurableOp::Seal);
+        hook_completed
     }
 
     /// True once no registration can succeed and no submission handoff is active.
@@ -1129,6 +1157,8 @@ struct ShutdownRun {
     release_status: Option<ReleaseStatus>,
     /// Set for a hosted service.
     logs: Option<Arc<HostedLogs>>,
+    /// Set for a hosted service. It closes what unfinished work left open.
+    late_close: Option<Arc<LateCloser>>,
     /// Read from them as the result is published.
     log_outcomes: Option<LogOutcomes>,
     /// Steps that ended with their own durable work not done.
@@ -1223,6 +1253,7 @@ impl ShutdownCoordinator {
                     release: None,
                     release_status: None,
                     logs: None,
+                    late_close: None,
                     log_outcomes: None,
                     missed: Vec::new(),
                     durable_work_settled: None,
@@ -1257,6 +1288,24 @@ impl ShutdownCoordinator {
     /// Track the logs of a hosted service.
     pub(crate) fn track_logs(&self, logs: Arc<HostedLogs>) {
         lock_run(&self.inner).logs = Some(logs);
+    }
+
+    /// Give a hosted service its close for after unfinished work.
+    pub(crate) fn track_late_close(&self, late_close: Arc<LateCloser>) {
+        lock_run(&self.inner).late_close = Some(late_close);
+    }
+
+    /// Run the late close if the published result left durable work unfinished.
+    pub(crate) fn close_after_settlement(&self) -> LateCloseStatus {
+        let late_close = {
+            let run = lock_run(&self.inner);
+            // Set only as the result is published.
+            if run.durable_work_settled != Some(false) {
+                return LateCloseStatus::NotDue;
+            }
+            run.late_close.clone()
+        };
+        late_close.map_or(LateCloseStatus::NotDue, |late_close| late_close.run())
     }
 
     /// Whether shutdown has been started.
@@ -1338,6 +1387,14 @@ impl ShutdownCoordinator {
             release_status: run.release_status,
             log_outcomes: run.log_outcomes,
         }
+    }
+
+    /// Stand `action` in for what `step` would run. Only before shutdown has begun.
+    #[cfg(test)]
+    pub(crate) fn replace_action_for_test(&self, step: ShutdownStep, action: ShutdownAction) {
+        let mut run = lock_run(&self.inner);
+        let actions = run.actions.as_mut().expect("shutdown has not begun");
+        *actions.slot(step) = Some(action);
     }
 
     #[cfg(test)]
@@ -1670,13 +1727,15 @@ impl ShutdownCoordinator {
     /// Step 2 core operation: seal admission and publish `Draining`. Returns whether it completed
     /// without unwinding.
     fn publish_draining(&self) -> bool {
-        isolate(|| {
-            self.inner.lifecycle.seal_admission();
+        let mut hook_completed = true;
+        let published = isolate(|| {
+            hook_completed = self.inner.lifecycle.seal_admission();
             #[cfg(test)]
             self.inner
                 .lifecycle
                 .emit_event(TestEvent::StatePublished(LifecycleState::Draining));
-        })
+        });
+        published && hook_completed
     }
 
     /// Step 6 core operation: publish `Draining → Stopping` after the reader-drain action.
@@ -1843,7 +1902,7 @@ pub(crate) fn dispose_payload(payload: Box<dyn Any + Send>) {
 
 /// Run a core operation, containing any unwind. Returns `true` on clean completion, `false` if it
 /// panicked (the payload is safely disposed).
-fn isolate<F: FnOnce()>(f: F) -> bool {
+pub(crate) fn isolate<F: FnOnce()>(f: F) -> bool {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(()) => true,
         Err(payload) => {
@@ -2035,6 +2094,7 @@ mod phase5_tests {
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
     use std::time::Duration;
@@ -2089,6 +2149,59 @@ mod phase5_tests {
             send(&tx, TestEvent::ActionCompleted(step));
             Ok(())
         })
+    }
+
+    #[test]
+    fn the_seal_hook_runs_before_handoffs_are_waited_for_and_before_draining() {
+        let (tx, rx) = mpsc::channel();
+        let lifecycle = Lifecycle::new_with_test_event_sender(tx);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&ran);
+        lifecycle.on_first_seal(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let (_registration, handoff) = lifecycle
+            .register_work_with_handoff(WorkKind::PlainWrite, CancellationToken::new())
+            .expect("registered");
+        let submission = handoff.begin_submission().expect("not yet sealed");
+
+        let sealing = lifecycle.clone();
+        let sealed = thread::spawn(move || sealing.seal_admission());
+        while rx.recv_timeout(FAILSAFE).expect("the seal waits")
+            != TestEvent::HandoffSealWaitParked(1)
+        {}
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(lifecycle.state(), LifecycleState::Running);
+
+        drop(submission);
+        assert!(sealed.join().expect("sealed"));
+        assert_eq!(lifecycle.state(), LifecycleState::Draining);
+        assert!(lifecycle.seal_admission());
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "only the first seal");
+    }
+
+    #[test]
+    fn a_panicking_seal_hook_fails_the_step_and_draining_is_still_published() {
+        // Called directly, with nothing around it to contain the panic.
+        let direct = Lifecycle::new();
+        direct.on_first_seal(|| panic!("injected seal panic"));
+        assert!(!direct.seal_admission());
+        assert_eq!(direct.state(), LifecycleState::Draining);
+        assert!(direct.seal_admission(), "the hook is not run again");
+
+        let lifecycle = Lifecycle::new();
+        lifecycle.on_first_seal(|| panic!("injected seal panic"));
+        let (tx, _rx) = channel();
+        let coordinator =
+            ShutdownCoordinator::new(lifecycle.clone(), into_actions(recording_actions(&tx)));
+
+        let report = coordinator.shutdown();
+
+        assert!(matches!(report, ShutdownResult::Failed(_)), "{report:?}");
+        let projected = coordinator.project_shutdown_report();
+        assert_eq!(projected.failed_step(), Some(ShutdownStep::CloseAdmission));
+        assert!(lifecycle.admission_sealed());
+        assert!(lifecycle.seal_admission(), "the hook is not run again");
     }
 
     /// All nine recording actions in D7 order.

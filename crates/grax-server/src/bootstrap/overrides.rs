@@ -154,7 +154,7 @@ pub(super) fn decode_overrides(
                             Some(input.value.parse().map_err(|_| invalid())?);
                     }
                     // Set in the file only, so no override name leads here.
-                    ExtendedSlot::CloseTimeLimit => {
+                    ExtendedSlot::CloseTimeLimit | ExtendedSlot::BackupRoot => {
                         return Err(failure(BootstrapOverrideErrorKind::NonAllowlistedKey));
                     }
                 }

@@ -78,7 +78,10 @@ fn child_body() {
     }));
     let (class, text) = panicking_run();
     assert_eq!(class, ExitClass::TaskPanicked);
-    assert!(text.ends_with("location=unknown\n"), "{text}");
+    assert!(
+        text.ends_with("location=unknown health=unknown\n"),
+        "{text}"
+    );
     assert_eq!(LATER.load(Ordering::SeqCst), 1);
     let _ = panic::take_hook();
 }
@@ -104,12 +107,46 @@ fn stale_locations_are_not_reported() {
     leave();
     let (class, text) = run_with(|| panic::resume_unwind(Box::new(SECRET)));
     assert_eq!(class, ExitClass::TaskPanicked);
-    assert!(text.ends_with("location=unknown\n"), "{text}");
+    assert!(
+        text.ends_with("location=unknown health=unknown\n"),
+        "{text}"
+    );
 
     // Disposing of a payload that panics again leaves none behind either.
     assert!(contained(|| panic::panic_any(Bomb)).is_err());
     assert_eq!(take_stashed_location(), None);
     assert!(contained(|| ()).is_ok());
+}
+
+fn unguarded_run() {
+    use crate::panic_hook::tests::{earlier_calls, install_over_counter, MARKER};
+
+    install_over_counter();
+    let mut input = HostInput::new(
+        Vec::new(),
+        Vec::new(),
+        None,
+        Box::new(io::sink()),
+        Box::new(io::sink()),
+    );
+    input.unguarded_probe = Some(|| panic!("{MARKER}"));
+    assert!(catch_unwind(panic::AssertUnwindSafe(|| run_host(input))).is_err());
+    assert_eq!(earlier_calls(), 0);
+    // The thread is the caller's again.
+    assert!(catch_unwind(|| panic!("elsewhere")).is_err());
+    assert_eq!(earlier_calls(), 1);
+}
+
+#[test]
+fn an_unguarded_panic_in_run_host_writes_no_message() {
+    use crate::panic_hook::tests::{assert_one_line, in_child};
+
+    if let Some(lines) = in_child(
+        "host::tests::an_unguarded_panic_in_run_host_writes_no_message",
+        unguarded_run,
+    ) {
+        assert_one_line(&lines, "host", "tests.rs");
+    }
 }
 
 #[test]

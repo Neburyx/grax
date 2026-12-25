@@ -372,7 +372,7 @@ fn parse_ready(rest: &str) -> Option<(u32, SocketAddr)> {
 }
 
 fn parent_main() {
-    assert_eq!(WIRE_VERSION.0, 2, "SC8 validates the v2 wire contract");
+    assert_eq!(WIRE_VERSION.0, 3, "SC8 validates the v3 wire contract");
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("restore-s5")
             .expect("reserve the private database target"),

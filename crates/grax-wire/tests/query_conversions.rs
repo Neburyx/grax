@@ -356,7 +356,7 @@ fn rows_and_write_convert_through_the_resolver() {
         assert_eq!(
             to_json(&wire).unwrap(),
             format!(
-                r#"{{"format_version":2,"handle":"{HANDLE}","effective_deadline":{DEADLINE},"body":{body}}}"#
+                r#"{{"format_version":3,"handle":"{HANDLE}","effective_deadline":{DEADLINE},"body":{body}}}"#
             )
         );
     }
@@ -461,7 +461,7 @@ fn plan_outcome_matches_the_gate_golden() {
     assert_eq!(
         to_json(&wire).unwrap(),
         format!(
-            r#"{{"format_version":2,"handle":null,"effective_deadline":null,"body":{{"kind":"plan","plan":{GATE_PLAN_JSON}}}}}"#
+            r#"{{"format_version":3,"handle":null,"effective_deadline":null,"body":{{"kind":"plan","plan":{GATE_PLAN_JSON}}}}}"#
         )
     );
 }
@@ -493,7 +493,7 @@ fn ddl_maps_every_job_state() {
         assert_eq!(
             to_json(&wire).unwrap(),
             format!(
-                r#"{{"format_version":2,"handle":null,"effective_deadline":null,"body":{{"kind":"ddl","job_id":1,"index_id":1,"generation":0,"state":"{spelling}"}}}}"#
+                r#"{{"format_version":3,"handle":null,"effective_deadline":null,"body":{{"kind":"ddl","job_id":1,"index_id":1,"generation":0,"state":"{spelling}"}}}}"#
             )
         );
     }
@@ -623,7 +623,7 @@ fn convert_failure_carries_the_public_message_for_every_code() {
         assert_eq!(
             json,
             format!(
-                r#"{{"format_version":2,"code":{},"message":{}}}"#,
+                r#"{{"format_version":3,"code":{},"message":{}}}"#,
                 to_json(&wire.code).unwrap(),
                 to_json(&code.public_message()).unwrap()
             )
@@ -644,7 +644,7 @@ fn convert_failure_carries_a_partial_plan() {
     assert_eq!(
         to_json(&wire).unwrap(),
         format!(
-            r#"{{"format_version":2,"code":"RESOURCE_LIMIT","message":{},"partial_plan":{GATE_PLAN_JSON}}}"#,
+            r#"{{"format_version":3,"code":"RESOURCE_LIMIT","message":{},"partial_plan":{GATE_PLAN_JSON}}}"#,
             to_json(&ErrorCode::ResourceLimit.public_message()).unwrap()
         )
     );
@@ -669,7 +669,7 @@ fn over_deep_carried_plans_convert_then_fail_to_encode() {
         assert_eq!(
             to_json(&wire_failure).unwrap(),
             format!(
-                r#"{{"format_version":2,"code":"RESOURCE_LIMIT","message":{}}}"#,
+                r#"{{"format_version":3,"code":"RESOURCE_LIMIT","message":{}}}"#,
                 to_json(&ErrorCode::ResourceLimit.public_message()).unwrap()
             )
         );

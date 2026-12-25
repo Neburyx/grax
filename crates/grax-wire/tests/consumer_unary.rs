@@ -1,6 +1,7 @@
 //! W5 criterion 2c: a lone unary `RowBatch` (`WriteResult`, `DdlResult`, `Plan`, `Committed`) folds
 //! through `consume_proto_run` with the buffered rules of 2a.
 
+use grax_wire::WIRE_VERSION;
 use std::collections::BTreeMap;
 
 use grax_core::{DatabaseId, EdgeId, NodeId};
@@ -251,7 +252,7 @@ fn unary_frame_checks_run_body_then_version_then_handle_then_content() {
         ),
     ];
     for (content, fault) in bad_contents {
-        for version in [1, 3, u32::MAX] {
+        for version in [1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
             let frame = proto::RowBatch {
                 format_version: version,
                 handle: bad_handle(),

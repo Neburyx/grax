@@ -32,6 +32,7 @@ pub struct ResolvedBootstrapCandidate {
     grpc_listen_source: BootstrapValueSource,
     shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
     close_time_limit_source: BootstrapValueSource,
+    backup_root_source: BootstrapValueSource,
 }
 
 impl ResolvedBootstrapCandidate {
@@ -45,7 +46,13 @@ impl ResolvedBootstrapCandidate {
             ExtendedSlot::GrpcListen => self.grpc_listen_source,
             ExtendedSlot::Shutdown(place) => self.shutdown_sources[place],
             ExtendedSlot::CloseTimeLimit => self.close_time_limit_source,
+            ExtendedSlot::BackupRoot => self.backup_root_source,
         }
+    }
+
+    /// Replace a configured backup root by the form validation resolved it to.
+    pub(super) fn resolve_backup_root(&mut self, resolved: PathBuf) {
+        self.config.backup_root = Some(resolved);
     }
 
     pub(super) fn config(&self) -> &BootstrapConfig {
@@ -61,6 +68,7 @@ impl fmt::Debug for ResolvedBootstrapCandidate {
             .field("grpc_listen_source", &self.grpc_listen_source)
             .field("shutdown_sources", &self.shutdown_sources)
             .field("close_time_limit_source", &self.close_time_limit_source)
+            .field("backup_root_source", &self.backup_root_source)
             .finish()
     }
 }
@@ -98,6 +106,8 @@ struct Working {
     close_time_limit: Duration,
     shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
     close_time_limit_source: BootstrapValueSource,
+    backup_root: Option<PathBuf>,
+    backup_root_source: BootstrapValueSource,
 }
 
 impl Working {
@@ -119,6 +129,8 @@ impl Working {
             shutdown_sources: [BootstrapValueSource::CompiledDefault; SHUTDOWN_KEY_COUNT],
             close_time_limit: defaults.close_time_limit,
             close_time_limit_source: BootstrapValueSource::CompiledDefault,
+            backup_root: None,
+            backup_root_source: BootstrapValueSource::CompiledDefault,
         }
     }
 
@@ -161,6 +173,10 @@ impl Working {
         if let Some(value) = file.storage().close_time_limit_ms() {
             self.close_time_limit = Duration::from_millis(value);
             self.close_time_limit_source = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.storage().backup_root() {
+            self.backup_root = Some(value.to_path_buf());
+            self.backup_root_source = BootstrapValueSource::SelectedFile;
         }
     }
 
@@ -218,12 +234,14 @@ impl Working {
         config.grpc_listen = self.grpc_listen;
         config.shutdown = super::BootstrapShutdownLimits(self.shutdown);
         config.close_time_limit = self.close_time_limit;
+        config.backup_root = self.backup_root;
         ResolvedBootstrapCandidate {
             config,
             sources: self.sources,
             grpc_listen_source: self.grpc_listen_source,
             shutdown_sources: self.shutdown_sources,
             close_time_limit_source: self.close_time_limit_source,
+            backup_root_source: self.backup_root_source,
         }
     }
 }

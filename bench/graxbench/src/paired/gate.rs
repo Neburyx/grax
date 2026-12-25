@@ -66,6 +66,8 @@ pub struct Supplied {
     /// Where to publish the record; a measuring run needs it. Neither the file nor the one of
     /// the same name ending in `.part` may exist.
     pub record: Option<String>,
+    /// The side file a memory scenario's samples go to, which must not exist.
+    pub series: Option<String>,
     /// The proof of the prepared store that a fixture run's store is a copy of.
     pub base_proof: Option<String>,
     /// What copying that store took.

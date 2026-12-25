@@ -1,11 +1,13 @@
 //! The three memory scenarios, as calls on an open store: a burst with snapshots held, a full
 //! compaction once they are released and repeated reads of the largest degree. Each is refused
-//! without a witness that its work happened, and its side file without the readings it needs. The
-//! same source in both builds.
+//! without a witness that its work happened, and its side file without the readings it needs, both
+//! when it is run and when its record is read. The same source in both builds.
 
 use std::{
     fs,
+    ops::Range,
     path::Path,
+    slice,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -15,7 +17,8 @@ use grax_storage::{Database, MaintenanceOutcome, SnapshotRead};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    identity::sha256_hex,
+    drive::runs,
+    identity::{is_sha256, sha256_hex},
     memory::{self, Pressure, ENGINE_FIGURES},
     memory_series::{entries, sample_while, Entry, Read, Series},
     quiesce::{await_quiescence, EngineWork, Rule},
@@ -33,6 +36,39 @@ const GAPS: [&str; 2] = [
 ];
 /// How much longer than an interval a further sample is waited for.
 const SAMPLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// How often a run's scenario is sampled.
+pub const INTERVAL: Duration = Duration::from_secs(1);
+/// How many further samples a run waits for, its snapshots still held, once the burst is written.
+pub const HOLD: u64 = 10;
+
+/// The scenario a run is asked for. A burst is the whole of the fixture's, written by ingest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scenario", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Scenario {
+    HeldBurst { edges_per_commit: u64 },
+    ReleaseCompaction { edges_per_commit: u64 },
+    LargestReads { seed: u64, count: u64 },
+}
+
+impl Scenario {
+    /// The edges to a commit of a scenario that writes a burst.
+    pub fn burst(self) -> Option<u64> {
+        match self {
+            Scenario::HeldBurst { edges_per_commit }
+            | Scenario::ReleaseCompaction { edges_per_commit } => Some(edges_per_commit),
+            Scenario::LargestReads { .. } => None,
+        }
+    }
+}
+
+/// A scenario's phase in a record: what was asked and what it left.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Details {
+    #[serde(flatten)]
+    pub asked: Scenario,
+    pub report: Report,
+}
 
 /// What a held snapshot shows, which must not change while it is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,8 +97,10 @@ pub struct Held {
     pub snapshots: Vec<Seen>,
     /// The samples waited for after the work.
     pub hold: u64,
-    /// From the `held-start` line to the return of the work.
-    pub returned_after_ms: u64,
+    /// From the `held-start` line to the return of the work. A time, so a run that only checks
+    /// leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_after_ms: Option<u64>,
     pub background: Background,
 }
 
@@ -250,7 +288,7 @@ pub fn held(
         commits,
         snapshots: seen,
         hold,
-        returned_after_ms: u64::try_from(returned.as_millis())?,
+        returned_after_ms: Some(u64::try_from(returned.as_millis())?),
         background: held_witness(commits, disk_waits, before.zip(after))?,
     })
 }
@@ -360,6 +398,110 @@ fn marks(witness: &Witness) -> &'static [&'static str] {
         Witness::ReleaseCompaction { .. } => &HELD,
         Witness::LargestReads { .. } => &["reads"],
     }
+}
+
+/// Whether the commit of `ids` completes one or more of the first three quarters of `burst`: a
+/// further snapshot is taken after it.
+pub fn completes_quarter(burst: &Range<u64>, ids: &Range<u64>) -> bool {
+    let total = burst.end - burst.start;
+    let quarters = |edge: u64| (edge - burst.start) * 4 / total;
+    quarters(ids.start) < 3 && quarters(ids.end) > quarters(ids.start)
+}
+
+/// The commits of a burst from `base` to `end` edges, and what the snapshots of it show: the
+/// base and then the quarters.
+fn of_burst(base: Seen, end: u64, per_commit: u64) -> (u64, Vec<Seen>) {
+    let burst = base.edges..end;
+    let (mut commits, mut seen) = (0, vec![base]);
+    for ids in runs(burst.clone(), per_commit) {
+        commits += 1;
+        if completes_quarter(&burst, &ids) {
+            seen.push(Seen {
+                commit_seq: base.commit_seq + commits,
+                edges: ids.end,
+            });
+        }
+    }
+    (commits, seen)
+}
+
+/// What a record says of the run a scenario was in.
+pub struct Ran<'a> {
+    pub engine: &'a str,
+    pub measuring: bool,
+    /// What the base held.
+    pub base: Seen,
+    /// The edges once a burst is written.
+    pub end: u64,
+    /// The cell of the largest degree, and that degree.
+    pub largest: (&'a str, u64),
+}
+
+/// Refuses a record's scenario whose witness is not of what was asked, of its burst or of the
+/// engine's kind, or whose baseline or hash is not one.
+pub fn check(details: &Details, ran: &Ran<'_>) -> Result<(), String> {
+    let engine = ran.engine;
+    let rocksdb = engine == "rocksdb";
+    let report = &details.report;
+    if !is_sha256(&report.side_sha256) {
+        return Err("the side file has no hash".into());
+    }
+    required(slice::from_ref(&report.baseline), rocksdb)?;
+    let work = |background: &Background| {
+        let work = match background {
+            Background::Observed { before, after } => Some((*before, *after)),
+            Background::NotObservable => None,
+        };
+        // A scenario starts from a quiet store, so that its witness is of its own work.
+        let busy = work.is_some_and(|(before, _)| {
+            before.running_flushes > 0 || before.running_compactions > 0
+        });
+        match (work.is_some() == rocksdb, busy) {
+            (false, _) => Err("a witness of the other engine's kind"),
+            (_, true) => Err("the engine was at work before the scenario"),
+            _ => Ok(work),
+        }
+    };
+    let held = |held: &Held| -> Result<(), &'static str> {
+        if held.hold != HOLD {
+            return Err("not the hold of a run");
+        }
+        if held.returned_after_ms.is_some() != ran.measuring {
+            return Err("a time goes with a measuring run, and no other");
+        }
+        let per_commit = details.asked.burst().filter(|edges| *edges > 0);
+        let per_commit = per_commit.ok_or("a burst of no commits")?;
+        let (commits, snapshots) = of_burst(ran.base, ran.end, per_commit);
+        if held.commits != commits {
+            return Err("not the commits of the burst");
+        }
+        if held.snapshots != snapshots {
+            return Err("not the snapshots of the burst");
+        }
+        held_witness(held.commits, true, work(&held.background)?).map(drop)
+    };
+    match (&details.asked, &report.witness) {
+        (Scenario::HeldBurst { .. }, Witness::HeldBurst { held: was }) => held(was)?,
+        (
+            Scenario::ReleaseCompaction { .. },
+            Witness::ReleaseCompaction {
+                held: was,
+                compaction,
+            },
+        ) => {
+            held(was)?;
+            let found = work(&compaction.background)?;
+            compaction_witness(compaction.work_performed, found)?;
+        }
+        (Scenario::LargestReads { count, .. }, Witness::LargestReads { reads }) => {
+            let (cell, degree) = ran.largest;
+            if reads.cell != cell || reads.reads != *count || reads.rows != degree * count {
+                return Err("not the reads of the largest degree that were asked for".into());
+            }
+        }
+        _ => return Err("a witness of another scenario".into()),
+    }
+    Ok(())
 }
 
 /// Applies the required readings and points to the whole side file, and gives its hash and first
@@ -658,7 +800,7 @@ mod tests {
         };
         let held = held(&mut series, &database, SHORT, 3, &host_answers, true, burst).unwrap();
         assert_eq!((held.commits, held.hold), (21, 3));
-        assert!(held.returned_after_ms > 0);
+        assert!(held.returned_after_ms > Some(0));
         let edges: Vec<_> = held.snapshots.iter().map(|seen| seen.edges).collect();
         assert_eq!(edges, [63, 5_063, 10_063, 15_063]);
         let first = held.snapshots[0].commit_seq;

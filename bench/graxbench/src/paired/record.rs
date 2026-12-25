@@ -22,7 +22,7 @@ use super::{
     lookup::{Observation, Since},
     memory::{self, Pressure, ENGINE_FIGURES},
     prepared::Proof,
-    quiesce,
+    quiesce, scenario,
     second::Base,
     settings::SettingRecord,
     Outcome,
@@ -30,12 +30,13 @@ use super::{
 
 const VERSION: u32 = 1;
 /// The phase kinds this reader knows, each with its one version.
-const KINDS: [(&str, u32); 5] = [
+const KINDS: [(&str, u32); 6] = [
     ("apply", 1),
     ("maintain", 1),
     ("lookup", 1),
     ("quiesce", 1),
     ("read", 1),
+    ("memory", 1),
 ];
 /// The figures a measuring run must have. What else a run acquires is added here with it.
 pub const RUN_FIGURES: [&str; 5] = [
@@ -441,7 +442,7 @@ pub enum Reached {
 }
 
 /// The name a record is written under before it has its own.
-fn part(to: &Path) -> PathBuf {
+pub(super) fn part(to: &Path) -> PathBuf {
     let mut name = to.as_os_str().to_owned();
     name.push(".part");
     name.into()
@@ -600,6 +601,8 @@ impl Record {
             .flat_map(|phase| phase.figures.values())
             .chain(self.figures.values());
         let pressures = self.pressure.is_some() || self.phases.iter().any(|p| p.pressure.is_some());
+        // A memory phase's baseline is the one exception: it is evidence that the scenario was
+        // sampled, held in the phase's details and in neither run's figures.
         rules(&[(
             measuring || (figures.count() == 0 && !pressures),
             "a check record with a figure",
@@ -630,6 +633,7 @@ impl Record {
                 }
                 "maintain" => phase.details::<MaintainDetails>().map(|_| ())?,
                 "read" => phase.details::<ReadDetails>().map(|_| ())?,
+                "memory" => phase.details::<scenario::Details>().map(|_| ())?,
                 "quiesce" => {
                     let details: QuiesceDetails = phase.details()?;
                     let rule = quiesce::RULE;

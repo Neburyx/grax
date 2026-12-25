@@ -1,13 +1,14 @@
 //! A run on the fixture: its input, what it must find, and reads of a full copy of a prepared store,
 //! which is compared with the proof of that store and left as it was.
 
-use std::{path::Path, time::Duration};
+use std::{ops::Range, path::Path, time::Duration};
 
 use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
     drive::{expect_from, grouped, runs, Expected, Phase, Source, WritePath},
+    engine_log,
     fixture::{Fixture, Order, Shape, SEED},
     fixture_store,
     gate::{Cell, Mode, Run},
@@ -16,7 +17,8 @@ use super::{
     prepared::{self, Base, Kind, Proof},
     read_phase::{self, Done, Observation, Planned},
     reads,
-    record::{ApplyDetails, Figure, Figures, PhaseRecord, Record, RunMode, GAP_FIGURE},
+    record::{self, ApplyDetails, Figure, Figures, PhaseRecord, Record, RunMode, GAP_FIGURE},
+    scenario::{self, Scenario},
     Outcome,
 };
 
@@ -42,6 +44,9 @@ pub enum Named {
     FiveMillion,
     TenMillion,
     Tiny,
+    /// The tiny shape with a burst large enough to make RocksDB flush, under a log trigger at its
+    /// floor.
+    TinyFlush,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +66,11 @@ impl FixtureInput {
             Named::FiveMillion => Shape::five_million(),
             Named::TenMillion => Shape::ten_million(),
             Named::Tiny => Shape::tiny(),
+            Named::TinyFlush => Shape {
+                nodes: 1_000,
+                burst: 20_000,
+                ..Shape::tiny()
+            },
         };
         let fixture = Fixture::new(shape, SEED)?;
         if self.loaded != fixture.base_edges(self.base) {
@@ -74,6 +84,12 @@ fn cell_named(fixture: &Fixture, name: &str) -> Outcome<reads::Cell> {
     let mut cells = reads::cells(fixture).into_iter();
     let cell = cells.find(|cell| cell.name == name);
     Ok(cell.ok_or_else(|| format!("the fixture has no cell {name}"))?)
+}
+
+/// The out-adjacency cell of the fixture's largest degree.
+pub fn largest_cell(fixture: &Fixture) -> String {
+    let degrees = fixture.groups().iter().map(|group| group.degree);
+    format!("out-{}", degrees.max().unwrap_or_default())
 }
 
 /// Refuses an observation of another base than the input's.
@@ -130,19 +146,81 @@ pub fn plan(
                 }
                 let commits = base_commits.as_mut();
                 let commits = commits.ok_or("a burst is expected from its base's proof")?;
-                let grouping = runs(held..*end, *edges_per_commit).fold(0, |digest, ids| {
-                    *commits += 1;
-                    grouped(digest, *commits, ids.start, ids.end - ids.start)
-                });
-                bursts.push(grouping);
+                bursts.push(burst_grouping(commits, held..*end, *edges_per_commit));
                 done.apply(*end > held);
                 held = *end;
+            }
+            Phase::Memory(Scenario::LargestReads { seed, count }) => {
+                let observation = Observation::CompactedBase;
+                of_base(observation, input.base)?;
+                let mut cell = cell_named(&fixture, &largest_cell(&fixture))?;
+                cell.count = *count;
+                done.read(cell.read, observation)?;
+                planned.push(read_phase::plan(&fixture, input.base, held, &cell, *seed)?);
+            }
+            Phase::Memory(scenario) => {
+                of_base(Observation::PostBurst, input.base)?;
+                let per_commit = scenario.burst().filter(|edges| *edges > 0);
+                let per_commit = per_commit.ok_or("not a burst of this fixture")?;
+                let commits = base_commits.as_mut();
+                let commits = commits.ok_or("a burst is expected from its base's proof")?;
+                let end = fixture.edges(Order::Burst);
+                bursts.push(burst_grouping(commits, held..end, per_commit));
+                held = end;
             }
             Phase::Maintain {} => return Err("a fixture run does not maintain".into()),
             Phase::Lookup { .. } => return Err("a lookup is of a stream".into()),
         }
     }
     Ok((planned, bursts))
+}
+
+/// The grouping of the commits that write `ids`, numbered on from `commits`.
+fn burst_grouping(commits: &mut u64, ids: Range<u64>, per_commit: u64) -> u64 {
+    runs(ids, per_commit).fold(0, |digest, ids| {
+        *commits += 1;
+        grouped(digest, *commits, ids.start, ids.end - ids.start)
+    })
+}
+
+const ALONE: &str = "a memory scenario is the only one of its run, beside no read or write";
+const SCENARIO_WARM: &str = "a memory scenario has no warmed form";
+const SCENARIO_UNWAITED: &str = "a memory scenario is run with disk waits";
+
+/// Refuses a memory scenario that shares its run with another, or with a phase that reads or
+/// writes.
+fn alone<'a>(kinds: impl Iterator<Item = &'a str>) -> Result<(), &'static str> {
+    let busy = ["memory", "apply", "maintain", "read", "lookup"];
+    let kinds: Vec<_> = kinds.filter(|kind| busy.contains(kind)).collect();
+    match kinds.contains(&"memory") && kinds.len() > 1 {
+        true => Err(ALONE),
+        false => Ok(()),
+    }
+}
+
+fn scenario_of(phase: &Phase) -> Option<Scenario> {
+    match phase {
+        Phase::Memory(scenario) => Some(*scenario),
+        _ => None,
+    }
+}
+
+/// Why a cell's memory scenario cannot be run, where it cannot.
+fn not_sampled(cell: &Cell) -> Option<&'static str> {
+    cell.phases.iter().find_map(scenario_of)?;
+    let kinds = cell.phases.iter().map(|phase| match phase {
+        Phase::Memory(_) => "memory",
+        Phase::Apply { .. } => "apply",
+        Phase::Maintain {} => "maintain",
+        Phase::Read { .. } => "read",
+        Phase::Lookup { .. } => "lookup",
+        Phase::Quiesce {} => "quiesce",
+    });
+    match (cell.warm, cell.disk_waits) {
+        (true, _) => Some(SCENARIO_WARM),
+        (_, false) => Some(SCENARIO_UNWAITED),
+        _ => alone(kinds).err(),
+    }
 }
 
 const WARMED_FIRST: &str = "the first read after an open has no warmed form";
@@ -165,10 +243,13 @@ fn not_warmed(cell: &Cell) -> Option<&'static str> {
 /// from the proof the run names.
 pub fn expect_cell(run: &Run) -> Outcome<Expected> {
     let cell = &run.cell;
-    if let Some(why) = not_warmed(cell) {
+    if let Some(why) = not_warmed(cell).or_else(|| not_sampled(cell)) {
         return Err(why.into());
     }
-    let writes = |phase: &Phase| matches!(phase, Phase::Apply { .. });
+    let writes = |phase: &Phase| {
+        let burst = scenario_of(phase).and_then(Scenario::burst);
+        matches!(phase, Phase::Apply { .. }) || burst.is_some()
+    };
     let commits = match &cell.input {
         Source::Fixture(input) if cell.phases.iter().any(writes) => {
             Some(proof_of(run, input)?.commits)
@@ -279,21 +360,57 @@ pub struct Admitted {
     pub proof: Proof,
 }
 
+/// Refuses a side file that could not be made when the scenario starts, or would be another of
+/// the run's files.
+fn side_file(store: &Path, run: &Run) -> Outcome<()> {
+    let side = run.supplied.series.as_deref();
+    let side = Path::new(side.ok_or("no side file for the scenario's samples")?);
+    if side.symlink_metadata().is_ok() {
+        return Err("the side file is there already".into());
+    }
+    engine_log::outside(store, side, "the side file")?;
+    // By its folder as the file system names it, so that two ways to one file are told.
+    let named = |file: &Path| {
+        let folder = file
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty());
+        let folder = std::fs::canonicalize(folder.unwrap_or(Path::new("."))).ok()?;
+        Some(folder.join(file.file_name()?))
+    };
+    let kept = run.supplied.engine_log.as_deref().map(Path::new);
+    let to = run.supplied.record.as_deref().map(Path::new);
+    let part = to.map(record::part);
+    let mut others = [kept, to, part.as_deref()].into_iter().flatten();
+    if others.any(|other| named(other) == named(side)) {
+        return Err("the side file is another of the run's files".into());
+    }
+    Ok(())
+}
+
 /// Everything that can refuse the run before its store is opened.
 pub fn admit(path: &Path, run: &Run, input: &FixtureInput, mode: &Mode) -> Outcome<Admitted> {
     let fixture = input.fixture()?;
     let proof = proof_of(run, input)?;
-    if let Some(why) = not_warmed(&run.cell) {
+    if let Some(why) = not_warmed(&run.cell).or_else(|| not_sampled(&run.cell)) {
         return Err(why.into());
     }
+    if run.cell.phases.iter().find_map(scenario_of).is_some() {
+        side_file(path, run)?;
+    }
     let measuring = matches!(mode, Mode::Measure(_));
-    let reads = |phase: &&Phase| matches!(phase, Phase::Read { .. });
+    let reads = |phase: &&Phase| {
+        matches!(
+            phase,
+            Phase::Read { .. } | Phase::Memory(Scenario::LargestReads { .. })
+        )
+    };
     let read_once = run.cell.phases.iter().filter(reads).count() == 1;
     if measuring && input.base == Order::Complete && !read_once {
         return Err(ONE_COMPACTED.into());
     }
     let ends = run.cell.phases.iter().filter_map(|phase| match phase {
         Phase::Apply { end, .. } => Some(*end),
+        Phase::Memory(scenario) => scenario.burst().map(|_| fixture.edges(Order::Burst)),
         _ => None,
     });
     let ends: Vec<u64> = ends.collect();
@@ -311,9 +428,21 @@ pub fn admit(path: &Path, run: &Run, input: &FixtureInput, mode: &Mode) -> Outco
                 return Err(OTHER_BURST.into());
             }
         }
-        if let Phase::Read { cell, count, .. } = phase {
-            if measuring && cell_named(&fixture, cell)?.count != *count {
+        let asked = match phase {
+            Phase::Read { cell, count, .. } => Some((cell.clone(), *count)),
+            Phase::Memory(Scenario::LargestReads { count, .. }) => {
+                Some((largest_cell(&fixture), *count))
+            }
+            _ => None,
+        };
+        if let Some((cell, count)) = asked {
+            if measuring && cell_named(&fixture, &cell)?.count != count {
                 return Err("a measuring run reads as many as the table says".into());
+            }
+        }
+        if let Some(per_commit) = scenario_of(phase).and_then(Scenario::burst) {
+            if measuring && per_commit != BURST.1 {
+                return Err(OTHER_BURST.into());
             }
         }
     }
@@ -339,6 +468,10 @@ impl Admitted {
             opened.warm_cell(cell_named(&self.fixture, &planned.cell)?.read, planned)?;
         }
         Ok(())
+    }
+
+    pub(super) fn cell(&self, name: &str) -> Outcome<reads::Read> {
+        Ok(cell_named(&self.fixture, name)?.read)
     }
 
     /// Runs one read phase and returns its record.
@@ -452,24 +585,37 @@ pub fn check_record(record: &Record) -> Result<(), String> {
     };
     // The base's edges and commits and each burst's.
     let (mut edges, mut commits) = (proof.edges, proof.commits);
-    let ends = record.phases.iter().filter(|phase| phase.kind == "apply");
-    let ends: Vec<u64> = ends
-        .filter_map(|phase| phase.details["end"].as_u64())
-        .collect();
+    // Each burst's path, edges to a commit, end and, where the phase says them, commits.
+    let mut bursts = Vec::new();
+    for phase in &record.phases {
+        match phase.kind.as_str() {
+            "apply" => {
+                let done = ApplyDetails::deserialize(&phase.details).map_err(|e| e.to_string())?;
+                let said = Some(done.commits);
+                bursts.push((done.write_path, done.edges_per_commit, done.end, said));
+            }
+            "memory" => {
+                if let Some(per_commit) = phase.details["edges_per_commit"].as_u64() {
+                    bursts.push((BURST.0, per_commit, fixture.edges(Order::Burst), None));
+                }
+            }
+            _ => {}
+        }
+    }
+    let ends: Vec<u64> = bursts.iter().map(|burst| burst.2).collect();
     if measuring && !whole_burst(&fixture, input.base, &ends) {
         return Err(WHOLE_BURST.into());
     }
-    for phase in record.phases.iter().filter(|phase| phase.kind == "apply") {
-        let done = ApplyDetails::deserialize(&phase.details).map_err(|e| e.to_string())?;
-        if input.base != Order::Burst || done.end < edges || done.edges_per_commit == 0 {
+    for (write_path, per_commit, end, said) in bursts {
+        if input.base != Order::Burst || end < edges || per_commit == 0 {
             return Err("not a burst of this base".into());
         }
-        if measuring && (done.write_path, done.edges_per_commit) != BURST {
+        if measuring && (write_path, per_commit) != BURST {
             return Err(OTHER_BURST.into());
         }
-        commits += (done.end - edges).div_ceil(done.edges_per_commit);
-        edges = done.end;
-        if done.commits != commits {
+        commits += (end - edges).div_ceil(per_commit);
+        edges = end;
+        if said.is_some_and(|said| said != commits) {
             return Err("a burst of another number of commits than its edges make".into());
         }
     }
@@ -498,7 +644,11 @@ pub fn check_record(record: &Record) -> Result<(), String> {
 /// Refuses read phases in an order a run could not have made them in.
 pub fn check_reads(record: &Record) -> Result<(), String> {
     if record.cell["input"].get("fixture").is_none() {
-        let read = record.phases.iter().any(|phase| phase.kind == "read");
+        let kinds = ["read", "memory"];
+        let read = record
+            .phases
+            .iter()
+            .any(|phase| kinds.contains(&phase.kind.as_str()));
         return match read {
             true => Err("a read is of a fixture".into()),
             false => Ok(()),
@@ -509,10 +659,15 @@ pub fn check_reads(record: &Record) -> Result<(), String> {
     let fixture = input.fixture().map_err(failed)?;
     let warm = record.cell["warm"].as_bool() == Some(true);
     let measuring = record.mode == RunMode::Measure;
-    let reading = record.phases.iter().filter(|phase| phase.kind == "read");
+    let reading = record.phases.iter().filter(|phase| {
+        let largest = phase.details["scenario"] == "largest_reads";
+        phase.kind == "read" || (phase.kind == "memory" && largest)
+    });
     if measuring && input.base == Order::Complete && reading.count() != 1 {
         return Err(ONE_COMPACTED.into());
     }
+    alone(record.phases.iter().map(|phase| phase.kind.as_str()))?;
+    let disk_waits = record.cell["disk_waits"].as_bool() == Some(true);
     let mut done = Done::default();
     let mut held = input.loaded;
     for phase in &record.phases {
@@ -524,6 +679,43 @@ pub fn check_reads(record: &Record) -> Result<(), String> {
             }
             "maintain" => done.maintain(),
             "quiesce" => done.quiesce(),
+            "memory" if phase.version == 1 => {
+                if warm || !disk_waits {
+                    let why = [SCENARIO_UNWAITED, SCENARIO_WARM][usize::from(warm)];
+                    return Err(why.into());
+                }
+                let details = scenario::Details::deserialize(&phase.details)
+                    .map_err(|error| format!("a memory phase: {error}"))?;
+                let burst = details.asked.burst().is_some();
+                of_base(
+                    match burst {
+                        true => Observation::PostBurst,
+                        false => Observation::CompactedBase,
+                    },
+                    input.base,
+                )?;
+                let cell = cell_named(&fixture, &largest_cell(&fixture)).map_err(failed)?;
+                if let Scenario::LargestReads { count, .. } = details.asked {
+                    if measuring && count != cell.count {
+                        return Err("a measuring run reads as many as the table says".into());
+                    }
+                }
+                let proof = record.base_proof.as_ref().ok_or("no proof of the base")?;
+                let reads::Read::Adjacency { degree, .. } = cell.read else {
+                    return Err("the largest degree's cell reads no adjacency".into());
+                };
+                let ran = scenario::Ran {
+                    engine: &record.build.engine,
+                    measuring,
+                    base: scenario::Seen {
+                        commit_seq: proof.commits,
+                        edges: proof.edges,
+                    },
+                    end: fixture.edges(input.base),
+                    largest: (&cell.name, degree),
+                };
+                scenario::check(&details, &ran)?;
+            }
             "read" if phase.version == 1 => {
                 let details = ReadDetails::deserialize(&phase.details)
                     .map_err(|error| format!("a read phase: {error}"))?;
@@ -576,23 +768,26 @@ pub fn check_reads(record: &Record) -> Result<(), String> {
 mod tests {
     use std::{fs, path::PathBuf};
 
+    use grax_core::PropMap;
     use serde_json::json;
 
     use super::{
         super::{
             drive::{
-                load,
+                drive, load,
                 tests::{
                     asked as asked_of, check_run, input as stream_input, keep_beside, measure_run,
-                    recorded,
+                    measuring as measuring_mode, recorded,
                 },
+                Context,
             },
-            identity::{identify, pair},
+            identity::{identify, pair, Host},
             memory::tests::host_answers,
+            observe::Sources,
             parity::{parity, Files},
             prepared::tests::misplace_edge,
             prepared::Maintained,
-            quiesce::{EngineWork, Verdict},
+            quiesce::{self, EngineWork, Verdict},
             record::tests::as_engine,
             settings::Requested,
             tests::{pause, Scratch},
@@ -738,6 +933,359 @@ mod tests {
             },
         };
         record
+    }
+
+    fn scenario_cell(fixture: Named, base: Order, scenario: Scenario) -> Cell {
+        let loaded = match base {
+            Order::Complete => 90,
+            Order::Burst => 63,
+        };
+        let mut cell = cell(false, vec![Phase::Memory(scenario)]);
+        if fixture == Named::TinyFlush {
+            cell.settings.log_flush_trigger_bytes = 1 << 20;
+        }
+        cell.input = Source::Fixture(FixtureInput {
+            fixture,
+            base,
+            loaded,
+            edges_per_commit: 16,
+        });
+        cell
+    }
+
+    /// Runs the cell's scenario on a fresh copy, with a host that can be read and pauses long
+    /// enough for the engine's background work to show.
+    fn sampled(prepared: &Prepared, name: &str, cell: &Cell, measure: bool) -> Outcome<Record> {
+        let store = prepared.copy(name);
+        let mut run = asked(cell, &prepared.proof);
+        let side = prepared.scratch.0.join(format!("{name}-side"));
+        run.supplied.series = Some(side.to_str().unwrap().into());
+        // As the process that runs is handed it.
+        let expected = serde_json::from_str(&serde_json::to_string(&expect_cell(&run)?)?)?;
+        let mut now = Duration::ZERO;
+        let mut clock = || {
+            now += Duration::from_nanos(u64::from(measure));
+            now
+        };
+        let sources = Sources {
+            clock: &mut clock,
+            pause: &mut |_| {
+                quiesce::step("pause");
+                std::thread::sleep(Duration::from_millis(20));
+            },
+            read: &host_answers,
+        };
+        let mode = match measure {
+            true => {
+                keep_beside(&mut run, &store);
+                measuring(&mut run);
+                measuring_mode(&run.cell)
+            }
+            false => Mode::Check,
+        };
+        let commit = if arm::ARM == "redb" { "a" } else { "b" }.repeat(40);
+        let context = Context {
+            commit: Some(&commit),
+            host: Some(Host {
+                machine: "m".into(),
+                boot: "b".into(),
+                session: "s".into(),
+            }),
+            filter: None,
+        };
+        let ended = &mut || Ok(());
+        let record = drive(&store, &run, &expected, &mode, context, sources, ended)?;
+        Record::read(&record.write()?)
+    }
+
+    /// Refuses the record with its one phase's details changed.
+    fn spoiled(record: &Record, change: &dyn Fn(&mut serde_json::Value)) -> String {
+        let mut record = record.clone();
+        change(&mut record.phases[0].details);
+        record.check().unwrap_err()
+    }
+
+    fn without(record: &Record, at: &str) -> String {
+        let (parent, name) = at.rsplit_once('/').unwrap();
+        spoiled(record, &|details| {
+            let parent = details.pointer_mut(parent).unwrap();
+            assert!(
+                parent.as_object_mut().unwrap().remove(name).is_some(),
+                "{at}"
+            );
+        })
+    }
+
+    #[test]
+    fn a_burst_that_flushes_is_held_and_compacted_in_a_run() {
+        let burst = Scenario::HeldBurst {
+            edges_per_commit: 10_000,
+        };
+        let held = scenario_cell(Named::TinyFlush, Order::Burst, burst);
+        let prepared = Prepared::of("scenario-run", held.clone());
+        quiesce::steps();
+        let record = sampled(&prepared, "held", &held, true).unwrap();
+        // An engine with background work is waited for before the scenario starts.
+        let steps = quiesce::steps();
+        let at = |step: &str| steps.iter().position(|noted| *noted == step).unwrap();
+        let waited = steps[at("quiet start")..at("scenario")].contains(&"pause");
+        assert_eq!(waited, arm::ARM == "rocksdb", "{steps:?}");
+        assert!(!steps.contains(&"rows"));
+        assert!(record.byte_notes.as_ref().unwrap().contains("side file"));
+        let details = &record.phases[0].details;
+        assert_eq!(details["report"]["witness"]["held"]["commits"], 2);
+        assert_eq!(record.fixture_end.as_ref().unwrap().edges, 20_063);
+
+        for at in [
+            "/report",
+            "/scenario",
+            "/report/witness",
+            "/report/side_sha256",
+            "/report/baseline",
+            "/report/baseline/figures/governor_cap_bytes",
+            "/report/witness/held",
+            "/report/witness/held/background",
+        ] {
+            without(&record, at);
+        }
+        let set = |at: &str, value: serde_json::Value| {
+            spoiled(&record, &|details| {
+                *details.pointer_mut(at).unwrap() = value.clone();
+            })
+        };
+        let other = match arm::ARM {
+            "rocksdb" => json!("not_observable"),
+            _ => {
+                json!({"observed": {"before": EngineWork::default(), "after": EngineWork::default()}})
+            }
+        };
+        let said = set("/report/witness/held/background", other);
+        assert!(said.contains("the other engine's kind"), "{said}");
+        set("/report/side_sha256", json!("0"));
+        set("/report/witness/held/hold", json!(9));
+        set("/report/baseline/point", json!("held"));
+        for commits in [0, 1, 3] {
+            let said = set("/report/witness/held/commits", json!(commits));
+            assert!(said.contains("commits of the burst"), "{said}");
+        }
+        let snapshots = &record.phases[0].details["report"]["witness"]["held"]["snapshots"];
+        assert_eq!(snapshots.as_array().unwrap().len(), 3);
+        for snapshot in 0..3 {
+            for figure in ["commit_seq", "edges"] {
+                let at = format!("/report/witness/held/snapshots/{snapshot}/{figure}");
+                let said = set(&at, json!(1));
+                assert!(said.contains("snapshots of the burst"), "{said}");
+            }
+        }
+        let said = without(&record, "/report/witness/held/returned_after_ms");
+        assert!(said.contains("a time goes with"), "{said}");
+        if arm::ARM == "rocksdb" {
+            for running in ["running_flushes", "running_compactions"] {
+                let at = format!("/report/witness/held/background/observed/before/{running}");
+                let said = set(&at, json!(1));
+                assert!(said.contains("at work before"), "{said}");
+            }
+        }
+
+        let compaction = Scenario::ReleaseCompaction {
+            edges_per_commit: 1_000,
+        };
+        let cell = scenario_cell(Named::TinyFlush, Order::Burst, compaction);
+        let record = sampled(&prepared, "compacted", &cell, false).unwrap();
+        assert!(quiesce::steps().contains(&"rows"));
+        let witness = &record.phases[0].details["report"]["witness"];
+        assert_eq!(witness["held"]["commits"], 20);
+        assert_eq!(witness["held"]["snapshots"].as_array().unwrap().len(), 4);
+        assert!(witness["held"].get("returned_after_ms").is_none());
+        without(&record, "/report/witness/compaction");
+    }
+
+    #[test]
+    fn a_burst_s_rows_are_compared_before_the_store_is_closed() {
+        let burst = Scenario::HeldBurst {
+            edges_per_commit: 1_000,
+        };
+        let cell = scenario_cell(Named::TinyFlush, Order::Burst, burst);
+        let prepared = Prepared::of("scenario-rows", cell.clone());
+        // A node too many, and a proof of that store: nothing before the rows counts the nodes.
+        let database = arm::open(&prepared.store, &cell.settings).unwrap();
+        let write = database.begin_write().unwrap();
+        write.create_node(Vec::new(), PropMap::new()).unwrap();
+        write.commit().unwrap();
+        arm::close(database, arm::CLOSE_LIMIT).unwrap();
+        let proof = Proof::read(&prepared.proof).unwrap();
+        let proof = proof.remade(&prepared.store).unwrap();
+        fs::write(&prepared.proof, serde_json::to_string(&proof).unwrap()).unwrap();
+        quiesce::steps();
+        let said = sampled(&prepared, "rows", &cell, false).unwrap_err();
+        assert_eq!(
+            said.to_string(),
+            "the store holds 1001 nodes and 20063 edges"
+        );
+        let steps = quiesce::steps();
+        assert!(
+            steps.contains(&"rows") && !steps.contains(&"close"),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_tiny_burst_has_no_witness_where_the_engine_shows_its_work() {
+        let burst = Scenario::HeldBurst {
+            edges_per_commit: 10,
+        };
+        let cell = scenario_cell(Named::Tiny, Order::Burst, burst);
+        let prepared = Prepared::of("scenario-small", cell.clone());
+        let said = sampled(&prepared, "held", &cell, false);
+        match arm::ARM {
+            "rocksdb" => assert_eq!(
+                said.unwrap_err().to_string(),
+                "no flush and no compaction while the snapshots were held"
+            ),
+            _ => drop(said.unwrap()),
+        }
+    }
+
+    #[test]
+    fn the_largest_degree_s_reads_go_through_a_run_and_its_record() {
+        let count = 100;
+        let reads = Scenario::LargestReads { seed: 7, count };
+        let checked = scenario_cell(Named::Tiny, Order::Complete, reads);
+        let prepared = Prepared::of("scenario-largest", checked.clone());
+        let record = sampled(&prepared, "checked", &checked, false).unwrap();
+        let witness = &record.phases[0].details["report"]["witness"];
+        assert_eq!(witness["reads"]["cell"], "out-8");
+        assert_eq!(witness["reads"]["rows"], 8 * count);
+        for (at, value) in [
+            ("cell", json!("out-6")),
+            ("reads", json!(count - 1)),
+            ("rows", json!(8 * count - 1)),
+        ] {
+            let said = spoiled(&record, &|details| {
+                details["report"]["witness"]["reads"][at] = value.clone();
+            });
+            assert!(said.contains("largest degree"), "{said}");
+        }
+        let short = sampled(&prepared, "short", &checked, true);
+        assert!(short.unwrap_err().to_string().contains("as the table says"));
+        let table = Scenario::LargestReads {
+            seed: 7,
+            count: 10_000,
+        };
+        let cell = scenario_cell(Named::Tiny, Order::Complete, table);
+        let record = sampled(&prepared, "measured", &cell, true).unwrap();
+        assert!(record.byte_notes.unwrap().contains("side file"));
+
+        let mut run = asked(&checked, &prepared.proof);
+        let admitted = |run: &Run| {
+            let Source::Fixture(input) = &run.cell.input else {
+                panic!("not a fixture");
+            };
+            let store = prepared.copy("unnamed");
+            let said = admit(&store, run, input, &Mode::Check);
+            fs::remove_dir_all(&store)
+                .or_else(|_| fs::remove_file(&store))
+                .unwrap();
+            said.err().map(|error| error.to_string())
+        };
+        assert_eq!(
+            admitted(&run).unwrap(),
+            "no side file for the scenario's samples"
+        );
+        run.supplied.series = run.supplied.base_proof.clone();
+        assert_eq!(admitted(&run).unwrap(), "the side file is there already");
+        let folder = prepared.scratch.0.to_str().unwrap().to_owned();
+        run.supplied.record = Some(format!("{folder}/record"));
+        run.supplied.engine_log = Some(format!("{folder}/engine-log"));
+        for (side, why) in [
+            (format!("{folder}/unnamed/side"), "inside the store"),
+            (format!("{folder}/none/side"), "the side file: "),
+            (format!("{folder}/record"), "another of the run's files"),
+            (
+                format!("{folder}/record.part"),
+                "another of the run's files",
+            ),
+            (
+                format!("{folder}/./engine-log"),
+                "another of the run's files",
+            ),
+        ] {
+            run.supplied.series = Some(side);
+            let said = admitted(&run).unwrap();
+            assert!(said.contains(why), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_run_file_names_a_memory_scenario_and_nothing_it_does_not_have() {
+        let phase = |text: &str| serde_json::from_str::<Phase>(text);
+        for (text, scenario) in [
+            (
+                r#"{"kind":"memory","scenario":"held_burst","edges_per_commit":10}"#,
+                Scenario::HeldBurst {
+                    edges_per_commit: 10,
+                },
+            ),
+            (
+                r#"{"kind":"memory","scenario":"release_compaction","edges_per_commit":10}"#,
+                Scenario::ReleaseCompaction {
+                    edges_per_commit: 10,
+                },
+            ),
+            (
+                r#"{"kind":"memory","scenario":"largest_reads","seed":7,"count":100}"#,
+                Scenario::LargestReads {
+                    seed: 7,
+                    count: 100,
+                },
+            ),
+        ] {
+            assert_eq!(phase(text).unwrap(), Phase::Memory(scenario));
+            let written = serde_json::to_string(&Phase::Memory(scenario)).unwrap();
+            assert_eq!(written, text);
+            assert!(phase(&text.replace('}', r#","extra":1}"#)).is_err());
+        }
+        let file = json!({
+            "scope": "test", "cell": scenario_cell(
+                Named::Tiny,
+                Order::Complete,
+                Scenario::LargestReads { seed: 7, count: 100 },
+            ),
+            "repetition": 0, "session": "s", "binary_sha256": "0".repeat(64),
+            "supplied": {"series": "side"},
+        });
+        let run: Run = serde_json::from_value(file).unwrap();
+        assert_eq!(run.supplied.series.as_deref(), Some("side"));
+    }
+
+    #[test]
+    fn a_memory_scenario_shares_its_run_with_nothing() {
+        let reads = Scenario::LargestReads { seed: 7, count: 1 };
+        let good = scenario_cell(Named::Tiny, Order::Complete, reads);
+        let prepared = Prepared::of("scenario-alone", good.clone());
+        let why = |cell: &Cell| {
+            let said = expect_cell(&asked(cell, &prepared.proof));
+            said.unwrap_err().to_string()
+        };
+        let mut warmed = good.clone();
+        warmed.warm = true;
+        assert_eq!(why(&warmed), SCENARIO_WARM);
+        let mut unwaited = good.clone();
+        unwaited.disk_waits = false;
+        assert_eq!(why(&unwaited), SCENARIO_UNWAITED);
+        for other in [
+            Phase::Memory(reads),
+            read("point-hit", 1),
+            Phase::Maintain {},
+            apply(WritePath::Ingest, 1, 90),
+        ] {
+            let mut cell = good.clone();
+            cell.phases.push(other);
+            assert_eq!(why(&cell), ALONE);
+        }
+        let mut streamed = good.clone();
+        streamed.input = stream_input().into();
+        assert!(why(&streamed).contains("of a fixture"));
     }
 
     #[test]

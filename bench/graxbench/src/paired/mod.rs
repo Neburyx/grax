@@ -20,7 +20,6 @@ mod identity;
 mod latency;
 mod lookup;
 pub mod memory;
-#[cfg(test)]
 mod memory_series;
 mod observe;
 mod parity;
@@ -29,7 +28,6 @@ pub mod quiesce;
 mod read_phase;
 mod reads;
 pub mod record;
-#[cfg(test)]
 mod scenario;
 mod second;
 pub mod settings;

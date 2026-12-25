@@ -17,7 +17,7 @@ impl Series {
     /// governor and nothing of the store.
     pub fn sampler<'a>(
         database: &Database,
-        read: &'a Read,
+        read: &'a Read<'a>,
     ) -> impl FnMut() -> Taken + Send + 'a {
         let governor = database.governor().clone();
         move || {

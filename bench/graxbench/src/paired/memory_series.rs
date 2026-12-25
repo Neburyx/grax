@@ -29,7 +29,7 @@ use crate::arm;
 mod series_arm;
 
 /// Reads a file of the host, from any thread.
-pub type Read = dyn Fn(&str) -> io::Result<String> + Sync;
+pub type Read<'a> = dyn Fn(&str) -> io::Result<String> + Sync + 'a;
 
 /// One line of the side file.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

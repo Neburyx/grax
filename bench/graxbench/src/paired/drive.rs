@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     disk, engine_log, engine_records,
+    fixture::Order,
     fixture_run::{self, Admitted, FixtureInput},
     fixture_store,
     gate::{Mode, Run},
@@ -34,6 +35,7 @@ use super::{
         Filter, MaintainDetails, PhaseRecord, QuiesceDetails, Record, RunMode, SkippedLookup,
         TakenLookup, GAP_FIGURE, LOOKUP_FIGURE, RUN_FIGURES,
     },
+    scenario::{self, Scenario, Witness},
     second::{
         Base, Edge, Grouping, Interval, Loaded, Payload, Property, State, StateBuilder, Stream,
         HOLDOUT, RELATION_TYPES, TUNING,
@@ -149,6 +151,8 @@ pub enum Phase {
         seed: u64,
         count: u64,
     },
+    /// One memory scenario of the fixture, its samples written to the side file.
+    Memory(Scenario),
 }
 
 /// What the store must hold at one point, and the grouping of the commits that led there from the
@@ -265,6 +269,7 @@ pub(super) fn expect_from(
                 answers.push(expected_answers(&stream, held, seed, count));
             }
             Phase::Read { .. } => return Err("a read is of a fixture".into()),
+            Phase::Memory(_) => return Err("a memory scenario is of a fixture".into()),
         }
     }
     Ok(Expected {
@@ -611,6 +616,9 @@ const BYTE_NOTES: &str = "process_wchar_bytes is what the process passed to writ
      compaction runs, and so is the close's growth. A post-burst lookup's gap_nanos holds the \
      readings of the engine's backlog and memory, and RocksDB's background work goes on during \
      them";
+/// Added to the notes of a run that wrote a side file.
+const SERIES_NOTE: &str = ". This run wrote a memory scenario's samples to a side file, so its \
+     write bytes hold that file's too";
 
 /// Said of a warmed lookup of a store seen quiet without `maintain`.
 const WARMED_BEFORE_QUIESCENCE: &str =
@@ -947,6 +955,113 @@ pub fn drive(
                 }
                 phases.push(record);
             }
+            Phase::Memory(asked) => {
+                let Held::Fixture(admitted) = &held else {
+                    return Err("a memory scenario is of a fixture".into());
+                };
+                // So that no work left over from before the scenario can be its witness.
+                quiesce::step("quiet start");
+                quiesce::await_quiescence(
+                    &database,
+                    &RULE,
+                    &mut *sources.clock,
+                    &mut *sources.pause,
+                )?;
+                quiesce::step("scenario");
+                let side = run.supplied.series.as_deref();
+                let side = Path::new(side.ok_or("no side file for the scenario's samples")?);
+                let read = sources.read;
+                let interval = scenario::INTERVAL;
+                let mut series = scenario::start(path, side, &database, read)?;
+                let witness = if let Scenario::LargestReads { .. } = asked {
+                    let planned = reads.next().ok_or("a read with no expected answers")?;
+                    let cell = admitted.cell(&planned.cell)?;
+                    let reads =
+                        scenario::repeated(&mut series, &database, interval, read, cell, planned)?;
+                    Witness::LargestReads { reads }
+                } else {
+                    let per_commit = asked.burst().ok_or("a scenario with no burst")?;
+                    let end = admitted.fixture.edges(Order::Burst);
+                    let mut latencies = Histogram::new();
+                    let measuring = run_mode == RunMode::Measure;
+                    let mut grouping = 0;
+                    let whole = from..end;
+                    let burst = |database: &Database,
+                                 hold_one: &mut dyn FnMut() -> Outcome<()>|
+                     -> Outcome<()> {
+                        // Timed for the run's span of writing only: a scenario's burst has no
+                        // commit figures, so the histogram is dropped.
+                        for ids in runs(from..end, per_commit) {
+                            let timed = match measuring {
+                                true => {
+                                    let clock: &mut dyn FnMut() -> Duration = &mut *sources.clock;
+                                    Some((clock, &mut latencies))
+                                }
+                                false => None,
+                            };
+                            let (first, last) = (ids.start, ids.end);
+                            let made = commit(database, held.rows(ids)?, WritePath::Ingest, timed)?;
+                            if made.first != first {
+                                return Err("the store gave an edge another id".into());
+                            }
+                            if let Some((start, end)) = made.span {
+                                written = Some((written.map_or(start, |span| span.0), end));
+                            }
+                            commits = made.sequence;
+                            grouping = grouped(grouping, commits, made.first, made.count);
+                            if scenario::completes_quarter(&whole, &(first..last)) {
+                                hold_one()?;
+                            }
+                        }
+                        quiesce::await_quiescence(
+                            database,
+                            &RULE,
+                            &mut *sources.clock,
+                            &mut *sources.pause,
+                        )?;
+                        Ok(())
+                    };
+                    let mut was_held = scenario::held(
+                        &mut series,
+                        &database,
+                        interval,
+                        scenario::HOLD,
+                        read,
+                        cell.disk_waits,
+                        burst,
+                    )?;
+                    if !measuring {
+                        was_held.returned_after_ms = None;
+                    }
+                    groupings.push(grouping);
+                    from = end;
+                    let witness = match asked {
+                        Scenario::ReleaseCompaction { .. } => {
+                            let compaction = scenario::compacted(
+                                &mut series,
+                                &mut database,
+                                interval,
+                                &RULE,
+                                read,
+                            )?;
+                            Witness::ReleaseCompaction {
+                                held: was_held,
+                                compaction: Box::new(compaction),
+                            }
+                        }
+                        _ => Witness::HeldBurst { held: was_held },
+                    };
+                    // The rows the burst left, while the store it was written to is still open.
+                    if run_mode == RunMode::Check {
+                        quiesce::step("rows");
+                        fixture_store::check(&database, &admitted.fixture, Order::Burst, end)?;
+                    }
+                    witness
+                };
+                let report = scenario::finish(side, witness)?;
+                let details = scenario::Details { asked, report };
+                phases.push(PhaseRecord::new("memory", &details, Figures::new())?);
+            }
         }
     }
     let stopped = (run_mode == RunMode::Measure).then(|| (sources.clock)());
@@ -1070,7 +1185,14 @@ pub fn drive(
         end_memory_at: (run_mode == RunMode::Measure).then(|| END_MEMORY_AT.into()),
         pressure,
         byte_window: (run_mode == RunMode::Measure).then(|| BYTE_WINDOW.into()),
-        byte_notes: (run_mode == RunMode::Measure).then(|| BYTE_NOTES.into()),
+        byte_notes: (run_mode == RunMode::Measure).then(|| {
+            let sampled = cell
+                .phases
+                .iter()
+                .any(|phase| matches!(phase, Phase::Memory(_)));
+            let series = if sampled { SERIES_NOTE } else { "" };
+            format!("{BYTE_NOTES}{series}")
+        }),
         quiescence: (run_mode == RunMode::Measure).then(|| arm::quiescence(cell.disk_waits)),
         persist: (run_mode == RunMode::Measure).then(|| arm::persist(cell.disk_waits)),
         engine_log_sha256: engine_log,
@@ -1224,7 +1346,7 @@ pub(in crate::paired) mod tests {
         run: &Run,
         expected: &Expected,
         clock: &mut dyn FnMut() -> Duration,
-        read: &dyn Fn(&str) -> io::Result<String>,
+        read: &(dyn Fn(&str) -> io::Result<String> + Sync),
         ended: &mut dyn FnMut() -> Outcome<()>,
     ) -> Outcome<Record> {
         let sources = Sources {
@@ -1889,9 +2011,9 @@ pub(in crate::paired) mod tests {
                 .count()
         };
         let before = logs();
-        let samples = std::cell::Cell::new(0);
+        let samples = AtomicU32::new(0);
         let read = |file: &str| {
-            samples.set(samples.get() + u32::from(file == "/proc/self/io"));
+            samples.fetch_add(u32::from(file == "/proc/self/io"), Ordering::SeqCst);
             proc(file)
         };
         let sources = Sources {
@@ -1915,7 +2037,7 @@ pub(in crate::paired) mod tests {
             told += 1;
             // All three samples are taken, the log is not yet copied, and only the run's own
             // open has set a log aside.
-            assert_eq!(samples.get(), 3);
+            assert_eq!(samples.load(Ordering::SeqCst), 3);
             let kept = asked.supplied.engine_log.as_ref().unwrap();
             let empty = fs::metadata(kept).map(|kept| kept.len()).ok();
             assert_eq!(empty, arm::HAS_ENGINE_LOG.then_some(0));
@@ -1938,10 +2060,10 @@ pub(in crate::paired) mod tests {
         let expected = expected(&cell);
         let path = loaded(&scratch, &cell);
         // The third reading of the process's counters is the one after the close.
-        let samples = std::cell::Cell::new(0);
+        let samples = AtomicU32::new(0);
         let read = |file: &str| {
-            samples.set(samples.get() + u32::from(file == "/proc/self/io"));
-            let closed = samples.get() == 3;
+            samples.fetch_add(u32::from(file == "/proc/self/io"), Ordering::SeqCst);
+            let closed = samples.load(Ordering::SeqCst) == 3;
             match file {
                 "/proc/self/status" if closed => {
                     Ok("VmHWM: 90 kB\nVmRSS: 30 kB\nRssAnon: 10 kB\nRssFile: 20 kB\n".into())
@@ -2129,7 +2251,7 @@ pub(in crate::paired) mod tests {
         );
     }
 
-    fn measuring(cell: &Cell) -> Mode {
+    pub(in crate::paired) fn measuring(cell: &Cell) -> Mode {
         authorised(&asked(cell), &unfiltered(), None)
     }
 
@@ -2144,7 +2266,7 @@ pub(in crate::paired) mod tests {
         Mode::Measure(authorised.unwrap())
     }
 
-    type Read<'a> = &'a dyn Fn(&str) -> io::Result<String>;
+    type Read<'a> = &'a (dyn Fn(&str) -> io::Result<String> + Sync);
 
     #[test]
     fn a_measuring_run_that_could_make_no_record_writes_nothing() {
@@ -2270,13 +2392,13 @@ pub(in crate::paired) mod tests {
                 .count()
         };
         let before = set_aside();
-        let read_under = std::cell::Cell::new(0);
+        let read_under = AtomicU32::new(0);
         let sources = Sources {
             clock: &mut || Duration::ZERO,
             pause: &mut pause,
             read: &|source| {
                 if source.ends_with("memory.peak") {
-                    read_under.set(set_aside());
+                    read_under.store(set_aside() as u32, Ordering::Relaxed);
                 }
                 proc(source)
             },
@@ -2296,7 +2418,8 @@ pub(in crate::paired) mod tests {
         let ended = &mut || Ok(());
         drive(&path, &asked, &expected, &mode, context, sources, ended).unwrap();
         // The measured open set one log aside, and the reopen after the reading another.
-        assert_eq!((read_under.get(), set_aside()), (before + 1, before + 2));
+        let read_under = read_under.load(Ordering::Relaxed) as usize;
+        assert_eq!((read_under, set_aside()), (before + 1, before + 2));
     }
 
     #[test]

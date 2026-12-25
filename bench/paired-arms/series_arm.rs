@@ -12,7 +12,7 @@ impl Series {
     /// Takes one sample of the process, the governor and the engine, from any thread.
     pub fn sampler<'a>(
         database: &'a Database,
-        read: &'a Read,
+        read: &'a Read<'a>,
     ) -> impl FnMut() -> Taken + Send + 'a {
         move || {
             let figures = process(database.governor(), read);

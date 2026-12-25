@@ -8,6 +8,7 @@ use grax_storage::Database;
 
 use super::{
     gate::Mode,
+    memory_series::Read as Reader,
     prepared::Proof,
     read_phase::{self, Planned},
     reads::Read,
@@ -31,7 +32,7 @@ pub(super) fn warm_up_nodes(nodes: u64) -> impl Iterator<Item = u64> {
 pub struct Sources<'a> {
     /// Time since any fixed point.
     pub clock: &'a mut dyn FnMut() -> Duration,
-    pub read: &'a dyn Fn(&str) -> io::Result<String>,
+    pub read: &'a Reader<'a>,
     pub pause: &'a mut dyn FnMut(Duration),
 }
 

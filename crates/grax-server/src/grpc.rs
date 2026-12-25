@@ -56,6 +56,7 @@ use http_body::Frame;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_stream::Stream;
+use tokio_stream::StreamExt as _;
 use tonic::codegen::{http, BoxFuture, Service as TowerService};
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Request, Response, Status};
@@ -77,6 +78,7 @@ use crate::query_registry::{QueryHandle, QueryRegistration, QueryTerminalOutcome
 use crate::read_executor::ServerReadBatch;
 use crate::resolver::ResolvedStatementOutcome;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome};
+use crate::write_limit::{ConnectionHandle, InCall, WriteLimited};
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadHandle};
 
 /// The metadata key carrying the server-owned correlation id on every adapter-built [`Status`], and —
@@ -1882,6 +1884,10 @@ where
             let start = Instant::now();
             let (mut parts, body) = req.into_parts();
             let rpc = rpc_name_from_path(parts.uri.path());
+            let call = parts
+                .extensions
+                .get::<ConnectionHandle>()
+                .map(ConnectionHandle::call);
 
             // Replace any client-supplied `x-request-id` with the server-owned value, so the handler and
             // its query/writer-outcome logs all join on the id the server controls.
@@ -1961,7 +1967,8 @@ where
             }
 
             // (4) Correlate the response; a handler-reached request already logged its own event.
-            Ok(correlate_response(response, &request_id, rpc, start))
+            let response = correlate_response(response, &request_id, rpc, start);
+            Ok(response.map(|body| tonic::body::Body::new(InCall { body, _call: call })))
         })
     }
 }
@@ -2135,12 +2142,19 @@ fn build_grpc_graceful(
     let checks = Arc::clone(&service);
     let svc = GrpcAdapter::new(service, cfg).into_service();
     let svc = crate::request_checks::grpc_service(&checks, svc);
+    let limit = checks.slow_client_timeout();
 
     async move {
         tonic::transport::Server::builder()
             .serve_with_incoming_shutdown(
                 svc,
-                TcpListenerStream::new(listener),
+                TcpListenerStream::new(listener).map(move |stream| {
+                    let mut stopping = checks.listener_control().subscribe();
+                    stream.map(|stream| {
+                        WriteLimited::new(stream, limit)
+                            .closing_on(Box::pin(async move { stopping.wait_for_stop().await }))
+                    })
+                }),
                 async move { receiver.wait_for_stop().await }, // async move OWNS receiver (Send+'static)
             )
             .await

@@ -1053,7 +1053,9 @@ rows have been converted and yielded, releasing on the next poll or on drop (ADR
 one engine batch plus one bounded message and adds **no** extra adapter queue — it rides HTTP/2 flow
 control plus the existing bounded engine channel. If a single row cannot fit its own bounded message,
 the stream ends with a `ResponseBufferOverflow` Status. A slow consumer stalls downstream polling; the
-already-bounded engine channel then applies the existing slow-client timeout/reclamation. Client
+already-bounded engine channel then applies the existing slow-client timeout/reclamation. A
+connection whose socket takes nothing for that timeout while the server has bytes for it is closed,
+with every call on it, over HTTP as over gRPC. Client
 disconnect (body drop) drops the stream, which drops the read handle, cancels the producer, and
 releases its snapshot/permit/reservations. The effective normalized request deadline (from HTTP input,
 gRPC metadata/protobuf input, or server default) bounds BOTH the wait for

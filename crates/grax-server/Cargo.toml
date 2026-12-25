@@ -46,6 +46,9 @@ tonic = { workspace = true, features = ["codegen", "server"] }
 tonic-prost.workspace = true
 # `TcpListenerStream` for `serve_with_incoming` (Slice 19.3 listener). `net` only.
 tokio-stream.workspace = true
+# A send that bypasses the runtime's writability, for the listeners' write limit. Already present
+# through axum/hyper.
+socket2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The host's SIGINT and SIGTERM, read on a thread of its own.
@@ -60,9 +63,7 @@ rustix.workspace = true
 # unified on for this crate's own test and bench targets by the self dev-dependency below, so no
 # gate stage or command line names it.
 occupier-hold = []
-# Test seam: `GRAX_HOST_SELECTOR` names a failure or a hold. Unified on as `occupier-hold` is, which
-# the read hold needs. `cargo xtask production-binary` checks that the release server holds none of the
-# texts of `src/host/seam_texts.rs`.
+# Test seam: `GRAX_HOST_SELECTOR` names a failure of the start. Unified on as `occupier-hold` is.
 host-selectors = []
 
 [build-dependencies]

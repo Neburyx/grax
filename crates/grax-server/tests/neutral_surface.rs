@@ -1,15 +1,24 @@
 //! No name of the public surface carries a storage engine's brand. Each source is read from the
 //! real artifact by a function which returns names, and one rule judges them all.
 //!
+//! Not judged: names in tests and documentation, the library's Rust API, the client's (`grax-cli`)
+//! command line, and metric label values, one of which names the engine.
+//!
 //! Left out: `GRAX_HOST_SELECTOR` and `GRAX_HOST_HOLD_DIR`, which only a build with the test seam
 //! `host-selectors` reads.
 
 use std::path::{Path, PathBuf};
 
+use axum::body::{to_bytes, Body};
+use axum::http::Request;
+use grax::Database;
+use grax_server::{router, ExecutionService, ServerConfig};
+use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::fixtures::{all_cases, FixtureEncoding};
 use prost::Message as _;
 use prost_types::{DescriptorProto, EnumDescriptorProto, FileDescriptorSet};
 use serde_json::{json, Value};
+use tower::ServiceExt as _;
 
 const BRANDS: [&str; 5] = ["rocks", "rocksdb", "redb", "leveldb", "lmdb"];
 const WHOLE_WORD_BRAND: &str = "sled";
@@ -24,22 +33,84 @@ const LEGACY_KEY_FILES: [&str; 2] = [
     "xtask/src/perf_gate/evidence.rs",
 ];
 
-type Source = (&'static str, fn() -> Vec<String>);
+/// One source of names: how the real artifact is read, and the same reading of that artifact with
+/// a branded name planted in it, so that no source can be added without the proof that it is read.
+struct Source {
+    name: &'static str,
+    read: fn() -> Vec<String>,
+    planted: fn() -> Vec<String>,
+    /// What the check reports of the planted artifact.
+    reported: &'static str,
+}
 
-/// Each source read from the real artifact.
-const SOURCES: [Source; 6] = [
-    ("proto", || proto_names(&descriptor())),
-    ("accepted members", || {
-        accepted_member_names(&grax_wire::accepted_members())
-    }),
-    ("emitted documents", || emitted_names(&documents())),
-    ("configuration", || {
-        configuration_names(&grax_server::configuration_surface_names())
-    }),
-    ("routes", || route_names(ROUTER_SOURCE)),
-    ("metric names", || {
-        metric_names(&grax_server::scrape_metric_names())
-    }),
+const SOURCES: [Source; 7] = [
+    Source {
+        name: "proto",
+        read: || proto_names(&descriptor()),
+        planted: planted_proto_field,
+        reported: "rocksdb_bytes",
+    },
+    Source {
+        name: "accepted members",
+        read: || accepted_member_names(&grax_wire::accepted_members()),
+        planted: || {
+            let mut members = grax_wire::accepted_members();
+            members.push("rocks_stall");
+            accepted_member_names(&members)
+        },
+        reported: "rocks_stall",
+    },
+    Source {
+        name: "emitted documents",
+        read: || emitted_names(&documents()),
+        planted: || emitted_names(&with_member(documents(), "rocks_stall")),
+        reported: "rocks_stall",
+    },
+    Source {
+        name: "live answers",
+        read: || emitted_names(&live_answers()),
+        // A capability id is a value, and the live advertisement is where the server lists them.
+        planted: || {
+            let mut answers = live_answers();
+            let entries = answers
+                .iter_mut()
+                .find_map(|answer| answer.pointer_mut("/capabilities/entries"))
+                .and_then(Value::as_array_mut)
+                .expect("an advertisement");
+            entries[0]["id"] = json!("cap.v2.redb_cache");
+            emitted_names(&answers)
+        },
+        reported: "cap.v2.redb_cache",
+    },
+    Source {
+        name: "configuration",
+        read: || configuration_names(&grax_server::configuration_surface_names()),
+        planted: || {
+            let mut names = grax_server::configuration_surface_names();
+            names.push("storage.redb_cache_bytes".to_owned());
+            configuration_names(&names)
+        },
+        reported: "storage.redb_cache_bytes",
+    },
+    Source {
+        name: "routes",
+        read: || route_names(ROUTER_SOURCE),
+        planted: || {
+            let planted = format!("{ROUTER_SOURCE}\n.route(\n    \"/rocksdb/stats\", get(stats))");
+            route_names(&planted)
+        },
+        reported: "/rocksdb/stats",
+    },
+    Source {
+        name: "metric names",
+        read: || metric_names(&grax_server::scrape_metric_names()),
+        planted: || {
+            let mut names = grax_server::scrape_metric_names();
+            names.push("store_rocksdb_wal_bytes");
+            metric_names(&names)
+        },
+        reported: "store_rocksdb_wal_bytes",
+    },
 ];
 
 const ROUTER_SOURCE: &str = include_str!("../src/http.rs");
@@ -173,6 +244,57 @@ fn documents() -> Vec<Value> {
     documents
 }
 
+fn planted_proto_field() -> Vec<String> {
+    let mut set = descriptor();
+    let message = set
+        .file
+        .iter_mut()
+        .find_map(|file| file.message_type.first_mut())
+        .expect("a message");
+    message.field.push(prost_types::FieldDescriptorProto {
+        name: Some("rocksdb_bytes".to_owned()),
+        ..Default::default()
+    });
+    proto_names(&set)
+}
+
+fn with_member(mut documents: Vec<Value>, name: &str) -> Vec<Value> {
+    let object = documents
+        .iter_mut()
+        .find_map(Value::as_object_mut)
+        .expect("an object document");
+    object.insert(name.to_owned(), json!(1));
+    documents
+}
+
+/// `GET /health` and `GET /ready` of a started service: the fixtures hold made-up advertisements.
+fn live_answers() -> Vec<Value> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let target = TemporaryDatabaseTarget::reserve("neutral-live").expect("a target");
+        let authority = TemporaryCleanupAuthority::new(target);
+        let database = Database::create(authority.path().expect("a path")).expect("a database");
+        let service =
+            ExecutionService::start(database, ServerConfig::default()).expect("a service");
+        let mut answers = Vec::new();
+        for path in ["/health", "/ready"] {
+            let request = Request::get(path)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .expect("a request");
+            let app = router(service.clone(), 1_000_000);
+            let body = app.oneshot(request).await.expect("an answer").into_body();
+            let bytes = to_bytes(body, usize::MAX).await.expect("a body");
+            answers.push(serde_json::from_slice(&bytes).expect("a JSON answer"));
+        }
+        grax_server::shutdown(service).await.expect("a shutdown");
+        answers
+    })
+}
+
 fn walk(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::Object(members) => {
@@ -276,10 +398,18 @@ fn legacy_key_findings(files: &[(String, String)]) -> Vec<String> {
 
 #[test]
 fn the_real_surface_names_no_engine() {
-    for (source, names) in SOURCES {
-        let names = names();
-        assert!(!names.is_empty(), "{source}: nothing was read");
-        assert_eq!(offenders(&names), Vec::<String>::new(), "{source}");
+    for source in &SOURCES {
+        let names = (source.read)();
+        assert!(!names.is_empty(), "{}: nothing was read", source.name);
+        assert_eq!(offenders(&names), Vec::<String>::new(), "{}", source.name);
+    }
+}
+
+#[test]
+fn a_planted_violation_in_each_source_is_reported() {
+    for source in &SOURCES {
+        let names = (source.planted)();
+        assert_eq!(offenders(&names), [source.reported], "{}", source.name);
     }
 }
 
@@ -295,13 +425,14 @@ fn the_sources_hold_the_operator_names() {
         ("metric names", "store_operator_requests_total"),
         ("metric names", "store_operator_last_duration_seconds"),
         ("metric names", "store_operator_in_progress"),
+        ("live answers", "cap.v2.wire_format"),
     ] {
-        let (_, names) = SOURCES
+        let names = SOURCES
             .iter()
-            .find(|(found, _)| *found == source)
+            .find(|found| found.name == source)
             .expect("a source");
         assert!(
-            names().iter().any(|found| found == name),
+            (names.read)().iter().any(|found| found == name),
             "{source}: {name}"
         );
     }
@@ -382,36 +513,6 @@ fn a_planted_nested_type_is_reported() {
 }
 
 #[test]
-fn a_planted_proto_field_is_reported() {
-    let mut set = descriptor();
-    let message = set
-        .file
-        .iter_mut()
-        .find_map(|file| file.message_type.first_mut())
-        .expect("a message");
-    message.field.push(prost_types::FieldDescriptorProto {
-        name: Some("rocksdb_bytes".to_owned()),
-        ..Default::default()
-    });
-    assert_eq!(offenders(&proto_names(&set)), ["rocksdb_bytes"]);
-}
-
-#[test]
-fn a_planted_json_member_is_reported() {
-    let mut planted = documents();
-    let object = planted
-        .iter_mut()
-        .find_map(Value::as_object_mut)
-        .expect("an object document");
-    object.insert("rocks_stall".to_owned(), json!(1));
-    assert_eq!(offenders(&emitted_names(&planted)), ["rocks_stall"]);
-
-    let mut members = grax_wire::accepted_members();
-    members.push("rocks_stall");
-    assert_eq!(offenders(&accepted_member_names(&members)), ["rocks_stall"]);
-}
-
-#[test]
 fn only_the_value_of_storage_engine_may_name_the_engine() {
     let allowed = [json!({"storage_engine": "rocksdb"})];
     assert_eq!(offenders(&emitted_names(&allowed)), Vec::<String>::new());
@@ -419,22 +520,6 @@ fn only_the_value_of_storage_engine_may_name_the_engine() {
     assert_eq!(offenders(&emitted_names(&elsewhere)), ["rocksdb"]);
     let nested = [json!({"storage_engine": {"name": "redb"}})];
     assert_eq!(offenders(&emitted_names(&nested)), ["redb"]);
-}
-
-#[test]
-fn a_planted_configuration_key_is_reported() {
-    let mut names = grax_server::configuration_surface_names();
-    names.push("storage.redb_cache_bytes".to_owned());
-    assert_eq!(
-        offenders(&configuration_names(&names)),
-        ["storage.redb_cache_bytes"]
-    );
-}
-
-#[test]
-fn a_planted_route_is_reported() {
-    let planted = format!("{ROUTER_SOURCE}\n.route(\n    \"/rocksdb/stats\", get(stats))");
-    assert_eq!(offenders(&route_names(&planted)), ["/rocksdb/stats"]);
 }
 
 #[test]
@@ -453,15 +538,6 @@ fn a_third_source_of_the_old_key_is_reported() {
 }
 
 #[test]
-fn a_planted_metric_name_is_reported() {
-    let mut names = grax_server::scrape_metric_names();
-    assert!(
-        names.contains(&"store_scheduler_state"),
-        "a scheduler family"
-    );
-    names.push("store_rocksdb_wal_bytes");
-    assert_eq!(
-        offenders(&metric_names(&names)),
-        ["store_rocksdb_wal_bytes"]
-    );
+fn the_metric_names_hold_a_scheduler_family() {
+    assert!(grax_server::scrape_metric_names().contains(&"store_scheduler_state"));
 }

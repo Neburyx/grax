@@ -1295,10 +1295,9 @@ pub(crate) enum RecoverableFailure {
     /// A write was saved and its result could not be shown: exit code 3, so that a script does not
     /// read it as a write to repeat. Outranks `Occurred` for that reason.
     CommittedNotShown,
-    /// A classified remote mutation whose actual application state cannot be determined (AC6). Two
-    /// production sources feed it via `recoverable_failure_for`: `StatementFailure::OutcomeUnknown`
-    /// and `RemoteMutation(ProtocolOrConsumer(..))`. Outranks `Occurred`: an uncertain outcome is a
-    /// strictly worse signal to lose than a known, definitive failure.
+    /// A classified mutation whose actual application state cannot be determined (AC6). Fed via
+    /// `recoverable_failure_for`, which says which failures these are. Outranks `Occurred`: an
+    /// uncertain outcome is a strictly worse signal to lose than a known, definitive failure.
     OutcomeUnknown,
 }
 
@@ -1344,7 +1343,7 @@ const EXIT_COMMITTED_NOT_SHOWN: u8 = 3;
 /// Maps a statement's failure to its contribution to a run's accumulated [`RecoverableFailure`]
 /// (Phase 6 Slice 5, sub-slice 5c, Story 16, AC6).
 ///
-/// Two failures leave a mutation's application state undetermined and so contribute `OutcomeUnknown`:
+/// These leave a mutation's application state undetermined and so contribute `OutcomeUnknown`:
 /// `StatementFailure::OutcomeUnknown` itself, and
 /// `RemoteMutation(ProtocolOrConsumer(..))`. Sub-slice 5e's holistic review found the second one
 /// mapped to `Occurred`, i.e. exit code 1 -- indistinguishable, to a script, from a write that

@@ -430,7 +430,8 @@ All of this is [Grax decision (§9.14)] (openCypher defines no abstract syntax o
   `NULL`, except where a writing statement fails instead (`value-semantics.md` §2).
 - `+` adds two numbers. With a string on one side and a string, number or boolean on the other it
   joins their text. Other operands, lists among them, and integer overflow yield `NULL`; in a
-  write clause or a `WITH` item of a writing statement the statement fails instead (`value-semantics.md` §2).
+  write clause, a `WITH` item or a sort key of a `WITH` of a writing statement the statement fails instead
+  (`value-semantics.md` §2).
 - Returning a list that `collect` built copies it, so it needs about twice the list's size of the
   statement's memory budget.
 - The variable of a variable-length relationship is a list of relationships.

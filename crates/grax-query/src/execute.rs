@@ -3847,14 +3847,14 @@ where
 
     /// The closure for a sort key, over an explicit **owned** scope: keys resolve against the
     /// projection's *output* columns / next-segment scope, not the pattern scope. A property that
-    /// cannot be taken is an error; in a writing statement so is any value that cannot be computed,
-    /// since the order decides which rows are written.
+    /// cannot be taken is an error; in a `WITH` of a writing statement so is any value that cannot
+    /// be computed, since the order decides which rows are carried on.
     fn project_fn_scoped(&self, expr: Expr, scope: BTreeMap<String, Slot>) -> ProjectFn<'t> {
         let view = self.view;
         let catalog = self.catalog;
         let params = self.params;
         let db = self.db;
-        let strict = self.writing;
+        let strict = self.writing && !self.terminal;
         Box::new(move |frame: &Frame| {
             let ectx = EvalCtx {
                 view,
@@ -4518,9 +4518,8 @@ where
         let mut scope = self.cur_scope.clone();
         if let PhysicalPlan::Projection { items, .. } = input {
             for (item, slot) in items.iter().zip(&self.outputs) {
-                if let (Some(name), _) | (None, ExprKind::Variable(name)) =
-                    (&item.alias, &item.expr.kind)
-                {
+                // A bare variable is in scope already, and its alias elsewhere takes the name.
+                if let Some(name) = &item.alias {
                     scope.insert(name.clone(), Slot(*slot));
                 }
             }

@@ -14,8 +14,9 @@
 //! **A value that cannot be computed** (a wrong type, integer div/mod-by-zero, integer overflow) is
 //! `NULL` where the result only selects or returns rows, and an error where [`EvalCtx::strict`] is
 //! set: a value a writing statement stores or carries on, since `NULL` there would remove a
-//! property. [`EvalCtx::strict_properties`] is that error for a property access alone: it is set in a
-//! sort key, and everywhere in a writing statement.
+//! property, and the sort keys of its `WITH`s. [`EvalCtx::strict_properties`] is that error for a
+//! property access alone: it is set in every sort key, and everywhere in a writing statement. A label
+//! test on anything but a node, relationship or `NULL` is an error in every context.
 //! A missing property, an unknown name or a `NULL` operand is `NULL` in all of them (a *float* div/mod-by-zero follows IEEE — `1.0/0.0` is
 //! `+Inf`, `1.0 % 0.0` is `NaN` — still total, and both propagate as a definite non-match in
 //! comparisons). The other `Err` this module surfaces is a genuine [`grax_storage`] read failure

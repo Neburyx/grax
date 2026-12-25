@@ -1088,3 +1088,56 @@ fn a_label_test_on_what_cannot_be_an_entity_is_refused_at_binding() {
         bind("RETURN null:P").expect("null stays null");
     });
 }
+
+#[test]
+fn a_returns_alias_takes_its_name_wherever_the_bare_variable_stands() {
+    with_two_pairs("sort-alias-and-variable", |db| {
+        for items in ["a.k AS a, a", "a, a.k AS a"] {
+            let query = format!("MATCH (a:P) RETURN {items} ORDER BY a.w");
+            let res = run_res(db, &query, &HashMap::new());
+            assert!(is_type_error(&res), "{query}: {res:?}");
+        }
+    });
+}
+
+#[test]
+fn the_sort_key_of_a_final_return_fails_only_for_a_property_or_a_label() {
+    with_two_pairs("sort-final-return", |db| {
+        for key in ["id(n)", "1 / (n - n)", "NOT n"] {
+            run_write(
+                db,
+                &format!("MATCH (a:P) SET a.hit = 1 WITH a.k AS n RETURN n ORDER BY {key}"),
+            );
+        }
+    });
+}
+
+#[test]
+fn a_bad_sort_key_over_no_rows_is_no_error() {
+    with_two_pairs("sort-no-rows", |db| {
+        let none = "MATCH (a:P) WHERE a.k = 99 WITH a.k AS n";
+        for key in ["n.w", "n:P"] {
+            let rs = run(db, &format!("{none} RETURN n ORDER BY {key}"));
+            assert!(rs.rows.is_empty());
+            run_write(db, &format!("{none} ORDER BY {key} CREATE (:P {{k: n}})"));
+        }
+        assert_eq!(nodes(db), 4);
+    });
+}
+
+#[test]
+fn a_sort_key_does_not_read_the_rows_an_earlier_where_removed() {
+    with_two_pairs("sort-filtered-rows", |db| {
+        // `v` is a number on the rows that have `w`, and the node on the others.
+        let kept = "MATCH (a:P) WITH coalesce(a.w, a) AS v, a.w AS w WHERE w IS NULL";
+        let rs = run(db, &format!("{kept} WITH v ORDER BY v.k RETURN v.k"));
+        assert_eq!(int_rows(&rs), vec![vec![10], vec![20]]);
+        run_write(
+            db,
+            &format!("{kept} WITH v ORDER BY v.k LIMIT 1 DETACH DELETE v"),
+        );
+        let mut left = int_rows(&run(db, "MATCH (n:P) RETURN n.k"));
+        left.sort();
+        assert_eq!(left, vec![vec![1], vec![2], vec![20]]);
+    });
+}

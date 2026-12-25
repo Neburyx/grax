@@ -222,7 +222,12 @@ impl Working {
         self.apply_shutdown(layer.shutdown_ms, source);
     }
 
-    fn finish(self) -> ResolvedBootstrapCandidate {
+    fn finish(mut self) -> ResolvedBootstrapCandidate {
+        // A maximum set below the built-in default lowers that default with it. A default that was
+        // set is left as written, and validation refuses it if it exceeds the maximum.
+        if self.sources[6] == BootstrapValueSource::CompiledDefault {
+            self.default_deadline = self.default_deadline.min(self.max_deadline);
+        }
         let mut config = BootstrapConfig::new(
             self.version,
             self.database_path,
@@ -320,6 +325,37 @@ mod tests {
             ),
             BootstrapQueryLayer::new(Some(11), Some(22)),
         )
+    }
+
+    #[test]
+    fn a_lower_maximum_deadline_lowers_an_unset_default_with_it() {
+        let max_only = [BootstrapOverride::new("query.max_deadline_ms", "20000")];
+        let config = resolve_bootstrap_layers(None, &[], &max_only).unwrap();
+        let server = config.config().server_config();
+        assert_eq!(server.default_query_deadline, Duration::from_secs(20));
+        assert_eq!(server.max_query_deadline, Duration::from_secs(20));
+        server.validate_query_deadline_policy().unwrap();
+
+        // A higher maximum leaves the built-in default alone, and a default that was set is kept
+        // as written, so that a contradiction is still refused.
+        let higher = [BootstrapOverride::new("query.max_deadline_ms", "400000")];
+        let config = resolve_bootstrap_layers(None, &[], &higher).unwrap();
+        assert_eq!(
+            config.config().default_query_deadline(),
+            Duration::from_secs(30)
+        );
+        let inverted = [
+            BootstrapOverride::new("query.default_deadline_ms", "30000"),
+            BootstrapOverride::new("query.max_deadline_ms", "20000"),
+        ];
+        for (environment, cli) in [(&inverted[..], &[][..]), (&inverted[..1], &inverted[1..])] {
+            let config = resolve_bootstrap_layers(None, environment, cli).unwrap();
+            config
+                .config()
+                .server_config()
+                .validate_query_deadline_policy()
+                .unwrap_err();
+        }
     }
 
     #[test]

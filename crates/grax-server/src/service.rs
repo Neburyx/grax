@@ -389,7 +389,7 @@ pub(crate) enum ServerAdminError {
     /// (→ `Busy`/429). A counted snapshot that fails to open is reported via the `Storage` variant
     /// (`StorageError::Busy` → `Busy`/429), not here.
     Admission,
-    /// A governor reservation was refused at admission (→ `ResourceLimit`/503).
+    /// A governor reservation was refused before the read ran (→ `ResourceLimit`/503).
     Resource(ResourceLimit),
     /// The shared read-admission's checked channel-slot multiplication overflowed (→
     /// `ArithmeticOverflow`/500).
@@ -530,7 +530,7 @@ pub struct ExecutionService {
     query_registry: QueryRegistry,
     /// The semaphore-bounded `spawn_blocking` read executor (Slice 10a) with its bounded FIFO admission
     /// gate (Slice 10b). Owns a clone of `db`, bounds total in-flight reads at
-    /// `config.max_inflight_reads` and reserves per-read memory at admission, gates concurrent execution
+    /// `config.max_inflight_reads` and reserves each executing read's query budget, gates concurrent execution
     /// at `config.max_read_concurrency`, and drives each read through the one canonical
     /// `grax::drive_chunked_read` recipe. Reads enter only via [`ExecutionService::execute_read`].
     read_executor: ServerReadExecutor,
@@ -1970,9 +1970,9 @@ impl ExecutionService {
     /// The statement is parsed and classified BEFORE admission (a write/DDL statement or an
     /// `EXPLAIN`/`PROFILE` modifier returns up front — this surface serves reads only), then
     /// ADMITTED through the bounded FIFO admission gate (Slice 10b): it takes a total-inflight slot
-    /// (`max_inflight_reads`) and reserves per-read memory (the `min_per_query_budget` `Query` floor +
-    /// the channel-slot bytes) BEFORE acquiring the `max_read_concurrency` execution permit, then
-    /// executes on a `spawn_blocking` task that opens its snapshot AFTER the permit. Uses the CALLER's
+    /// (`max_inflight_reads`) and reserves the channel-slot bytes BEFORE acquiring the
+    /// `max_read_concurrency` execution permit, reserves the `min_per_query_budget` `Query` floor once
+    /// it holds the permit, then executes on a `spawn_blocking` task that opens its snapshot AFTER the permit. Uses the CALLER's
     /// tokio runtime.
     ///
     /// The caller supplies no token: this method is the sole production mint for the real per-request
@@ -2638,8 +2638,8 @@ impl ExecutionService {
             .map_err(ServerAdminError::from)
     }
 
-    /// The current admission read-queue depth (Slice 10b): reads admitted+reserved (holding an inflight
-    /// slot + memory) but NOT yet holding an execution permit, INCLUDING the FIFO front waiting on the
+    /// The current admission read-queue depth (Slice 10b): reads admitted (holding an inflight
+    /// slot) but NOT yet holding an execution permit, INCLUDING the FIFO front waiting on the
     /// permit. Excludes both active reads and finished-but-undrained handles. Wired to the read
     /// executor's `QueuedGuard` RAII counter (was a literal `0` in Slice 10a).
     pub fn read_queue_depth(&self) -> usize {

@@ -326,7 +326,7 @@ async fn open_run(
     h2::client::ResponseFuture,
     h2::SendStream<Bytes>,
 ) {
-    let request = http::Request::post("http://localhost/grax.v1.Grax/Run")
+    let request = axum::http::Request::post("http://localhost/grax.v1.Grax/Run")
         .header("content-type", "application/grpc")
         .header("te", "trailers")
         .body(())

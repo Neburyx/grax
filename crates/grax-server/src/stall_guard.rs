@@ -29,9 +29,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use axum::http::HeaderMap;
 use bytes::Bytes;
 use grax_wire::WireTerminalReason;
-use http::HeaderMap;
 use http_body::Frame;
 use tokio::time::Instant;
 use tonic::Code;
@@ -82,7 +82,7 @@ pub(crate) struct Progress {
     /// HTTP/2: the call whose pieces the client takes.
     taken: Option<Arc<CallTurn>>,
     /// gRPC: what the response has still to send, given up when its read is released.
-    response: Mutex<Weak<Mutex<Option<Response>>>>,
+    response: Mutex<Weak<Mutex<Response>>>,
     /// gRPC: tells the connection whether this call waits for the server or for the client.
     turn: Option<Arc<CallTurn>>,
     /// Keeps the read from being released while a test looks at it.
@@ -517,7 +517,7 @@ mod tests {
         let mut client = Streaming::new_response(
             decoder,
             Cut { paced, code },
-            http::StatusCode::OK,
+            axum::http::StatusCode::OK,
             None,
             None,
         );

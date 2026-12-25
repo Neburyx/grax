@@ -32,7 +32,8 @@ use std::time::Duration;
 
 use axum::http::HeaderMap;
 use bytes::Bytes;
-use grax_wire::{ErrorCode, WireTerminalReason};
+use grax_core::ErrorCode;
+use grax_wire::WireTerminalReason;
 use http_body::Frame;
 use tokio::time::Instant;
 use tonic::Code;
@@ -98,6 +99,17 @@ pub(crate) type Sent = (Code, Option<ErrorCode>);
 /// Writes a response's access line, given what was sent in place of its own end, if anything was.
 pub(crate) type AccessLine = Box<dyn FnOnce(Option<Sent>) + Send>;
 
+/// Where a response's access line stands.
+#[derive(Default)]
+enum Access {
+    /// Not yet handed over.
+    #[default]
+    Awaited,
+    Kept(AccessLine),
+    /// The paced response is over: a line handed over from now is written at once.
+    Due,
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -119,7 +131,7 @@ pub(crate) struct Progress {
     /// gRPC: what was sent in place of the response's own end.
     sent: Mutex<Option<Sent>>,
     /// gRPC: the access line, kept until the response is done with where one is paced.
-    access: Mutex<Option<AccessLine>>,
+    access: Mutex<Access>,
     paced: AtomicBool,
     /// gRPC: tells the connection whether this call waits for the server or for the client.
     turn: Option<Arc<CallTurn>>,
@@ -149,11 +161,13 @@ impl Progress {
 
     /// Write the access line now, or once the paced response has been sent or given up.
     pub(crate) fn log(&self, line: AccessLine) {
-        if self.paced.load(Ordering::SeqCst) {
-            *lock(&self.access) = Some(line);
-        } else {
-            line(None);
+        let mut access = lock(&self.access);
+        if self.paced.load(Ordering::SeqCst) && !matches!(*access, Access::Due) {
+            *access = Access::Kept(line);
+            return;
         }
+        drop(access);
+        line(lock(&self.sent).take());
     }
 
     pub(crate) fn failed(&self, ending: Ending) {
@@ -474,8 +488,9 @@ impl Drop for Paced {
         // The body writes its access line as it goes.
         let body = lock(&self.response).body.take();
         drop(body);
-        let line = lock(&self.progress.access).take();
-        if let Some(line) = line {
+        // The watcher may still be dropping the body; its line is then written as it arrives.
+        let access = std::mem::replace(&mut *lock(&self.progress.access), Access::Due);
+        if let Access::Kept(line) = access {
             line(lock(&self.progress.sent).take());
         }
     }

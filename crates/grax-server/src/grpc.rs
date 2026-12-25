@@ -859,6 +859,7 @@ impl RunStream {
         start: Instant,
     ) -> Self {
         let access_request_id = request_id.clone();
+        let progress = Arc::clone(&dispatch.progress);
         RunStream {
             state: RunState::Pending(Box::new(PendingState {
                 dispatch,
@@ -876,7 +877,7 @@ impl RunStream {
                 status: Code::Ok,
                 grax_code: None,
                 reached_terminal: false,
-                progress: Arc::clone(&progress),
+                progress,
             },
         }
     }
@@ -1058,6 +1059,11 @@ impl Stream for RunStream {
                     this.access.status = status.code();
                     this.access.grax_code = error_grax_code;
                     this.access.reached_terminal = true;
+                    // Earlier messages may still be waiting for the client.
+                    this.access.progress.failed(Ending {
+                        status: status.clone(),
+                        code: error_grax_code,
+                    });
                 }
                 Poll::Ready(Some(Ok(batch)))
                     if matches!(batch.body, Some(proto::row_batch::Body::Terminal(_))) =>
@@ -2326,6 +2332,137 @@ pub(crate) async fn spawn_grpc_listener(
 #[cfg(test)]
 mod phase5_tests {
     use super::*;
+
+    /// The failure is recorded as the reading records it, while rows are still queued for a client
+    /// that takes nothing for longer than a failed read is allowed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_grpc_read_keeps_its_code_when_the_response_is_cut() {
+        use crate::querylog_capture::{begin_session, TARGET_ACCESS, TARGET_KEY};
+
+        const ROWS: usize = 4_000;
+        let capture = begin_session();
+        let db = TemporaryDatabase::create("cut-failed-read");
+        let write = db.storage().begin_write().unwrap();
+        let blob = write.intern_propkey("blob").unwrap();
+        for _ in 0..ROWS {
+            let mut properties = grax_core::PropMap::new();
+            properties.insert(blob, grax_core::Value::Str("x".repeat(8 * 1024)));
+            write.create_node(Vec::new(), properties).unwrap();
+        }
+        write.commit().unwrap();
+        let config = ServerConfig {
+            batch_channel_capacity: 1,
+            slow_client_timeout: Duration::from_secs(120),
+            ..ServerConfig::default()
+        };
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            config,
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let listener =
+            crate::listener::Listener::bind_grpc(Arc::clone(&service), GrpcConfig::default())
+                .await
+                .expect("gRPC binds");
+        let socket = tokio::net::TcpStream::connect(listener.bound_addr())
+            .await
+            .expect("connect");
+        let (connection, driven) = h2::client::handshake(socket).await.expect("a connection");
+        let driven = tokio::spawn(driven);
+
+        let handle = WireQueryHandle::from_bytes([61; 16]);
+        let run = proto::RunRequest {
+            format_version: WIRE_VERSION.0,
+            statement: "MATCH (n) RETURN n.blob AS blob".to_owned(),
+            mode: proto::ExecutionMode::Read as i32,
+            query_handle: Some(proto::wire_query_handle_to_proto(&handle)),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut message = vec![0];
+        message.extend(u32::try_from(run.len()).unwrap().to_be_bytes());
+        message.extend(run);
+        let request = http::Request::post("http://localhost/grax.v1.Grax/Run")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .expect("a request");
+        let mut connection = connection.ready().await.expect("the connection");
+        let (response, mut sent) = connection.send_request(request, false).expect("a call");
+        sent.send_data(message.into(), true).expect("the request");
+        let mut body = response.await.expect("a response").into_body();
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let failed = crate::query_registry::QueryTerminalOutcome::Error(ErrorCode::IoError);
+        service
+            .claim_query_cause_for_test(&QueryHandle::from_wire(handle), failed)
+            .expect("the read is still live");
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        let mut data = Vec::new();
+        while let Some(piece) = body.data().await {
+            let piece = piece.expect("the stream was reset");
+            body.flow_control()
+                .release_capacity(piece.len())
+                .expect("capacity");
+            data.extend_from_slice(&piece);
+        }
+        let trailers = body.trailers().await.expect("trailers").expect("a status");
+
+        // Part of the result was sent; the rest, the failure's message with it, was dropped.
+        let mut after = &data[..];
+        let mut rows = 0;
+        while let [_, a, b, c, d, rest @ ..] = after {
+            let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+            if rest.len() < length {
+                break;
+            }
+            match proto::RowBatch::decode(&rest[..length])
+                .expect("a batch")
+                .body
+            {
+                Some(proto::row_batch::Body::Rows(batch)) => rows += batch.rows.len(),
+                Some(proto::row_batch::Body::Terminal(_)) => panic!("a terminal message came"),
+                _ => {}
+            }
+            after = &rest[length..];
+        }
+        assert!(!after.is_empty(), "no message was cut");
+        assert!(rows < ROWS, "every row arrived");
+        let status = Status::from_header_map(&trailers).expect("a status");
+        assert_eq!(
+            status.code(),
+            grpc_code_for(ErrorCode::IoError),
+            "{status:?}"
+        );
+        let detail = proto::ErrorDetail::decode(status.details()).expect("a detail");
+        let expected = proto::wire_error_code_to_proto(WireErrorCode::from(ErrorCode::IoError));
+        assert_eq!(detail.code, expected as i32);
+
+        let access: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.get(TARGET_KEY).map(String::as_str) == Some(TARGET_ACCESS))
+            .collect();
+        assert_eq!(access.len(), 1, "one access event");
+        let logged = (status.code() as i32).to_string();
+        assert_eq!(access[0].get("status"), Some(&logged));
+        assert_eq!(
+            access[0].get("code").map(String::as_str),
+            Some("Some(IoError)")
+        );
+
+        driven.abort();
+        crate::shutdown(Arc::clone(&service))
+            .await
+            .expect("shutdown");
+        let _ = listener
+            .join_until(std::time::Instant::now() + Duration::from_secs(30))
+            .await;
+        drop(service);
+    }
 
     #[test]
     fn a_rows_message_counted_row_by_row_is_as_long_as_the_whole() {

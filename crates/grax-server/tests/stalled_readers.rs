@@ -9,14 +9,14 @@
 mod clients;
 
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use grax::{Database, SchedulerConfig};
 use grax_server::{ExecutionService, GrpcConfig, HttpConfig, Listener, ServerConfig};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
-use grax_wire::{proto, WireErrorCode, WireFramingPreference, WireTerminalBody};
+use grax_wire::{proto, WireFramingPreference, WireTerminalBody};
 use prost::Message as _;
 
 use clients::*;
@@ -440,93 +440,6 @@ async fn a_stalled_grpc_stream_is_released_and_its_connection_kept() {
     let (data, status) = take(stalled).await;
     assert_eq!(status, "1", "not CANCELLED");
     assert!(messages(&data).1, "the message was not cut");
-
-    driven.abort();
-    finish(service, listener, store).await;
-}
-
-/// Lines written by the server, for the access line of one call.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lines").extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Lines {
-    fn access(&self) -> Option<String> {
-        let written = String::from_utf8_lossy(&self.0.lock().expect("lines")).into_owned();
-        written
-            .lines()
-            .find(|line| line.contains("grax_server::access"))
-            .map(str::to_owned)
-    }
-}
-
-#[tokio::test]
-async fn a_failed_grpc_read_keeps_its_code_when_the_response_is_cut() {
-    let lines = Lines::default();
-    let writer = lines.clone();
-    let _logged = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish(),
-    );
-    let store = Store::seeded(ROWS).await;
-    let config = ServerConfig {
-        // Room for the reading to reach the failure with its earlier rows still to be sent.
-        batch_channel_capacity: 64,
-        slow_client_timeout: Duration::from_secs(120),
-        ..one_read()
-    };
-    let service = ExecutionService::start(store.db().clone(), config).expect("start");
-    let listener = Listener::bind_grpc(service.clone(), GrpcConfig::default())
-        .await
-        .expect("gRPC binds");
-    let socket = tokio::net::TcpStream::connect(listener.bound_addr())
-        .await
-        .expect("connect");
-    let (connection, driven) = h2::client::handshake(socket).await.expect("a connection");
-    let driven = tokio::spawn(driven);
-    let (_connection, response, mut sent) = open_run(connection).await;
-    // The sum overflows from the 1002nd row.
-    let statement = "MATCH (p:Person) RETURN p.blob AS blob, p.seq + 9223372036854774807 AS n";
-    sent.send_data(run_message(statement).into(), true)
-        .expect("the request");
-    let mut body = response.await.expect("a response").into_body();
-
-    // The client takes nothing for well over the second a read that has already failed is allowed.
-    tokio::time::sleep(Duration::from_secs(4)).await;
-
-    while let Some(piece) = body.data().await {
-        let piece = piece.expect("the stream was reset");
-        body.flow_control()
-            .release_capacity(piece.len())
-            .expect("capacity");
-    }
-    let trailers = body.trailers().await.expect("trailers").expect("a status");
-    let status = tonic::Status::from_header_map(&trailers).expect("a status");
-    let detail = proto::ErrorDetail::decode(status.details()).expect("a detail");
-    assert_eq!(
-        detail.code,
-        proto::wire_error_code_to_proto(WireErrorCode::ArithmeticOverflow) as i32,
-        "{status:?}"
-    );
-    assert!(wait_until(BOUND, || lines.access().is_some()).await);
-    let line = lines.access().expect("the access line");
-    assert!(
-        line.contains("code=Some(ArithmeticOverflow)")
-            && line.contains(&format!("status={}", status.code() as i32)),
-        "{line}"
-    );
 
     driven.abort();
     finish(service, listener, store).await;

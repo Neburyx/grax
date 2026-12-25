@@ -68,6 +68,12 @@ pub use bootstrap::{
     ValidatedBootstrapPlan, ValidatedDatabasePath, SCHEMA_V1_VALUE_KEYS,
 };
 pub use config::ServerConfig;
+
+/// Every metric name `GET /metrics` can give, for a test that checks names.
+#[doc(hidden)]
+pub fn scrape_metric_names() -> Vec<&'static str> {
+    metrics::names()
+}
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
 pub use grax_storage::{CloseLimits, CloseStep};
 pub use host::{run_host, ExitClass, HostInput, HostRun, HostStop};

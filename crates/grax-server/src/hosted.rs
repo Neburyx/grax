@@ -2611,6 +2611,33 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_compaction_stopped_by_shutdown_is_counted_as_cancelled() {
+        bounded(|| {
+            let mut run = Run::new("counted-cancelled");
+            run.commit(&runtime());
+            let (pause, running) = held_compaction(&run);
+            // Reached once the run has been cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            pause.release();
+            assert_stopped(running);
+            commits.open();
+            assert_shut_down(shutdown, &[]);
+
+            let mut text = String::new();
+            run.service.operator().metrics.write(&mut text);
+            let compaction = "store_operator_requests_total{operation=\"compaction\",";
+            let counted: Vec<_> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix(compaction))
+                .filter(|rest| !rest.ends_with(" 0"))
+                .collect();
+            assert_eq!(counted, ["outcome=\"cancelled\"} 1"]);
+        });
+    }
+
     /// The report of a shutdown that completed, and what it says of the operation it found.
     fn operation_reported(
         shutdown: Receiver<ShutdownReport>,

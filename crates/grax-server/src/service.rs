@@ -47,6 +47,7 @@ use crate::lifecycle::{
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
 };
 use crate::listener_control::{SignalStopOutcome, StopListeners};
+use crate::metrics::operator::RequestOutcome;
 use crate::metrics::{Sampler, SchedulerReport};
 use crate::operator::{Compacted, CompactionError, OperationKind, Operator, Unstarted};
 use crate::panic_hook::install_sanitizing_panic_hook;
@@ -1623,7 +1624,6 @@ impl ExecutionService {
         self.sampler.record_recovery(elapsed, log_bytes);
     }
 
-    #[cfg(test)]
     pub(crate) fn operator(&self) -> &Operator {
         &self.operator
     }
@@ -1736,7 +1736,9 @@ impl ExecutionService {
     ///
     /// See [`CompactionError`].
     pub async fn compact(&self) -> Result<grax::MaintenanceReport, CompactionError> {
-        let result = self.start_compaction()?;
+        let result = self.start_compaction().inspect_err(|_| {
+            self.operator.metrics.refused(OperationKind::Compaction);
+        })?;
         // The thread always sends before it ends.
         match result.await.ok().flatten() {
             Some(ran) => ran.map_err(CompactionError::Refused),
@@ -1795,7 +1797,9 @@ impl ExecutionService {
     ///
     /// See [`BackupError`].
     pub async fn backup(&self, label: &str) -> Result<grax::BackupReport, BackupError> {
-        let result = self.start_backup(label)?;
+        let result = self.start_backup(label).inspect_err(|_| {
+            self.operator.metrics.refused(OperationKind::Backup);
+        })?;
         // The thread always sends before it ends.
         result
             .await
@@ -1819,7 +1823,11 @@ impl ExecutionService {
                 &self.db,
                 &self._guard,
                 registration,
-                move |database, stop| backup::run(database, &destination, stop),
+                move |database, stop| {
+                    let (backed, outcome) = backup::run(database, &destination, stop);
+                    let counted = RequestOutcome::of_backup(&backed);
+                    (backed, outcome, counted)
+                },
             )
         });
         Ok(started?)

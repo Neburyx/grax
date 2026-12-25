@@ -518,12 +518,13 @@ until the poll returns.
 
 `GET /metrics` on the HTTP listener answers with the store's figures as plain text, in the
 Prometheus text format (version `0.0.4`). Like every route it has no authentication. It covers the
-store and the server's process: there are no figures about requests or their latency.
+store and the server's process: there are no figures about queries or their latency.
 
 A scrape returns what was last read and never calls the engine. It also takes the answer to whether
 the service is ready, as `GET /health` does, for the health and readiness figures and for the index
 scheduler's state, failure count and ceiling flag. The scheduler's segment and wait counters and its
-failing-work figures are read at the request. A scheduler figure with no reading is absent. The
+failing-work figures are read at the request, as are the `store_operator_` figures. A scheduler
+figure with no reading is absent. The
 figures come in groups, refreshed as follows, so a value can be that old, or older while a read is
 slow:
 
@@ -554,7 +555,8 @@ shutdown has closed admission.
   exception: for a condition that is not held they have no series and are not listed.
 - `store_metric_partial` lists a series whose value leaves something uncounted.
 - `store_signal_unimplemented` names the signals that are not published at all.
-- Counters start again from zero when the database is opened again.
+- Counters start again from zero when the database is opened again, except the `store_operator_`
+  ones, which count since the process started.
 
 | Metric | Meaning |
 |---|---|
@@ -586,6 +588,17 @@ shutdown has closed admission.
 | `store_scheduler_state`, `store_scheduler_consecutive_failures`, `store_scheduler_backoff_at_ceiling` | the index scheduler's state, its failed ticks in a row and whether it retries at its longest interval |
 | `store_scheduler_segments_started_total`, `store_scheduler_idle_waits_total` | work segments started and waits with no work |
 | `store_scheduler_failing_subjects`, `store_scheduler_failures_truncated`, `store_scheduler_tick_ended_by` | failing background work by kind and error code, whether the list was cut, and what ended the last tick |
+| `store_operator_started_total` | compactions and backups that took the one operation slot and got a thread, by `operation` |
+| `store_operator_requests_total` | requests for a compaction or a backup by `operation` and `outcome`, each counted once, when it is answered or its run ends |
+| `store_operator_last_duration_seconds` | how long the last run of each held the slot, its wait for the write lane included; no sample before one ends |
+| `store_operator_in_progress` | 1 while a compaction or a backup runs |
+
+An `outcome` is `succeeded`; `busy`, when storage was busy or a compaction gave up waiting;
+`cancelled`, by a shutdown; `failed`, by any other error, a panic or a backup's time limit; or
+`refused`, for a request which the service turned away (not hosted, stopping, another operation
+running, no backup root, an invalid label, a label already in use). A label already in use is found
+only after the backup has started, so that request also counts in `store_operator_started_total` and
+sets the last duration. The `store_operator_` counters count since the process started, not since the database was opened.
 
 ## Ordered shutdown
 

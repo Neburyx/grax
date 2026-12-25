@@ -1,7 +1,7 @@
 /** Runs the layout of a drawing in its worker. Only types are taken in: no layout code comes along. */
 import type { Drawing, Position } from './graph.ts';
 import type { LayoutRequest, LayoutStep } from './layout.ts';
-import { type Room, written } from './spread.ts';
+import { RADIUS, type Room, written } from './spread.ts';
 
 /** How far a layout has got: kept beside the result, so that a new drawing goes on from there. */
 export type Arrangement = {
@@ -80,7 +80,10 @@ export function startLayout(
     ...(room && {
       room: {
         ...room,
-        ...written(drawing.mapEdges((_id, { label }) => label)),
+        ...written(
+          drawing.mapEdges((_id, { label }) => label),
+          drawing.mapNodes((_id, { radius }) => radius ?? RADIUS),
+        ),
       },
     }),
   });

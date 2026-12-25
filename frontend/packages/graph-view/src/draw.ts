@@ -5,9 +5,19 @@ import Sigma from 'sigma';
 import { layerFill, layerPlain, pathCurved, pathLine, pathLoop } from 'sigma/rendering';
 import type { CameraState } from 'sigma/types';
 import { type Colours, type Drawing, mapGraph, type Position } from './graph.ts';
+import { inkOn } from './ink.ts';
 import { inCircle, LINE_HEIGHT, NAME_SIZE } from './label.ts';
 import type { Drawn } from './limits.ts';
-import { type Insets, RADIUS, type Room, roomOf, SPREAD_MOST, spread, written } from './spread.ts';
+import {
+  apart,
+  type Insets,
+  RADIUS,
+  type Room,
+  roomOf,
+  SPREAD_MOST,
+  spread,
+  written,
+} from './spread.ts';
 import { wheelGuard } from './wheel.ts';
 
 export type { CameraState };
@@ -37,6 +47,19 @@ export type Picked = { kind: 'node' | 'edge'; id: string };
 /** What is not drawn: nodes and lines, by id. */
 export type Gone = { nodes: ReadonlySet<string>; edges: ReadonlySet<string> };
 
+/**
+ * What the reader has chosen for nodes and lines, by id; what is absent is as standard. `size` is a
+ * share of the standard radius, `width` one of five steps, `quiet` a text that stands for one that
+ * is not there.
+ */
+export type Styled = {
+  nodes: ReadonlyMap<
+    string,
+    { colour?: string; size?: number; text?: string; whole?: string; quiet?: boolean }
+  >;
+  edges: ReadonlyMap<string, { colour?: string; width?: number; text?: string }>;
+};
+
 /** A menu is asked for: of what is there, at this place in the window. */
 export type Asked = (target: Picked | undefined, x: number, y: number) => void;
 
@@ -53,6 +76,8 @@ export type View = {
   choose: (picked: Picked | undefined) => void;
   /** What the layout moves. */
   drawing: Drawing;
+  /** Takes what is chosen; circles that have grown onto others are parted, and no more moves. */
+  style: (styled: Styled) => void;
   /** Takes the colours again; positions and the view stay. */
   repaint: () => void;
   /** Multiplies the camera's ratio: below one is closer. */
@@ -96,9 +121,17 @@ const SMALL_FROM = 151;
 const SMALL = 8;
 const SMALLEST = 3;
 const EDGE_WIDTH = 1;
-const LIT_WIDTH = 1.75;
-/** A filled head, in widths of the line. */
-const HEAD = { length: 10, width: 8 };
+/** By how much a chosen line, or one of the node under the pointer, is wider. */
+const LIT = 0.75;
+/** The five thicknesses of a line, and of the head of each, in pixels. */
+const WIDTHS = [1, 2, 3, 4.5, 6];
+const HEADS = [
+  { length: 10, width: 8 },
+  { length: 12, width: 10 },
+  { length: 14, width: 12 },
+  { length: 17, width: 15 },
+  { length: 21, width: 18 },
+];
 /** Smaller than this on screen, the ring of a node and its dashes are not drawn. */
 const LEGIBLE = 9;
 /** With a smaller radius than this, nothing is written in a node or on a line. */
@@ -106,19 +139,20 @@ const READABLE = 18;
 const TYPE_SIZE = 10;
 /** From a line to the middle of its type. */
 const ABOVE = 7;
-const triangle = {
-  name: 'triangle',
-  length: HEAD.length,
-  widthFactor: HEAD.width,
+/** A filled head for each thickness; the library has them in widths of the line. */
+const triangles = HEADS.map(({ length, width }, at) => ({
+  name: `triangle${at + 1}`,
+  length: length / (WIDTHS[at] as number),
+  widthFactor: width / (WIDTHS[at] as number),
   uniforms: [],
   attributes: [],
-  glsl: `float extremity_triangle(vec2 uv, float lengthRatio, float widthRatio) {
+  glsl: `float extremity_triangle${at + 1}(vec2 uv, float lengthRatio, float widthRatio) {
   vec2 p = vec2(uv.x, abs(uv.y));
   float half_ = 0.5 * widthRatio;
   float slant = (p.y * lengthRatio + (p.x - lengthRatio) * half_) / length(vec2(lengthRatio, half_));
   return max(-p.x, slant);
 }`,
-};
+}));
 
 type Box = [left: number, top: number, right: number, bottom: number];
 
@@ -186,11 +220,12 @@ function measured(context: CanvasRenderingContext2D, drawn: Marked) {
   const wrapped = new Map<string, string[]>();
   return {
     /** A name as it stands in its circle; the context's font is that of the first fit. */
-    lines(name: string): string[] {
-      let lines = wrapped.get(name);
+    lines(name: string, radius: number): string[] {
+      const key = `${radius} ${name}`;
+      let lines = wrapped.get(key);
       if (!lines) {
-        lines = inCircle(name, (text) => context.measureText(text).width);
-        wrapped.set(name, lines);
+        lines = inCircle(name, (text) => context.measureText(text).width, radius);
+        wrapped.set(key, lines);
       }
       return lines;
     },
@@ -220,6 +255,7 @@ function write(
   paint: Paint,
   { chosen, hovered }: Stress,
   held: ReturnType<typeof measured>,
+  styled: Styled,
 ): void {
   const context = sheet.getContext('2d');
   if (!context) return;
@@ -231,9 +267,12 @@ function write(
   context.textAlign = 'center';
   context.textBaseline = 'middle';
   context.lineJoin = 'round';
-  const radius = renderer.scaleSize(
-    (renderer.getNodeDisplayData(drawn.nodes[0]?.id ?? '')?.size as number) ?? RADIUS,
-  );
+  const sizeOf = (id: string) => styled.nodes.get(id)?.size ?? 1;
+  const radiusOf = (id: string) =>
+    renderer.scaleSize((renderer.getNodeDisplayData(id)?.size as number) ?? RADIUS);
+  // Of a node of the standard size: what is written goes by it, whatever a node's own size.
+  const first = drawn.nodes[0]?.id ?? '';
+  const radius = radiusOf(first) / sizeOf(first);
   const framed = (id: string) => renderer.getNodeDisplayData(id) as { x: number; y: number };
   const at = (id: string) => renderer.framedGraphToViewport(framed(id));
   const circles = taken();
@@ -248,6 +287,7 @@ function write(
   // What is written grows and shrinks with its circle.
   const scale = radius / RADIUS;
   for (const { node, x, y } of seen) {
+    const radius = radiusOf(node.id);
     circles.add([x - radius, y - radius, x + radius, y + radius]);
     context.globalAlpha = faded(!near || near.nodes.has(node.id));
     const picked = chosen?.kind === 'node' && chosen.id === node.id;
@@ -273,9 +313,12 @@ function write(
     context.fillStyle = paint.text;
     for (const { node, x, y } of seen) {
       context.globalAlpha = faded(!near || near.nodes.has(node.id));
-      context.fillStyle = node.entity ? paint.ink(node.slot) : paint.muted;
+      const style = styled.nodes.get(node.id);
+      if (style?.quiet) context.globalAlpha *= 0.75;
+      const ink = style?.colour ? inkOn(style.colour) : paint.ink(node.slot);
+      context.fillStyle = node.entity ? ink : paint.muted;
       context.font = `400 ${NAME_SIZE}px ${paint.font}`;
-      const lines = held.lines(node.caption);
+      const lines = held.lines(style?.text ?? node.caption, RADIUS * sizeOf(node.id));
       context.font = `400 ${NAME_SIZE * scale}px ${paint.font}`;
       for (const [at, line] of lines.entries()) {
         context.fillText(line, x, y + (at - (lines.length - 1) / 2) * LINE_HEIGHT * scale);
@@ -285,7 +328,9 @@ function write(
 
   context.font = `400 ${TYPE_SIZE}px ${paint.font}`;
   const spelled = new Map<string, number>();
-  for (const { caption } of drawn.edges) {
+  const textOf = (edge: { id: string; caption: string }) =>
+    styled.edges.get(edge.id)?.text ?? edge.caption;
+  for (const caption of drawn.edges.map(textOf)) {
     if (radius >= READABLE && !spelled.has(caption)) spelled.set(caption, held.width(caption));
   }
   context.font = `400 ${TYPE_SIZE * scale}px ${paint.font}`;
@@ -300,7 +345,9 @@ function write(
     // Out of sight, a line's type is not placed.
     const [a, b] = [at(edge.source), at(edge.target)];
     if (outside(a, b)) continue;
-    const text = (spelled.get(edge.caption) as number) * scale;
+    const said = textOf(edge);
+    const text = (spelled.get(said) as number) * scale;
+    const [from_, to_] = [radiusOf(edge.source), radiusOf(edge.target)];
     let middle: { x: number; y: number };
     let angle = 0;
     let along = { x: 0, y: 0 };
@@ -309,7 +356,7 @@ function write(
     let side = -1;
     if (edge.source === edge.target) {
       // Beyond the loop, which leaves its node up and to the right.
-      middle = { x: a.x + 1.4 * radius + text / 2, y: a.y - 1.6 * radius };
+      middle = { x: a.x + 1.4 * from_ + text / 2, y: a.y - 1.6 * from_ };
     } else {
       const from = framed(edge.source);
       const to = framed(edge.target);
@@ -321,13 +368,13 @@ function write(
       });
       // The whole name between the two circles, or none of it.
       const length = Math.hypot(b.x - a.x, b.y - a.y);
-      if (text > length - 2 * radius - 4) continue;
+      if (text > length - from_ - to_ - 4) continue;
       angle = Math.atan((b.y - a.y) / (b.x - a.x || 1e-9));
       const lies = (b.y + a.y) / 2;
       if (bend && (middle.y - lies) * Math.cos(angle) > 0.5) side = 1;
       // Along the line, towards one end or the other, where the middle is not clear.
       along = { x: (b.x - a.x) / length, y: (b.y - a.y) / length };
-      slack = Math.min((length - 2 * radius - 4 - text) / 2, length * 0.3);
+      slack = Math.min((length - from_ - to_ - 4 - text) / 2, length * 0.3);
     }
     const [cos, sin] = [Math.cos(angle), Math.sin(angle)];
     // Small boxes along the name, so that a slanted one claims no more than it covers.
@@ -355,7 +402,7 @@ function write(
     context.rotate(angle);
     context.globalAlpha = faded(!near || near.edges.has(edge.id));
     context.fillStyle = paint.muted;
-    context.fillText(edge.caption, 0, 0);
+    context.fillText(said, 0, 0);
     context.restore();
   }
   // The whole name of what is under the pointer, over all else.
@@ -363,7 +410,8 @@ function write(
   if (lifted) {
     context.globalAlpha = 1;
     context.font = `400 12px ${paint.font}`;
-    tip(context, lifted.node.whole, lifted.x, lifted.y, radius + 8, width, paint);
+    const whole = styled.nodes.get(lifted.node.id)?.whole ?? lifted.node.whole;
+    tip(context, whole, lifted.x, lifted.y, radiusOf(lifted.node.id) + 8, width, paint);
   }
 }
 
@@ -434,6 +482,7 @@ function paintLines(
   { canvas, accent }: Paint,
   { chosen, hovered }: Stress,
   near: ReturnType<typeof related> | undefined,
+  styled: Styled,
 ): void {
   const shapes = drawing as unknown as Shapes;
   for (const id of ids) {
@@ -442,13 +491,22 @@ function paintLines(
       near?.edges.has(id) ||
       (hovered !== undefined && (shapes.source(id) === hovered || shapes.target(id) === hovered));
     const color = lit ? accent : chosen ? mix(plain, canvas, DIM) : plain;
-    const head = shapes.getEdgeAttribute(id, 'arrow') ? 'triangle' : 'none';
-    shapes.mergeEdgeAttributes(id, { color, head, width: lit ? LIT_WIDTH : EDGE_WIDTH });
+    const step = styled.edges.get(id)?.width ?? 1;
+    const head = shapes.getEdgeAttribute(id, 'arrow') ? `triangle${step}` : 'none';
+    const width = (WIDTHS[step - 1] ?? EDGE_WIDTH) + (lit ? LIT : 0);
+    shapes.mergeEdgeAttributes(id, { color, head, width });
   }
 }
 
 /** Writes what the shapes are filled with: a placeholder is the canvas. */
-function paintOn(drawing: Drawing, inks: Drawing, drawn: Drawn, paint: Paint, stress: Stress) {
+function paintOn(
+  drawing: Drawing,
+  inks: Drawing,
+  drawn: Drawn,
+  paint: Paint,
+  stress: Stress,
+  styled: Styled,
+) {
   const near = stress.chosen && related(drawn, stress.chosen);
   (drawing as unknown as Shapes).updateEachNodeAttributes(
     (id, attributes) => {
@@ -458,7 +516,19 @@ function paintOn(drawing: Drawing, inks: Drawing, drawn: Drawn, paint: Paint, st
     },
     { attributes: ['color', 'fill'] },
   );
-  paintLines(drawing, inks, drawing.edges(), paint, stress, near);
+  paintLines(drawing, inks, drawing.edges(), paint, stress, near, styled);
+}
+
+/** The colours of the theme, with those that were chosen over them. */
+function inksOf(drawn: Drawn, paint: Paint, styled: Styled): Drawing {
+  const inks = mapGraph(drawn, paint.colours);
+  for (const [id, { colour }] of styled.nodes) {
+    if (colour && inks.hasNode(id)) inks.setNodeAttribute(id, 'color', colour);
+  }
+  for (const [id, { colour }] of styled.edges) {
+    if (colour && inks.hasEdge(id)) inks.setEdgeAttribute(id, 'color', colour);
+  }
+  return inks;
 }
 
 /**
@@ -489,6 +559,12 @@ export function draw(
   const stress: Stress = {};
   const drawing = mapGraph(drawn, now.colours, kept);
   const size = drawn.nodes.length < SMALL_FROM ? RADIUS : SMALL;
+  let styled: Styled = { nodes: new Map(), edges: new Map() };
+  /** By how much the nodes are drawn smaller than at the first fit, to lie in their box. */
+  let shrunk = 1;
+  const shareOf = (id: string) => styled.nodes.get(id)?.size ?? 1;
+  /** Never so small that a node of a large drawing cannot be seen. */
+  const sizeNow = (id: string) => Math.max(size / shrunk, Math.min(size, SMALLEST)) * shareOf(id);
   drawing.updateEachNodeAttributes((_id, attributes) =>
     Object.assign(attributes, { size, visibility: 'visible' }),
   );
@@ -496,14 +572,14 @@ export function draw(
     Object.assign(attributes, { visibility: 'visible' }),
   );
   /** The colours of the theme, taken once for each. */
-  let inks = mapGraph(drawn, now.colours);
-  paintOn(drawing, inks, drawn, now, stress);
+  let inks = inksOf(drawn, now, styled);
+  paintOn(drawing, inks, drawn, now, stress, styled);
   const renderer = new Sigma(drawing, container, {
     primitives: {
       nodes: { layers: [layerFill()] },
       edges: {
         paths: [pathLine(), pathCurved(), pathLoop()],
-        extremities: [triangle],
+        extremities: triangles,
         layers: [layerPlain()],
       },
     },
@@ -552,14 +628,19 @@ export function draw(
   const sheet = container.appendChild(document.createElement('canvas'));
   sheet.className = 'graph-marks';
   const held = measured(sheet.getContext('2d') as CanvasRenderingContext2D, drawn);
-  /** Whether a node that the reader has put somewhere is out of the box in this view. */
+  /** Whether a node that was put somewhere, or has grown, is out of the box in this view. */
   const outside = (view: CameraState) => {
     const { width, height } = renderer.getDimensions();
-    return [...placed.keys()].some((id) => {
+    const grown = [...styled.nodes].flatMap(([id, { size: share }]) =>
+      (share ?? 1) > 1 ? [id] : [],
+    );
+    return [...placed.keys(), ...grown].some((id) => {
       const data = renderer.getNodeDisplayData(id);
-      if (!data) return false;
+      if (!data || data.visibility === 'hidden') return false;
       const at = renderer.framedGraphToViewport(data, { cameraState: view });
-      return at.x < 0 || at.y < 0 || at.x > width || at.y > height;
+      // A grown circle is out as soon as its edge is.
+      const by = shareOf(id) > 1 ? renderer.scaleSize(data.size as number) : 0;
+      return at.x < by || at.y < by || at.x > width - by || at.y > height - by;
     });
   };
   /** Where "fit" takes the camera: whole, the drawing is fitted as it was first. */
@@ -596,14 +677,14 @@ export function draw(
     fitting?.(now);
   };
   renderer.on('afterRender', () => {
-    write(sheet, renderer as unknown as Sigma, drawn, now, stress, held);
+    write(sheet, renderer as unknown as Sigma, drawn, now, stress, held, styled);
     told();
   });
   renderer.refresh();
 
   /** Painted again for what stands out now. */
   const restress = () => {
-    paintOn(drawing, inks, drawn, now, stress);
+    paintOn(drawing, inks, drawn, now, stress, styled);
     renderer.refresh();
   };
   /** Set by a long press, whose lifting is not also a press. */
@@ -631,7 +712,7 @@ export function draw(
     // Only the lines of the node that was left and of the one that is come to change.
     const lines = [before, node].flatMap((each) => (each === undefined ? [] : drawing.edges(each)));
     const near = stress.chosen && related(drawn, stress.chosen);
-    paintLines(drawing, inks, lines, now, stress, near);
+    paintLines(drawing, inks, lines, now, stress, near, styled);
     renderer.scheduleRender();
   };
   // A second click chooses no more, and does not zoom, which a pair of presses would by chance.
@@ -751,6 +832,19 @@ export function draw(
       if (all.has(id)) all.set(id, { x: x + share.x * width, y: y + share.y * height });
     }
     return all;
+  };
+
+  /** The layout with circles that lie on one another parted; `fixed` ids stay. */
+  const parted = (layout: Map<string, Position>, fixed: ReadonlyMap<string, unknown>) => {
+    const larger = [...styled.nodes.values()].some(({ size: share }) => (share ?? 1) > 1);
+    if (!larger || layout.size > SPREAD_MOST) return layout;
+    const ids = [...layout.keys()];
+    const moved = apart(
+      ids.map((id) => layout.get(id) as Position),
+      ids.map((id) => RADIUS * shareOf(id)),
+      new Set(ids.flatMap((id, at) => (fixed.has(id) ? [at] : []))),
+    );
+    return new Map(ids.map((id, at) => [id, moved[at] as Position]));
   };
 
   let still = false;
@@ -930,7 +1024,11 @@ export function draw(
     const { clientWidth: width, clientHeight: height } = container;
     drop();
     settled ??= places();
-    const room = roomOf(width, height, insets);
+    // Circles larger than the standard need as much more room at each edge as they are larger.
+    const larger = drawing.nodes().reduce((most, id) => Math.max(most, shareOf(id)), 1);
+    const over = (larger - 1) * RADIUS;
+    const within = roomOf(width, height, insets);
+    const room = { width: within.width - 2 * over, height: within.height - 2 * over };
     const changed =
       Math.abs(room.width / made.width - 1) > CHANGED ||
       Math.abs(room.height / made.height - 1) > CHANGED;
@@ -947,7 +1045,10 @@ export function draw(
         ends,
         {
           ...room,
-          ...written(drawing.mapEdges((_id, { label }) => label)),
+          ...written(
+            drawing.mapEdges((_id, { label }) => label),
+            drawing.mapNodes((_id, { radius }) => radius ?? RADIUS),
+          ),
         },
       );
       to = new Map(ids.map((id, at) => [id, moved[at] as Position]));
@@ -959,19 +1060,20 @@ export function draw(
     // Units of the graph in one pixel: one, unless the drawing is larger than the room.
     const scale = Math.max(1, (x1 - x0) / room.width, (y1 - y0) / room.height);
     const spare = (width - room.width - insets.left - insets.right) / 2;
+    const above = insets.top + over;
     const first = (x0 + x1) / 2 - (insets.left + spare + room.width / 2) * scale;
-    const upper = (y0 + y1) / 2 + (insets.top + room.height / 2) * scale;
+    const upper = (y0 + y1) / 2 + (above + room.height / 2) * scale;
     const next = [first, first + width * scale, upper - height * scale, upper];
     renderer.setSetting('stagePadding', 0);
-    drawing.updateEachNodeAttributes((_id, attributes) =>
-      // Never so small that a node of a large drawing cannot be seen.
-      Object.assign(attributes, { size: Math.max(size / scale, Math.min(size, SMALLEST)) }),
+    shrunk = scale;
+    drawing.updateEachNodeAttributes((id, attributes) =>
+      Object.assign(attributes, { size: sizeNow(id) }),
     );
     cancelAnimationFrame(gliding);
     const from = places();
     const before = box;
     base = to;
-    const goal = withPlaced(to);
+    const goal = parted(withPlaced(to), placed);
     if (!before || matchMedia('(prefers-reduced-motion: reduce)').matches) {
       step(from, goal, [next, next], 1);
       return keepChosen();
@@ -1029,8 +1131,39 @@ export function draw(
     drawing,
     repaint: () => {
       now = paint();
-      inks = mapGraph(drawn, now.colours);
-      paintOn(drawing, inks, drawn, now, stress);
+      inks = inksOf(drawn, now, styled);
+      paintOn(drawing, inks, drawn, now, stress, styled);
+    },
+    style: (next) => {
+      const sized = drawing.nodes().some((id) => (next.nodes.get(id)?.size ?? 1) !== shareOf(id));
+      drop();
+      styled = next;
+      for (const edge of drawn.edges) {
+        const label = next.edges.get(edge.id)?.text ?? edge.caption;
+        drawing.setEdgeAttribute(edge.id, 'label', label);
+      }
+      drawing.updateEachNodeAttributes((id, attributes) =>
+        Object.assign(attributes, { size: sizeNow(id), radius: RADIUS * shareOf(id) }),
+      );
+      inks = inksOf(drawn, now, styled);
+      // Nothing moves before the layout has stopped, which then knows the sizes.
+      if (sized && still) {
+        const at = places();
+        const goal = parted(at, placed);
+        if (goal !== at) {
+          hold();
+          for (const [id, to] of goal) {
+            if (placed.has(id)) continue;
+            const was = at.get(id) as Position;
+            if (was.x === to.x && was.y === to.y) continue;
+            drawing.mergeNodeAttributes(id, to);
+            base?.set(id, to);
+            settled?.set(id, to);
+          }
+        }
+      }
+      paintOn(drawing, inks, drawn, now, stress, styled);
+      renderer.refresh();
     },
     zoom: (by) => cameraNow().setState({ ratio: cameraNow().getState().ratio * by }),
     fit: () => cameraNow().setState(fitted()),

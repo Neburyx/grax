@@ -15,8 +15,10 @@ import {
   type Marked,
   type Picked,
   roomOf,
+  type Styled,
   type View,
 } from '@grax/graph-view';
+import type { Cell } from '@grax/wire';
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -29,7 +31,8 @@ import {
 } from 'react';
 import { cellJson, type Table } from '../format/json.ts';
 import { bounded, pieces } from '../format/text.ts';
-import { labelSlot } from '../state/label-colours.ts';
+import { cellText } from '../format/value.ts';
+import { type Kind, labelSlot, type Styles, styles } from '../state/label-colours.ts';
 import { subscribe } from '../state/theme.ts';
 import { type Chosen, GraphDetails } from './graph-details.tsx';
 import { goneOf, type Hidden, hanging, hiddenCount, hide, NOTHING, only } from './graph-hide.ts';
@@ -37,6 +40,7 @@ import { GraphLegend, type LegendEntry } from './graph-legend.tsx';
 import { join, type Seat, type State } from './graph-live.ts';
 import { GraphMenu, type Item } from './graph-menu.tsx';
 import { Icon, type IconName } from './icon.tsx';
+import { MOST_PROPERTIES, SIZES, StylePanel, useStyles } from './style-panel.tsx';
 import '../styles/graph.css';
 
 /** A caption on the canvas is no longer than this, and a name shown on hover than that. */
@@ -201,6 +205,76 @@ export async function graphInSlices(
     await new Promise((turn) => setTimeout(turn, 0));
     began = now();
   }
+}
+
+/** A property as it may stand in a node or on a line: none where it is not there or says nothing. */
+function property(props: Map<string, Cell> | undefined, key: string): string | undefined {
+  const value = props?.get(key);
+  if (value === undefined || value === null) return;
+  const text = typeof value === 'string' ? value : cellText(value).text;
+  return text.trim() === '' ? undefined : text;
+}
+
+/** What the choices come to for what is drawn: nothing for what is as standard. */
+export function styledBy({ nodes, edges }: Marked, { label, type }: Styles): Styled {
+  const node: [string, NonNullable<ReturnType<Styled['nodes']['get']>>][] = [];
+  for (const { id, entity } of nodes) {
+    const first = entity?.type === 'node' ? entity.labels[0] : undefined;
+    const style = first === undefined ? undefined : label.get(first);
+    if (!style || entity?.type !== 'node') continue;
+    const { colour, step, text } = style;
+    let said: string | undefined;
+    if (text === 'id') said = id;
+    else if (text === 'label') said = first as string;
+    else if (text) said = property(entity.props, text.slice(2));
+    node.push([
+      id,
+      {
+        ...(colour && { colour }),
+        ...(step && { size: SIZES[step - 1] as number }),
+        ...(text && {
+          text: drawnText(said ?? id),
+          whole: drawnText(said ?? id, WHOLE_NAME),
+          quiet: said === undefined,
+        }),
+      },
+    ]);
+  }
+  const edge: [string, NonNullable<ReturnType<Styled['edges']['get']>>][] = [];
+  for (const { id, entity } of edges) {
+    const style = entity?.type === 'edge' ? type.get(entity.relationshipType) : undefined;
+    if (!style || entity?.type !== 'edge') continue;
+    const { colour, step, text } = style;
+    const said = text ? property(entity.props, text.slice(2)) : undefined;
+    edge.push([
+      id,
+      {
+        ...(colour && { colour }),
+        ...(step && { width: step }),
+        ...(said !== undefined && { text: drawnText(said) }),
+      },
+    ]);
+  }
+  return { nodes: new Map(node), edges: new Map(edge) };
+}
+
+/** The property names seen on the nodes of this first label, or on the lines of this type. */
+function propertiesOf({ nodes, edges }: Marked, kind: Kind, name: string): string[] {
+  const seen = new Set<string>();
+  for (const { entity } of kind === 'label' ? nodes : edges) {
+    const its =
+      entity?.type === 'node'
+        ? entity.labels[0]
+        : entity?.type === 'edge'
+          ? entity.relationshipType
+          : undefined;
+    if (its !== name) continue;
+    for (const key of entity?.props.keys() ?? []) {
+      if (seen.size >= MOST_PROPERTIES) return [...seen];
+      seen.add(key);
+    }
+  }
+  return [...seen];
 }
 
 /** By a node's first label, the same colour wherever that label is shown. */
@@ -536,6 +610,18 @@ export function GraphView({ id, table, count, head }: Props) {
       ...copies,
     ];
   };
+  const chosen = useStyles();
+  const styled = useMemo(() => drawn && styledBy(drawn, chosen), [drawn, chosen]);
+  // `name` is there while there is a drawing.
+  useEffect(() => {
+    if (name && styled) shown.current?.style(styled);
+  }, [name, styled]);
+  /** The label or type whose panel is open, and the chip it is at. */
+  const [styling, setStyling] = useState<{ kind: Kind; name: string; anchor: HTMLElement }>();
+  const restyle = (kind: Kind, named: string, anchor: HTMLElement) =>
+    setStyling((was) =>
+      was?.kind === kind && was.name === named ? undefined : { kind, name: named, anchor },
+    );
   const picker = useRef(pick);
   picker.current = pick;
   // Before the drawing is asked for, whose room the panel takes from.
@@ -633,6 +719,7 @@ export function GraphView({ id, table, count, head }: Props) {
           placed,
           () => setMoved(placed.size > 0),
         );
+        view.style(styledBy(drawn, styles()));
         view.choose(chosenOf.get(table));
         view.hide(goneOf(drawn, hiddenOf.get(table) ?? NOTHING));
         shown.current = view;
@@ -806,6 +893,19 @@ export function GraphView({ id, table, count, head }: Props) {
       <p role="status" className={told === NOT_COPIED ? 'graph-copy' : 'graph-unseen'}>
         {told}
       </p>
+      {styling && drawn && (
+        <StylePanel
+          key={`${styling.kind} ${styling.name}`}
+          kind={styling.kind}
+          name={styling.name}
+          properties={propertiesOf(drawn, styling.kind, styling.name)}
+          anchor={styling.anchor}
+          onClose={(back) => {
+            setStyling(undefined);
+            if (back) styling.anchor.focus({ preventScroll: true });
+          }}
+        />
+      )}
       {menu && (
         <GraphMenu
           label={menu.target?.kind === 'node' ? 'Node' : menu.target ? 'Relationship' : 'Drawing'}
@@ -837,7 +937,7 @@ export function GraphView({ id, table, count, head }: Props) {
                   tabIndex: 0,
                 })}
               />
-              {keyed && !(wide && open) && <GraphLegend id={id} {...keyed} />}
+              {keyed && !(wide && open) && <GraphLegend id={id} {...keyed} onStyle={restyle} />}
               {allHidden && state === 'live' && (
                 <div className="graph-rest">
                   <p>Everything is hidden.</p>
@@ -925,6 +1025,7 @@ export function GraphView({ id, table, count, head }: Props) {
                 types={counts.types}
                 idOnly={counts.idOnly}
                 total={counts.total}
+                onStyle={restyle}
                 onMore={(button) => {
                   const box = button.getBoundingClientRect();
                   ask(picked, box.left, box.bottom + 2);

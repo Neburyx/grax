@@ -1,7 +1,8 @@
 /** What a graph of a result holds and what of it is drawn. No drawing library is loaded by this. */
 
-export type { Asked, CameraState, Gone, Marked, Paint, Picked, View } from './draw.ts';
+export type { Asked, CameraState, Gone, Marked, Paint, Picked, Styled, View } from './draw.ts';
 export type { Colours, Drawing, Position } from './graph.ts';
+export { inkOn } from './ink.ts';
 export {
   type Caption,
   type Drawn,

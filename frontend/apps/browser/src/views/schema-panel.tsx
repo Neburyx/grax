@@ -16,6 +16,7 @@ import { Chip } from './chip.tsx';
 import { DbText } from './db-text.tsx';
 import { DrawerActions } from './drawer.tsx';
 import { IconButton } from './icon.tsx';
+import { useStyles } from './style-panel.tsx';
 
 /** A listed name draws no more than this. What a press writes holds the whole of it. */
 const DRAWN = 200;
@@ -45,6 +46,7 @@ interface ListProps {
 
 /** One kind of name, a page of them at a time: there may be tens of thousands. */
 function Names({ title, names, write, says, coloured, leaving }: ListProps) {
+  const chosen = useStyles();
   const [from, setFrom] = useState(0);
   // A list that got shorter under a later page shows its last one.
   const last = Math.max(0, Math.floor((names.length - 1) / COLUMNS) * COLUMNS);
@@ -91,6 +93,7 @@ function Names({ title, names, write, says, coloured, leaving }: ListProps) {
                 <Chip
                   ref={leaving}
                   slot={coloured ? labelSlot(name) : undefined}
+                  colour={coloured ? chosen.label.get(name)?.colour : undefined}
                   aria-label={says(name.slice(0, DRAWN))}
                   title={says(name.slice(0, DRAWN))}
                   // The second of a pair would write a second time, and would take the focus from

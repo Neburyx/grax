@@ -32,8 +32,10 @@ A pnpm workspace with one application and three packages:
   asks first, then deletes the saved statements, the history and whatever else is stored for this
   address and port; the database is not touched.
   What is stored in the browser: saved statements, with their names and without parameter values, in
-  `localStorage`, for this address and port; the theme and the Read-only choice in `sessionStorage`,
-  for this tab. Saved text can be read by anyone who can open that browser profile.
+  `localStorage`, for this address and port, and beside them how labels and relationship types are to
+  look (their names, the names of properties and the choices, never a value of the database); the
+  theme and the Read-only choice in `sessionStorage`, for this tab. All of it can be read by anyone
+  who can open that browser profile.
 - `packages/language` (`@grax/language`): the editor's look, its colouring and its completion.
 - `packages/graph-view` (`@grax/graph-view`): the graph of a result, its layout in a worker and its
   drawing with Sigma on WebGL 2. The page loads the drawing code only when a graph is first shown.
@@ -69,6 +71,11 @@ the drawing: hide it, hide the neighbours that hang on it alone, show only it an
 centre it, copy its id or its properties as JSON, show all again, fit, or fill the window. `Delete` hides the chosen
 one. Hiding changes the drawing alone, never the database, the table, the JSON view or a download;
 what is hidden is counted beside the drawing, with **Show all**, and lasts as long as the result's card.
+
+A label's chip, beside the drawing or above it, opens a small panel: which property stands in its
+nodes (a node without it shows its id), their colour and their size. A relationship type's chip does
+the same for the text on its lines, their colour and their thickness. A choice holds for that label
+or type in every drawing, and a label's colour in the Schema drawer too, until **Back to standard**.
 
 Beside a drawing on a wide card, or behind **Details** on a narrow one, a panel counts the nodes by
 label and the relationships by type, or shows the labels, id and properties of the node or

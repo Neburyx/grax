@@ -1,5 +1,8 @@
 /** What the colours of a drawing stand for. */
+import { bounded } from '../format/text.ts';
+import type { Kind } from '../state/label-colours.ts';
 import { DbText } from './db-text.tsx';
+import { tinted, useStyles } from './style-panel.tsx';
 
 /** A label of the drawing: `undefined` for nodes with none, which have no sign. */
 export interface LegendEntry {
@@ -22,18 +25,44 @@ interface Props {
   entries: readonly LegendEntry[];
   /** The nodes known by their id alone, which are drawn as rings. */
   idOnly: number;
+  /** Asks how a label is to look, at its chip. */
+  onStyle: (kind: Kind, name: string, chip: HTMLElement) => void;
 }
 
-export function GraphLegend({ id, entries, idOnly }: Props) {
+export function GraphLegend({ id, entries, idOnly, onStyle }: Props) {
+  const chosen = useStyles();
   const more = entries.length - MOST;
   return (
     <ul className="graph-legend" aria-label={`Labels in the drawing of result ${id}`}>
       {entries.slice(0, MOST).map(({ label, slot, count, all }) => (
         <li key={label ?? ''}>
-          <span className={`graph-mark graph-n${slot}`} aria-hidden="true" />
-          {label === undefined ? 'No label' : <DbText text={label} limit={NAME} />} (
-          {count.toLocaleString('en-US')}
-          {all !== undefined && all !== count && ` of ${all.toLocaleString('en-US')}`})
+          {(() => {
+            const many = `${count.toLocaleString('en-US')}${
+              all !== undefined && all !== count ? ` of ${all.toLocaleString('en-US')}` : ''
+            }`;
+            const body = (
+              <>
+                <span
+                  ref={tinted(label === undefined ? undefined : chosen.label.get(label)?.colour)}
+                  className={`graph-mark graph-n${slot}`}
+                  aria-hidden="true"
+                />
+                {label === undefined ? 'No label' : <DbText text={label} limit={NAME} />} ({many})
+              </>
+            );
+            if (label === undefined) return body;
+            return (
+              <button
+                type="button"
+                className="graph-key"
+                aria-haspopup="dialog"
+                aria-label={`Style ${bounded(label, NAME).shown} (${many})`}
+                onClick={(event) => onStyle('label', label, event.currentTarget)}
+              >
+                {body}
+              </button>
+            );
+          })()}
         </li>
       ))}
       {more > 0 && <li>and {more.toLocaleString('en-US')} more labels</li>}

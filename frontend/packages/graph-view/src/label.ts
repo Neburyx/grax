@@ -12,7 +12,10 @@ const HALF = 3;
 const STUB = 3;
 
 /** How wide a line may be whose middle is this far from the circle's. */
-const chord = (down: number) => 2 * Math.sqrt((RADIUS - PAD) ** 2 - (Math.abs(down) + HALF) ** 2);
+const chord = (radius: number, down: number) =>
+  2 * Math.sqrt(Math.max(0, (radius - PAD) ** 2 - (Math.abs(down) + HALF) ** 2));
+/** A circle smaller than this has room for two lines alone. */
+const THREE = 24;
 
 /** How many of these characters fit into `room`, one at least. */
 function fitting(glyphs: string[], room: number, width: (text: string) => number): number {
@@ -44,18 +47,19 @@ function broken(rest: string[], most: number): [line: string, taken: number] {
  * The lines of a name, `width` measuring at `NAME_SIZE`. It takes as few lines as hold it, and
  * what three do not hold is cut with `…`.
  */
-export function inCircle(name: string, width: (text: string) => number): string[] {
+export function inCircle(name: string, width: (text: string) => number, radius = RADIUS): string[] {
   let lines: string[] = [];
-  for (let many = 1; many <= LINES; many++) {
+  const many_ = radius < THREE ? LINES - 1 : LINES;
+  for (let many = 1; many <= many_; many++) {
     let rest = [...name.trim()];
     lines = [];
     for (let line = 0; line < many && rest.length > 0; line++) {
-      const room = chord((line - (many - 1) / 2) * LINE_HEIGHT);
+      const room = chord(radius, (line - (many - 1) / 2) * LINE_HEIGHT);
       const most = fitting(rest, room, width);
       if (most === rest.length) {
         lines.push(rest.join(''));
         rest = [];
-      } else if (line === LINES - 1) {
+      } else if (line === many_ - 1) {
         const cut = fitting(rest, room - width('…'), width);
         lines.push(`${rest.slice(0, cut).join('').trimEnd()}…`);
         rest = [];

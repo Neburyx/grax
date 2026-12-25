@@ -4,7 +4,8 @@ import type { Position } from './graph.ts';
 /** The room that a drawing is to fill, in pixels of the screen. */
 export type Room = { width: number; height: number };
 /** How wide each node's name and each relationship's type are written, in pixels. */
-export type Written = { types: number[] };
+/** With `radii`, of each node's circle, where they are not all the standard one. */
+export type Written = { types: number[]; radii?: number[] };
 export type Insets = { top: number; right: number; bottom: number; left: number };
 
 /** What of a box of this size a drawing may fill. A narrow one has less to spare at its sides. */
@@ -16,8 +17,9 @@ export function roomOf(width: number, height: number, insets: Insets): Room {
 }
 
 /** Near enough to what is written: a little over 6 pixels a letter of a type. */
-export const written = (types: string[]): Written => ({
+export const written = (types: string[], radii?: number[]): Written => ({
   types: types.map((type) => type.length * 6.4),
+  ...(radii && { radii }),
 });
 
 /** More nodes than this are drawn small, and left where the layout has them. */
@@ -30,7 +32,7 @@ const GAP = 24;
 const OFF = 6;
 const SMALL_BOX = 560;
 /** A line that carries a type is at least this much longer than the type: the circles and head. */
-const TYPE_ROOM = 2 * RADIUS + 22;
+const TYPE_ROOM = 22;
 /** The most that one direction is stretched more than the other. */
 export const STRETCH = 3;
 /** Rounds of pushing apart; after `HELD` of them the room and the types give way. */
@@ -94,11 +96,13 @@ const TURNS = 16;
 function clear(
   points: Position[],
   edges: [number, number][],
-  { types }: Written,
+  { types, radii }: Written,
   gap: number,
   small: boolean,
 ): void {
-  const near = RADIUS + Math.min(gap, OFF);
+  const radius = (at: number) => radii?.[at] ?? RADIUS;
+  /** How far a node's middle is to be from a line. */
+  const near = (node: number) => radius(node) + Math.min(gap, OFF);
   const own: number[][] = points.map(() => []);
   for (const [at, [source, target]] of edges.entries()) {
     if (source === target) continue;
@@ -121,7 +125,8 @@ function clear(
     const [nx, ny] = [-dy / length, dx / length];
     return Math.abs((p.x - a.x) * nx + (p.y - a.y) * ny);
   };
-  const on = (node: number, at: number) => (off(node, at) ?? near) < near - 0.5;
+  const on = (node: number, at: number) =>
+    (off(node, at) ?? Number.POSITIVE_INFINITY) < near(node) - 0.5;
   /** The places where this node lies on a line, or another on a line of its. */
   const faults = (node: number) => {
     let count = 0;
@@ -134,7 +139,7 @@ function clear(
   const crowds = (i: number) => {
     const a = points[i] as Position;
     return points.some(
-      (b, j) => i !== j && Math.hypot(b.x - a.x, b.y - a.y) < 2 * RADIUS + Math.min(gap, OFF) - 0.5,
+      (b, j) => i !== j && Math.hypot(b.x - a.x, b.y - a.y) < near(i) + radius(j) - 0.5,
     );
   };
   /** How many of its lines have no room for their type. */
@@ -144,7 +149,8 @@ function clear(
       : (own[node] ?? []).filter((at) => {
           const [a, b] = (edges[at] as [number, number]).map((end) => points[end] as Position);
           const length = Math.hypot((b?.x ?? 0) - (a?.x ?? 0), (b?.y ?? 0) - (a?.y ?? 0));
-          return length < (types[at] ?? 0) + TYPE_ROOM - 0.5;
+          const [source, target] = edges[at] as [number, number];
+          return length < (types[at] ?? 0) + radius(source) + radius(target) + TYPE_ROOM - 0.5;
         }).length;
   const xs = points.map((at) => at.x);
   const ys = points.map((at) => at.y);
@@ -161,8 +167,8 @@ function clear(
   };
   const moves = REACHES.flatMap((reach) =>
     Array.from({ length: TURNS }, (_, turn) => ({
-      x: Math.cos((turn / TURNS) * 2 * Math.PI) * reach * near,
-      y: Math.sin((turn / TURNS) * 2 * Math.PI) * reach * near,
+      x: Math.cos((turn / TURNS) * 2 * Math.PI) * reach * (RADIUS + Math.min(gap, OFF)),
+      y: Math.sin((turn / TURNS) * 2 * Math.PI) * reach * (RADIUS + Math.min(gap, OFF)),
     })),
   );
   // Each try looks at every line and node: so many of those looks at most, as in the rounds.
@@ -204,12 +210,13 @@ function clear(
 function place(
   positions: Position[],
   edges: [number, number][],
-  { width, height, types }: Room & Written,
+  { width, height, types, radii }: Room & Written,
   /** Whether the box asked for is small, which the room given here need not tell. */
   small: boolean,
 ): Position[] {
   // A small box has no room to hold lines long for their types: a type that does not fit is hidden.
   const gap = small ? 6 : GAP;
+  const radius = (at: number) => radii?.[at] ?? RADIUS;
   const level0 = level(positions);
   // The longer axis along the longer side.
   const points = height > width ? level0.map(({ x, y }) => ({ x: -y, y: x })) : level0;
@@ -239,13 +246,13 @@ function place(
     let moved = false;
     if (round < held && !small) {
       for (const [at, [source, target]] of edges.entries()) {
-        const need = (types[at] ?? 0) + TYPE_ROOM;
+        const need = (types[at] ?? 0) + radius(source) + radius(target) + TYPE_ROOM;
         if (source !== target && radial(source, target, need)) moved = true;
       }
     }
     for (let i = 0; i < points.length; i++) {
       for (let j = i + 1; j < points.length; j++) {
-        if (radial(i, j, 2 * RADIUS + gap)) moved = true;
+        if (radial(i, j, radius(i) + radius(j) + gap)) moved = true;
       }
     }
     if (round < held) {
@@ -257,7 +264,44 @@ function place(
     if (!moved) break;
   }
   fill(points, { width, height }, true);
-  clear(points, edges, { types }, gap, small);
+  clear(points, edges, { types, ...(radii && { radii }) }, gap, small);
+  return points;
+}
+
+/** Rounds in which circles that have grown are parted. */
+const PARTING = 60;
+
+/**
+ * Parts the circles that lie on one another, each pair only as far as it needs, and moves no other.
+ * Those in `fixed` stay where they are.
+ */
+export function apart(
+  positions: Position[],
+  radii: number[],
+  fixed: ReadonlySet<number>,
+): Position[] {
+  const points = positions.map((at) => ({ ...at }));
+  for (let round = 0; round < PARTING; round++) {
+    let moved = false;
+    for (const [i, a] of points.entries()) {
+      for (let j = i + 1; j < points.length; j++) {
+        const b = points[j] as Position;
+        const far = (radii[i] ?? RADIUS) + (radii[j] ?? RADIUS) + OFF;
+        const distance = Math.hypot(b.x - a.x, b.y - a.y);
+        if (distance >= far - 0.5 || (fixed.has(i) && fixed.has(j))) continue;
+        const [dx, dy] = distance
+          ? [(b.x - a.x) / distance, (b.y - a.y) / distance]
+          : [Math.cos(i + j), Math.sin(i + j)];
+        const share = fixed.has(i) ? 0 : fixed.has(j) ? 1 : 0.5;
+        a.x -= dx * (far - distance) * share;
+        a.y -= dy * (far - distance) * share;
+        b.x += dx * (far - distance) * (1 - share);
+        b.y += dy * (far - distance) * (1 - share);
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
   return points;
 }
 

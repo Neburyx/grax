@@ -110,6 +110,31 @@
   font-size: 12px;
 }
 
+button.graph-chip {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.graph-solid {
+  border: 0;
+}
+
+button.graph-neutral {
+  color: inherit;
+}
+
+button.graph-chip:hover {
+  box-shadow: 0 0 0 2px var(--control);
+}
+
+button.graph-chip .escaped,
+button.graph-chip .more {
+  color: inherit;
+}
+
 .graph-mark {
   display: inline-grid;
   flex: none;
@@ -533,4 +558,161 @@
     top: 44px;
     bottom: auto;
   }
+}
+
+/* Placed by script, over everything. */
+.style-panel {
+  position: fixed;
+  z-index: 100;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  width: min(264px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+}
+
+.style-panel h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.style-panel fieldset {
+  min-width: 0;
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+}
+
+.style-panel legend {
+  margin-bottom: 4px;
+  padding: 0;
+  color: var(--text-2);
+}
+
+.style-text {
+  max-height: 132px;
+  overflow: auto;
+}
+
+.style-text label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.style-text label:hover {
+  background: var(--hover);
+}
+
+.style-text input {
+  flex: none;
+  margin: 0;
+}
+
+.style-colour,
+.style-step {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px;
+}
+
+/* The radio button is there for the keyboard and for who does not see; its mark is what is seen. */
+.style-panel .style-colour label,
+.style-panel .style-step label {
+  position: relative;
+  display: flex;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.style-panel .style-colour input,
+.style-panel .style-step input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.style-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+}
+
+.style-step svg {
+  width: 32px;
+  height: 32px;
+  fill: var(--text-2);
+}
+
+.style-colour input:checked + span {
+  box-shadow:
+    0 0 0 2px var(--surface),
+    0 0 0 4px var(--text);
+}
+
+.style-step input:checked + svg {
+  background: var(--hover);
+  box-shadow: inset 0 0 0 2px var(--text);
+  border-radius: 6px;
+}
+
+.style-colour input:focus-visible + span,
+.style-step input:focus-visible + svg {
+  outline: 2px solid var(--focus);
+  outline-offset: 4px;
+}
+
+.style-panel .style-own {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+  cursor: pointer;
+}
+
+.style-panel .style-own input {
+  width: 28px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--line);
+  background: none;
+}
+
+/* A label's chip is a button, which asks how the label is to look; it looks as the chip does. */
+.graph-legend li:has(> button) {
+  padding: 0;
+  border: 0;
+}
+
+.graph-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.graph-key:hover {
+  border-color: var(--control);
 }

@@ -9,6 +9,8 @@ export type NodeAttributes = Position & {
   color: string;
   label: string;
   ring: boolean;
+  /** Of its circle at the first fit, where the reader has chosen another size. */
+  radius?: number;
 };
 export type EdgeAttributes = { size: number; color: string; label: string; arrow: boolean };
 export type Drawing = MultiDirectedGraph<NodeAttributes, EdgeAttributes>;

@@ -3,9 +3,10 @@ import type { Cell } from '@grax/wire';
 import { useRef, useState } from 'react';
 import { bounded, pieces } from '../format/text.ts';
 import { cellShown, cellText } from '../format/value.ts';
-import { labelSlot } from '../state/label-colours.ts';
+import { type Kind, labelSlot, type Styles } from '../state/label-colours.ts';
 import { DbText, DrawnJson, DrawnText } from './db-text.tsx';
 import { Details } from './details.tsx';
+import { tinted, useStyles } from './style-panel.tsx';
 
 /** A name, a label, a type or a key draws no more than this, and a panel no more rows or chips. */
 const NAME = 200;
@@ -41,11 +42,13 @@ interface Props {
   /** All nodes and relationships, for the headings. */
   total: { nodes: Tally; edges: Tally };
   onClose: () => void;
+  /** Asks how a label or a type is to look, at its chip. */
+  onStyle: (kind: Kind, name: string, chip: HTMLElement) => void;
   /** Asks for the menu of the chosen one, at its button. */
   onMore: (button: HTMLElement) => void;
 }
 
-type Counts = Pick<Props, 'labels' | 'types' | 'idOnly' | 'total'>;
+type Counts = Pick<Props, 'labels' | 'types' | 'idOnly' | 'total' | 'onStyle'>;
 
 const count = ({ drawn, all }: Tally) =>
   drawn === all
@@ -57,16 +60,46 @@ const nameOf = ({ id, entity }: Named) => {
   return typeof name === 'string' && name.trim() !== '' ? name : id;
 };
 
-function Chips<K>({ entries, chip }: { entries: [K, Tally][]; chip: (key: K) => string }) {
-  return entries.slice(0, MOST).map(([key, tally]) => (
-    <li key={String(key)} className={`graph-chip ${chip(key)}`}>
-      <DbText text={key === undefined ? 'No label' : String(key)} limit={NAME} />{' '}
-      <span>({count(tally)})</span>
-    </li>
-  ));
+interface ChipsProps<K> {
+  entries: [K, Tally][];
+  chip: (key: K) => string;
+  kind: Kind;
+  chosen: Styles;
+  onStyle: Props['onStyle'];
 }
 
-function Overview({ labels, types, idOnly, total }: Counts) {
+/** A chip with a name is a button, which asks how that name is to look. */
+function Chips<K>({ entries, chip, kind, chosen, onStyle }: ChipsProps<K>) {
+  return entries.slice(0, MOST).map(([key, tally]) => {
+    const body = (
+      <>
+        <DbText text={key === undefined ? 'No label' : String(key)} limit={NAME} />{' '}
+        <span>({count(tally)})</span>
+      </>
+    );
+    return (
+      <li key={String(key)}>
+        {key === undefined ? (
+          <span className={`graph-chip ${chip(key)}`}>{body}</span>
+        ) : (
+          <button
+            ref={tinted(chosen[kind].get(String(key))?.colour)}
+            type="button"
+            className={`graph-chip ${chip(key)}`}
+            aria-haspopup="dialog"
+            aria-label={`Style ${said(String(key))} (${count(tally)})`}
+            onClick={(event) => onStyle(kind, String(key), event.currentTarget)}
+          >
+            {body}
+          </button>
+        )}
+      </li>
+    );
+  });
+}
+
+function Overview({ labels, types, idOnly, total, onStyle }: Counts) {
+  const chosen = useStyles();
   const byId = (many: number) =>
     many > 0 && (
       <li className="graph-chip graph-by-id">Id only ({many.toLocaleString('en-US')})</li>
@@ -75,14 +108,26 @@ function Overview({ labels, types, idOnly, total }: Counts) {
     <>
       <h4>Nodes ({count(total.nodes)})</h4>
       <ul className="graph-chips">
-        <Chips entries={[...labels]} chip={(label) => `graph-solid graph-n${labelSlot(label)}`} />
+        <Chips
+          kind="label"
+          chosen={chosen}
+          onStyle={onStyle}
+          entries={[...labels]}
+          chip={(label) => `graph-solid graph-n${labelSlot(label)}`}
+        />
         {byId(idOnly.nodes)}
       </ul>
       {(types.size > 0 || idOnly.edges > 0) && (
         <>
           <h4>Relationships ({count(total.edges)})</h4>
           <ul className="graph-chips">
-            <Chips entries={[...types]} chip={() => 'graph-neutral'} />
+            <Chips
+              kind="type"
+              chosen={chosen}
+              onStyle={onStyle}
+              entries={[...types]}
+              chip={() => 'graph-neutral'}
+            />
             {byId(idOnly.edges)}
           </ul>
         </>
@@ -204,6 +249,7 @@ export function GraphDetails(props: Props) {
   const { id, chosen, labels, types, idOnly, onClose, onMore } = props;
   const { node, edge } = chosen ?? {};
   const item = node ?? edge;
+  const styles = useStyles();
   return (
     <aside
       className="graph-panel"
@@ -229,7 +275,15 @@ export function GraphDetails(props: Props) {
           ×
         </button>
       </header>
-      {!item && <Overview labels={labels} types={types} idOnly={idOnly} total={props.total} />}
+      {!item && (
+        <Overview
+          labels={labels}
+          types={types}
+          idOnly={idOnly}
+          total={props.total}
+          onStyle={props.onStyle}
+        />
+      )}
       {item && (
         <button
           type="button"
@@ -243,7 +297,11 @@ export function GraphDetails(props: Props) {
       )}
       {node?.entity?.labels?.map((label) => (
         <span key={label} className="graph-tag">
-          <span className={`graph-dot graph-n${labelSlot(label)}`} aria-hidden="true" />
+          <span
+            ref={tinted(styles.label.get(label)?.colour)}
+            className={`graph-dot graph-n${labelSlot(label)}`}
+            aria-hidden="true"
+          />
           <DbText text={label} limit={NAME} />
         </span>
       ))}

@@ -50,6 +50,7 @@ def planted(engine, cell=BULK_CELL, warm=False, clocks=None, machine="one", boot
     return {
         "version": 1,
         "mode": "measure",
+        "repetition": 0,
         "build": {"engine": engine, "debug": False, "commit": commits[engine]},
         "commits": commits,
         "driver_source_sha256": "d" * 64,
@@ -292,6 +293,7 @@ class Verdict(unittest.TestCase):
     def test_a_pair_that_does_not_match_gives_no_verdict(self):
         changes = {
             "machines or boots": lambda r: r["host"].update(boot="second"),
+            "different sessions": lambda r: r["host"].update(session="t"),
             "different cells": lambda r: r["cell"].update(name="other"),
             "different commits": lambda r: r["commits"].update(rocksdb="c" * 40),
             "different driver sources": lambda r: r.update(driver_source_sha256="e" * 64),

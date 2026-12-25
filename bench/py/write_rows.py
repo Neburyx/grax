@@ -82,31 +82,39 @@ def _factor(redb: Run, rocksdb: Run, nanos) -> Fraction:
     return rates[0] / rates[1]
 
 
-def pair(redb: Run, rocksdb: Run) -> Pair:
-    """Judges one bulk cell's two runs, one of each engine."""
+def factors(redb: Run, rocksdb: Run) -> dict:
+    """A matched pair's factor on each clock, for any cell; the caller says what it means."""
     if (redb.engine, rocksdb.engine) != ("redb", "rocksdb"):
         raise Refused("not one run of each engine")
     if redb.stated_cell != rocksdb.stated_cell:
         raise Refused("the two runs are of different cells")
     if (redb.machine, redb.boot) != (rocksdb.machine, rocksdb.boot):
         raise Refused("the two runs are of different machines or boots")
+    if redb.session != rocksdb.session:
+        raise Refused("the two runs are of different sessions")
     if redb.commits != rocksdb.commits:
         raise Refused("the two runs compare different commits")
     if redb.driver_source != rocksdb.driver_source:
         raise Refused("the two runs are of different driver sources")
     if (redb.build_commit, rocksdb.build_commit) != redb.commits:
         raise Refused("a program was not built from its arm's commit")
-    if redb.cell.kind != write_cells.BULK:
-        raise Refused("not a bulk cell with disk waits")
     if any(phase["kind"] == "lookup" for phase in redb.phases):
         raise Refused("a cell with a lookup phase, whose time these clocks would hold")
     for run in (redb, rocksdb):
         # Without it, nothing shows that the end-to-end clock ran until the engine was quiet.
         _window(run, run.figures)
-    clocks = {}
+    found = {}
     for name, figure in CLOCKS:
-        factor = _factor(redb, rocksdb, lambda run: _positive(run, figure))
-        clocks[name] = Clock(factor, factor >= MARK)
+        found[name] = _factor(redb, rocksdb, lambda run: _positive(run, figure))
+    return found
+
+
+def pair(redb: Run, rocksdb: Run) -> Pair:
+    """Judges one bulk cell's two runs, one of each engine."""
+    found = factors(redb, rocksdb)
+    if redb.cell.kind != write_cells.BULK:
+        raise Refused("not a bulk cell with disk waits")
+    clocks = {name: Clock(factor, factor >= MARK) for name, factor in found.items()}
     try:
         without, absent = _factor(redb, rocksdb, _end_to_end_without_windows), None
     except Refused as refused:

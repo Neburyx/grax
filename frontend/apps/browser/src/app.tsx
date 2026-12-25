@@ -5,6 +5,10 @@ import type { Controller } from './state/controller.ts';
 import { profiles } from './state/profile.ts';
 import { Card } from './views/card.tsx';
 import { ConfirmProfile } from './views/confirm.tsx';
+import { Drawer } from './views/drawer.tsx';
+import { HistoryPanel } from './views/history-panel.tsx';
+import { SavedPanel } from './views/saved-panel.tsx';
+import { SchemaPanel } from './views/schema-panel.tsx';
 import { Stale } from './views/stale.tsx';
 import { ThemeButton } from './views/theme-button.tsx';
 
@@ -15,6 +19,17 @@ const STARTS = [
   'MATCH (n) RETURN count(*)',
 ];
 
+/** The drawers of the rail, each with its button's picture, as strokes of the text's colour. */
+const PANELS = [
+  {
+    title: 'Schema',
+    Panel: SchemaPanel,
+    icon: 'M6 2h4v4H6zM2 10h4v4H2zM10 10h4v4h-4zM8 6v2M4 10V8h8v2',
+  },
+  { title: 'History', Panel: HistoryPanel, icon: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2M8 5v3l2 2' },
+  { title: 'Saved', Panel: SavedPanel, icon: 'M4 2h8v12l-4-3-4 3z' },
+];
+
 /** The page says it is ready while it has an editor. */
 function mark(ready: boolean) {
   if (ready) document.documentElement.dataset.ready = 'true';
@@ -23,6 +38,13 @@ function mark(ready: boolean) {
 
 export function App({ controller }: { controller: Controller }) {
   const [long, setLong] = useState(false);
+  /** The title of the open drawer. None is open at load. */
+  const [panel, setPanel] = useState<string>();
+  const open = PANELS.find(({ title }) => title === panel);
+  const closeDrawer = () => {
+    document.getElementById(`rail-${panel}`)?.focus();
+    setPanel(undefined);
+  };
   /** A statement that waits for the answer to the question of `PROFILE`. */
   const [asked, setAsked] = useState<{ statement: string }>();
   const shown = useSyncExternalStore(controller.subscribe, controller.get);
@@ -57,9 +79,37 @@ export function App({ controller }: { controller: Controller }) {
   return (
     <div className="shell">
       <nav className="rail" aria-label="Main">
-        <span className="brand">{PRODUCT}</span>
+        <div className="rail-top">
+          <span className="brand">{PRODUCT}</span>
+          {PANELS.map(({ title, icon }) => (
+            <button
+              key={title}
+              id={`rail-${title}`}
+              type="button"
+              aria-expanded={title === panel}
+              aria-controls={title === panel ? 'drawer' : undefined}
+              // Neither the second click of a pair nor a held key shuts what was just opened.
+              onClick={({ detail }) => {
+                if (detail <= 1) setPanel(title === panel ? undefined : title);
+              }}
+              onKeyDown={(event) => {
+                if (event.repeat && event.key === 'Enter') event.preventDefault();
+              }}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d={icon} />
+              </svg>
+              {title}
+            </button>
+          ))}
+        </div>
         <ThemeButton />
       </nav>
+      {open && (
+        <Drawer title={open.title} onClose={closeDrawer}>
+          <open.Panel />
+        </Drawer>
+      )}
       <main>
         {shown.stale && <Stale />}
         <section className="top" aria-label="Editor">

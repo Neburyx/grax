@@ -203,6 +203,9 @@ test('every control is reached by Tab, is named, and shows where the focus is', 
       'Fold result 1',
       'Put in editor: result 1',
       'Close result 1',
+      'Schema',
+      'History',
+      'Saved',
       theme,
     ]);
   }

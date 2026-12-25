@@ -19,9 +19,44 @@ body {
 
 /* The rail, and beside it the editor over the feed. */
 .shell {
+  position: relative;
   display: grid;
   grid-template-columns: 68px minmax(0, 1fr);
   height: 100%;
+}
+
+/* A third column while a drawer is open; in a narrow window it lies over the page instead. */
+.shell:has(> .drawer) {
+  grid-template-columns: 68px 280px minmax(0, 1fr);
+}
+
+.drawer {
+  min-height: 0;
+  padding: 0 14px 12px;
+  overflow: auto;
+  /* Clear of the name and Close, which stay at the top. */
+  scroll-padding-top: 56px;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+/* Drawn inwards: outside, it would be cut at the window's edge. */
+.drawer:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.drawer header {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  padding: 12px 0 8px;
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .rail {
@@ -555,6 +590,7 @@ dialog .actions {
 
 .tools {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -604,9 +640,47 @@ dialog .actions {
   .shell {
     grid-template-columns: 60px minmax(0, 1fr);
   }
+
+  .shell:has(> .drawer) {
+    grid-template-columns: 60px minmax(0, 1fr);
+  }
+
+  .drawer {
+    position: absolute;
+    /* Over the names and numbers of a table, which stay above its cells. */
+    z-index: 15;
+    top: 0;
+    bottom: 0;
+    left: 60px;
+    width: 290px;
+    box-shadow: 0 6px 20px rgb(0 0 0 / 30%);
+  }
 }
 
 .rail button:hover {
   background: var(--hover);
   color: var(--text);
+}
+
+.rail button[aria-expanded="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.drawer h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.rail-top {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  align-self: stretch;
+  gap: 4px;
+}
+
+.rail-top .brand {
+  margin-bottom: 8px;
 }

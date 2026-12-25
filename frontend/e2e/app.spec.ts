@@ -18,15 +18,17 @@ test('the application loads under the policy and names itself', async ({ page })
     await expect(page).toHaveTitle(PRODUCT);
     await expect(page.getByRole('navigation', { name: 'Main' })).toContainText(PRODUCT);
     await expect(page.getByRole('heading', { name: 'No results yet' })).toBeVisible();
-    // The theme's button, one beside the editor and the statements to start from: the dialog's are
-    // not there until asked for.
-    await expect(page.getByRole('button')).toHaveText([
-      /^(Dark|Light)$/,
-      'Run',
+    // The rail's, the editor's Run and the statements to start from; no dialog until asked for.
+    const rail = page.getByRole('navigation').getByRole('button');
+    await expect(rail).toHaveText(['Schema', 'History', 'Saved', /^(Dark|Light)$/]);
+    const editor = page.getByRole('region', { name: 'Editor' });
+    await expect(editor.getByRole('button', { name: 'Run', exact: true })).toHaveCount(1);
+    await expect(page.getByRole('region', { name: 'Results' }).getByRole('button')).toHaveText([
       /^MATCH/,
       /^MATCH/,
       /^MATCH/,
     ]);
+    await expect(page.getByRole('dialog')).toHaveCount(0);
     expect(loadProblems(server, await settled())).toEqual([]);
   });
 });

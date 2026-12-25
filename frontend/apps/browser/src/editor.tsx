@@ -8,9 +8,10 @@ import {
 import { EditorState, Prec } from '@codemirror/state';
 import { drawSelection, EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view';
 import { DEFAULT_DEADLINE_MS } from '@grax/client';
-import { controls, highlight, LIMIT, theme } from '@grax/language';
+import { completion, controls, highlight, LIMIT, theme } from '@grax/language';
 import { type RefObject, useEffect, useRef } from 'react';
 import { FULL } from './state/controller.ts';
+import { names } from './state/schema.ts';
 
 const keys = keymap.of([
   // A line break and no other change: the library's own command would also indent, and take white
@@ -44,6 +45,8 @@ const LIMITS = [20, 60, 120, 300];
 const extensions = [
   lineNumbers(),
   history(),
+  // Above the keys: while it offers, `Enter` is its own.
+  completion(names),
   keys,
   highlight,
   controls,

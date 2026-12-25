@@ -7,6 +7,8 @@ mod open;
 #[cfg(test)]
 mod open_tests;
 #[cfg(test)]
+mod panic_class_tests;
+#[cfg(test)]
 mod panic_tests;
 #[cfg(test)]
 mod readiness_panic_tests;
@@ -57,7 +59,8 @@ use crate::bootstrap::{
 use crate::host_log::LogOutcome;
 use crate::hosted::{CloseDetail, LateClose, ReleaseStatus, RetainedDatabase};
 use crate::panic_hook::{
-    install_sanitizing_panic_hook, take_stashed_location, ExecutionUnitPanicGuard, GraxThreadScope,
+    install_sanitizing_panic_hook, reported_panics, take_stashed_location, ExecutionUnitPanicGuard,
+    GraxThreadScope,
 };
 use crate::{ExecutionService, ListenerOutcome, ShutdownReport};
 
@@ -126,6 +129,9 @@ struct Probes {
     /// Asks the run to stop once both listeners are bound.
     #[cfg(test)]
     stop_when_served: bool,
+    /// Starts the service with these hands on its readers and its writer.
+    #[cfg(test)]
+    hooks: Option<(crate::read_executor::TestHook, crate::writer::WriterHook)>,
     /// Starts no service, which leaves the run on the route of a start that fails before one.
     #[cfg(test)]
     no_service: bool,
@@ -331,7 +337,7 @@ impl HostRun {
 /// says so once. For a run that started a service, after the shutdown and the late close where one
 /// ran, the error stream gets each step, each listener's and each log's end, each write the
 /// shutdown waited for with the id of its request, what became of the database, `event=failed`
-/// where the shutdown is what failed the run (a failure of the start or of serving is said before
+/// where the shutdown or a panic is what failed the run or the signal thread panicked (a failure of the start or of serving is said before
 /// the shutdown; every such line ends with the store's health as last observed, `unknown` before
 /// the first check) and, last, `event=exit` with the class, the shutdown's result and the release.
 /// A run that started no service gets no `event=exit`. An address that cannot be bound ends the
@@ -356,6 +362,12 @@ impl HostRun {
 /// limit, saying so, and closes nothing until they are done. A run that failed keeps its class; any
 /// other is clean only if the shutdown stopped with no failed step, released the database and left
 /// nothing to close afterwards, and ends as a failed shutdown step if not.
+///
+/// A run that would be clean or a failed shutdown step is task panicked if a thread or task of the
+/// server panicked between the start of the run and the stop being decided, or if the signal thread
+/// or the log's writer panicked at any time. A panic inside a read's or a write's execution, which is
+/// caught there and answered with an error, does not count. A panic in the shutdown's coordinator or its steps keeps the run a
+/// failed shutdown step, and every other class is kept whatever panicked.
 ///
 /// If the shutdown coordinator panics twice, the logs and the database can be left unclosed though
 /// the work is finished: the run then ends as a failed shutdown step and keeps the service, and
@@ -390,9 +402,9 @@ impl HostRun {
 /// With [`HostInput::with_signals`], SIGINT and SIGTERM are registered right after the first line,
 /// and the thread that reads them is joined before this returns. A registration that fails ends the
 /// run as service refused. If the thread that reads the signals panics, it asks for a stop, as no
-/// signal could any longer, and a run that would be clean or a failed shutdown step is task panicked.
-/// The panic's own line is written to standard error before that stop, so a standard error that is
-/// blocked delays it, as a blocked stream holds the exit elsewhere.
+/// signal could any longer, and the run is task panicked as said above. The panic's own line is
+/// written to standard error before that stop, so a standard error that is blocked delays it, as a
+/// blocked stream holds the exit elsewhere.
 ///
 /// Before it binds, the run waits at most 5 s for the service's first check of the store and writes
 /// one `event=readiness` line. A store found failed is refused, with nothing bound. A stop asked for
@@ -401,6 +413,7 @@ pub fn run_host(input: HostInput) -> HostRun {
     install_sanitizing_panic_hook();
     // Declared first, so that it covers the drop of everything declared after it.
     let _grax_thread = GraxThreadScope::new();
+    let panics_before = reported_panics();
     let HostInput {
         arguments,
         environment,
@@ -470,8 +483,11 @@ pub fn run_host(input: HostInput) -> HostRun {
     // Outside the guard above, under which a panic in a task of the runtime would not be reported.
     let served = match started {
         Ok(Some((plan, state))) => running::serve(
-            &plan,
-            state,
+            running::Begun {
+                plan: &plan,
+                state,
+                panics_before,
+            },
             &stop,
             &mut holder,
             &mut log,
@@ -505,27 +521,41 @@ pub fn run_host(input: HostInput) -> HostRun {
     };
     match served {
         running::Served::NoService(result) => {
+            // Read here, where the run is decided to end: what panics in the release is not counted.
+            let mut panics = Panics {
+                threads: reported_panics() != panics_before,
+                ..Panics::default()
+            };
+            let mut raised = false;
             let (exit_class, release) = match result {
                 Ok(()) => {
                     let (closed, release) =
                         wind_down(&mut holder, log, &mut diagnostics, &mut probes);
+                    panics.log = closed == Some(LogOutcome::Panicked);
                     let failure = release
                         .as_ref()
                         .and_then(open::Release::failure)
                         .or_else(|| closed.and_then(log_failure));
                     match failure {
-                        Some(failure) => (report_failure(&mut diagnostics, failure), release),
+                        Some(failure) => {
+                            raised = panics.replaces(failure.class);
+                            let failure = panics.raise(failure);
+                            (report_failure(&mut diagnostics, failure), release)
+                        }
                         None => (ExitClass::Clean, release),
                     }
                 }
                 Err(failure) => {
                     // The cause is said first: the release may have to wait.
                     let class = report_failure(&mut diagnostics, failure);
-                    let (_, release) = wind_down(&mut holder, log, &mut diagnostics, &mut probes);
+                    let (closed, release) =
+                        wind_down(&mut holder, log, &mut diagnostics, &mut probes);
+                    panics.log = closed == Some(LogOutcome::Panicked);
                     (class, release)
                 }
             };
-            run.exit_class = after_signals(exit_class, signals_panicked(), &mut diagnostics);
+            panics.signals = signals_panicked();
+            run.exit_class = after_panics(exit_class, raised, panics, &mut diagnostics);
             if let Some(release) = release {
                 run.close_status = Some(release.closed.status);
                 run.close_detail = release.closed.detail;
@@ -593,17 +623,66 @@ fn log_failure(closed: LogOutcome) -> Option<Failure> {
     })
 }
 
-/// The class of a run whose signal thread panicked: task panicked where it would be clean or a
-/// failed shutdown step, which is also the class of a listener that returned while serving. Every
-/// other class is kept.
-fn after_signals(class: ExitClass, panicked: bool, diagnostics: &mut Diagnostics) -> ExitClass {
-    if !panicked || !matches!(class, ExitClass::Clean | ExitClass::ShutdownStepFailed) {
+/// What a run saw of panics that did not end it where they happened.
+#[derive(Clone, Copy, Debug, Default)]
+struct Panics {
+    /// The signal thread panicked.
+    signals: bool,
+    /// The writer of the host's log panicked. Its panic is contained, so nothing else says so.
+    log: bool,
+    /// A thread of Grax's own panicked before the run was decided to end.
+    threads: bool,
+}
+
+impl Panics {
+    fn any(self) -> bool {
+        self.signals || self.log || self.threads
+    }
+
+    /// Whether a run of this class is one whose task panicked: only a clean run and a failed
+    /// shutdown step give way. Every other class is an earlier failure and is kept.
+    fn replaces(self, class: ExitClass) -> bool {
+        self.any() && matches!(class, ExitClass::Clean | ExitClass::ShutdownStepFailed)
+    }
+
+    /// `failure`, which has not been said yet, with the class it then has.
+    fn raise(self, failure: Failure) -> Failure {
+        if self.replaces(failure.class) {
+            failure.with_class(ExitClass::TaskPanicked)
+        } else {
+            failure
+        }
+    }
+}
+
+/// The class the run ends with, given what panicked. Where that changes a class that has been
+/// decided, a line says why. So does one for the signal thread's panic where `raised`: a failure
+/// with another cause has been said with the class the panics gave it.
+fn after_panics(
+    class: ExitClass,
+    raised: bool,
+    panics: Panics,
+    diagnostics: &mut Diagnostics,
+) -> ExitClass {
+    let unsaid = if raised {
+        panics.signals
+    } else {
+        panics.replaces(class)
+    };
+    if !unsaid {
         return class;
     }
+    let (detail, fields) = if panics.signals {
+        ("signals", "thread=grax-signals")
+    } else if panics.log {
+        ("log_close", "log=panicked")
+    } else {
+        ("panic", "source=thread")
+    };
     let failure = Failure {
         class: ExitClass::TaskPanicked,
-        detail: "signals",
-        fields: "thread=grax-signals".to_owned(),
+        detail,
+        fields: fields.to_owned(),
     };
     report_failure(diagnostics, failure)
 }

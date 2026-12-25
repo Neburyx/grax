@@ -1,6 +1,7 @@
 import { type Cell, decodeRequest, encodeRequest } from '@grax/wire';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PARAM_TYPES, type ParamRow, type ParamType, readParams } from '../src/format/params.ts';
+import * as store from '../src/state/params.ts';
 
 const row = (type: ParamType, value: string, name = 'a'): ParamRow => ({ name, type, value });
 const int = (value: bigint): Cell => ({ type: 'int', value });
@@ -231,5 +232,82 @@ describe('a value', () => {
       expect(problemOf([row(type, 'planted!')]).message).not.toContain('planted');
     }
     expect(problemOf([row('null', '', 'planted!')]).message).not.toContain('planted');
+  });
+});
+
+describe('the rows that are held', () => {
+  // The store is the module's own: what a case left is taken away.
+  beforeEach(() => {
+    for (const { id } of store.get()) store.remove(id);
+  });
+
+  /** Three integers, named `a`, `b` and `c`. */
+  const three = () =>
+    ['a', 'b', 'c'].map((name, at) => {
+      const id = store.add();
+      store.change(id, { name, value: `${at + 1}` });
+      return id;
+    });
+
+  it('give no parameters where there are none', () => {
+    expect(store.read()).toStrictEqual({});
+  });
+
+  it('send true for a boolean whose choice was not touched', () => {
+    const id = store.add();
+    store.change(id, { name: 'a' });
+    store.change(id, { type: 'boolean' });
+    expect(store.read().params).toEqual(new Map([['a', true]]));
+  });
+
+  it('keep the others as they were when a middle one is changed or removed', () => {
+    const [first, middle = 0, last] = three();
+    const [one, , other] = store.get();
+    store.change(middle, { name: 'd', value: '4' });
+    expect(store.get()).toEqual([
+      one,
+      { id: middle, name: 'd', type: 'integer', value: '4' },
+      other,
+    ]);
+    store.remove(middle);
+    expect(store.get()).toEqual([one, other]);
+    expect(store.get().map(({ id }) => id)).toEqual([first, last]);
+  });
+
+  it('are the same list until a change, which is told of once', () => {
+    const told = vi.fn();
+    const stop = store.subscribe(told);
+    const id = store.add();
+    const before = store.get();
+    expect(store.get()).toBe(before);
+    expect(told).toHaveBeenCalledTimes(1);
+    store.change(id, { name: 'a' });
+    expect([told.mock.calls.length, store.get() === before]).toEqual([2, false]);
+    store.remove(id);
+    expect(told).toHaveBeenCalledTimes(3);
+    stop();
+  });
+
+  it('give what a later edit does not change', () => {
+    const [id = 0] = three();
+    const { params } = store.read();
+    store.change(id, { name: 'd', value: '9' });
+    store.add();
+    expect(params).toEqual(
+      new Map([
+        ['a', int(1n)],
+        ['b', int(2n)],
+        ['c', int(3n)],
+      ]),
+    );
+  });
+
+  it('name the field at fault until its row is changed', () => {
+    const [, middle = 0] = three();
+    store.change(middle, { value: 'x' });
+    expect(store.read().problem).toMatch(/^Parameter 2: /);
+    expect(store.getFault()).toEqual({ id: middle, field: 'value' });
+    store.change(middle, { value: '2' });
+    expect(store.getFault()).toBeUndefined();
   });
 });

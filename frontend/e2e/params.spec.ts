@@ -1,8 +1,211 @@
-/** A statement's parameters. */
-import { expect } from '@playwright/test';
-import { test } from './editor-page.ts';
+/** A statement's parameters: what is typed is what the server gets, or nothing is sent. */
+import { expect, type Page } from '@playwright/test';
+import { test } from './app-page.ts';
+import { editor, paste } from './editor-page.ts';
 
-test('no parameter is asked for at load', async ({ page, app: _ }) => {
-  await expect(page.getByRole('heading', { name: 'No results yet' })).toBeVisible();
-  await expect(page.getByRole('table')).toHaveCount(0);
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+const notice = (page: Page, text: string) => page.getByText(text, { exact: true });
+const field = (page: Page, what: 'Name' | 'Type' | 'Value', at: number) =>
+  page.getByLabel(`${what} of parameter ${at}`, { exact: true });
+const question = (page: Page) => page.getByRole('dialog', { name: 'Profile runs the statement' });
+const newest = (page: Page) => page.getByRole('article').first();
+const cells = (page: Page) => newest(page).locator('td[data-column]');
+
+async function write(page: Page, statement: string) {
+  await editor(page).click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await paste(page, statement);
+}
+
+/** Adds a row after those there are, the panel being open. */
+async function parameter(page: Page, at: number, name: string, type: string, value?: string) {
+  await button(page, 'Add parameter').click();
+  await field(page, 'Name', at).fill(name);
+  await field(page, 'Type', at).selectOption(type);
+  if (value === undefined) return;
+  if (type === 'boolean') await field(page, 'Value', at).selectOption(value);
+  else await field(page, 'Value', at).fill(value);
+}
+
+const int = (text: string) => `{"$grax":"int","v":"${text}"}`;
+const tagged = (text: string) => `{"$grax":"f64","v":"${text}"}`;
+
+/** Name, type, what is typed, what is in the body, and what the table then shows. */
+const VALUES: [string, string, string | undefined, string, string][] = [
+  ['nothing', 'null', undefined, 'null', 'null'],
+  // Left as the choice comes.
+  ['yes', 'boolean', undefined, 'true', 'true'],
+  ['no', 'boolean', 'false', 'false', 'false'],
+  ['small', 'integer', '42', '42', '42'],
+  ['odd', 'integer', '9007199254740993', int('9007199254740993'), '9007199254740993'],
+  ['most', 'integer', '9223372036854775807', int('9223372036854775807'), '9223372036854775807'],
+  ['least', 'integer', '-9223372036854775808', int('-9223372036854775808'), '-9223372036854775808'],
+  ['one', 'float', '1.0', '1.0', '1.0'],
+  ['whole', 'float', '1', '1.0', '1.0'],
+  ['zero', 'float', '0.0', '0.0', '0.0'],
+  ['minus', 'float', '-0.0', tagged('-0'), '-0.0'],
+  ['thousand', 'float', '1e3', '1e3', '1000.0'],
+  ['none', 'float', 'nan', tagged('nan'), 'NaN'],
+  ['high', 'float', 'inf', tagged('inf'), 'Infinity'],
+  ['low', 'float', '-inf', tagged('-inf'), '-Infinity'],
+];
+
+test('each value reaches the server as typed, with its type, also from a shut panel', async ({
+  page,
+  app: { bodies },
+}) => {
+  await button(page, 'Parameters').click();
+  for (const [at, [name, type, typed]] of VALUES.entries()) {
+    await parameter(page, at + 1, name, type, typed);
+  }
+  await button(page, 'Parameters').click();
+  await expect(field(page, 'Name', 1)).toHaveCount(0);
+  await expect(button(page, 'Parameters')).toHaveText(`Parameters ${VALUES.length}`);
+  await expect(button(page, 'Parameters')).toHaveAccessibleDescription(
+    `${VALUES.length} parameters`,
+  );
+  await write(page, `RETURN ${VALUES.map(([name]) => `$${name} AS ${name}`).join(', ')}`);
+  await button(page, 'Run').click();
+  await expect(cells(page)).toHaveCount(VALUES.length);
+  // The client writes the names in the order of their code points.
+  const sent = [...VALUES]
+    .sort(([one], [other]) => (one < other ? -1 : 1))
+    .map(([name, , , body]) => `"${name}":${body}`)
+    .join(',');
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0]).toContain(`"params":{${sent}},"mode":`);
+  for (const [at, [name, , , , shown]] of VALUES.entries()) {
+    await expect(cells(page).nth(at), name).toHaveText(shown);
+  }
+});
+
+test('a parameter at fault is said with its row, and nothing is sent or asked', async ({
+  page,
+  app: { bodies },
+}) => {
+  await write(page, 'PROFILE RETURN $a AS a');
+  await button(page, 'Parameters').click();
+  await parameter(page, 1, '', 'integer', '1');
+  const refused = async (said: string) => {
+    await button(page, 'Run').click();
+    await expect(notice(page, said)).toBeVisible();
+    await expect(question(page)).toHaveCount(0);
+  };
+  await refused('Parameter 1: it has no name.');
+  await expect(field(page, 'Name', 1)).toHaveAttribute('aria-invalid', 'true');
+  await expect(field(page, 'Value', 1)).toHaveAttribute('aria-invalid', 'false');
+  await field(page, 'Name', 1).fill('1a');
+  await refused('Parameter 1: a name is letters, digits and _, and does not begin with a digit.');
+  await field(page, 'Name', 1).fill('a');
+  await parameter(page, 2, 'a', 'integer', '2');
+  await refused('Parameter 2: an earlier parameter has this name.');
+  await field(page, 'Name', 2).fill('b');
+  await field(page, 'Value', 2).fill('9223372036854775808');
+  await refused(
+    'Parameter 2: an integer is digits, from -9223372036854775808 to 9223372036854775807.',
+  );
+  await field(page, 'Type', 2).selectOption('float');
+  await field(page, 'Value', 2).fill('one');
+  await refused('Parameter 2: a float is a number such as 1.5 or 1e3, or nan, inf, -inf or -0.');
+  await expect(field(page, 'Value', 2)).toHaveAttribute('aria-invalid', 'true');
+  await expect(field(page, 'Name', 2)).toHaveAttribute('aria-invalid', 'false');
+  expect(bodies).toEqual([]);
+  await expect(page.getByRole('article')).toHaveCount(0);
+
+  // The row taken away, the next press sends what is left, and the notice goes.
+  await button(page, 'Remove parameter 2').click();
+  await expect(button(page, 'Add parameter')).toBeFocused();
+  await expect(field(page, 'Name', 2)).toHaveCount(0);
+  await button(page, 'Run').click();
+  await question(page).getByRole('button', { name: 'Run and measure' }).click();
+  // A profile answers with a plan, and no table.
+  await expect(newest(page).getByRole('heading')).toHaveText('Complete');
+  await expect(page.getByText(/^Parameter \d+:/)).toHaveCount(0);
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0]).toContain('"params":{"a":1},"mode":');
+  await write(page, 'RETURN $a AS a');
+  await button(page, 'Run').click();
+  await expect(cells(page)).toHaveText(['1']);
+});
+
+test('the values are those of the press, not of the answer to PROFILE', async ({
+  page,
+  app: { bodies },
+}) => {
+  await write(page, 'PROFILE RETURN $a AS a');
+  await button(page, 'Parameters').click();
+  await parameter(page, 1, 'a', 'integer', '1');
+  await button(page, 'Run').click();
+  await expect(question(page)).toBeVisible();
+  // The dialog is modal, so the edit behind it is made by script, as typing would tell the page.
+  await page.locator('#params input.value').evaluate((input: HTMLInputElement) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, '2');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await question(page).getByRole('button', { name: 'Run and measure' }).click();
+  await expect(newest(page).getByRole('heading')).toHaveText('Complete');
+  await expect(field(page, 'Value', 1)).toHaveValue('2');
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0]).toContain('"params":{"a":1},"mode":');
+  // The edit was taken, and is what the next press sends.
+  await write(page, 'RETURN $a AS a');
+  await button(page, 'Run').click();
+  await expect(cells(page)).toHaveText(['2']);
+  expect(bodies[1]).toContain('"params":{"a":2},"mode":');
+});
+
+test('a parameter is stored nowhere, and a reload forgets it', async ({
+  page,
+  app: { bodies },
+}) => {
+  const planted = '8675309867530986';
+  await button(page, 'Parameters').click();
+  await parameter(page, 1, 'kept_nowhere', 'integer', planted);
+  await write(page, 'RETURN $kept_nowhere AS a');
+  await button(page, 'Run').click();
+  await expect(cells(page)).toHaveText([planted]);
+  const stored = await page.evaluate(() =>
+    JSON.stringify([{ ...localStorage }, { ...sessionStorage }, document.cookie, location.href]),
+  );
+  expect(stored).not.toContain(planted);
+
+  await page.reload();
+  await expect(page.locator('html[data-ready]')).toHaveCount(1);
+  await expect(button(page, 'Parameters')).toHaveText('Parameters');
+  await button(page, 'Parameters').click();
+  await expect(field(page, 'Name', 1)).toHaveCount(0);
+  await write(page, 'RETURN 1 AS a');
+  await button(page, 'Run').click();
+  await expect(cells(page)).toHaveText(['1']);
+  expect(bodies.at(-1)).toContain('"params":{},"mode":');
+});
+
+test('a double click removes one row, and the focus goes to the next one', async ({
+  page,
+  app: _,
+}) => {
+  await button(page, 'Parameters').click();
+  for (const [at, name] of ['a', 'b', 'c'].entries()) {
+    await parameter(page, at + 1, name, 'integer', `${at + 1}`);
+  }
+  await button(page, 'Remove parameter 1').dblclick();
+  await expect(field(page, 'Name', 3)).toHaveCount(0);
+  await expect(field(page, 'Name', 1)).toHaveValue('b');
+  await expect(field(page, 'Value', 1)).toHaveValue('2');
+  await expect(field(page, 'Name', 2)).toHaveValue('c');
+  await expect(field(page, 'Value', 2)).toHaveValue('3');
+  await expect(button(page, 'Remove parameter 1')).toBeFocused();
+});
+
+test('a row added by key takes the focus and is in sight, however many there are', async ({
+  page,
+  app: _,
+}) => {
+  await button(page, 'Parameters').click();
+  for (let at = 1; at <= 10; at++) {
+    await button(page, 'Add parameter').focus();
+    await page.keyboard.press('Enter');
+    await expect(field(page, 'Name', at)).toBeFocused();
+    await expect(field(page, 'Name', at)).toBeInViewport({ ratio: 1 });
+  }
 });

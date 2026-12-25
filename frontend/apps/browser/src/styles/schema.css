@@ -41,20 +41,6 @@
   white-space: pre-wrap;
 }
 
-.schema li button {
-  max-width: 100%;
-  height: auto;
-  min-height: 30px;
-  padding: 5px 8px;
-  font: 12px / 1.45 var(--mono);
-  text-align: left;
-  white-space: pre-wrap;
-}
-
-.schema li button:hover {
-  background: var(--hover);
-}
-
 /* A name of many lines takes no more than a few. */
 .schema li bdi {
   display: -webkit-box;

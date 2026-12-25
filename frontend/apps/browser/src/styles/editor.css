@@ -1,0 +1,109 @@
+/* The editor, the buttons under it and what is said there. */
+/* There before it says anything, so that what it comes to say is announced. */
+.notice {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.notice:not(:empty) {
+  padding: 4px 14px;
+  border-top: 1px solid var(--line);
+}
+
+/* The buttons under the editor, and in the dialog. */
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px;
+}
+
+/* The sentences beside the buttons, and the limit's, go to a second line where one is too short. */
+.actions {
+  flex-wrap: wrap;
+}
+
+/* The limit's label, choice and sentence. */
+.actions .limit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.raised:not(:empty) {
+  color: var(--tone);
+}
+
+/* Not those of a dialog that is mounted among them. */
+.actions p:not(:where(dialog *)) {
+  margin: 0;
+  color: var(--text-2);
+}
+
+/* A switch says it is on by where its knob is, the colour and the weight repeating it. */
+button.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border-color: transparent;
+}
+
+button.switch:hover {
+  background: var(--hover);
+}
+
+.switch i {
+  position: relative;
+  width: 30px;
+  height: 18px;
+  border: 1px solid var(--control);
+  border-radius: 9px;
+}
+
+.switch i::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--control);
+}
+
+button.switch[aria-checked="true"] {
+  font-weight: 600;
+}
+
+.switch[aria-checked="true"] i {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.switch[aria-checked="true"] i::after {
+  left: 14px;
+  background: var(--on-accent);
+}
+
+.lock:not(:empty) {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}

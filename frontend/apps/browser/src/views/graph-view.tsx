@@ -108,7 +108,7 @@ function signOf(label: string, taken: Set<string>): string {
   return sign;
 }
 
-/** By a node's first label, in the order the labels first appear, as the colours are given. */
+/** By a node's first label, in the order the labels first appear. */
 export function legendOf({ nodes }: Pick<Drawn, 'nodes'>) {
   const entries = new Map<string | undefined, LegendEntry>();
   const taken = new Set<string>();
@@ -167,7 +167,7 @@ export async function graphInSlices(
   }
 }
 
-/** By a node's first label, as everywhere in the console. */
+/** By a node's first label, the same colour wherever that label is shown. */
 export function colours(token: (name: string) => string): Colours {
   const grey = token('--graph-n0');
   return {

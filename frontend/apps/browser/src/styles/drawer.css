@@ -1,0 +1,48 @@
+/* The drawer beside the rail. */
+.drawer {
+  min-height: 0;
+  padding: 0 14px 12px;
+  overflow: auto;
+  /* Clear of the name and Close, which stay at the top. */
+  scroll-padding-top: 56px;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+/* Drawn inwards: outside, it would be cut at the window's edge. */
+.drawer:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.drawer header {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  padding: 12px 0 8px;
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+@media (max-width: 1000px) {
+  .drawer {
+    position: absolute;
+    /* Over the names and numbers of a table, which stay above its cells. */
+    z-index: 15;
+    top: 0;
+    bottom: 0;
+    left: 60px;
+    width: 290px;
+    box-shadow: 0 6px 20px rgb(0 0 0 / 30%);
+  }
+}
+
+/* Not that of a dialog opened from the drawer. */
+.drawer h2:not(:where(dialog *)) {
+  margin: 0;
+  font-size: 15px;
+}

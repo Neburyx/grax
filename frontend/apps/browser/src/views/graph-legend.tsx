@@ -6,7 +6,7 @@ export interface LegendEntry {
   label: string | undefined;
   /** Written inside each of its nodes: colour is not the only sign. */
   sign: string;
-  /** Its colour, 1 to 6 in the order of first appearance; 0 is grey. */
+  /** Its colour, 1 to 6 by its name; 0 is grey, for no label. */
   slot: number;
   count: number;
 }

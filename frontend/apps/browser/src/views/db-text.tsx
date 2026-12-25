@@ -1,4 +1,5 @@
-import { memo, useLayoutEffect, useRef } from 'react';
+import { tokens } from '@grax/language';
+import { memo, type ReactNode, useLayoutEffect, useRef } from 'react';
 import {
   bounded,
   type Part,
@@ -114,6 +115,27 @@ export function DbStatement({ text, limit, name }: Props & { name: string }) {
     </>
   );
 }
+
+/**
+ * A statement, or its beginning, in the colours of the editor: left to right, its controls as
+ * escapes, each string isolated.
+ */
+export const DbColoured = memo(function DbColoured({ text }: { text: string }) {
+  const drawn: ReactNode[] = [];
+  let at = 0;
+  for (const { from, to, kind } of tokens(text)) {
+    if (from > at) drawn.push(<Escaped key={at} text={text.slice(at, from)} />);
+    const Inside = kind === 'string' ? Isolated : Escaped;
+    drawn.push(
+      <span className={`tok-${kind}`} key={from}>
+        <Inside text={text.slice(from, to)} />
+      </span>,
+    );
+    at = to;
+  }
+  if (at < text.length) drawn.push(<Escaped key={at} text={text.slice(at)} />);
+  return <span dir="ltr">{drawn}</span>;
+});
 
 /** Parts of a text, left to right and whole, with each string among them isolated. */
 export const DbParts = memo(function DbParts({ whole }: { whole: Part[] }) {

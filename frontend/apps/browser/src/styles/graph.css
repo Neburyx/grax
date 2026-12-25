@@ -160,41 +160,6 @@
   stroke-linejoin: round;
 }
 
-.graph-n0 {
-  color: var(--graph-i0);
-  background: var(--graph-n0);
-}
-
-.graph-n1 {
-  color: var(--graph-i1);
-  background: var(--graph-n1);
-}
-
-.graph-n2 {
-  color: var(--graph-i2);
-  background: var(--graph-n2);
-}
-
-.graph-n3 {
-  color: var(--graph-i3);
-  background: var(--graph-n3);
-}
-
-.graph-n4 {
-  color: var(--graph-i4);
-  background: var(--graph-n4);
-}
-
-.graph-n5 {
-  color: var(--graph-i5);
-  background: var(--graph-n5);
-}
-
-.graph-n6 {
-  color: var(--graph-i6);
-  background: var(--graph-n6);
-}
-
 .graph-body {
   display: flex;
 }

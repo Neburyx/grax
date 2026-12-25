@@ -1,0 +1,250 @@
+/* Buttons, tabs, chips, icons and their tooltips: shared by all of the page. */
+/* Without weight, so that any rule of a part of the page is over them. */
+:where(button) {
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:where(button:hover) {
+  background: var(--hover);
+}
+
+/* A button with a picture beside its words. */
+button.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+button.run {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+button.run:hover {
+  background: var(--accent-hover);
+}
+
+button.danger {
+  border-color: var(--fail-line);
+  color: var(--fail);
+  font-weight: 600;
+}
+
+button.plain {
+  border-color: transparent;
+  background: transparent;
+}
+
+button.plain:hover,
+button.plain[aria-expanded="true"] {
+  background: var(--hover);
+}
+
+button[aria-disabled="true"] {
+  border-style: dashed;
+  border-color: var(--control);
+  background: var(--muted);
+  color: var(--text-2);
+  cursor: default;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+svg.i {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+button.icon-button {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+}
+
+button.icon-button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+button.icon-button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+button.icon-button.danger {
+  color: var(--fail);
+}
+
+@media (pointer: coarse) {
+  button.icon-button {
+    width: 40px;
+    height: 40px;
+  }
+}
+
+/* Placed by script, over everything. Its padding joins it to its button, so the pointer can go to it. */
+.tip {
+  position: fixed;
+  z-index: 100;
+  top: 0;
+  left: 0;
+  width: max-content;
+  padding: 4px 0;
+}
+
+.tip span {
+  display: block;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--text);
+  box-shadow: var(--shadow);
+  color: var(--surface);
+  font: 12px / 1.45 var(--font);
+}
+
+.tabs {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.tabs button {
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+.tabs button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.tabs button[aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+button.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: auto;
+  min-height: 26px;
+  padding: 2px 10px;
+  border-color: var(--line);
+  border-radius: 13px;
+  font: 12px / 1.45 var(--mono);
+  text-align: left;
+  white-space: pre-wrap;
+}
+
+button.chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* A label's colour, filled: the same as its nodes. Hovered, it takes a ring and keeps its fill. */
+button.chip-solid,
+button.chip-solid:hover {
+  border-color: transparent;
+  font-weight: 600;
+}
+
+button.chip-solid:hover {
+  box-shadow: 0 0 0 2px var(--control);
+}
+
+.chip-solid .escaped,
+.chip-solid .more {
+  color: inherit;
+}
+
+.graph-n0,
+button.graph-n0:hover {
+  color: var(--graph-i0);
+  background: var(--graph-n0);
+}
+
+.graph-n1,
+button.graph-n1:hover {
+  color: var(--graph-i1);
+  background: var(--graph-n1);
+}
+
+.graph-n2,
+button.graph-n2:hover {
+  color: var(--graph-i2);
+  background: var(--graph-n2);
+}
+
+.graph-n3,
+button.graph-n3:hover {
+  color: var(--graph-i3);
+  background: var(--graph-n3);
+}
+
+.graph-n4,
+button.graph-n4:hover {
+  color: var(--graph-i4);
+  background: var(--graph-n4);
+}
+
+.graph-n5,
+button.graph-n5:hover {
+  color: var(--graph-i5);
+  background: var(--graph-n5);
+}
+
+.graph-n6,
+button.graph-n6:hover {
+  color: var(--graph-i6);
+  background: var(--graph-n6);
+}
+
+/* The statement's words outside the editor, in the editor's colours. */
+.tok-keyword {
+  color: var(--tok-keyword);
+  font-weight: 600;
+}
+
+.tok-string {
+  color: var(--tok-string);
+}
+
+.tok-number {
+  color: var(--tok-number);
+}
+
+.tok-parameter {
+  color: var(--tok-parameter);
+  font-weight: 600;
+}

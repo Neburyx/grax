@@ -2,7 +2,9 @@ import { writable } from '@grax/language';
 import { type RefCallback, useCallback, useRef, useState, useSyncExternalStore } from 'react';
 import type { EditorHandle } from '../editor.tsx';
 import { COLUMNS, page } from '../format/window.ts';
+import { labelSlot } from '../state/label-colours.ts';
 import { get, isStale, type Read, reload, subscribe } from '../state/schema.ts';
+import { Chip } from './chip.tsx';
 import { DbText } from './db-text.tsx';
 
 /** A listed name draws no more than this. What a press inserts is the whole of it. */
@@ -12,12 +14,14 @@ interface ListProps {
   title: string;
   names: readonly string[];
   insert: EditorHandle['insert'];
+  /** Each name in its label's colour. */
+  coloured?: boolean;
   /** For each button that a new list may take away. */
   leaving: RefCallback<HTMLButtonElement>;
 }
 
 /** One kind of name, a page of them at a time: there may be tens of thousands. */
-function Names({ title, names, insert, leaving }: ListProps) {
+function Names({ title, names, insert, coloured, leaving }: ListProps) {
   const [from, setFrom] = useState(0);
   // A list that got shorter under a later page shows its last one.
   const last = Math.max(0, Math.floor((names.length - 1) / COLUMNS) * COLUMNS);
@@ -59,9 +63,9 @@ function Names({ title, names, insert, leaving }: ListProps) {
           {names.slice(start, end).map((name) => (
             <li key={name}>
               {writable(name) ? (
-                <button
+                <Chip
                   ref={leaving}
-                  type="button"
+                  slot={coloured ? labelSlot(name) : undefined}
                   // The second of a pair would write the name twice, and would take the focus from
                   // the editor, which the first gave it.
                   onMouseDown={(event) => {
@@ -72,7 +76,7 @@ function Names({ title, names, insert, leaving }: ListProps) {
                   }}
                 >
                   <DbText text={name} limit={DRAWN} />
-                </button>
+                </Chip>
               ) : (
                 <span className="schema-unwritten">
                   {name.trim() === '' && <span className="more">blank name </span>}
@@ -157,7 +161,7 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
       {schema.state === 'read' && (
         <>
           <p>Choose a name to write it at the cursor.</p>
-          <Names title="Labels" names={schema.labels} insert={insert} leaving={leaving} />
+          <Names title="Labels" names={schema.labels} insert={insert} leaving={leaving} coloured />
           <Names
             title="Relationship types"
             names={schema.relationshipTypes}

@@ -1,0 +1,137 @@
+/* The table, the lines of JSON and the details of a value. */
+.lines,
+.grid {
+  max-height: 300px;
+  margin-top: 8px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: 12px / 30px var(--mono);
+}
+
+/* A cell that takes the focus is scrolled clear of the names and the row numbers. */
+.grid {
+  scroll-padding: 30px 0 0 64px;
+}
+
+.lines:focus-visible,
+.grid:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.line {
+  height: 30px;
+  padding: 0 8px;
+  white-space: pre;
+}
+
+/* Columns of set widths, and rows of 30px whatever they hold: which rows are in view is counted. */
+.grid table {
+  border-spacing: 0;
+  table-layout: fixed;
+}
+
+.grid col {
+  width: 200px;
+}
+
+.grid col.number {
+  width: 64px;
+}
+
+.grid th,
+.grid td {
+  padding: 0;
+  text-align: left;
+  font-weight: inherit;
+}
+
+.grid thead th {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  background: var(--surface);
+  font-weight: 600;
+}
+
+/* The row numbers stay at the left, and the corner above them and the other names. */
+.grid tbody th {
+  position: sticky;
+  left: 0;
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+.grid thead th:first-child {
+  z-index: 2;
+  left: 0;
+}
+
+.grid td:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.details {
+  margin-top: 8px;
+}
+
+.details h3 {
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.card .details pre {
+  max-height: 300px;
+  margin: 8px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+}
+
+.card .details pre:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.pager {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.cell {
+  height: 30px;
+  overflow: hidden;
+  padding: 0 8px;
+  box-shadow: inset 0 -1px var(--line);
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+/* A string that reads from the right is cut at its own end, and so keeps its beginning. */
+.cell > bdi,
+.cell.string bdi {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.more {
+  color: var(--text-2);
+}
+
+/* Fits the 30px of its line. */
+.card .line button {
+  margin: 0 8px 0 0;
+  padding: 0 6px;
+  font: 12px / 20px var(--font);
+}
+
+.escaped {
+  color: var(--tok-mark);
+}

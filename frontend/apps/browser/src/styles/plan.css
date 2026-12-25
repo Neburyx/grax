@@ -1,1 +1,115 @@
-/* The rules of the plan view. */
+/* A plan's steps, each set in under the one it feeds, with its figures in columns at the right. */
+.plan {
+  /* The hidden names are placed within it, and scroll with it. */
+  position: relative;
+  max-height: 420px;
+  margin-top: 8px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.plan:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* As wide as the step that needs the most, so that every column ends in one place. */
+.plan .rows {
+  min-width: min-content;
+}
+
+.plan-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.plan-steps .plan-steps {
+  margin-left: 10px;
+  padding-left: 8px;
+  border-left: 1px solid var(--control);
+}
+
+.plan-steps .plan-steps.flat {
+  margin-left: 0;
+  padding-left: 0;
+  border-left: 0;
+}
+
+.plan .step {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  padding: 6px 10px 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.plan .rows > ul > li > .step,
+.plan .heads {
+  padding-left: 10px;
+}
+
+.plan .heads {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.plan .what {
+  flex: 1;
+  min-width: 16ch;
+  overflow-wrap: anywhere;
+}
+
+.plan .arg {
+  margin-left: 8px;
+  color: var(--text-2);
+  font-family: var(--mono);
+}
+
+.plan .figures {
+  display: flex;
+  gap: 12px;
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.plan .figure {
+  text-align: right;
+}
+
+.plan .figure:nth-child(1) {
+  width: var(--rows);
+}
+
+.plan .figure:nth-child(2) {
+  width: var(--work);
+}
+
+.plan .figure:nth-child(3) {
+  width: var(--time);
+}
+
+.plan .level {
+  margin-right: 8px;
+  color: var(--text-2);
+}
+
+.plan .named {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.plan p {
+  margin: 0;
+  padding: 8px 10px;
+  color: var(--text-2);
+}

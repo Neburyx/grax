@@ -49,16 +49,16 @@ use grax_query::{
     execute_profile_logged_controlled_product, execute_write_and_commit_logged_with,
     execute_write_and_commit_logged_with_entry,
     execute_write_and_commit_logged_with_fallible_entry, execute_write_logged_controlled_product,
-    lower_physical, lower_statement, parse_statement, prepare_statement_with_product,
-    push_down_filters, render_plan_logged, select_seed_and_order, BoundParsedStatement,
-    BoundStatement, DispatchError, ParsedStatement, PhysicalParsedStatement, PrepareError, Query,
-    QueryLogCtx, ResultSet as CollectedResultSet, Slot, Statement, StatementClass,
-    StatementModifier,
+    intern_names_matched_after_written, lower_physical, lower_statement, parse_statement,
+    prepare_statement_with_product, prepare_write_statement, push_down_filters, render_plan_logged,
+    select_seed_and_order, BoundParsedStatement, BoundStatement, DispatchError, ParsedStatement,
+    PhysicalParsedStatement, PrepareError, Query, QueryLogCtx, ResultSet as CollectedResultSet,
+    Slot, Statement, StatementClass, StatementModifier,
 };
 use grax_storage::{
     CloseError, CloseLimits, CloseReport, Database as StorageDatabase, IndexJobId, IndexScheduler,
-    QueryReadProduct, RefCatalog, SchedulerConfig, SchedulerState, SnapshotRead, StorageError,
-    StoreGraphStats, WriteGateTurns, WriteGateWaiters, WriteLimits,
+    RefCatalog, SchedulerConfig, SchedulerState, SnapshotRead, StorageError, StoreGraphStats,
+    WriteGateTurns, WriteGateWaiters, WriteLimits,
 };
 use grax_topology::TopologyImpl;
 
@@ -911,10 +911,7 @@ impl<'db> Session<'db> {
                 }
                 Some(StatementModifier::Profile) => {
                     let write = self.db.storage().begin_write_controlled(cancel, deadline)?;
-                    let prepared = {
-                        let read = write.local_read();
-                        prepare_statement_with_product(&parsed, &read)?
-                    };
+                    let prepared = prepare_write_statement(&parsed, &write)?;
                     let diagnostics = prepared.diagnostics.clone();
                     let outcome = execute_profile_and_commit_logged_controlled(
                         src,
@@ -1389,14 +1386,20 @@ fn run_read_on(
 /// from `run_write_autocommit`/`run_in_write_txn` so there is exactly ONE such assembly (Phase 5
 /// Slice 11a).
 #[allow(clippy::type_complexity)]
-fn assemble_write_plan<R: QueryReadProduct>(
-    read: &R,
+fn assemble_write_plan(
+    write: &grax_storage::WriteTxn<'_>,
     parsed: &ParsedStatement,
 ) -> Result<(
     Vec<BTreeMap<String, Slot>>,
     PhysicalParsedStatement,
     Vec<grax_core::Diagnostic>,
 )> {
+    intern_names_matched_after_written(parsed, write).map_err(|error| match error {
+        PrepareError::Bind(error) => Error::Bind(error),
+        PrepareError::Storage(error) => Error::Storage(error),
+    })?;
+    let local = write.local_read();
+    let read = &local;
     let catalog = RefCatalog::new(read);
     let bound = bind_statement(parsed, &catalog)?;
     let diagnostics = bound.diagnostics.clone();
@@ -1472,10 +1475,7 @@ pub fn drive_write_autocommit_with<R>(
 ) -> Result<(CollectedResultSet, R)> {
     // Plan through the exact local product, then end its lexical borrow before moving the one write
     // owner into the existing product-backed commit/rollback terminal below.
-    let (scopes, physical, _diagnostics) = {
-        let local = write.local_read();
-        assemble_write_plan(&local, parsed)?
-    };
+    let (scopes, physical, _diagnostics) = assemble_write_plan(&write, parsed)?;
     let result = execute_write_and_commit_logged_with(
         src,
         &physical,
@@ -1545,10 +1545,7 @@ pub fn drive_write_autocommit_with_fallible_entry<R>(
     map: impl FnOnce(&CollectedResultSet, &dyn grax_storage::Catalog) -> R,
     on_commit_entry: impl FnOnce() -> std::result::Result<(), grax_storage::StorageError>,
 ) -> Result<(CollectedResultSet, R)> {
-    let (scopes, physical, _diagnostics) = {
-        let local = write.local_read();
-        assemble_write_plan(&local, parsed)?
-    };
+    let (scopes, physical, _diagnostics) = assemble_write_plan(&write, parsed)?;
     let result = execute_write_and_commit_logged_with_fallible_entry(
         src,
         &physical,
@@ -1599,8 +1596,8 @@ pub fn drive_write_batch_member(
     deadline: Option<Deadline>,
     request_id: Option<&str>,
 ) -> Result<CollectedResultSet> {
+    let (scopes, physical, _diagnostics) = assemble_write_plan(write, parsed)?;
     let local = write.local_read();
-    let (scopes, physical, _diagnostics) = assemble_write_plan(&local, parsed)?;
     let topo = TopologyImpl::store(local);
     let catalog = RefCatalog::new(topo.read());
     let result = execute_write_logged_controlled_product(
@@ -1665,10 +1662,7 @@ fn run_write_autocommit_controlled_with_entry(
     on_commit_entry: impl FnOnce(),
 ) -> Result<(CollectedResultSet, Vec<grax_core::Diagnostic>)> {
     let write = db.storage().begin_write_controlled(cancel, deadline)?;
-    let (scopes, physical, diagnostics) = {
-        let local = write.local_read();
-        assemble_write_plan(&local, parsed)?
-    };
+    let (scopes, physical, diagnostics) = assemble_write_plan(&write, parsed)?;
     let (result, ()) = execute_write_and_commit_logged_with_entry(
         src,
         &physical,
@@ -1903,8 +1897,9 @@ impl<'db> WriteTxn<'db> {
                 let db = self.db;
                 let result = {
                     let write = self.live();
+                    let prepared = prepare_write_statement(&parsed, write);
                     let local = write.local_read();
-                    match prepare_statement_with_product(&parsed, &local) {
+                    match prepared {
                         Ok(prepared) => {
                             let diagnostics = prepared.diagnostics.clone();
                             let topo = TopologyImpl::store(local);
@@ -2023,8 +2018,8 @@ fn run_in_write_txn(
 ) -> Result<CollectedResultSet> {
     // Same one shared bind→plan assembly as the auto-commit path (Phase 5 Slice 11a), on this
     // explicit transaction's local product from bind through execution.
+    let (scopes, physical, _diagnostics) = assemble_write_plan(write, parsed)?;
     let local = write.local_read();
-    let (scopes, physical, _diagnostics) = assemble_write_plan(&local, parsed)?;
     let topo = TopologyImpl::store(local);
     let catalog = RefCatalog::new(topo.read());
     let result = execute_write_logged_controlled_product(
@@ -2065,8 +2060,8 @@ fn run_in_write_txn_controlled(
     cancel: &CancellationToken,
     deadline: Option<Deadline>,
 ) -> Result<(CollectedResultSet, Vec<grax_core::Diagnostic>)> {
+    let (scopes, physical, diagnostics) = assemble_write_plan(write, parsed)?;
     let local = write.local_read();
-    let (scopes, physical, diagnostics) = assemble_write_plan(&local, parsed)?;
     let topo = TopologyImpl::store(local);
     let catalog = RefCatalog::new(topo.read());
     let result = execute_write_logged_controlled_product(

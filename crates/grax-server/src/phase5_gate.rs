@@ -7937,6 +7937,58 @@ async fn write_coalescing_batch_members_each_get_their_own_correct_result() {
     );
 }
 
+/// Coalesced writes whose tails return nothing still store every write, and a later part reads
+/// what an earlier part of the same statement wrote.
+#[tokio::test]
+async fn write_coalescing_batch_members_with_tails_that_return_nothing_store_their_writes() {
+    let path = tmp_path("coalesce-empty-tail");
+    let _g = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+
+    let (atx, arx) = std::sync::mpsc::channel::<()>();
+    let entry = Arc::new(Latch::new(atx));
+    let hook = WriterHook {
+        entry_latch: Some(Arc::clone(&entry)),
+        ..WriterHook::default()
+    };
+    let lane =
+        WriterLane::new_with_hook(db.clone(), &cfg(64), claim(&db), hook).expect("build lane");
+
+    let submit = |src: &str| {
+        Box::pin(lane.execute_write(src.into(), no_params(), CancellationToken::new(), None))
+    };
+    let mut sentinel = submit("CREATE (:Sentinel)");
+    assert!(poll_once(&mut sentinel).is_pending());
+    arx.recv().expect("sentinel parked at the entry latch");
+    let turns_before = db.storage().write_gate_turns();
+
+    let mut members = [
+        "CREATE (b:B) RETURN b LIMIT 0",
+        "CREATE (c:C) WITH c MATCH (c)-[:NOSUCH]->(d) RETURN d",
+        "CREATE (d:D) WITH d MATCH (d)-[*3..2]->(e) RETURN e",
+    ]
+    .map(submit);
+    for member in &mut members {
+        assert!(poll_once(member).is_pending(), "enqueued");
+    }
+
+    entry.open();
+    sentinel.await.expect("sentinel terminal");
+    for member in members {
+        let outcome = member.await.expect("member terminal");
+        assert!(
+            matches!(outcome, StatementOutcome::Write { .. }),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(
+        db.storage().write_gate_turns().foreground,
+        turns_before.foreground + 2,
+        "the three members share one commit"
+    );
+    assert_eq!(node_count(&db), 4);
+}
+
 /// One member's ordinary (zero-mutation-delta) failure inside a coalesced batch resolves in
 /// isolation -- it does not affect its siblings, which still share the same physical commit.
 #[tokio::test]

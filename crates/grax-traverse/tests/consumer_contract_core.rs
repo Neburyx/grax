@@ -106,6 +106,8 @@ const V6B_ITEMS: [&str; 5] = [
 
 const V7_ITEMS: [&str; 2] = ["Plan", "PlanTopology"];
 
+const V8_ITEMS: [&str; 2] = ["AfterWrites", "WriteClause"];
+
 /// The root's test-only names, each under `CONTROL_GATE`.
 const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
 
@@ -1019,16 +1021,17 @@ fn every_root_export_is_mirrored() {
         .chain(V6A_ITEMS.iter())
         .chain(V6B_ITEMS.iter())
         .chain(V7_ITEMS.iter())
+        .chain(V8_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b and V7 names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7 and V8 names"
     );
     assert_eq!(
         exports.len(),
-        57,
-        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b and V7 do not overlap"
+        59,
+        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7 and V8 do not overlap"
     );
 }
 

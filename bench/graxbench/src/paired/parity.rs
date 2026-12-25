@@ -15,10 +15,10 @@ use super::{
 };
 
 /// The two arms, in the order their files are given in.
-const ARMS: [&str; 2] = ["redb", "rocksdb"];
+pub(super) const ARMS: [&str; 2] = ["redb", "rocksdb"];
 /// Every family of the current tree, in the order a dump lists them. The other arm's store has all
 /// but the last.
-const FAMILIES: [&str; 25] = [
+pub(super) const FAMILIES: [&str; 25] = [
     "meta",
     "nodes",
     "edges",
@@ -48,15 +48,15 @@ const FAMILIES: [&str; 25] = [
 /// The property keys in the order the driver interns them: a key's id is its place here.
 const PROPERTY_KEYS: [&str; 4] = ["weight", "category", "ordering", "characters"];
 
-type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
-type Store = BTreeMap<&'static str, Rows>;
+pub(super) type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+pub(super) type Store = BTreeMap<&'static str, Rows>;
 
 /// A row every arm holds, whose value differs: a database's own random identifier, 16 bytes.
-const UUID: &[u8] = b"uuid";
+pub(super) const UUID: &[u8] = b"uuid";
 
 /// What the rows of one arm are, given those of the input: every stated difference between the two
 /// stores is here and nowhere else.
-fn for_arm(common: &Store, arm: &str, edges: u64) -> Store {
+pub(super) fn for_arm(common: &Store, arm: &str, edges: u64) -> Store {
     let mut store = common.clone();
     let meta = store.get_mut("meta").expect("every store has meta");
     let mut set = |key: &str, value: Vec<u8>| meta.insert(key.into(), value);
@@ -121,14 +121,14 @@ fn edge_record(edge: &Edge) -> Outcome<Vec<u8>> {
 
 /// Whether the input's store holds interned names. The remapped prefix's does not: its replay
 /// writes relationship types and property keys as raw ids.
-fn interns_names(input: &Input) -> bool {
+pub(super) fn interns_names(input: &Input) -> bool {
     input.profile != prefix::PROFILE
 }
 
 /// The rows both arms hold once the first `edges` edges of `stream` are in, after `commits`
 /// commits of the store, with the driver's names in the dictionaries if `named`. The uuid is left
 /// empty.
-fn derived(stream: &Stream, edges: u64, commits: u64, named: bool) -> Outcome<Store> {
+pub(super) fn derived(stream: &Stream, edges: u64, commits: u64, named: bool) -> Outcome<Store> {
     let mut store: Store = FAMILIES
         .into_iter()
         .map(|name| (name, Rows::new()))
@@ -234,7 +234,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 /// A read-back program's text, whole and unaltered, of a store of `arm`: its families in order,
 /// each with the count and digest the rows give.
-fn read(text: &str, arm: &str) -> Outcome<Store> {
+pub(super) fn read(text: &str, arm: &str) -> Outcome<Store> {
     let families = &FAMILIES[..FAMILIES.len() - usize::from(arm == "redb")];
     let mut lines = text
         .strip_suffix('\n')
@@ -279,7 +279,7 @@ fn read(text: &str, arm: &str) -> Outcome<Store> {
 }
 
 /// Refuses a store that holds another row than the expected ones, or lacks one.
-fn hold(found: &Store, expected: &Store) -> Result<(), String> {
+pub(super) fn hold(found: &Store, expected: &Store) -> Result<(), String> {
     let hex = |key: &[u8]| {
         key.iter()
             .map(|byte| format!("{byte:02x}"))
@@ -311,7 +311,7 @@ fn hold(found: &Store, expected: &Store) -> Result<(), String> {
 
 /// The record of one arm: of this run and arm, from the input's base to its end through the
 /// input's groups of commits.
-fn hold_record(text: &str, arm: &str, run: &Run, expected: &Expected) -> Outcome<()> {
+pub(super) fn hold_record(text: &str, arm: &str, run: &Run, expected: &Expected) -> Outcome<()> {
     let record = Record::read(text)?;
     if record.build.engine != arm {
         return Err(format!("not a record of the {arm} build").into());
@@ -360,7 +360,7 @@ pub struct Files<'a> {
     pub records: [&'a str; 2],
 }
 
-fn held_edges(input: &Input, phases: &[Phase]) -> u64 {
+pub(super) fn held_edges(input: &Input, phases: &[Phase]) -> u64 {
     phases.iter().fold(input.loaded, |held, phase| match phase {
         Phase::Apply { end, .. } => *end,
         _ => held,

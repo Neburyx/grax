@@ -446,7 +446,7 @@ fn tenths(began: Option<Duration>, returns: &[(u64, Duration)]) -> Outcome<Figur
 }
 
 /// The parts of `range` in runs of `size`.
-fn runs(range: Range<u64>, size: u64) -> impl Iterator<Item = Range<u64>> {
+pub(super) fn runs(range: Range<u64>, size: u64) -> impl Iterator<Item = Range<u64>> {
     let end = range.end;
     std::iter::successors(Some(range.start), move |from| from.checked_add(size))
         .take_while(move |from| *from < end)

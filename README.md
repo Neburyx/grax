@@ -175,10 +175,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask gate all                   # full gate
 ```
 
-The gate requires [`cargo-nextest`](https://nexte.st). The gate runs the Python tests with `python3`,
+The gate requires [`cargo-nextest`](https://nexte.st) and `curl` with HTTP/2. The gate runs the Python tests with `python3`,
 which must be Python 3.9 or later; they need no packages. `cargo xtask ci` runs the same stages and adds
 a locked release build. `cargo xtask` also provides `feature-policy`, `wire-contract`, `production-binary`
-and `coverage` stages ([`xtask/src/main.rs`](xtask/src/main.rs)).
+and `coverage` stages ([`xtask/src/main.rs`](xtask/src/main.rs)). The `production-binary` stage also starts
+the release `grax-server` and `grax`.
 
 ## Benchmarks
 

@@ -76,6 +76,9 @@ impl ConnectionHandle {
             connection: self.clone(),
             serving: Mutex::new(Some(false)),
         });
+        // Stamped before the call is counted: a connection that sees the call before it is being
+        // served must not measure it from the call before.
+        *lock(&self.0.last_served) = Some(Instant::now());
         self.0.calls.fetch_add(1, Ordering::SeqCst);
         turn.set_serving(true);
         Call(turn)
@@ -114,6 +117,11 @@ impl CallTurn {
             drop(current);
             self.count(serving);
         }
+    }
+
+    /// Stamp that the client has just taken something of the call's answer.
+    fn taken(&self) {
+        *lock(&self.connection.0.last_served) = Some(Instant::now());
     }
 
     fn end(&self) {
@@ -242,7 +250,14 @@ struct Answer {
 /// A piece of an answer, held by the transport with its call.
 struct Piece {
     bytes: Bytes,
-    _call: Arc<Call>,
+    call: Arc<Call>,
+}
+
+/// The transport may hold many pieces at once, and lets one go once it has sent it.
+impl Drop for Piece {
+    fn drop(&mut self) {
+        self.call.turn().taken();
+    }
 }
 
 impl AsRef<[u8]> for Piece {
@@ -301,7 +316,7 @@ impl http_body::Body for Answer {
         this.call.turn().set_serving(false);
         Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(Piece {
             bytes,
-            _call: Arc::clone(&this.call),
+            call: Arc::clone(&this.call),
         })))))
     }
 
@@ -465,10 +480,13 @@ impl WriteLimited {
             let served = *lock(&self.connection.0.last_served);
             // Calls that wait for their client are measured by what it takes of them: an HTTP/2
             // connection also moves bytes for a client that takes none.
-            let moved = match served {
-                Some(served) if waiting => served,
-                _ => served.map_or(self.last_moved, |served| served.max(self.last_moved)),
+            // A stop gives them the whole of the stopping limit from when it is seen.
+            let since = if waiting {
+                self.stopped_at
+            } else {
+                Some(self.last_moved)
             };
+            let moved = served.max(since).unwrap_or(self.last_moved);
             let due = moved + limit;
             if Instant::now() >= due {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -644,6 +662,64 @@ mod tests {
         let failed = tokio::time::timeout(Duration::from_secs(10), server.read(&mut byte))
             .await
             .expect("the quiet connection was kept");
+        assert_eq!(failed.expect_err("failed").kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A counting connection over a pair of sockets, and the client's end of them.
+    async fn connection(limit: Duration) -> (WriteLimited, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let client = TcpStream::connect(address).await.expect("connect");
+        let (stream, _) = listener.accept().await.expect("accept");
+        let server = WriteLimited::new(stream, limit).counting_calls();
+        server
+            .connection
+            .0
+            .multiplexed
+            .store(true, Ordering::SeqCst);
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn an_http2_connection_is_kept_while_its_client_takes_what_is_queued() {
+        const LIMIT: Duration = Duration::from_millis(200);
+        let (mut server, _client) = connection(LIMIT).await;
+        let call = Arc::new(server.connection.call());
+        let pieces: Vec<Piece> = (0..4)
+            .map(|_| Piece {
+                bytes: Bytes::new(),
+                call: Arc::clone(&call),
+            })
+            .collect();
+        call.turn().set_serving(false);
+
+        let mut byte = [0];
+        let read = tokio::time::timeout(LIMIT * 5 / 2, server.read(&mut byte));
+        let taken = async {
+            for piece in pieces {
+                tokio::time::sleep(LIMIT / 2).await;
+                drop(piece);
+            }
+        };
+        let (kept, ()) = tokio::join!(read, taken);
+        assert!(kept.is_err(), "a client that was taking was failed");
+    }
+
+    #[tokio::test]
+    async fn a_stop_gives_a_waiting_http2_call_the_whole_stopping_limit() {
+        const LIMIT: Duration = Duration::from_millis(200);
+        let (server, _client) = connection(LIMIT * 100).await;
+        let mut server = server.closing_on(Box::pin(std::future::ready(())), LIMIT);
+        let call = server.connection.call();
+        call.turn().set_serving(false);
+        tokio::time::sleep(LIMIT * 2).await;
+
+        let mut byte = [0];
+        let kept = tokio::time::timeout(LIMIT / 2, server.read(&mut byte)).await;
+        assert!(kept.is_err(), "failed with no time to take the answer");
+        let failed = tokio::time::timeout(Duration::from_secs(10), server.read(&mut byte))
+            .await
+            .expect("the connection was kept");
         assert_eq!(failed.expect_err("failed").kind(), io::ErrorKind::TimedOut);
     }
 }

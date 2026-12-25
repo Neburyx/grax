@@ -280,6 +280,14 @@ actually passed to `serve_grpc`:
 | `Schema` | unary | Enumerate the database schema |
 | `Health` | unary | Service health/introspection |
 
+The listener accepts a call only if `:authority` (or `Host`) is an IP address or `localhost`, with
+or without a port, and it has no `Origin` header. A gRPC client given `localhost:7474` or
+`127.0.0.1:7474` as its target sends such a name; one given any other host name is refused, so a
+server on another machine is reached by its IP address. A refusal is `PermissionDenied` with code
+`NOT_PERMITTED`, and nothing of the call runs. `into_service()` alone does not check this: the
+listener does. The [wire format specification](../../spec/wire-format.md#request-headers) lists
+what each transport requires.
+
 `serve_grpc`/`bind_grpc_listener` run on the **caller's** current-thread `tokio` runtime, exactly
 like HTTP — these functions start no runtime for either transport. `GrpcConfig` mirrors
 `HttpConfig`'s safety posture by design (D11):

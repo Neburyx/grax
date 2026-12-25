@@ -315,13 +315,16 @@ The HTTP and codec limits are:
 
 Limit and validation precedence is fixed:
 
-1. The whole-request byte cap is checked first. An over-cap request is `RequestTooLarge` / 413
+1. On HTTP the [request headers](#request-headers) are checked first, and a request they refuse is
+   answered without its body being read: `Host` and `Origin` (`NotPermitted` / 403), then, for a
+   method other than `GET` or `HEAD`, the content type (`InvalidArgument` / 415).
+2. The whole-request byte cap is checked next. An over-cap request is `RequestTooLarge` / 413
    without attempting JSON or version decoding.
-2. The wire version is checked next. An unsupported version is `UnsupportedVersion` / 400 before
+3. The wire version is checked next. An unsupported version is `UnsupportedVersion` / 400 before
    structural request decoding.
-3. Request nesting and single-cell raw-span limits are enforced during structural decode.
+4. Request nesting and single-cell raw-span limits are enforced during structural decode.
    `NestingTooDeep` and `ValueTooLarge` are both `InvalidArgument` / 400 at the server boundary.
-4. Response per-cell and per-record limits are enforced during encode. An oversized response cell
+5. Response per-cell and per-record limits are enforced during encode. An oversized response cell
    or record is `ResponseBufferOverflow` / 500.
 
 **Buffered JSON terminal.** For a plain buffered JSON read, the HTTP
@@ -346,6 +349,31 @@ Serialized-byte accounting is deliberately separate from queued result memory. C
 values waiting in the output channel retain their memory-governor charge. Encoded JSON uses
 the independent capped serialization buffers and the non-allocating cell counter described above.
 There is no additional cumulative counter joining these mechanisms.
+
+## Request headers
+
+What a client must send for the server to serve a request. The rules are checked in the order of
+the rows below, before the body is read or anything of the request runs, and there is no setting
+that turns them off. On gRPC they are the listener's, checked before the request-size preflight.
+
+| Rule | HTTP | gRPC |
+|---|---|---|
+| The server is named by an IP address or `localhost` | exactly one `Host` over HTTP/1.1; `:authority` or one `Host` over HTTP/2 | the same, over `:authority` or `Host` |
+| No `Origin` header, whatever its value | required | required |
+| `Content-Type` | a method other than `GET` or `HEAD` needs exactly one, of media type `application/json`; parameters are allowed | as gRPC itself requires |
+
+The name is a host with or without a port. The port is not compared. An IPv6 address is written in
+brackets. `localhost` may be in any case and may end in one dot. Any other name is refused, so a
+server on another machine is reached by its IP address. Where a request has both `:authority` (or a
+target that names a server) and `Host`, the two must agree.
+
+A request that breaks one of the first two rules is refused with `NOT_PERMITTED`
+(see "Refused requests"): HTTP 403, or gRPC `PermissionDenied` as a trailers-only answer. A
+`Content-Type` that is not accepted is `INVALID_ARGUMENT` with HTTP 415.
+
+Every HTTP answer to a request that could be parsed carries `X-Content-Type-Options: nosniff` and
+`Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: no-store` unless the answer sets a
+`Cache-Control` of its own, and no CORS header.
 
 ## Plan documents
 

@@ -72,8 +72,10 @@ database server on `127.0.0.1:8080`, for requests of its own page only. That che
 test tooling: a local program can forge the headers it reads, and it does not protect the database
 server's own port.
 
-The example database server accepts a `text/plain` POST from any web page, without a preflight, on
-both routes. Until it checks this itself, do not run it with data you value while untrusted pages are open.
+The database server itself refuses a request that has an `Origin` header or that names it by
+anything but an IP address or `localhost` ([request headers](../spec/wire-format.md#request-headers)),
+so a web page cannot call it. It has no authentication: any program that can connect can read and
+change its data.
 
 ## Gate
 

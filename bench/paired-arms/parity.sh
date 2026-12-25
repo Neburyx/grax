@@ -125,6 +125,7 @@ arm_run() { # arm, rows or no-rows
     cat >"$cell/run-$arm.json" <<END
 {$run,
  "supplied":{"record":"$cell/$arm-record","engine_log":"$cell/$arm-run-log",
+  "compaction_record":"$cell/$arm-compaction",
   "base_check":"$cell/$arm-base-check"}}
 END
     driver "$arm" load "$store" "$cell/run-$arm.json"
@@ -148,9 +149,12 @@ END
     echo continue |
         driver "$arm" check "$store" "$cell/run-$arm.json" "$cell/$arm-expected.json" >"$cell/$arm-out"
     reopened_clean "$arm" "$store" $((before + 2))
-    [[ $rows == rows ]] || return 0
-    # The dump opens the store, which begins a new log.
+    # The dump and the compaction step each open the store, which begins a new log.
     [[ $arm == redb ]] || cp "$store/LOG" "$cell/$arm-reopen-log"
+    # The step takes only the store as the run left it, so it comes before the dump, which then
+    # shows the rows after it.
+    driver "$arm" compact-check "$store" "$cell/run-$arm.json" "$cell/$arm-record"
+    [[ $rows == rows ]] || return 0
     read_back "$arm" "$store" "$cell/$arm-end"
 }
 

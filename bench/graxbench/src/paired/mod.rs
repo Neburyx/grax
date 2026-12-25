@@ -8,6 +8,7 @@ use grax_storage::Database;
 
 use crate::arm;
 
+mod compaction;
 mod disk;
 mod drive;
 mod engine_log;
@@ -32,6 +33,7 @@ pub mod record;
 mod second;
 pub mod settings;
 
+pub use compaction::{compact, conclude, Process};
 pub use drive::{drive, exchange, expect, load, verify, Context, Expected};
 pub use engine_log::reopened_clean;
 #[cfg(test)]

@@ -286,10 +286,49 @@ pub struct BaseCheck {
 pub const BASE_CHECKED: &str =
     "by verify, before the process of this run; no eviction of any cache is claimed";
 
-/// An apply phase's throughput over intervals of the phase, which is left empty.
-pub const THROUGHPUT_FIGURE: &str = "interval_throughput";
-/// Why it is.
-pub const NO_THROUGHPUT: &str = "not built: no run plan asks for throughput per interval";
+/// The edges and the time of each tenth of an `apply` phase's commits.
+pub const TENTHS: [&str; 20] = [
+    "tenth_01_edges",
+    "tenth_01_nanos",
+    "tenth_02_edges",
+    "tenth_02_nanos",
+    "tenth_03_edges",
+    "tenth_03_nanos",
+    "tenth_04_edges",
+    "tenth_04_nanos",
+    "tenth_05_edges",
+    "tenth_05_nanos",
+    "tenth_06_edges",
+    "tenth_06_nanos",
+    "tenth_07_edges",
+    "tenth_07_nanos",
+    "tenth_08_edges",
+    "tenth_08_nanos",
+    "tenth_09_edges",
+    "tenth_09_nanos",
+    "tenth_10_edges",
+    "tenth_10_nanos",
+];
+
+/// Ten commits or more have every tenth, whose edges are the phase's; fewer have none.
+fn require_tenths(figures: &Figures, commits: u64, edges: u64) -> Result<(), String> {
+    require_figures(figures, &TENTHS)?;
+    let value = |name: &str| match figures.get(name) {
+        Some(Figure::Measured { value }) => Some(*value),
+        _ => None,
+    };
+    let holds = if commits < 10 {
+        TENTHS.iter().all(|name| value(name).is_none())
+    } else {
+        let tenths = TENTHS.iter().step_by(2).map(|name| value(name));
+        TENTHS.iter().all(|name| value(name).is_some())
+            && tenths.map(|edges| edges.unwrap_or(0)).sum::<u64>() == edges
+    };
+    rules(&[(
+        holds,
+        "the tenths are not those of the phase's commits and edges",
+    )])
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -321,6 +360,9 @@ pub struct Record {
     pub base_check: Option<BaseCheck>,
     /// What a reopen found.
     pub end: Base,
+    /// The store's files as the run left them, from their names, inodes, lengths and times.
+    #[serde(default)]
+    pub store_mark: Option<String>,
     pub figures: Figures,
     /// What a commit's time spans, when measuring.
     pub commit_interval: Option<String>,
@@ -396,7 +438,7 @@ fn read_whole(pressure: &Option<Pressure>) -> bool {
 
 /// The figures of a wait for a quiet engine. An engine with background work has every one, and
 /// those of its accepted window: nothing running, and the rule's readings.
-fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), String> {
+pub(super) fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), String> {
     require_figures(figures, &quiesce::FIGURES)?;
     let measured = |name| matches!(figures.get(name), Some(Figure::Measured { .. }));
     rules(&[(
@@ -530,6 +572,10 @@ impl Record {
             ),
             (!self.settings.is_empty(), "no settings"),
             (
+                self.store_mark.as_deref().is_some_and(is_sha256),
+                "no mark of the store as the run left it",
+            ),
+            (
                 self.base_check.as_ref().is_some_and(|check| {
                     check.arm == self.build.engine
                         && is_sha256(&check.expected_sha256)
@@ -630,6 +676,9 @@ impl Record {
             "a check record with a figure",
         )])?;
         self.check_order()?;
+        // The stream's commits and edges before the phase at hand.
+        let mut commits = self.base_commits;
+        let mut held = self.cell["input"]["loaded"].as_u64().unwrap_or(0);
         for (phase, asked) in self.phases.iter().zip(listed).filter(|(p, _)| p.known()) {
             // What the cell asked of the phase is what the phase says it did.
             let asked = asked.as_object().ok_or("a phase that is no object")?;
@@ -646,18 +695,18 @@ impl Record {
                         require_figures(&phase.figures, &COMMIT_FIGURES)?;
                         require_figures(&phase.figures, &ENGINE_FIGURES)?;
                         require_backlog(&phase.figures, &self.build.engine)?;
-                        rules(&[(
-                            matches!(
-                                phase.figures.get(THROUGHPUT_FIGURE),
-                                Some(Figure::Inapplicable { reason }) if !reason.is_empty()
-                            ),
-                            "throughput per interval is not stated as left empty, with its reason",
-                        )])?;
+                        let details: ApplyDetails = phase.details()?;
+                        let count = details.commits.checked_sub(commits);
+                        let edges = details.end.checked_sub(held);
+                        let (count, edges) = count.zip(edges).ok_or("a phase that goes back")?;
+                        require_tenths(&phase.figures, count, edges)?;
                         rules(&[(
                             read_whole(&phase.pressure),
                             "the memory pressure after an apply was not read whole",
                         )])?;
                     }
+                    let details: ApplyDetails = phase.details()?;
+                    (commits, held) = (details.commits, details.end);
                 }
                 "maintain" => phase.details::<MaintainDetails>().map(|_| ())?,
                 "quiesce" => {
@@ -776,8 +825,14 @@ pub(in crate::paired) mod tests {
     use serde_json::json;
 
     use super::{
-        super::{drive::tests::recorded, tests::Scratch},
-        THROUGHPUT_FIGURE, *,
+        super::{
+            drive::{
+                tests::{apply, cell, expected, loaded, measure, recorded},
+                WritePath,
+            },
+            tests::Scratch,
+        },
+        TENTHS, *,
     };
     use crate::arm;
 
@@ -806,6 +861,48 @@ pub(in crate::paired) mod tests {
     }
 
     type Break = fn(&mut Record);
+
+    #[test]
+    fn a_phase_of_ten_commits_or_more_holds_its_own_tenths_and_no_other() {
+        let scratch = Scratch::new("tenths");
+        let mut cell = cell(false);
+        // 3 commits, then 17 of one edge each.
+        cell.phases = vec![
+            apply(WritePath::Ordinary, 4, 23),
+            apply(WritePath::Ordinary, 1, 40),
+        ];
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        let mut now = std::time::Duration::ZERO;
+        let mut clock = || {
+            now += std::time::Duration::from_nanos(1);
+            now
+        };
+        let record = measure(&path, &cell, &expected, &mut clock).unwrap();
+        record.check().unwrap();
+        let edges: u64 = TENTHS
+            .iter()
+            .step_by(2)
+            .map(|name| match record.phases[1].figures[*name] {
+                Figure::Measured { value } => value,
+                _ => panic!("{name} is not measured"),
+            })
+            .sum();
+        assert_eq!(edges, 17);
+        let mut wrong = record.clone();
+        let one_more = Figure::Measured { value: 3 };
+        wrong.phases[1].figures.insert(TENTHS[4].into(), one_more);
+        assert!(wrong.check().unwrap_err().contains("tenths"));
+        let mut missing = record.clone();
+        missing.phases[1].figures.remove(TENTHS[9]);
+        assert!(missing.check().unwrap_err().contains(TENTHS[9]));
+        let mut left_out = record;
+        let none = Figure::Inapplicable {
+            reason: "left out".into(),
+        };
+        left_out.phases[1].figures.insert(TENTHS[9].into(), none);
+        assert!(left_out.check().unwrap_err().contains("tenths"));
+    }
 
     #[test]
     fn a_record_round_trips() {
@@ -861,7 +958,7 @@ pub(in crate::paired) mod tests {
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 59] = [
+        let breaks: [Break; 60] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -931,12 +1028,12 @@ pub(in crate::paired) mod tests {
             |r| r.base_check.as_mut().unwrap().when = "after eviction".into(),
             |r| r.base_check.as_mut().unwrap().repetition += 1,
             |r| r.base_check.as_mut().unwrap().session = "another".into(),
-            |r| drop(r.phases[0].figures.remove(THROUGHPUT_FIGURE)),
+            |r| r.store_mark = None,
+            |r| drop(r.phases[0].figures.remove(TENTHS[19])),
             |r| {
+                // A tenth of a phase with too few commits for one.
                 let measured = Figure::Measured { value: 1 };
-                r.phases[0]
-                    .figures
-                    .insert(THROUGHPUT_FIGURE.into(), measured);
+                r.phases[0].figures.insert(TENTHS[0].into(), measured);
             },
             |r| r.runs = 0,
             |r| r.engine_log_sha256 = (arm::ARM == "redb").then(|| "1".repeat(64)),

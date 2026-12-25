@@ -21,6 +21,12 @@
 //!   <redb-record> <rocksdb-record>` holds the rows read back from both arms' closed stores, and
 //!   both records, to what the run's input must leave.
 //!
+//! - `paired-driver compact-check <store> <run.json> <record>` and
+//!   `paired-driver compact <store> <run.json> <record> <go-ahead.json>` are the compaction step
+//!   after a run, in its own process: `<record>` is the run's published record and the store is as
+//!   that run left it. They maintain the store, wait for a quiet engine, close it and publish a
+//!   second record at `supplied.compaction_record`; `compact` records the bytes of that.
+//!
 //! `check` and `measure` close the store, print the line `ended` and wait for the line `continue` on
 //! standard input before they reopen it; then they publish the run's record, whole or not at all, at
 //! the place the run file names, or print it if it names none. Only `measure`, which needs a go-ahead
@@ -76,6 +82,8 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
             let check = paired::verify(store, &run, &read_json(expected)?)?;
             print(&(serde_json::to_string(&check)? + "\n"))
         }
+        (Some("compact-check"), [run, record]) => compact(store, run, record, None),
+        (Some("compact"), [run, record, go_ahead]) => compact(store, run, record, Some(go_ahead)),
         (Some("check"), [run, expected]) => drive(store, run, expected, None),
         (Some("measure"), [run, expected, go_ahead]) => {
             drive(store, run, expected, Some((go_ahead, None)))
@@ -173,6 +181,54 @@ fn drive(
         }
         None => print(&record.write()?),
     }
+}
+
+/// The compaction step after the run whose record is at `record`. A step that started and did not
+/// complete publishes its record too, and fails.
+fn compact(
+    store: &Path,
+    run: &OsString,
+    record: &OsString,
+    go_ahead: Option<&OsString>,
+) -> Result<(), Box<dyn Error>> {
+    let run: paired::Run = read_json(run)?;
+    let record = fs::read_to_string(record)?;
+    let mut process = paired::Process {
+        commit: option_env!("PAIRED_BUILD_COMMIT"),
+        host: None,
+    };
+    let mode = match go_ahead {
+        None => paired::Mode::Check,
+        Some(go_ahead) => {
+            let go_ahead = fs::read_to_string(go_ahead)?;
+            paired::covered(&go_ahead, &run, arm::ARM)?;
+            let host = paired::identify(&|path| fs::read_to_string(path), &run.session)?;
+            let filter = paired::filter_state(
+                run.supplied.launcher.as_ref(),
+                fs::read_to_string("/proc/self/status"),
+                &|path| fs::read_to_string(path),
+            )?;
+            let authorised =
+                paired::authorise(&go_ahead, &run, arm::ARM, &filter, &host.machine, None)?;
+            process.host = Some(host);
+            paired::Mode::Measure(authorised)
+        }
+    };
+    let start = Instant::now();
+    let sources = paired::Sources {
+        clock: &mut || start.elapsed(),
+        wall: &mut std::time::SystemTime::now,
+        read: &|path| fs::read_to_string(path),
+        pause: &mut std::thread::sleep,
+    };
+    let made = paired::compact(store, &run, &record, &mode, process, sources)?;
+    let to = run.supplied.compaction_record.as_deref();
+    let to = to.ok_or("nowhere to publish the compaction record")?;
+    paired::conclude(&made, Path::new(to), &mut |line| {
+        eprintln!("paired-driver: {line}")
+    })?;
+    eprintln!("arm {}", arm::ARM);
+    Ok(())
 }
 
 fn exercise(store: &Path, numbers: &[OsString]) -> Result<(), Box<dyn Error>> {

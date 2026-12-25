@@ -167,6 +167,17 @@ pub fn written(store: &Path, before: &Files, mark: u64) -> Result<(Written, Writ
     Ok((whole, later))
 }
 
+/// The bytes of the tables that the store's last open made, by its log.
+pub fn last_open_table_bytes(store: &Path) -> Result<u64, String> {
+    let log = fs::read(store.join("LOG")).map_err(|error| format!("the engine's log: {error}"))?;
+    let tables = tables(&String::from_utf8_lossy(&log))?;
+    let bytes = tables.iter().map(|table| table.bytes);
+    bytes
+        .into_iter()
+        .try_fold(0u64, |sum, bytes| sum.checked_add(bytes))
+        .ok_or_else(|| "more than 64 bits".into())
+}
+
 /// Refuses a store whose last open made a table from its write-ahead log: what the log held was
 /// not flushed when the store was closed before it. It reads that open's log and opens nothing.
 /// `old_logs` is how many logs of earlier opens the store must keep by now, so that a log read

@@ -16,7 +16,7 @@ use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    disk, engine_log, engine_records,
+    compaction, disk, engine_log, engine_records,
     gate::{Mode, Run},
     identity::{sha256_hex, Host},
     latency::Histogram,
@@ -25,13 +25,13 @@ use super::{
     observe::{open_observed, Sources},
     prefix,
     quiesce::{self, RULE},
+    record,
     record::publishable,
     record::CLOCK_FIGURES,
     record::{
         measured_identity, require_figures, ApplyDetails, BaseCheck, Build, Environment, Figure,
         Figures, Filter, MaintainDetails, PhaseRecord, QuiesceDetails, Record, RunMode,
-        SkippedLookup, TakenLookup, BASE_CHECKED, GAP_FIGURE, LOOKUP_FIGURE, NO_THROUGHPUT,
-        RUN_FIGURES, THROUGHPUT_FIGURE,
+        SkippedLookup, TakenLookup, BASE_CHECKED, GAP_FIGURE, LOOKUP_FIGURE, RUN_FIGURES,
     },
     second::{
         Base, Edge, Grouping, Interval, Loaded, Payload, Property, State, StateBuilder, Stream,
@@ -70,7 +70,7 @@ impl Input {
 
     /// The commits of the store that are not the stream's. The prefix's store interns no name, as
     /// its replay expects the dictionaries empty.
-    fn own_commits(&self) -> u64 {
+    pub(super) fn own_commits(&self) -> u64 {
         if self.is_prefix() {
             0
         } else {
@@ -411,6 +411,34 @@ fn clocks(
         .collect())
 }
 
+/// The edges and the time of each tenth of an `apply` phase's commits. `returns` holds each
+/// commit's edges and the clock at its return, `began` the clock before the first. Tenth k ends with
+/// commit floor(k n / 10) and its time starts where the one before ends, so that the ten add up to
+/// the phase's span, what lies between commits included.
+fn tenths(began: Option<Duration>, returns: &[(u64, Duration)]) -> Outcome<Figures> {
+    let parts = record::TENTHS.len() / 2;
+    let mut figures = Figures::new();
+    let (mut at, mut from) = (0, began.unwrap_or_default());
+    for (part, names) in record::TENTHS.chunks(2).enumerate() {
+        let values = if returns.len() < parts {
+            [(); 2].map(|()| Figure::Inapplicable {
+                reason: "fewer than ten commits".into(),
+            })
+        } else {
+            let to = returns.len() * (part + 1) / parts;
+            let commits = &returns[at..to];
+            let edges = commits.iter().map(|(edges, _)| edges).sum();
+            let end = commits.last().ok_or("a tenth with no commit")?.1;
+            let nanos = u64::try_from(since(from, end)?.as_nanos())?;
+            (at, from) = (to, end);
+            [edges, nanos].map(|value| Figure::Measured { value })
+        };
+        let names = names.iter().map(|&name| name.to_owned());
+        figures.extend(names.zip(values));
+    }
+    Ok(figures)
+}
+
 /// The parts of `range` in runs of `size`.
 fn runs(range: Range<u64>, size: u64) -> impl Iterator<Item = Range<u64>> {
     let end = range.end;
@@ -737,7 +765,8 @@ pub fn drive(
                     return Err("not a phase of this stream".into());
                 }
                 quiesce::step("apply");
-                let mut grouping = 0;
+                let (mut grouping, mut returns) = (0, Vec::new());
+                let mut began = None;
                 let mut latencies = match mode {
                     Mode::Check => None,
                     Mode::Measure(_) => Some(Histogram::new()),
@@ -753,6 +782,8 @@ pub fn drive(
                     let made = commit(&database, &stream, ids, write_path, timed)?;
                     if let Some((start, end)) = made.span {
                         written = Some((written.map_or(start, |span| span.0), end));
+                        began.get_or_insert(start);
+                        returns.push((made.count, end));
                     }
                     commits = made.sequence - own;
                     grouping = grouped(grouping, commits, made.first, made.count);
@@ -774,10 +805,7 @@ pub fn drive(
                     quiesce::step("backlog");
                     figures = arm::backlog(&database);
                     figures.extend(histogram.figures());
-                    let empty = Figure::Inapplicable {
-                        reason: NO_THROUGHPUT.into(),
-                    };
-                    figures.insert(THROUGHPUT_FIGURE.into(), empty);
+                    figures.extend(tenths(began, &returns)?);
                     quiesce::step("apply memory");
                     let (engine, read) = arm::engine_memory(&database)?;
                     figures.extend(engine);
@@ -942,6 +970,9 @@ pub fn drive(
     {
         return Err("the commits were not grouped as expected".into());
     }
+    // The run's last open ends here, and the store is left as this mark says.
+    drop(database);
+    let store_mark = compaction::store_mark(path)?;
     let record = Record {
         version: 1,
         mode: run_mode,
@@ -971,6 +1002,7 @@ pub fn drive(
         base_commits,
         base_check: Some(base_check),
         end: found,
+        store_mark: Some(store_mark),
         figures,
         commit_interval: (run_mode == RunMode::Measure).then(|| COMMIT_INTERVAL.into()),
         end_memory_at: (run_mode == RunMode::Measure).then(|| END_MEMORY_AT.into()),
@@ -1023,7 +1055,11 @@ pub(in crate::paired) mod tests {
         }
     }
 
-    fn apply(write_path: WritePath, edges_per_commit: u64, end: u64) -> Phase {
+    pub(in crate::paired) fn apply(
+        write_path: WritePath,
+        edges_per_commit: u64,
+        end: u64,
+    ) -> Phase {
         Phase::Apply {
             write_path,
             edges_per_commit,
@@ -1031,7 +1067,7 @@ pub(in crate::paired) mod tests {
         }
     }
 
-    fn cell(warm: bool) -> Cell {
+    pub(in crate::paired) fn cell(warm: bool) -> Cell {
         Cell {
             name: "c".into(),
             warm,
@@ -1046,7 +1082,7 @@ pub(in crate::paired) mod tests {
     }
 
     /// As another process would hand it over.
-    fn expected(cell: &Cell) -> Expected {
+    pub(in crate::paired) fn expected(cell: &Cell) -> Expected {
         let made = expect(&cell.input, &cell.phases).unwrap();
         serde_json::from_str(&serde_json::to_string(&made).unwrap()).unwrap()
     }
@@ -1188,7 +1224,7 @@ pub(in crate::paired) mod tests {
         assert!(verify(&store, &self::asked(&cell), &expected(&cell)).is_err());
     }
 
-    fn asked(cell: &Cell) -> Run {
+    pub(in crate::paired) fn asked(cell: &Cell) -> Run {
         Run {
             scope: "test".into(),
             cell: cell.clone(),
@@ -1203,21 +1239,18 @@ pub(in crate::paired) mod tests {
                 }),
                 driver_source_sha256: Some("1".repeat(64)),
                 build_flags: Some(String::new()),
-                launcher: None,
-                engine_log: None,
-                record: None,
-                base_check: None,
+                ..Supplied::default()
             },
         }
     }
 
     /// The commit of this build's arm.
-    fn ours() -> String {
+    pub(in crate::paired) fn ours() -> String {
         if arm::ARM == "redb" { "a" } else { "b" }.repeat(40)
     }
 
     /// For a wait for a quiet engine: readings a millisecond apart, not a second.
-    fn pause(_: Duration) {
+    pub(in crate::paired) fn pause(_: Duration) {
         std::thread::sleep(Duration::from_millis(1));
     }
 
@@ -1293,7 +1326,11 @@ pub(in crate::paired) mod tests {
         }
     }
 
-    fn check(path: &Path, cell: &Cell, expected: &Expected) -> Outcome<Record> {
+    pub(in crate::paired) fn check(
+        path: &Path,
+        cell: &Cell,
+        expected: &Expected,
+    ) -> Outcome<Record> {
         let sources = Sources {
             wall: &mut steady(),
             clock: &mut || Duration::ZERO,
@@ -1313,7 +1350,7 @@ pub(in crate::paired) mod tests {
     }
 
     /// The run of `cell` on the store at `path`, with a place beside it for the engine's log.
-    fn asked_at(path: &Path, cell: &Cell) -> Run {
+    pub(in crate::paired) fn asked_at(path: &Path, cell: &Cell) -> Run {
         let mut run = asked(cell);
         let kept = path.with_extension("engine-log");
         run.supplied.engine_log = Some(kept.to_str().unwrap().into());
@@ -1325,7 +1362,7 @@ pub(in crate::paired) mod tests {
     /// A wall clock that stands still, as most of these tests' monotonic clocks do: it gives the
     /// time of its first reading again, so that a close that takes long does not look like a
     /// clock that was set.
-    fn steady() -> impl FnMut() -> SystemTime {
+    pub(in crate::paired) fn steady() -> impl FnMut() -> SystemTime {
         let mut first = None;
         move || *first.get_or_insert_with(SystemTime::now)
     }
@@ -1409,7 +1446,7 @@ pub(in crate::paired) mod tests {
             .collect()
     }
 
-    fn loaded(scratch: &Scratch, cell: &Cell) -> std::path::PathBuf {
+    pub(in crate::paired) fn loaded(scratch: &Scratch, cell: &Cell) -> std::path::PathBuf {
         let path = scratch.0.join("store");
         load(&path, &cell.settings, &cell.input).unwrap();
         path
@@ -2273,7 +2310,7 @@ pub(in crate::paired) mod tests {
         );
     }
 
-    fn measuring(cell: &Cell) -> Mode {
+    pub(in crate::paired) fn measuring(cell: &Cell) -> Mode {
         authorised(cell, &unfiltered(), None)
     }
 
@@ -2564,5 +2601,28 @@ pub(in crate::paired) mod tests {
             // And a node more than the stream has is no part of it.
             assert!(observe_state(&database, 0).is_err());
         }
+    }
+
+    #[test]
+    fn the_tenths_split_a_phase_by_commits_and_add_up_to_its_span() {
+        let nanos = Duration::from_nanos;
+        // The k-th commit has k edges and returns at k squared.
+        let returns = |n: u64| (1..=n).map(|k| (k, nanos(k * k))).collect::<Vec<_>>();
+        let values = |n: u64| {
+            let figures = tenths(Some(nanos(0)), &returns(n)).unwrap();
+            record::TENTHS.map(|name| match &figures[name] {
+                Figure::Measured { value } => Some(*value),
+                _ => None,
+            })
+        };
+        let ten = values(10);
+        assert_eq!(ten[..4], [Some(1), Some(1), Some(2), Some(3)]);
+        assert_eq!(ten[18..], [Some(10), Some(19)]);
+        // 23 commits: the tenths end at commits 2, 4, 6, 9, 11, 13, 16, 18, 20 and 23.
+        let split = values(23);
+        assert_eq!(split[..2], [Some(3), Some(4)]);
+        assert_eq!(split[6..8], [Some(24), Some(45)]);
+        assert_eq!(split[18..], [Some(66), Some(129)]);
+        assert_eq!(values(9), [None; 20]);
     }
 }

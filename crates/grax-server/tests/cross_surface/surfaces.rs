@@ -138,7 +138,7 @@ pub fn field<'a>(line: &'a str, name: &str) -> &'a str {
     rest.split(' ').next().unwrap_or_default().trim_matches('"')
 }
 
-async fn get(service: &Arc<ExecutionService>, path: &str) -> String {
+async fn get(service: &Arc<ExecutionService>, path: &str) -> (StatusCode, String) {
     let request = Request::get(path)
         .header("host", "localhost")
         .body(Body::empty())
@@ -147,9 +147,16 @@ async fn get(service: &Arc<ExecutionService>, path: &str) -> String {
         .oneshot(request)
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    String::from_utf8(bytes.to_vec()).unwrap()
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// The body of a path that must answer with success.
+async fn ok(service: &Arc<ExecutionService>, path: &str) -> String {
+    let (status, body) = get(service, path).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    body
 }
 
 async fn grpc_health(service: &Arc<ExecutionService>) -> Value {
@@ -185,16 +192,9 @@ fn remaining_ms(snapshot: &ReadinessSnapshot) -> Vec<u64> {
         .collect()
 }
 
-/// Holds a health answer, from either transport, equal to the expected one.
-fn check_health(
-    transport: &str,
-    health: &Value,
-    expected: &Expected,
-    snapshot: &ReadinessSnapshot,
-    background_errors: u64,
-) {
-    assert_eq!(health["generation"], snapshot.generation, "{transport}");
-    let holds: Vec<_> = expected
+/// The holds as a health answer and the readiness document write them.
+fn holds(expected: &Expected, snapshot: &ReadinessSnapshot) -> Value {
+    expected
         .held
         .iter()
         .zip(remaining_ms(snapshot))
@@ -205,12 +205,42 @@ fn check_health(
                 "remaining_ms": remaining,
             })
         })
-        .collect();
+        .collect()
+}
+
+/// Holds `GET /ready` equal to the expected answer: its status and every member.
+fn check_ready(status: StatusCode, body: &str, expected: &Expected, snapshot: &ReadinessSnapshot) {
+    let wanted = if expected.readiness == Readiness::NotReady {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    assert_eq!(status, wanted, "{body}");
+    let document: Value = serde_json::from_str(body).unwrap();
+    let whole = json!({
+        "format_version": WIRE_VERSION.0,
+        "readiness": readiness_name(expected.readiness),
+        "reasons": names(expected.reasons.iter().copied()),
+        "holds": holds(expected, snapshot),
+        "generation": snapshot.generation,
+    });
+    assert_eq!(document, whole);
+}
+
+/// Holds a health answer, from either transport, equal to the expected one.
+fn check_health(
+    transport: &str,
+    health: &Value,
+    expected: &Expected,
+    snapshot: &ReadinessSnapshot,
+    background_errors: u64,
+) {
+    assert_eq!(health["generation"], snapshot.generation, "{transport}");
     let members = [
         ("state", json!("running")),
         ("readiness", json!(readiness_name(expected.readiness))),
         ("reasons", json!(names(expected.reasons.iter().copied()))),
-        ("holds", json!(holds)),
+        ("holds", holds(expected, snapshot)),
         ("memory_pressure", json!(pressure_name(expected.pressure))),
     ];
     for (member, wanted) in members {
@@ -390,10 +420,11 @@ impl<'a> Walk<'a> {
             if let Some(line) = line.filter(|line| is_told(line, &expected)) {
                 let told: u64 = field(&line, "generation").parse().unwrap();
                 if told > self.last && is_expected(&before, &expected) {
-                    let health = get(self.service, "/health").await;
+                    let health = ok(self.service, "/health").await;
                     let http: Value = serde_json::from_str(&health).unwrap();
                     let grpc = grpc_health(self.service).await;
-                    let metrics = get(self.service, "/metrics").await;
+                    let metrics = ok(self.service, "/metrics").await;
+                    let (status, ready) = get(self.service, "/ready").await;
                     if self.service.readiness().generation == before.generation {
                         let errors = before
                             .last_reading
@@ -402,6 +433,7 @@ impl<'a> Walk<'a> {
                         check_health("HTTP", &http, &expected, &before, errors);
                         check_health("gRPC", &grpc, &expected, &before, errors);
                         check_metrics(&metrics, &expected, &before, errors);
+                        check_ready(status, &ready, &expected, &before);
                         assert_eq!(field(&line, "engine_identity"), "rocksdb");
                         match at {
                             Line::AtTheAnswer => assert_eq!(told, before.generation, "{line}"),

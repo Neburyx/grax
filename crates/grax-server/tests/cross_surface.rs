@@ -1,5 +1,5 @@
 //! The states of a store and of its memory, each said alike by the in-process answer, both health
-//! transports, the metrics and the logged change. One test, as it takes the process's log.
+//! transports, `GET /ready`, the metrics and the logged change. One test, as it takes the process's log.
 
 mod support;
 

@@ -20,6 +20,18 @@
   {
     "encoding": "json",
     "family": "admin",
+    "id": "admin.operation_refusal_busy_reads",
+    "path": "admin/operation_refusal_busy_reads.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.operation_refusal_failed",
+    "path": "admin/operation_refusal_failed.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
     "id": "admin.schema",
     "path": "admin/schema.json"
   },
@@ -556,6 +568,12 @@
     "family": "control",
     "id": "control.unsupported_version_ndjson_terminal",
     "path": "control/unsupported_version_ndjson_terminal.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_operation_refusal",
+    "path": "control/unsupported_version_operation_refusal.json"
   },
   {
     "encoding": "json",

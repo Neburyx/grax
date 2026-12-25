@@ -1564,6 +1564,7 @@ pub(crate) fn dispatch_line(
     // many places; released before the shell reads again, so a press at an idle prompt stays inert.
     // See `ControlRegistry::begin_line_dispatch` for the full rationale.
     let _line_dispatch = session.control.begin_line_dispatch();
+    session.backend.interrupt_admin_through(session.control);
     // A press belongs to what was started by the last line that did not come from a file.
     if source.depth == 0 {
         session.control.clear_cancel_request();
@@ -2837,7 +2838,7 @@ fn finalize_idle_statement(
     // Bound before clearing so that every outcome -- including the panic branch below -- clears
     // exactly once, and so the clear precedes the fallible stdout write below: a write failure
     // that ends the shell cannot leave a stale registration.
-    // (The rendering itself already happened inside the worker, before `join` returned.)
+    // (The worker resolved the cells before `join` returned; a table is formatted during the write.)
     let joined = slot.take_and_join().unwrap();
     control.clear(generation);
     match joined {
@@ -2886,8 +2887,11 @@ fn finalize_idle_statement(
     }
 }
 
-fn write_rendered_table(out: &mut dyn OutputSink, rendered: &str) -> std::io::Result<()> {
-    out.write_line_out(rendered)
+fn write_rendered_table(
+    out: &mut dyn OutputSink,
+    rendered: &dyn std::fmt::Display,
+) -> std::io::Result<()> {
+    out.write_result(rendered)
 }
 
 fn write_help(out: &mut dyn OutputSink) -> std::io::Result<()> {
@@ -4556,7 +4560,7 @@ mod tests {
             &control,
             generation,
             Ok(RenderedStatement {
-                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".to_string(),
+                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".into(),
                 diagnostics: diagnostics.clone(),
             }),
             source,
@@ -4598,7 +4602,7 @@ mod tests {
             &control,
             generation,
             Ok(RenderedStatement {
-                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".to_string(),
+                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".into(),
                 diagnostics: Vec::new(),
             }),
             "RETURN 1",

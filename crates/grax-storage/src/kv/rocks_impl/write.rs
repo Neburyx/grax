@@ -158,6 +158,7 @@ impl WriteSession for RocksWriteSession<'_> {
             .map_err(|error| latch.engine_status(&error, Site::Write))?;
         #[cfg(any(test, feature = "fault-injection"))]
         self.owner.before_commit(&self.txn)?;
+        crate::commit_mark::raise();
         // An error of the engine's own commit leaves the outcome unknown, save one it is known to
         // report from validation, which writes nothing.
         self.txn.commit().map_err(|error| CommitError {

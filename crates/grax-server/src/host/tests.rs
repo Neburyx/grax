@@ -253,6 +253,7 @@ fn a_panic_replaces_only_a_clean_class_and_a_failed_step() {
                 required: None,
                 engine: "rocksdb",
                 health: None,
+                watchdog: super::watchdog::Watchdog::default(),
             };
 
             let decided = after_panics(class, false, panics, &mut diagnostics);

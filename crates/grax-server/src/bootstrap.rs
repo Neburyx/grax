@@ -13,6 +13,7 @@ mod resolver;
 mod restart;
 mod validation;
 
+pub(crate) use defaults::DEFAULT_SHUTDOWN_LIMITS;
 pub use effective::{
     bootstrap_sensitivity, BootstrapConfigDigest, BootstrapSensitivity, EffectiveBootstrapConfig,
     EffectiveBootstrapEntry, EffectiveBootstrapSummary, ExtendedBootstrapEntry,

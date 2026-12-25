@@ -2886,8 +2886,11 @@ fn finalize_idle_statement(
     }
 }
 
-fn write_rendered_table(out: &mut dyn OutputSink, rendered: &str) -> std::io::Result<()> {
-    out.write_line_out(rendered)
+fn write_rendered_table(
+    out: &mut dyn OutputSink,
+    rendered: &dyn std::fmt::Display,
+) -> std::io::Result<()> {
+    out.write_result(rendered)
 }
 
 fn write_help(out: &mut dyn OutputSink) -> std::io::Result<()> {
@@ -4556,7 +4559,7 @@ mod tests {
             &control,
             generation,
             Ok(RenderedStatement {
-                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".to_string(),
+                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".into(),
                 diagnostics: diagnostics.clone(),
             }),
             source,
@@ -4598,7 +4601,7 @@ mod tests {
             &control,
             generation,
             Ok(RenderedStatement {
-                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".to_string(),
+                rendered: "n\n1\n\nRows: 1 | Elapsed: 1ms".into(),
                 diagnostics: Vec::new(),
             }),
             "RETURN 1",

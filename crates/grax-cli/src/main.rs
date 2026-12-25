@@ -39,6 +39,12 @@ impl OutputSink for ProcessOutput {
         stdout.flush()
     }
 
+    fn write_result(&mut self, result: &dyn std::fmt::Display) -> std::io::Result<()> {
+        let mut stdout = std::io::BufWriter::new(std::io::stdout());
+        writeln!(stdout, "{result}")?;
+        stdout.flush()
+    }
+
     fn write_line_err(&mut self, text: &str) {
         eprintln!("{text}");
     }

@@ -17,6 +17,7 @@ use grax::CancellationToken;
 use grax_wire::{WireIndexJob, WireIndexList, WireSchemaResponse};
 
 use crate::embedded_backend::WorkerOutcome;
+use crate::presentation::ResultText;
 use crate::statement_control::{ControlRegistry, Generation};
 use crate::{PresentationOptions, StatementFailure};
 
@@ -46,22 +47,22 @@ pub(crate) enum BackendError {
 
 /// A successful statement's rendered text, paired with the engine's orthogonal success-diagnostic
 /// collection (Core-P6B R05) — the `Backend`-boundary counterpart of `grax_core::StatementSuccess`,
-/// carrying already-rendered `String` output instead of a raw `StatementOutcome`, since rendering
+/// carrying presented output instead of a raw `StatementOutcome`, since rendering
 /// happens *inside* both `Backend` implementations, before the shared dispatcher ever sees a result.
 /// Not to be confused with [`StatementDiagnostic`](crate::StatementDiagnostic) (a *failure* bundled
 /// with its own source context) — `grax_core::Diagnostic` is always referred to by its fully
 /// qualified path in this crate for exactly this reason, never imported bare, so the two concepts (a
 /// warning on success vs. a failure report) can never be confused at a call site.
-#[derive(Debug)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct RenderedStatement {
-    pub(crate) rendered: String,
+    pub(crate) rendered: ResultText,
     pub(crate) diagnostics: Vec<grax_core::Diagnostic>,
 }
 
 impl RenderedStatement {
     /// Convenience for the common case (no diagnostics) — most call sites, especially every
     /// pre-existing test fixture, have nothing to report.
-    pub(crate) fn new(rendered: impl Into<String>) -> Self {
+    pub(crate) fn new(rendered: impl Into<ResultText>) -> Self {
         RenderedStatement {
             rendered: rendered.into(),
             diagnostics: Vec::new(),

@@ -36,6 +36,7 @@ use grax_wire::{WireIndexJob, WireIndexList, WireSchemaResponse};
 
 use crate::backend::{Backend, BackendError, RenderedStatement};
 use crate::embedded_backend::WorkerOutcome;
+use crate::presentation::ResultText;
 use crate::statement_control::{CancelAction, ControlRegistry, Generation};
 use crate::{
     FormatSelection, PresentationOptions, RemoteMutationFailure, StatementDiagnostic,
@@ -1963,7 +1964,7 @@ fn render_wire_table(
     rows: Vec<Vec<grax_wire::WireCell>>,
     elapsed: std::time::Duration,
     timing: grax_cli::TimingSelection,
-) -> Result<String, StatementFailure> {
+) -> Result<ResultText, StatementFailure> {
     let mut presented_rows = Vec::with_capacity(rows.len());
     for row in rows {
         let mut presented_row = Vec::with_capacity(row.len());
@@ -1974,8 +1975,8 @@ fn render_wire_table(
         }
         presented_rows.push(presented_row);
     }
-    Ok(grax_cli::render_table_timed(
-        &grax_cli::TablePresentation {
+    Ok(ResultText::table(
+        grax_cli::TablePresentation {
             columns,
             rows: presented_rows,
             elapsed,
@@ -2000,7 +2001,7 @@ fn render_decoded_outcome(
     decoded: DecodedOutcome,
     presentation: PresentationOptions,
     tap: &crate::ObservationTap,
-) -> Result<String, StatementFailure> {
+) -> Result<ResultText, StatementFailure> {
     let PresentationOptions { format, timing } = presentation;
     match decoded {
         DecodedOutcome::Rows((columns, rows, elapsed)) => {
@@ -2008,34 +2009,42 @@ fn render_decoded_outcome(
             match format {
                 FormatSelection::Table => render_wire_table(columns, rows, elapsed, timing),
                 FormatSelection::Json => grax_cli::render_json(&columns, &rows)
+                    .map(ResultText::from)
                     .map_err(|error| StatementFailure::Rendering(error.into())),
                 FormatSelection::Ndjson => grax_cli::render_ndjson(&columns, &rows)
+                    .map(ResultText::from)
                     .map_err(|error| StatementFailure::Rendering(error.into())),
             }
         }
         DecodedOutcome::Ddl(presentation) => match format {
-            FormatSelection::Table => Ok(grax_cli::render_ddl_table(&presentation)),
+            FormatSelection::Table => Ok(grax_cli::render_ddl_table(&presentation).into()),
             FormatSelection::Json => grax_cli::render_ddl_json(&presentation)
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
             FormatSelection::Ndjson => grax_cli::render_ddl_ndjson(&presentation)
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
         },
         DecodedOutcome::Committed => match format {
-            FormatSelection::Table => Ok(grax_cli::render_committed_table()),
+            FormatSelection::Table => Ok(grax_cli::render_committed_table().into()),
             FormatSelection::Json => grax_cli::render_committed_json()
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
             FormatSelection::Ndjson => grax_cli::render_committed_ndjson()
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
         },
         DecodedOutcome::Plan((plan, elapsed, kind)) => match format {
             FormatSelection::Table => {
                 let summary = (timing == grax_cli::TimingSelection::On)
                     .then_some(grax_cli::PlanSummary { kind, elapsed });
-                Ok(grax_cli::render_plan_table_timed(&plan, summary))
+                Ok(grax_cli::render_plan_table_timed(&plan, summary).into())
             }
             FormatSelection::Json => grax_cli::render_plan_json(&plan)
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
             FormatSelection::Ndjson => grax_cli::render_plan_ndjson(&plan)
+                .map(ResultText::from)
                 .map_err(|error| StatementFailure::Rendering(error.into())),
         },
     }

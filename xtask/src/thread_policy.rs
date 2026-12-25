@@ -555,7 +555,7 @@ mod tests {
             .collect();
         assert!(unnamed.is_empty(), "{unnamed:?}");
         let unsized_names: Vec<_> = cli.unsized_names.iter().map(String::as_str).collect();
-        assert_eq!(unsized_names, ["grax-resolve"]);
+        assert_eq!(unsized_names, ["grax-admin-deadline", "grax-resolve"]);
         assert!(cli.sized.contains("grax-main") && cli.sized.contains("grax-statement"));
     }
 

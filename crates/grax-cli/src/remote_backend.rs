@@ -1969,26 +1969,27 @@ fn run_get(
     // The watchdog ends a blocked call the way Ctrl-C does, by shutting the socket down.
     let watched = stream.try_clone().map_err(cannot_prepare)?;
     let bound = admin_timeout_bound();
-    let expired = std::sync::atomic::AtomicBool::new(false);
-    let response = std::thread::scope(|scope| {
-        let (done, waiting) = std::sync::mpsc::channel::<()>();
-        let expired = &expired;
-        scope.spawn(move || {
+    let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done, waiting) = std::sync::mpsc::channel::<()>();
+    let fired = std::sync::Arc::clone(&expired);
+    let watchdog = std::thread::Builder::new()
+        .name("grax-admin-deadline".into())
+        .spawn(move || {
             if waiting.recv_timeout(bound) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                expired.store(true, std::sync::atomic::Ordering::SeqCst);
+                fired.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = watched.shutdown(std::net::Shutdown::Both);
             }
+        })
+        .map_err(cannot_prepare)?;
+    let response = write_get_request(&mut stream, host, path)
+        .map_err(|error| format!("failed to send the request to {url}{path}: {error}"))
+        .and_then(|()| {
+            read_response(&mut stream, MAX_RESPONSE_BYTES)
+                .map_err(|error| format!("failed to read the response from {url}{path}: {error}"))
         });
-        let response = write_get_request(&mut stream, host, path)
-            .map_err(|error| format!("failed to send the request to {url}{path}: {error}"))
-            .and_then(|()| {
-                read_response(&mut stream, MAX_RESPONSE_BYTES).map_err(|error| {
-                    format!("failed to read the response from {url}{path}: {error}")
-                })
-            });
-        drop(done);
-        response
-    });
+    drop(done);
+    // The watchdog only waits and shuts down a socket, so it has no panic to pass on.
+    let _ = watchdog.join();
     response.map_err(|error| {
         BackendError::Remote(if expired.load(std::sync::atomic::Ordering::SeqCst) {
             format!(

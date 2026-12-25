@@ -5736,26 +5736,6 @@ mod write_record_tests {
 
     // ---- a writer that stops without a result --------------------------------------------------
 
-    fn statement(service: &Arc<ExecutionService>, id: &'static str, src: &'static str) -> Write {
-        let service = Arc::clone(service);
-        let mut write: Write = Box::pin(async move {
-            let mut lane = None;
-            service
-                .execute_query(
-                    QueryMode::Write,
-                    src.to_owned(),
-                    HashMap::new(),
-                    Some(id),
-                    &mut lane,
-                )
-                .await
-                .map(drop)
-                .map_err(|error| error.code())
-        });
-        assert!(poll_once(&mut write).is_pending(), "{id} is queued");
-        write
-    }
-
     /// How many `:L` nodes are stored.
     fn stored(service: &Arc<ExecutionService>) -> usize {
         tokio::runtime::Builder::new_current_thread()

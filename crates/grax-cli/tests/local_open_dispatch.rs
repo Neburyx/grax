@@ -3923,7 +3923,7 @@ fn invalid_utf8_statement_reports_read_error_and_fails() {
 }
 
 #[test]
-fn unknown_meta_command_reports_error_and_recovers_to_eof() {
+fn unknown_meta_command_reports_error_and_stops_piped_input() {
     let path_authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("unknown-meta-command").unwrap(),
     );
@@ -3934,12 +3934,16 @@ fn unknown_meta_command_reports_error_and_recovers_to_eof() {
     .unwrap();
     drop(db_owned);
 
-    let output = run_grax_with_stdin(&["open", path.to_str().unwrap()], b":bogus\n");
+    let output = run_grax_with_stdin(&["open", path.to_str().unwrap()], b":bogus\nRETURN 1;\n");
 
     // Sub-slice 3d Story 2 (AC6): an unrecognized meta-command makes the overall run fail.
     assert!(!output.status.success());
     assert_eq!(output.stdout, b"");
-    assert_eq!(output.stderr, b"error: unknown command \":bogus\"\n");
+    assert_eq!(
+        output.stderr,
+        b"error: unknown command \":bogus\"\nerror: stopped at an unknown command (`:help` lists \
+          them): the rest of the input was not run\n"
+    );
 
     path_authority.checked_cleanup().unwrap();
 }
@@ -4946,7 +4950,7 @@ fn schema_command_ignores_active_format_selection() {
 /// AC4: `:schema extra` is not a recognized zero-argument invocation -- no argument contract is
 /// invented for it, it is rejected exactly like any other unknown command, and no read is
 /// performed (falling into the existing `report_unknown_meta_command` path, not `:schema`'s own
-/// success rendering). The shell remains usable for a further statement afterward.
+/// success rendering). Nothing further in the piped input runs.
 #[test]
 fn schema_extra_argument_is_rejected_as_unknown_command() {
     let (path_authority, path) = owned_seeded_person_knows_fixture("schema-extra-arg");
@@ -4968,10 +4972,10 @@ fn schema_extra_argument_is_rejected_as_unknown_command() {
         "expected the existing unknown-command diagnostic, got: {stderr:?}"
     );
 
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
     assert!(
-        stdout.contains("Ada") || stdout.contains("Bob"),
-        "expected the subsequent statement to still execute after the rejection, got: {stdout:?}"
+        output.stdout.is_empty(),
+        "piped input stops at an unknown command, got: {:?}",
+        String::from_utf8_lossy(&output.stdout)
     );
 
     path_authority.checked_cleanup().unwrap();
@@ -5087,7 +5091,7 @@ fn indexes_command_ignores_active_format_selection() {
 }
 
 /// AC4: `:indexes extra` is rejected exactly like any other unknown command, with no read
-/// performed. The shell remains usable for a further statement afterward.
+/// performed. Nothing further in the piped input runs.
 #[test]
 fn indexes_extra_argument_is_rejected_as_unknown_command() {
     let (path_authority, path) = owned_seeded_person_knows_fixture("indexes-extra-arg");
@@ -5109,10 +5113,10 @@ fn indexes_extra_argument_is_rejected_as_unknown_command() {
         "expected the existing unknown-command diagnostic, got: {stderr:?}"
     );
 
-    let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
     assert!(
-        stdout.contains("Ada") || stdout.contains("Bob"),
-        "expected the subsequent statement to still execute after the rejection, got: {stdout:?}"
+        output.stdout.is_empty(),
+        "piped input stops at an unknown command, got: {:?}",
+        String::from_utf8_lossy(&output.stdout)
     );
 
     path_authority.checked_cleanup().unwrap();

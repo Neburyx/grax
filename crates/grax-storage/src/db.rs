@@ -5621,6 +5621,16 @@ impl<'db> WriteTxn<'db> {
         (self.mutation_count.get(), self.byte_count.get())
     }
 
+    /// Whether this txn has used `1/divisor` of either write limit. A caller that joins independent
+    /// statements in one txn uses it to stop before their sum reaches a limit that each would fit.
+    #[doc(hidden)]
+    pub fn used_fraction_of_limits(&self, divisor: u64) -> bool {
+        let (mutations, bytes) = self.mutation_progress();
+        let limits = self.core.limits;
+        mutations >= limits.max_write_mutations / divisor
+            || bytes >= limits.max_write_bytes / divisor
+    }
+
     /// Is this txn poisoned (rollback-only) right now? (write-coalescing Story 2 code review round
     /// 1, finding 3.) `mutation_progress()` alone is NOT a sufficient poisoning signal:
     /// `charge`'s `WriteTooLarge` path deliberately poisons WITHOUT updating `mutation_count`/

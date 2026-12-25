@@ -210,3 +210,42 @@ fn a_continuation_line_starting_with_a_label_is_still_query_text() {
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(marks, "1", "{stderr}");
 }
+
+#[test]
+fn any_unknown_command_stops_piped_input() {
+    for (tag, command) in [
+        ("misspelled", ":beign"),
+        ("spaced", ": begin"),
+        ("indented", "  :beign"),
+        ("other", ":nonsense"),
+    ] {
+        let (code, stderr, marks) = piped(tag, &format!("{command}\nRETURN 1;\nCREATE (:Mark);\n"));
+        assert_eq!(code, Some(1), "{command:?}: {stderr}");
+        assert!(
+            stderr.contains("stopped at an unknown command")
+                && stderr.contains("the rest of the input was not run"),
+            "{command:?}: {stderr}"
+        );
+        assert_eq!(marks, "0", "{command:?}: {stderr}");
+    }
+}
+
+#[test]
+fn a_command_after_a_statement_on_one_line_stops_piped_input() {
+    for (tag, rest) in [
+        ("glued-unknown", ":beign"),
+        ("glued-unknown-semicolon", ":beign;"),
+        ("glued-spaced", ": begin"),
+        ("glued-quit", ":quit"),
+        ("glued-open", ":open elsewhere"),
+        ("glued-unlexable", ":open ~/elsewhere"),
+    ] {
+        let (code, stderr, marks) = piped(tag, &format!("RETURN 1; {rest}\nCREATE (:Mark);\n"));
+        assert_eq!(code, Some(1), "{rest:?}: {stderr}");
+        assert!(
+            stderr.contains("a command must be on its own line"),
+            "{rest:?}: {stderr}"
+        );
+        assert_eq!(marks, "0", "{rest:?}: {stderr}");
+    }
+}

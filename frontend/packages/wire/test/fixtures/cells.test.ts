@@ -145,6 +145,10 @@ const HANDLED = [...ACCEPTED, ...REFUSALS].map(([id]) => id);
 const entries = manifest();
 /** The server's documents that no decoder of the browser reads. */
 const NOT_DECODED_BY_THE_BROWSER = [
+  'admin.backup_report',
+  'admin.backup_request',
+  'control.unsupported_version_backup_report',
+  'control.unsupported_version_backup_request',
   'admin.compaction_report_completed',
   'admin.compaction_report_stopped',
   'admin.compaction_request',

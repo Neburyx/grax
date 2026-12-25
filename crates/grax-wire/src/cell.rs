@@ -295,7 +295,7 @@ impl Serialize for EntityPayload<'_> {
     }
 }
 
-fn uuid_string(db: DatabaseId) -> String {
+pub(crate) fn uuid_string(db: DatabaseId) -> String {
     format!("{:032x}", db.0)
 }
 
@@ -604,7 +604,7 @@ fn decode_string(span: &RawValue) -> Result<String, WireError> {
 }
 
 /// Lowercase 32-hex, no dashes.
-fn decode_uuid(span: &RawValue) -> Result<DatabaseId, WireError> {
+pub(crate) fn decode_uuid(span: &RawValue) -> Result<DatabaseId, WireError> {
     let s = decode_string(span)?;
     let canonical = s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     match u128::from_str_radix(&s, 16) {

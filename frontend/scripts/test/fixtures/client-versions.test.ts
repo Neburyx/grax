@@ -13,7 +13,7 @@ const others = manifest().filter(
 afterEach(() => vi.unstubAllGlobals());
 
 it('finds every document of another version', () => {
-  expect(others).toHaveLength(16);
+  expect(others).toHaveLength(18);
 });
 
 // The id as its own argument: `$id` cuts a long one short, and two cases then share a name.

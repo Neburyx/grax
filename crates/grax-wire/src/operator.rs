@@ -6,12 +6,14 @@
 
 use std::collections::BTreeMap;
 
+use grax_core::DatabaseId;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use crate::cell::{decode_uuid, uuid_string};
 use crate::codec::{
-    enum_member, member, object_level, only_members, string_member, u64_member, utf8,
+    enum_member, member, object_level, only_members, string_member, u32_member, u64_member, utf8,
 };
 use crate::{WireError, WireErrorCode, WireVersion};
 
@@ -326,4 +328,117 @@ pub fn decode_compaction_report(bytes: &[u8]) -> Result<WireCompactionReport, Wi
         pending_figure: figure(&members, "pending_compaction_bytes")?,
         headroom_figure: figure(&members, "disk_headroom_bytes")?,
     })
+}
+
+// ---- backup -------------------------------------------------------------------------------------
+
+/// Asks for a backup under `label`. Which labels are taken is the server's rule, not the wire's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireBackupRequest {
+    pub label: String,
+}
+
+impl Serialize for WireBackupRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut document = serializer.serialize_struct("WireBackupRequest", 2)?;
+        document.serialize_field(VERSION, &WireVersion::CURRENT)?;
+        document.serialize_field("label", &self.label)?;
+        document.end()
+    }
+}
+
+pub fn decode_backup_request(bytes: &[u8]) -> Result<WireBackupRequest, WireError> {
+    let text = utf8(bytes)?;
+    crate::codec::check_version(text)?;
+    let members = members(text, &[VERSION, "label"])?;
+    Ok(WireBackupRequest {
+        label: string_member(&members, "label")?,
+    })
+}
+
+/// A backup which was made, online. It names neither the label nor any path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireBackupReport {
+    pub database_id: DatabaseId,
+    pub commit_seq: u64,
+    pub store_schema: u32,
+    pub size_bytes: u64,
+    pub files_linked: u64,
+    pub files_copied: u64,
+    pub new_table_file_observed: bool,
+    pub elapsed_ms: u64,
+    pub lane_held_ms: u64,
+}
+
+impl WireBackupReport {
+    /// Whether the backup shares files with the live store, so is no independent copy of them.
+    pub const fn shares_files(&self) -> bool {
+        self.files_linked > 0
+    }
+}
+
+const ONLINE: &str = "online";
+
+impl Serialize for WireBackupReport {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut document = serializer.serialize_struct("WireBackupReport", 12)?;
+        document.serialize_field(VERSION, &WireVersion::CURRENT)?;
+        document.serialize_field("database_id", &uuid_string(self.database_id))?;
+        document.serialize_field("commit_seq", &self.commit_seq)?;
+        document.serialize_field("schema_version", &self.store_schema)?;
+        document.serialize_field("size_bytes", &self.size_bytes)?;
+        document.serialize_field("method", ONLINE)?;
+        document.serialize_field("shares_files", &self.shares_files())?;
+        document.serialize_field("files_linked", &self.files_linked)?;
+        document.serialize_field("files_copied", &self.files_copied)?;
+        document.serialize_field("new_table_file_observed", &self.new_table_file_observed)?;
+        document.serialize_field("elapsed_ms", &self.elapsed_ms)?;
+        document.serialize_field("lane_held_ms", &self.lane_held_ms)?;
+        document.end()
+    }
+}
+
+fn bool_member(members: &Members<'_>, name: &str) -> Result<bool, WireError> {
+    serde_json::from_str(member(members, name)?.get())
+        .map_err(|_| WireError::Codec(format!("member `{name}` must be a boolean")))
+}
+
+const BACKUP_REPORT_MEMBERS: [&str; 12] = [
+    VERSION,
+    "database_id",
+    "commit_seq",
+    "schema_version",
+    "size_bytes",
+    "method",
+    "shares_files",
+    "files_linked",
+    "files_copied",
+    "new_table_file_observed",
+    "elapsed_ms",
+    "lane_held_ms",
+];
+
+/// Decodes a backup report strictly. `shares_files` must say what `files_linked` does.
+pub fn decode_backup_report(bytes: &[u8]) -> Result<WireBackupReport, WireError> {
+    let text = utf8(bytes)?;
+    crate::codec::check_version(text)?;
+    let members = members(text, &BACKUP_REPORT_MEMBERS)?;
+    if string_member(&members, "method")? != ONLINE {
+        return Err(invalid("unknown backup method"));
+    }
+    let report = WireBackupReport {
+        database_id: decode_uuid(member(&members, "database_id")?)?,
+        commit_seq: u64_member(&members, "commit_seq")?,
+        store_schema: u32_member(&members, "schema_version")?,
+        size_bytes: u64_member(&members, "size_bytes")?,
+        files_linked: u64_member(&members, "files_linked")?,
+        files_copied: u64_member(&members, "files_copied")?,
+        new_table_file_observed: bool_member(&members, "new_table_file_observed")?,
+        elapsed_ms: u64_member(&members, "elapsed_ms")?,
+        lane_held_ms: u64_member(&members, "lane_held_ms")?,
+    };
+    if bool_member(&members, "shares_files")? != report.shares_files() {
+        return Err(invalid("`shares_files` disagrees with `files_linked`"));
+    }
+    Ok(report)
 }

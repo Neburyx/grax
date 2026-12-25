@@ -1,4 +1,8 @@
+import { createElement, isValidElement, type ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// Loaded before anything is stubbed: the editor's library looks at the document as it loads.
+import '../src/format/text.ts';
 import { createController, type Entry } from '../src/state/controller.ts';
 
 const MIB = 1_048_576;
@@ -7,7 +11,7 @@ let results: Entry[];
 let publish: () => void;
 let touched: string[];
 
-/** The runs of a page, newest first, as the controller publishes them. */
+/** The runs of a page, as the controller publishes them. */
 const controller = {
   get: () => ({ entries: results }) as never,
   subscribe(listener: () => void) {
@@ -150,6 +154,13 @@ describe('what is listed', () => {
     expect(statements()).toEqual(['first', 'second']);
   });
 
+  it('is in the order of the numbers, however the results are listed', () => {
+    results = [result('first'), result('second'), result('third')];
+    results = [results[0], results[2], results[1]] as Entry[];
+    publish();
+    expect(statements()).toEqual(['first', 'second', 'third']);
+  });
+
   it('is told of once for each change, and not otherwise, until the listening stops', () => {
     const heard = vi.fn();
     const stop = history.subscribe(heard);
@@ -262,5 +273,123 @@ describe('clearing', () => {
     expect(statements()).toEqual([]);
     send('next');
     expect(statements()).toEqual(['next']);
+  });
+});
+
+/** Draws what it is given, and so gives the hooks of what is called there a place. */
+const Probe = ({ draw }: { draw: () => ReactNode }) => draw();
+
+describe('the drawer', () => {
+  type Press = {
+    onClick: (event: { detail: number }) => void;
+    onMouseDown: (event: { detail: number; preventDefault: () => void }) => void;
+  };
+  let put: ReturnType<typeof vi.fn<(statement: string) => void>>;
+  let insert: ReturnType<typeof vi.fn<(text: string) => void>>;
+
+  /** The panel drawn to text, and what its buttons do, the first listed first. */
+  async function draw() {
+    const { HistoryPanel } = await import('../src/views/history-panel.tsx');
+    let tree: ReactNode;
+    const markup = renderToStaticMarkup(
+      createElement(Probe, {
+        draw: () => {
+          tree = HistoryPanel({ put, insert });
+          return tree;
+        },
+      }),
+    );
+    const presses: Press[] = [];
+    const walk = (node: ReactNode) => {
+      if (Array.isArray(node)) node.forEach(walk);
+      else if (isValidElement<Press & { children?: ReactNode }>(node)) {
+        if (node.type === 'button') presses.push(node.props);
+        else walk(node.props.children);
+      }
+    };
+    walk(tree);
+    const text = markup.replace(/<svg.*?<\/svg>/g, '').replace(/<[^>]*>/g, '');
+    return { markup, text, presses };
+  }
+
+  const NONE = 'No statements yet. Those you run on this page are listed here.';
+  const HINT = 'Choose a statement to put it in the editor. It is not run.';
+  const KEPT =
+    'Kept until this page is reloaded or closed. Parameter values and results are not kept.';
+  const DROPPED =
+    'The oldest statements have been removed: history holds at most 200 statements and 1 MiB of text.';
+  const UNLISTED = 'A statement larger than 1 MiB was not listed.';
+
+  beforeEach(() => {
+    put = vi.fn();
+    insert = vi.fn();
+  });
+
+  it('says that there is nothing yet, and how long what comes is kept', async () => {
+    const { markup, text, presses } = await draw();
+    expect(text).toBe(`${NONE}${KEPT}`);
+    expect(markup).toContain('<div role="status"></div>');
+    expect(presses).toEqual([]);
+  });
+
+  it('lists the newest first, each with its mark and its time of day', async () => {
+    vi.setSystemTime(new Date(2026, 0, 2, 0, 5));
+    send('A');
+    vi.setSystemTime(new Date(2026, 0, 2, 14, 32));
+    send('B');
+    end(1, 'Failed');
+    const { markup, text } = await draw();
+    expect(text).toBe(`${HINT}Running 14:32 BFailed 00:05 A${KEPT}`);
+    expect(markup).toContain('<ul aria-label="Statements run on this page">');
+    expect(markup).toContain(`dateTime="${new Date(2026, 0, 2, 14, 32).toISOString()}"`);
+  });
+
+  it('draws a statement as text, its controls as escapes and its strings apart', async () => {
+    send("RETURN '<img src=x>\u202e'");
+    const { markup } = await draw();
+    expect(markup).not.toContain('<img');
+    expect(markup).not.toContain('\u202e');
+    expect(markup).toContain(
+      '<bdi>&#x27;&lt;img src=x&gt;<span class="escaped">\\u202E</span>&#x27;</bdi>',
+    );
+  });
+
+  it('draws 200 characters of a statement, and says how many more there are', async () => {
+    send('a'.repeat(200));
+    expect((await draw()).text).not.toContain('more character');
+    send(`${'b'.repeat(200)}cut`);
+    const { text } = await draw();
+    expect(text).toContain(`${'b'.repeat(200)}… 3 more characters`);
+    expect(text).not.toContain('bcut');
+  });
+
+  it('puts the whole statement in the editor once, and inserts nothing', async () => {
+    const long = `RETURN 1 //${'x'.repeat(300)}`;
+    send('A', long);
+    const [newest, oldest] = (await draw()).presses;
+    newest?.onClick({ detail: 1 });
+    newest?.onClick({ detail: 2 });
+    // By the keyboard.
+    oldest?.onClick({ detail: 0 });
+    expect(put.mock.calls).toEqual([[long], ['A']]);
+    expect(insert).not.toHaveBeenCalled();
+    const preventDefault = vi.fn();
+    newest?.onMouseDown({ detail: 1, preventDefault });
+    expect(preventDefault).not.toHaveBeenCalled();
+    newest?.onMouseDown({ detail: 2, preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+  });
+
+  it('says when the oldest have gone', async () => {
+    send(...many(201));
+    const { text } = await draw();
+    expect(text).toContain(DROPPED);
+    expect(text).not.toContain(UNLISTED);
+  });
+
+  it('says when a statement was too large, also with nothing listed', async () => {
+    send('a'.repeat(MIB + 1));
+    const { text } = await draw();
+    expect(text).toBe(`${UNLISTED}${NONE}${KEPT}`);
   });
 });

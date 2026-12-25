@@ -471,6 +471,7 @@ fn a_join_after_a_write_seeks_its_index() {
         let count = |name: &str| names.iter().filter(|n| *n == name).count();
         assert_eq!(count("LabelScan") + count("AllNodesScan"), 0, "{names:?}");
         assert_eq!(count("ApplySeek"), 2, "{names:?}");
+        assert_eq!(count("ExpandInto"), 0, "{names:?}");
     }
     owned.close().unwrap();
 }

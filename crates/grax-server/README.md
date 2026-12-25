@@ -74,12 +74,11 @@ blocked in an uninterruptible disk call ends only when that call returns, even w
 `storage.backup_root`, the directory that backups go under, is also set in the configuration file only,
 with no default. It must be an existing directory that is not a symlink, outside the database
 directory; a relative path is resolved like `database.path`. Otherwise the server refuses to start,
-naming the key and not the path. The binary
-answers `POST /admin/compaction` (below), but has no request that takes a backup: no HTTP route,
-gRPC call or command does. Code that starts its own service reads the setting from
-`ValidatedBootstrapPlan::backup_root` and gives it to a hosted service with
-`ExecutionService::adopt_backup_root`. Backups are taken under it as described in "Hosted shutdown".
-Only Rust code can take a backup or a copy, so with this binary the setting alone does nothing.
+naming the key and not the path. The binary takes
+backups under it for `POST /admin/backup` (below), which without it answers `not_configured`. Code
+that starts its own service reads the setting from `ValidatedBootstrapPlan::backup_root` and gives it
+to a hosted service with `ExecutionService::adopt_backup_root`. Backups are taken under it as
+described in "Hosted shutdown".
 
 ```toml
 config_version = 1
@@ -286,16 +285,18 @@ convenience `router` wrapper) build the complete route surface:
 | `GET` | `/index-jobs/{id}` | Read one index-DDL job's status |
 | `GET` | `/schema` | Enumerate the database schema |
 | `POST` | `/admin/compaction` | Compact the database and answer with the report when the run has ended (below) |
+| `POST` | `/admin/backup` | Back the database up and answer with the report when the backup has ended (below) |
 
-`/admin/compaction` answers only on the server's own HTTP listener, and only if that listener was
+The two `/admin` routes answer only on the server's own HTTP listener, and only if that listener was
 opened without `allow_insecure_remote`; otherwise, and on a router built with `router` or
 `HttpAdapter`, the answer is `403` with code `NOT_PERMITTED`. **There is no authentication:** whoever
-reaches the listener can compact, so forwarding its port, by a proxy or a tunnel, exposes the
-operation to everyone who can reach the forwarder. The request is `{"format_version":3}`, within the
-request-size limit. The documents and statuses are in `spec/wire-format.md`, "Operator documents".
-The server sets no time limit on the request, and a caller that goes away does not stop the run.
-It does what `ExecutionService::compact` does ("Hosted shutdown"): new reads are refused and writes
-wait while it holds the write lane, and a service that was not started hosted refuses it.
+reaches the listener can compact and back up, so forwarding its port, by a proxy or a tunnel, exposes
+both to everyone who can reach the forwarder. The requests are `{"format_version":3}` and
+`{"format_version":3,"label":"nightly-1"}`, within the request-size limit: a label and never a path.
+The documents and statuses are in `spec/wire-format.md`, "Operator documents". The server sets no
+time limit on either request, and a caller that goes away does not stop the run. They do what
+`ExecutionService::compact` and `backup` do ("Hosted shutdown"), and a service that was not started
+hosted refuses them.
 
 A request must be addressed to an IP address or to `localhost` (any port): exactly one `Host` or
 `:authority`. A server on another machine is reached by its IP address. A request with an `Origin`

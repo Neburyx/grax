@@ -187,6 +187,9 @@ fn shift_bind_error(error: BindError, prefix_len: usize) -> BindError {
         BindError::UnsupportedUnwindSource { span } => BindError::UnsupportedUnwindSource {
             span: shift_span(span, prefix_len),
         },
+        BindError::LabelTestOnNonEntity { span } => BindError::LabelTestOnNonEntity {
+            span: shift_span(span, prefix_len),
+        },
         BindError::Storage(storage_error) => BindError::Storage(storage_error),
     }
 }

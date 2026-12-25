@@ -314,6 +314,7 @@ mod tests {
             scope: &scope,
             db: db.database_id(),
             strict: false,
+            strict_properties: false,
         };
         let frame = Frame::new(0, 0);
         exprs

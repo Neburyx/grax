@@ -2063,6 +2063,10 @@ fn dispatch_pending_statements(
 ) -> LineOutcome {
     let mut line_failure = RecoverableFailure::None;
     loop {
+        // Ctrl-C stops a script, so the rest of a sourced line is not run either.
+        if source.path.is_some() && session.control.cancel_requested() {
+            return LineOutcome::Continue(line_failure);
+        }
         match session.state.current_frame_mut().next_statement() {
             grax_cli::NextStatement::Complete(executable) => {
                 if let Err(message) = session.backend.admit_statement(&executable) {
@@ -2284,7 +2288,16 @@ fn drive_source_frame(session: &mut shell_state::ShellSession, my_frame: usize) 
         path: Some(&frame_path),
     };
 
-    while let Some(line) = session.state.source_frame_mut_at(my_frame).next_line() {
+    let mut cancelled = false;
+    loop {
+        // Looked at before each line, so an enclosing file stops too once a nested one returns.
+        if session.control.cancel_requested() {
+            cancelled = true;
+            break;
+        }
+        let Some(line) = session.state.source_frame_mut_at(my_frame).next_line() else {
+            break;
+        };
         match dispatch_line(session, source, &line, |_| {}) {
             LineOutcome::Continue(status) => session
                 .state
@@ -2300,7 +2313,15 @@ fn drive_source_frame(session: &mut shell_state::ShellSession, my_frame: usize) 
     let accumulator = session.state.pop_frame();
     let popped_source = session.state.pop_source_frame();
     let mut file_failure = popped_source.failure();
-    if let grax_cli::Finalization::Incomplete {
+    if cancelled {
+        // Said once, by the outermost file.
+        if my_frame == 0 {
+            session.out.write_line_err(&format!(
+                "cancelled: the rest of :source {:?} was not run",
+                popped_source.path()
+            ));
+        }
+    } else if let grax_cli::Finalization::Incomplete {
         source: incomplete_source,
     } = accumulator.finalize()
     {
@@ -2332,6 +2353,8 @@ fn resume_open_sources(session: &mut shell_state::ShellSession) -> Option<LineOu
     if session.state.source_frame_count() == 0 {
         return None;
     }
+    // Held across every file resumed here, so Ctrl-C between two of them stops the rest.
+    let _resumed_dispatch = session.control.begin_line_dispatch();
     let mut combined_failure = RecoverableFailure::None;
     while let Some(my_frame) = session.state.source_frame_count().checked_sub(1) {
         match drive_source_frame(session, my_frame) {

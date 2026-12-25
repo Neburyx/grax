@@ -103,6 +103,10 @@ struct ControlState {
     /// registers that statement already-cancelled; cleared unconditionally when the outermost line
     /// dispatch ends, so it can never leak into a statement the user types at a later prompt.
     latched_cancel: bool,
+    /// Whether any [`ControlRegistry::cancel_running`] arrived while the current line was being
+    /// dispatched, whether or not it found a statement to fire. A `:source`d script reads it to
+    /// stop. Reset when the next outermost line dispatch begins.
+    cancel_requested: bool,
 }
 
 /// Marks a line's dispatch as in progress for as long as it is alive, so a [`ControlRegistry::
@@ -170,6 +174,7 @@ impl ControlRegistry {
                 shutting_down: false,
                 line_dispatch_depth: 0,
                 latched_cancel: false,
+                cancel_requested: false,
             })),
         }
     }
@@ -219,11 +224,19 @@ impl ControlRegistry {
         let mut state = self.state.lock().unwrap();
         // `saturating_add`, not `+= 1`: an increment cannot panic under this guard (Story 1's
         // invariant), and the real bound is `MAX_SOURCE_DEPTH` anyway.
+        if state.line_dispatch_depth == 0 {
+            state.cancel_requested = false;
+        }
         state.line_dispatch_depth = state.line_dispatch_depth.saturating_add(1);
         drop(state);
         LineDispatchGuard {
             registry: self.clone(),
         }
+    }
+
+    /// Whether a press arrived during the line now being dispatched.
+    pub(crate) fn cancel_requested(&self) -> bool {
+        self.state.lock().unwrap().cancel_requested
     }
 
     /// Test-only, read-only introspection: whether a press is currently latched for the line in
@@ -514,6 +527,9 @@ impl ControlRegistry {
                 // ShuttingDown (Story 9): the shell is joining its last worker before exiting.
                 // A SIGINT here cannot cancel or detach; return false without firing any token.
                 return false;
+            }
+            if state.line_dispatch_depth > 0 {
+                state.cancel_requested = true;
             }
             let claimed = state.active.as_mut().and_then(|active| match active.phase {
                 Phase::Terminal | Phase::TerminalCancelled => None,

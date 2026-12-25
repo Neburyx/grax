@@ -2572,6 +2572,75 @@ fn terminal_sigint_cancels_a_sourced_statement_and_source_unwinds_cleanly() {
     let _ = std::fs::remove_file(&script_path);
 }
 
+/// Ctrl-C during `:source` stops the script: the rest of the line, of the file, and of every file
+/// that sourced it is left unrun.
+#[test]
+fn terminal_sigint_during_source_runs_nothing_more_of_the_script() {
+    let (authority, path) = temporary_fanout_database("sigint-source-stop-db");
+    let history_path = tmp("sigint-source-stop-history");
+    let outer_path = tmp("sigint-source-stop-outer");
+    let inner_path = tmp("sigint-source-stop-inner");
+    std::fs::write(
+        &inner_path,
+        "RETURN 1; MATCH (a:F)-[:R]->(b:F)-[:R]->(c:F)-[:R]->(d:F) RETURN d.id; CREATE (:Mark);\n\
+         CREATE (:Mark);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &outer_path,
+        format!(
+            ":source {}\nCREATE (:Mark);\n",
+            inner_path.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_grax"));
+    command.args(["open", path.to_str().unwrap()]);
+    command.env("GRAX_HISTORY_FILE", &history_path);
+    let mut session = spawn_grax_pty(command);
+    session
+        .expect("grax> ")
+        .unwrap_or_else(|e| panic!("timed out waiting for the initial prompt: {e}"));
+    session
+        .send_line(format!(":source {}", outer_path.to_str().unwrap()))
+        .unwrap_or_else(|e| panic!("failed to send :source: {e}"));
+    session
+        .expect(Regex(r"expr\r?\n1\r?\n\r?\nRows: 1 \| Elapsed: "))
+        .unwrap_or_else(|e| panic!("timed out waiting for the sourced landmark's result: {e}"));
+    session
+        .send("\x03")
+        .unwrap_or_else(|e| panic!("failed to send Ctrl-C during the sourced read: {e}"));
+    let stopped = session
+        .expect("grax> ")
+        .unwrap_or_else(|e| panic!("timed out waiting for the prompt after Ctrl-C: {e}"));
+    let stopped = String::from_utf8_lossy(stopped.before()).into_owned();
+
+    session
+        .send_line("MATCH (m:Mark) RETURN count(*) AS marks;")
+        .unwrap_or_else(|e| panic!("failed to send the count: {e}"));
+    session
+        .expect(Regex(r"marks\r?\n0\r?\n"))
+        .unwrap_or_else(|e| panic!("the script went on writing after Ctrl-C: {e}"));
+    assert!(
+        stopped.contains("cancelled: the rest of :source") && stopped.contains("was not run"),
+        "expected the shell to say what it did not run, got: {stopped:?}"
+    );
+
+    session
+        .send_line(":quit")
+        .unwrap_or_else(|e| panic!("failed to send :quit: {e}"));
+    session
+        .expect(Eof)
+        .unwrap_or_else(|e| panic!("timed out waiting for exit: {e}"));
+
+    drop(session);
+    authority.checked_cleanup().unwrap();
+    for file in [&history_path, &outer_path, &inner_path] {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 /// Sub-slice 3d Story 2 (Round-1 review regression fix): a terminal session sources a file whose
 /// FIRST statement recoverably fails and whose SECOND line is `:quit` -- both inside the sourced
 /// file itself, so `:quit` dispatches from *within* `source_file`'s own loop, not as a separate

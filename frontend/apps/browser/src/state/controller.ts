@@ -3,6 +3,7 @@ import { type createClient, DEFAULT_DEADLINE_MS, RunRefused, type RunResult } fr
 import { type Cell, type Plan, WireError } from '@grax/wire';
 import type { Table } from '../format/json.ts';
 import { VERSIONS, type Words, words } from '../format/words.ts';
+import { explains, type Prefix, prefixed } from './explain.ts';
 import type { Read } from './params.ts';
 import { profiles } from './profile.ts';
 
@@ -40,7 +41,7 @@ export interface Entry {
   table?: Table;
   /** How many of the table's rows are there to be read: a running one may hold more. */
   count?: number;
-  /** The plan an `EXPLAIN` or a `PROFILE` answered with. */
+  /** The plan an `EXPLAIN` or a `PROFILE` answered with, or what one that failed had of it. */
   plan?: Plan;
   /** Stop has been asked for, and it has not ended yet. */
   stopping?: boolean;
@@ -73,6 +74,10 @@ export interface Snapshot {
 
 /** What there is to show of a whole answer, and nothing else of it. */
 function contentOf(result: RunResult): Pick<Entry, 'table' | 'count' | 'plan'> {
+  if (result.kind === 'refused') {
+    const { partialPlan } = result.error;
+    return partialPlan ? { plan: partialPlan } : {};
+  }
   if (result.kind !== 'response') return {};
   const { body } = result.response;
   if (body.kind === 'plan') return { plan: body.plan };
@@ -241,8 +246,11 @@ export function createController(
       }
       let made: ReturnType<typeof start>;
       const id = ids + 1;
+      // An `EXPLAIN` runs nothing: a raised limit is not for it, and stays for the next run.
+      const explained = explains(statement);
       // Where it was not raised, the client's own default is left to hold.
-      const raised = shown.limitMs !== DEFAULT_DEADLINE_MS && { deadlineMs: shown.limitMs };
+      const raised = !explained &&
+        shown.limitMs !== DEFAULT_DEADLINE_MS && { deadlineMs: shown.limitMs };
       const mode = shown.readOnly ? 'read' : 'auto';
       try {
         made = start({ statement, mode, ...(params && { params }), ...raised }, sinkOf(id));
@@ -273,7 +281,7 @@ export function createController(
       if (gone === 1) removed = `The oldest result that is not pinned was removed. ${stays}`;
       else if (gone > 1) removed = `The oldest results that are not pinned were removed. ${stays}`;
       // A raised limit is for one run, and this was it.
-      const limitMs = DEFAULT_DEADLINE_MS;
+      const limitMs = explained ? shown.limitMs : DEFAULT_DEADLINE_MS;
       publish({ entries, refused: '', pinRefused: undefined, removed, limitMs });
       void made.done.then((result) => {
         stops.delete(id);
@@ -353,19 +361,21 @@ export function createController(
 export type Controller = ReturnType<typeof createController>;
 
 /**
- * A press of Run. The parameters are read here, once, and are what is sent, also where `PROFILE` is
- * first asked about: then `asked.run` sends.
+ * A press of Run, or with a prefix of Explain or Profile. The parameters are read here, once, and are
+ * what is sent, also where `PROFILE` is first asked about: then `asked.run` sends.
  */
 export function press(
   controller: Pick<Controller, 'get' | 'run' | 'accept'>,
-  statement: string,
+  text: string,
   read: () => Read,
+  prefix?: Prefix,
 ): { problem?: string; asked?: { statement: string; run: () => void } } {
   const { full, stale, readOnly } = controller.get();
   if (full || stale) return {};
   controller.accept();
   const taken = read();
   if (taken.problem !== undefined) return { problem: taken.problem };
+  const statement = prefix ? prefixed(text, prefix) : text;
   const run = () => controller.run(statement, taken.params);
   // Read mode can write nothing, so there is nothing to ask about.
   if (!readOnly && profiles(statement)) return { asked: { statement, run } };

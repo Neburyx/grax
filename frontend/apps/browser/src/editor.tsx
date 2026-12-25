@@ -11,9 +11,16 @@ import { DEFAULT_DEADLINE_MS } from '@grax/client';
 import { completion, controls, highlight, LIMIT, theme } from '@grax/language';
 import { type RefObject, useEffect, useRef } from 'react';
 import { FULL } from './state/controller.ts';
+import type { Prefix } from './state/explain.ts';
 import { names } from './state/schema.ts';
 import { Params } from './views/params.tsx';
 import { Save } from './views/save.tsx';
+
+/** The controls that send the text with a word before it, by what each is called. */
+const PLANS: [string, Prefix][] = [
+  ['Explain', 'EXPLAIN'],
+  ['Profile', 'PROFILE'],
+];
 
 /** What the rest of the page may do to the editor. */
 export interface EditorHandle {
@@ -80,8 +87,8 @@ interface Props {
   onReady: (ready: boolean) => void;
   /** Whether the text is over the length that is coloured. */
   onLong: (long: boolean) => void;
-  /** Asked for with the button or `Mod-Enter`, with the text as it then is. */
-  onRun: (statement: string) => void;
+  /** Asked for with a button or `Mod-Enter`, with the text as it then is. */
+  onRun: (statement: string, prefix?: Prefix) => void;
   /** Whether every place for a run is taken: then neither runs another. */
   busy: boolean;
   /** Whether nothing more is sent until the page is loaded again. */
@@ -114,8 +121,8 @@ export function Editor({
 }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView>(null);
-  const run = () => {
-    if (editor.current) onRun(editor.current.state.doc.toString());
+  const run = (prefix?: Prefix) => {
+    if (editor.current) onRun(editor.current.state.doc.toString(), prefix);
   };
   const text = () => editor.current?.state.doc.toString() ?? '';
   const edited = useRef<() => void>(undefined);
@@ -175,22 +182,25 @@ export function Editor({
       </p>
       <div className="actions">
         {/* Never `disabled`, which would take the focus from a button that has it. */}
-        <button
-          type="button"
-          className="run"
-          aria-disabled={busy || stale}
-          // Of the two reasons it takes no press, the one that no waiting ends.
-          aria-describedby={stale ? 'stale' : busy ? 'busy' : undefined}
-          // The second click of a pair, and a held key, are not another wish to run.
-          onClick={({ detail }) => {
-            if (detail <= 1) run();
-          }}
-          onKeyDown={(event) => {
-            if (event.repeat && event.key === 'Enter') event.preventDefault();
-          }}
-        >
-          Run
-        </button>
+        {[['Run'] as const, ...PLANS].map(([name, prefix]) => (
+          <button
+            key={name}
+            type="button"
+            className={prefix ? undefined : 'run'}
+            aria-disabled={busy || stale}
+            // Of the two reasons it takes no press, the one that no waiting ends.
+            aria-describedby={stale ? 'stale' : busy ? 'busy' : undefined}
+            // The second click of a pair, and a held key, are not another wish to run.
+            onClick={({ detail }) => {
+              if (detail <= 1) run(prefix);
+            }}
+            onKeyDown={(event) => {
+              if (event.repeat && event.key === 'Enter') event.preventDefault();
+            }}
+          >
+            {name}
+          </button>
+        ))}
         <button
           type="button"
           className="switch"
@@ -208,8 +218,9 @@ export function Editor({
           <i />
           Read-only
         </button>
+        {/* Together, so that in a narrow window they go to a next line as one. */}
         {!readOnly && (
-          <>
+          <div className="limit">
             <label htmlFor="limit">Time limit</label>
             <select
               id="limit"
@@ -224,7 +235,7 @@ export function Editor({
               ))}
             </select>
             <p id="limit-said">For the next run only. Up to 300 s.</p>
-          </>
+          </div>
         )}
         <Save text={text} edited={edited} />
         <Params />

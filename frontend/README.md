@@ -5,7 +5,8 @@ A pnpm workspace with one application and three packages:
 - `apps/browser` (`@grax/browser`): the application. It runs the editor's statement, three at once at most, stops one
   when asked, and says how each ended; it shows rows, as they come, in a table
   or as JSON, and plans as JSON. A `PROFILE` is asked about before it is sent. A result can be folded or closed, and its statement put
-  back in the editor. It keeps 10 results, and no more than 150 MiB of streamed
+  back in the editor. `Explain` and `Profile` send the editor's statement with that word before it, and leave the text as it is.
+  A run that failed with a part of its plan shows that part under the error. It keeps 10 results, and no more than 150 MiB of streamed
   rows. Up to 5 results can be pinned, listed first and kept besides those 10, within the same
   150 MiB; a pin is refused where it would leave no room for the next run.
   An ended result that has a table can be downloaded as CSV or JSON, with the rows the page kept.

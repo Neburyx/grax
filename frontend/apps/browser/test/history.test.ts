@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // Loaded before anything is stubbed: the editor's library looks at the document as it loads.
 import '../src/format/text.ts';
-import { createController, type Entry } from '../src/state/controller.ts';
+import { createController, type Entry, press } from '../src/state/controller.ts';
 
 const MIB = 1_048_576;
 let history: typeof import('../src/state/history.ts');
@@ -127,6 +127,20 @@ describe('what is listed', () => {
     page.close(1);
     expect(page.get().entries).toStrictEqual([]);
     expect(history.get().entries).toStrictEqual([{ ...listed, mark: 'Outcome unknown' }]);
+  });
+
+  // Listed without the word, it would look as if the write had run, and running it again would.
+  it('lists an explained write with its EXPLAIN, as it was sent', async () => {
+    const start = () => ({
+      mode: 'auto',
+      done: new Promise(() => {}),
+      released: new Promise(() => {}),
+      stop: () => {},
+    });
+    const page = createController({ start: start as never }, (draw) => draw());
+    history.watch(page);
+    press(page, 'CREATE (:A)', () => ({}), 'EXPLAIN');
+    expect(statements()).toEqual(['EXPLAIN CREATE (:A)']);
   });
 
   it('takes the mark of each run as it ends, and keeps it once the result has gone', () => {

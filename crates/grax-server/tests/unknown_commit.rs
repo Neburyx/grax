@@ -25,6 +25,7 @@ use tower::ServiceExt as _;
 const MESSAGE: &str = "The outcome of the change is unknown. Check before repeating it.";
 /// What the injected failure says for itself; no answer may carry it.
 const ENGINE_TEXT: &str = "simulated failure after the commit applied";
+const PANIC_TEXT: &str = "injected panic after the commit applied";
 
 /// Statements that reach the store by different routes: a create, a change of what a match found, a
 /// profiled write and two schema changes.
@@ -250,6 +251,51 @@ async fn a_statement_whose_commit_applied_and_failed_is_unknown_over_grpc() {
             "{statement}"
         );
     }
+}
+
+/// No result comes back from the commit at all: the writer's execution panics past it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_statement_that_panicked_after_its_commit_is_unknown_on_every_route() {
+    let store = Store::start("unknown-panic").await;
+    for statement in STATEMENTS {
+        store.indexes_online().await;
+        store.plan.arm_after_commit_panic();
+        let (status, body) = store.query(statement, handle()).await;
+        assert_unknown(statement, status, &body);
+        assert!(!body.contains(PANIC_TEXT), "{statement}: {body}");
+    }
+    for (method, property) in [("POST", "third"), ("DELETE", "size")] {
+        let request = WireIndexDdlRequest {
+            label: "Item".to_owned(),
+            property: property.to_owned(),
+            format_version: WIRE_VERSION,
+        };
+        store.indexes_online().await;
+        store.plan.arm_after_commit_panic();
+        let (status, body) = store
+            .send(method, "/indexes", to_json(&request).unwrap())
+            .await;
+        assert_unknown(method, status, &body);
+        assert!(!body.contains(PANIC_TEXT), "{method}: {body}");
+    }
+    store.indexes_online().await;
+    store.plan.arm_after_commit_panic();
+    let outcome = store.run("CREATE (:Item {name: 'e'})", &handle()).await;
+    assert_eq!(outcome.status, tonic::Code::Unknown);
+    assert_eq!(outcome.grpc_message.as_deref(), Some(MESSAGE));
+    let details = outcome.details.expect("a typed failure carries details");
+    assert!(!String::from_utf8_lossy(&details).contains(PANIC_TEXT));
+}
+
+/// A profiled schema change commits nothing, so an armed panic stays armed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_profiled_schema_change_is_never_unknown() {
+    let store = Store::start("unknown-profile-ddl").await;
+    store.plan.arm_after_commit_panic();
+    let (_, body) = store
+        .query("PROFILE CREATE INDEX ON :Item(other)", handle())
+        .await;
+    assert_eq!(failure(&body).0, WireErrorCode::UnsupportedStatement);
 }
 
 /// The write did not reach the engine's commit, so it keeps the failure's own code.

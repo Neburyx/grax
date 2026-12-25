@@ -293,14 +293,17 @@ fn a_read_the_server_refuses_for_its_size_names_limit() {
     assert!(run.stderr.contains("LIMIT"), "{:?}", run.stderr);
 }
 
-/// Padding every row to the widest cell would make this answer's table about a hundred gigabytes.
+/// Padding every row to the widest cell would make this answer's table about 300 MB. The wide cells
+/// are not in the last column, which is never padded.
 #[test]
-fn a_large_table_with_one_wide_cell_among_short_rows_stays_bounded() {
-    const WIDE: usize = 1_000_000;
-    const SHORT_ROWS: usize = 100_000;
+fn a_large_table_with_wide_cells_among_short_rows_stays_bounded() {
+    const WIDE: usize = 600_000;
+    const SHORT_ROWS: usize = 500;
     let run = run(READ_STATEMENT, |handle| {
-        let mut rows = vec![vec![grax_wire::WireCell::Str("w".repeat(WIDE))]];
-        rows.resize(SHORT_ROWS + 1, vec![grax_wire::WireCell::Str("s".into())]);
+        let text = |value: String| grax_wire::WireCell::Str(value);
+        let wide = vec![text("w".repeat(WIDE)), text("s".into())];
+        let mut rows = vec![wide.clone(), wide];
+        rows.resize(SHORT_ROWS + 2, vec![text("s".into()), text("s".into())]);
         let stats = grax_wire::WireStats {
             rows_returned: rows.len() as u64,
         };
@@ -309,7 +312,7 @@ fn a_large_table_with_one_wide_cell_among_short_rows_stays_bounded() {
             effective_deadline: None,
             format_version: grax_wire::WireVersion::CURRENT,
             body: grax_wire::WireResponseBody::Rows {
-                columns: vec!["v".to_string()],
+                columns: vec!["v".to_string(), "n".to_string()],
                 rows,
                 stats,
             },
@@ -319,10 +322,10 @@ fn a_large_table_with_one_wide_cell_among_short_rows_stays_bounded() {
         ("HTTP/1.1 200 OK", body)
     });
     assert_eq!(run.code, Some(0), "stderr {}", run.stderr);
-    assert!(run.stdout.contains("Rows: 100001"), "stderr {}", run.stderr);
-    // The wide cell once, and each short row padded to a few hundred characters at most.
+    assert!(run.stdout.contains("Rows: 502"), "stderr {}", run.stderr);
+    // Each wide cell once, and each other row padded to a few hundred characters at most.
     assert!(
-        run.stdout.len() < 2 * WIDE + SHORT_ROWS * 256,
+        run.stdout.len() < 2_000_000,
         "{} bytes of output",
         run.stdout.len()
     );

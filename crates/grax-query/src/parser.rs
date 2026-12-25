@@ -25,7 +25,7 @@
 //! expression parser wherever a clause embeds one (property-map values, `WHERE`, `RETURN`
 //! projections, `ORDER BY`/`SKIP`/`LIMIT`).
 
-use crate::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
+use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind, UnaryOp};
 use crate::lexer::{lex, LexError, Token, TokenKind};
 use crate::pattern::{Direction, NodePattern, PatternPath, RelPattern, VarLength};
 use crate::span::Span;
@@ -53,28 +53,24 @@ mod bp {
     pub const UNARY_OPERAND: u8 = 55;
 }
 
-/// Recursion-depth cap for [`Parser::parse_expr_bp`] (every recursive descent — nested parens,
-/// prefix-operator chains, function-call/list-literal argument nesting — passes back through this
-/// one entry point). Without it, adversarial input like `"(".repeat(200_000)` overflows the stack
-/// and **aborts the process** (`SIGABRT`, not a catchable panic — confirmed
-/// empirically), directly contradicting the requirement that the parser
-/// never panics or hangs.
-///
-/// **64, chosen empirically, not guessed** — detecting "too deep" still requires physically
-/// recursing to the cap first (the frames below it are still live when the check fires), so this
-/// needed real headroom, not just "more than any real query needs." A first attempt at 256 (this
-/// crate's own initial guess, informed by a typical JSON-parser-depth range) *still* overflowed a
-/// debug-build test thread's stack. **Validated envelope**: safe at 64 against a 1 MiB thread stack
-/// in an *unoptimized debug build* (matches Windows' default `CreateThread` stack size — the
-/// smallest mainstream default); confirmed via `std::thread::Builder::stack_size` probes down to
-/// 512 KiB before that margin ran out. `--release` builds have far more headroom (validated safe
-/// down to a 64 KiB stack). An embedder handing a *debug* build a custom thread with a stack
-/// smaller than ~1 MiB is outside this validated envelope — a real but narrow gap (`grax` is meant
-/// to be embeddable, per `CLAUDE.md`), tracked as a follow-up rather than blocking here, since nested
-/// same-precedence operators (`a AND b AND c…`) cost **no** recursion depth (the Pratt loop reuses
-/// one frame across iterations) — only genuinely nested constructs do, and 64 levels of *those* is
-/// already far beyond anything a hand-written query needs.
+/// Recursion-depth cap for [`Parser::parse_expr_node`]: nested parentheses, prefix operators and
+/// call or list arguments all pass back through it. It bounds the parser's own stack; the tree it
+/// builds is bounded by [`MAX_EXPR_HEIGHT`].
 const MAX_EXPR_DEPTH: usize = 64;
+
+// The limits below bound how deep the structures of an accepted statement are, and so the stack that
+// the binder, planner, executor and `Drop` use when they recurse over them.
+
+/// The tallest expression tree. A chain of `AND`s or `OR`s is balanced, so its length adds little.
+const MAX_EXPR_HEIGHT: usize = 96;
+
+/// Pattern relationships, further `MATCH` paths without one, and write clauses, over the whole
+/// statement: each is an operator that owns the one before it. What one `CREATE` lists is one
+/// operator, however long.
+const MAX_OPERATORS: usize = 200;
+
+/// The parts of a statement, which `WITH` separates.
+const MAX_PARTS: usize = 64;
 
 /// A parse-time failure. Like [`LexError`], always span-tracked and never produced by a panic.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -85,8 +81,13 @@ pub enum ParseError {
         found: TokenKind,
         span: Span,
     },
-    #[error("expression nesting exceeds the {limit} depth limit at {span}")]
-    NestingTooDeep { span: Span, limit: usize },
+    /// A statement past one of the bounds on its size; `bound` names what there are too many of.
+    #[error("more than {limit} {bound} at {span}")]
+    NestingTooDeep {
+        span: Span,
+        limit: usize,
+        bound: &'static str,
+    },
     /// `MERGE`/`UNWIND`/`CALL`/`OPTIONAL` are lexed as their own keywords specifically so this
     /// variant can name them (`MERGE`/`CALL`/`OPTIONAL` are unsupported in v1, and the error says so),
     /// rather than falling through to a generic `UnexpectedToken`. `MERGE`/`CALL`/`OPTIONAL` still
@@ -110,13 +111,13 @@ pub enum ParseError {
 
 impl ParseError {
     /// `UnexpectedToken`/`ReadAfterWrite` are invalid grammar/grammar-position cases;
-    /// `NestingTooDeep` is the parser's enforced protective recursion cap, a resource limit rather
-    /// than malformed-token syntax; `UnsupportedClause` names a deliberately unsupported v1
+    /// `NestingTooDeep` is a statement too large to take: nothing of it has run, and sending it
+    /// again does not help; `UnsupportedClause` names a deliberately unsupported v1
     /// feature; `Lex` delegates structurally to the typed lower owner's own classification.
     pub const fn code(&self) -> grax_core::ErrorCode {
         match self {
             ParseError::UnexpectedToken { .. } => grax_core::ErrorCode::SyntaxError,
-            ParseError::NestingTooDeep { .. } => grax_core::ErrorCode::ResourceLimit,
+            ParseError::NestingTooDeep { .. } => grax_core::ErrorCode::RequestTooLarge,
             ParseError::UnsupportedClause { .. } => grax_core::ErrorCode::UnsupportedStatement,
             ParseError::ReadAfterWrite { .. } => grax_core::ErrorCode::SyntaxError,
             ParseError::Lex(source) => source.code(),
@@ -201,8 +202,10 @@ struct ProjectionBody {
 pub(crate) struct Parser<'t> {
     tokens: &'t [Token],
     pos: usize,
-    /// Current recursion depth through [`Parser::parse_expr_bp`] — see [`MAX_EXPR_DEPTH`].
+    /// Current recursion depth through [`Parser::parse_expr_node`] — see [`MAX_EXPR_DEPTH`].
     depth: usize,
+    /// The operators counted so far — see [`MAX_OPERATORS`].
+    operators: usize,
 }
 
 impl<'t> Parser<'t> {
@@ -213,6 +216,7 @@ impl<'t> Parser<'t> {
             tokens,
             pos: 0,
             depth: 0,
+            operators: 0,
         }
     }
 
@@ -301,11 +305,17 @@ impl<'t> Parser<'t> {
     /// counter here bounds all of them. The counter is incremented/decremented around the real work
     /// (not inside it), so it decrements on every exit path, including an early `?` return.
     pub(crate) fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
+        Ok(self.parse_expr_node(min_bp)?.0)
+    }
+
+    /// [`Parser::parse_expr_bp`], with the height of the tree it built.
+    fn parse_expr_node(&mut self, min_bp: u8) -> Result<(Expr, usize), ParseError> {
         self.depth += 1;
         let result = if self.depth > MAX_EXPR_DEPTH {
             Err(ParseError::NestingTooDeep {
                 span: self.peek_span(),
                 limit: MAX_EXPR_DEPTH,
+                bound: "levels of nested expression",
             })
         } else {
             self.parse_expr_bp_impl(min_bp)
@@ -314,101 +324,144 @@ impl<'t> Parser<'t> {
         result
     }
 
-    fn parse_expr_bp_impl(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_prefix()?;
+    fn parse_expr_bp_impl(&mut self, min_bp: u8) -> Result<(Expr, usize), ParseError> {
+        let (mut lhs, mut height) = self.parse_prefix()?;
 
         loop {
-            lhs = match self.peek() {
-                TokenKind::Or if bp::OR >= min_bp => self.binary_op(lhs, BinaryOp::Or, bp::OR)?,
+            let at = self.peek_span();
+            (lhs, height) = match self.peek() {
+                TokenKind::Or if bp::OR >= min_bp => {
+                    self.chain((lhs, height), BinaryOp::Or, bp::OR)?
+                }
                 TokenKind::And if bp::AND >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::And, bp::AND)?
+                    self.chain((lhs, height), BinaryOp::And, bp::AND)?
                 }
                 TokenKind::Eq if bp::COMPARISON >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Eq, bp::COMPARISON)?
+                    self.binary_op((lhs, height), BinaryOp::Eq, bp::COMPARISON)?
                 }
                 TokenKind::Neq if bp::COMPARISON >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Neq, bp::COMPARISON)?
+                    self.binary_op((lhs, height), BinaryOp::Neq, bp::COMPARISON)?
                 }
                 TokenKind::Lt if bp::COMPARISON >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Lt, bp::COMPARISON)?
+                    self.binary_op((lhs, height), BinaryOp::Lt, bp::COMPARISON)?
                 }
                 TokenKind::Lte if bp::COMPARISON >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Lte, bp::COMPARISON)?
+                    self.binary_op((lhs, height), BinaryOp::Lte, bp::COMPARISON)?
                 }
                 TokenKind::Gt if bp::COMPARISON >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Gt, bp::COMPARISON)?
+                    self.binary_op((lhs, height), BinaryOp::Gt, bp::COMPARISON)?
                 }
                 TokenKind::Gte if bp::COMPARISON >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Gte, bp::COMPARISON)?
+                    self.binary_op((lhs, height), BinaryOp::Gte, bp::COMPARISON)?
                 }
                 TokenKind::Plus if bp::ADDITIVE >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Add, bp::ADDITIVE)?
+                    self.binary_op((lhs, height), BinaryOp::Add, bp::ADDITIVE)?
                 }
                 TokenKind::Minus if bp::ADDITIVE >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Sub, bp::ADDITIVE)?
+                    self.binary_op((lhs, height), BinaryOp::Sub, bp::ADDITIVE)?
                 }
                 TokenKind::Star if bp::MULTIPLICATIVE >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Mul, bp::MULTIPLICATIVE)?
+                    self.binary_op((lhs, height), BinaryOp::Mul, bp::MULTIPLICATIVE)?
                 }
                 TokenKind::Slash if bp::MULTIPLICATIVE >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Div, bp::MULTIPLICATIVE)?
+                    self.binary_op((lhs, height), BinaryOp::Div, bp::MULTIPLICATIVE)?
                 }
                 TokenKind::Percent if bp::MULTIPLICATIVE >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Mod, bp::MULTIPLICATIVE)?
+                    self.binary_op((lhs, height), BinaryOp::Mod, bp::MULTIPLICATIVE)?
                 }
                 TokenKind::Contains if bp::COMPARISON >= min_bp => {
-                    self.binary_op(lhs, BinaryOp::Contains, bp::COMPARISON)?
+                    self.binary_op((lhs, height), BinaryOp::Contains, bp::COMPARISON)?
                 }
                 TokenKind::Starts if bp::COMPARISON >= min_bp => {
                     self.advance();
                     self.expect_kind(&TokenKind::With)?;
-                    let rhs = self.parse_expr_bp(bp::COMPARISON + 1)?;
-                    self.combine(lhs, BinaryOp::StartsWith, rhs)
+                    let (rhs, rhs_height) = self.parse_expr_node(bp::COMPARISON + 1)?;
+                    let height = self.above(height.max(rhs_height), at)?;
+                    (self.combine(lhs, BinaryOp::StartsWith, rhs), height)
                 }
                 TokenKind::Ends if bp::COMPARISON >= min_bp => {
                     self.advance();
                     self.expect_kind(&TokenKind::With)?;
-                    let rhs = self.parse_expr_bp(bp::COMPARISON + 1)?;
-                    self.combine(lhs, BinaryOp::EndsWith, rhs)
+                    let (rhs, rhs_height) = self.parse_expr_node(bp::COMPARISON + 1)?;
+                    let height = self.above(height.max(rhs_height), at)?;
+                    (self.combine(lhs, BinaryOp::EndsWith, rhs), height)
                 }
                 TokenKind::In if bp::COMPARISON >= min_bp => {
                     self.advance();
-                    let list = self.parse_expr_bp(bp::COMPARISON + 1)?;
+                    let (list, list_height) = self.parse_expr_node(bp::COMPARISON + 1)?;
+                    let height = self.above(height.max(list_height), at)?;
                     let span = Span::new(lhs.span.start, list.span.end);
-                    Expr {
-                        kind: ExprKind::InList {
-                            expr: Box::new(lhs),
-                            list: Box::new(list),
-                        },
-                        span,
-                    }
+                    let kind = ExprKind::InList {
+                        expr: Box::new(lhs),
+                        list: Box::new(list),
+                    };
+                    (Expr { kind, span }, height)
                 }
                 TokenKind::Is if bp::COMPARISON >= min_bp => {
                     self.advance();
                     let negated = self.eat(&TokenKind::Not);
                     let end = self.expect_kind(&TokenKind::Null)?.end;
+                    let height = self.above(height, at)?;
                     let span = Span::new(lhs.span.start, end);
-                    Expr {
-                        kind: ExprKind::IsNull {
-                            expr: Box::new(lhs),
-                            negated,
-                        },
-                        span,
-                    }
+                    let kind = ExprKind::IsNull {
+                        expr: Box::new(lhs),
+                        negated,
+                    };
+                    (Expr { kind, span }, height)
                 }
                 _ => break,
             };
         }
 
-        Ok(lhs)
+        Ok((lhs, height))
+    }
+
+    /// The height of a node over a child `child` high, or the error at `span` if that is too high.
+    fn above(&self, child: usize, span: Span) -> Result<usize, ParseError> {
+        Self::within_height(child + 1, span)
+    }
+
+    fn within_height(height: usize, span: Span) -> Result<usize, ParseError> {
+        if height > MAX_EXPR_HEIGHT {
+            Err(ParseError::NestingTooDeep {
+                span,
+                limit: MAX_EXPR_HEIGHT,
+                bound: "levels of operators in one expression",
+            })
+        } else {
+            Ok(height)
+        }
+    }
+
+    /// A whole run of one of `AND` and `OR`, joined as a balanced tree.
+    fn chain(
+        &mut self,
+        first: (Expr, usize),
+        op: BinaryOp,
+        left_bp: u8,
+    ) -> Result<(Expr, usize), ParseError> {
+        let at = self.peek_span();
+        let token = self.peek().clone();
+        let mut operands = vec![first];
+        while self.eat(&token) {
+            operands.push(self.parse_expr_node(left_bp + 1)?);
+        }
+        let (expr, height) = balanced_chain(op, operands);
+        Ok((expr, Self::within_height(height, at)?))
     }
 
     /// Consume a one-token infix operator, parse its right-hand side at `left_bp + 1`
     /// (left-associative), and combine.
-    fn binary_op(&mut self, lhs: Expr, op: BinaryOp, left_bp: u8) -> Result<Expr, ParseError> {
-        self.advance();
-        let rhs = self.parse_expr_bp(left_bp + 1)?;
-        Ok(self.combine(lhs, op, rhs))
+    fn binary_op(
+        &mut self,
+        (lhs, height): (Expr, usize),
+        op: BinaryOp,
+        left_bp: u8,
+    ) -> Result<(Expr, usize), ParseError> {
+        let at = self.advance().span;
+        let (rhs, rhs_height) = self.parse_expr_node(left_bp + 1)?;
+        let height = self.above(height.max(rhs_height), at)?;
+        Ok((self.combine(lhs, op, rhs), height))
     }
 
     fn combine(&self, lhs: Expr, op: BinaryOp, rhs: Expr) -> Expr {
@@ -424,33 +477,29 @@ impl<'t> Parser<'t> {
     }
 
     /// Prefix operators (`NOT`, unary `-`), falling through to [`Parser::parse_postfix_primary`].
-    fn parse_prefix(&mut self) -> Result<Expr, ParseError> {
+    fn parse_prefix(&mut self) -> Result<(Expr, usize), ParseError> {
         match self.peek() {
             TokenKind::Not => {
-                let start = self.peek_span().start;
-                self.advance();
-                let operand = self.parse_expr_bp(bp::NOT_OPERAND)?;
-                let end = operand.span.end;
-                Ok(Expr {
-                    kind: ExprKind::Unary {
-                        op: UnaryOp::Not,
-                        expr: Box::new(operand),
-                    },
-                    span: Span::new(start, end),
-                })
+                let at = self.advance().span;
+                let (operand, height) = self.parse_expr_node(bp::NOT_OPERAND)?;
+                let height = self.above(height, at)?;
+                let span = Span::new(at.start, operand.span.end);
+                let kind = ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(operand),
+                };
+                Ok((Expr { kind, span }, height))
             }
             TokenKind::Minus => {
-                let start = self.peek_span().start;
-                self.advance();
-                let operand = self.parse_expr_bp(bp::UNARY_OPERAND)?;
-                let end = operand.span.end;
-                Ok(Expr {
-                    kind: ExprKind::Unary {
-                        op: UnaryOp::Neg,
-                        expr: Box::new(operand),
-                    },
-                    span: Span::new(start, end),
-                })
+                let at = self.advance().span;
+                let (operand, height) = self.parse_expr_node(bp::UNARY_OPERAND)?;
+                let height = self.above(height, at)?;
+                let span = Span::new(at.start, operand.span.end);
+                let kind = ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(operand),
+                };
+                Ok((Expr { kind, span }, height))
             }
             _ => self.parse_postfix_primary(),
         }
@@ -459,11 +508,13 @@ impl<'t> Parser<'t> {
     /// A primary atom, then any number of trailing `.key` / `:Label` postfixes — these bind
     /// directly to the atom regardless of any surrounding operator's precedence (e.g. `-a.b` is
     /// `-(a.b)`, since the postfix loop runs *before* [`Parser::parse_prefix`] wraps its result).
-    fn parse_postfix_primary(&mut self) -> Result<Expr, ParseError> {
-        let mut e = self.parse_primary()?;
+    fn parse_postfix_primary(&mut self) -> Result<(Expr, usize), ParseError> {
+        let (mut e, mut height) = self.parse_primary()?;
         loop {
+            let at = self.peek_span();
             match self.peek() {
                 TokenKind::Dot => {
+                    height = self.above(height, at)?;
                     self.advance();
                     let (name, end) = self.expect_ident()?;
                     let start = e.span.start;
@@ -473,6 +524,7 @@ impl<'t> Parser<'t> {
                     };
                 }
                 TokenKind::Colon => {
+                    height = self.above(height, at)?;
                     let start = e.span.start;
                     let mut labels = Vec::new();
                     let mut end = e.span.end;
@@ -490,68 +542,90 @@ impl<'t> Parser<'t> {
                 _ => break,
             }
         }
-        Ok(e)
+        Ok((e, height))
     }
 
-    fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+    fn parse_primary(&mut self) -> Result<(Expr, usize), ParseError> {
         let tok = self.current().clone();
         match tok.kind {
             TokenKind::Int(i) => {
                 self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Literal(grax_core::Value::Int(i)),
-                    span: tok.span,
-                })
+                Ok((
+                    Expr {
+                        kind: ExprKind::Literal(grax_core::Value::Int(i)),
+                        span: tok.span,
+                    },
+                    1,
+                ))
             }
             TokenKind::Float(f) => {
                 self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Literal(grax_core::Value::Float(f)),
-                    span: tok.span,
-                })
+                Ok((
+                    Expr {
+                        kind: ExprKind::Literal(grax_core::Value::Float(f)),
+                        span: tok.span,
+                    },
+                    1,
+                ))
             }
             TokenKind::Str(s) => {
                 self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Literal(grax_core::Value::Str(s)),
-                    span: tok.span,
-                })
+                Ok((
+                    Expr {
+                        kind: ExprKind::Literal(grax_core::Value::Str(s)),
+                        span: tok.span,
+                    },
+                    1,
+                ))
             }
             TokenKind::Bool(b) => {
                 self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Literal(grax_core::Value::Bool(b)),
-                    span: tok.span,
-                })
+                Ok((
+                    Expr {
+                        kind: ExprKind::Literal(grax_core::Value::Bool(b)),
+                        span: tok.span,
+                    },
+                    1,
+                ))
             }
             TokenKind::Null => {
                 self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Literal(grax_core::Value::Null),
-                    span: tok.span,
-                })
+                Ok((
+                    Expr {
+                        kind: ExprKind::Literal(grax_core::Value::Null),
+                        span: tok.span,
+                    },
+                    1,
+                ))
             }
             TokenKind::Param(name) => {
                 self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Parameter(name),
-                    span: tok.span,
-                })
+                Ok((
+                    Expr {
+                        kind: ExprKind::Parameter(name),
+                        span: tok.span,
+                    },
+                    1,
+                ))
             }
             TokenKind::Ident(name) => {
                 self.advance();
                 if matches!(self.peek(), TokenKind::LParen) {
                     self.parse_function_call(name, tok.span.start)
                 } else {
-                    Ok(Expr {
-                        kind: ExprKind::Variable(name),
-                        span: tok.span,
-                    })
+                    let kind = ExprKind::Variable(name);
+                    Ok((
+                        Expr {
+                            kind,
+                            span: tok.span,
+                        },
+                        1,
+                    ))
                 }
             }
             TokenKind::LParen => {
                 self.advance();
-                let inner = self.parse_expr_bp(0)?;
+                let (inner, height) = self.parse_expr_node(0)?;
                 let end = self.expect_kind(&TokenKind::RParen)?.end;
                 // No separate "parenthesized" AST node -- parens are pure grouping, so the
                 // returned expression keeps `inner`'s kind unchanged. Its *span* is widened to
@@ -561,10 +635,8 @@ impl<'t> Parser<'t> {
                 // their own original (narrower) spans, so the parent-contains-child span invariant
                 // still holds.
                 let Expr { kind, .. } = inner;
-                Ok(Expr {
-                    kind,
-                    span: Span::new(tok.span.start, end),
-                })
+                let span = Span::new(tok.span.start, end);
+                Ok((Expr { kind, span }, height))
             }
             TokenKind::LBracket => self.parse_list_literal(tok.span.start),
             other => Err(ParseError::UnexpectedToken {
@@ -577,9 +649,14 @@ impl<'t> Parser<'t> {
 
     /// `name(args)`. A lone `*` argument (`count(*)`) is mutually exclusive with an ordinary
     /// comma-separated argument list — `foo(*, x)` is a parse error, not a mixed argument list.
-    fn parse_function_call(&mut self, name: String, start: usize) -> Result<Expr, ParseError> {
-        self.expect_kind(&TokenKind::LParen)?;
+    fn parse_function_call(
+        &mut self,
+        name: String,
+        start: usize,
+    ) -> Result<(Expr, usize), ParseError> {
+        let at = self.expect_kind(&TokenKind::LParen)?;
         let mut args = Vec::new();
+        let mut height = 0;
         if matches!(self.peek(), TokenKind::Star) {
             let star_span = self.peek_span();
             self.advance();
@@ -587,38 +664,44 @@ impl<'t> Parser<'t> {
                 kind: ExprKind::Wildcard,
                 span: star_span,
             });
+            height = 1;
         } else if !matches!(self.peek(), TokenKind::RParen) {
             loop {
-                args.push(self.parse_expr_bp(0)?);
+                let (arg, arg_height) = self.parse_expr_node(0)?;
+                height = height.max(arg_height);
+                args.push(arg);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
             }
         }
         let end = self.expect_kind(&TokenKind::RParen)?.end;
-        Ok(Expr {
-            kind: ExprKind::FunctionCall { name, args },
-            span: Span::new(start, end),
-        })
+        let height = self.above(height, at)?;
+        let kind = ExprKind::FunctionCall { name, args };
+        let span = Span::new(start, end);
+        Ok((Expr { kind, span }, height))
     }
 
     /// `[expr, expr, …]`, including empty `[]`.
-    fn parse_list_literal(&mut self, start: usize) -> Result<Expr, ParseError> {
-        self.expect_kind(&TokenKind::LBracket)?;
+    fn parse_list_literal(&mut self, start: usize) -> Result<(Expr, usize), ParseError> {
+        let at = self.expect_kind(&TokenKind::LBracket)?;
         let mut items = Vec::new();
+        let mut height = 0;
         if !matches!(self.peek(), TokenKind::RBracket) {
             loop {
-                items.push(self.parse_expr_bp(0)?);
+                let (item, item_height) = self.parse_expr_node(0)?;
+                height = height.max(item_height);
+                items.push(item);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
             }
         }
         let end = self.expect_kind(&TokenKind::RBracket)?.end;
-        Ok(Expr {
-            kind: ExprKind::ListLiteral(items),
-            span: Span::new(start, end),
-        })
+        let height = self.above(height, at)?;
+        let kind = ExprKind::ListLiteral(items);
+        let span = Span::new(start, end);
+        Ok((Expr { kind, span }, height))
     }
 
     // ============================================================================================
@@ -665,6 +748,14 @@ impl<'t> Parser<'t> {
             let matches = self.parse_match_clauses()?;
             let writes = self.parse_write_clauses()?;
             if matches!(self.peek(), TokenKind::With) {
+                // This part, and the one the `WITH` opens.
+                if segments.len() + 2 > MAX_PARTS {
+                    return Err(ParseError::NestingTooDeep {
+                        span: self.peek_span(),
+                        limit: MAX_PARTS,
+                        bound: "query parts",
+                    });
+                }
                 let with_clause = self.parse_with_clause()?;
                 let end = with_clause.span.end;
                 segments.push(Segment {
@@ -738,7 +829,10 @@ impl<'t> Parser<'t> {
         let mut matches = Vec::new();
         loop {
             match self.peek() {
-                TokenKind::Match => matches.push(self.parse_match_clause()?),
+                TokenKind::Match => {
+                    let first = matches.is_empty();
+                    matches.push(self.parse_match_clause(first)?);
+                }
                 TokenKind::Merge => return Err(self.unsupported_clause_error("MERGE")),
                 TokenKind::Call => return Err(self.unsupported_clause_error("CALL")),
                 TokenKind::Optional => return Err(self.unsupported_clause_error("OPTIONAL")),
@@ -763,6 +857,16 @@ impl<'t> Parser<'t> {
     fn parse_write_clauses(&mut self) -> Result<Vec<WriteClause>, ParseError> {
         let mut writes = Vec::new();
         loop {
+            if matches!(
+                self.peek(),
+                TokenKind::Create
+                    | TokenKind::Set
+                    | TokenKind::Remove
+                    | TokenKind::Delete
+                    | TokenKind::Detach
+            ) {
+                self.count_operator()?;
+            }
             match self.peek() {
                 TokenKind::Create => writes.push(WriteClause::Create(self.parse_create_clause()?)),
                 TokenKind::Set => writes.push(WriteClause::Set(self.parse_set_clause()?)),
@@ -784,6 +888,19 @@ impl<'t> Parser<'t> {
         Ok(writes)
     }
 
+    /// Counts the operator that starts at the current token — see [`MAX_OPERATORS`].
+    fn count_operator(&mut self) -> Result<(), ParseError> {
+        self.operators += 1;
+        if self.operators > MAX_OPERATORS {
+            return Err(ParseError::NestingTooDeep {
+                span: self.peek_span(),
+                limit: MAX_OPERATORS,
+                bound: "pattern steps, separate paths and write clauses",
+            });
+        }
+        Ok(())
+    }
+
     fn unsupported_clause_error(&self, keyword: &'static str) -> ParseError {
         ParseError::UnsupportedClause {
             keyword,
@@ -792,11 +909,29 @@ impl<'t> Parser<'t> {
     }
 
     /// `MATCH path (, path)* (WHERE expr)?`.
-    fn parse_match_clause(&mut self) -> Result<MatchClause, ParseError> {
+    ///
+    /// `first` says this is the part's first `MATCH`, whose first path alone costs nothing
+    /// without a relationship — see [`MAX_OPERATORS`].
+    fn parse_match_clause(&mut self, first: bool) -> Result<MatchClause, ParseError> {
         let start = self.expect_kind(&TokenKind::Match)?.start;
-        let mut patterns = vec![self.parse_pattern_path()?];
-        while self.eat(&TokenKind::Comma) {
-            patterns.push(self.parse_pattern_path()?);
+        let mut patterns = Vec::new();
+        loop {
+            let at = self.peek_span();
+            let before = self.operators;
+            patterns.push(self.parse_pattern_path(true)?);
+            if self.operators == before && !(first && patterns.len() == 1) {
+                self.operators += 1;
+                if self.operators > MAX_OPERATORS {
+                    return Err(ParseError::NestingTooDeep {
+                        span: at,
+                        limit: MAX_OPERATORS,
+                        bound: "pattern steps, separate paths and write clauses",
+                    });
+                }
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
         }
         let mut end = patterns.last().expect("at least one pattern").span.end;
         let where_clause = if self.eat(&TokenKind::Where) {
@@ -816,12 +951,17 @@ impl<'t> Parser<'t> {
     /// `node (rel node)*` — the loop continues exactly as long as the next token can start a
     /// relationship pattern (`-` or `<`), which is what lets this stop cleanly at whatever
     /// terminates the pattern (`WHERE`, `,`, `RETURN`, `EOF`, …) without look-ahead past one token.
-    fn parse_pattern_path(&mut self) -> Result<PatternPath, ParseError> {
+    ///
+    /// `counted` counts each relationship as an operator, which a `CREATE` path's are not.
+    fn parse_pattern_path(&mut self, counted: bool) -> Result<PatternPath, ParseError> {
         let start_node = self.parse_node_pattern()?;
         let span_start = start_node.span.start;
         let mut end = start_node.span.end;
         let mut steps = Vec::new();
         while matches!(self.peek(), TokenKind::Minus | TokenKind::Lt) {
+            if counted {
+                self.count_operator()?;
+            }
             let rel = self.parse_rel_pattern()?;
             let node = self.parse_node_pattern()?;
             end = node.span.end;
@@ -947,9 +1087,9 @@ impl<'t> Parser<'t> {
     /// `CREATE path (, path)*`.
     fn parse_create_clause(&mut self) -> Result<CreateClause, ParseError> {
         let start = self.expect_kind(&TokenKind::Create)?.start;
-        let mut patterns = vec![self.parse_pattern_path()?];
+        let mut patterns = vec![self.parse_pattern_path(false)?];
         while self.eat(&TokenKind::Comma) {
-            patterns.push(self.parse_pattern_path()?);
+            patterns.push(self.parse_pattern_path(false)?);
         }
         let end = patterns.last().expect("at least one pattern").span.end;
         Ok(CreateClause {

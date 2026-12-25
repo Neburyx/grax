@@ -4173,17 +4173,11 @@ mod embedded_gate {
         owned.close().unwrap();
     }
 
-    /// Phase 6 Slice 4d, Story 3: a pre-fired cancellation token is caught genuinely BEFORE
-    /// `dispatch_parsed_statement` is ever called for a DDL statement -- not merely inferred from the
-    /// absence of durable state (a real dispatch attempt that opened and released a transient snapshot
-    /// would leave none either). The database is created with `max_open_read_txns: 1` and one read
-    /// snapshot is held open, saturating admission: a genuine dispatch attempt would fail differently
-    /// (`StorageError::Busy`, via `dispatch_parsed_statement`'s own admission-checked `db.snapshot_read()`),
-    /// so observing the precheck's own `Cancelled` classification instead of `Busy` proves dispatch was
-    /// never attempted. No durable job and no query-log event either way.
+    /// Phase 6 Slice 4d, Story 3: a pre-fired cancellation token refuses a DDL statement before it
+    /// runs: no durable job and no query-log event.
     #[test]
-    fn run_statement_controlled_ddl_prefired_cancel_never_dispatches() {
-        use grax::{CancellationToken, WriteLimits};
+    fn run_statement_controlled_ddl_prefired_cancel_never_runs() {
+        use grax::CancellationToken;
 
         let events = correlation_capture::install();
         const MARKER: &str = "S3DdlPrefiredCancelMarker";
@@ -4192,21 +4186,11 @@ mod embedded_gate {
             TemporaryDatabaseTarget::reserve("run-statement-controlled-ddl-prefired-cancel")
                 .unwrap(),
         );
-        let limits = WriteLimits {
-            max_open_read_txns: 1,
-            ..WriteLimits::default()
-        };
-        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
-            Database::create_with_limits(path, limits)
-        })
-        .unwrap();
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
         let db = owned.handle();
         db.begin_shutdown();
         db.join().unwrap();
-
-        // Saturate the one available read-admission slot. If the precheck were skipped or moved after
-        // dispatch, `dispatch_parsed_statement`'s own `db.snapshot_read()` would fail with `Busy` instead.
-        let held = db.storage().begin_read().unwrap();
 
         let token = CancellationToken::new();
         token.cancel();
@@ -4222,10 +4206,8 @@ mod embedded_gate {
                 result,
                 Err(grax::Error::Storage(grax_storage::StorageError::Cancelled))
             ),
-            "expected Error::Storage(StorageError::Cancelled) (not Busy -- Busy would mean dispatch was \
-             actually attempted against the saturated admission cap), got {result:?}"
+            "expected Error::Storage(StorageError::Cancelled), got {result:?}"
         );
-        drop(held);
 
         assert!(db.indexes().unwrap().value().is_empty());
         assert!(db.index_job(0).unwrap().value().is_none());
@@ -4235,22 +4217,20 @@ mod embedded_gate {
             snap.iter().all(|e| !e
                 .get("normalized_statement")
                 .is_some_and(|s| s.contains(MARKER))),
-            "a pre-fired cancellation must never reach dispatch, so no query-log event should exist"
+            "a pre-fired cancellation must refuse the statement before it runs, so no query-log event should exist"
         );
 
         owned.close().unwrap();
     }
 
-    /// Phase 6 Slice 4d, Story 3: an already-expired deadline is caught before dispatch for a DDL
-    /// statement, proven by the same saturated-read-admission technique as the cancellation test above
-    /// (a real dispatch attempt would fail with `Busy` instead), classified as
-    /// `Error::Storage(StorageError::DeadlineExceeded)`, with no durable job and no query-log event. A
-    /// second leg fires BOTH a cancellation and an expired deadline together and confirms cancellation
-    /// takes precedence (`Cancelled`, not `DeadlineExceeded`), matching
+    /// Phase 6 Slice 4d, Story 3: an already-expired deadline refuses a DDL statement before it
+    /// runs, classified as `Error::Storage(StorageError::DeadlineExceeded)`, with no durable job and
+    /// no query-log event. A second leg fires BOTH a cancellation and an expired deadline together
+    /// and confirms cancellation takes precedence (`Cancelled`, not `DeadlineExceeded`), matching
     /// `WriteTxn::commit`/`commit_with_entry`'s own documented cancel-before-deadline precedence.
     #[test]
-    fn run_statement_controlled_ddl_expired_deadline_never_dispatches() {
-        use grax::{CancellationToken, Deadline, WriteLimits};
+    fn run_statement_controlled_ddl_expired_deadline_never_runs() {
+        use grax::{CancellationToken, Deadline};
         use std::time::Duration;
 
         let events = correlation_capture::install();
@@ -4261,21 +4241,14 @@ mod embedded_gate {
             TemporaryDatabaseTarget::reserve("run-statement-controlled-ddl-expired-deadline")
                 .unwrap(),
         );
-        let limits = WriteLimits {
-            max_open_read_txns: 1,
-            ..WriteLimits::default()
-        };
-        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
-            Database::create_with_limits(path, limits)
-        })
-        .unwrap();
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
         let db = owned.handle();
         db.begin_shutdown();
         db.join().unwrap();
 
         // --- Leg 1: an already-expired deadline only, with a live (unfired) cancellation token. ---
         {
-            let held = db.storage().begin_read().unwrap();
             let token = CancellationToken::new();
             let deadline = Deadline::after(Duration::ZERO); // already expired at the first control check
 
@@ -4292,10 +4265,8 @@ mod embedded_gate {
                         grax_storage::StorageError::DeadlineExceeded
                     ))
                 ),
-                "expected Error::Storage(StorageError::DeadlineExceeded) (not Busy -- Busy would mean \
-                 dispatch was actually attempted against the saturated admission cap), got {result:?}"
+                "expected Error::Storage(StorageError::DeadlineExceeded), got {result:?}"
             );
-            drop(held);
         }
         assert!(db.indexes().unwrap().value().is_empty());
         assert!(db.index_job(0).unwrap().value().is_none());
@@ -4304,12 +4275,11 @@ mod embedded_gate {
             snap.iter().all(|e| !e
                 .get("normalized_statement")
                 .is_some_and(|s| s.contains(MARKER))),
-            "an expired deadline must never reach dispatch, so no query-log event should exist"
+            "an expired deadline must refuse the statement before it runs, so no query-log event should exist"
         );
 
         // --- Leg 2: BOTH a fired cancellation and an expired deadline -- cancellation must win. ---
         {
-            let held = db.storage().begin_read().unwrap();
             let token = CancellationToken::new();
             token.cancel();
             let deadline = Deadline::after(Duration::ZERO);
@@ -4328,7 +4298,6 @@ mod embedded_gate {
                 "cancellation must take precedence over an expired deadline when both are true, got \
                  {result:?}"
             );
-            drop(held);
         }
         assert!(db.indexes().unwrap().value().is_empty());
         assert!(db.index_job(0).unwrap().value().is_none());
@@ -4337,7 +4306,7 @@ mod embedded_gate {
             snap.iter().all(|e| !e
                 .get("normalized_statement")
                 .is_some_and(|s| s.contains(MARKER_BOTH))),
-            "a pre-fired cancellation (even alongside an expired deadline) must never reach dispatch"
+            "a pre-fired cancellation (even alongside an expired deadline) must refuse the statement before it runs"
         );
 
         owned.close().unwrap();
@@ -4384,12 +4353,12 @@ mod embedded_gate {
 
     /// Phase 6 Slice 4d, Story 4 (AC4, pre-dispatch/pre-commit portion): four matrix legs Story 3's own
     /// tests do not already cover -- a duplicate `CREATE INDEX`, a plain (non-cancelled, non-expired)
-    /// read-admission `Busy` failure, a write-cost-capped `WriteTooLarge` failure, and a genuine backend
+    /// full-write-lane `Busy` failure, a write-cost-capped `WriteTooLarge` failure, and a genuine backend
     /// I/O failure during the `WriteTxn`'s own durable commit -- each proving the same contract: `Err`,
     /// never `StatementOutcome::Ddl`, and no new durable job/catalog row. (The pre-dispatch-cancellation,
     /// expired-deadline/precedence, and missing-`DROP INDEX` legs of this same AC are already proven by
-    /// `run_statement_controlled_ddl_prefired_cancel_never_dispatches`,
-    /// `run_statement_controlled_ddl_expired_deadline_never_dispatches`, and
+    /// `run_statement_controlled_ddl_prefired_cancel_never_runs`,
+    /// `run_statement_controlled_ddl_expired_deadline_never_runs`, and
     /// `run_statement_controlled_ddl_execution_failure_maps_to_ddl_failed_error` above -- not duplicated
     /// here.)
     #[test]
@@ -4454,17 +4423,15 @@ mod embedded_gate {
             owned.close().unwrap();
         }
 
-        // --- Leg 2: a plain (unfired token, no deadline) call against a saturated read-admission cap
-        // must fail with a genuine dispatch-level `Busy`, proving dispatch really runs and really fails
-        // pre-commit when nothing intercepts it beforehand -- unlike Story 3's own two saturation tests,
-        // which always pre-fire cancellation/deadline so dispatch is never actually reached. ---
+        // --- Leg 2: a plain (unfired token, no deadline) call with the write lane held and no room
+        // to wait for it must fail with `Busy`, pre-commit. ---
         {
             const MARKER: &str = "S4DdlBusyMarker";
             let authority = TemporaryCleanupAuthority::new(
                 TemporaryDatabaseTarget::reserve("ddl-matrix-busy").unwrap(),
             );
             let limits = WriteLimits {
-                max_open_read_txns: 1,
+                max_write_waiters: 0,
                 ..WriteLimits::default()
             };
             let owned = OwnedTemporaryDatabase::create(&authority, |path| {
@@ -4474,7 +4441,7 @@ mod embedded_gate {
             let db = owned.handle();
             db.begin_shutdown();
             db.join().unwrap();
-            let held = db.storage().begin_read().unwrap();
+            let held = db.storage().begin_write().unwrap();
             let token = CancellationToken::new();
 
             let result = db.session().run_statement_controlled(

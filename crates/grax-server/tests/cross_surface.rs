@@ -15,16 +15,7 @@ use grax_server::{ExecutionService, ServerConfig};
 use grax_storage::{Database as StorageDatabase, FaultSite, FaultStatusKind, StallSignal};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-use surfaces::{field, Expected, Log, Walk};
-
-const READY: Expected = Expected {
-    readiness: Readiness::Ready,
-    reasons: &[],
-    held: &[],
-    health: Health::Healthy,
-    observed: Health::Healthy,
-    pressure: Some(PressureState::Normal),
-};
+use surfaces::{field, Expected, Log, Walk, READY};
 
 const fn not_ready(reasons: &'static [Reason]) -> Expected {
     Expected {

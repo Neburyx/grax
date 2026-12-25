@@ -10,10 +10,10 @@ use grax_wire::proto::{self, ServiceState};
 use grax_wire::{
     WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
     WireCapabilityId, WireCapabilityMetadata, WireControlMetadata, WireError, WireHealthResponse,
-    WireMemoryPressure, WireQueryHandle, WireReadiness, WireSchemaResponse, WireServiceState,
-    WireStorageHealth, WireStorageHealthState, WireVersion, MAX_CAPABILITY_ENTRIES,
-    MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
-    MAX_CAPABILITY_METADATA_VALUE_BYTES, WIRE_VERSION,
+    WireMemoryPressure, WireQueryHandle, WireReadiness, WireReadinessReason, WireSchemaResponse,
+    WireServiceState, WireStorageHealth, WireStorageHealthState, WireVersion,
+    MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
+    MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES, WIRE_VERSION,
 };
 use prost::Message;
 
@@ -413,6 +413,93 @@ fn health_identity_members_are_bounded() {
         decode(&|m| m.schema_version = 0),
         Err(WireError::InvalidMetadata)
     );
+}
+
+/// Each value goes to its own protobuf number and comes back as itself. The reasons are listed
+/// most severe first.
+#[test]
+fn health_enums_convert_both_ways() {
+    use proto::StorageHealthState as Store;
+    use proto::{MemoryPressure as Pressure, Readiness, ReadinessReason as Reason};
+    use WireReadinessReason as Why;
+
+    let round_trip = |wire: &WireHealthResponse| {
+        let message = proto::wire_health_to_proto(wire);
+        let back = proto::proto_health_to_wire(&through_bytes(&message));
+        assert_eq!(back.as_ref(), Ok(wire));
+        message
+    };
+
+    let reasons = [
+        (Why::LifecycleFailed, Reason::LifecycleFailed),
+        (Why::Stopped, Reason::Stopped),
+        (Why::Stopping, Reason::Stopping),
+        (Why::Draining, Reason::Draining),
+        (Why::StorageFailed, Reason::StorageFailed),
+        (Why::WriteUnavailable, Reason::WriteUnavailable),
+        (Why::WriteCheckFailing, Reason::WriteCheckFailing),
+        (Why::ReadCheckFailing, Reason::ReadCheckFailing),
+        (Why::StorageUnknown, Reason::StorageUnknown),
+        (Why::Maintenance, Reason::Maintenance),
+        (Why::WriterStopped, Reason::WriterStopped),
+        (Why::SchedulerStopped, Reason::SchedulerStopped),
+        (Why::Stalled, Reason::Stalled),
+        (Why::MemoryPressure, Reason::MemoryPressure),
+        (Why::SchedulerFailing, Reason::SchedulerFailing),
+    ];
+    let mut wire = health(WireServiceState::Running);
+    wire.readiness = WireReadiness::NotReady;
+    wire.reasons = reasons.iter().map(|&(why, _)| why).collect();
+    let numbers: Vec<_> = reasons.iter().map(|&(_, number)| number as i32).collect();
+    assert_eq!(round_trip(&wire).reasons, numbers);
+
+    for (readiness, number, why) in [
+        (WireReadiness::Ready, Readiness::Ready, vec![]),
+        (
+            WireReadiness::Degraded,
+            Readiness::Degraded,
+            vec![Why::SchedulerFailing],
+        ),
+        (
+            WireReadiness::NotReady,
+            Readiness::NotReady,
+            vec![Why::Stopped],
+        ),
+    ] {
+        let mut wire = health(WireServiceState::Running);
+        wire.readiness = readiness;
+        wire.reasons = why;
+        assert_eq!(round_trip(&wire).readiness, number as i32);
+    }
+
+    for (state, number) in [
+        (WireStorageHealthState::Healthy, Store::Healthy),
+        (WireStorageHealthState::Stalled, Store::Stalled),
+        (WireStorageHealthState::Unknown, Store::Unknown),
+        (
+            WireStorageHealthState::WriteUnavailable,
+            Store::WriteUnavailable,
+        ),
+        (WireStorageHealthState::Failed, Store::Failed),
+    ] {
+        let mut wire = health(WireServiceState::Running);
+        wire.storage_health.state = state;
+        wire.storage_health.observed_state = Some(state);
+        wire.storage_health.observed_age_ms = Some(1);
+        let storage = round_trip(&wire).storage_health.expect("storage health");
+        assert_eq!(storage.state, number as i32);
+        assert_eq!(storage.observed_state, Some(number as i32));
+    }
+
+    for (pressure, number) in [
+        (WireMemoryPressure::Clear, Pressure::Clear),
+        (WireMemoryPressure::Pressured, Pressure::Pressured),
+        (WireMemoryPressure::Unknown, Pressure::Unknown),
+    ] {
+        let mut wire = health(WireServiceState::Running);
+        wire.memory_pressure = pressure;
+        assert_eq!(round_trip(&wire).memory_pressure, number as i32);
+    }
 }
 
 #[test]

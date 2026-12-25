@@ -168,9 +168,9 @@ impl Default for ServerConfig {
             max_write_batch_size: 32,
             // 100_000 entries over the default 360s retention is reached at about 278 query
             // completions/sec, sustained. Above that rate the retained tier's own capacity (not the
-            // clock) narrows the idempotency window: reads lose it first, and writes only once
-            // writes alone exceed the same rate. Overflow evicts and never refuses a new query. A full
-            // tier costs roughly 75 MB.
+            // clock) narrows the idempotency window: reads and requests that never ran lose it first,
+            // and statements the writer queue accepted only once they alone exceed the same rate.
+            // Overflow evicts and never refuses a new query. A full tier costs roughly 75 MB.
             max_retained_queries: 100_000,
             batch_channel_capacity: 8,
             max_batch_bytes: 1 * 1024 * 1024,

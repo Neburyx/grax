@@ -397,6 +397,9 @@ Limit and validation precedence is fixed:
 5. Response per-cell and per-record limits are enforced during encode. An oversized response cell
    or record is `ResponseBufferOverflow` / 500.
 
+A statement past one of the limits of its own size (`query-language.md` 6.3: nesting, expression
+height, operators, parts) is `RequestTooLarge` / 413, gRPC `ResourceExhausted`. Nothing of it has run.
+
 **Buffered JSON terminal.** For a plain buffered JSON read, the HTTP
 consumer, not the producer, records the read's `Clean` or response-encoding outcome. It does so
 after finalizing the buffered response, and only if no earlier winner is recorded. Producer

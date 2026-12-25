@@ -290,6 +290,7 @@ fn stream_on_configured(
     let cancel_for_thread = cancel.clone();
     let handle = std::thread::Builder::new()
         .name("grax-stream-producer".into())
+        .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
         .spawn(move || run_producer(producer, tx, cancel_for_thread))
         .expect("spawn grax stream producer");
 

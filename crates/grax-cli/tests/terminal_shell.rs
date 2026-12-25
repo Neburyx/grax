@@ -5754,3 +5754,28 @@ mod phase6_boundary {
         let _ = std::fs::remove_file(&history_path);
     }
 }
+
+#[test]
+fn a_statement_over_a_bound_is_named_and_the_session_stays_usable() {
+    let (authority, path) = temporary_database("pty-over-bound");
+    let history_path = tmp("pty-over-bound-history");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_grax"));
+    command.args(["open", path.to_str().unwrap()]);
+    command.env("GRAX_HISTORY_FILE", &history_path);
+    let mut session = spawn_grax_pty(command);
+    session.expect("grax> ").expect("the initial prompt");
+
+    session
+        .send_line(format!("RETURN 1{};", "+1".repeat(96)))
+        .expect("send the statement");
+    session
+        .expect("more than 96 levels of operators in one expression")
+        .expect("the refusal");
+    session.send_line("RETURN 40 + 2;").expect("send the next");
+    session.expect("42").expect("the next result");
+
+    session.send_line(":quit").expect("quit");
+    session.expect(Eof).expect("the shell ends");
+    authority.checked_cleanup().unwrap();
+    let _ = std::fs::remove_file(history_path);
+}

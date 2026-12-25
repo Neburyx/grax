@@ -10,7 +10,7 @@ use bounded_support::{lane_is_free, run_within, Scheduler};
 use grax_core::{ErrorCode, LabelId, NodeId, Value};
 use grax_storage::{
     order_key, Database, FailureSubject, Generation, IndexId, IndexJobId, IndexReadProduct,
-    IndexState, JobStatus, SchedulerFailure, SchedulerFailures, WriteLimits,
+    IndexState, JobStatus, SchedulerConfig, SchedulerFailure, SchedulerFailures, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use segment_support::{family, limits, parked, wait_until_within, StoreRows, PROP};
@@ -1097,4 +1097,91 @@ fn the_public_pruning_within_the_cap_still_ignores_a_damaged_key() {
     assert_eq!(db.prune_index_job_history().unwrap(), 0);
 
     assert_eq!(db.store_rows_for_test().unwrap(), before);
+}
+
+/// Shows what the scheduler does today with a build that meets a damaged node, over many ticks: it
+/// retries with back-off and the job never ends. It stays `Building` with no error and no progress
+/// until `DROP INDEX` cancels it, and the same index created again does the same. This records current behaviour; it does not say it is the wanted
+/// behaviour.
+#[test]
+fn a_build_over_a_damaged_node_is_retried_and_never_ends() {
+    let missing: Damage = |path, _| {
+        let key = [&1u32.to_be_bytes()[..], &999_999u64.to_be_bytes()].concat();
+        plant(path, "label_index", &key, &[]);
+    };
+    for (tag, damage, code) in [
+        ("dr-retry-missing", missing, ErrorCode::NodeNotFound),
+        (
+            "dr-retry-unreadable",
+            unreadable_node as Damage,
+            ErrorCode::CodecError,
+        ),
+    ] {
+        let seed = |db: &Database| (build_target(db, 1), build_target(db, 2));
+        let (owned, (target, healthy)) =
+            damaged_store(tag, WriteLimits::default(), seed, |path, t| {
+                damage(path, &t.0)
+            });
+        let db = owned.handle();
+        let config = SchedulerConfig {
+            base_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(8),
+            ..parked()
+        };
+        let mut scheduler = Scheduler::spawn(db, config);
+        assert!(
+            wait_until_within(STOP, || scheduler.consecutive_failures() >= 8),
+            "{tag}: the ticks did not keep failing: {:?}",
+            scheduler.failures()
+        );
+
+        assert!(scheduler.observation().backoff_at_ceiling, "{tag}");
+        let report = scheduler.failures();
+        assert_eq!(report.ended_by, None, "{tag}");
+        assert_eq!(report.entries.len(), 1, "{tag}");
+        assert_eq!(report.entries[0].subject, FailureSubject::Job(target.job));
+        assert_eq!(report.entries[0].code, code, "{tag}");
+
+        // What a client can read about the job says nothing is wrong.
+        let record = db
+            .snapshot_read()
+            .unwrap()
+            .index_job(target.job.get())
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, JobStatus::Building, "{tag}");
+        assert_eq!(record.error, None, "{tag}");
+        assert_eq!(record.progress, None, "{tag}");
+        assert_eq!(state(db, &target), IndexState::Building, "{tag}");
+
+        // The other build finished, and a foreground writer still gets the lane.
+        assert_eq!(state(db, &healthy), IndexState::Online, "{tag}");
+        lane_is_free(db);
+
+        // `DROP INDEX` ends the job, and the worker then stops within the bound.
+        db.drop_index(LabelId(1), PROP).unwrap();
+        assert_eq!(status(db, target.job), Some(JobStatus::Cancelled), "{tag}");
+        assert!(
+            wait_until_within(STOP, || scheduler.consecutive_failures() == 0),
+            "{tag}: the ticks still fail after the drop: {:?}",
+            scheduler.failures()
+        );
+
+        // The same index created again meets the same damage.
+        let again = db.create_index(LabelId(1), PROP).unwrap();
+        assert!(
+            wait_until_within(STOP, || scheduler.consecutive_failures() >= 2),
+            "{tag}: the new build did not fail: {:?}",
+            scheduler.failures()
+        );
+        let report = scheduler.failures();
+        assert_eq!(
+            report.entries[0].subject,
+            FailureSubject::Job(again),
+            "{tag}"
+        );
+        assert_eq!(report.entries[0].code, code, "{tag}");
+        assert_eq!(status(db, again), Some(JobStatus::Building), "{tag}");
+        scheduler.stop();
+    }
 }

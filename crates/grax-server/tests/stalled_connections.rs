@@ -89,7 +89,7 @@ impl Server {
 
     /// A server with one batch in the row channel, so that a read is still running when its client
     /// stops, and is held until its response is dropped with the connection.
-    async fn start_stallable(transport: Transport) -> (Self, u64) {
+    async fn start_stallable(transport: Transport) -> (Self, usize) {
         let config = ServerConfig {
             batch_channel_capacity: 1,
             ..ServerConfig::default()
@@ -99,7 +99,7 @@ impl Server {
         (server, idle)
     }
 
-    async fn wait_for_the_connection_to_end(&self, idle: u64) {
+    async fn wait_for_the_connection_to_end(&self, idle: usize) {
         assert!(
             wait_until(BOUND, || self.service.reserved_bytes() == idle).await,
             "the connection was kept"

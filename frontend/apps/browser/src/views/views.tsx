@@ -68,6 +68,7 @@ export function Views({ id, tabs, view, onView, onHold }: Props) {
         ))}
       </div>
       <div
+        className="view"
         role="tabpanel"
         id={`view-${id}`}
         aria-labelledby={`tab-${id}-${shown.view}`}

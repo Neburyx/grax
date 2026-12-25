@@ -32,6 +32,7 @@ const controller = createController(
   createClient(),
   (draw) => requestAnimationFrame(draw),
   () => window.sessionStorage,
+  () => performance.now(),
 );
 // Before any run: what has left the page is not listed.
 watch(controller);

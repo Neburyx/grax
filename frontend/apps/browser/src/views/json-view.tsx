@@ -1,9 +1,9 @@
 /** Lines of JSON, of which only those in view are in the page. */
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Lines } from '../format/json.ts';
-import { drawn, HEIGHT } from '../format/window.ts';
-import { DrawnJson } from './db-text.tsx';
-import { Details } from './details.tsx';
+import { parts, unsaid } from '../format/text.ts';
+import { drawn, LINE_HEIGHT } from '../format/window.ts';
+import { Details, Tokens } from './details.tsx';
 import { keepFocus } from './keep-focus.ts';
 
 /**
@@ -13,14 +13,16 @@ import { keepFocus } from './keep-focus.ts';
 const Line = memo(function Line({ draw, at, onWhole }: LineProps) {
   const { shown, more } = draw(at);
   return (
-    <div className="line" data-line={at}>
+    // A row of a table is set in under the names; the text is as it was.
+    <div className={shown.startsWith('[') ? 'line row' : 'line'} data-line={at}>
       {/* Before the text, which runs on far past the box's edge. */}
       {more > 0 && (
         <button type="button" aria-label={`Whole line ${at + 1}`} onClick={() => onWhole(at)}>
           Whole line
         </button>
       )}
-      <DrawnJson shown={shown} more={more} />
+      <Tokens whole={parts(shown)} />
+      {more > 0 && <span className="more">{unsaid(more)}</span>}
     </div>
   );
 });
@@ -45,11 +47,11 @@ export function JsonView({ id, count, spell, draw }: { id: number } & Lines) {
   }, []);
   const whole = useRef<HTMLDivElement>(null);
   const block = useRef<HTMLDivElement>(null);
-  const [first, last] = drawn(scrolled, count);
+  const [first, last] = drawn(scrolled, count, LINE_HEIGHT);
   // Set on the element by script: the content policy refuses a `style` attribute in markup.
   useLayoutEffect(() => {
-    if (whole.current) whole.current.style.height = `${count * HEIGHT}px`;
-    if (block.current) block.current.style.transform = `translateY(${first * HEIGHT}px)`;
+    if (whole.current) whole.current.style.height = `${count * LINE_HEIGHT}px`;
+    if (block.current) block.current.style.transform = `translateY(${first * LINE_HEIGHT}px)`;
   }, [count, first]);
   /** To the button that opened them, if it is still there. */
   const close = () => {
@@ -60,7 +62,7 @@ export function JsonView({ id, count, spell, draw }: { id: number } & Lines) {
     setOpen(undefined);
   };
   return (
-    <>
+    <div className={open === undefined ? 'split' : 'split open'}>
       <section
         ref={box}
         className="lines"
@@ -91,6 +93,6 @@ export function JsonView({ id, count, spell, draw }: { id: number } & Lines) {
           closer={closer}
         />
       )}
-    </>
+    </div>
   );
 }

@@ -1,43 +1,55 @@
 /* The table, the lines of JSON and the details of a value. */
+.split {
+  display: flex;
+  min-width: 0;
+  max-height: 430px;
+  border-top: 1px solid var(--line);
+}
+
+/* Room for the details beside a result of few rows. */
+.split.open {
+  min-height: 300px;
+}
+
 .lines,
 .grid {
-  max-height: 300px;
-  margin-top: 8px;
+  flex: 1;
+  min-width: 0;
   overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  font: 12px / 30px var(--mono);
+  background: var(--surface);
 }
 
 /* A cell that takes the focus is scrolled clear of the names and the row numbers. */
 .grid {
-  scroll-padding: 30px 0 0 64px;
+  scroll-padding-top: 30px;
+  font: 13px / 30px var(--font);
+}
+
+.lines {
+  padding: 12px 14px;
+  font: 12px / 20px var(--mono);
 }
 
 .lines:focus-visible,
 .grid:focus-visible {
   outline: 2px solid var(--focus);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 .line {
-  height: 30px;
-  padding: 0 8px;
+  height: 20px;
   white-space: pre;
+}
+
+.line.row {
+  padding-left: 4ch;
 }
 
 /* Columns of set widths, and rows of 30px whatever they hold: which rows are in view is counted. */
 .grid table {
+  min-width: 100%;
   border-spacing: 0;
   table-layout: fixed;
-}
-
-.grid col {
-  width: 200px;
-}
-
-.grid col.number {
-  width: 64px;
 }
 
 .grid th,
@@ -51,16 +63,18 @@
   position: sticky;
   z-index: 1;
   top: 0;
-  background: var(--surface);
-  font-weight: 600;
+  background: var(--muted);
+  font: 600 12px / 30px var(--mono);
 }
 
 /* The row numbers stay at the left, and the corner above them and the other names. */
 .grid tbody th {
   position: sticky;
   left: 0;
-  background: var(--surface);
+  background: var(--muted);
   color: var(--text-2);
+  font: 12px / 30px var(--mono);
+  text-align: right;
 }
 
 .grid thead th:first-child {
@@ -68,34 +82,31 @@
   left: 0;
 }
 
+.grid th.n,
+.grid td.n {
+  text-align: right;
+}
+
 .grid td:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
 
-.details {
-  margin-top: 8px;
+.grid tbody tr:hover td {
+  background: var(--hover);
 }
 
-.details h3 {
-  margin: 0;
-  font-size: 13px;
-  overflow-wrap: anywhere;
+.grid tbody td.on {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
-.card .details pre {
-  max-height: 300px;
-  margin: 8px 0 0;
-  padding: 8px;
-  overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  color: var(--text);
-}
-
-.card .details pre:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
+.grid .sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 
 .pager {
@@ -104,13 +115,108 @@
   gap: 8px;
 }
 
+.details {
+  flex: none;
+  width: 292px;
+  overflow: auto;
+  padding: 12px 14px;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.details header {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.details h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.card .details header button.icon-button {
+  margin: 0;
+}
+
+.card .details p {
+  margin: 4px 0 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.card .details pre {
+  margin: 10px 0 0;
+  color: var(--text);
+  font: 12px / 1.55 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.card .details pre:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.details .pager {
+  flex-wrap: wrap;
+  padding: 8px 0 0;
+}
+
+@media (max-width: 1000px) {
+  .details {
+    width: 244px;
+  }
+}
+
+@media (max-width: 640px) {
+  .split {
+    flex-direction: column;
+    max-height: none;
+  }
+
+  .split > .grid,
+  .split > .lines {
+    flex: none;
+    max-height: 430px;
+  }
+
+  .details {
+    width: auto;
+    max-height: 300px;
+    border-top: 1px solid var(--line);
+    border-left: 0;
+  }
+}
+
+[role="tabpanel"] > .pager {
+  padding: 4px 14px;
+  border-top: 1px solid var(--line);
+}
+
+[role="tabpanel"] > .pager button {
+  margin: 0;
+}
+
+[role="tabpanel"] > .pager .count {
+  margin: 0;
+}
+
 .cell {
   height: 30px;
   overflow: hidden;
-  padding: 0 8px;
+  padding: 0 12px;
   box-shadow: inset 0 -1px var(--line);
   text-overflow: ellipsis;
   white-space: pre;
+}
+
+.cell.mono,
+.grid td.n .cell {
+  font: 12px / 30px var(--mono);
 }
 
 /* A string that reads from the right is cut at its own end, and so keeps its beginning. */
@@ -121,17 +227,36 @@
   text-overflow: ellipsis;
 }
 
+.nul {
+  color: var(--text-2);
+  font-style: italic;
+}
+
+.cell .quiet {
+  color: var(--text-2);
+}
+
 .more {
   color: var(--text-2);
 }
 
-/* Fits the 30px of its line. */
+/* A small action at the head of its line, within the line's height. */
 .card .line button {
-  margin: 0 8px 0 0;
+  height: 20px;
+  margin: 0 10px 0 0;
   padding: 0 6px;
-  font: 12px / 20px var(--font);
+  border: 0;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: 600 11px / 20px var(--font);
+  vertical-align: top;
 }
 
 .escaped {
   color: var(--tok-mark);
+}
+
+.grid th:first-child .cell {
+  padding: 0 10px;
 }

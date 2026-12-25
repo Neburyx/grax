@@ -1,10 +1,15 @@
-/* The drawer beside the rail. */
+/* The drawer beside the rail: its head, and the grey texts under or instead of a list. */
+@media (min-width: 1001px) {
+  .shell:has(> aside.drawer) {
+    grid-template-columns: 68px 268px minmax(0, 1fr);
+  }
+}
+
 .drawer {
   min-height: 0;
-  padding: 0 14px 12px;
   overflow: auto;
-  /* Clear of the name and Close, which stay at the top. */
-  scroll-padding-top: 56px;
+  /* Clear of the head, which stays at the top. */
+  scroll-padding-top: 52px;
   border-right: 1px solid var(--line);
   background: var(--surface);
   overflow-wrap: anywhere;
@@ -20,12 +25,41 @@
   position: sticky;
   z-index: 1;
   top: 0;
-  padding: 12px 0 8px;
+  padding: 10px 8px 6px 14px;
   background: var(--surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.drawer-actions {
+  display: flex;
+  flex: none;
+  gap: 2px;
+}
+
+.drawer-actions button[aria-disabled="true"] {
+  border: 1px dashed var(--control);
+  background: var(--muted);
+}
+
+/* The panel's own buttons, before Close; none takes no place. */
+.drawer-actions > span {
+  display: contents;
+}
+
+.drawer .drawer-foot {
+  margin: 0;
+  padding: 8px 14px 4px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.drawer .drawer-none {
+  margin: 0;
+  padding: 14px;
+  color: var(--text-2);
 }
 
 @media (max-width: 1000px) {
@@ -37,7 +71,8 @@
     bottom: 0;
     left: 60px;
     width: 290px;
-    box-shadow: 0 6px 20px rgb(0 0 0 / 30%);
+    max-width: calc(100% - 60px);
+    box-shadow: var(--shadow);
   }
 }
 

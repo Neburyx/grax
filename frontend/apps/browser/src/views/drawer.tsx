@@ -1,4 +1,5 @@
-import { type ReactNode, useEffect, useRef } from 'react';
+import { createContext, type ReactNode, useEffect, useRef, useState } from 'react';
+import { IconButton } from './icon.tsx';
 
 interface Props {
   title: string;
@@ -7,11 +8,18 @@ interface Props {
 }
 
 /**
+ * Where a panel puts its own buttons of the head, beside Close. `undefined` outside a drawer, where
+ * they stay in the panel.
+ */
+export const DrawerActions = createContext<HTMLElement | null | undefined>(undefined);
+
+/**
  * Beside the rail, or over the page where the window is narrow. Not modal: what it does not cover
  * stays in use.
  */
 export function Drawer({ title, onClose, children }: Props) {
   const drawer = useRef<HTMLElement>(null);
+  const [actions, setActions] = useState<HTMLElement | null>(null);
   // Also when another takes its place: each is announced by its name.
   useEffect(() => {
     if (title) drawer.current?.focus();
@@ -31,11 +39,12 @@ export function Drawer({ title, onClose, children }: Props) {
     >
       <header>
         <h2 id="drawer-title">{title}</h2>
-        <button type="button" aria-label={`Close ${title}`} onClick={onClose}>
-          Close
-        </button>
+        <div className="drawer-actions">
+          <span ref={setActions} />
+          <IconButton icon="close" label={`Close ${title}`} tip="Close" onClick={onClose} />
+        </div>
       </header>
-      {children}
+      <DrawerActions value={actions}>{children}</DrawerActions>
     </aside>
   );
 }

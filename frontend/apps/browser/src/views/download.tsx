@@ -5,6 +5,7 @@ import type { Table } from '../format/json.ts';
 import { PRODUCT } from '../name.ts';
 import type { Entry } from '../state/controller.ts';
 import { Dialog } from './dialog.tsx';
+import { IconButton } from './icon.tsx';
 import { boxOf } from './mark.tsx';
 
 /** How long the address of a file is kept after the download has been asked for. */
@@ -67,9 +68,10 @@ export function Download({ entry }: { entry: Entry }) {
   const { id, end, table } = entry;
   if (!end || !table) return null;
   return (
-    <button
-      type="button"
-      aria-label={`Download result ${id}`}
+    <IconButton
+      icon="download"
+      label={`Download result ${id}`}
+      tip="Download"
       // The second click of a pair asks nothing again.
       onClick={({ detail, currentTarget }) => {
         if (detail <= 1) choose({ entry, table, from: currentTarget });
@@ -78,9 +80,7 @@ export function Download({ entry }: { entry: Entry }) {
       onKeyDown={(event) => {
         if (event.repeat && event.key === 'Enter') event.preventDefault();
       }}
-    >
-      Download
-    </button>
+    />
   );
 }
 
@@ -144,8 +144,9 @@ export function DownloadDialog() {
           <>
             <p>{`The file will hold ${rowsSaid(rows)}.`}</p>
             {end && boxOf(end.mark, end.partial) && (
-              <p className="box t-warn">
-                This result is not complete. The file holds only what this page kept of it.
+              <p className="partial">
+                <strong>This result is not complete.</strong> The file holds only what this page
+                kept of it.
               </p>
             )}
           </>
@@ -155,6 +156,7 @@ export function DownloadDialog() {
       {asked && (
         <>
           <fieldset className="formats">
+            {/* For those who hear the page: the two choices say what they are. */}
             <legend>Format</legend>
             {FORMATS.map((each) => (
               <label key={each.format} className="choice">

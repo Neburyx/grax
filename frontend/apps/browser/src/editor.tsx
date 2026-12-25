@@ -13,6 +13,7 @@ import { type RefObject, useEffect, useRef } from 'react';
 import { FULL } from './state/controller.ts';
 import type { Prefix } from './state/explain.ts';
 import { names } from './state/schema.ts';
+import { Icon } from './views/icon.tsx';
 import { Params } from './views/params.tsx';
 import { Save } from './views/save.tsx';
 
@@ -67,6 +68,9 @@ function held() {
 
 /** The time limits offered, in seconds; the first is the usual one. */
 const LIMITS = [20, 60, 120, 300];
+
+/** `Mod-Enter` as this system writes it. */
+const SHORTCUT = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform) ? '⌘↵' : 'Ctrl+↵';
 
 const extensions = [
   lineNumbers(),
@@ -175,18 +179,21 @@ export function Editor({
   }, [onReady, onLong, onRun, handle]);
   return (
     <>
-      <div ref={host} />
-      {/* There before it says anything, so that what it comes to say is announced. */}
-      <p className="notice lock" role="status">
-        {readOnly ? 'Read-only: the server refuses any change.' : ''}
-      </p>
-      <div className="actions">
+      <div className="ed">
+        <div ref={host} />
+        {/* There before it says anything, so that what it comes to say is announced. */}
+        <p className="notice lock" role="status">
+          {readOnly && <Icon name="lock" />}
+          {readOnly ? 'Read-only: the server refuses any change.' : ''}
+        </p>
+      </div>
+      <div className="actions tools">
         {/* Never `disabled`, which would take the focus from a button that has it. */}
         {[['Run'] as const, ...PLANS].map(([name, prefix]) => (
           <button
             key={name}
             type="button"
-            className={prefix ? undefined : 'run'}
+            className={prefix ? undefined : 'btn run'}
             aria-disabled={busy || stale}
             // Of the two reasons it takes no press, the one that no waiting ends.
             aria-describedby={stale ? 'stale' : busy ? 'busy' : undefined}
@@ -198,7 +205,14 @@ export function Editor({
               if (event.repeat && event.key === 'Enter') event.preventDefault();
             }}
           >
+            {!prefix && <Icon name="play" />}
             {name}
+            {/* A hint for the eye: the button's name stays its word. */}
+            {!prefix && (
+              <span className="key" aria-hidden="true">
+                {SHORTCUT}
+              </span>
+            )}
           </button>
         ))}
         <button
@@ -218,27 +232,32 @@ export function Editor({
           <i />
           Read-only
         </button>
-        {/* Together, so that in a narrow window they go to a next line as one. */}
-        {!readOnly && (
-          <div className="limit">
-            <label htmlFor="limit">Time limit</label>
-            <select
-              id="limit"
-              aria-describedby="limit-said"
-              value={limitMs}
-              onChange={(event) => onLimit(Number(event.target.value))}
-            >
-              {LIMITS.map((seconds) => (
-                <option key={seconds} value={seconds * 1000}>
-                  {seconds} s{seconds * 1000 === DEFAULT_DEADLINE_MS && ' (normal)'}
-                </option>
-              ))}
-            </select>
-            <p id="limit-said">For the next run only. Up to 300 s.</p>
-          </div>
-        )}
-        <Save text={text} edited={edited} />
-        <Params />
+        <Params
+          before={
+            !readOnly && (
+              <div className="limit">
+                <Icon name="clock" />
+                <label htmlFor="limit">Time limit</label>
+                <select
+                  id="limit"
+                  aria-describedby="limit-said"
+                  value={limitMs}
+                  onChange={(event) => onLimit(Number(event.target.value))}
+                >
+                  {LIMITS.map((seconds) => (
+                    <option key={seconds} value={seconds * 1000}>
+                      {seconds} s{seconds * 1000 === DEFAULT_DEADLINE_MS && ' (normal)'}
+                    </option>
+                  ))}
+                </select>
+                {/* Heard with the choice; seen only as the warning below, when it matters. */}
+                <p id="limit-said">For the next run only. Up to 300 s.</p>
+              </div>
+            )
+          }
+        >
+          <Save text={text} edited={edited} />
+        </Params>
         <p id="busy" role="status">
           {busy && !stale ? FULL : ''}
         </p>

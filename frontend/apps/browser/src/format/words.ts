@@ -37,7 +37,7 @@ export interface Sent {
   deadlineMs?: number;
 }
 
-const NONE = 'The statement completed with no rows to show.';
+export const NONE = 'The statement completed with no rows to show.';
 const PARTIAL = 'The plan shows what was measured up to then.';
 /** Said beside the code a refused change has, which other statements get too: not as the cause. */
 const READ_REFUSES = 'This run was read-only: a statement that changes data is refused.';
@@ -221,4 +221,22 @@ export function words(result: RunResult, sent: Sent, rows: number): Words {
   const body = dropped ? result.response.body : undefined;
   const partial = body !== undefined && 'columns' in body && body.columns.length > 0;
   return { mark, said, ...(partial && { partial: true }), ...(suggest && { suggest: true }) };
+}
+
+/** A time that was taken: "38 ms", and from a second on "1.8 s". */
+export function took(ms: number): string {
+  const whole = Math.round(ms);
+  return whole < 1000 ? `${whole} ms` : `${(whole / 1000).toFixed(1)} s`;
+}
+
+/** The rows of a result as its second line counts them; nothing where there are none to count. */
+export function counted(mark: Mark, count: number | undefined, said?: string): string {
+  // A write and a plan have no rows to count, but a statement that found none has none.
+  const rows = count ?? (mark === 'Complete' && said === NONE ? 0 : undefined);
+  if (rows === undefined) return '';
+  const all = `${rows.toLocaleString('en-US')} ${rows === 1 ? 'row' : 'rows'}`;
+  if (mark === 'Running') return `${all} so far`;
+  if (mark === 'Cut') return `first ${all}`;
+  const short = mark === 'Stopped' || mark === 'Time limit reached' || mark === 'Ended early';
+  return short ? `${all} arrived` : all;
 }

@@ -1,8 +1,10 @@
 /* The rules of saved statements: the drawer, and the name asked for when one is saved. */
 /* Not those of the dialog that is opened from the drawer. */
-.saved p:not(dialog *) {
-  margin: 8px 0;
+.saved [role="status"] p:not(dialog *) {
+  margin: 0;
+  padding: 4px 14px 8px;
   color: var(--text-2);
+  font-size: 12px;
 }
 
 .saved ul {
@@ -14,45 +16,78 @@
 .saved li {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-  margin-top: 6px;
+  border-bottom: 1px solid var(--line);
 }
 
 .saved .saved-use {
   flex: 1;
   min-width: 0;
   height: auto;
-  padding: 6px 8px;
+  padding: 9px 4px 9px 14px;
+  border: 0;
+  border-radius: 0;
+  background: none;
   text-align: left;
 }
 
-.saved .saved-delete {
-  padding: 0 8px;
+.saved .saved-use:hover {
+  background: var(--hover);
 }
 
-.saved .saved-use:hover,
-.saved .saved-delete:hover {
-  background: var(--hover);
+.saved .saved-use:focus-visible {
+  outline-offset: -2px;
+}
+
+.saved .saved-delete {
+  margin: 6px 6px 0 0;
 }
 
 .saved-title {
   display: block;
+  overflow: hidden;
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-/* Three lines of it at most. Its line breaks take no height here; the text itself is as it was. */
+/* One line, cut. Its line breaks take no height here; the text itself is as it was. */
 .saved-statement {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
+  display: block;
   overflow: hidden;
-  margin-top: 4px;
+  margin-top: 3px;
   font: 12px / 1.45 var(--mono);
-  white-space: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .saved .more {
   display: block;
+}
+
+/* A link under the list, not one more button. */
+.clear-data > button {
+  height: auto;
+  min-height: 24px;
+  margin: 4px 14px 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.clear-data > [role="status"] {
+  margin: 0;
+  padding: 0 14px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+dialog .clear-data-note {
+  color: var(--text-2);
+  font-size: 12px;
 }
 
 .saved-name {

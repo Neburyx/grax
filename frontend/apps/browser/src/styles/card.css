@@ -1,18 +1,29 @@
 /* A result: its card, end mark and tones. */
-/* On the line of the end mark, at its right. */
-.card .tag {
-  float: right;
-  color: var(--accent-text);
-  font-weight: 600;
-}
-
+/*
+ * A card: the header over the status line, which holds the end mark at its left, the rows and time
+ * beside it and the tabs at its right; then the notice and the view, edge to edge.
+ */
 .card {
-  max-width: 760px;
-  margin: 0 auto 10px;
-  padding: 10px 14px;
+  display: grid;
+  grid-template-columns: auto minmax(0, auto) minmax(0, 1fr);
+  column-gap: 12px;
+  margin: 0 0 14px;
   border: 1px solid var(--line);
   border-radius: 10px;
+  /* Not `hidden`, which would make it a box that scrolls. */
+  overflow: clip;
   background: var(--surface);
+}
+
+.card > .head {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  /* The buttons stay at the top beside a statement that has been opened. */
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 8px 0 14px;
 }
 
 .card pre {
@@ -23,25 +34,153 @@
   overflow-wrap: anywhere;
 }
 
-/* The statement scrolls; what says that it goes on stays in sight under it. */
+.card .head pre {
+  position: relative;
+  display: flex;
+  flex: 1 1 200px;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  margin: 0 8px 0 0;
+  color: var(--text);
+  line-height: 28px;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
 .card pre .statement {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The whole of it: it scrolls; what says that it goes on stays in sight under it. */
+.card .head pre.open {
   display: block;
-  max-height: 60px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.card .head pre.open .statement {
+  display: block;
+  max-height: 140px;
   /* Clear of the ring, which is drawn inwards; the text stays in line with what is above it. */
   margin: 0 -4px;
   padding: 0 4px;
   overflow: auto;
+  line-height: 1.6;
+}
+
+.card .head .whole {
+  position: absolute;
+  inset: 0 -4px;
+  width: calc(100% + 8px);
+  height: auto;
+  border: 0;
+  background: transparent;
+}
+
+.card .head pre.open .whole {
+  position: static;
+  width: auto;
+  padding: 0;
+  color: var(--accent-text);
+  font: 12px / 24px var(--font);
+  text-decoration: underline;
 }
 
 /* Drawn inwards: outside, the box above and below would cover it. */
-.card pre .statement:focus-visible {
+.card pre .statement:focus-visible,
+.card .head .whole:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
 
+/* The status: the end mark on the status line, and what it says under that line. */
+.card > .said {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-row: 2 / span 2;
+  grid-template-columns: subgrid;
+  grid-template-rows: subgrid;
+}
+
 .card h2 {
+  display: flex;
+  grid-row: 1;
+  grid-column: 1;
+  align-items: center;
+  min-height: 38px;
   margin: 0;
+  padding: 4px 0 6px 14px;
   font-size: 13px;
+}
+
+.card > .said > :not(h2) {
+  grid-row: 2;
+  grid-column: 1 / -1;
+}
+
+.card > .meta {
+  display: flex;
+  grid-row: 2;
+  grid-column: 2;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 4px 0 6px;
+  color: var(--text-2);
+}
+
+.rotag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  color: var(--accent-text);
+  font-size: 12px;
+}
+
+.rotag svg.i {
+  width: 14px;
+  height: 14px;
+}
+
+.card > .tabs {
+  grid-row: 2;
+  grid-column: 3;
+  align-self: center;
+  justify-self: end;
+  margin-right: 8px;
+}
+
+.card > .offer {
+  grid-row: 4;
+  grid-column: 1 / -1;
+  padding: 0 14px 10px;
+  border-left: 4px solid var(--tone-line);
+  background: var(--tone-bg);
+}
+
+.card > .view {
+  grid-row: 6;
+  grid-column: 1 / -1;
+  min-width: 0;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 640px) {
+  .card > .meta {
+    grid-column: 2 / -1;
+    padding-right: 8px;
+  }
+
+  .card > .tabs {
+    grid-row: 5;
+    grid-column: 1 / -1;
+    justify-self: start;
+    margin: 0 8px 6px 10px;
+  }
 }
 
 /* The end mark: how a result finished. The shape carries it, the colour repeats it. */
@@ -119,9 +258,51 @@
 /* What must be known before the rows are read: above every view of them. */
 .box {
   margin-top: 6px;
-  padding: 4px 12px 6px;
+  padding: 10px 14px;
   border-left: 4px solid var(--tone-line);
   background: var(--tone-bg);
+}
+
+.card .box {
+  margin: 0;
+}
+
+.card .box p {
+  max-width: 78ch;
+  margin: 0;
+}
+
+.card .box .title {
+  color: var(--tone);
+  font-weight: 600;
+}
+
+.card code {
+  font: 600 12px var(--mono);
+}
+
+/* With the button under it, the two are one band. */
+.card:has(> .offer) .box {
+  padding-bottom: 8px;
+}
+
+.card .said > .plain {
+  margin: 0;
+  padding: 0 14px 10px;
+  color: var(--text-2);
+}
+
+.card .blank {
+  padding: 26px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.card .blank b {
+  font-size: 15px;
+}
+
+.card .blank p {
+  color: var(--text-2);
 }
 
 /* In sight however far the table is scrolled sideways. */
@@ -134,23 +315,12 @@
   font-weight: 600;
 }
 
-.count {
-  margin-top: 6px;
-  color: var(--text-2);
-}
-
 .card pre .more {
   display: block;
 }
 
-.card button {
-  margin-top: 8px;
-}
-
-.tools {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+.card .head pre:not(.open) .more {
+  flex: none;
 }
 
 .card:focus-visible {

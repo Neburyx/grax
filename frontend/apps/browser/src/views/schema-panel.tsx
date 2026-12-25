@@ -1,11 +1,20 @@
 import { writable } from '@grax/language';
-import { type RefCallback, useCallback, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  type RefCallback,
+  useCallback,
+  useContext,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { createPortal } from 'react-dom';
 import type { EditorHandle } from '../editor.tsx';
 import { COLUMNS, page } from '../format/window.ts';
 import { labelSlot } from '../state/label-colours.ts';
 import { get, isStale, type Read, reload, subscribe } from '../state/schema.ts';
 import { Chip } from './chip.tsx';
 import { DbText } from './db-text.tsx';
+import { DrawerActions } from './drawer.tsx';
 
 /** A listed name draws no more than this. What a press inserts is the whole of it. */
 const DRAWN = 200;
@@ -31,13 +40,14 @@ function Names({ title, names, insert, coloured, leaving }: ListProps) {
   return (
     <section>
       <h3>{title}</h3>
-      {names.length === 0 && <p>None yet.</p>}
+      {names.length === 0 && <p className="schema-none">None yet.</p>}
       {names.length > COLUMNS && (
         <div className="schema-pages">
           {/* Not `disabled`, which would drop the focus at an end. */}
           <button
             ref={leaving}
             type="button"
+            className="plain"
             aria-label={`Previous ${kind}`}
             aria-disabled={start === 0}
             onClick={() => setFrom(Math.max(0, start - COLUMNS))}
@@ -50,6 +60,7 @@ function Names({ title, names, insert, coloured, leaving }: ListProps) {
           <button
             ref={leaving}
             type="button"
+            className="plain"
             aria-label={`Next ${kind}`}
             aria-disabled={end === names.length}
             onClick={() => setFrom(Math.min(last, start + COLUMNS))}
@@ -127,23 +138,32 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
       if (document.activeElement === button) refresh.current?.focus();
     };
   }, []);
+  const actions = useContext(DrawerActions);
+  const again = (
+    <button
+      ref={refresh}
+      type="button"
+      className="icon-button"
+      aria-label="Refresh"
+      title="Refresh"
+      aria-disabled={stale}
+      aria-describedby={stale ? 'stale' : undefined}
+      // Once for a press: neither the second click of a pair nor a held key asks again.
+      onClick={({ detail }) => {
+        if (detail <= 1) void press();
+      }}
+      onKeyDown={(event) => {
+        if (event.repeat && event.key === 'Enter') event.preventDefault();
+      }}
+    >
+      <svg className="i" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3" />
+      </svg>
+    </button>
+  );
   return (
     <div className="schema">
-      <button
-        ref={refresh}
-        type="button"
-        aria-disabled={stale}
-        aria-describedby={stale ? 'stale' : undefined}
-        // Once for a press: neither the second click of a pair nor a held key asks again.
-        onClick={({ detail }) => {
-          if (detail <= 1) void press();
-        }}
-        onKeyDown={(event) => {
-          if (event.repeat && event.key === 'Enter') event.preventDefault();
-        }}
-      >
-        Refresh
-      </button>
+      {actions === undefined ? again : actions && createPortal(again, actions)}
       {/* There before it says anything, so that what it comes to say is announced. */}
       <div className="schema-state" role="status">
         {schema.state === 'unread' && <p>The schema has not been read yet.</p>}
@@ -160,7 +180,6 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
       </div>
       {schema.state === 'read' && (
         <>
-          <p>Choose a name to write it at the cursor.</p>
           <Names title="Labels" names={schema.labels} insert={insert} leaving={leaving} coloured />
           <Names
             title="Relationship types"
@@ -174,7 +193,7 @@ export function SchemaPanel({ insert }: Pick<EditorHandle, 'put' | 'insert'>) {
             insert={insert}
             leaving={leaving}
           />
-          <p>Names stay listed after their last use.</p>
+          <p className="drawer-foot">Names stay listed after their last use.</p>
         </>
       )}
     </div>

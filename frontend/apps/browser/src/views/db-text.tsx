@@ -1,14 +1,6 @@
 import { tokens } from '@grax/language';
-import { memo, type ReactNode, useLayoutEffect, useRef } from 'react';
-import {
-  bounded,
-  type Part,
-  parts,
-  pieces,
-  type Shown,
-  statementParts,
-  unsaid,
-} from '../format/text.ts';
+import { memo, type ReactNode, useLayoutEffect, useRef, useState } from 'react';
+import { bounded, type Part, parts, pieces, type Shown, unsaid } from '../format/text.ts';
 
 /** A text with what cannot be seen in it as its escape. */
 function Escaped({ text }: { text: string }) {
@@ -93,26 +85,58 @@ function useScrollStop() {
   return box;
 }
 
-/** A statement, left to right, with each of its strings isolated in the same way. */
+/** Whether a text on one line does not show all of itself. */
+function useCut(box: { current: HTMLElement | null }, always: boolean, open: boolean) {
+  const [cut, setCut] = useState(false);
+  useLayoutEffect(() => {
+    const element = box.current;
+    // Open, it keeps what it was found to be: the button that closes it stays.
+    if (!element || open) return;
+    const look = () => setCut(always || element.scrollWidth > element.clientWidth);
+    look();
+    const watch = new ResizeObserver(look);
+    watch.observe(element);
+    return () => watch.disconnect();
+  }, [box, always, open]);
+  return cut;
+}
+
+/**
+ * A statement in the colours of the editor, on one line that is cut with an ellipsis. Where it does
+ * not all show, a press opens it whole.
+ */
 export function DbStatement({ text, limit, name }: Props & { name: string }) {
   const box = useScrollStop();
   const { shown, more } = bounded(text, limit);
+  const [open, setOpen] = useState(false);
+  const cut = useCut(box, more > 0 || shown.includes('\n'), open);
+  const press = open ? 'Show one line' : 'Show the whole statement';
   return (
-    <>
+    <pre className={open ? 'open' : undefined}>
       {/* biome-ignore lint/a11y/useSemanticElements: a `fieldset` is for the controls of a form. */}
       <span ref={box} className="statement" dir="ltr" role="group" aria-label={name}>
-        {statementParts(shown).map((part, at) =>
-          part.string ? (
-            // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one statement never move.
-            <Isolated key={at} text={part.text} />
-          ) : (
-            // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one statement never move.
-            <Escaped key={at} text={part.text} />
-          ),
-        )}
+        <DbColoured text={shown} />
       </span>
       <More more={more} />
-    </>
+      {/* Over the line while it is closed, so that a press anywhere on it opens it. */}
+      {cut && (
+        <button
+          type="button"
+          className="whole"
+          aria-label={`${press}: ${name}`}
+          aria-expanded={open}
+          title={press}
+          onClick={({ detail }) => {
+            if (detail <= 1) setOpen(!open);
+          }}
+          onKeyDown={(event) => {
+            if (event.repeat && event.key === 'Enter') event.preventDefault();
+          }}
+        >
+          {open ? 'Show one line' : null}
+        </button>
+      )}
+    </pre>
   );
 }
 

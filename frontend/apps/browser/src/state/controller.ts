@@ -47,6 +47,10 @@ export interface Entry {
   stopping?: boolean;
   /** Kept beside the others until it is released. Only an ended result has it. */
   pinned?: true;
+  /** The controller's clock when it was sent, in milliseconds. */
+  sentAt?: number;
+  /** From sending to the last of the answer, once it has ended. */
+  tookMs?: number;
 }
 
 /** The pinned first, then the rest, each the newest first. */
@@ -107,11 +111,12 @@ function kept(storage: Kept): boolean {
   }
 }
 
-/** `frame` calls what it is given before the page is next drawn. */
+/** `frame` calls what it is given before the page is next drawn; `clock` counts milliseconds. */
 export function createController(
   { start }: Pick<ReturnType<typeof createClient>, 'start'>,
   frame: (draw: () => void) => void,
   storage: Kept = () => undefined,
+  clock: () => number = () => performance.now(),
 ) {
   let shown: Snapshot = {
     entries: [],
@@ -252,6 +257,7 @@ export function createController(
       const raised = !explained &&
         shown.limitMs !== DEFAULT_DEADLINE_MS && { deadlineMs: shown.limitMs };
       const mode = shown.readOnly ? 'read' : 'auto';
+      const sentAt = clock();
       try {
         made = start({ statement, mode, ...(params && { params }), ...raised }, sinkOf(id));
       } catch (error) {
@@ -266,7 +272,12 @@ export function createController(
       places++;
       ids = id;
       stops.set(id, made.stop);
-      const first: Entry = { id, statement, ...(made.mode === 'read' && { readOnly: true }) };
+      const first: Entry = {
+        id,
+        statement,
+        ...(made.mode === 'read' && { readOnly: true }),
+        sentAt,
+      };
       const entries = ordered([first, ...shown.entries]);
       // The oldest ended ones that are not pinned go: with three places, there is always one. More
       // than one goes only after pins have been released.
@@ -284,6 +295,7 @@ export function createController(
       const limitMs = explained ? shown.limitMs : DEFAULT_DEADLINE_MS;
       publish({ entries, refused: '', pinRefused: undefined, removed, limitMs });
       void made.done.then((result) => {
+        const tookMs = clock() - sentAt;
         stops.delete(id);
         const stream = streams.get(id);
         const end = words(result, made, stream?.table.rows.length ?? 0);
@@ -292,7 +304,7 @@ export function createController(
         // A header alone is nothing to keep, and its bytes are not to count.
         if (stream?.table.rows.length === 0) streams.delete(id);
         const entries = shown.entries.map((entry) =>
-          entry.id === id ? { ...first, end, ...content } : entry,
+          entry.id === id ? { ...first, end, ...content, tookMs } : entry,
         );
         const stale = shown.stale || result.kind === 'version-mismatch';
         publish({ entries, stale, refused: freed(), pinRefused: undefined });

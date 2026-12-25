@@ -1,6 +1,6 @@
 /** A plan as a tree of its steps, in lists within lists: it is read, and nothing in it is chosen. */
 import type { Plan } from '@grax/wire';
-import { useLayoutEffect, useMemo, useRef } from 'react';
+import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { type Operator, planTree } from '../format/plan-tree.ts';
 import { DbText } from './db-text.tsx';
 import '../styles/plan.css';
@@ -92,6 +92,48 @@ const Figure = ({ name, value }: { name: string; value: string }) => (
   </span>
 );
 
+/** A step's arguments, two lines of them until the rest is asked for. */
+function Args({ children, step }: { children: ReactNode; step: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const [cut, setCut] = useState(false);
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element || open || typeof ResizeObserver === 'undefined') return;
+    const watch = new ResizeObserver(() => setCut(element.scrollHeight > element.clientHeight));
+    watch.observe(element);
+    return () => watch.disconnect();
+  }, [open]);
+  return (
+    <>
+      <div ref={box} className={open ? 'args' : 'args clamped'}>
+        {children}
+      </div>
+      {(cut || open) && (
+        <button
+          type="button"
+          className="all"
+          aria-expanded={open}
+          aria-label={`All arguments of ${step}`}
+          onClick={() => setOpen(!open)}
+        >
+          {open ? 'Show less' : 'Show all'}
+        </button>
+      )}
+    </>
+  );
+}
+
+/** The line from the step above to this one. */
+function Elbow({ level }: { level: number }) {
+  const width = (Math.min(level, INDENTED) - 1) * 18;
+  return (
+    <svg className="tree" width={width} height="18" aria-hidden="true">
+      <path d={`M${width - 10} 0V10H${width - 1}`} />
+    </svg>
+  );
+}
+
 function Steps({ steps, level }: { steps: Step[]; level: number }) {
   return (
     // Said to be a list: WebKit takes a list with no markers for none.
@@ -103,19 +145,26 @@ function Steps({ steps, level }: { steps: Step[]; level: number }) {
         <li key={at}>
           <div className="step">
             <div className="what">
-              <span className={level > INDENTED ? 'level' : 'named'}>Level {level} </span>
-              <b>
-                <DbText text={name} limit={NAME} />
-              </b>{' '}
-              {args.map((arg, n) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: nor do a step's arguments.
-                <span className="arg" key={n}>
-                  <DbText text={arg.name} limit={ARG_NAME} />
-                  =
-                  <DbText text={arg.value} limit={VALUE} />{' '}
-                </span>
-              ))}
-              {moreArgs > 0 && <span className="arg">{said(moreArgs, 'argument')}</span>}
+              {level > 1 && <Elbow level={level} />}
+              <div className="said">
+                <span className={level > INDENTED ? 'level' : 'named'}>Level {level} </span>
+                <b>
+                  <DbText text={name} limit={NAME} />
+                </b>{' '}
+                {args.length + moreArgs > 0 && (
+                  <Args step={name.slice(0, NAME)}>
+                    {args.map((arg, n) => (
+                      // biome-ignore lint/suspicious/noArrayIndexKey: nor do a step's arguments.
+                      <span className="arg" key={n}>
+                        <DbText text={arg.name} limit={ARG_NAME} />
+                        =
+                        <DbText text={arg.value} limit={VALUE} />{' '}
+                      </span>
+                    ))}
+                    {moreArgs > 0 && <span className="arg">{said(moreArgs, 'argument')}</span>}
+                  </Args>
+                )}
+              </div>
             </div>
             {profile && (
               <div className="figures">

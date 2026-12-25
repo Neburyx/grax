@@ -6,6 +6,7 @@ needed that is absent or not as expected refuses the record: nothing is filled i
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 
@@ -27,8 +28,14 @@ class Run:
     warm: bool
     # The whole cell as the record states it: two runs are a pair only if these are equal.
     stated_cell: str
+    name: str
+    # Which run of the cell this is, from 0.
+    repetition: int
+    # Of the record's text, which is how an attempt and a compaction step name it.
+    sha256: str
     machine: str
     boot: str
+    session: str
     commits: tuple[str, str]
     build_commit: str
     driver_source: str
@@ -106,8 +113,12 @@ def read_run(text: str, frozen_profile: str) -> Run:
         cell=cell,
         warm=warm,
         stated_cell=json.dumps(stated, sort_keys=True),
+        name=_get(stated, "name", str, "cell name"),
+        repetition=_get(record, "repetition", int),
+        sha256=hashlib.sha256(text.encode()).hexdigest(),
         machine=_get(host, "machine", str),
         boot=_get(host, "boot", str),
+        session=_get(host, "session", str),
         commits=(_get(commits, "redb", str), _get(commits, "rocksdb", str)),
         build_commit=_get(build, "commit", str, "build commit"),
         driver_source=_get(record, "driver_source_sha256", str),

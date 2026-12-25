@@ -90,6 +90,8 @@ def pair(redb: Run, rocksdb: Run) -> Pair:
         raise Refused("the two runs are of different cells")
     if (redb.machine, redb.boot) != (rocksdb.machine, rocksdb.boot):
         raise Refused("the two runs are of different machines or boots")
+    if redb.session != rocksdb.session:
+        raise Refused("the two runs are of different sessions")
     if redb.commits != rocksdb.commits:
         raise Refused("the two runs compare different commits")
     if redb.driver_source != rocksdb.driver_source:

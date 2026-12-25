@@ -78,6 +78,23 @@ impl Found {
     }
 }
 
+fn binds(pat: &syn::Pat, name: &str) -> bool {
+    match pat {
+        syn::Pat::Ident(ident) => ident.ident == name,
+        syn::Pat::Tuple(tuple) => tuple.elems.iter().any(|pat| binds(pat, name)),
+        syn::Pat::Type(typed) => binds(&typed.pat, name),
+        _ => false,
+    }
+}
+
+struct Arrays<'a>(&'a mut Vec<Vec<syn::Expr>>);
+
+impl<'ast> Visit<'ast> for Arrays<'_> {
+    fn visit_expr_array(&mut self, array: &'ast syn::ExprArray) {
+        self.0.push(array.elems.iter().cloned().collect());
+    }
+}
+
 /// The text of the `#[serde(..)]` attributes, without spaces.
 fn serde_words(attributes: &[syn::Attribute]) -> String {
     attributes
@@ -123,6 +140,24 @@ impl<'ast> Visit<'ast> for Found {
                 self.fields(&variant.fields);
             }
         }
+    }
+
+    /// An array bound to a name which a call hands on.
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if let Some(init) = &local.init {
+            if FORWARDED.iter().any(|name| binds(&local.pat, name)) {
+                let mut arrays = Arrays(&mut self.lists);
+                arrays.visit_expr(&init.expr);
+            }
+        }
+        visit::visit_local(self, local);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if call.method == "get" {
+            self.names.extend(call.args.iter().filter_map(literal));
+        }
+        visit::visit_expr_method_call(self, call);
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
@@ -192,17 +227,24 @@ fn the_source_reading_finds_each_way_a_member_is_named() {
             u64_member(&m, "read");
             only_members(&m, &A_MEMBERS, "text");
             only_members(&m, &["inline"], "text");
+            let takes: &[&str] = match f { _ => &["taken", V] };
+            let (value, known): (u8, &[&str]) = (0, &["known"]);
+            let other = ["not_a_member"];
+            m.get("got");
         }
         "#,
     );
     let names = [
         "field",
         "from_const",
+        "got",
         "inner",
+        "known",
         "keyed",
         "listed",
         "read",
         "tagged",
+        "taken",
     ];
     assert_eq!(found.names, names.map(String::from).into());
     assert_eq!(found.unnamed, ["only_members"]);
@@ -235,11 +277,9 @@ fn every_accepted_member_is_emitted_by_a_fixture() {
             vec![text]
         };
         for line in lines {
-            // A case over a bound is nested too deep for the generic parser; it repeats the
-            // members of the case it was made from.
-            if let Ok(value) = serde_json::from_str(line) {
-                emitted(&value, &mut names);
-            }
+            let value = serde_json::from_str(line);
+            let value = value.unwrap_or_else(|error| panic!("{}: {error}", case.id));
+            emitted(&value, &mut names);
         }
     }
     let never: Vec<_> = accepted()

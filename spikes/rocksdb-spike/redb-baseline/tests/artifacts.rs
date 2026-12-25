@@ -32,7 +32,7 @@ fn dir(label: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let path = PathBuf::from(format!(
-        "/ins/redb-artifact-test-{label}-{}-{nonce}",
+        "/bench/redb-artifact-test-{label}-{}-{nonce}",
         std::process::id()
     ));
     std::fs::create_dir(&path).unwrap();
@@ -52,7 +52,7 @@ fn host() -> HostQualification {
         dmi_uuid: "ec247e5b-196d-9717-250f-9621393f23c7".into(),
         machine_id_sha256: "334cec0c2cc818556759f557f818aaa6ff226160233677f20a2c18c3b7b3b5c1"
             .into(),
-        filesystem_mount: "/ins".into(),
+        filesystem_mount: "/bench".into(),
         filesystem_type: "ext4".into(),
         filesystem_uuid: "4145614c-9ada-4bd6-99be-44a51636f317".into(),
         device_name: "nvme1n1".into(),
@@ -234,7 +234,7 @@ fn raw_fixture(repetition: u32, rate: f64) -> RawAttempt {
     raw.provenance.order.repetition = repetition;
     raw.provenance.order.planned_position = repetition;
     raw.provenance.order.actual_sequence = repetition;
-    raw.provenance.request.database_path = PathBuf::from(format!("/ins/db-{repetition}.redb"));
+    raw.provenance.request.database_path = PathBuf::from(format!("/bench/db-{repetition}.redb"));
     if let AttemptOutcome::Verified { run } = &mut raw.outcome {
         run.measurements.sustained_edge_rate.elapsed_ns =
             (run.coordinate.total_edges as f64 * 1_000_000_000f64 / rate) as u128;
@@ -414,7 +414,7 @@ fn build_fixture() -> RawAttempt {
             runner: seal_runner(rocksdb_spike_redb_baseline::provenance::RunnerIdentity {
                 producing_revision: "c".repeat(40),
                 tracked_dirty: false,
-                repository_path: "/ins/hellp".into(),
+                repository_path: "/bench/grax".into(),
                 package: "rocksdb-spike-redb-baseline".into(),
                 binary_sha256: "d".repeat(64),
                 source_sha256: "e".repeat(64),
@@ -424,7 +424,7 @@ fn build_fixture() -> RawAttempt {
             })
             .unwrap(),
             request: BoundedRunRequest {
-                database_path: PathBuf::from(format!("/ins/db-{repetition}.redb")),
+                database_path: PathBuf::from(format!("/bench/db-{repetition}.redb")),
                 payload: coordinate.payload,
                 sync: coordinate.sync,
                 growth_edges: coordinate.growth_edges,
@@ -572,7 +572,7 @@ fn admission_rejects_drift_without_mutating_raw() {
         .captured_before_execution_utc_unix_seconds = 1;
     variants.push(temporal);
     let mut alias = raw_fixture(20, 1.0);
-    alias.provenance.request.database_path = PathBuf::from("/ins/../tmp/alias.redb");
+    alias.provenance.request.database_path = PathBuf::from("/bench/../tmp/alias.redb");
     variants.push(alias);
     let mut deletion = raw_fixture(21, 1.0);
     deletion.provenance.request.delete_after_verify = true;
@@ -977,14 +977,14 @@ fn failed_control_is_persisted_and_rerun_uses_a_new_identity_without_executing()
         },
     };
     let first = record_attempt(
-        PathBuf::from("/ins/hellp").as_path(),
+        PathBuf::from("/bench/grax").as_path(),
         &output,
         &request,
         inputs("failed-a"),
     )
     .unwrap();
     let second = record_attempt(
-        PathBuf::from("/ins/hellp").as_path(),
+        PathBuf::from("/bench/grax").as_path(),
         &output,
         &request,
         inputs("failed-b"),

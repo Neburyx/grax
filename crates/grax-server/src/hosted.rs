@@ -17,6 +17,7 @@ use crate::lifecycle::{
     dispose_payload, isolate, FailureCause, Lifecycle, ShutdownActionError, ShutdownStep,
     StepOutcome, WorkClass,
 };
+use crate::metrics::Sampler;
 use crate::operator::{OperationAtShutdown, Operator};
 use crate::panic_hook::{take_stashed_location, ExecutionUnitPanicGuard};
 use crate::read_executor::{ActiveServiceGuardCell, DatabaseCell};
@@ -36,7 +37,8 @@ const REASON_LOG_JOIN: &str = "the log join deadline must be between 1 ms and 1 
 #[non_exhaustive]
 pub struct ShutdownDeadlines {
     /// The wait for in-flight reads to let go of the database. It also bounds the wait for a
-    /// readiness poll still in the engine, counted from when admission closed. Default 30 s.
+    /// readiness poll or a metrics sample still in the engine, counted from when admission closed.
+    /// Default 30 s.
     pub reader_drain: Duration,
     /// The wait for the listeners to stop. Default 30 s.
     pub transport_join: Duration,
@@ -448,6 +450,7 @@ pub(crate) struct Release {
     limits: CloseLimits,
     /// Ended before the database is taken, so that no poll is under way during the close.
     poller: Arc<Poller>,
+    sampler: Arc<Sampler>,
     outcome: Mutex<Closed>,
 }
 
@@ -467,6 +470,7 @@ impl Release {
         read_guard: ActiveServiceGuardCell,
         limits: CloseLimits,
         poller: Arc<Poller>,
+        sampler: Arc<Sampler>,
     ) -> Self {
         Release {
             durable,
@@ -474,6 +478,7 @@ impl Release {
             read_guard,
             limits,
             poller,
+            sampler,
             outcome: Mutex::new(Closed {
                 status: ReleaseStatus::NotCompleted,
                 detail: None,
@@ -513,6 +518,8 @@ impl Release {
             return Err(ShutdownActionError::new("durable work is unfinished"));
         }
         self.poller.join();
+        // A read still out is counted below as a reader.
+        self.sampler.join();
         let _guards = GuardsLast([&self.read_guard, &self.durable.guard]);
         let (read_db, read_readers) = self.read_db.take();
         // The close needs the only handle.
@@ -3296,6 +3303,31 @@ mod tests {
             assert_eq!(late.release_status(), RELEASED);
             assert_eq!(late.close_detail(), None);
             assert_eq!(returned(&run.service), LateCloseStatus::Ran(late));
+            run.assert_closed_late();
+        });
+    }
+
+    #[test]
+    fn a_late_close_waits_for_a_metrics_sample_still_out() {
+        bounded(|| {
+            let (entering, entered) = mpsc::channel();
+            let (release, held) = mpsc::channel::<()>();
+            let hook = move || {
+                let _ = entering.send(());
+                let _ = held.recv();
+            };
+            crate::metrics::plant_sample_hook(hook, BOUND);
+            let run = Run::new("late-close-sample");
+            entered.recv_timeout(BOUND).expect("a sample began");
+            run.shut_down_unfinished(DurableOp::Scheduler, 4);
+
+            let status = late_close(&run.service);
+            // Long enough for the close to reach the sample.
+            std::thread::sleep(Duration::from_millis(300));
+            drop(release);
+            let late = ran(status.recv_timeout(BOUND).expect("the late close returns"));
+
+            assert_eq!(late.release_status(), RELEASED);
             run.assert_closed_late();
         });
     }

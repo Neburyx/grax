@@ -753,6 +753,7 @@ impl ExecutionService {
                 read_guard.clone(),
                 options.close_limits,
                 Arc::clone(&poller),
+                Arc::clone(&sampler),
             ))
         });
         let late_close = durable
@@ -882,12 +883,12 @@ impl ExecutionService {
             // db.is_serving() stays true during the db-clone teardown, clearing only when the last
             // Arc<Guard> drops. A hosted service closes the database between the two (`Release`).
             Box::new(move || {
-                // The sampler ends first: a read under way holds the database.
-                let sampled = sampler.join();
-                // A hosted release ends the poller itself, once the durable work is done.
+                // A hosted release ends both readers itself, once the durable work is done.
                 if let Some(release) = &close {
                     return release.run();
                 }
+                // They end first: a read under way holds the database.
+                let sampled = sampler.join();
                 let ended = poller.join();
                 read_db_cell.release();
                 service_db_cell.release();

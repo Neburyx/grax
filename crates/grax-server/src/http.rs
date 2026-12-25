@@ -608,8 +608,9 @@ impl HttpAdapter {
     /// Consume this adapter into the axum [`Router`] (Phase 5 Slice 19.3), bounding every buffered
     /// query and admin-success response (a write, an incrementally-drained read, or an admin GET body)
     /// to `max_response_bytes`. The fixed-shape `POST /query/cancel` acknowledgement, `GET /health`,
-    /// and bounded-by-construction error envelopes are exempt from that response cap. The transport
-    /// surface is `POST /query`, `POST /query/cancel`, `GET /health`, and the Slice 18 admin routes
+    /// `GET /metrics` and bounded-by-construction error envelopes are exempt from that response cap.
+    /// The transport surface is `POST /query`, `POST /query/cancel`, `GET /health`, `GET /metrics`,
+    /// and the Slice 18 admin routes
     /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`).
     ///
     /// # Panics

@@ -163,7 +163,7 @@ fn terminal_is_stamped_and_the_version_is_checked_first() {
         proto::proto_to_terminal_envelope(&encoded).map(|e| e.format_version),
         Ok(WireVersion::CURRENT)
     );
-    for version in [0, 1, 3, u32::MAX] {
+    for version in [0, 1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         // The version wins over a missing body and a non-canonical handle.
         let bad = proto::TerminalEnvelope {
             format_version: version,
@@ -219,7 +219,7 @@ fn terminal_rejects_missing_members_and_unknown_enums() {
         assert_eq!(reason(raw, None), Err(WireError::UnknownEnum), "{raw}");
     }
 
-    for raw in [ErrorCode::Unspecified as i32, 40, -1] {
+    for raw in [ErrorCode::Unspecified as i32, 42, -1] {
         let mut terminal = clean_proto();
         terminal.body = Some(terminal_envelope::Body::Error(proto::TerminalError {
             code: raw,

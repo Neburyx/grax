@@ -7,7 +7,7 @@ use serde::Deserialize;
 use super::{
     BootstrapDatabaseLayer, BootstrapFileLayer, BootstrapLogDestination, BootstrapLogFormat,
     BootstrapLogging, BootstrapLoggingLayer, BootstrapQueryLayer, BootstrapSchemaVersion,
-    BootstrapServerLayer,
+    BootstrapServerLayer, BootstrapShutdownLayer, BootstrapStorageLayer,
 };
 
 /// The bounded origin classification for bootstrap configuration diagnostics.
@@ -49,7 +49,7 @@ pub enum BootstrapConfigKey {
 }
 
 impl BootstrapConfigKey {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Root => "root",
             Self::ConfigVersion => "config_version",
@@ -67,6 +67,111 @@ impl BootstrapConfigKey {
         }
     }
 }
+
+/// A schema-v1 value added after [`BootstrapConfigKey`] was published. Such keys are reported
+/// through the `extended` accessors beside the original ones.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootstrapExtendedKey {
+    /// `server.grpc_listen`.
+    ServerGrpcListen,
+    /// `shutdown.reader_drain_ms`.
+    ShutdownReaderDrainMs,
+    /// `shutdown.transport_join_ms`.
+    ShutdownTransportJoinMs,
+    /// `shutdown.runtime_teardown_ms`.
+    ShutdownRuntimeTeardownMs,
+    /// `shutdown.log_join_ms`.
+    ShutdownLogJoinMs,
+    /// `storage.close_time_limit_ms`. Set in the configuration file only.
+    StorageCloseTimeLimitMs,
+    /// `storage.backup_root`. Set in the configuration file only.
+    StorageBackupRoot,
+}
+
+impl BootstrapExtendedKey {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::ServerGrpcListen => "server.grpc_listen",
+            Self::ShutdownReaderDrainMs => "shutdown.reader_drain_ms",
+            Self::ShutdownTransportJoinMs => "shutdown.transport_join_ms",
+            Self::ShutdownRuntimeTeardownMs => "shutdown.runtime_teardown_ms",
+            Self::ShutdownLogJoinMs => "shutdown.log_join_ms",
+            Self::StorageCloseTimeLimitMs => "storage.close_time_limit_ms",
+            Self::StorageBackupRoot => "storage.backup_root",
+        }
+    }
+
+    /// Where this key's value is kept: the one map from a shutdown key to its place.
+    pub(super) fn slot(self) -> ExtendedSlot {
+        match self {
+            Self::ServerGrpcListen => ExtendedSlot::GrpcListen,
+            Self::ShutdownReaderDrainMs => ExtendedSlot::Shutdown(0),
+            Self::ShutdownTransportJoinMs => ExtendedSlot::Shutdown(1),
+            Self::ShutdownRuntimeTeardownMs => ExtendedSlot::Shutdown(2),
+            Self::ShutdownLogJoinMs => ExtendedSlot::Shutdown(3),
+            Self::StorageCloseTimeLimitMs => ExtendedSlot::CloseTimeLimit,
+            Self::StorageBackupRoot => ExtendedSlot::BackupRoot,
+        }
+    }
+}
+
+/// The storage place of one extended value.
+#[derive(Clone, Copy)]
+pub(super) enum ExtendedSlot {
+    GrpcListen,
+    Shutdown(usize),
+    CloseTimeLimit,
+    BackupRoot,
+}
+
+/// The number of `shutdown.*` keys.
+pub(super) const SHUTDOWN_KEY_COUNT: usize = 4;
+
+/// The keys of the `storage` table.
+const CLOSE_TIME_LIMIT_LEAF: &str = "close_time_limit_ms";
+const BACKUP_ROOT_LEAF: &str = "backup_root";
+const BACKUP_ROOT: Location = (
+    BootstrapConfigKey::Root,
+    Some(BootstrapExtendedKey::StorageBackupRoot),
+);
+
+/// The `shutdown` table's keys, in slot order.
+const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
+    (
+        "reader_drain_ms",
+        BootstrapExtendedKey::ShutdownReaderDrainMs,
+    ),
+    (
+        "transport_join_ms",
+        BootstrapExtendedKey::ShutdownTransportJoinMs,
+    ),
+    (
+        "runtime_teardown_ms",
+        BootstrapExtendedKey::ShutdownRuntimeTeardownMs,
+    ),
+    ("log_join_ms", BootstrapExtendedKey::ShutdownLogJoinMs),
+];
+
+/// The one canonical order of the extended values.
+pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 3 + SHUTDOWN_KEY_COUNT] = [
+    BootstrapExtendedKey::ServerGrpcListen,
+    BootstrapExtendedKey::ShutdownReaderDrainMs,
+    BootstrapExtendedKey::ShutdownTransportJoinMs,
+    BootstrapExtendedKey::ShutdownRuntimeTeardownMs,
+    BootstrapExtendedKey::ShutdownLogJoinMs,
+    BootstrapExtendedKey::StorageCloseTimeLimitMs,
+    BootstrapExtendedKey::StorageBackupRoot,
+];
+
+/// A schema location: the nearest [`BootstrapConfigKey`], and the extended key when there is one.
+type Location = (BootstrapConfigKey, Option<BootstrapExtendedKey>);
+
+const ROOT: Location = (BootstrapConfigKey::Root, None);
+const GRPC_LISTEN: Location = (
+    BootstrapConfigKey::Server,
+    Some(BootstrapExtendedKey::ServerGrpcListen),
+);
 
 /// The closed bootstrap failure taxonomy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,15 +214,29 @@ impl BootstrapConfigErrorKind {
 pub struct BootstrapConfigError {
     source: BootstrapConfigSource,
     key: BootstrapConfigKey,
+    extended_key: Option<BootstrapExtendedKey>,
     kind: BootstrapConfigErrorKind,
 }
 
 impl BootstrapConfigError {
+    /// The refusal of a configured backup root that is not a usable directory.
+    pub(super) fn unusable_backup_root() -> Self {
+        Self::at(BACKUP_ROOT, BootstrapConfigErrorKind::SemanticValidation)
+    }
+
     fn selected(key: BootstrapConfigKey, kind: BootstrapConfigErrorKind) -> Self {
         Self {
             source: BootstrapConfigSource::SelectedFile,
             key,
+            extended_key: None,
             kind,
+        }
+    }
+
+    fn at(location: Location, kind: BootstrapConfigErrorKind) -> Self {
+        Self {
+            extended_key: location.1,
+            ..Self::selected(location.0, kind)
         }
     }
 
@@ -126,9 +245,15 @@ impl BootstrapConfigError {
         self.source
     }
 
-    /// The bounded known schema location.
+    /// The bounded known schema location. For an extended key this is the nearest location this
+    /// type names; see [`Self::extended_key`].
     pub fn key(&self) -> BootstrapConfigKey {
         self.key
+    }
+
+    /// The extended key that failed, if one did.
+    pub fn extended_key(&self) -> Option<BootstrapExtendedKey> {
+        self.extended_key
     }
 
     /// The closed failure kind.
@@ -142,6 +267,7 @@ impl fmt::Debug for BootstrapConfigError {
         f.debug_struct("BootstrapConfigError")
             .field("source", &self.source)
             .field("key", &self.key)
+            .field("extended_key", &self.extended_key)
             .field("kind", &self.kind)
             .finish()
     }
@@ -153,7 +279,8 @@ impl fmt::Display for BootstrapConfigError {
             f,
             "selected bootstrap configuration has {} at {}",
             self.kind.label(),
-            self.key.label()
+            self.extended_key
+                .map_or(self.key.label(), BootstrapExtendedKey::label)
         )
     }
 }
@@ -176,12 +303,12 @@ pub fn parse_bootstrap_file_layer(
 fn classify_syntax_error(source: &str, error: toml::de::Error) -> BootstrapConfigError {
     let message = error.message().to_ascii_lowercase();
     let duplicate = is_definition_collision(&message);
-    let key = if duplicate {
-        error.span().map_or(BootstrapConfigKey::Root, |span| {
+    let location = if duplicate {
+        error.span().map_or(ROOT, |span| {
             let duplicate_key = duplicate_location(source, span.start, span.end);
             if message.contains("cannot extend") {
                 let collision_key = definition_collision_location(source, span.start, span.end);
-                if collision_key == BootstrapConfigKey::Root {
+                if collision_key == ROOT {
                     duplicate_key
                 } else {
                     collision_key
@@ -191,7 +318,7 @@ fn classify_syntax_error(source: &str, error: toml::de::Error) -> BootstrapConfi
             }
         })
     } else {
-        BootstrapConfigKey::Root
+        ROOT
     };
     let kind = if duplicate {
         BootstrapConfigErrorKind::DuplicateKey
@@ -199,7 +326,7 @@ fn classify_syntax_error(source: &str, error: toml::de::Error) -> BootstrapConfi
         BootstrapConfigErrorKind::MalformedSyntax
     };
     drop(error);
-    BootstrapConfigError::selected(key, kind)
+    BootstrapConfigError::at(location, kind)
 }
 
 fn is_definition_collision(message: &str) -> bool {
@@ -207,18 +334,18 @@ fn is_definition_collision(message: &str) -> bool {
         || message.contains("cannot extend value of type inline table with a dotted key")
 }
 
-fn duplicate_location(source: &str, span_start: usize, span_end: usize) -> BootstrapConfigKey {
+fn duplicate_location(source: &str, span_start: usize, span_end: usize) -> Location {
     let bounded_start = span_start.min(source.len());
     let bounded_end = span_end.min(source.len()).max(bounded_start);
     let Some(original_key) = logical_key_name(&source[bounded_start..bounded_end]) else {
-        return BootstrapConfigKey::Root;
+        return ROOT;
     };
 
     let Some(mut path) = repaired_duplicate_path(source, bounded_start, bounded_end) else {
-        return BootstrapConfigKey::Root;
+        return ROOT;
     };
     let Some(last) = path.last_mut() else {
-        return BootstrapConfigKey::Root;
+        return ROOT;
     };
     *last = original_key;
     bounded_location(&path)
@@ -232,11 +359,7 @@ fn logical_key_name(source: &str) -> Option<String> {
     table.into_iter().next().map(|(key, _)| key)
 }
 
-fn definition_collision_location(
-    source: &str,
-    span_start: usize,
-    span_end: usize,
-) -> BootstrapConfigKey {
+fn definition_collision_location(source: &str, span_start: usize, span_end: usize) -> Location {
     let line_start = source[..span_start.min(source.len())]
         .rfind('\n')
         .map_or(0, |index| index + 1);
@@ -249,7 +372,7 @@ fn definition_collision_location(
             &line[..equals]
         });
     let Some(mut path) = logical_path_from_key_expression(expression) else {
-        return BootstrapConfigKey::Root;
+        return ROOT;
     };
     if let Some(mut active) = active_table_path(&source[..line_start]) {
         active.append(&mut path);
@@ -495,12 +618,27 @@ fn collect_value_paths(
     }
 }
 
-fn bounded_location(path: &[String]) -> BootstrapConfigKey {
-    match path {
+fn bounded_location(path: &[String]) -> Location {
+    let key = match path {
         [root] if root == "config_version" => BootstrapConfigKey::ConfigVersion,
         [root, leaf, ..] if root == "server" && leaf == "listen" => {
             BootstrapConfigKey::ServerListen
         }
+        [root, leaf, ..] if root == "server" && leaf == "grpc_listen" => return GRPC_LISTEN,
+        [root, leaf, ..] if root == "shutdown" => {
+            let extended = SHUTDOWN_LEAVES
+                .iter()
+                .find(|(name, _)| name == leaf)
+                .map(|(_, key)| *key);
+            return (BootstrapConfigKey::Root, extended);
+        }
+        [root, leaf, ..] if root == "storage" && leaf == CLOSE_TIME_LIMIT_LEAF => {
+            return (
+                BootstrapConfigKey::Root,
+                Some(BootstrapExtendedKey::StorageCloseTimeLimitMs),
+            );
+        }
+        [root, leaf, ..] if root == "storage" && leaf == BACKUP_ROOT_LEAF => return BACKUP_ROOT,
         [root, leaf, ..] if root == "database" && leaf == "path" => {
             BootstrapConfigKey::DatabasePath
         }
@@ -524,7 +662,8 @@ fn bounded_location(path: &[String]) -> BootstrapConfigKey {
         [root, ..] if root == "logging" => BootstrapConfigKey::Logging,
         [root, ..] if root == "query" => BootstrapConfigKey::Query,
         _ => BootstrapConfigKey::Root,
-    }
+    };
+    (key, None)
 }
 
 fn validate_version(table: &toml::Table) -> Result<(), BootstrapConfigError> {
@@ -552,7 +691,15 @@ fn validate_version(table: &toml::Table) -> Result<(), BootstrapConfigError> {
 fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     validate_known_keys(
         table,
-        &["config_version", "server", "database", "logging", "query"],
+        &[
+            "config_version",
+            "server",
+            "database",
+            "logging",
+            "query",
+            "shutdown",
+            "storage",
+        ],
         BootstrapConfigKey::Root,
     )?;
 
@@ -560,9 +707,15 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
     let database = optional_table(table, "database", BootstrapConfigKey::Database)?;
     let logging = optional_table(table, "logging", BootstrapConfigKey::Logging)?;
     let query = optional_table(table, "query", BootstrapConfigKey::Query)?;
+    let shutdown = optional_table(table, "shutdown", BootstrapConfigKey::Root)?;
+    let storage = optional_table(table, "storage", BootstrapConfigKey::Root)?;
 
     if let Some(server) = server {
-        validate_known_keys(server, &["listen"], BootstrapConfigKey::Server)?;
+        validate_known_keys(
+            server,
+            &["listen", "grpc_listen"],
+            BootstrapConfigKey::Server,
+        )?;
         if let Some(listen) = optional_string(server, "listen", BootstrapConfigKey::ServerListen)? {
             listen.parse::<SocketAddr>().map_err(|_| {
                 BootstrapConfigError::selected(
@@ -570,6 +723,12 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
                     BootstrapConfigErrorKind::InvalidValue,
                 )
             })?;
+        }
+        if let Some(value) = server.get("grpc_listen") {
+            let text = value.as_str().ok_or_else(|| {
+                BootstrapConfigError::at(GRPC_LISTEN, BootstrapConfigErrorKind::InvalidType)
+            })?;
+            parse_grpc_listen(text)?;
         }
     }
 
@@ -622,16 +781,57 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
         validate_optional_u64(
             query,
             "default_deadline_ms",
-            BootstrapConfigKey::QueryDefaultDeadlineMs,
+            (BootstrapConfigKey::QueryDefaultDeadlineMs, None),
         )?;
         validate_optional_u64(
             query,
             "max_deadline_ms",
-            BootstrapConfigKey::QueryMaxDeadlineMs,
+            (BootstrapConfigKey::QueryMaxDeadlineMs, None),
+        )?;
+    }
+
+    if let Some(shutdown) = shutdown {
+        validate_known_keys(
+            shutdown,
+            &SHUTDOWN_LEAVES.map(|(name, _)| name),
+            BootstrapConfigKey::Root,
+        )?;
+        for (name, key) in SHUTDOWN_LEAVES {
+            validate_optional_u64(shutdown, name, (BootstrapConfigKey::Root, Some(key)))?;
+        }
+    }
+
+    if let Some(storage) = storage {
+        validate_known_keys(
+            storage,
+            &[CLOSE_TIME_LIMIT_LEAF, BACKUP_ROOT_LEAF],
+            BootstrapConfigKey::Root,
+        )?;
+        if storage
+            .get(BACKUP_ROOT_LEAF)
+            .is_some_and(|value| !value.is_str())
+        {
+            return Err(BootstrapConfigError::at(
+                BACKUP_ROOT,
+                BootstrapConfigErrorKind::InvalidType,
+            ));
+        }
+        validate_optional_u64(
+            storage,
+            CLOSE_TIME_LIMIT_LEAF,
+            (
+                BootstrapConfigKey::Root,
+                Some(BootstrapExtendedKey::StorageCloseTimeLimitMs),
+            ),
         )?;
     }
 
     Ok(())
+}
+
+fn parse_grpc_listen(text: &str) -> Result<SocketAddr, BootstrapConfigError> {
+    text.parse()
+        .map_err(|_| BootstrapConfigError::at(GRPC_LISTEN, BootstrapConfigErrorKind::InvalidValue))
 }
 
 fn validate_known_keys(
@@ -699,19 +899,19 @@ fn validate_closed_string(
 fn validate_optional_u64(
     table: &toml::Table,
     name: &str,
-    key: BootstrapConfigKey,
+    location: Location,
 ) -> Result<(), BootstrapConfigError> {
     let Some(value) = table.get(name) else {
         return Ok(());
     };
     let Some(value) = value.as_integer() else {
-        return Err(BootstrapConfigError::selected(
-            key,
+        return Err(BootstrapConfigError::at(
+            location,
             BootstrapConfigErrorKind::InvalidType,
         ));
     };
     u64::try_from(value)
-        .map_err(|_| BootstrapConfigError::selected(key, BootstrapConfigErrorKind::InvalidValue))?;
+        .map_err(|_| BootstrapConfigError::at(location, BootstrapConfigErrorKind::InvalidValue))?;
     Ok(())
 }
 
@@ -737,15 +937,21 @@ struct BootstrapIngress {
     database: Option<DatabaseIngress>,
     logging: Option<LoggingIngress>,
     query: Option<QueryIngress>,
+    shutdown: Option<ShutdownIngress>,
+    storage: Option<StorageIngress>,
 }
 
 impl BootstrapIngress {
     fn into_file_layer(self) -> Result<BootstrapFileLayer, BootstrapConfigError> {
         debug_assert_eq!(self.config_version, 1);
 
-        let listen = self
+        let (listen, grpc_listen) = self
             .server
-            .and_then(|server| server.listen)
+            .map_or((None, None), |server| (server.listen, server.grpc_listen));
+        let grpc_listen = grpc_listen
+            .map(|text| parse_grpc_listen(&text))
+            .transpose()?;
+        let listen = listen
             .map(|listen| {
                 listen.parse::<SocketAddr>().map_err(|_| {
                     BootstrapConfigError::selected(
@@ -761,10 +967,12 @@ impl BootstrapIngress {
             .map(PathBuf::from);
         let logging = self.logging.unwrap_or_default();
         let query = self.query.unwrap_or_default();
+        let shutdown = self.shutdown.unwrap_or_default();
+        let storage = self.storage.unwrap_or_default();
 
         Ok(BootstrapFileLayer::new(
             BootstrapSchemaVersion::V1,
-            BootstrapServerLayer::new(listen),
+            BootstrapServerLayer::new(listen).with_grpc_listen(grpc_listen),
             BootstrapDatabaseLayer::new(database_path),
             BootstrapLoggingLayer::new(
                 logging.filter,
@@ -772,6 +980,18 @@ impl BootstrapIngress {
                 logging.destination.map(Into::into),
             ),
             BootstrapQueryLayer::new(query.default_deadline_ms, query.max_deadline_ms),
+        )
+        .with_shutdown(
+            BootstrapShutdownLayer::default()
+                .with_reader_drain_ms(shutdown.reader_drain_ms)
+                .with_transport_join_ms(shutdown.transport_join_ms)
+                .with_runtime_teardown_ms(shutdown.runtime_teardown_ms)
+                .with_log_join_ms(shutdown.log_join_ms),
+        )
+        .with_storage(
+            BootstrapStorageLayer::default()
+                .with_close_time_limit_ms(storage.close_time_limit_ms)
+                .with_backup_root(storage.backup_root.map(PathBuf::from)),
         ))
     }
 }
@@ -780,6 +1000,7 @@ impl BootstrapIngress {
 #[serde(deny_unknown_fields)]
 struct ServerIngress {
     listen: Option<String>,
+    grpc_listen: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -826,6 +1047,22 @@ impl From<LogDestinationIngress> for BootstrapLogDestination {
             LogDestinationIngress::Stdout => Self::Stdout,
         }
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShutdownIngress {
+    reader_drain_ms: Option<u64>,
+    transport_join_ms: Option<u64>,
+    runtime_teardown_ms: Option<u64>,
+    log_join_ms: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageIngress {
+    close_time_limit_ms: Option<u64>,
+    backup_root: Option<String>,
 }
 
 #[derive(Default, Deserialize)]

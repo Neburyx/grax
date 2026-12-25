@@ -455,9 +455,9 @@ fn buffered_and_ndjson_encoder_shapes() {
     let rendered = render_ndjson(&[], &[vec![]]).unwrap();
     assert_eq!(
         rendered,
-        "{\"kind\":\"header\",\"format_version\":2,\"columns\":[]}\n\
+        "{\"kind\":\"header\",\"format_version\":3,\"columns\":[]}\n\
          {\"kind\":\"row\",\"values\":[]}\n\
-         {\"kind\":\"terminal\",\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\
+         {\"kind\":\"terminal\",\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\
          \"body\":{\"kind\":\"clean\",\"stats\":{\"rows_returned\":1}}}\n"
     );
     let MachineRenderError::Conversion(error) =
@@ -1409,7 +1409,7 @@ const S3A_FACTS: &[(&str, &[(&str, &str)])] = &[
         "cap.v2.streaming_terminal",
         &[("grammar", "header-rows-terminal")],
     ),
-    ("cap.v2.wire_format", &[("version", "2")]),
+    ("cap.v2.wire_format", &[("version", "3")]),
 ];
 
 /// `capabilities.rs:62-67`: one borrowed contribution.
@@ -1783,7 +1783,7 @@ fn capability_read_shapes() {
             .reserved()
             .get("version")
             .map(String::as_str),
-        Some("2")
+        Some("3")
     );
 
     // capabilities.rs:620-640: every metadata pair, by reference.
@@ -1857,6 +1857,14 @@ struct Service {
     scheduler_id: u64,
     config_fingerprint: u64,
     capability_snapshot_state: Arc<CapabilitySnapshotState>,
+    identity: BuildIdentity,
+}
+
+/// `grax::build_identity()`, the engine already spelled.
+struct BuildIdentity {
+    storage_engine: &'static str,
+    schema_version: u32,
+    build_version: &'static str,
 }
 
 impl Service {
@@ -1876,6 +1884,11 @@ fn service(matrix: &CoreCapabilitySnapshot) -> Service {
         scheduler_id: u64::MAX,
         config_fingerprint: 12_833_570_212_886_165_854,
         capability_snapshot_state: production_capability_snapshot_state(matrix),
+        identity: BuildIdentity {
+            storage_engine: "e",
+            schema_version: 1,
+            build_version: "v",
+        },
     }
 }
 
@@ -1898,6 +1911,9 @@ fn health_response(svc: &Service) -> Result<Response, HttpAdapterError> {
         scheduler_id: svc.scheduler_id,
         config_fingerprint: svc.config_fingerprint,
         capabilities,
+        storage_engine: svc.identity.storage_engine.to_owned(),
+        schema_version: svc.identity.schema_version,
+        build_version: svc.identity.build_version.to_owned(),
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;
@@ -1917,6 +1933,9 @@ fn grpc_health_response(svc: &Service) -> Result<WireHealthResponse, ErrorCode> 
         scheduler_id: svc.scheduler_id,
         config_fingerprint: svc.config_fingerprint,
         capabilities,
+        storage_engine: svc.identity.storage_engine.to_owned(),
+        schema_version: svc.identity.schema_version,
+        build_version: svc.identity.build_version.to_owned(),
     })
 }
 

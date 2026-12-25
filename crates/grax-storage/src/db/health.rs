@@ -4,7 +4,7 @@ use super::Database;
 use crate::kv::owner::DatabaseOwner;
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::{FaultSite, FaultStatusKind, StallSignal};
-use crate::{StorageError, StorageHealth};
+use crate::{StorageError, StorageHealth, StoreReadCheck, StoreWriteCheck};
 
 impl Database {
     /// The refusal a write would get now, or `None` if the store admits writes. Never calls the
@@ -35,6 +35,40 @@ impl Database {
     #[must_use]
     pub fn storage_health(&self) -> StorageHealth {
         self.core.owner.storage_health()
+    }
+
+    /// Asks the engine, with an empty write, whether it takes writes now. It changes no data, but
+    /// can carry out work the engine has pending, such as switching a full memtable. A store with a
+    /// recorded failure answers from the record. The answer records nothing, and passing promises
+    /// nothing about the next write.
+    ///
+    /// It takes no write lane, but can wait behind a writer in the engine with no limit, so an
+    /// async caller must run it on a blocking thread.
+    #[must_use]
+    pub fn can_accept_write(&self) -> StoreWriteCheck {
+        self.core.owner.can_accept_write()
+    }
+
+    /// Reads the first entry of every family. In one family it steps over at most 1,000 stored
+    /// entries without a visible row (deletions, and the versions they cover), then takes the
+    /// family as readable. Passing does not prove that every row can be read:
+    /// the engine can answer from memory, and a bad block or a single bad file elsewhere goes
+    /// unseen. A store reported corrupt answers from that record. Engine corruption met here is
+    /// recorded as for any read.
+    ///
+    /// It can wait on the device with no limit, so an async caller must run it on a blocking
+    /// thread.
+    #[must_use]
+    pub fn can_read(&self) -> StoreReadCheck {
+        self.core.owner.can_read()
+    }
+
+    /// **Test seam**: makes every read of the open store fail with a plain I/O error, until called
+    /// with `false`.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn force_read_failures_for_test(&self, fail: bool) {
+        self.core.owner.force_read_failures_for_test(fail);
     }
 
     /// **Test seam**: reports an engine status at `site` as a failing engine call would, and returns

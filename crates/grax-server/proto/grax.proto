@@ -358,6 +358,10 @@ message HealthResponse {
   // Stage S3a-d: the server-owned, bounded capability snapshot. The six V2 baseline facts are live;
   // R14 (S4b) may add data entries later without changing this message or field.
   CapabilityAdvertisement capabilities = 9;
+  // What the server's build is. All three are required: an empty string or a zero is refused.
+  string storage_engine = 10;
+  uint32 schema_version = 11;
+  string build_version = 12;
 }
 
 // The service lifecycle state. `UNSPECIFIED` (0) is rejected.
@@ -382,7 +386,7 @@ message ErrorDetail {
 }
 
 // The stable, nonzero protobuf error code. `UNSPECIFIED` (0) is never emitted and is rejected on
-// decode. Values 1..=39 mirror `grax_core::ErrorCode` in declaration order.
+// decode. Values 1..=41 mirror `grax_core::ErrorCode` in declaration order.
 enum ErrorCode {
   ERROR_CODE_UNSPECIFIED = 0;
   ERROR_CODE_SYNTAX_ERROR = 1;
@@ -424,6 +428,8 @@ enum ErrorCode {
   ERROR_CODE_INTERNAL_ERROR = 37;
   ERROR_CODE_RESPONSE_BUFFER_OVERFLOW = 38;
   ERROR_CODE_SCHEDULER_STOPPED = 39;
+  ERROR_CODE_STORAGE_UNAVAILABLE = 40;
+  ERROR_CODE_NOT_PERMITTED = 41;
 }
 
 // ============================================================================================

@@ -29,6 +29,8 @@
 //! **already dirtied in the current transaction**, so a 1-edge transaction could never reuse a dirty
 //! page no matter how tight the working set. Measuring the cross product is what tests whether
 //! locality pays only in combination with batching.
+//!
+//! The output names no storage engine and is not for comparisons or published figures.
 #![forbid(unsafe_code)]
 
 use grax::PropMap;

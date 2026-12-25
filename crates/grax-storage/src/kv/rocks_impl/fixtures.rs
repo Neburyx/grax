@@ -55,7 +55,7 @@ pub(super) const SESSION_BLIND_PUT: [CfId; 12] = [
 pub(super) const SESSION_BLIND_DELETE: [CfId; 2] = [CfId::IndexByDefinition, CfId::IndexJobs];
 
 /// The families a mutation batch supports (the other seven fail closed).
-pub(super) const BATCH_FAMILIES: [CfId; 17] = [
+pub(super) const BATCH_FAMILIES: [CfId; 18] = [
     CfId::Meta,
     CfId::Nodes,
     CfId::Edges,
@@ -73,10 +73,11 @@ pub(super) const BATCH_FAMILIES: [CfId; 17] = [
     CfId::StatIndexEntryCount,
     CfId::StatIndexDistinctCount,
     CfId::IndexJobs,
+    CfId::StatIndexValueCount,
 ];
 
 /// The families a core-only batch does not open.
-pub(super) const BATCH_EXTENDED: [CfId; 8] = [
+pub(super) const BATCH_EXTENDED: [CfId; 9] = [
     CfId::LabelIndex,
     CfId::StatLabelCount,
     CfId::IndexByDefinition,
@@ -85,9 +86,10 @@ pub(super) const BATCH_EXTENDED: [CfId; 8] = [
     CfId::StatIndexEntryCount,
     CfId::StatIndexDistinctCount,
     CfId::IndexJobs,
+    CfId::StatIndexValueCount,
 ];
 
-/// The families a local read cannot point-read (the other nineteen can).
+/// The families a local read cannot point-read (the other twenty can).
 pub(super) const LOCAL_POINT_UNSUPPORTED: [CfId; 5] = [
     CfId::OutAdj,
     CfId::InAdj,
@@ -118,7 +120,7 @@ pub(super) const BATCH_TRAVERSAL: [CfId; 7] = [
 ];
 
 /// The families a snapshot traversal supports (the other seven fail closed).
-pub(super) const SNAPSHOT_TRAVERSAL: [CfId; 17] = [
+pub(super) const SNAPSHOT_TRAVERSAL: [CfId; 18] = [
     CfId::Meta,
     CfId::Nodes,
     CfId::Edges,
@@ -136,6 +138,7 @@ pub(super) const SNAPSHOT_TRAVERSAL: [CfId; 17] = [
     CfId::IndexCatalog,
     CfId::PropIndex,
     CfId::IndexJobs,
+    CfId::StatIndexValueCount,
 ];
 
 /// The families a snapshot can count (the other ten fail closed).
@@ -157,7 +160,7 @@ pub(super) const ENTRY_COUNT: [CfId; 14] = [
 ];
 
 /// The families whose stored bytes a snapshot reports (the other thirteen fail closed).
-pub(super) const STORED_BYTES: [CfId; 11] = [
+pub(super) const STORED_BYTES: [CfId; 12] = [
     CfId::Nodes,
     CfId::Edges,
     CfId::OutAdj,
@@ -169,6 +172,7 @@ pub(super) const STORED_BYTES: [CfId; 11] = [
     CfId::StatLabelCount,
     CfId::StatReltypeCount,
     CfId::PropIndex,
+    CfId::StatIndexValueCount,
 ];
 
 /// Asserts at compile time that `$ty` does not implement `$bound`.
@@ -338,15 +342,7 @@ pub(super) fn collect_owned(cursor: &mut impl OwnedTraversal) -> Vec<(Vec<u8>, V
     rows
 }
 
-pub(super) fn raw_rows(db: &NativeDb, family: CfId) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let handle = db.cf_handle(column_family_name(family)).unwrap();
-    db.iterator_cf(&handle, rocksdb::IteratorMode::Start)
-        .map(|row| {
-            let (key, value) = row.unwrap();
-            (key.to_vec(), value.to_vec())
-        })
-        .collect()
-}
+pub(super) use super::rejection_fixtures::{raw_default_rows, raw_rows};
 
 pub(super) fn raw_get(db: &NativeDb, family: CfId, key: &[u8]) -> Option<Vec<u8>> {
     let handle = db.cf_handle(column_family_name(family)).unwrap();
@@ -361,16 +357,6 @@ pub(super) fn raw_put(db: &NativeDb, family: CfId, key: &[u8], value: &[u8]) {
 /// Writes one row into the `default` family, which Grax itself never writes.
 pub(super) fn raw_default_put(db: &NativeDb, key: &[u8], value: &[u8]) {
     db.put(key, value).unwrap();
-}
-
-/// Every row of the `default` family.
-pub(super) fn raw_default_rows(db: &NativeDb) -> Vec<(Vec<u8>, Vec<u8>)> {
-    db.iterator(rocksdb::IteratorMode::Start)
-        .map(|row| {
-            let (key, value) = row.unwrap();
-            (key.to_vec(), value.to_vec())
-        })
-        .collect()
 }
 
 pub(super) fn raw_delete(db: &NativeDb, family: CfId, key: &[u8]) {
@@ -495,7 +481,7 @@ pub(super) fn job_record() -> JobRecord {
     }
 }
 
-/// One row for each of the 24 families, in inventory order: real record, catalog and job
+/// One row for each of the 25 families, in inventory order: real record, catalog and job
 /// encodings for the four postcard families and the composite-key helpers for the rest.
 pub(super) fn samples() -> Vec<Sample> {
     let bytes = |value: &[u8]| Owned::Bytes(value.to_vec());
@@ -616,11 +602,16 @@ pub(super) fn samples() -> Vec<Sample> {
             Owned::U32(0x7172_7374),
             bytes(&record::encode(&job_record()).unwrap()),
         ),
+        Sample::new(
+            CfId::StatIndexValueCount,
+            Owned::Bytes([&tables::k_gen(4, 3)[..], b"order-key"].concat()),
+            Owned::U64(18),
+        ),
     ]
 }
 
 /// Writes every sample through the write path, the session's twelve families through the session
-/// and the remaining twelve through a mutation batch, and commits once. Returns the commit
+/// and the remaining thirteen through a mutation batch, and commits once. Returns the commit
 /// sequence.
 pub(super) fn write_all_samples(owner: &RocksDatabaseOwner) -> u64 {
     let session = owner.begin_write().unwrap();

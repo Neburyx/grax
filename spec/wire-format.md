@@ -210,7 +210,8 @@ The payload keys are literal and round-trip unchanged:
 ## Versioning and byte limits
 
 Every request and every response carries a top-level `format_version`; `WireVersion::CURRENT` equals
-2 and defines no compatibility range. A request decoder first reads the raw field without
+3 and defines no compatibility range. Version 3 replaces version 2: neither side accepts the other
+version, so a server and its clients are upgraded together. A request decoder first reads the raw field without
 materializing the remaining request and returns `UnsupportedVersion` for every unequal value. An
 equal value proceeds to control-field and structural decoding.
 The mandatory query handle is validated immediately after the version check; the optional requested
@@ -239,7 +240,7 @@ transport input.
 `POST /query/cancel` accepts the established versioned owner-control body:
 
 ```json
-{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}
+{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}
 ```
 
 The handle must be canonical. `control.reserved` remains bounded, permission-ready metadata and
@@ -248,7 +249,7 @@ cancels its registered execution token; a concurrent or later repeat while that 
 receives the same payload-free acknowledgement:
 
 ```json
-{"format_version":2}
+{"format_version":3}
 ```
 
 Idempotency is effect-only: the token transitions at most once and a repeat cannot rewrite the
@@ -256,6 +257,21 @@ query's terminal outcome. Once the entry is retained, or when the target is forg
 the V2 loopback/anonymous owner, the response is the same sanitized `InvalidArgument` error. No
 existence or ownership detail, handle value, or control metadata appears in the response or access
 log.
+
+### Build identity
+
+`GET /health` (and `HealthResponse`, fields 10 to 12) also says what build is answering. The three
+members follow `capabilities` and all are required:
+
+| Member | JSON | Protobuf | Value |
+|---|---|---|---|
+| `storage_engine` | string | `string` | The storage engine of the server's build, 1 to 64 bytes. It is for display; a client does not branch on it. |
+| `schema_version` | integer | `uint32` | The storage schema version of the build, 1 to 4294967295. |
+| `build_version` | string | `string` | The server's version, 1 to 64 bytes. |
+
+A missing, `null`, wrong-type or out-of-bounds member refuses the whole document. Protobuf cannot tell an
+empty string or a zero from an absent field, so both forms refuse them. An open store is always of the
+build's engine and schema version, since both are checked at open.
 
 ### Capability advertisement
 
@@ -271,7 +287,7 @@ The live V2 baseline is exactly:
 | `cap.v2.owner_cancel` | `semantics=owner-effect-idempotent` | The owner-cancel operation is effect-idempotent. |
 | `cap.v2.query_handle` | `entropy=128-bit-csprng`, `producer=client`, `server_validation=canonical-form-only` | V2 delegates production to the client under the normative 128-bit CSPRNG rule; the server validates canonical form but does not claim to prove client entropy or the stronger V2-ADR-011 server-side guarantee. |
 | `cap.v2.streaming_terminal` | `grammar=header-rows-terminal` | Streaming results end with the canonical terminal record. |
-| `cap.v2.wire_format` | `version=2` | The wire-version metadata value is exactly 2. |
+| `cap.v2.wire_format` | `version=3` | The wire-version metadata value is exactly 3. |
 
 The encoder emits no query-language capability entries. Later work may contribute additive `cap.*` data
 without changing this carrier. Capability output serializes capability metadata and excludes
@@ -336,7 +352,7 @@ There is no additional cumulative counter joining these mechanisms.
 A completed `EXPLAIN` or `PROFILE` success uses the `plan` response body:
 
 ```json
-{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Projection","args":[{"name":"distinct","value":"false"}],"children":[{"id":1,"name":"LabelScan","args":[],"children":[]}]}]}}}
+{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Projection","args":[{"name":"distinct","value":"false"}],"children":[{"id":1,"name":"LabelScan","args":[],"children":[]}]}]}}}
 ```
 
 The exact plan types are:
@@ -380,12 +396,12 @@ avoids `i64` overflow and `f64` precision loss.
 A profiled plan example is:
 
 ```json
-{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Create","args":[],"children":[{"id":1,"name":"Unit","args":[],"children":[],"profile":{"rows":1,"work":0,"time_coarse":"458"}}],"profile":{"rows":1,"work":0,"time_coarse":"294750"}}]}}}
+{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Create","args":[],"children":[{"id":1,"name":"Unit","args":[],"children":[],"profile":{"rows":1,"work":0,"time_coarse":"458"}}],"profile":{"rows":1,"work":0,"time_coarse":"294750"}}]}}}
 ```
 
 If delivery of a plan fails, commit truth is determined by the execution lane. A writer-lane plan
 from an already-committed PROFILE mutation may fall back to
-`{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}`. A read-lane EXPLAIN or read-PROFILE has no
+`{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}`. A read-lane EXPLAIN or read-PROFILE has no
 mutation to acknowledge, so the same conversion or encoding failure is returned as its typed error,
 never as `committed`.
 
@@ -399,7 +415,7 @@ never as `committed`.
 Both take the same top-level, version-stamped request body:
 
 ```json
-{"label":"Person","property":"name","format_version":2}
+{"label":"Person","property":"name","format_version":3}
 ```
 
 ```text
@@ -427,12 +443,12 @@ On success the wrapper returns **`202 Accepted`** with the `Ddl` response body (
 `/query` DDL returns, only with a 202 rather than 200 status):
 
 ```json
-{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":0,"index_id":0,"generation":0,"state":"building"}}
+{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":0,"index_id":0,"generation":0,"state":"building"}}
 ```
 
 If the operation durably commits but its detailed `Ddl` body cannot be encoded within
 `max_response_bytes`, the response degrades to **`200 OK`** with the payload-free `Committed`
-acknowledgement (`{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"committed"}}`) — never a client error
+acknowledgement (`{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"committed"}}`) — never a client error
 (ADR-037). Duplicate create → `IndexAlreadyExists` / 409; absent drop → `IndexNotFound` / 404.
 
 ### `GET /index-jobs/{id}` response
@@ -440,7 +456,7 @@ acknowledgement (`{"format_version":2,"handle":null,"effective_deadline":null,"b
 A top-level, version-stamped `WireIndexJob`:
 
 ```json
-{"format_version":2,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}
+{"format_version":3,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}
 ```
 
 ```text
@@ -501,7 +517,7 @@ withdraws its mapping, so a dropped generation is absent here even though its te
 id order). No entry/distinct counts.
 
 ```json
-{"format_version":2,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}
+{"format_version":3,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}
 ```
 
 ```text
@@ -532,7 +548,7 @@ interning is permanent, so a name persists even after its last use or a dropped 
 indexes and no counts.
 
 ```json
-{"format_version":2,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}
+{"format_version":3,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}
 ```
 
 ```text
@@ -559,7 +575,7 @@ scans `prop_index`.
 Every ordinary error response has `format_version`, `code`, and `message`:
 
 ```json
-{"format_version":2,"code":"SYNTAX_ERROR","message":"The statement is not valid."}
+{"format_version":3,"code":"SYNTAX_ERROR","message":"The statement is not valid."}
 ```
 
 `message` is exactly the sanitized `grax_core::ErrorCode::public_message()` text. Raw internal error
@@ -607,9 +623,41 @@ enum with an individually pinned spelling:
 | `InternalError` | `INTERNAL_ERROR` |
 | `ResponseBufferOverflow` | `RESPONSE_BUFFER_OVERFLOW` |
 | `SchedulerStopped` | `SCHEDULER_STOPPED` |
+| `StorageUnavailable` | `STORAGE_UNAVAILABLE` |
+| `NotPermitted` | `NOT_PERMITTED` |
 
 The mapping is one-to-one and exhaustive in both directions. Adding a core variant requires adding
 and pinning its wire spelling before the wire crate compiles.
+
+### Refused requests
+
+`NOT_PERMITTED` (HTTP 403, gRPC `PermissionDenied`): "This request is not permitted." The server
+refused the request for who sent it or how it was addressed, and nothing of it ran. Repeating the
+same request does not help. The message is the same whatever the reason; the server's log tells it.
+
+### Refused writes
+
+After a failure that shows the store can no longer write (for instance a full disk, or corruption
+reported by the engine), the store refuses every later write until it is opened again. A refused
+write, `PROFILE` write or index change, whichever route sent it, is answered with
+`STORAGE_UNAVAILABLE` (HTTP 503, gRPC `Unavailable`): "The store cannot accept writes. This request
+was not applied." The request whose failure caused this is not a refusal and keeps that failure's own
+code; it may or may not have been saved.
+
+Repeating a refused request is of no use until the server has been restarted, and a client must not
+repeat it on the status alone: 503 is also sent for conditions that pass. After the restart it is safe
+to repeat **only when no earlier copy of the same write lost its answer**, because the message speaks
+only of the request it answers. A resent copy that carries the same `query_handle` is refused for the
+handle (`InvalidArgument`) before the store is asked, for as long as the server remembers it. The
+server does not remember a handle
+
+- after a restart;
+- after its retention time: 60 seconds more than the maximum deadline or 300 seconds, whichever is
+  longer, from when the statement finished;
+- when more finished statements than its limit have followed, 100,000 by default.
+
+`POST /indexes` and `DELETE /indexes` carry no handle at all. In each of these cases a resent copy of
+a change that was saved can be answered `STORAGE_UNAVAILABLE`, so check before repeating it.
 
 ADR-064 partial PROFILE failures add `partial_plan` with the exact `WirePlanDocument` shape, **when
 that document is representable**. A plan deeper than the frozen `MAX_NESTING_DEPTH` is omitted rather
@@ -619,7 +667,7 @@ Emitting an over-deep document would instead make the whole failure undecodable.
 treats an absent `partial_plan` as "no annotated plan is available", never as a different failure:
 
 ```json
-{"format_version":2,"code":"RESOURCE_LIMIT","message":"The operation exceeded a configured resource limit.","partial_plan":{"segments":[{"id":0,"name":"Projection","args":[],"children":[],"profile":{"rows":2,"work":3,"time_coarse":"17000"}}]}}
+{"format_version":3,"code":"RESOURCE_LIMIT","message":"The operation exceeded a configured resource limit.","partial_plan":{"segments":[{"id":0,"name":"Projection","args":[],"children":[],"profile":{"rows":2,"work":3,"time_coarse":"17000"}}]}}
 ```
 
 For every failure without a partial PROFILE, the `partial_plan` member is omitted entirely; it is
@@ -627,7 +675,7 @@ never `null`. The last-resort body used only if the normal error response itself
 exactly:
 
 ```json
-{"format_version":2,"code":"INTERNAL_ERROR","message":"An internal error occurred."}
+{"format_version":3,"code":"INTERNAL_ERROR","message":"An internal error occurred."}
 ```
 
 It has no `partial_plan` member.
@@ -691,7 +739,7 @@ numbers are stable:
   `edges.len() + 1 == nodes.len()`.
 - `PlanProfile.time_coarse` is a canonical decimal total-nanoseconds string (identical grammar to the
   JSON plan document), because the core duration can exceed a `uint64` of nanoseconds.
-- `ErrorCode` occupies explicit stable nonzero values `1..=39` (declaration order mirrors
+- `ErrorCode` occupies explicit stable nonzero values `1..=41` (declaration order mirrors
   `grax_core::ErrorCode`); `ERROR_CODE_UNSPECIFIED = 0` is never emitted and is rejected on decode.
   Every other enum (`ExecutionMode`, `IndexJobState`, `ServiceState`) likewise reserves `0` for
   `_UNSPECIFIED` and rejects it.
@@ -776,7 +824,8 @@ returned. The settled `ErrorCode` → gRPC `Code` table (independent of the HTTP
 | DeadlineExceeded | DeadlineExceeded | | InvalidConfiguration | FailedPrecondition |
 | Busy | ResourceExhausted | | UnsupportedFile | FailedPrecondition |
 | DatabaseBusy | Unavailable | | MigrationRequired | FailedPrecondition |
-| SchedulerStopped | FailedPrecondition | | | |
+| SchedulerStopped | FailedPrecondition | | StorageUnavailable | Unavailable |
+| NotPermitted | PermissionDenied | | | |
 
 Semantic separations are deliberate: `Busy` (ResourceExhausted) vs `DatabaseBusy` (Unavailable);
 `Cancelled` (Cancelled) vs `DeadlineExceeded` (DeadlineExceeded); corruption/codec (DataLoss) vs
@@ -785,7 +834,7 @@ transient I/O (Unavailable); arithmetic overflow (OutOfRange) not generic Intern
 ### Versioning and limits (protobuf)
 
 `format_version` is required on `RunRequest`, `AdminRequest`, `CancelRequest`, every `RowBatch`,
-every unary response, and every `ErrorDetail`; only `WIRE_VERSION` (`2`) is accepted. For `Run`, the
+every unary response, and every `ErrorDetail`; only `WIRE_VERSION` (`3`) is accepted. For `Run`, the
 adapter validates `grpc-timeout` grammar, format version, the mandatory canonical query handle, an
 explicit-zero deadline check, mode and parameters (missing oneof / duplicate key / nesting / value
 size / entity parameter), then shared deadline normalization, all before execution or admission. The

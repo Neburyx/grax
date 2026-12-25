@@ -1,6 +1,9 @@
 //! What the open store and its scheduler say of their own condition.
 
-use grax_storage::{MemoryPressure, SchedulerObservation, StorageError, StorageHealth};
+use grax_storage::{
+    MemoryPressure, SchedulerObservation, StorageError, StorageHealth, StoreReadCheck,
+    StoreWriteCheck,
+};
 
 use super::Database;
 use crate::Result;
@@ -28,6 +31,29 @@ impl Database {
     #[must_use]
     pub fn latest_commit_failed_io(&self) -> bool {
         self.inner.storage.latest_commit_failed_io()
+    }
+
+    /// Asks the engine, with an empty write, whether it takes writes now. It changes no data, but
+    /// can carry out work the engine has pending. A store with a recorded failure answers from the
+    /// record, and passing promises nothing about the next write.
+    ///
+    /// It can wait behind a writer with no limit, so an async caller must run it on a blocking
+    /// thread.
+    #[must_use]
+    pub fn can_accept_write(&self) -> StoreWriteCheck {
+        self.inner.storage.can_accept_write()
+    }
+
+    /// Reads the first entry of every family. In one family it steps over at most 1,000 stored
+    /// entries without a visible row (deletions, and the versions they cover), then takes the
+    /// family as readable. Passing does not prove that every row can be read: a bad block or a
+    /// single bad file elsewhere goes unseen.
+    ///
+    /// It can wait on the device with no limit, so an async caller must run it on a blocking
+    /// thread.
+    #[must_use]
+    pub fn can_read(&self) -> StoreReadCheck {
+        self.inner.storage.can_read()
     }
 
     /// The store's memory pressure now; see [`MemoryPressure`].

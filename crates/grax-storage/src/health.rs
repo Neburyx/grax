@@ -30,6 +30,26 @@ pub enum StallSignal {
     Unknown,
 }
 
+/// Whether the store can accept a write, as
+/// [`Database::can_accept_write`](crate::Database::can_accept_write) found it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum StoreWriteCheck {
+    Passed,
+    /// The engine is holding writers back. Not a failure.
+    Stalled,
+    /// Writes would fail, for this reason.
+    Refused(StorageError),
+}
+
+/// Whether the store can be read, as [`Database::can_read`](crate::Database::can_read) found it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum StoreReadCheck {
+    Passed,
+    Failed(StorageError),
+}
+
 /// One reading of a store's condition, as [`Database::storage_health`](crate::Database::storage_health)
 /// returns it.
 #[derive(Debug, Clone)]

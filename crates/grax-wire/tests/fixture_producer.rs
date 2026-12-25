@@ -585,10 +585,12 @@ fn error_name(code: WireErrorCode) -> &'static str {
         InternalError => "internal_error",
         ResponseBufferOverflow => "response_buffer_overflow",
         SchedulerStopped => "scheduler_stopped",
+        StorageUnavailable => "storage_unavailable",
+        NotPermitted => "not_permitted",
     }
 }
 
-/// Enumerated apart from the producer: protobuf codes 1..=39 mirror the codes in order
+/// Enumerated apart from the producer: protobuf codes 1..=41 mirror the codes in order
 /// (`grax.proto:384-386`).
 fn every_error_code() -> Vec<WireErrorCode> {
     (1..)
@@ -613,7 +615,7 @@ fn public_failure(code: WireErrorCode) -> ConsumerFailure {
 #[test]
 fn every_error_code_has_a_json_case_and_a_twin() {
     let codes = every_error_code();
-    assert_eq!(codes.len(), 39);
+    assert_eq!(codes.len(), 41);
     let cases = all_cases();
     let expected = expected_ids("error", codes.iter().map(|code| (error_name(*code), true)));
     assert_eq!(
@@ -681,27 +683,27 @@ fn tier_three_error_files_are_reproduced_byte_for_byte() {
     let anchors: [(&str, &[u8]); 6] = [
         (
             "error.unsupported_file",
-            br#"{"format_version":2,"code":"UNSUPPORTED_FILE","message":"The database file layout is unsupported."}"#,
+            br#"{"format_version":3,"code":"UNSUPPORTED_FILE","message":"The database file layout is unsupported."}"#,
         ),
         (
             "error.unsupported_file.protobuf",
-            b"\x08\x02\x10\x18\x1a\x28The database file layout is unsupported.",
+            b"\x08\x03\x10\x18\x1a\x28The database file layout is unsupported.",
         ),
         (
             "error.unsupported_statement",
-            br#"{"format_version":2,"code":"UNSUPPORTED_STATEMENT","message":"The statement uses an unsupported feature."}"#,
+            br#"{"format_version":3,"code":"UNSUPPORTED_STATEMENT","message":"The statement uses an unsupported feature."}"#,
         ),
         (
             "error.unsupported_statement.protobuf",
-            b"\x08\x02\x10\x02\x1a\x2aThe statement uses an unsupported feature.",
+            b"\x08\x03\x10\x02\x1a\x2aThe statement uses an unsupported feature.",
         ),
         (
             "error.unsupported_version",
-            br#"{"format_version":2,"code":"UNSUPPORTED_VERSION","message":"The wire format version is not supported."}"#,
+            br#"{"format_version":3,"code":"UNSUPPORTED_VERSION","message":"The wire format version is not supported."}"#,
         ),
         (
             "error.unsupported_version.protobuf",
-            b"\x08\x02\x10\x03\x1a\x29The wire format version is not supported.",
+            b"\x08\x03\x10\x03\x1a\x29The wire format version is not supported.",
         ),
     ];
     let lengths: Vec<usize> = anchors.iter().map(|(_, bytes)| bytes.len()).collect();
@@ -840,19 +842,19 @@ fn response_and_ndjson_cases_decode_with_their_twins() {
     let literals = [
         (
             "response.ddl",
-            r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":0,"index_id":0,"generation":0,"state":"building"}}"#,
+            r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":0,"index_id":0,"generation":0,"state":"building"}}"#,
         ),
         (
             "response.plan",
-            r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Create","args":[],"children":[{"id":1,"name":"Unit","args":[],"children":[],"profile":{"rows":1,"work":0,"time_coarse":"458"}}],"profile":{"rows":1,"work":0,"time_coarse":"294750"}}]}}}"#,
+            r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Create","args":[],"children":[{"id":1,"name":"Unit","args":[],"children":[],"profile":{"rows":1,"work":0,"time_coarse":"458"}}],"profile":{"rows":1,"work":0,"time_coarse":"294750"}}]}}}"#,
         ),
         (
             "response.committed",
-            r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}"#,
+            r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}"#,
         ),
         (
             "response.write",
-            r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"write","columns":["created"],"rows":[[1]],"stats":{"rows_returned":1}}}"#,
+            r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"write","columns":["created"],"rows":[[1]],"stats":{"rows_returned":1}}}"#,
         ),
     ];
     for (id, literal) in literals {
@@ -873,9 +875,9 @@ fn response_and_ndjson_cases_decode_with_their_twins() {
 
 // ---- the Health and Admin families ------------------------------------------------------------
 
-/// Tier-3 `health/capability_populated.json`, recorded whole at
-/// `bench/claim-surface-inventory.json:190353-190362`; copied from `tests/health_capabilities.rs:59`.
-const HEALTH_POPULATED: &str = r#"{"format_version":2,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":2,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]}}"#;
+/// Tier-3 `health/capability_populated.json`, the whole file; copied from `HEALTH_FIXTURE` in
+/// `tests/health_capabilities.rs`.
+const HEALTH_POPULATED: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0"}"#;
 
 type Decodes = fn(&[u8]) -> bool;
 
@@ -908,24 +910,24 @@ fn health_and_admin_cases_decode_with_their_twins() {
     let literals = [
         (
             "health.capability_default",
-            r#"{"format_version":2,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":2,"entries":[]}}"#,
+            r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0"}"#,
         ),
         ("health.capability_populated", HEALTH_POPULATED),
         (
             "admin.index_ddl_request",
-            r#"{"label":"Person","property":"name","format_version":2}"#,
+            r#"{"label":"Person","property":"name","format_version":3}"#,
         ),
         (
             "admin.index_job",
-            r#"{"format_version":2,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}"#,
+            r#"{"format_version":3,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}"#,
         ),
         (
             "admin.index_list",
-            r#"{"format_version":2,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}"#,
+            r#"{"format_version":3,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}"#,
         ),
         (
             "admin.schema",
-            r#"{"format_version":2,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}"#,
+            r#"{"format_version":3,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}"#,
         ),
     ];
     for (id, literal) in literals {
@@ -968,7 +970,7 @@ fn health_and_admin_cases_decode_with_their_twins() {
 
 #[test]
 fn health_capability_populated_is_the_tier_three_file() {
-    assert_eq!(HEALTH_POPULATED.len(), 288, "the recorded sentence_end");
+    assert_eq!(HEALTH_POPULATED.len(), 358, "the whole file");
     let cases = all_cases();
     assert_eq!(
         case(&cases, "health.capability_populated").bytes,
@@ -1034,13 +1036,13 @@ fn control_documents_decode_with_their_twins() {
         ),
         (
             "cancel_request",
-            r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}"#,
+            r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","control":{"reserved":{}}}"#,
             |b| json_of(decode_cancel_request(b)),
             Some(|b| json_of(proto::proto_to_cancel_request(&decoded(b)))),
         ),
         (
             "cancel_response",
-            r#"{"format_version":2}"#,
+            r#"{"format_version":3}"#,
             |b| json_of(from_json::<WireCancelResponse>(text(b))),
             Some(|b| json_of(proto::proto_to_cancel_response(&decoded(b)))),
         ),
@@ -1064,7 +1066,7 @@ fn control_documents_decode_with_their_twins() {
         ),
         (
             "capability_advertisement",
-            r#"{"format_version":2,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]}"#,
+            r#"{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]}"#,
             |b| json_of(from_json::<WireCapabilityAdvertisement>(text(b))),
             Some(|b| json_of(proto::proto_to_capability_advertisement(&decoded(b)))),
         ),
@@ -1072,18 +1074,18 @@ fn control_documents_decode_with_their_twins() {
     let present = r#""handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false}"#;
     let reason = |reason: &str| {
         format!(
-            r#"{{"format_version":2,{present},"body":{{"kind":"reason","reason":"{reason}","stats":{{"rows_returned":1}}}}}}"#
+            r#"{{"format_version":3,{present},"body":{{"kind":"reason","reason":"{reason}","stats":{{"rows_returned":1}}}}}}"#
         )
     };
     let terminals = [
         (
             "terminal_clean",
-            r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":3}}}"#.to_owned(),
+            r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":3}}}"#.to_owned(),
         ),
         (
             "terminal_error",
             format!(
-                r#"{{"format_version":2,{present},"body":{{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}}}"#
+                r#"{{"format_version":3,{present},"body":{{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}}}"#
             ),
         ),
         ("terminal_reason_administrative_termination", reason("administrative_termination")),
@@ -1220,11 +1222,11 @@ fn control_stream_mid_stream_error_is_an_in_band_error_terminal() {
     let cases = all_cases();
     let stream = case(&cases, "control.stream_mid_stream_error");
     let literal = concat!(
-        r#"{"kind":"header","format_version":2,"columns":["n"]}"#,
+        r#"{"kind":"header","format_version":3,"columns":["n"]}"#,
         "\n",
         r#"{"kind":"row","values":[1]}"#,
         "\n",
-        r#"{"kind":"terminal","format_version":2,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false},"body":{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}"#,
+        r#"{"kind":"terminal","format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false},"body":{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}"#,
         "\n",
     );
     assert_eq!(text(&stream.bytes), literal);
@@ -1373,8 +1375,8 @@ fn unsupported_version_json_cases_are_refused_by_their_strict_decoders() {
         );
         // Only the version differs from the valid case.
         let mut document = generic_json(&rewritten.bytes);
-        assert_eq!(document["format_version"], 1, "{}", rewritten.id);
-        document["format_version"] = 2.into();
+        assert_eq!(document["format_version"], 2, "{}", rewritten.id);
+        document["format_version"] = 3.into();
         assert_eq!(document, generic_json(&valid.bytes), "{}", rewritten.id);
     }
 
@@ -1403,8 +1405,8 @@ fn unsupported_version_protobuf_cases_are_refused_by_their_strict_decoders() {
             "{id}"
         );
         // `format_version` is field 1 of every versioned message, so prost encodes it first.
-        let tail = valid.bytes.strip_prefix(b"\x08\x02").expect(&valid.id);
-        assert_eq!(rewritten.bytes, [b"\x08\x01", tail].concat(), "{id}");
+        let tail = valid.bytes.strip_prefix(b"\x08\x03").expect(&valid.id);
+        assert_eq!(rewritten.bytes, [b"\x08\x02", tail].concat(), "{id}");
     }
 }
 
@@ -1504,11 +1506,11 @@ fn tier_three_entries(count: usize) -> String {
 fn capability_entry_bounds_hold_at_64_and_65() {
     // Rebuilt tier-3 files; sha256 equal to the recorded `source_sha256` (pass plan).
     let tier_three_exact = format!(
-        r#"{{"format_version":2,"entries":[{}]}}"#,
+        r#"{{"format_version":3,"entries":[{}]}}"#,
         tier_three_entries(64)
     );
     let tier_three_one_over = format!(
-        r#"{{"entries":[{}],"format_version":2}}"#,
+        r#"{{"entries":[{}],"format_version":3}}"#,
         tier_three_entries(65)
     );
     assert_eq!(tier_three_exact.len(), 3286, "the recorded sentence_end");

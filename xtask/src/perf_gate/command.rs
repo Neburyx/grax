@@ -35,6 +35,10 @@ use crate::coverage_diff::git_base::git_stdout;
 pub const USAGE: &str = "usage: cargo xtask perf-gate --baseline p5 --contract <path> \
      --hard-floors <HF-1,...> --on-miss require-adr-amendment | perf-gate --r10 --before <dir> --after <dir>";
 
+/// The first line of every report: what the reports compared do not say.
+const NOTE: &str =
+    "The output names no storage engine and is not for comparisons or published figures.";
+
 /// What one invocation printed and how it exited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -138,7 +142,7 @@ fn hard_floors(root: &Path, args: &HardFloorArgs) -> Outcome {
     match report::render(&report) {
         Ok(text) => Outcome {
             code: if report.allowed { 0 } else { 1 },
-            stdout: text,
+            stdout: format!("{NOTE}\n{text}"),
             stderr: String::new(),
         },
         Err(error) => Outcome::failed("report", error),
@@ -150,7 +154,7 @@ fn r10_comparison(root: &Path, before: &str, after: &str) -> Outcome {
     match r10::compare(root, before, after) {
         Ok(comparison) => Outcome {
             code: if comparison.passed() { 0 } else { 1 },
-            stdout: comparison.render(before, after),
+            stdout: format!("{NOTE}\n{}", comparison.render(before, after)),
             stderr: String::new(),
         },
         Err(error) => Outcome::failed("r10", error),
@@ -262,7 +266,11 @@ pub(crate) mod tests {
         let outcome = fixture.run(&FORM_A);
         assert_eq!(outcome.code, 0, "{outcome:?}");
         assert_eq!(outcome.stderr, "");
-        assert_eq!(outcome.stdout.lines().count(), 8);
+        assert_eq!(outcome.stdout.lines().count(), 9);
+        assert_eq!(
+            outcome.stdout.lines().next(),
+            Some("The output names no storage engine and is not for comparisons or published figures.")
+        );
         assert!(outcome
             .stdout
             .ends_with("require-adr-amendment: allowed (6/6 pass)\n"));
@@ -466,6 +474,7 @@ pub(crate) mod tests {
         assert!(outcome
             .stdout
             .ends_with("perf-gate r10: pass (7/7 within tolerance)\n"));
+        assert_eq!(outcome.stdout.lines().next(), Some(NOTE));
         // A threshold miss prints the comparison and exits 1.
         let mut load = imdb_load();
         load["title_rate_per_sec"] = json!(400.0);

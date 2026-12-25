@@ -77,6 +77,7 @@ fn unused_port() -> u16 {
 }
 
 fn start_server(authority: &TemporaryCleanupAuthority, port: u16) -> RunningTemporaryProcess {
+    let log = temp_file("server", "log");
     let server = RunningTemporaryProcess::spawn(authority, |db| {
         Command::new(env!("CARGO_BIN_EXE_grax-serve"))
             .args([
@@ -94,7 +95,7 @@ fn start_server(authority: &TemporaryCleanupAuthority, port: u16) -> RunningTemp
                 "8192",
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log.0).expect("create server log"))
             .spawn()
     })
     .expect("spawn real HTTP server");
@@ -105,7 +106,14 @@ fn start_server(authority: &TemporaryCleanupAuthority, port: u16) -> RunningTemp
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("real HTTP server did not bind");
+    let state = match server.wait_timeout(Duration::ZERO) {
+        Ok(exited) => format!("exited: {}", exited.status()),
+        Err(error) => format!("not exited: {error}"),
+    };
+    panic!(
+        "real HTTP server did not bind; {state}\nerror output:\n{}",
+        String::from_utf8_lossy(&std::fs::read(&log.0).unwrap_or_default())
+    );
 }
 
 #[test]
@@ -195,7 +203,7 @@ class Connection:
         expected = {"timeout_ms": 300000} if explicit else None
         assert request["requested_deadline"] == expected
         assert request["mode"] == "read" and request["framing"] == "json"
-        assert request["format_version"] == 2
+        assert request["format_version"] == 3
         self.handles.append(handle)
         self.deadlines.append(request["requested_deadline"])
     def getresponse(self):
@@ -205,7 +213,7 @@ class Connection:
         deadline = {"timeout_ms": timeout_ms, "clamped": False}
         body = {"kind": "rows", "columns": ["n"], "rows": [[1]],
                 "stats": {"rows_returned": 1}}
-        document = {"format_version": 2, "handle": handle,
+        document = {"format_version": 3, "handle": handle,
                     "effective_deadline": deadline, "body": body}
         if self.case == "handle": document["handle"] = "AAAAAAAAAAAAAAAAAAAAAA"
         if self.case == "deadline": document["effective_deadline"] = {"timeout_ms": 0,

@@ -167,6 +167,9 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
         // Transient unavailability (distinct from client-retryable `Busy`).
         ErrorCode::DatabaseBusy => Code::Unavailable,
         ErrorCode::IoError => Code::Unavailable,
+        ErrorCode::StorageUnavailable => Code::Unavailable,
+        // Refused for who asked or how the request was addressed.
+        ErrorCode::NotPermitted => Code::PermissionDenied,
         // Not found.
         ErrorCode::NodeNotFound => Code::NotFound,
         ErrorCode::EdgeNotFound => Code::NotFound,
@@ -1448,6 +1451,12 @@ impl Grax for GrpcAdapter {
         &self,
         request: Request<proto::AdminRequest>,
     ) -> Result<Response<proto::HealthResponse>, Status> {
+        #[cfg(test)]
+        assert!(
+            !crate::listener::PANIC_IN_GRPC_CONNECTION.load(std::sync::atomic::Ordering::SeqCst),
+            "{}",
+            crate::listener::MARKER
+        );
         let request_id = self.resolve_request_id(request.metadata());
         let start = Instant::now();
         let deadline = parse_deadline(request.metadata());
@@ -1549,6 +1558,7 @@ impl GrpcAdapter {
         }
         let svc = &self.service;
         let capabilities = svc.capability_snapshot_state().advertisement()?.clone();
+        let identity = grax::build_identity();
         let wire = WireHealthResponse {
             format_version: WIRE_VERSION,
             // Delegates to the one shared, wildcard-free projection (`admin::health_service_state_to_wire`,
@@ -1563,6 +1573,9 @@ impl GrpcAdapter {
             scheduler_id: svc.scheduler_id(),
             config_fingerprint: svc.config_fingerprint(),
             capabilities,
+            storage_engine: identity.storage_engine.persisted_name().to_owned(),
+            schema_version: identity.schema_version,
+            build_version: identity.build_version.to_owned(),
         };
         let response = proto::wire_health_to_proto(&wire);
         if proto::message_encoded_len(&response) > MAX_HEALTH_RESPONSE_ENCODED_BYTES {
@@ -2117,6 +2130,15 @@ pub(crate) async fn spawn_grpc_listener(
 ) -> Result<GrpcListenerJoin, GrpcListenerError> {
     let (listener, addr) = bind_grpc_listener(&cfg).await?;
     let graceful = build_grpc_graceful(listener, service, cfg); // subscribe + adapter build run HERE, synchronously
+    #[cfg(test)]
+    let graceful = async move {
+        assert!(
+            !crate::listener::PANIC_IN_GRPC_LISTENER.load(std::sync::atomic::Ordering::SeqCst),
+            "{}",
+            crate::listener::MARKER
+        );
+        graceful.await
+    };
     let handle = tokio::spawn(crate::listener::logging_failure(graceful));
     Ok(GrpcListenerJoin { handle, addr })
 }
@@ -2817,17 +2839,20 @@ mod phase5_tests {
         let adapter = GrpcAdapter::new(service, GrpcConfig::default());
         let expired = Ok(Some(Deadline::after(Duration::ZERO)));
 
-        let unsupported = proto::CancelRequest {
-            format_version: WIRE_VERSION.0 + 1,
-            handle: None,
-            control: None,
-        };
-        assert_eq!(
-            adapter
-                .cancel_inner(&unsupported, expired)
-                .expect_err("unsupported version wins"),
-            ErrorCode::UnsupportedVersion
-        );
+        for format_version in [WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1] {
+            let unsupported = proto::CancelRequest {
+                format_version,
+                handle: None,
+                control: None,
+            };
+            assert_eq!(
+                adapter
+                    .cancel_inner(&unsupported, expired)
+                    .expect_err("unsupported version wins"),
+                ErrorCode::UnsupportedVersion,
+                "{format_version}"
+            );
+        }
 
         let malformed = proto::CancelRequest {
             format_version: WIRE_VERSION.0,
@@ -4507,6 +4532,7 @@ mod phase5_tests {
         let app = HttpAdapter::new(service, 1_000_000, crate::http::DEFAULT_MAX_REQUEST_BYTES)
             .into_router();
         let request = http::Request::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri("/health")
             .body(axum::body::Body::empty())

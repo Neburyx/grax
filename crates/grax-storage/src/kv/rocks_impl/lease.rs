@@ -175,6 +175,7 @@ impl RocksSnapshotHandle {
     /// carry the snapshot (a raw pointer with no lifetime) never leave this file: each is built,
     /// used and dropped inside an operation that borrows the handle.
     pub(super) fn get(&self, family: CfId, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.lease.latch.forced_read()?;
         let db = self.db();
         let family_handle = bound_family(db, family)?;
         db.get_cf_opt(&family_handle, key, &self.lease.read_options())
@@ -188,6 +189,7 @@ impl RocksSnapshotHandle {
         key: &[u8],
         inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
+        self.lease.latch.forced_read()?;
         let db = self.db();
         let family_handle = bound_family(db, family)?;
         let value = db
@@ -198,6 +200,7 @@ impl RocksSnapshotHandle {
 
     /// The number of rows in `family` at this lease's snapshot, by iterating them.
     pub(super) fn count(&self, family: CfId) -> Result<u64, StorageError> {
+        self.lease.latch.forced_read()?;
         let db = self.db();
         let family_handle = bound_family(db, family)?;
         let mut iter = db.raw_iterator_cf_opt(&family_handle, self.lease.read_options());

@@ -35,7 +35,7 @@ const halfRead: Answer = async (signal) =>
   new Response(
     new ReadableStream({
       start(stream) {
-        stream.enqueue(new TextEncoder().encode('{"format_version":3'));
+        stream.enqueue(new TextEncoder().encode('{"format_version":4'));
         signal.addEventListener('abort', () =>
           stream.error(new DOMException('aborted', 'AbortError')),
         );
@@ -64,7 +64,7 @@ describe('the cancel request', () => {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: '{"format_version":2,"handle":"ABEiM0RVZneImaq7zN3u_w","control":{"reserved":{}}}',
+        body: '{"format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","control":{"reserved":{}}}',
         cache: 'no-store',
         redirect: 'error',
         signal: expect.any(AbortSignal),
@@ -151,7 +151,7 @@ describe('the cancel request', () => {
     ['an acknowledgement', answers(ack), false],
     ['an acknowledgement of another version', answers(OTHER), true],
     ['a refusal', answers(error('INVALID_ARGUMENT', INVALID), 400), false],
-    ['a refusal of another version', answers(error('INVALID_ARGUMENT', INVALID, 3), 400), true],
+    ['a refusal of another version', answers(error('INVALID_ARGUMENT', INVALID, 4), 400), true],
     ['another version at another status', answers(OTHER, 503), true],
     ['the word that ours is not read', answers(error('UNSUPPORTED_VERSION', UNREAD), 400), true],
     ['that word at 200', answers(error('UNSUPPORTED_VERSION', UNREAD)), false],
@@ -160,10 +160,10 @@ describe('the cancel request', () => {
     ['no body', answers(null, 502), false],
     ['what is no JSON', answers('<html>'), false],
     ['what is not UTF-8', answers(Uint8Array.of(0x7b, 0xff, 0x7d)), false],
-    ['a document cut short', answers('{"format_version":3'), false],
+    ['a document cut short', answers('{"format_version":4'), false],
     [
       'that word in a document with no message',
-      answers('{"format_version":2,"code":"UNSUPPORTED_VERSION"}', 400),
+      answers('{"format_version":3,"code":"UNSUPPORTED_VERSION"}', 400),
       false,
     ],
     ['a body that breaks', broken, false],

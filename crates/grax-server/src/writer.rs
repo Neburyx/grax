@@ -670,7 +670,8 @@ impl AwaitedWrite {
     }
 }
 
-/// The writes a hosted shutdown waited for, as they were when its report was published.
+/// The writes a hosted shutdown waited for, as they were when its report was published, or, from a
+/// [`LateClose`](crate::LateClose), when they were read again after the durable work had finished.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WritesAtShutdown {
     entries: Vec<AwaitedWrite>,
@@ -1515,6 +1516,9 @@ struct WriterLaneInner {
     /// Test-only observation of real `SyncSender::try_send` invocations.
     #[cfg(test)]
     try_send_invocations: Option<Arc<AtomicUsize>>,
+    /// Test-only one-shot panic between marking the query and offering its job.
+    #[cfg(test)]
+    panic_before_send: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The one-time join outcome state machine guarded by [`WriterLaneInner::join`] (Phase 5 Slice 20.2
@@ -1582,6 +1586,8 @@ impl WriterLane {
         let pre_submission_hold = hook.pre_submission_hold.clone();
         #[cfg(test)]
         let try_send_invocations = hook.try_send_invocations.clone();
+        #[cfg(test)]
+        let panic_before_send = Arc::clone(&hook.panic_before_send);
         // Moved into `writer_loop` SEPARATELY from the rest of the (not-yet-constructed) shared inner —
         // the writer thread never holds an `Arc<WriterLaneInner>` (Phase 5 Slice 20.2 S3p; see the type
         // doc on `WriterLaneInner`).
@@ -1613,6 +1619,8 @@ impl WriterLane {
                 pre_submission_hold,
                 #[cfg(test)]
                 try_send_invocations,
+                #[cfg(test)]
+                panic_before_send,
             }),
         })
     }
@@ -1995,6 +2003,17 @@ impl WriterLane {
             }
         };
 
+        // Marked before the job can start, so an unwind from here on leaves the handle counted as a
+        // write's. This is the only way into the writer queue.
+        if let Some(query) = &disconnect_query {
+            query.mark_may_have_written();
+        }
+        #[cfg(test)]
+        assert!(
+            !self.inner.panic_before_send.swap(false, Ordering::SeqCst),
+            "injected panic before the submission"
+        );
+
         // 3. Bounded FIFO submission (Decision D2). Lock `tx` ONLY around the non-blocking `try_send`
         //    (Phase 5 Slice 20.2 S3p — never clone the sender out, never hold the lock longer than this
         //    call, since `try_send` never waits for capacity). If `close()` has already taken the
@@ -2018,6 +2037,9 @@ impl WriterLane {
         };
         drop(submission_guard);
         if let Err((job, error)) = send_result {
+            if let Some(query) = &disconnect_query {
+                query.mark_job_refused();
+            }
             job.disarm_unaccepted();
             return Err(error);
         }
@@ -3154,6 +3176,7 @@ fn process_batch(
                 // fails immediately and clearly too: the channel's `rx` drops with this thread's
                 // stack, so `tx.try_send` reports `Disconnected`, mapped the same way. No caller
                 // hangs and no caller receives a wrong answer.
+                crate::panic_hook::report_rethrown_panic();
                 std::panic::resume_unwind(payload);
             }
             // The two LEGAL states, both already correct: (a) every slot empty -- the panic
@@ -3626,6 +3649,8 @@ pub(crate) struct WriterHook {
     pub(crate) pre_submission_hold: Option<Arc<Latch>>,
     /// If set, increments immediately before each real bounded-channel `try_send` call.
     pub(crate) try_send_invocations: Option<Arc<AtomicUsize>>,
+    /// A ONE-SHOT panic on the submitting task, after the query is marked and before `try_send`.
+    pub(crate) panic_before_send: Arc<std::sync::atomic::AtomicBool>,
     /// If set, each job records its `src` here at START (dequeued, counter already +1), so a test can
     /// assert FIFO start order.
     pub(crate) start_log: Option<Arc<std::sync::Mutex<Vec<String>>>>,
@@ -3726,6 +3751,7 @@ impl Default for WriterHook {
             capture_token: crate::querylog_capture::CaptureToken::current(),
             pre_submission_hold: None,
             try_send_invocations: None,
+            panic_before_send: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             start_log: None,
             entry_latch: None,
             pre_drive_latch: None,
@@ -4506,6 +4532,7 @@ mod phase5_tests {
             record: Arc::default(),
             pre_submission_hold: None,
             try_send_invocations: None,
+            panic_before_send: Arc::default(),
         };
         WriterLane {
             inner: Arc::new(inner),
@@ -5243,6 +5270,38 @@ mod write_record_tests {
 
     fn writes(report: &ShutdownReport) -> &WritesAtShutdown {
         report.writes_at_shutdown().expect("the record was on")
+    }
+
+    #[test]
+    fn writes_sharing_a_commit_on_a_store_that_takes_none_are_each_told_so() {
+        bounded(|| {
+            let (_scratch, db, plan) = Scratch::create("refused-batch");
+            let first = Hold::new();
+            let members = Arc::new(Mutex::new(Vec::new()));
+            let hook = WriterHook {
+                entry_latch: first.share(),
+                all_member_handles: Some(Arc::clone(&members)),
+                mute_events: true,
+                ..WriterHook::default()
+            };
+            let service = ExecutionService::start_hosted_with_writer_hook(db, config(3, 3), hook)
+                .expect("start");
+            let _open_first = first.opener();
+
+            let failing = write(&service, "failing");
+            first.wait();
+            let (a, b) = (write(&service, "a"), write(&service, "b"));
+            plan.arm_next_commit_failure_with_status(
+                grax_storage::FaultStatusKind::Io,
+                "IO error: No space left on device".to_owned(),
+            );
+            first.open();
+
+            assert_eq!(finish(failing), Err(ErrorCode::IoError));
+            assert_eq!(finish(a), Err(ErrorCode::StorageUnavailable));
+            assert_eq!(finish(b), Err(ErrorCode::StorageUnavailable));
+            assert_eq!(members.lock().unwrap().len(), 2, "the two shared a commit");
+        });
     }
 
     #[test]

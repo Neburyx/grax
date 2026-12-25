@@ -43,6 +43,7 @@ pub(super) fn read_guard(
     handle: &impl AsColumnFamilyRef,
     key: &[u8],
 ) -> Result<Option<RocksValueGuard>, StorageError> {
+    latch.forced_read()?;
     Ok(txn
         .get_cf(handle, key)
         .map_err(|error| latch.engine_status(&error, Site::Read))?
@@ -126,6 +127,7 @@ impl PointRead for RocksLocalRead<'_> {
                 "local read family {family:?} is outside the explicit point-read boundary"
             )));
         }
+        self.owner.latch.forced_read()?;
         let handle = self.owner.family_handle(family)?;
         let _live = self.live.enter();
         let value = self
@@ -150,8 +152,8 @@ mod tests {
     use crate::kv::write::WriteSession;
 
     #[test]
-    fn local_read_point_reads_cover_exactly_nineteen_families() {
-        assert_eq!(CfId::ALL.len() - LOCAL_POINT_UNSUPPORTED.len(), 19);
+    fn local_read_point_reads_cover_exactly_twenty_families() {
+        assert_eq!(CfId::ALL.len() - LOCAL_POINT_UNSUPPORTED.len(), 20);
         let dir = ScratchDir::new();
         let owner = fresh_owner(&dir);
 

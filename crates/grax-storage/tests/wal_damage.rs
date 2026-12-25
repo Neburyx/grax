@@ -46,8 +46,8 @@ fn contents(index: usize) -> (Vec<LabelId>, PropMap) {
     (vec![LabelId(1 + index as u32)], props)
 }
 
-/// A closed store whose acknowledged commits are only in its log, with the log's byte range for
-/// the last commit. Every precondition is asserted, so a fixture that cannot show them fails.
+/// A released store, never closed, whose commits are only in its log, with the byte range of
+/// the last one. Every precondition is asserted, so a fixture that cannot show them fails.
 fn build(label: &str) -> Built {
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(label).unwrap());
@@ -76,7 +76,7 @@ fn build(label: &str) -> Built {
     drop(owned);
     assert!(
         files_with(&path, "sst").is_empty(),
-        "a clean close flushed no table file"
+        "releasing the handle flushed no table file"
     );
     let end = listings.len() - 1;
     Built {

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Verify and package one authoritative dedicated-host R16 run."""
+"""Verify and package one authoritative dedicated-host R16 run.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 from __future__ import annotations
 

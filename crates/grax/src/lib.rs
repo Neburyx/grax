@@ -64,7 +64,7 @@ pub use grax_storage::{
 pub use grax_storage::{CloseError, CloseLimits, CloseReport};
 pub use grax_storage::{
     MemoryPressure, PressureKind, PressureSignal, PressureState, SchedulerObservation, StallSignal,
-    StorageHealth, StorageHealthState, Unverified,
+    StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck, Unverified,
 };
 /// Scheduler configuration and lifecycle state, plus the bounded-write caps ([`WriteLimits`])
 /// applied to every explicit [`WriteTxn`], for the in-process database facade.
@@ -100,6 +100,24 @@ pub use result_set::ResultSet;
 /// Crate version (also the CLI/wire version surface).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// What this build is. A database it has open is of this engine and at this schema version, since
+/// both are checked at open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BuildIdentity {
+    pub storage_engine: EngineIdentity,
+    pub schema_version: u32,
+    pub build_version: &'static str,
+}
+
+/// The identity of this build; reads no database.
+pub fn build_identity() -> BuildIdentity {
+    BuildIdentity {
+        storage_engine: EngineIdentity::of_this_build(),
+        schema_version: grax_storage::tables::SCHEMA_VERSION,
+        build_version: VERSION,
+    }
+}
+
 // Public re-exports of the core type system.
 pub use grax_core::{
     cmp, resource, ActiveServiceClaim, ActiveServiceGuard, CancellationToken, CapabilityEntry,
@@ -108,9 +126,18 @@ pub use grax_core::{
     MemoryOwner, NodeId, NodeSnapshot, PathSnapshot, PropKeyId, PropMap, RelTypeId, Reservation,
     ResourceLimit, ResultCell, Value,
 };
+
 /// Inspect the one engine-owned, bounded R14 capability matrix. This facade delegates to the query
 /// producer and therefore owns no capability identifiers, status facts, limits, or exclusions.
 pub use grax_query::{production_capability_matrix as capabilities, CapabilityMatrixError};
+/// The limits, the reports and the refusals of [`Database::maintain_with_cancel`] and
+/// [`Database::backup_with_cancel`], and the types their fields hold.
+pub use grax_storage::{
+    BackupCost, BackupLimits, BackupReport, CancellationBoundary, EngineIdentity,
+    FilesChangedUnknown, MaintenanceBusy, MaintenanceCause, MaintenanceEnd, MaintenanceError,
+    MaintenanceFigure, MaintenanceLimits, MaintenanceOutcome, MaintenanceReport, MaintenanceStage,
+    MeasurementAvailability, Observed, StoppedAt, StorageError,
+};
 
 /// The unified Grax error — each layer's `thiserror` enum folds in here. Note that a
 /// `grax_storage::StorageError` can surface either directly as [`Error::Storage`] (from planning,

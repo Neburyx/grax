@@ -4,10 +4,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::overrides::{decode_overrides, DecodedOverrides};
+use super::parser::{ExtendedSlot, SHUTDOWN_KEY_COUNT};
 use super::{
-    BootstrapConfig, BootstrapConfigKey, BootstrapFileLayer, BootstrapLogDestination,
-    BootstrapLogFormat, BootstrapLogging, BootstrapOverride, BootstrapOverrideError,
-    BootstrapOverrideSource,
+    BootstrapConfig, BootstrapConfigKey, BootstrapExtendedKey, BootstrapFileLayer,
+    BootstrapLogDestination, BootstrapLogFormat, BootstrapLogging, BootstrapOverride,
+    BootstrapOverrideError, BootstrapOverrideSource,
 };
 
 /// The bounded winning layer for one schema-v1 value.
@@ -28,12 +29,30 @@ pub enum BootstrapValueSource {
 pub struct ResolvedBootstrapCandidate {
     config: BootstrapConfig,
     sources: [BootstrapValueSource; 8],
+    grpc_listen_source: BootstrapValueSource,
+    shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
+    close_time_limit_source: BootstrapValueSource,
+    backup_root_source: BootstrapValueSource,
 }
 
 impl ResolvedBootstrapCandidate {
     /// Return bounded provenance for a value key; sections and the root have none.
     pub fn source_for(&self, key: BootstrapConfigKey) -> Option<BootstrapValueSource> {
         source_index(key).map(|index| self.sources[index])
+    }
+
+    pub(super) fn extended_source_for(&self, key: BootstrapExtendedKey) -> BootstrapValueSource {
+        match key.slot() {
+            ExtendedSlot::GrpcListen => self.grpc_listen_source,
+            ExtendedSlot::Shutdown(place) => self.shutdown_sources[place],
+            ExtendedSlot::CloseTimeLimit => self.close_time_limit_source,
+            ExtendedSlot::BackupRoot => self.backup_root_source,
+        }
+    }
+
+    /// Replace a configured backup root by the form validation resolved it to.
+    pub(super) fn resolve_backup_root(&mut self, resolved: PathBuf) {
+        self.config.backup_root = Some(resolved);
     }
 
     pub(super) fn config(&self) -> &BootstrapConfig {
@@ -46,6 +65,10 @@ impl fmt::Debug for ResolvedBootstrapCandidate {
         f.debug_struct("ResolvedBootstrapCandidate")
             .field("config", &self.config)
             .field("sources", &self.sources)
+            .field("grpc_listen_source", &self.grpc_listen_source)
+            .field("shutdown_sources", &self.shutdown_sources)
+            .field("close_time_limit_source", &self.close_time_limit_source)
+            .field("backup_root_source", &self.backup_root_source)
             .finish()
     }
 }
@@ -77,6 +100,14 @@ struct Working {
     default_deadline: Duration,
     max_deadline: Duration,
     sources: [BootstrapValueSource; 8],
+    grpc_listen: SocketAddr,
+    grpc_listen_source: BootstrapValueSource,
+    shutdown: [Duration; SHUTDOWN_KEY_COUNT],
+    close_time_limit: Duration,
+    shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
+    close_time_limit_source: BootstrapValueSource,
+    backup_root: Option<PathBuf>,
+    backup_root_source: BootstrapValueSource,
 }
 
 impl Working {
@@ -92,6 +123,14 @@ impl Working {
             default_deadline: defaults.default_query_deadline(),
             max_deadline: defaults.max_query_deadline(),
             sources: [BootstrapValueSource::CompiledDefault; 8],
+            grpc_listen: defaults.grpc_listen,
+            grpc_listen_source: BootstrapValueSource::CompiledDefault,
+            shutdown: defaults.shutdown.0,
+            shutdown_sources: [BootstrapValueSource::CompiledDefault; SHUTDOWN_KEY_COUNT],
+            close_time_limit: defaults.close_time_limit,
+            close_time_limit_source: BootstrapValueSource::CompiledDefault,
+            backup_root: None,
+            backup_root_source: BootstrapValueSource::CompiledDefault,
         }
     }
 
@@ -101,6 +140,10 @@ impl Working {
         if let Some(value) = file.server().listen() {
             self.listen = value;
             self.sources[1] = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.server().grpc_listen() {
+            self.grpc_listen = value;
+            self.grpc_listen_source = BootstrapValueSource::SelectedFile;
         }
         if let Some(value) = file.database().path() {
             self.database_path = value.to_path_buf();
@@ -126,6 +169,28 @@ impl Working {
             self.max_deadline = Duration::from_millis(value);
             self.sources[7] = BootstrapValueSource::SelectedFile;
         }
+        self.apply_shutdown(file.shutdown().ms, BootstrapValueSource::SelectedFile);
+        if let Some(value) = file.storage().close_time_limit_ms() {
+            self.close_time_limit = Duration::from_millis(value);
+            self.close_time_limit_source = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.storage().backup_root() {
+            self.backup_root = Some(value.to_path_buf());
+            self.backup_root_source = BootstrapValueSource::SelectedFile;
+        }
+    }
+
+    fn apply_shutdown(
+        &mut self,
+        layer: [Option<u64>; SHUTDOWN_KEY_COUNT],
+        source: BootstrapValueSource,
+    ) {
+        for (place, value) in layer.into_iter().enumerate() {
+            if let Some(value) = value {
+                self.shutdown[place] = Duration::from_millis(value);
+                self.shutdown_sources[place] = source;
+            }
+        }
     }
 
     fn apply_decoded(&mut self, layer: DecodedOverrides, source: BootstrapValueSource) {
@@ -138,6 +203,10 @@ impl Working {
             };
         }
         apply!(layer.listen, listen, 1);
+        if let Some(value) = layer.grpc_listen {
+            self.grpc_listen = value;
+            self.grpc_listen_source = source;
+        }
         apply!(layer.database_path, database_path, 2);
         apply!(layer.log_filter, log_filter, 3);
         apply!(layer.log_format, log_format, 4);
@@ -150,19 +219,29 @@ impl Working {
             self.max_deadline = Duration::from_millis(value);
             self.sources[7] = source;
         }
+        self.apply_shutdown(layer.shutdown_ms, source);
     }
 
     fn finish(self) -> ResolvedBootstrapCandidate {
+        let mut config = BootstrapConfig::new(
+            self.version,
+            self.database_path,
+            self.listen,
+            BootstrapLogging::new(self.log_filter, self.log_format, self.log_destination),
+            self.default_deadline,
+            self.max_deadline,
+        );
+        config.grpc_listen = self.grpc_listen;
+        config.shutdown = super::BootstrapShutdownLimits(self.shutdown);
+        config.close_time_limit = self.close_time_limit;
+        config.backup_root = self.backup_root;
         ResolvedBootstrapCandidate {
-            config: BootstrapConfig::new(
-                self.version,
-                self.database_path,
-                self.listen,
-                BootstrapLogging::new(self.log_filter, self.log_format, self.log_destination),
-                self.default_deadline,
-                self.max_deadline,
-            ),
+            config,
             sources: self.sources,
+            grpc_listen_source: self.grpc_listen_source,
+            shutdown_sources: self.shutdown_sources,
+            close_time_limit_source: self.close_time_limit_source,
+            backup_root_source: self.backup_root_source,
         }
     }
 }

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod datasets;
+pub mod engine_files;
 pub mod fakes;
 pub mod fixtures;
 pub mod gen;

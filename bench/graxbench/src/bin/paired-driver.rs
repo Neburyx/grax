@@ -1,0 +1,372 @@
+//! `paired-driver exercise <new-store> <store-cache-bytes> <groups> <per-group> <payload-bytes>`
+//!
+//! Writes the rows to standard output and, at each point of the run, how many threads a seccomp
+//! filter binds to standard error.
+//!
+//! The commands of the generated workload, in the order a run uses them:
+//!
+//! - `paired-driver load <new-store> <run.json>` makes the base store.
+//! - `paired-driver expect <run.json>` prints what the store must hold, and opens none.
+//! - `paired-driver verify <store> <run.json> <expected.json>` checks a base store row by row.
+//! - `paired-driver check <store> <run.json> <expected.json>` or
+//!   `paired-driver measure <store> <run.json> <expected.json> <go-ahead.json> [<filter-proofs.json>]`
+//!   opens the base with the run's settings, warms it up if the run says so, runs its phases and
+//!   checks what a reopen finds.
+//! - `paired-driver pair <report> <report>` refuses halves of a pair from another machine, boot or
+//!   session.
+//!
+//! `check` and `measure` close the store, print the line `ended` and wait for the line `continue` on
+//! standard input before they reopen it; then they publish the run's record, whole or not at all, at
+//! the place the run file names, or print it if it names none. Only `measure`, which needs a go-ahead
+//! that covers the run and a named place, takes figures. Under the launcher's filter it also needs a filter proof of the
+//! program, the launcher and the machine. A build states its commit when `PAIRED_BUILD_COMMIT` is set
+//! while it compiles, which `measure` needs.
+#![forbid(unsafe_code)]
+
+use std::{
+    error::Error, ffi::OsString, fs, io::Write, path::Path, process::ExitCode, time::Instant,
+};
+
+#[path = "../../../paired-arms/arm.rs"]
+mod arm;
+#[path = "../paired/mod.rs"]
+mod paired;
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &OsString) -> Result<T, Box<dyn Error>> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+fn print(text: &str) -> Result<(), Box<dyn Error>> {
+    std::io::stdout().write_all(text.as_bytes())?;
+    eprintln!("arm {}", arm::ARM);
+    Ok(())
+}
+
+fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
+    let [command, first, rest @ ..] = arguments else {
+        return Err("usage".into());
+    };
+    let store = Path::new(first);
+    match (command.to_str(), rest) {
+        (Some("expect"), []) => {
+            let run: paired::Run = read_json(first)?;
+            let expected = paired::expect(&run.cell.input, &run.cell.phases)?;
+            print(&(serde_json::to_string(&expected)? + "\n"))
+        }
+        (Some("pair"), [second]) => Ok(paired::pair(
+            &fs::read_to_string(first)?,
+            &fs::read_to_string(second)?,
+        )?),
+        (Some("load"), [run]) => {
+            let run: paired::Run = read_json(run)?;
+            paired::load(store, &run.cell.settings, &run.cell.input)
+        }
+        (Some("verify"), [run, expected]) => {
+            let run: paired::Run = read_json(run)?;
+            paired::verify(store, &run.cell.settings, &read_json(expected)?)
+        }
+        (Some("check"), [run, expected]) => drive(store, run, expected, None),
+        (Some("measure"), [run, expected, go_ahead]) => {
+            drive(store, run, expected, Some((go_ahead, None)))
+        }
+        (Some("measure"), [run, expected, go_ahead, proofs]) => {
+            drive(store, run, expected, Some((go_ahead, Some(proofs))))
+        }
+        (Some("exercise"), numbers) => exercise(store, numbers),
+        _ => Err("usage".into()),
+    }
+}
+
+/// The files that `measure` needs.
+type Permission<'a> = (&'a OsString, Option<&'a OsString>);
+
+fn drive(
+    store: &Path,
+    run: &OsString,
+    expected: &OsString,
+    permission: Option<Permission<'_>>,
+) -> Result<(), Box<dyn Error>> {
+    let run: paired::Run = read_json(run)?;
+    let expected: paired::Expected = read_json(expected)?;
+    // All of it is decided before the store is touched.
+    let filter = || {
+        paired::filter_state(
+            run.supplied.launcher.as_ref(),
+            fs::read_to_string("/proc/self/status"),
+            &|path| fs::read_to_string(path),
+        )
+    };
+    let mut context = paired::Context {
+        commit: option_env!("PAIRED_BUILD_COMMIT"),
+        ..paired::Context::default()
+    };
+    let mode = match permission {
+        None => {
+            // A check needs no filter state, and not every system has a process status.
+            if run.supplied.launcher.is_some() {
+                context.filter = Some(filter()?);
+            }
+            paired::Mode::Check
+        }
+        Some((go_ahead, proofs)) => {
+            let go_ahead = fs::read_to_string(go_ahead)?;
+            paired::covered(&go_ahead, &run, arm::ARM)?;
+            let proofs = proofs.map(fs::read_to_string).transpose()?;
+            let host = paired::identify(&|path| fs::read_to_string(path), &run.session)?;
+            let filter = filter()?;
+            let authorised = paired::authorise(
+                &go_ahead,
+                &run,
+                arm::ARM,
+                &filter,
+                &host.machine,
+                proofs.as_deref(),
+            )?;
+            context.host = Some(host);
+            paired::Mode::Measure(authorised)
+        }
+    };
+    let start = Instant::now();
+    let sources = paired::Sources {
+        clock: &mut || start.elapsed(),
+        read: &|path| fs::read_to_string(path),
+    };
+    let ended =
+        &mut || paired::exchange(&mut std::io::stdout().lock(), &mut std::io::stdin().lock());
+    let record = paired::drive(store, &run, &expected, &mode, context, sources, ended)?;
+    match &run.supplied.record {
+        Some(to) => {
+            paired::publish(&record.write()?, Path::new(to), &mut |_| {})?;
+            eprintln!("arm {}", arm::ARM);
+            Ok(())
+        }
+        None => print(&record.write()?),
+    }
+}
+
+fn exercise(store: &Path, numbers: &[OsString]) -> Result<(), Box<dyn Error>> {
+    let numbers: Vec<u64> = numbers
+        .iter()
+        .map(|number| number.to_str().and_then(|text| text.parse().ok()))
+        .collect::<Option<_>>()
+        .ok_or("a size is not a number")?;
+    let &[store_cache, groups, per_group, payload_bytes] = numbers.as_slice() else {
+        return Err("usage".into());
+    };
+    let workload = paired::Workload {
+        store_cache: store_cache.try_into()?,
+        groups,
+        per_group,
+        payload_bytes: payload_bytes.try_into()?,
+    };
+    let rows = paired::exercise(store, workload, |point| match paired::filtered_threads() {
+        Some((threads, filtered)) => {
+            eprintln!("threads {point} total {threads} filtered {filtered}")
+        }
+        None => eprintln!("threads {point} unavailable"),
+    })?;
+    std::io::stdout().write_all(rows.as_bytes())?;
+    eprintln!("arm {}", arm::ARM);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match run(&arguments) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("paired-driver: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
+
+    use super::*;
+
+    fn outcome(arguments: &[&str]) -> String {
+        let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+        run(&arguments).unwrap_err().to_string()
+    }
+
+    /// What the kill test tells the program it starts to do, one argument to a line.
+    const CHILD: &str = "PAIRED_KILL_TEST_CHILD";
+
+    /// Writes a line to the real standard output, which the test harness does not capture.
+    fn say(line: &str) {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").and_then(|()| out.flush()).unwrap();
+    }
+
+    /// Not a test of its own: the process that the kill test starts and stops. It runs the
+    /// program's commands, or publishes and waits at the point it is told.
+    #[test]
+    fn the_child_of_the_kill_test() {
+        let Ok(told) = std::env::var(CHILD) else {
+            return;
+        };
+        let told: Vec<&str> = told.split('\n').collect();
+        if let ["publish", at, from, to] = told.as_slice() {
+            let text = fs::read_to_string(from).unwrap();
+            let wait = &mut |reached: paired::Reached| {
+                if format!("{reached:?}") == *at {
+                    say("reached");
+                    std::io::stdin().read_line(&mut String::new()).unwrap();
+                }
+            };
+            paired::publish(&text, Path::new(to), wait).unwrap();
+        } else {
+            let arguments: Vec<OsString> = told.iter().map(OsString::from).collect();
+            run(&arguments).unwrap();
+        }
+    }
+
+    /// Starts the child and, once a line of its output ends with `until`, either kills it or
+    /// tells it to go on and waits for it to end well.
+    fn child(told: &[&str], until: &str, kill: bool) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::the_child_of_the_kill_test",
+                "--nocapture",
+            ])
+            .env(CHILD, told.join("\n"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let reached = lines.any(|line| line.unwrap().ends_with(until));
+        assert!(reached, "the child never wrote {until}");
+        if kill {
+            // Held until the child is gone: a signal can arrive after its pipe has closed, and
+            // the child would then go on.
+            let held = child.stdin.take();
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+            drop(held);
+        } else {
+            writeln!(child.stdin.take().unwrap(), "continue").unwrap();
+            // The harness's own last lines need somewhere to go.
+            lines.for_each(drop);
+            assert!(child.wait().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn a_killed_process_leaves_no_partial_record() {
+        let folder = std::env::temp_dir().join(format!("paired-kill-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let file = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+        let (store, run_file) = (file("store"), file("run"));
+        let (expected, record) = (file("expected"), file("record"));
+        let asked = serde_json::json!({
+            "scope": "s", "repetition": 0, "session": "n", "binary_sha256": "",
+            "cell": {
+                "name": "c", "warm": false, "disk_waits": true,
+                "settings": {
+                    "store_cache_bytes": 32 << 20, "total_ceiling_bytes": 1 << 30,
+                    "write_buffer_percent": 25, "log_flush_trigger_bytes": 512 << 20
+                },
+                "input": {
+                    "profile": "tuning", "payload": "one_property", "edges": 40,
+                    "nodes_per_commit": 2, "edges_per_commit": 7, "loaded": 11
+                },
+                "phases": [
+                    {"kind": "apply", "write_path": "ordinary", "edges_per_commit": 4, "end": 23}
+                ]
+            },
+            "supplied": {"record": record}
+        });
+        fs::write(&run_file, asked.to_string()).unwrap();
+        let asked: paired::Run = serde_json::from_value(asked).unwrap();
+        let made = paired::expect(&asked.cell.input, &asked.cell.phases).unwrap();
+        fs::write(&expected, serde_json::to_string(&made).unwrap()).unwrap();
+        let load = || paired::load(Path::new(&store), &asked.cell.settings, &asked.cell.input);
+        let check = ["check", &store, &run_file, &expected];
+        let (published, unfinished) = (Path::new(&record), folder.join("record.part"));
+
+        // Killed while it waits to be told to go on.
+        load().unwrap();
+        child(&check, "ended", true);
+        assert!(!published.exists() && !unfinished.exists());
+
+        // Told to go on, the same run publishes its record.
+        fs::remove_dir_all(&store)
+            .or_else(|_| fs::remove_file(&store))
+            .unwrap();
+        load().unwrap();
+        child(&check, "ended", false);
+        let whole = fs::read_to_string(published).unwrap();
+        assert_eq!(paired::Record::read(&whole).unwrap().runs, 1);
+        assert!(!unfinished.exists());
+
+        // Killed at each point of a publication.
+        let from = file("record-of-before");
+        fs::write(&from, &whole).unwrap();
+        for at in ["HalfWritten", "Written", "Named"] {
+            let to = folder.join(at);
+            let part = folder.join(format!("{at}.part"));
+            child(
+                &["publish", at, &from, to.to_str().unwrap()],
+                "reached",
+                true,
+            );
+            assert_eq!(to.exists(), at == "Named", "{at}");
+            if at == "Named" {
+                assert_eq!(fs::read_to_string(&to).unwrap(), whole);
+            }
+            // A name the run does not give: a half of a record does not read as one.
+            let left = fs::read_to_string(part).unwrap();
+            assert_eq!(
+                paired::Record::read(&left).is_ok(),
+                at != "HalfWritten",
+                "{at}"
+            );
+        }
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn measuring_is_refused_before_the_store_is_touched() {
+        let folder = std::env::temp_dir().join(format!("paired-refusal-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let file = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+        let (run_file, go_ahead, store) = (file("run"), file("go"), file("store"));
+        let expected = file("expected");
+        fs::write(
+            &run_file,
+            r#"{"scope":"s","repetition":0,"session":"n","binary_sha256":"",
+                "cell":{"name":"c","warm":false,"disk_waits":true,
+                "settings":{"store_cache_bytes":1,"total_ceiling_bytes":1,
+                            "write_buffer_percent":1,"log_flush_trigger_bytes":1},
+                "input":{"profile":"tuning","payload":"one_property","edges":1,
+                         "nodes_per_commit":1,"edges_per_commit":1,"loaded":0},
+                "phases":[]}}"#,
+        )
+        .unwrap();
+        fs::write(&go_ahead, "{}").unwrap();
+        let run: paired::Run =
+            serde_json::from_str(&fs::read_to_string(&run_file).unwrap()).unwrap();
+        let made = paired::expect(&run.cell.input, &run.cell.phases).unwrap();
+        fs::write(&expected, serde_json::to_string(&made).unwrap()).unwrap();
+
+        let without = outcome(&["measure", &store, &run_file, &expected]);
+        let uncovered = outcome(&["measure", &store, &run_file, &expected, &go_ahead]);
+        let checked = outcome(&["check", &store, &run_file, &expected]);
+        let created = fs::exists(&store).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+
+        assert_eq!(without, "usage");
+        assert!(uncovered.starts_with("no go-ahead"), "{uncovered}");
+        // A check of the same missing store gets as far as the store.
+        assert!(!checked.starts_with("no go-ahead") && checked != "usage");
+        assert!(!created);
+    }
+}

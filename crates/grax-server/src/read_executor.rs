@@ -668,6 +668,13 @@ impl DatabaseCell {
         Arc::strong_count(&self.inner.readers) - 1
     }
 
+    /// Run `read` on the database, which counts as no reader: `read` must not wait for the engine,
+    /// since a release waits for it. `None` once the cell is released.
+    pub(crate) fn peek<T>(&self, read: impl FnOnce(&Database) -> T) -> Option<T> {
+        let cell = self.inner.db.lock().unwrap_or_else(PoisonError::into_inner);
+        cell.as_ref().map(read)
+    }
+
     /// Clone the wrapped `Database` for a new task. Locks only to clone the `Option<Database>`
     /// (cheap `Arc` clone), releases the lock, then unwraps outside it. Panics if called after
     /// `release`. Only the service's start and tests call it, before anything can release; a reader,
@@ -2073,6 +2080,10 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
     if let Some(log) = &hook.start_log {
         log.lock().unwrap().push(owner.src.clone());
     }
+    #[cfg(test)]
+    if let Some(payload) = &hook.panic_outside_drive {
+        panic!("{payload}");
+    }
 
     // Snapshot construction + the full canonical drive are isolated by catch_unwind. The sink borrows
     // the intact owner's sender, token, governor, registration, and test hook; a successful Batch still
@@ -3357,6 +3368,8 @@ pub(crate) struct TestHook {
     /// A one-shot fault checked immediately after a real `TrySendError::Full` hold returns, while the
     /// returned current message is still owned by the send stack. False by default.
     panic_on_full_channel: Arc<std::sync::atomic::AtomicBool>,
+    /// If set, the read's blocking task panics with this before its drive, where no panic is caught.
+    pub(crate) panic_outside_drive: Option<Arc<str>>,
     /// A ONE-SHOT after-columns panic fault: the first [`ChannelChunkSink::batch`] to observe it `true`
     /// swaps it `false` and panics, so exactly one drive faults and a SUBSEQUENT read on the same
     /// executor runs clean (proving the executor survives a drive panic). Shared across tasks.
@@ -3513,6 +3526,7 @@ impl Default for TestHook {
             panic_on_full_channel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panic_after_columns: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panic_payload: None,
+            panic_outside_drive: None,
             pre_columns_hold: None,
             panic_report_hold: None,
             pre_terminal_hold: None,

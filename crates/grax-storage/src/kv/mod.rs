@@ -21,9 +21,14 @@ mod rocks_impl;
 pub(crate) mod traversal;
 pub(crate) mod write;
 
+#[cfg(any(test, feature = "fault-injection"))]
+pub use rocks_impl::{
+    closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, RefusedStore,
+    StoreEdit, StoreFingerprint,
+};
 #[cfg(test)]
 pub(crate) use rocks_impl::{
-    damage_nodes_tables_for_test, deleted_entries_skipped, plant_rows_for_test,
+    damage_nodes_tables_for_test, deleted_entries_skipped, plant_rows_for_test, remove_row_for_test,
 };
 #[cfg(any(test, feature = "fault-injection"))]
 pub(crate) use rocks_impl::{

@@ -25,6 +25,7 @@ mod registry;
 mod scheduler;
 mod shutdown;
 mod stats;
+mod store_signals;
 pub mod tables;
 
 pub use backup::{BackupCost, BackupLimits, BackupReport};
@@ -42,7 +43,7 @@ pub use db::{
     RecoveryConfig, SegmentOutcome, SnapshotLease, SpaceReport, WriteLimits, WriteTxn,
 };
 pub use gate::{WriteGateTurns, WriteGateWaiters};
-pub use health::{StallSignal, StorageHealth, StorageHealthState};
+pub use health::{StallSignal, StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use kv::fault::FaultSite;
@@ -74,6 +75,15 @@ pub use kv::lifecycle::{
 pub use kv::lifecycle::{BackupProbe, BackupStep, SpaceCheck, StepHook};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
+pub use kv::owner::TableSettingsForTest;
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+pub use kv::{
+    closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, RefusedStore,
+    StoreEdit, StoreFingerprint,
+};
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
 pub use lock::path_is_claimed_for_test;
 pub use lock::PathLock;
 pub use maintenance::{
@@ -97,12 +107,15 @@ pub use prop_index::{
 pub use read::{LocalRead, SnapshotRead};
 pub use record::{EdgeRecord, NodeRecord};
 pub use registry::{TxnKind, TxnRegistry};
+#[cfg(any(test, feature = "fault-injection"))]
+pub use scheduler::{arm_scheduler_start_fault_for_test, SchedulerStartFault};
 pub use scheduler::{
     FailureSubject, IndexScheduler, RowKey, SchedulerConfig, SchedulerFailure, SchedulerFailures,
     SchedulerJoinError, SchedulerObservation, SchedulerState,
 };
 pub use shutdown::{Alive, CloseCause, CloseError, CloseLimits, CloseReport, CloseStep};
 pub use stats::StoreGraphStats;
+pub use store_signals::{StoreFileSignals, StoreSignals};
 
 use crate::kv::{
     codec::{DecodedValue, LogicalValue},
@@ -205,10 +218,10 @@ pub enum StorageError {
     DatabaseBusy { path: std::path::PathBuf },
     /// A transient refusal that the storage layer never retries. Producers: refused admission to
     /// the write lane; read admission at the open-transaction cap or while maintenance runs;
-    /// maintenance refused by another run, a write lane not acquired within its bound, a full write
-    /// queue or an open read (the test-only exclusive route also while the handle is shared); and an
-    /// engine commit refused as a write
-    /// conflict or because it could not validate conflicts for lack of history.
+    /// maintenance refused by another run, an index scheduler that did not pause within the bound,
+    /// a write lane not acquired within its bound, a full write queue or an open read (the
+    /// test-only exclusive route also while the handle is shared); and an engine commit refused as
+    /// a write conflict or because it could not validate conflicts for lack of history.
     #[error("busy: {reason}")]
     Busy { reason: String },
     /// A nested [`WriteTxn::ingest`] call, or a transaction-local read attempted through
@@ -221,11 +234,13 @@ pub enum StorageError {
     /// permanent transaction-invalidating failure.
     #[error("a bulk ingest is already active on this transaction; retry after it completes")]
     BulkIngestActive,
-    /// A controlled write's [`grax_core::CancellationToken`] was cancelled before it acquired the
-    /// shared write lane (Phase 5 Slice 03, ADR-037). Distinct typed variant so callers need not parse
-    /// strings; never converted to [`StorageError::Io`]. Cancellation is a *pre-commit* boundary — a
-    /// write already inside durable commit is never turned into this (durability.md §2, ADR-049).
-    #[error("write cancelled before commit")]
+    /// The call was cancelled before it took effect: its [`grax_core::CancellationToken`] was
+    /// cancelled, or the database sealed for shutdown, before a controlled write acquired the
+    /// shared write lane, before a compaction's run began or before a backup was published (Phase 5
+    /// Slice 03, ADR-037). Distinct typed variant so callers need not parse strings; never
+    /// converted to [`StorageError::Io`]. For a write, cancellation is a *pre-commit* boundary —
+    /// one already inside durable commit is never turned into this (durability.md §2, ADR-049).
+    #[error("cancelled before it took effect")]
     Cancelled,
     /// A controlled write's [`grax_core::Deadline`] expired before it acquired the shared write lane
     /// (Phase 5 Slice 03, ADR-049). The deadline bounds queueing + pre-commit only; it never
@@ -294,7 +309,8 @@ pub enum StorageError {
     /// refused transaction, or the refused chunk of a maintenance call, did not reach the engine.
     /// Only reopening the store admits writes again, though after
     /// [`StorageError::CommitSequenceExhausted`] the admitted write's commit fails the same way.
-    /// `cause` is never itself `WriteRefused`, and [`StorageError::code`] gives its code.
+    /// `cause` is never itself `WriteRefused`. [`StorageError::code`] gives
+    /// [`grax_core::ErrorCode::StorageUnavailable`] whatever the cause, so read `cause` for why.
     #[error("writes are refused after an earlier failure: {cause}")]
     WriteRefused { cause: Box<StorageError> },
 }
@@ -397,8 +413,13 @@ impl StorageError {
     /// is by discriminant only, per [`grax_core::ErrorCode`]'s own contract.
     pub const fn code(&self) -> grax_core::ErrorCode {
         match self {
-            StorageError::PartialCompletion { cause, .. }
-            | StorageError::WriteRefused { cause } => cause.code(),
+            // Part of the call's work may be stored, so a refusal inside it does not say
+            // "not applied": it keeps the code of the failure that led to it.
+            StorageError::PartialCompletion { cause, .. } => match &**cause {
+                StorageError::WriteRefused { cause } => cause.code(),
+                other => other.code(),
+            },
+            StorageError::WriteRefused { .. } => grax_core::ErrorCode::StorageUnavailable,
             StorageError::Io(_) => grax_core::ErrorCode::IoError,
             StorageError::Codec(_) => grax_core::ErrorCode::CodecError,
             StorageError::Corrupt(_) => grax_core::ErrorCode::Corruption,
@@ -1554,7 +1575,7 @@ fn snapshot_out_raw(
 /// finishes (exhaustion or first error) or the cursor drops, so a finished snapshot wrapper that is
 /// still alive holds no charge. A transaction-local cursor wrapper holds it until the wrapper
 /// drops, even after its traversal is exhausted. A property-index cursor adds the bytes of the
-/// endpoints it copies and owns (see [`charge_for`]). Native block-cache pages are not part of it:
+/// endpoints it copies and owns, one more for an included upper one (see [`charge_for`]). Native block-cache pages are not part of it:
 /// they are charged to the engine's shared cache, which the fixed store reservation covers.
 const NEIGHBOR_CURSOR_BYTES: usize = 4096;
 
@@ -1596,7 +1617,9 @@ fn reserve_endpoint_cursor(
 ) -> Result<Option<Reservation>, StorageError> {
     match governor {
         Some(g) => {
-            let bytes = charge_for(endpoint_len(lo), endpoint_len(hi), g)?;
+            // The engine's bound for an included end is that end and one more byte.
+            let widened = usize::from(matches!(hi, std::ops::Bound::Included(_)));
+            let bytes = charge_for(endpoint_len(lo), endpoint_len(hi) + widened, g)?;
             reserve_cursor(governor, bytes)
         }
         None => Ok(None),

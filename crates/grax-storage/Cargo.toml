@@ -38,10 +38,14 @@ grax-index = { path = "../grax-index", default-features = false }
 grax-topology = { path = "../grax-topology", default-features = false }
 proptest.workspace = true
 criterion.workspace = true
+syn.workspace = true
 # Self-reference (mirrors grax-query's identical self-dependency-style enabling of
 # grax-traverse/control-test): unifies `fault-injection` on for this crate's own `tests/*.rs`
 # integration targets under `cargo nextest run --workspace`, with no xtask/CI wiring needed.
 grax-storage = { path = ".", default-features = false, features = ["fault-injection"] }
+# The frozen logical workload, replayed on this crate by its tests. It lives in the excluded spikes
+# workspace and depends on no storage engine.
+rocksdb-spike-workload = { path = "../../spikes/rocksdb-spike/workload" }
 
 [[bench]]
 name = "phase1_perf"

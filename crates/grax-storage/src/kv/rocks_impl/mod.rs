@@ -6,6 +6,7 @@
 mod auto_traits;
 mod batch;
 mod checkpoint;
+mod checks;
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 mod copy_files;
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
@@ -31,11 +32,14 @@ mod owner;
 #[cfg(test)]
 mod pending_view;
 mod read;
+#[cfg(any(test, feature = "fault-injection"))]
+mod rejection_fixtures;
 #[cfg(test)]
 mod scratch;
 #[cfg(test)]
 mod seam_scans;
 mod shutdown;
+mod signals;
 mod snapshot;
 mod status;
 mod traversal;
@@ -63,6 +67,11 @@ pub(crate) use lifecycle::RocksDatabaseLifecycle;
 pub(crate) use read::RocksLocalRead;
 #[cfg(test)]
 pub(crate) use read::RocksValueGuard;
+#[cfg(any(test, feature = "fault-injection"))]
+pub use rejection_fixtures::{
+    closed_store_fingerprint, fabricate_refused_store, mutate_closed_store, RefusedStore,
+    StoreEdit, StoreFingerprint,
+};
 pub(crate) use snapshot::{RocksSnapshot, RocksTraversal};
 use status::Site;
 pub(crate) use traversal::RocksBorrowingTraversal;
@@ -121,6 +130,18 @@ pub(crate) fn plant_rows_for_test(store: &Path, rows: &[(CfId, Vec<u8>, Vec<u8>)
     for (family, key, value) in rows {
         fixtures::raw_put(&native, *family, key, value);
     }
+}
+
+/// [`plant_rows_for_test`] for a row that must be gone.
+#[cfg(test)]
+pub(crate) fn remove_row_for_test(store: &Path, family: CfId, key: &[u8]) {
+    let native = definitions::open_native(
+        store,
+        definitions::DEFAULT_WAL_FLUSH_TRIGGER_BYTES,
+        &definitions::default_resources(),
+    )
+    .unwrap();
+    fixtures::raw_delete(&native, family, key);
 }
 
 /// Writes one row whose key is nine `0xff` bytes into the `Nodes` family of an existing, closed
@@ -444,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_store_has_the_24_families_default_empty_and_commit_seq_zero() {
+    fn fresh_store_has_the_25_families_default_empty_and_commit_seq_zero() {
         let dir = ScratchDir::new();
         let owner = RocksDatabaseOwner::create(&resolve(&dir.store()), 0).unwrap();
         let session = RocksInitializationSession::begin(&owner).unwrap();
@@ -471,7 +492,7 @@ mod tests {
         drop(owner);
 
         let listed = sorted_listing(&dir.store());
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert_eq!(first_missing_family(&listed), None);
         assert!(RocksDatabaseOwner::open(&resolve(&dir.store()), 0).is_ok());
     }
@@ -694,7 +715,7 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
-        assert_eq!(sorted_listing(&dir.store()).len(), 25);
+        assert_eq!(sorted_listing(&dir.store()).len(), 26);
         assert!(RocksDatabaseOwner::open(&resolve(&dir.store()), 0).is_ok());
     }
 

@@ -70,7 +70,7 @@ impl RocksDatabaseOwner {
         })
     }
 
-    /// Every row of the 24 families, read at one snapshot, in `CfId::ALL` order. The `default`
+    /// Every row of the 25 families, read at one snapshot, in `CfId::ALL` order. The `default`
     /// family, which Grax never writes, is not read.
     pub(crate) fn store_rows_for_test(&self) -> Result<StoreRows, StorageError> {
         let snapshot = self.inner.snapshot();
@@ -108,7 +108,7 @@ mod tests {
         let owner = fresh_owner(&dir);
         write_all_samples(&owner);
         let rows = owner.store_rows_for_test().unwrap();
-        assert_eq!(rows.len(), 24);
+        assert_eq!(rows.len(), 25);
         for (sample, (name, family_rows)) in samples().iter().zip(&rows) {
             assert_eq!(sample.family.descriptor().name, *name);
             assert!(

@@ -1,9 +1,8 @@
 /** The client's limits against the real server. Nothing here is timed or reported. */
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { decodeHealth } from '@grax/wire';
 import { expect } from '@playwright/test';
-import { REPOSITORY } from '../scripts/repository.ts';
+import { HARNESS } from '../scripts/outputs.ts';
 import { closing } from './closing.ts';
 import { holding } from './holding.ts';
 import { ended, rows, submit } from './page.ts';
@@ -22,7 +21,7 @@ test('a result over the byte limit is cut, and its statement cancelled', async (
     const relay = holding(site.database, { lines: 40, keep: true });
     later(async () => relay.close());
     const held = await listen(relay.listener);
-    const served = await staticServer(join(REPOSITORY, 'target/frontend/dist'), held);
+    const served = await staticServer(HARNESS, held);
     later(() => served.close());
     const front = { ...served, database: site.database };
     const asked = await loadPage(page, front, [/^request failed: .*\/query net::ERR_ABORTED$/]);

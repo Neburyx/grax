@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Atomically append successful canonical R16 lifecycle events."""
+"""Atomically append successful canonical R16 lifecycle events.
+
+The output names no storage engine and is not for comparisons or published figures.
+"""
 
 import argparse
 import hashlib

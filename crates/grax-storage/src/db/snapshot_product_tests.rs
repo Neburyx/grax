@@ -371,8 +371,9 @@ fn family_digest(product: &SnapshotRead, f: &Fixture, family: CfId) -> String {
         ),
         _ => {
             let stored = rows(lease, family);
-            // Four families can be traversed but not counted; the other thirteen must agree.
+            // Five families can be traversed but not counted; the other thirteen must agree.
             let uncountable = [
+                CfId::StatIndexValueCount,
                 CfId::Meta,
                 CfId::PropIndex,
                 CfId::IndexCatalog,
@@ -677,7 +678,7 @@ fn observe(db: &Database, product: &SnapshotRead, f: &Fixture) -> Observed {
     out
 }
 
-const CHANGED: [CfId; 20] = [
+const CHANGED: [CfId; 21] = [
     CfId::Meta,
     CfId::Nodes,
     CfId::Edges,
@@ -698,6 +699,7 @@ const CHANGED: [CfId; 20] = [
     CfId::StatIndexEntryCount,
     CfId::StatIndexDistinctCount,
     CfId::IndexJobs,
+    CfId::StatIndexValueCount,
 ];
 
 /// Runs `call` and returns its result, asserting it opened exactly one lease.
@@ -1028,7 +1030,7 @@ fn pins(f: &Fixture) -> Vec<(&'static str, String, String)> {
         ("likes id", "None", "Some(RelTypeId(1))"),
         ("definition", "[Some((IndexId(0), Generation(0))), Some((IndexId(1), Generation(0)))]", "[Some((IndexId(0), Generation(0))), Some((IndexId(1), Generation(0)))]"),
         ("index_next_generation", "[Some([0, 0, 0, 1]), Some([0, 0, 0, 1])]", "[Some([0, 0, 0, 1]), Some([0, 0, 0, 1])]"),
-        ("space", "SpaceReport { node_records: 51, edge_records: 36, b_adjacency: 168, e_pair_index: 84, degree_counters: 125, label_index: 36, stats_meta: 330, prop_index: 84 }", "SpaceReport { node_records: 85, edge_records: 48, b_adjacency: 224, e_pair_index: 112, degree_counters: 168, label_index: 60, stats_meta: 342, prop_index: 280 }"),
+        ("space", "SpaceReport { node_records: 51, edge_records: 36, b_adjacency: 168, e_pair_index: 84, degree_counters: 125, label_index: 36, stats_meta: 330, prop_index: 168 }", "SpaceReport { node_records: 85, edge_records: 48, b_adjacency: 224, e_pair_index: 112, degree_counters: 168, label_index: 60, stats_meta: 342, prop_index: 560 }"),
         ("avg_degree", "1.0", "0.8"),
         ("max_degree", "6", "10"),
         ("admin", "None", "Some(1)"),
@@ -2178,6 +2180,8 @@ fn a_property_index_cursor_charges_4096_plus_its_endpoints_until_it_finishes() {
         (Bound::Included(&lo[..]), Bound::Excluded(&hi[..]), 16),
         (Bound::Excluded(&lo[..]), Bound::Unbounded, 8),
         (Bound::Unbounded, Bound::Unbounded, 0),
+        // The engine's bound for an included end is one byte longer.
+        (Bound::Included(&lo[..]), Bound::Included(&hi[..]), 17),
     ];
     for (start, end, endpoint) in cases {
         let required = CURSOR_CHARGE + endpoint;
@@ -2313,6 +2317,15 @@ fn a_local_property_index_cursor_charges_its_endpoints_until_the_wrapper_drops()
         "{refused:?}"
     );
     assert_eq!(short.in_use_by(MemoryOwner::Query), 0);
+    let included = local
+        .prop_index_cursor(
+            Bound::Included(&lo[..]),
+            Bound::Included(&hi[..]),
+            Some(&governor),
+        )
+        .unwrap();
+    assert_eq!(governor.in_use_by(MemoryOwner::Query), required + 1);
+    drop(included);
     drop(write);
     owned.close().unwrap();
 }
@@ -2699,4 +2712,287 @@ fn a_write_handle_never_counts_toward_the_oldest_read_age() {
     drop(writer);
     assert!(!db.write_txn_active());
     owned.close().unwrap();
+}
+
+/// The ids of [`indexed_db`] that its rows are keyed by.
+struct Seeded {
+    a: u64,
+    b: u64,
+    edge: u64,
+    index: (u32, u32),
+    building: (u32, u32),
+    removed: (u32, u32),
+}
+
+const LABEL: u32 = 7;
+const PROP: u32 = 3;
+const TY: u32 = 1;
+
+/// Two labelled nodes, an edge and a self loop, one online index, one still building and one built,
+/// dropped and cleaned up.
+fn seed_indexes(db: &Database) -> Seeded {
+    let node = |value: i64| {
+        let props = PropMap::from([(PropKeyId(PROP), Value::Int(value))]);
+        db.create_node(vec![LabelId(LABEL)], props).unwrap()
+    };
+    let (a, b) = (node(1), node(2));
+    let edge = db.create_edge(a, b, RelTypeId(TY), PropMap::new()).unwrap();
+    db.create_edge(a, a, RelTypeId(TY), PropMap::new()).unwrap();
+    let finish = |job| {
+        while db.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
+    };
+    let definition = |prop| {
+        let view = db.snapshot_read().unwrap();
+        let (id, generation) = view.index_definition(LABEL, prop).unwrap().unwrap();
+        (id.get(), generation.get())
+    };
+    finish(db.create_index(LabelId(LABEL), PropKeyId(PROP)).unwrap());
+    let index = definition(PROP);
+    finish(
+        db.create_index(LabelId(LABEL), PropKeyId(PROP + 1))
+            .unwrap(),
+    );
+    let removed = definition(PROP + 1);
+    finish(db.drop_index(LabelId(LABEL), PropKeyId(PROP + 1)).unwrap());
+    db.create_index(LabelId(LABEL + 1), PropKeyId(PROP))
+        .unwrap();
+    let view = db.snapshot_read().unwrap();
+    let (id, generation) = view.index_definition(LABEL + 1, PROP).unwrap().unwrap();
+    assert!(view.index_catalog(removed.0, removed.1).unwrap().is_none());
+    drop(view);
+    Seeded {
+        a: a.get(),
+        b: b.get(),
+        edge: edge.get(),
+        index,
+        building: (id.get(), generation.get()),
+        removed,
+    }
+}
+
+#[test]
+fn the_integrity_check_fails_on_one_missing_or_extra_row_of_every_derived_family() {
+    /// `None` removes the row; a row with no value is put with an empty one.
+    type Change = Option<Vec<u8>>;
+    let gone: Change = None;
+    let unit: Change = Some(Vec::new());
+    let holds = |number| -> Change { Some(counter(number)) };
+    let cases = |s: &Seeded| -> Vec<(CfId, Vec<u8>, Change, &'static str)> {
+        let bytes = |key: &[u8]| key.to_vec();
+        let number = |key: u32| key.to_be_bytes().to_vec();
+        let (id, generation) = s.index;
+        let one = order_key(Value::Int(1));
+        let nine = order_key(Value::Int(9));
+        let entry = |(id, generation): (u32, u32), value: &[u8], node| {
+            tables::k_prop_index(id, generation, value, node)
+        };
+        let value_row = |(id, generation): (u32, u32), value: &[u8]| {
+            [&tables::k_gen(id, generation)[..], value].concat()
+        };
+        let generation_row = |(id, generation): (u32, u32)| bytes(&tables::k_gen(id, generation));
+        let (a, b, edge) = (s.a, s.b, s.edge);
+        vec![
+            (
+                CfId::OutAdj,
+                bytes(&tables::k_out(a, TY, edge)),
+                gone.clone(),
+                "is missing",
+            ),
+            (
+                CfId::OutAdj,
+                bytes(&tables::k_out(b, TY, edge)),
+                holds(a),
+                "belongs to no record",
+            ),
+            (
+                CfId::InAdj,
+                bytes(&tables::k_out(b, TY, edge)),
+                gone.clone(),
+                "is missing",
+            ),
+            (
+                CfId::InAdj,
+                bytes(&tables::k_out(a, TY, edge + 9)),
+                holds(b),
+                "belongs to no record",
+            ),
+            (
+                CfId::OutPair,
+                bytes(&tables::k_pair(a, b, TY, edge)),
+                gone.clone(),
+                "is missing",
+            ),
+            (
+                CfId::OutPair,
+                bytes(&tables::k_pair(b, a, TY, edge)),
+                unit.clone(),
+                "belongs to no record",
+            ),
+            (
+                CfId::LabelIndex,
+                bytes(&tables::k_label(LABEL, a)),
+                gone.clone(),
+                "is missing",
+            ),
+            (
+                CfId::LabelIndex,
+                bytes(&tables::k_label(LABEL + 9, a)),
+                unit.clone(),
+                "belongs to no record",
+            ),
+            (
+                CfId::Degree,
+                bytes(&tables::k_degree(a, 0, TY)),
+                gone.clone(),
+                "is missing",
+            ),
+            (
+                CfId::Degree,
+                bytes(&tables::k_degree(b, 0, TY)),
+                holds(1),
+                "belongs to no record",
+            ),
+            (
+                CfId::SelfLoopDegree,
+                bytes(&tables::k_node_ty(a, TY)),
+                gone.clone(),
+                "is missing",
+            ),
+            (
+                CfId::SelfLoopDegree,
+                bytes(&tables::k_node_ty(b, TY)),
+                holds(1),
+                "belongs to no record",
+            ),
+            (
+                CfId::StatLabelCount,
+                number(LABEL),
+                gone.clone(),
+                "stat_label_count rows",
+            ),
+            (
+                CfId::StatLabelCount,
+                number(LABEL + 9),
+                holds(1),
+                "stat_label_count rows",
+            ),
+            (
+                CfId::StatReltypeCount,
+                number(TY),
+                gone.clone(),
+                "is missing",
+            ),
+            (
+                CfId::StatReltypeCount,
+                number(TY + 9),
+                holds(1),
+                "belongs to no record",
+            ),
+            (
+                CfId::PropIndex,
+                entry(s.index, &one, a),
+                gone.clone(),
+                "is missing",
+            ),
+            (
+                CfId::PropIndex,
+                entry(s.index, &nine, a),
+                unit.clone(),
+                "belongs to no record",
+            ),
+            (
+                CfId::PropIndex,
+                entry(s.building, &nine, a),
+                unit.clone(),
+                "of building index",
+            ),
+            (
+                CfId::PropIndex,
+                entry((999, 999), &nine, a),
+                unit.clone(),
+                "has no generation",
+            ),
+            (
+                CfId::StatIndexValueCount,
+                value_row(s.index, &one),
+                gone.clone(),
+                "is missing",
+            ),
+            (
+                CfId::StatIndexValueCount,
+                value_row(s.index, &nine),
+                holds(1),
+                "belongs to no record",
+            ),
+            (
+                CfId::StatIndexValueCount,
+                value_row(s.removed, &one),
+                holds(1),
+                "has no generation",
+            ),
+            (
+                CfId::StatIndexEntryCount,
+                generation_row((id, generation)),
+                gone.clone(),
+                "entry_count of index",
+            ),
+            (
+                CfId::StatIndexEntryCount,
+                generation_row(s.removed),
+                holds(1),
+                "of removed generation",
+            ),
+            (
+                CfId::StatIndexDistinctCount,
+                generation_row((id, generation)),
+                gone.clone(),
+                "distinct_count of index",
+            ),
+            (
+                CfId::StatIndexDistinctCount,
+                generation_row(s.removed),
+                holds(1),
+                "of removed generation",
+            ),
+            (
+                CfId::IndexByDefinition,
+                bytes(&tables::k_index_def(LABEL, PROP)),
+                gone.clone(),
+                "online with no definition",
+            ),
+        ]
+    };
+
+    let count = cases(&seed_indexes(
+        owned_db("consistency-count", WriteLimits::default()).handle(),
+    ))
+    .len();
+    for number in 0..count {
+        let authority = TemporaryCleanupAuthority::new(
+            TemporaryDatabaseTarget::reserve(&format!("consistency-row-{number}")).unwrap(),
+        );
+        let mut planted = None;
+        let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+            let db = Database::create_with_limits(path, WriteLimits::default())?;
+            let seeded = seed_indexes(&db);
+            db.verify_consistency_for_test()?;
+            drop(db);
+            let (family, key, change, said) = cases(&seeded).swap_remove(number);
+            match change {
+                Some(value) => crate::kv::plant_rows_for_test(path, &[(family, key, value)]),
+                None => crate::kv::remove_row_for_test(path, family, &key),
+            }
+            planted = Some((family, said));
+            Database::open_with_limits(path, WriteLimits::default())
+        })
+        .unwrap();
+        let (family, said) = planted.expect("a row was planted");
+
+        let checked = owned.handle().verify_consistency_for_test();
+        assert!(
+            matches!(&checked, Err(StorageError::Corrupt(message)) if message.contains(said)),
+            "case {number}, {family:?}: expected {said:?}, got {checked:?}"
+        );
+        owned.close().unwrap();
+    }
 }

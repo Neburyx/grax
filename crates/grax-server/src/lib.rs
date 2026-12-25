@@ -6,19 +6,25 @@
 
 mod admin;
 mod admission;
+mod backup;
 mod bootstrap;
 mod capabilities;
 mod config;
 mod grpc;
+mod host;
 mod host_log;
 mod hosted;
 mod http;
 mod lifecycle;
 mod listener;
 mod listener_control;
+mod metrics;
+mod operator;
 mod panic_hook;
 mod query_registry;
 mod read_executor;
+pub mod readiness;
+mod request_checks;
 mod resolver;
 mod runtime_bridge;
 mod service;
@@ -47,30 +53,37 @@ pub use bootstrap::{
     bootstrap_sensitivity, compare_restart_required, parse_bootstrap_file_layer,
     resolve_and_validate_bootstrap, resolve_bootstrap_layers, validate_bootstrap_listener,
     validate_database_path, BootstrapConfigDigest, BootstrapConfigError, BootstrapConfigErrorKind,
-    BootstrapConfigKey, BootstrapConfigSource, BootstrapDatabaseLayer, BootstrapFileLayer,
-    BootstrapListenerError, BootstrapLogDestination, BootstrapLogFormat, BootstrapLogging,
-    BootstrapLoggingError, BootstrapLoggingLayer, BootstrapOverride, BootstrapOverrideError,
-    BootstrapOverrideErrorKind, BootstrapOverrideSource, BootstrapQueryLayer,
-    BootstrapResolutionContext, BootstrapSchemaVersion, BootstrapSensitivity, BootstrapServerLayer,
+    BootstrapConfigKey, BootstrapConfigSource, BootstrapDatabaseLayer, BootstrapExtendedKey,
+    BootstrapFileLayer, BootstrapListenerError, BootstrapLogDestination, BootstrapLogFormat,
+    BootstrapLogging, BootstrapLoggingError, BootstrapLoggingLayer, BootstrapOverride,
+    BootstrapOverrideError, BootstrapOverrideErrorKind, BootstrapOverrideSource,
+    BootstrapQueryLayer, BootstrapResolutionContext, BootstrapSchemaVersion, BootstrapSensitivity,
+    BootstrapServerLayer, BootstrapShutdownLayer, BootstrapShutdownLimits, BootstrapStorageLayer,
     BootstrapValidationError, BootstrapValueSource, DatabasePathContext, DatabasePathError,
     EffectiveBootstrapConfig, EffectiveBootstrapEntry, EffectiveBootstrapSummary,
-    ResolvedBootstrapCandidate, RestartRequiredDiff, ValidatedBootstrapPlan, ValidatedDatabasePath,
-    SCHEMA_V1_VALUE_KEYS,
+    ExtendedBootstrapEntry, ResolvedBootstrapCandidate, RestartRequiredDiff,
+    ValidatedBootstrapPlan, ValidatedDatabasePath, SCHEMA_V1_VALUE_KEYS,
 };
 pub use config::ServerConfig;
 // The options of a hosted service; `CloseLimits` is storage's own, named here for hosts.
 pub use grax_storage::{CloseLimits, CloseStep};
+pub use host::{run_host, ExitClass, HostInput, HostRun, HostStop};
 pub use host_log::{
     HostLog, HostLogMonitor, HostLogWriter, LogAttachError, LogCloser, LogOutcome, LogOutcomes,
 };
-pub use hosted::{CloseDetail, HostedOptions, ReleaseStatus, RetainedDatabase, ShutdownDeadlines};
+pub use hosted::{
+    CloseDetail, HostedOptions, LateClose, LateCloseStatus, ReleaseStatus, RetainedDatabase,
+    ShutdownDeadlines,
+};
 // The minimal public shutdown facade: the step names, their
 // outcomes and causes, the closed terminal status, an immutable post-hoc report, and one
 // listener-free async trigger. Deliberately narrower than the internal `lifecycle`/
 // `runtime_bridge` modules: no coordinator,
 // internal result/failure/barrier-outcome type, listener spawn/join wrapper, or the listener-owning
 // `shutdown_and_join` bridge is exported here — only this crate-root vocabulary and entry point.
+pub use backup::BackupError;
 pub use lifecycle::{FailureCause, ShutdownReport, ShutdownStatus, ShutdownStep, StepOutcome};
+pub use operator::{CompactionError, OperationAtShutdown, OperationKind, OperationOutcome};
 pub use runtime_bridge::{shutdown, shutdown_hosted, HostedShutdown, HostedShutdownError};
 // The thin axum HTTP adapter (Phase 5 Slices 13b/14/18/19.3). `router` builds the complete in-process
 // HTTP route surface — `POST /query`, `POST /query/cancel`, `GET /health`, and the Slice 18 admin

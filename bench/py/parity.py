@@ -1,5 +1,7 @@
 """Cross-engine answer parity: prove both engines hold the same graph and answer alike.
 
+The output names no storage engine and is not for comparisons or published figures.
+
 A benchmark comparing two engines is meaningless if they are answering different questions or
 holding different data, so this runs BEFORE the timed comparison and checks three things:
 

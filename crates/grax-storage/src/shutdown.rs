@@ -50,11 +50,16 @@ pub enum CloseStep {
     Entry,
     /// The sync of the write-ahead log, which makes every acknowledged commit durable.
     SyncLog,
-    /// The wait for the engine's outstanding flush and compaction jobs. A close starts no flush of
-    /// the in-memory tables, and the log is what recovery replays, but a flush that is already
-    /// running can finish during the wait. If the engine's background work is paused the wait
-    /// fails instead of waiting out the limit, which is a `Storage` error at this step with the
-    /// handle returned.
+    /// The request for one flush of everything held in memory to the table files, so that a
+    /// closed store does not depend on its write-ahead log. The request does not wait for the
+    /// flush; the next step does. The jobs already outstanding are waited for before it, and a
+    /// wait that fails or runs out of time then is reported as
+    /// [`WaitBackground`](Self::WaitBackground).
+    FlushMemtables,
+    /// The wait for the engine's outstanding flush and compaction jobs, the flush this close
+    /// requested among them. A flush that fails or runs past the limit is reported here. If the
+    /// engine's background work is paused the wait fails instead of waiting out the limit, which
+    /// is a `Storage` error at this step with the handle returned.
     WaitBackground,
     /// The reading of the disk's free bytes, which is informational.
     DiskHeadroom,
@@ -196,16 +201,31 @@ impl fmt::Display for CloseError {
                 }
                 Ok(())
             }
-            CloseCause::LimitSpent(step) => write!(
-                f,
-                "close not done: the {:?} limit was spent at or before {step:?}",
-                self.limit
-            ),
+            CloseCause::LimitSpent(step) => {
+                write!(
+                    f,
+                    "close not done: the {:?} limit was spent at or before {step:?}",
+                    self.limit
+                )?;
+                unflushed_note(f, *step)
+            }
             CloseCause::Storage { step, error } => {
-                write!(f, "close failed at {step:?}: {error}")
+                write!(f, "close failed at {step:?}: {error}")?;
+                unflushed_note(f, *step)
             }
         }
     }
+}
+
+/// Says, for a failure at or after the flush request, where what was not flushed still is.
+fn unflushed_note(f: &mut fmt::Formatter<'_>, step: CloseStep) -> fmt::Result {
+    if matches!(step, CloseStep::FlushMemtables | CloseStep::WaitBackground) {
+        write!(
+            f,
+            "; commits not yet in table files stay in the synced write-ahead log"
+        )?;
+    }
+    Ok(())
 }
 
 impl std::error::Error for CloseError {}

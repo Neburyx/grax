@@ -56,9 +56,10 @@ A maintenance pass is, for each of the store's families in turn, one flush step 
 compaction step. The compaction step is the whole-range compaction together with the retrieval of
 its status: the engine's compaction call returns none, so a compaction that fails is seen only at
 the wait that follows, and the two are one unit. A step that fails ends the pass with its error.
-A run limit is checked before each step and never inside one, so the status of a compaction that
-has begun is always retrieved before the run can stop; a step that fails wins over a stop. A run
-that stops reports the pass (numbered from 1), the family and the kind of step it did not start.
+A run limit and the call's cancellation token are checked before each step and never inside one, so
+the status of a compaction that has begun is always retrieved before the run can stop; a step that
+fails wins over a stop. A run that stops reports the pass (numbered from 1), the family and the kind
+of step it did not start.
 
 A directory-backed backend's create, open and destroy act on the target path by name. They assume the
 path keeps naming the same directory for the duration of the call; the checks made just before the
@@ -80,11 +81,12 @@ directory, the lock on the written store, the move to the destination and every 
 that cannot hard-link, or that checkpoints by copying, still meets the contract; the cost report then
 counts every file as copied.
 
-A backend supplies the three steps a close takes before its owner is destroyed: a sync of the
-write-ahead log (or its equivalent, so every acknowledged commit is durable), a bounded wait for
-its outstanding background work, and the free bytes of the disk holding the store. The wait takes a
-nonzero timeout and tells a wait that ran out of time from any other failure; it starts no flush of
-its own, and neither step cancels background work. The destruction of the owner is the close itself,
+A backend supplies the four steps a close takes before its owner is destroyed: a sync of the
+write-ahead log (or its equivalent, so every acknowledged commit is durable), a request to write
+everything held in memory to its files, a bounded wait for its outstanding background work, that
+request among it, and the free bytes of the disk holding the store. The request does not wait for
+the writing. The wait takes a nonzero timeout and tells a wait that ran out of time from any other
+failure; it starts no flush of its own, and no step cancels background work. The destruction of the owner is the close itself,
 so a backend's close is its drop. A backend's open can also be observed: given an observation it
 measures the log files just before its own open and times that open attempt alone (its directory recheck and option construction included), and given none it does
 neither.
@@ -157,7 +159,7 @@ it names the alias only in expression position.
 
 ### Neutral data types
 
-`CfId` (24 persisted families), `FamilyDescriptor`, `Codec`, `LogicalValue` and the engine-error
+`CfId` (25 persisted families), `FamilyDescriptor`, `Codec`, `LogicalValue` and the engine-error
 translation into `StorageError` are plain data and functions, not traits or aliases, so the table does
 not check them. The backend keeps its own layout and translation in `kv/rocks_impl/`: column-family
 names (sourced from the same descriptors) and error translation. Integer keys are big-endian bytes,
@@ -218,10 +220,10 @@ after the engine commit, of a write session only: the commit has applied and the
 failure, with the outcome unknown. It models "applied, then reported as failed"; a partial sync or a
 partly applied batch is not modeled.
 
-The maintenance hold is consulted at four points of a run, not at a commit: once the lane is held
+The maintenance hold is consulted at five points of a run, not at a commit: once the lane is held
 and before reads are closed, once reads are closed and before the open reads are judged, inside the
-owner's maintenance (the lane held, new reads refused) and just after the lane is released, before
-the maintenance claim ends. Each arm is consumed by one run, and its controller releases it when
+owner's maintenance (the lane held, new reads refused), between a family's flush and its compaction
+and just after the lane is released, before the maintenance claim ends. Each arm is consumed by one run, and its controller releases it when
 dropped.
 
 A maintenance step failure is consulted once per step, after the step has run, at the engine result
@@ -230,10 +232,10 @@ call). The armed status replaces that result and is classified at the step's own
 status of that kind would be. Its count is of steps of the armed kind, across the passes of a run
 and across runs, and it fires once.
 
-The figures of a maintenance report are consulted per family: an armed answer replaces the engine's
-reading of one of the three summed properties at one family (a value, no value, or a failed
-reading), and a separate answer replaces the disk headroom. Answers persist until replaced; a
-reading with none is the engine's.
+The summed figures, of a maintenance report and of the store's signals, are consulted per family:
+an armed answer replaces the engine's reading of one of the six summed properties at one family (a
+value, no value, or a failed reading), and a separate answer replaces the disk headroom. Answers
+persist until replaced; a reading with none is the engine's.
 
 The one-shot commit failure holds one slot with two forms: a payload returned verbatim, or a neutral status
 kind with a message that the backend classifies as it would a real status at its commit. A later arm of

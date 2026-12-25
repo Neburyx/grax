@@ -552,7 +552,8 @@ shutdown has closed admission.
   turns `unknown`, unless a failure is on record; `store_background_errors` keeps its last value.
 - A series with no value is left out and listed in `store_metric_unavailable`, with the reason
   `not_sampled`, `read_failed`, `busy` (the store takes no new read now: no read slot is free, or a
-  compaction is running), `timed_out`, `unsupported_platform`, `unreadable_rows` or `row_budget`
+  compaction is running), `timed_out` (a read of
+  the group has not returned after 10 s), `unsupported_platform`, `unreadable_rows` or `row_budget`
   (one read of the index figures walks at most 100,000 rows). The two hold figures are the
   exception: for a condition that is not held they have no series and are not listed.
 - `store_metric_partial` lists a series whose value leaves something uncounted.

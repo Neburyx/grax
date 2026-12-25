@@ -42,12 +42,13 @@ use crate::{
     StatementFailure,
 };
 
-/// Bounds one response body -- a `POST /query` result or an administration `GET` (`:schema`/
-/// `:indexes`/`:index-job`, Cluster 6) alike -- before it can grow unboundedly. Mirrors
-/// `grax-server`'s own `HttpConfig::max_batch_bytes` default (1 MiB) -- not a shared constant
-/// (`grax-wire` exports none for a client to reuse), an independently chosen, equally-reasonable
-/// client-side cap.
-const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+/// The largest response body the client reads, for `POST /query` and the administration `GET`s
+/// alike: the default of `grax-server`'s `HttpConfig::max_response_bytes`, which bounds the whole
+/// body, envelope included. A server configured above its default can send more; such a body is
+/// refused from its declared length.
+const MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
+/// How much of a refused body is still read: enough for the envelope's opening, up to the query handle.
+const REFUSED_BODY_PREFIX_BYTES: u64 = 128;
 const QUERY_HANDLE_BYTES: usize = 16;
 
 #[cfg(test)]
@@ -408,9 +409,16 @@ enum ReceiptError {
     /// with zero bytes where more was expected, or `read_exact`'s own `UnexpectedEof`).
     Transport(std::io::Error),
     /// A complete read whose content does not parse as valid HTTP/1.1 response framing (including a
-    /// line whose bytes are not valid UTF-8, since those bytes WERE fully received), or a
-    /// validly-parsed declared body size exceeding the cap.
+    /// line whose bytes are not valid UTF-8, since those bytes WERE fully received).
     Protocol(String),
+    /// A validly-parsed declared body size exceeding the cap. `prefix` holds at most
+    /// [`REFUSED_BODY_PREFIX_BYTES`] of the body, fewer if the connection ended first.
+    TooLarge {
+        status: u16,
+        declared: u64,
+        cap: u64,
+        prefix: Vec<u8>,
+    },
 }
 
 impl std::fmt::Display for ReceiptError {
@@ -418,6 +426,10 @@ impl std::fmt::Display for ReceiptError {
         match self {
             ReceiptError::Transport(error) => write!(f, "{error}"),
             ReceiptError::Protocol(message) => write!(f, "{message}"),
+            ReceiptError::TooLarge { declared, cap, .. } => write!(
+                f,
+                "response declares {declared} bytes, exceeding the {cap} byte cap"
+            ),
         }
     }
 }
@@ -462,8 +474,8 @@ fn read_complete_line(reader: &mut impl std::io::BufRead) -> Result<String, Rece
 }
 
 /// Read one HTTP/1.1 response's status code and `Content-Length`-framed body, rejecting a response
-/// before reading its body at all if the declared length exceeds `cap` -- bounding the response
-/// "before growth", not after an unbounded read. A response with no (or an unparseable)
+/// whose declared length exceeds `cap` after reading no more than a short prefix of its body --
+/// bounding the response "before growth", not after an unbounded read. A response with no (or an unparseable)
 /// `Content-Length` header is rejected outright rather than read until the peer closes the
 /// connection, which would be an unbounded read for a misbehaving or malicious server despite
 /// `Connection: close` being requested.
@@ -498,9 +510,17 @@ fn read_response(
         ReceiptError::Protocol("response has no Content-Length header".to_string())
     })?;
     if content_length > cap {
-        return Err(ReceiptError::Protocol(format!(
-            "response declares {content_length} bytes, exceeding the {cap} byte cap"
-        )));
+        let mut prefix = Vec::new();
+        // A failed read leaves the prefix short; the answer is too large either way.
+        let _ = reader
+            .take(REFUSED_BODY_PREFIX_BYTES.min(content_length))
+            .read_to_end(&mut prefix);
+        return Err(ReceiptError::TooLarge {
+            status,
+            declared: content_length,
+            cap,
+            prefix,
+        });
     }
 
     // Phase 6 Slice 5, sub-slice 5e, Story 3 (round-3 review finding): the body read is split into
@@ -1453,6 +1473,35 @@ fn run_statement_with_owner(
             request.mode,
             format!("response from {url} could not be interpreted: {reason}"),
         )),
+        Err(ReceiptError::TooLarge {
+            status,
+            declared,
+            cap,
+            prefix,
+        }) => {
+            let size = format!(
+                "the answer from {url} is too large: {declared} bytes, and this client accepts at \
+                 most {cap} bytes"
+            );
+            if request.mode != grax_wire::WireExecutionMode::Write {
+                Err(StatementFailure::Remote(format!(
+                    "{size}; return fewer rows with LIMIT"
+                )))
+            } else if (200..300).contains(&status) && is_answer_to(&prefix, &request.query_handle) {
+                // The server answers a write with a success status only after applying it.
+                Err(StatementFailure::RemoteMutation(
+                    RemoteMutationFailure::CommittedNotShown(format!(
+                        "{size}; do not run the write again. To see values, read them with a \
+                         query that uses LIMIT"
+                    )),
+                ))
+            } else {
+                Err(complete_but_invalid_response(
+                    request.mode,
+                    format!("{size}; check what was written with a read that uses LIMIT"),
+                ))
+            }
+        }
         Ok((status, response_body)) => {
             match classify_response(status, &response_body) {
                 ResponseClassification::Success(outcome) => match outcome {
@@ -1599,8 +1648,14 @@ fn run_statement_with_owner(
                             elapsed,
                         })
                     } else {
+                        let advice = match failure.code {
+                            grax_wire::WireErrorCode::ResponseBufferOverflow => {
+                                "; return fewer rows with LIMIT, or smaller values"
+                            }
+                            _ => "",
+                        };
                         Err(StatementFailure::Remote(format!(
-                            "request to {url} failed: {} ({:?})",
+                            "request to {url} failed: {} ({:?}){advice}",
                             failure.message, failure.code
                         )))
                     }
@@ -1651,6 +1706,18 @@ fn run_statement_with_owner(
         request.mode,
         format!("request to {url} was abandoned after dispatch"),
     ))
+}
+
+/// Whether `prefix` opens a success envelope carrying this request's own query handle, which shows
+/// that a body too large to read is the server's result for this request.
+fn is_answer_to(prefix: &[u8], handle: &grax_wire::WireQueryHandle) -> bool {
+    let (Ok(version), Ok(handle)) = (
+        grax_wire::to_json(&grax_wire::WireVersion::CURRENT),
+        grax_wire::to_json(handle),
+    ) else {
+        return false;
+    };
+    prefix.starts_with(format!("{{\"format_version\":{version},\"handle\":{handle},").as_bytes())
 }
 
 fn consumer_outcome_kind(outcome: &grax_wire::ConsumerOutcome) -> &'static str {
@@ -6144,10 +6211,10 @@ mod tests {
     /// response could not be interpreted leaves the commit status genuinely unknown.
     #[test]
     fn run_statement_maps_complete_malformed_responses_to_protocol_or_consumer_for_a_write() {
-        // `ReceiptError::Protocol`: the status/header framing is fully received and well-formed; only
-        // the declared body size is invalid (exceeds `MAX_RESPONSE_BYTES`), rejected before any body
-        // byte is even read -- mirroring Story 3's own established
-        // `a_content_length_exceeding_the_cap_is_a_protocol_failure_rejected_before_reading_the_body`
+        // `ReceiptError::TooLarge`: the status/header framing is fully received and well-formed; only
+        // the declared body size is invalid (exceeds `MAX_RESPONSE_BYTES`), and no body follows to
+        // show what it answers -- mirroring Story 3's own established
+        // `a_content_length_exceeding_the_cap_is_refused_from_the_declared_length`
         // fixture shape.
         {
             let raw: &'static [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n";
@@ -6163,9 +6230,8 @@ mod tests {
                 "expected an over-cap declared Content-Length to be ProtocolOrConsumer"
             );
             // Sub-slice 5e holistic review: the load-bearing half. The classification alone says
-            // nothing about what a caller is told, and this is the ONE case where a real, complete
-            // server response is rejected having read only the headers -- `read_response` returns
-            // `ReceiptError::Protocol` before the body read -- so this mutation may well have
+            // nothing about what a caller is told, and this server response is rejected without its
+            // body showing that it is the result of this request, so this mutation may well have
             // committed. Asserting the exit contribution HERE, on a failure produced by the real
             // production path rather than a hand-built variant, is what ties "over-cap response" to
             // "the run reports uncertainty (exit 2)" instead of a definitive failure (exit 1).
@@ -9599,11 +9665,11 @@ mod tests {
     }
 
     /// Phase 6 Slice 5, sub-slice 5c, Story 3 (AC9): a declared `Content-Length` exceeding the cap is
-    /// a `Protocol` diagnosis, rejected before the body is read at all -- this is a value-level
+    /// refused from the header, without waiting for the body -- this is a value-level
     /// rejection of a header the client DID fully receive, not a transport interruption. Preserves
     /// the exact pre-existing message text.
     #[test]
-    fn a_content_length_exceeding_the_cap_is_a_protocol_failure_rejected_before_reading_the_body() {
+    fn a_content_length_exceeding_the_cap_is_refused_from_the_declared_length() {
         let server = LoopbackServer::start_with_raw_response(
             b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n",
         );
@@ -9613,15 +9679,13 @@ mod tests {
 
         let result = read_response(&mut stream, 10);
         match result {
-            Err(ReceiptError::Protocol(message)) => {
+            Err(error @ ReceiptError::TooLarge { .. }) => {
                 assert_eq!(
-                    message,
+                    error.to_string(),
                     "response declares 999 bytes, exceeding the 10 byte cap"
                 );
             }
-            other => {
-                panic!("expected a Protocol failure with the exact existing message, got {other:?}")
-            }
+            other => panic!("expected a TooLarge failure, got {other:?}"),
         }
 
         drop(server);

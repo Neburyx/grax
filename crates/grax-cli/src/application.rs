@@ -309,8 +309,7 @@ fn attempt_switch(
 /// `ProtocolOrConsumer` is **NOT** such an assertion, and an earlier version of this doc comment
 /// wrongly said it was (found by sub-slice 5e's holistic review). It means only that the client could
 /// not interpret the response to a request it had already dispatched -- for instance a declared
-/// `Content-Length` over the cap, which `read_response` rejects after reading the headers and before
-/// reading a single body byte. The server may well have committed. It therefore contributes
+/// `Content-Length` over the cap whose body does not show that it answers this request. The server may well have committed. It therefore contributes
 /// `RecoverableFailure::OutcomeUnknown`, exactly like `StatementFailure::OutcomeUnknown`, and its
 /// rendered diagnostic says so; it stays a distinct variant only because naming the specific protocol
 /// defect is more useful to a human than a generic uncertainty message. Wholly
@@ -336,6 +335,8 @@ pub(crate) enum RemoteMutationFailure {
     /// A complete but invalid response (a malformed envelope, a status/body mismatch, a redirect), or
     /// any other local protocol/consumer defect on a FULLY received response.
     ProtocolOrConsumer(String),
+    /// The server applied the write and its answer is too large for the client to read.
+    CommittedNotShown(String),
 }
 
 /// A single statement's failure. `Execution` and `Rendering` distinguish an engine execution failure
@@ -427,6 +428,9 @@ pub(crate) fn diagnostic_message(failure: &StatementFailure) -> String {
         StatementFailure::RemoteMutation(RemoteMutationFailure::DefinitiveServer(failure, _)) => {
             format!("{} ({:?})", failure.message, failure.code)
         }
+        StatementFailure::RemoteMutation(RemoteMutationFailure::CommittedNotShown(reason)) => {
+            format!("{COMMITTED_NOT_SHOWN}: {reason}")
+        }
         StatementFailure::RemoteMutation(RemoteMutationFailure::ProtocolOrConsumer(reason)) => {
             // The reason names the protocol defect; the suffix is the part that matters for
             // truthfulness. The request WAS dispatched, so an undecodable response leaves the commit
@@ -465,7 +469,8 @@ fn remote_partial_plan(
         | StatementFailure::Remote(_)
         | StatementFailure::RemoteMutation(
             RemoteMutationFailure::DefinitelyNotApplied(_)
-            | RemoteMutationFailure::ProtocolOrConsumer(_),
+            | RemoteMutationFailure::ProtocolOrConsumer(_)
+            | RemoteMutationFailure::CommittedNotShown(_),
         )
         | StatementFailure::OutcomeUnknown => None,
     }
@@ -1357,7 +1362,10 @@ const EXIT_COMMITTED_NOT_SHOWN: u8 = 3;
 /// decoded decision under its pre-commit contract.
 pub(crate) fn recoverable_failure_for(failure: &StatementFailure) -> RecoverableFailure {
     match failure {
-        StatementFailure::CommittedNotShown(_) => RecoverableFailure::CommittedNotShown,
+        StatementFailure::CommittedNotShown(_)
+        | StatementFailure::RemoteMutation(RemoteMutationFailure::CommittedNotShown(_)) => {
+            RecoverableFailure::CommittedNotShown
+        }
         StatementFailure::Execution(error)
             if error.code() == grax_core::ErrorCode::OutcomeUnknown =>
         {

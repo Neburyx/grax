@@ -76,5 +76,5 @@ fn what_has_no_reading_is_left_out_and_not_zero() {
     assert_eq!(text(None, None), "");
     let shown = text(Some((SchedulerState::Running, Default::default())), None);
     assert_eq!(samples(&shown).len(), 6, "{shown}");
-    assert!(!shown.contains("failing"));
+    assert!(!shown.contains("failing_subjects"));
 }

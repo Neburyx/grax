@@ -28,22 +28,13 @@ use grax_storage::{Database as StorageDatabase, StallSignal};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{proto, WIRE_VERSION};
 
-use surfaces::{Expected, Log, Walk};
+use surfaces::{Expected, Log, Walk, READY};
 
 /// Only one test at a time: both services write to the one log that the first of them reads.
 static ALONE: Mutex<()> = Mutex::new(());
 
 /// The age past which a reading no longer counts, as the server has it.
 const FRESHNESS: Duration = Duration::from_secs(5);
-
-const READY: Expected = Expected {
-    readiness: Readiness::Ready,
-    reasons: &[],
-    held: &[],
-    health: Health::Healthy,
-    observed: Health::Healthy,
-    pressure: Some(PressureState::Normal),
-};
 
 const fn not_ready(reasons: &'static [Reason]) -> Expected {
     Expected {

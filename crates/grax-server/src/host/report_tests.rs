@@ -105,7 +105,9 @@ in_a_child!(
 fn found_running() {
     let fixture = Fixture::new("operation");
     let error = Captured::default();
-    let mut input = input(&fixture.root, &[], &error);
+    // The operation's own line is not among the lines asked about here.
+    let arguments = ["--set", "logging.filter=warn"];
+    let mut input = input(&fixture.root, &arguments, &error);
     input.probes.serving = Some(Box::new(|service| {
         Box::pin(async move {
             let (arrive, arrived) = mpsc::channel();

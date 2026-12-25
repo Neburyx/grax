@@ -4115,6 +4115,20 @@ mod tests {
                 },
             ),
             (
+                "RemoteMutation(CommittedNotShown)",
+                StatementFailure::RemoteMutation(RemoteMutationFailure::CommittedNotShown(
+                    "too large".to_string(),
+                )),
+                RecoverableFailure::CommittedNotShown,
+                Box::new(|line: &str| {
+                    assert_eq!(
+                        line,
+                        "error: the change was committed, but its result could not be shown: too \
+                         large"
+                    );
+                }),
+            ),
+            (
                 "RemoteMutation(ProtocolOrConsumer)",
                 StatementFailure::RemoteMutation(RemoteMutationFailure::ProtocolOrConsumer(
                     "malformed envelope".to_string(),
@@ -4306,6 +4320,9 @@ mod tests {
             StatementFailure::RemoteMutation(RemoteMutationFailure::ProtocolOrConsumer(
                 "malformed envelope".to_string(),
             )),
+            StatementFailure::RemoteMutation(RemoteMutationFailure::CommittedNotShown(
+                "too large".to_string(),
+            )),
             StatementFailure::OutcomeUnknown,
         ];
         for failure in &none_cases {
@@ -4422,6 +4439,13 @@ mod tests {
                 "expected every definitive StatementFailure variant to map to Occurred"
             );
         }
+
+        assert_eq!(
+            recoverable_failure_for(&StatementFailure::RemoteMutation(
+                RemoteMutationFailure::CommittedNotShown("too large".to_string())
+            )),
+            RecoverableFailure::CommittedNotShown,
+        );
 
         // Both undetermined variants. `ProtocolOrConsumer` belongs here, not above: the request was
         // dispatched and only the RESPONSE was undecodable, so the server may well have committed.

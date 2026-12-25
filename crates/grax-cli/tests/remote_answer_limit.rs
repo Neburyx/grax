@@ -61,8 +61,10 @@ fn answer(kind: Kind, handle: &grax_wire::WireQueryHandle, len: usize) -> Vec<u8
     body
 }
 
-/// Serves one request with the status and body `respond` builds from the request's query handle.
+/// Serves one request with the status and body `respond` builds from the request's query handle,
+/// declaring `declared` bytes of body, or else the body's own length.
 fn serve_once(
+    declared: Option<usize>,
     respond: impl FnOnce(grax_wire::WireQueryHandle) -> (&'static str, Vec<u8>) + Send + 'static,
 ) -> (String, std::thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
@@ -90,7 +92,7 @@ fn serve_once(
         let (status, body) = respond(handle);
         let head = format!(
             "{status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
+            declared.unwrap_or(body.len())
         );
         // A client that refuses the answer closes before the body has been sent.
         let _ = stream
@@ -110,7 +112,15 @@ fn run(
     statement: &str,
     respond: impl FnOnce(grax_wire::WireQueryHandle) -> (&'static str, Vec<u8>) + Send + 'static,
 ) -> Run {
-    let (url, server) = serve_once(respond);
+    run_declaring(statement, None, respond)
+}
+
+fn run_declaring(
+    statement: &str,
+    declared: Option<usize>,
+    respond: impl FnOnce(grax_wire::WireQueryHandle) -> (&'static str, Vec<u8>) + Send + 'static,
+) -> Run {
+    let (url, server) = serve_once(declared, respond);
     let output = support_process::run_grax_null_stdin(&["connect", &url, "-c", statement]);
     server.join().expect("server thread must not panic");
     Run {
@@ -190,6 +200,78 @@ fn an_oversized_answer_that_is_not_for_this_write_leaves_the_outcome_unknown() {
     });
     assert_eq!(run.code, Some(2), "stderr {}", run.stderr);
     assert!(run.stderr.contains("cannot know"), "{:?}", run.stderr);
+}
+
+const DEADLINE: Option<grax_wire::WireEffectiveDeadline> = Some(grax_wire::WireEffectiveDeadline {
+    timeout_ms: u64::MAX,
+    clamped: false,
+});
+
+/// `envelope` followed by blanks up to one byte more than the client reads.
+fn oversized(envelope: serde_json::Result<Vec<u8>>) -> Vec<u8> {
+    let mut body = envelope.expect("encode envelope");
+    body.resize(SERVER_DEFAULT_MAX_RESPONSE_BYTES + 1, b' ');
+    body
+}
+
+fn assert_unknown(run: &Run) {
+    assert_eq!(run.code, Some(2), "stderr {}", run.stderr);
+    assert!(run.stderr.contains("cannot know"), "{:?}", run.stderr);
+}
+
+/// A deadline makes the opening of the envelope longer.
+#[test]
+fn an_oversized_commit_acknowledgement_with_a_deadline_is_reported_as_committed() {
+    let run = run(WRITE_STATEMENT, |handle| {
+        let body = oversized(serde_json::to_vec(&grax_wire::WireResponse {
+            handle: Some(handle),
+            effective_deadline: DEADLINE,
+            format_version: grax_wire::WireVersion::CURRENT,
+            body: grax_wire::WireResponseBody::Committed,
+        }));
+        ("HTTP/1.1 200 OK", body)
+    });
+    assert_eq!(run.code, Some(3), "stderr {}", run.stderr);
+}
+
+#[test]
+fn an_oversized_failure_status_with_this_writes_handle_leaves_the_outcome_unknown() {
+    let run = run(WRITE_STATEMENT, |handle| {
+        let len = SERVER_DEFAULT_MAX_RESPONSE_BYTES + 1;
+        (
+            "HTTP/1.1 500 Internal Server Error",
+            answer(Kind::Write, &handle, len),
+        )
+    });
+    assert_unknown(&run);
+}
+
+#[test]
+fn an_oversized_failure_terminal_under_a_success_status_leaves_the_outcome_unknown() {
+    let run = run(WRITE_STATEMENT, |handle| {
+        let body = oversized(serde_json::to_vec(&grax_wire::WireTerminalEnvelope {
+            handle: Some(handle),
+            effective_deadline: DEADLINE,
+            format_version: grax_wire::WireVersion::CURRENT,
+            body: grax_wire::WireTerminalBody::Reason {
+                reason: grax_wire::WireTerminalReason::Cancelled,
+                stats: grax_wire::WireTerminalStats { rows_returned: 0 },
+            },
+        }));
+        ("HTTP/1.1 200 OK", body)
+    });
+    assert_unknown(&run);
+}
+
+#[test]
+fn an_oversized_answer_cut_off_inside_the_handle_leaves_the_outcome_unknown() {
+    let len = SERVER_DEFAULT_MAX_RESPONSE_BYTES + 1;
+    let run = run_declaring(WRITE_STATEMENT, Some(len), move |handle| {
+        let mut body = answer(Kind::Write, &handle, len);
+        body.truncate(40);
+        ("HTTP/1.1 200 OK", body)
+    });
+    assert_unknown(&run);
 }
 
 #[test]

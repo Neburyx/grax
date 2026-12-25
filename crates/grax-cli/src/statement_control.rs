@@ -103,6 +103,11 @@ struct ControlState {
     /// registers that statement already-cancelled; cleared unconditionally when the outermost line
     /// dispatch ends, so it can never leak into a statement the user types at a later prompt.
     latched_cancel: bool,
+    /// Whether any [`ControlRegistry::cancel_running`] arrived while the current line was being
+    /// dispatched, whether or not it found a statement to fire. A `:source`d script reads it to
+    /// stop. Kept until [`ControlRegistry::clear_cancel_request`], so that a press during a change of
+    /// database, between two dispatches, still stops the script.
+    cancel_requested: bool,
 }
 
 /// Marks a line's dispatch as in progress for as long as it is alive, so a [`ControlRegistry::
@@ -170,6 +175,7 @@ impl ControlRegistry {
                 shutting_down: false,
                 line_dispatch_depth: 0,
                 latched_cancel: false,
+                cancel_requested: false,
             })),
         }
     }
@@ -224,6 +230,16 @@ impl ControlRegistry {
         LineDispatchGuard {
             registry: self.clone(),
         }
+    }
+
+    /// Forget earlier presses: called for a line that did not come from a sourced file.
+    pub(crate) fn clear_cancel_request(&self) {
+        self.state.lock().unwrap().cancel_requested = false;
+    }
+
+    /// Whether a press arrived since the last [`Self::clear_cancel_request`].
+    pub(crate) fn cancel_requested(&self) -> bool {
+        self.state.lock().unwrap().cancel_requested
     }
 
     /// Test-only, read-only introspection: whether a press is currently latched for the line in
@@ -515,6 +531,7 @@ impl ControlRegistry {
                 // A SIGINT here cannot cancel or detach; return false without firing any token.
                 return false;
             }
+            state.cancel_requested = true;
             let claimed = state.active.as_mut().and_then(|active| match active.phase {
                 Phase::Terminal | Phase::TerminalCancelled => None,
                 _ => {

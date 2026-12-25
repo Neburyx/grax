@@ -243,14 +243,27 @@ reported open and refuses nothing; only backup's space preflight enforces.
 - The dedicated server writer may opportunistically drain up to `max_write_batch_size` already-
   queued plain writes into one physical `WriteTxn` and one `Immediate` commit. Default `32`; `1`
   disables coalescing. The drain never waits for a timer and never includes dispatch/DDL jobs.
+- A group takes no further member once it has run for 50 ms, has used a quarter of
+  `max_write_mutations` or `max_write_bytes`, or a member that has run, or the next one while it
+  is still live, has less left before its deadline than twice the time the group has taken (50 ms
+  at most). A member that has run and was cancelled ends it too. It commits, and the drained members it did not run go first in the next one, in the
+  order they arrived.
+- A queued write's parameters are charged to the memory ceiling before it is queued, and the charge
+  is held until the job is dropped. A request whose parameters do not fit is refused with
+  `ResourceLimit`.
 - Each request keeps its own terminal result, cancellation/deadline token, registration, and
   bounded response. No success is published before the shared physical commit returns.
-- Failure isolation is intentionally physical-batch scoped once a member mutates: a poisoning or
-  mutation-bearing statement failure, panic, or late control failure rolls back the transaction;
-  the causal member receives its own error and otherwise-successful siblings receive
-  `BatchAborted`. A pre-execution cancellation/deadline or an ordinary zero-mutation,
-  non-poisoning error is isolated. This is a documented trade-off, not independent storage
-  transactions disguised as grouping.
+- A write never fails because of a neighbour's limits or errors (queued parameters count against
+  the shared memory ceiling, as other requests' memory does). A poisoning or mutation-bearing
+  statement failure (a crossed write limit or a memory refusal included), a panic, or a late
+  cancellation, deadline or control failure rolls back the shared transaction. Since nothing was
+  committed, the unanswered members then run again one at a time, in order, each with its own
+  transaction and limits, and are answered with their own result. A panicking member is answered
+  and not run again; a cancelled or expired member is not run again. A commit that failed or may
+  have happened is never repeated. A panic caught between the statements and commit entry answers
+  the members `BatchAborted`. A pre-execution cancellation/deadline or an ordinary zero-mutation,
+  non-poisoning error does not end the group; the latter is answered once the group commits. A
+  statement that ran twice appears twice in the query log.
 - A shared commit advances the physical `commit_seq` once and emits one combined effects record.
   The exact throughput, p99, fairness, recovery, shutdown, and observability gates remain open;
   grouped throughput is not evidence that HF-4's one-small-commit floor passed.
@@ -309,8 +322,19 @@ reported open and refuses nothing; only backup's space preflight enforces.
   breakers, ADR-014/027) — **not** to `max_write_mutations`/`max_write_bytes`, which bound only the
   *produced* mutations. A statement is therefore bounded by the eager buffer's reservation **and** the
   mutation caps; an unbounded single-statement bulk update (`MATCH (n) SET …` over a whole large
-  graph) exceeds those bounds, so callers use batches (e.g. `SKIP`/`LIMIT` windows). This is a
-  documented v1 user-facing limit.
+  graph) exceeds those bounds, so callers use batches. This is a documented v1 user-facing limit.
+  Each batch is its own statement and nothing keeps a position between them, so do **not** move a
+  `SKIP` window: when the statement changes what its `MATCH` finds (a delete, a removed label, a
+  filter on the property being set), later windows pass over rows that were never processed, with no
+  error. If the change removes a row from the match, repeat the same statement with `LIMIT` alone
+  until it returns 0:
+  `MATCH (n:P) WHERE n.done IS NULL WITH n LIMIT 1000 SET n.done = true RETURN count(n)`.
+  Otherwise page by a key. Every row must have it, all values of one type and each one different, and
+  the statement must not change it. Nothing enforces this: a row without the key, or one that ties
+  with the last row of a batch, is skipped. The first batch is
+  `MATCH (n:P) WITH n ORDER BY n.k LIMIT 1000 SET n.done = true RETURN n.k`, and each later one is
+  `MATCH (n:P) WHERE n.k > $last WITH n ORDER BY n.k LIMIT 1000 SET n.done = true RETURN n.k`,
+  with `$last` the largest key the batch before returned, until no row comes back.
 - **Governed memory for the pending write.** A foreground `WriteTxn` reserves its logical byte
   charge on the per-`Database` governor (the write-overlay class) as the charge grows, and releases
   the reservation when the transaction ends (commit, rollback, drop, failure, panic or unwind),
@@ -359,23 +383,25 @@ reported open and refuses nothing; only backup's space preflight enforces.
   creating or deleting a node or relationship, detach-delete, changing a label or a property) that
   fails or panics after it has staged its first row makes the transaction rollback-only: `commit`
   and reads on the transaction refuse, so no row of that write is stored. They give the original
-  error; a panic is reported as `CounterOverflow`. An index encoding failure and a refused pending
-  charge keep their own behaviour above, reads included. A write refused before it stages anything
-  can be retried: a missing node, relationship or endpoint, a plain delete of a node that has
-  relationships, a detach-delete over its limit, and edge-id overflow in an explicit `WriteTxn`
+  error; a panic is reported as `CounterOverflow`. A refused pending charge keeps its own
+  behaviour above, reads included. A write refused before it stages anything can be retried: a
+  missing node, relationship or endpoint, a value an `ONLINE` index cannot encode, a plain delete
+  of a node that has relationships, a detach-delete over its limit, and edge-id overflow in an explicit `WriteTxn`
   (in a bulk `ingest` the overflow is rollback-only). The rule covers one write, not a series: a
   caller that commits after a later write was refused keeps the earlier ones. The error that first
   makes a transaction rollback-only is the one kept: a bulk `ingest` whose counter flush then
   fails returns it, not the flush error.
 - **Partial completion of maintenance.** `reclaim_failed_generations` and `prune_index_job_history`
   return a failure that comes before anything of theirs committed as it is, with nothing changed,
-  as any transaction does, unless it is the engine's commit itself that failed. Either may have
+  as any transaction does, unless the engine's commit failed without proving that nothing was
+  written. A conflict proves it: the engine turns the commit away while validating it, so it counts
+  as a failure before that commit. Either may have
   committed earlier chunks: then a failure before a later chunk's engine commit, a refused or
   cancelled wait for the lane included, is `StorageError::PartialCompletion` with the cleanup jobs
   those chunks created, or the number of records they deleted, and the outcome `Definite`. So is a
   reclaim that went through its whole list, committed something and left a generation too large for
-  a limit. A failure of the engine's commit itself (I/O, a full device, stopped writes, corruption,
-  a conflict), on any chunk, is returned as `StorageError::PartialCompletion`, with the work
+  a limit. Any other failure of the engine's commit (I/O, a full device, stopped writes,
+  corruption), on any chunk, is returned as `StorageError::PartialCompletion`, with the work
   confirmed durable, the outcome `Unknown` and the failure as its cause. Either way the error code
   is the cause's, but `Io`, `NoSpace`, `BackgroundFailure` and `WriteStopped` share one code, so a
   caller that needs the exact failure or the store's health must look at the typed cause inside

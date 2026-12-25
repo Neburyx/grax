@@ -184,6 +184,7 @@ pub fn grpc_code_for(code: ErrorCode) -> Code {
         // Internal / systemic.
         ErrorCode::SchedulerPanicked => Code::Internal,
         ErrorCode::InternalError => Code::Internal,
+        ErrorCode::OutcomeUnknown => Code::Unknown,
     }
 }
 
@@ -1559,13 +1560,13 @@ impl GrpcAdapter {
         let svc = &self.service;
         let capabilities = svc.capability_snapshot_state().advertisement()?.clone();
         let identity = grax::build_identity();
+        // One reading: the service state and everything read with it cannot disagree.
+        let snapshot = svc.readiness();
+        let (storage_health, memory_pressure) = crate::admin::health_storage_to_wire(&snapshot);
+        let (lifecycle, readiness, reasons) = crate::admin::health_readiness_to_wire(&snapshot);
         let wire = WireHealthResponse {
             format_version: WIRE_VERSION,
-            // Delegates to the one shared, wildcard-free projection (`admin::health_service_state_to_wire`,
-            // Phase 5 Slice 20.2 S3l/S3v) — the same call HTTP `/health` makes, never a second
-            // transport-local match. A future native state addition is handled intentionally at that
-            // one exhaustive function, not here.
-            state: crate::admin::health_service_state_to_wire(svc.state()),
+            state: lifecycle,
             active_reads: svc.active_reads() as u64,
             active_writes: svc.active_writes() as u64,
             read_queue_depth: svc.read_queue_depth() as u64,
@@ -1576,6 +1577,12 @@ impl GrpcAdapter {
             storage_engine: identity.storage_engine.persisted_name().to_owned(),
             schema_version: identity.schema_version,
             build_version: identity.build_version.to_owned(),
+            storage_health,
+            memory_pressure,
+            readiness,
+            reasons,
+            generation: snapshot.generation,
+            holds: crate::admin::health_holds_to_wire(&snapshot),
         };
         let response = proto::wire_health_to_proto(&wire);
         if proto::message_encoded_len(&response) > MAX_HEALTH_RESPONSE_ENCODED_BYTES {
@@ -1756,6 +1763,25 @@ fn correlate_response(
     response
 }
 
+/// The answer to a call the request checks refuse: trailers only, with the access event of any call.
+/// Neither the body nor the service is reached.
+pub(crate) fn not_permitted_response(
+    request_id: &str,
+    path: &str,
+    start: Instant,
+) -> http::Response<tonic::body::Body> {
+    let status = status_for(ErrorCode::NotPermitted, request_id, None);
+    emit_access_event(
+        request_id,
+        rpc_name_from_path(path),
+        "none",
+        status.code(),
+        Some(ErrorCode::NotPermitted),
+        start,
+    );
+    status.into_http()
+}
+
 /// The outer correlation + request-size-preflight Tower service wrapping the generated
 /// `GraxServer<GrpcAdapter>` (Phase 5 Slice 19.3, decisions D9/D12). It is the single service both the
 /// in-process harness and [`serve_grpc`] drive. Per request it: (1) mints ONE server-owned
@@ -1772,6 +1798,9 @@ fn correlate_response(
 /// other codec-level failures and logs exactly one sanitized access event for a request that never
 /// reached a handler ([`correlate_response`]). It owns no executor/lane/scheduler/governor/runtime
 /// (D13) — only this thin protocol framing.
+///
+/// The listener puts the request header checks in front of this service. A call they refuse does not
+/// reach it, and gets its request id and access event there.
 #[derive(Clone)]
 pub struct GrpcService {
     inner: GraxServer<GrpcAdapter>,
@@ -2053,7 +2082,10 @@ fn build_grpc_graceful(
     cfg: GrpcConfig,
 ) -> impl Future<Output = Result<(), GrpcListenerError>> + Send + 'static {
     let mut receiver = service.listener_control().subscribe(); // EAGER: runs when this fn is called, before the adapter is built, before the caller can spawn/return
+                                                               // What the listener requires of a call is checked here, not in `into_service`.
+    let checks = Arc::clone(&service);
     let svc = GrpcAdapter::new(service, cfg).into_service();
+    let svc = crate::request_checks::grpc_service(&checks, svc);
 
     async move {
         tonic::transport::Server::builder()
@@ -3695,6 +3727,180 @@ mod phase5_tests {
             batches.push(batch);
         }
         batches
+    }
+
+    /// One call of `path` on a connection of its own, with `named` as the headers that say whom it
+    /// is addressed to and from where, and `message` as its one protobuf message: the headers of
+    /// the answer, trailers included, and its data.
+    fn call_with(
+        address: SocketAddr,
+        path: &str,
+        named: &[(&str, &str)],
+        message: &[u8],
+    ) -> (std::collections::BTreeMap<String, String>, Vec<u8>) {
+        let mut block = Vec::new();
+        hpack_indexed(&mut block, 3); // :method: POST
+        hpack_indexed(&mut block, 6); // :scheme: http
+        hpack_literal_indexed_name(&mut block, 4, path);
+        for (name, value) in named {
+            hpack_literal_new_name(&mut block, name, value);
+        }
+        hpack_literal_new_name(&mut block, "content-type", "application/grpc");
+        hpack_literal_new_name(&mut block, "te", "trailers");
+        let length = u32::try_from(message.len()).expect("a short message");
+        let enveloped = [&[0][..], &length.to_be_bytes(), message].concat();
+
+        let mut stream = TcpStream::connect(address).expect("connect to the gRPC listener");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("set read timeout");
+        perform_http2_handshake(&mut stream).expect("HTTP/2 handshake");
+        write_frame(&mut stream, FRAME_HEADERS, FLAG_END_HEADERS, 1, &block).expect("headers");
+        write_frame(&mut stream, FRAME_DATA, FLAG_END_STREAM, 1, &enveloped).expect("message");
+
+        let mut table = Vec::new();
+        let mut headers = std::collections::BTreeMap::new();
+        let mut data = Vec::new();
+        loop {
+            let frame = read_frame_header(&mut stream).expect("a frame");
+            let mut payload = vec![0; frame.length];
+            stream.read_exact(&mut payload).expect("its payload");
+            if frame.stream_id != 1 {
+                continue;
+            }
+            match frame.frame_type {
+                FRAME_HEADERS => headers.extend(hpack_decode_header_block(&payload, &mut table)),
+                FRAME_DATA => data.extend_from_slice(&payload),
+                FRAME_RST_STREAM => panic!("{path} {named:?}: the stream was reset"),
+                _ => continue,
+            }
+            if frame.flags & FLAG_END_STREAM != 0 {
+                return (headers, data);
+            }
+        }
+    }
+
+    /// Over the listener's own socket: a call is answered only if it is addressed to an IP address
+    /// or `localhost` and has no `Origin`, and a refused call runs nothing.
+    #[tokio::test]
+    async fn the_listener_requires_an_ip_or_localhost_and_no_origin() {
+        let db = TemporaryDatabase::create("request-checks");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("service starts");
+        let join = spawn_grpc_listener(service.clone(), GrpcConfig::default())
+            .await
+            .expect("gRPC binds");
+        let address = join.addr;
+        let running = CancellationToken::new();
+        let handle = test_query_handle();
+        let registration = service
+            .register_query(QueryHandle::from_wire(handle.clone()), running.clone())
+            .expect("register");
+        let observed = (running.clone(), Arc::clone(&service));
+        let storage = db.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let (running, service) = observed;
+            let nodes = || storage.storage().node_count().expect("count");
+            let run = proto::RunRequest {
+                format_version: WIRE_VERSION.0,
+                statement: "CREATE (:Written)".to_owned(),
+                mode: proto::ExecutionMode::Write as i32,
+                query_handle: Some(proto::wire_query_handle_to_proto(
+                    &WireQueryHandle::from_bytes([9; 16]),
+                )),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let cancel = proto::CancelRequest {
+                format_version: WIRE_VERSION.0,
+                handle: Some(proto::wire_query_handle_to_proto(&handle)),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let admin = proto::AdminRequest {
+                format_version: WIRE_VERSION.0,
+            }
+            .encode_to_vec();
+            let calls = [
+                ("/grax.v1.Grax/Run", &run),
+                ("/grax.v1.Grax/Cancel", &cancel),
+                ("/grax.v1.Grax/Schema", &admin),
+                ("/grax.v1.Grax/Health", &admin),
+                ("/grax.v1.Grax/Nothing", &admin),
+            ];
+
+            let refused: [&[(&str, &str)]; 8] = [
+                &[],
+                &[(":authority", "evil.example")],
+                &[(":authority", "localhost.evil.example:7474")],
+                &[(":authority", "localhost"), ("host", "evil.example")],
+                &[("host", "localhost"), ("host", "localhost")],
+                &[(":authority", "localhost"), ("origin", "null")],
+                &[(":authority", "localhost"), ("origin", "http://localhost")],
+                &[(":authority", "127.0.0.1"), ("origin", "")],
+            ];
+            let before = nodes();
+            for named in refused {
+                for (path, message) in calls {
+                    let (headers, data) = call_with(address, path, named, message);
+                    let said = |name: &str| headers.get(name).map(String::as_str);
+                    let what = format!("{path} {named:?}: {headers:?}");
+                    assert_eq!(said(":status"), Some("200"), "{what}");
+                    assert_eq!(said("content-type"), Some("application/grpc"), "{what}");
+                    assert_eq!(said("grpc-status"), Some("7"), "{what}");
+                    assert!(said("grpc-status-details-bin").is_some(), "{what}");
+                    assert!(said("x-request-id").is_some(), "{what}");
+                    assert!(data.is_empty(), "{what}");
+                }
+            }
+            assert_eq!(nodes(), before);
+            assert!(!running.is_cancelled());
+            assert_eq!(service.query_registry_counts_for_test().0, 1);
+
+            let here = address.to_string();
+            let accepted: [&[(&str, &str)]; 5] = [
+                &[(":authority", &here)],
+                &[(":authority", "LocalHost.")],
+                &[(":authority", "[::1]:7474")],
+                &[("host", "127.0.0.1")],
+                &[(":authority", "localhost"), ("host", "localhost")],
+            ];
+            for named in accepted {
+                let (headers, data) = call_with(address, "/grax.v1.Grax/Health", named, &admin);
+                assert_eq!(
+                    headers.get("grpc-status").map(String::as_str),
+                    Some("0"),
+                    "{named:?}: {headers:?}"
+                );
+                assert!(!data.is_empty(), "{named:?}");
+            }
+            // The write and the cancel that were refused, addressed to this server.
+            for (path, message) in &calls[..2] {
+                let (headers, _) = call_with(address, path, &[(":authority", &here)], message);
+                assert_eq!(
+                    headers.get("grpc-status").map(String::as_str),
+                    Some("0"),
+                    "{path}: {headers:?}"
+                );
+            }
+            assert_eq!(nodes(), before + 1);
+            assert!(running.is_cancelled());
+        })
+        .await
+        .expect("the client");
+
+        drop(registration);
+        crate::shutdown(service).await.expect("shutdown runs");
+        join.join()
+            .await
+            .expect("the listener task ends")
+            .expect("the listener served");
     }
 
     /// The expected successful Run sequence for a trivial literal read (versioned header, clean

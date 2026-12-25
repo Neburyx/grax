@@ -2,19 +2,24 @@
 
 use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::catalogue::{Group, Kind, Metric, Signal, ENGINE, METRICS, UNIMPLEMENTED};
+
+/// How long a read may be out before its group is shown as timed out.
+pub(super) const READ_LIMIT: Duration = Duration::from_secs(10);
 
 /// Why a series has no value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reason {
     NotSampled,
     ReadFailed,
-    /// Nothing gives this yet: no read is bounded in time.
-    #[cfg_attr(not(test), allow(dead_code))]
     TimedOut,
     UnsupportedPlatform,
+    /// A stored row the figure depends on cannot be read.
+    UnreadableRows,
+    /// More rows than one read walks.
+    RowBudget,
 }
 
 impl Reason {
@@ -24,6 +29,8 @@ impl Reason {
             Self::ReadFailed => "read_failed",
             Self::TimedOut => "timed_out",
             Self::UnsupportedPlatform => "unsupported_platform",
+            Self::UnreadableRows => "unreadable_rows",
+            Self::RowBudget => "row_budget",
         }
     }
 }
@@ -41,6 +48,8 @@ pub(super) enum Reading {
 /// One group's readings, in catalogue order.
 struct Sample {
     observed: Option<Instant>,
+    /// When the read of this group now under way began.
+    reading_since: Option<Instant>,
     readings: Vec<Reading>,
 }
 
@@ -60,6 +69,7 @@ fn index(group: Group) -> usize {
     match group {
         Group::Engine => 0,
         Group::Files => 1,
+        Group::Index => 2,
     }
 }
 
@@ -69,6 +79,7 @@ impl Registry {
             samples: Mutex::new(Group::ALL.map(|group| {
                 Sample {
                     observed: None,
+                    reading_since: None,
                     readings: series_of(group)
                         .map(|_| Reading::Unavailable(Reason::NotSampled))
                         .collect(),
@@ -77,10 +88,30 @@ impl Registry {
         }
     }
 
-    /// The samples. Every change to them is one assignment, so they stay whole even if a holder of
+    /// The samples. No change to them can panic part way, so they stay whole even if a holder of
     /// the lock panicked.
     fn samples(&self) -> MutexGuard<'_, [Sample; Group::ALL.len()]> {
         self.samples.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records that a read of `group` began at `began`. It is under way until it publishes, fails
+    /// or [ends](Self::end).
+    pub(super) fn begin(&self, group: Group, began: Instant) {
+        self.samples()[index(group)].reading_since = Some(began);
+    }
+
+    /// Records that no read of `group` is under way.
+    pub(super) fn end(&self, group: Group) {
+        self.samples()[index(group)].reading_since = None;
+    }
+
+    /// When the oldest read still under way began.
+    pub(super) fn reading_since(&self) -> Option<Instant> {
+        let samples = self.samples();
+        samples
+            .iter()
+            .filter_map(|sample| sample.reading_since)
+            .min()
     }
 
     /// Replaces every reading of `group` with what `read` gives for it, observed at `observed`.
@@ -99,6 +130,7 @@ impl Registry {
         }
         self.samples()[index(group)] = Sample {
             observed: Some(observed),
+            reading_since: None,
             readings,
         };
     }
@@ -106,12 +138,13 @@ impl Registry {
     /// Withdraws every value of `group` for `reason`. The time of its last observation stays, so
     /// its age goes on growing.
     pub(super) fn fail(&self, group: Group, reason: Reason) {
-        self.samples()[index(group)]
-            .readings
-            .fill(Reading::Unavailable(reason));
+        let sample = &mut self.samples()[index(group)];
+        sample.reading_since = None;
+        sample.readings.fill(Reading::Unavailable(reason));
     }
 
-    /// The exposition of every metric, with ages measured to `now`.
+    /// The exposition of every metric, with ages and reads under way measured to `now`. A group
+    /// whose read has been out for [`READ_LIMIT`] shows no value.
     pub(super) fn render(&self, now: Instant) -> String {
         // Copied out, so the lock is held neither while formatting nor for long.
         let (ages, mut readings): (Vec<_>, Vec<_>) = self
@@ -121,7 +154,14 @@ impl Registry {
                 let age = sample
                     .observed
                     .map(|observed| now.saturating_duration_since(observed));
-                (age, sample.readings.clone().into_iter())
+                let mut readings = sample.readings.clone();
+                let out = sample
+                    .reading_since
+                    .map(|began| now.saturating_duration_since(began));
+                if out.is_some_and(|out| out >= READ_LIMIT) {
+                    readings.fill(Reading::Unavailable(Reason::TimedOut));
+                }
+                (age, readings.into_iter())
             })
             .unzip();
 

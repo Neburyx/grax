@@ -529,8 +529,8 @@ fn print_command_help(command: &str) {
         "rerun-selection" => println!("rerun-selection --candidate FILE"),
         "publish-baseline" => println!("publish-baseline --artifact-dir DIR --summary FILE [--summary ...]"),
         "verify-baseline" => println!("verify-baseline --artifact FILE --summary FILE [--summary ...]"),
-        "preflight" => println!("preflight --artifact-dir DIR --repository /ins/hellp --operator TEXT"),
-        "campaign-init" => println!("campaign-init --artifact-dir DIR --database-dir DIR --repository /ins/hellp --operator TEXT --campaign-id ID"),
+        "preflight" => println!("preflight --artifact-dir DIR --repository /bench/grax --operator TEXT"),
+        "campaign-init" => println!("campaign-init --artifact-dir DIR --database-dir DIR --repository /bench/grax --operator TEXT --campaign-id ID"),
         "campaign-run" => println!("campaign-run --plan FILE [--through-block base|growth-1m|growth-5m|growth-10m]"),
         "campaign-status" => println!("campaign-status --plan FILE"),
         "campaign-verify" => println!("campaign-verify --plan FILE"),
@@ -549,8 +549,8 @@ fn ensure_artifact_directory(path: &Path) -> Result<(), String> {
     let canonical_parent = parent
         .canonicalize()
         .map_err(|error| format!("artifact parent is unavailable: {error}"))?;
-    if canonical_parent != parent || !canonical_parent.starts_with("/ins") {
-        return Err("artifact directory parent is aliased or outside /ins".into());
+    if canonical_parent != parent || !canonical_parent.starts_with("/bench") {
+        return Err("artifact directory parent is aliased or outside /bench".into());
     }
     std::fs::create_dir(path)
         .map_err(|error| format!("artifact directory creation failed: {error}"))

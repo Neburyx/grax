@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const REPOSITORY: &str = "/ins/hellp";
+const REPOSITORY: &str = "/bench/grax";
 
 fn live() -> LiveHostCapture {
     static CAPTURE: OnceLock<Result<LiveHostCapture, String>> = OnceLock::new();
@@ -219,7 +219,7 @@ fn capture_failure_is_retained_as_not_authoritative() {
     std::fs::create_dir(&directory).unwrap();
     let error = capture_and_publish_preflight(
         "preflight-failure-test",
-        Path::new("/ins/definitely-missing-phase0-checkout"),
+        Path::new("/bench/definitely-missing-phase0-checkout"),
         &directory,
     )
     .expect_err("missing required checkout must fail closed");
@@ -248,7 +248,7 @@ fn fresh_output_dir() -> PathBuf {
         .expect("clock")
         .as_nanos();
     PathBuf::from(format!(
-        "/ins/phase0-2b-preflight-test-{}-{nonce}",
+        "/bench/phase0-2b-preflight-test-{}-{nonce}",
         std::process::id()
     ))
 }

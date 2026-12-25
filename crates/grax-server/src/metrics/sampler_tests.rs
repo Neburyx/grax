@@ -119,6 +119,28 @@ fn a_held_write_and_a_held_read_stop_neither_the_samples_nor_a_scrape() {
 }
 
 #[test]
+fn the_index_rows_are_not_read_until_the_figures_are_asked_for() {
+    let owned = store("sampler-unscraped", &FaultPlan::new());
+    let (database, guard) = cells(owned.handle());
+    let sampler = Sampler::new(WAIT);
+    sampler.watch(database, guard).unwrap();
+    let age = |group: &str| format!("store_sample_age_seconds{{group=\"{group}\"}}");
+    // Asked of the registry, which is not a scrape.
+    let unscraped = || lines(&sampler.registry().render(Instant::now()));
+    let deadline = Instant::now() + WAIT;
+    while !unscraped().contains_key(&age("files")) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // It would be next, at once.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!unscraped().contains_key(&age("index")));
+
+    render_when(&sampler, |shown| shown.contains_key(&age("index")));
+    assert!(sampler.join());
+}
+
+#[test]
 fn every_group_is_read_at_once_and_a_hanging_read_holds_back_no_scrape() {
     let sampler = Sampler::new(WAIT);
     let (seen, reads) = mpsc::channel();

@@ -236,12 +236,28 @@ fn a_figure_an_unreadable_row_could_change_is_unavailable() {
     let found = index_lines(&shown);
     assert!(!found.keys().any(|series| series.contains("_jobs{")));
     assert_eq!(found[GENERATIONS], 0);
+    assert_eq!(found["store_index_unreadable_rows{rows=\"job\"}"], 1);
+    assert_eq!(found["store_index_unreadable_rows{rows=\"count\"}"], 0);
     let line = unavailable(
         "store_index_jobs",
         "kind=drop,status=removed",
         "unreadable_rows",
     );
     assert!(shown.contains(&line), "{shown}");
+}
+
+#[test]
+fn an_unreadable_entry_count_withholds_only_the_backlog() {
+    let shown = published(Ok(IndexSummary {
+        backlog: None,
+        unreadable_count_rows: 3,
+        ..whole()
+    }));
+    let found = index_lines(&shown);
+    assert_eq!(found["store_index_unreadable_rows{rows=\"count\"}"], 3);
+    assert_eq!(found["store_index_unreadable_rows{rows=\"job\"}"], 0);
+    assert_eq!(found["store_index_generations{state=\"online\"}"], 0);
+    assert!(!found.contains_key(GENERATIONS) && !found.contains_key(ENTRIES));
 }
 
 #[test]

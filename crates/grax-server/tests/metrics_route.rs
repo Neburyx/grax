@@ -78,7 +78,7 @@ async fn a_scrape_answers_while_serving_and_after_the_service_has_shut_down() {
     assert!(response.headers().contains_key("x-request-id"));
     assert!(text.len() > grax_wire::MIN_RESPONSE_BYTES, "{}", text.len());
     assert!(text.contains("store_engine_info{engine=\"rocksdb\"} 1\n"));
-    // The sampler reads each group when the service starts.
+    // The index group is read only once the route has been scraped.
     let text = sampled_scrape(&app).await;
     assert!(
         text.contains("\nstore_index_cleanup_backlog_entries 0\n"),

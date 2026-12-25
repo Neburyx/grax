@@ -45,7 +45,7 @@ use tokio::net::TcpListener;
 
 use crate::grpc::{spawn_grpc_listener, GrpcConfig, GrpcListenerError};
 use crate::http::{router_with_request_limit, DEFAULT_MAX_REQUEST_BYTES};
-use crate::write_limit::{count_call, ConnectionHandle, WriteLimitedListener};
+use crate::write_limit::{ConnectionHandle, WriteLimitedListener};
 use crate::ExecutionService;
 
 /// The dedicated HTTP-listener configuration (Design Decision D7) — separate from the transport-neutral
@@ -403,7 +403,7 @@ fn build_http_graceful(
         listeners: service.listener_control().clone(),
         stopping_limit: service.stopping_limit(),
     };
-    let router = router_of(service, cfg).layer(axum::middleware::from_fn(count_call));
+    let router = router_of(service, cfg);
     let served = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<ConnectionHandle>(),
@@ -452,7 +452,7 @@ fn build_http_graceful_observed(
         listeners: service.listener_control().clone(),
         stopping_limit: service.stopping_limit(),
     };
-    let router = router_of(service, cfg).layer(axum::middleware::from_fn(count_call));
+    let router = router_of(service, cfg);
     let served = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<ConnectionHandle>(),

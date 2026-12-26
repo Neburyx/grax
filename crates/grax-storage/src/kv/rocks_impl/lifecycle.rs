@@ -162,16 +162,23 @@ fn copy_unsupported(path: &Path) -> StorageError {
 /// directory is then removed without recursion, so a file the engine does not own is never
 /// deleted.
 ///
-/// On Unix a path whose spelling cannot be removed is refused, and the write access the removal
-/// needs is asked for, both before anything is removed. Those checks do not see everything that
-/// can stop a removal (a sticky-bit parent, or a mode changed in between), so the removal still
-/// reports what it left behind.
+/// On Unix a removal that would be stopped part way is refused before anything is removed; see
+/// [`require_removable`]. Those checks do not see everything that can stop a removal, so the
+/// removal still reports what it left behind.
 ///
 /// The list is read before the engine takes its lock, and both act on the path, not on a handle to
 /// the directory that was checked. The path must therefore keep naming the same directory for the
 /// duration of the call: a process that can swap the path in that window already controls its
 /// parent.
 fn destroy_complete_store(path: &Path) -> Result<(), StorageError> {
+    destroy_complete_store_with(path, read_removal_facts)
+}
+
+/// [`destroy_complete_store`] with the reader of the removal facts, so a test can supply them.
+fn destroy_complete_store_with(
+    path: &Path,
+    read_facts: impl FnOnce(&Path) -> Result<RemovalFacts, StorageError>,
+) -> Result<(), StorageError> {
     let listed = listed_families(path).map_err(|error| {
         match engine_status(&error, Site::Destroy(path)) {
             StorageError::Io(_) => StorageError::Io(format!(
@@ -188,7 +195,9 @@ fn destroy_complete_store(path: &Path) -> Result<(), StorageError> {
         )));
     }
     #[cfg(unix)]
-    require_removable(path)?;
+    require_removable(path, read_facts)?;
+    #[cfg(not(unix))]
+    let _ = read_facts;
     destroy_native(path).map_err(|error| engine_status(&error, Site::Destroy(path)))?;
     match std::fs::remove_dir(path) {
         Ok(()) => Ok(()),
@@ -200,11 +209,125 @@ fn destroy_complete_store(path: &Path) -> Result<(), StorageError> {
     }
 }
 
+/// What decides, besides write access, whether the store's directory can be removed.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct RemovalFacts {
+    mount_point: bool,
+    parent_sticky: bool,
+    euid: u32,
+    store_uid: u32,
+    parent_uid: u32,
+    overrides_sticky: bool,
+}
+
+impl RemovalFacts {
+    /// In a sticky directory only the entry's owner, the directory's owner or a privileged process
+    /// removes an entry.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn sticky_blocks_removal(&self) -> bool {
+        self.parent_sticky
+            && self.euid != self.store_uid
+            && self.euid != self.parent_uid
+            && !self.overrides_sticky
+    }
+}
+
+/// The directory that holds `store`'s entry. A bare relative name has an empty parent, which the
+/// system calls do not accept.
+#[cfg(unix)]
+fn removal_parent(store: &Path) -> &Path {
+    match store.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+#[cfg(unix)]
+fn read_removal_facts(store: &Path) -> Result<RemovalFacts, StorageError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let unread = |path: &Path, error: std::io::Error| {
+        StorageError::Io(format!(
+            "cannot destroy {}: cannot check {}: {error}",
+            store.display(),
+            path.display()
+        ))
+    };
+    let parent = removal_parent(store);
+    let own = std::fs::symlink_metadata(store).map_err(|error| unread(store, error))?;
+    let holder = std::fs::symlink_metadata(parent).map_err(|error| unread(parent, error))?;
+    let euid = rustix::process::geteuid();
+    // The capability, not the user id, overrides sticky on Linux: root in a container may lack it.
+    // A set that cannot be read counts as not holding it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let overrides_sticky = rustix::thread::capabilities(None).is_ok_and(|sets| {
+        sets.effective
+            .contains(rustix::thread::CapabilitySet::FOWNER)
+    });
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let overrides_sticky = euid.is_root();
+    Ok(RemovalFacts {
+        mount_point: is_mount_point(store).map_err(|error| unread(store, error))?,
+        parent_sticky: holder.mode() & 0o1000 != 0,
+        euid: euid.as_raw(),
+        store_uid: own.uid(),
+        parent_uid: holder.uid(),
+        overrides_sticky,
+    })
+}
+
+#[cfg(not(unix))]
+fn read_removal_facts(_: &Path) -> Result<RemovalFacts, StorageError> {
+    Ok(RemovalFacts::default())
+}
+
+/// Whether the directory at `store` is the root of a mount.
+#[cfg(unix)]
+fn is_mount_point(store: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Linux 5.8 and later answer directly, a bind mount from the same filesystem included. The
+    // answer is used alone: a btrfs subvolume has its own device id and is not a mount.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rustix::fs::{statx, AtFlags, StatxAttributes, StatxFlags, CWD};
+
+        match statx(CWD, store, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::empty()) {
+            Ok(status)
+                if status
+                    .stx_attributes_mask
+                    .contains(StatxAttributes::MOUNT_ROOT) =>
+            {
+                return Ok(status.stx_attributes.contains(StatxAttributes::MOUNT_ROOT));
+            }
+            Ok(_) | Err(rustix::io::Errno::NOSYS) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // Otherwise a mount shows as another device than the directory above, or, at the filesystem
+    // root, as being its own parent.
+    let own = std::fs::symlink_metadata(store)?;
+    let above = std::fs::symlink_metadata(store.join(".."))?;
+    Ok(own.dev() != above.dev() || own.ino() == above.ino())
+}
+
 /// Removing a store unlinks files in its directory and then the directory from its parent, so both
 /// must be writable and searchable for the process's effective ids, and the path must be one that
-/// the system can remove a directory by.
+/// the system can remove a directory by. A directory that is a mount point cannot be removed, nor
+/// can an entry of a sticky parent by a process that neither owns it or the parent nor overrides
+/// the bit.
+///
+/// The answer is advisory: a mount, mode or owner can change afterwards. The effective user id
+/// stands for the filesystem user id. In a user namespace the capability that overrides sticky
+/// does not reach an owner the namespace does not map, and that case is not refused. A network
+/// filesystem may decide differently on the server. Without the direct answer (Linux before 5.8,
+/// and other systems) a bind mount from the same filesystem is not seen.
 #[cfg(unix)]
-fn require_removable(store: &Path) -> Result<(), StorageError> {
+fn require_removable(
+    store: &Path,
+    read_facts: impl FnOnce(&Path) -> Result<RemovalFacts, StorageError>,
+) -> Result<(), StorageError> {
     use rustix::fs::{accessat, Access, AtFlags, CWD};
 
     // A directory cannot be removed by a path ending in `.` or `..`. `Path::components` drops a
@@ -223,11 +346,7 @@ fn require_removable(store: &Path) -> Result<(), StorageError> {
         )));
     }
 
-    // A bare relative name has an empty parent, which the system call does not accept.
-    let parent = match store.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
+    let parent = removal_parent(store);
     for directory in [parent, store] {
         accessat(
             CWD,
@@ -243,6 +362,21 @@ fn require_removable(store: &Path) -> Result<(), StorageError> {
                 std::io::Error::from(error)
             ))
         })?;
+    }
+
+    let facts = read_facts(store)?;
+    if facts.mount_point {
+        return Err(StorageError::Io(format!(
+            "cannot destroy {}: it is a mount point",
+            store.display()
+        )));
+    }
+    if facts.sticky_blocks_removal() {
+        return Err(StorageError::Io(format!(
+            "cannot destroy {}: {} has the sticky bit and this user owns neither it nor the store",
+            store.display(),
+            parent.display()
+        )));
     }
     Ok(())
 }
@@ -480,7 +614,178 @@ mod tests {
     #[test]
     fn removal_access_reads_an_empty_parent_as_the_current_directory() {
         // The test's working directory is the package root, which holds `src`.
-        require_removable(Path::new("src")).unwrap();
+        require_removable(Path::new("src"), read_removal_facts).unwrap();
+    }
+
+    /// Runs `destroy` over a real store with supplied facts and expects exactly `refusal`, with
+    /// nothing removed.
+    #[cfg(unix)]
+    fn assert_refused_with(
+        dir: &ScratchDir,
+        facts: Result<RemovalFacts, StorageError>,
+        refusal: &str,
+    ) {
+        let before = tree_contents(dir.root());
+        let error = expect_err(destroy_complete_store_with(&dir.store(), |_| facts));
+        assert!(
+            matches!(&error, StorageError::Io(text) if text == refusal),
+            "{error:?}"
+        );
+        assert_eq!(tree_contents(dir.root()), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_of_a_mount_point_removes_nothing() {
+        let dir = ScratchDir::new();
+        drop(open_or_create_native(&dir.store()).unwrap());
+        let facts = RemovalFacts {
+            mount_point: true,
+            ..RemovalFacts::default()
+        };
+        let refusal = format!(
+            "cannot destroy {}: it is a mount point",
+            dir.store().display()
+        );
+        assert_refused_with(&dir, Ok(facts), &refusal);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_blocked_by_a_sticky_parent_removes_nothing() {
+        let dir = ScratchDir::new();
+        drop(open_or_create_native(&dir.store()).unwrap());
+        let facts = RemovalFacts {
+            parent_sticky: true,
+            euid: 1,
+            store_uid: 2,
+            parent_uid: 3,
+            ..RemovalFacts::default()
+        };
+        let refusal = format!(
+            "cannot destroy {}: {} has the sticky bit and this user owns neither it nor the store",
+            dir.store().display(),
+            dir.root().display()
+        );
+        assert_refused_with(&dir, Ok(facts), &refusal);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_with_an_unread_removal_fact_removes_nothing() {
+        let dir = ScratchDir::new();
+        drop(open_or_create_native(&dir.store()).unwrap());
+        let unread = StorageError::Io("unread".to_owned());
+        assert_refused_with(&dir, Err(unread), "unread");
+
+        let missing = dir.root().join("missing");
+        let error = expect_err(read_removal_facts(&missing));
+        let start = format!("cannot destroy {0}: cannot check {0}: ", missing.display());
+        assert!(
+            matches!(&error, StorageError::Io(text) if text.starts_with(&start)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn sticky_blocks_only_a_user_who_owns_neither_and_cannot_override() {
+        let blocked = RemovalFacts {
+            parent_sticky: true,
+            euid: 1,
+            store_uid: 2,
+            parent_uid: 3,
+            ..RemovalFacts::default()
+        };
+        assert!(blocked.sticky_blocks_removal());
+        for allowed in [
+            RemovalFacts {
+                parent_sticky: false,
+                ..blocked
+            },
+            RemovalFacts {
+                store_uid: 1,
+                ..blocked
+            },
+            RemovalFacts {
+                parent_uid: 1,
+                ..blocked
+            },
+            RemovalFacts {
+                overrides_sticky: true,
+                ..blocked
+            },
+        ] {
+            assert!(!allowed.sticky_blocks_removal(), "{allowed:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_reader_tells_a_mounted_directory_from_an_ordinary_one() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let kernel_filesystem = "/proc";
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let kernel_filesystem = "/dev";
+
+        for mounted in ["/", kernel_filesystem] {
+            let facts = read_removal_facts(Path::new(mounted)).unwrap();
+            assert!(facts.mount_point, "{mounted}");
+        }
+        let dir = ScratchDir::new();
+        std::fs::create_dir(dir.store()).unwrap();
+        assert!(!read_removal_facts(&dir.store()).unwrap().mount_point);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destroy_removes_an_owned_store_from_an_owned_sticky_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = ScratchDir::new();
+        drop(open_or_create_native(&dir.store()).unwrap());
+        std::fs::set_permissions(dir.root(), std::fs::Permissions::from_mode(0o1700)).unwrap();
+        let facts = read_removal_facts(&dir.store()).unwrap();
+        assert!(facts.parent_sticky);
+        assert_eq!(
+            (facts.store_uid, facts.parent_uid),
+            (facts.euid, facts.euid)
+        );
+
+        RocksDatabaseLifecycle::destroy(&resolve(&dir.store())).unwrap();
+        assert!(!dir.store().exists());
+    }
+
+    /// The parent here is `/tmp` itself: sticky and another user's, so only owning the store
+    /// permits the removal. Fails closed for a process that owns `/tmp`.
+    #[cfg(unix)]
+    #[test]
+    fn destroy_removes_an_owned_store_directly_under_the_shared_temporary_directory() {
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let store = Path::new("/tmp")
+            .canonicalize()
+            .unwrap()
+            .join(format!("grax-rocks-shared-{}-{nanos}", std::process::id()));
+        assert!(!store.exists());
+        let _remove = Remove(store.clone());
+        drop(open_or_create_native(&store).unwrap());
+
+        let facts = read_removal_facts(&store).unwrap();
+        assert!(facts.parent_sticky);
+        assert_eq!(facts.store_uid, facts.euid);
+        assert_ne!(facts.parent_uid, facts.euid);
+
+        crate::destroy_database(&store).unwrap();
+        assert!(!store.exists());
     }
 
     #[test]

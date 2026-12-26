@@ -6,14 +6,15 @@
 # inputs in check mode. Each arm holds its base and its end to the expectations of the input, and
 # both stores are held to the rows the input must leave. No figure is taken.
 # WORK is a new folder for the tag copy, the stores, their dumps and the records. The two builds go
-# into PARITY_TARGETS, or into WORK. REDB_READBACK_TREE is a checkout of the local branch
-# redb-final-measure at the commit named below, which holds bench/redb-readback; no other branch or
-# remote has that program, so this script needs the local branch. It also needs the tag redb-final.
+# into PARITY_TARGETS, or into WORK. REDB_READBACK_TREE is a checkout of the commit named below,
+# which holds bench/redb-readback. That commit is not published: it must be supplied as a checkout.
+# This script also needs the tag redb-final.
 # `locks` only compares two lock files.
 set -euo pipefail
 
 usage="usage: parity.sh WORK REDB_READBACK_TREE"
-# The one commit of redb-final-measure whose program's rows this comparison is written for.
+# The one commit whose read-back program's rows this comparison is written for. It is not published
+# and must be supplied as a checkout.
 redb_readback_commit=fe3a63f8bf1ce04959c0116db1780f678b35e020
 
 # Every package two lock files both hold must be at a version the first one holds.

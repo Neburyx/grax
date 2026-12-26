@@ -23,7 +23,6 @@
 //! - `paired-driver denominators <run.json> <record> <base> <end>` holds one arm's rows, and the
 //!   flushes its record tells of where its engine records them, to what the input writes, and
 //!   prints each figure by family, marked derived or observed.
-//!
 //! - `paired-driver compact-check <store> <run.json> <record>` and
 //!   `paired-driver compact <store> <run.json> <record> <go-ahead.json>` are the compaction step
 //!   after a run, in its own process: `<record>` is the run's published record and the store is as

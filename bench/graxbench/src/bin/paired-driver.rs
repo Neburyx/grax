@@ -9,10 +9,12 @@
 //! - `paired-driver expect <run.json>` prints what the store must hold, and opens none.
 //! - `paired-driver verify <store> <run.json> <expected.json>` checks a base store row by row. A
 //!   fixture run's copy is compared with its proof before it is opened, and the run then compares it
-//!   with the files the check left. The page cache is dropped after the check.
+//!   with the files the check left. Dropping the page cache after the check is the runner's. The check of a
+//!   generated stream's store marks it as it is left, and a run takes only that store, unused: not
+//!   another one, nor a copy made after the check.
 //! - `paired-driver prepare <new-store> <run.json> <proof.json>` makes the prepared store that a
 //!   fixture run reads or writes copies of, and its proof.
-//! - `paired-driver restore <prepared> <copy>` copies it and prints the bytes and the time.
+//! - `paired-driver restore <prepared> <copy>` copies it and prints the bytes and the time it took.
 //! - `paired-driver check <store> <run.json> <expected.json>` or
 //!   `paired-driver measure <store> <run.json> <expected.json> <go-ahead.json> [<filter-proofs.json>]`
 //!   opens the base with the run's settings, warms it up if the run says so, runs its phases and
@@ -36,10 +38,11 @@
 //!
 //! `check` and `measure` close the store, print the line `ended` and wait for the line `continue` on
 //! standard input before they reopen it; then they publish the run's record, whole or not at all, at
-//! the place the run file names, or print it if it names none. Only `measure`, which needs a go-ahead
-//! that covers the run and a named place, takes figures. Under the launcher's filter it also needs a filter proof of the
-//! program, the launcher and the machine. A build states its commit when `PAIRED_BUILD_COMMIT` is set
-//! while it compiles, which `measure` needs.
+//! the place the run file names, or print it if it names none. Of the two, only `measure`, which
+//! needs a go-ahead that covers the run and a named place, takes figures; `compact`, which needs a
+//! go-ahead too, takes those of its step, and `restore` times its copy. Under the launcher's filter
+//! `measure` also needs a filter proof of the program, the launcher and the machine. A build states
+//! its commit when `PAIRED_BUILD_COMMIT` is set while it compiles, which `measure` needs.
 #![forbid(unsafe_code)]
 
 use std::{

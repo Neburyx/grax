@@ -322,7 +322,13 @@ pub(super) fn hold_record(text: &str, arm: &str, run: &Run, expected: &Expected)
     if record.scope != run.scope || record.repetition != run.repetition {
         return Err(format!("the {arm} record is of another scope or repetition").into());
     }
-    if record.base_check != Some(BaseCheck::of(run, expected, arm)?) {
+    // Each arm's store is its own, so its mark is not held here: the run held it.
+    let mut wanted = BaseCheck::of(run, expected, arm)?;
+    wanted.store = record
+        .base_check
+        .as_ref()
+        .and_then(|check| check.store.clone());
+    if record.base_check != Some(wanted) {
         return Err(
             format!("the {arm} record's base was not checked for this run and input").into(),
         );
@@ -415,6 +421,7 @@ mod tests {
 
     use crate::arm;
 
+    use super::super::record::StoreSeen;
     use super::super::{
         drive::{tests::recorded, WritePath},
         second::Payload,
@@ -778,7 +785,14 @@ mod tests {
             let records = ARMS.map(|arm| {
                 let mut record: Record = serde_json::from_value(record.clone()).unwrap();
                 crate::paired::record::tests::as_engine(&mut record, arm);
-                record.base_check = Some(BaseCheck::of(&run, &expected, arm).unwrap());
+                let mut check = BaseCheck::of(&run, &expected, arm).unwrap();
+                // Each arm has a store of its own.
+                let own = u8::from(arm == "redb");
+                check.store = Some(StoreSeen {
+                    root: own.into(),
+                    mark: own.to_string().repeat(64),
+                });
+                record.base_check = Some(check);
                 serde_json::to_string(&record).unwrap()
             });
             let compare = |end: [&str; 2], records: [&str; 2]| {

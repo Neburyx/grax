@@ -362,7 +362,6 @@ fn start(
             write,
             crate::lifecycle::Lifecycle::new(),
             Some(options),
-            None,
         ),
         None => ExecutionService::start_hosted(database, plan.server_config(), options),
     };
@@ -484,11 +483,7 @@ impl Stopped {
         let _ = diagnostics.write(format_args!("{line}"));
 
         let released = matches!(status, ReleaseStatus::Released { .. });
-        let log = logs.and_then(|logs| {
-            [logs.host, logs.service]
-                .into_iter()
-                .find_map(super::log_failure)
-        });
+        let log = logs.and_then(|logs| super::log_failure(logs.host));
         let unstopped = listeners
             .bound()
             .find(|&(_, ended)| ended != Some(ListenerOutcome::Stopped));

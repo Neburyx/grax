@@ -15,7 +15,7 @@ fn expected(name: &str) -> (ExitClass, &'static str) {
         "scheduler-panic" => (TaskPanicked, "startup location=scheduler.rs:"),
         "facade-panic" => (TaskPanicked, "startup location=selectors.rs:"),
         "service-panic" => (TaskPanicked, "startup location=hosted.rs:"),
-        "facade-refused" | "service-capacity" => (ServiceRefused, "service error=Resource"),
+        "facade-refused" => (ServiceRefused, "service error=Resource"),
         "log-refused" => (ServiceRefused, "logging error=AlreadyInitialized"),
         "identity-line" | "grpc-line" | "report-line" => {
             (ServiceRefused, "logging error=BrokenPipe")

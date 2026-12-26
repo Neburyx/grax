@@ -238,19 +238,20 @@ fn each_refusal_is_counted_once_and_starts_nothing() {
 }
 
 #[test]
-fn a_busy_compaction_and_a_backup_cancelled_by_shutdown_are_counted() {
+fn a_compaction_storage_is_already_running_and_a_cancelled_backup_are_counted() {
     let hosted = Hosted::new("operator-lane");
     hosted.adopt_root();
     let (pause, run) = hosted.lane_held();
     let refused = hosted.compact();
     assert!(
         matches!(
-            refused,
-            Err(CompactionError::Refused(MaintenanceError::Busy(_)))
+            &refused,
+            Err(CompactionError::Refused(MaintenanceError::Busy(busy)))
+                if busy.cause == MaintenanceCause::AlreadyRunning
         ),
         "{refused:?}"
     );
-    assert_eq!(hosted.requests("compaction"), outcomes(&[("busy", 1)]));
+    assert_eq!(hosted.requests("compaction"), outcomes(&[("refused", 1)]));
     let service = Arc::clone(&hosted.service);
     let mut backing = Box::pin(async move { service.backup("a").await });
     assert!(!poll_once(&mut backing));
@@ -304,17 +305,21 @@ fn a_panicked_run_is_counted_as_failed_before_its_caller_is_answered() {
 /// The outcomes no run of a hosted service is brought to above, from built errors.
 #[test]
 fn built_errors_map_to_their_outcomes() {
-    use RequestOutcome::{Busy, Cancelled, Failed};
+    use RequestOutcome::{Busy, Cancelled, Failed, Refused};
     let busy = || StorageError::Busy {
         reason: String::new(),
     };
     let compaction = |error| RequestOutcome::of_compaction(&Err(error));
-    let refused = MaintenanceError::Busy(MaintenanceBusy {
-        cause: MaintenanceCause::ReadsOpen,
-        writer_age: Observed::NotExamined,
-        oldest_read_age: Observed::Absent,
-    });
-    assert_eq!(compaction(refused), Busy);
+    let turned_away = |cause| {
+        MaintenanceError::Busy(MaintenanceBusy {
+            cause,
+            writer_age: Observed::NotExamined,
+            oldest_read_age: Observed::Absent,
+        })
+    };
+    assert_eq!(compaction(turned_away(MaintenanceCause::ReadsOpen)), Busy);
+    let running = turned_away(MaintenanceCause::AlreadyRunning);
+    assert_eq!(compaction(running), Refused);
     assert_eq!(compaction(MaintenanceError::Storage(busy())), Busy);
     let cancelled = MaintenanceError::Storage(StorageError::Cancelled);
     assert_eq!(compaction(cancelled), Cancelled);

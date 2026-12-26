@@ -42,7 +42,7 @@ pub struct ShutdownDeadlines {
     pub reader_drain: Duration,
     /// The wait for the listeners to stop. Default 30 s.
     pub transport_join: Duration,
-    /// The wait for each log writer to finish. Default 5 s.
+    /// The wait for the host log's writer to finish. Default 5 s.
     pub log_join: Duration,
 }
 
@@ -615,7 +615,7 @@ impl LateClose {
         self.reader_drain
     }
 
-    /// How the logs closed. `None` means it is not known, never that they closed.
+    /// How the log closed. `None` means it is not known, never that it closed.
     pub fn log_outcomes(&self) -> Option<LogOutcomes> {
         self.log_outcomes
     }
@@ -670,7 +670,7 @@ impl LateCloser {
         }
     }
 
-    /// Once the durable work is done, wait for the readers if that never began, close the logs and
+    /// Once the durable work is done, wait for the readers if that never began, close the log and
     /// then the database. One caller at a time, and only the first does anything: a step that
     /// unwinds is not run again.
     pub(crate) fn run(&self) -> LateCloseStatus {
@@ -800,7 +800,7 @@ mod tests {
     use crate::{LogOutcome, LogOutcomes};
     use crate::{OperationAtShutdown, OperationKind, OperationOutcome};
     use crate::{ServerWriteError, WriteStatus};
-    use grax::log::{BoundedLogController, LogConfig, LogSink};
+    use grax::log::{LogConfig, LogSink};
     use grax::StorageHealthState;
     use grax::{Database, MaintenanceCause, MaintenanceEnd, MaintenanceError};
     use grax::{MaintenanceLimits, MaintenanceReport};
@@ -857,7 +857,6 @@ mod tests {
             WriterHook::default(),
             lifecycle,
             Some(reader_drain(limit)),
-            None,
         )
         .expect("hosted start");
         (Scratch(cleanup), service)
@@ -1039,7 +1038,6 @@ mod tests {
                 WriterHook::default(),
                 Lifecycle::new_with_test_event_sender(events_tx),
                 Some(reader_drain(DEADLINE)),
-                None,
             )
             .expect("hosted start");
             let _release = Release(plan.clone());
@@ -1237,7 +1235,7 @@ mod tests {
         });
     }
 
-    /// A log output that notes when the log worker lets go of it, which is when the log closed.
+    /// A log output that notes when the sink's writer lets go of it, which is when the log closed.
     struct LogOutput(Arc<AtomicBool>);
 
     impl std::io::Write for LogOutput {
@@ -1274,7 +1272,8 @@ mod tests {
         claim: ActiveServiceClaim,
         path: PathBuf,
         events: Receiver<TestEvent>,
-        log_closed: Arc<AtomicBool>,
+        /// Set once the host log this run adopted has closed; `None` if it adopted none.
+        log_closed: Option<Arc<AtomicBool>>,
         _scratch: Scratch,
     }
 
@@ -1302,6 +1301,46 @@ mod tests {
             options: HostedOptions,
             scheduler: grax::SchedulerConfig,
         ) -> Run {
+            let mut run = Run::start_unlogged(tag, writer_hook, plan, options, scheduler);
+            run.adopt_log();
+            run
+        }
+
+        /// A run with no host log, for a test that adopts its own.
+        fn unlogged(tag: &str) -> Run {
+            Run::start_unlogged(
+                tag,
+                WriterHook::default(),
+                grax_storage::FaultPlan::new(),
+                HostedOptions::default(),
+                grax::SchedulerConfig::default(),
+            )
+        }
+
+        fn adopt_log(&mut self) {
+            let closed = Arc::new(AtomicBool::new(false));
+            let governor = self.service.db_cell().clone_db().governor().clone();
+            let closer = LogCloser::start().expect("closer");
+            let (writer, monitor) = HostLogWriter::new(LogOutput(Arc::clone(&closed)));
+            let sink = LogSink::with_writer(&governor, LogConfig::default(), writer).expect("sink");
+            self.service
+                .adopt_host_log(closer.attach(sink, monitor).expect("attach"))
+                .expect("adopted");
+            self.log_closed = Some(closed);
+        }
+
+        fn log_closed(&self) -> Option<bool> {
+            let closed = self.log_closed.as_ref()?;
+            Some(closed.load(Ordering::SeqCst))
+        }
+
+        fn start_unlogged(
+            tag: &str,
+            writer_hook: WriterHook,
+            plan: grax_storage::FaultPlan,
+            options: HostedOptions,
+            scheduler: grax::SchedulerConfig,
+        ) -> Run {
             let cleanup = temporary(tag);
             let path = cleanup.path().expect("reserved path");
             let storage =
@@ -1310,13 +1349,6 @@ mod tests {
             let db = Database::from_storage_with_scheduler_config_for_test(storage, scheduler)
                 .expect("wrap gated database");
             let claim = db.storage().serving_claim().clone();
-            let log_closed = Arc::new(AtomicBool::new(false));
-            let controller = BoundedLogController::with_writer(
-                db.governor(),
-                LogConfig::default(),
-                LogOutput(Arc::clone(&log_closed)),
-            )
-            .expect("log controller");
             let (events_tx, events) = mpsc::channel();
             let service = ExecutionService::start_hooked(
                 db,
@@ -1325,7 +1357,6 @@ mod tests {
                 writer_hook,
                 Lifecycle::new_with_test_event_sender(events_tx),
                 Some(options),
-                Some(controller),
             )
             .expect("hosted start");
             Run {
@@ -1334,7 +1365,7 @@ mod tests {
                 claim,
                 path,
                 events,
-                log_closed,
+                log_closed: None,
                 _scratch: Scratch(cleanup),
             }
         }
@@ -1441,14 +1472,14 @@ mod tests {
 
         /// The log open and the database still the service's.
         fn assert_left_open(&self) {
-            assert!(!self.log_closed.load(Ordering::SeqCst), "log closed");
+            assert_ne!(self.log_closed(), Some(true), "log closed");
             assert!(!self.service.db_cell().is_released());
             assert!(!self.service.read_executor_db_cell().is_released());
             assert!(self.claim.is_active());
         }
 
         fn assert_released(&self) {
-            assert!(self.log_closed.load(Ordering::SeqCst), "log open");
+            assert_ne!(self.log_closed(), Some(false), "log open");
             assert!(self.service.db_cell().is_released());
             assert!(self.service.read_executor_db_cell().is_released());
             assert_eq!(self.report().release_status(), Some(RELEASED));
@@ -1618,7 +1649,7 @@ mod tests {
             }
         }
         bounded(|| {
-            let run = Run::new("log-drops");
+            let run = Run::unlogged("log-drops");
             let sinks = MemoryGovernor::new(256 << 20);
             let closer = LogCloser::start().expect("closer");
             let (release, held) = std::sync::mpsc::channel();
@@ -1654,7 +1685,7 @@ mod tests {
     #[test]
     fn an_operation_that_keeps_failing_leaves_logs_open_and_cells_full() {
         bounded(|| {
-            let run = Run::new("keeps-failing");
+            let run = Run::unlogged("keeps-failing");
             // `JoinWriter`, then `JoinLog` running it first.
             run.fail(DurableOp::Writer);
             run.fail(DurableOp::Writer);
@@ -3035,6 +3066,107 @@ mod tests {
         });
     }
 
+    /// Start a backup labelled `a` on a thread and hold it in the engine's checkpoint, which
+    /// cannot be interrupted, with the write lane held.
+    fn backup_in_the_checkpoint(
+        run: &Run,
+    ) -> (
+        MaintenancePause,
+        Receiver<Result<grax::BackupReport, BackupError>>,
+    ) {
+        let pause = run.release.0.arm_checkpoint_pause();
+        let service = Arc::clone(&run.service);
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let backed = runtime().block_on(service.backup("a"));
+            // Before the result is out, so that the caller holds the only service left.
+            drop(service);
+            done.send(backed)
+        });
+        assert!(
+            pause.wait_until_paused(BOUND),
+            "no checkpoint was asked for"
+        );
+        (pause, result)
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_backup_held_in_the_engine_s_checkpoint() {
+        bounded(|| {
+            let mut run = Run::new("backup-checkpoint");
+            run.commit(&runtime());
+            let root = rooted(&run, "checkpoint");
+            let (pause, backed) = backup_in_the_checkpoint(&run);
+            // Reached once the run's token is cancelled.
+            let commits = run.hold(DurableOp::Commits, false);
+            let (taken, joining) = mpsc::channel();
+            *run.service.operator().before_join.lock().expect("probe") =
+                Some(Box::new(move || taken.send(()).expect("heard")));
+
+            let shutdown = shut_down(&run.service);
+            commits.wait_until_arrived();
+            commits.open();
+            joining
+                .recv_timeout(BOUND)
+                .expect("shutdown waits for the operation");
+            run.assert_left_open();
+            pause.release();
+
+            let result = backed.recv_timeout(BOUND).expect("a result");
+            assert!(matches!(result, Err(BackupError::Cancelled)), "{result:?}");
+            let report = assert_shut_down(shutdown, &[]);
+            let operation = report.operation_at_shutdown().expect("an operation");
+            assert_eq!(
+                (operation.kind, operation.outcome),
+                (OperationKind::Backup, OperationOutcome::Stopped)
+            );
+            assert_eq!(root.names(), Vec::<std::ffi::OsString>::new());
+            run.assert_released();
+        });
+    }
+
+    #[test]
+    fn a_write_waits_for_a_backup_held_in_the_engine_and_a_second_operation_is_refused() {
+        bounded(|| {
+            let run = Run::new("backup-held");
+            run.commit(&runtime());
+            let root = rooted(&run, "held");
+            ready(&run.service);
+            let (pause, backed) = backup_in_the_checkpoint(&run);
+            let write = run.write();
+            wait_for_the_lane(&run);
+
+            // The backup holds the write lane and refuses no read, and readiness says no maintenance.
+            let reasons = answer(&run.service).1;
+            assert!(!reasons.contains(&Reason::Maintenance), "{reasons:?}");
+            let read = runtime()
+                .block_on(
+                    run.service
+                        .execute_read("RETURN 1".to_owned(), HashMap::new()),
+                )
+                .expect("a read is admitted");
+            drop(read);
+
+            let second = runtime().block_on(run.service.backup("b"));
+            assert!(
+                matches!(second, Err(BackupError::AlreadyRunning)),
+                "{second:?}"
+            );
+            let during = runtime().block_on(run.service.compact());
+            assert!(
+                matches!(during, Err(CompactionError::AlreadyRunning)),
+                "{during:?}"
+            );
+            assert!(backed.try_recv().is_err(), "the backup is not held");
+            pause.release();
+
+            let report = backed.recv_timeout(BOUND).expect("a result");
+            report.expect("a backup");
+            runtime().block_on(write).expect("the write");
+            assert_eq!(root.names(), ["a"]);
+        });
+    }
+
     #[test]
     fn shutdown_cancels_a_backup_and_says_so() {
         bounded(|| {
@@ -3218,7 +3350,7 @@ mod tests {
             assert_eq!(report.release_status(), Some(ReleaseStatus::NotCompleted));
             assert_eq!(report.steps_finished_late(), Some(&[][..]));
             assert_eq!(run.lifecycle().durable_runs(), ALL_OPERATIONS[..3]);
-            assert!(!run.log_closed.load(Ordering::SeqCst));
+            assert_eq!(run.log_closed(), Some(false));
             assert!(!run.service.finish_durable_work());
         });
     }
@@ -3504,7 +3636,6 @@ mod tests {
                 WriterHook::default(),
                 Lifecycle::new_with_test_event_sender(events_tx),
                 None,
-                None,
             )
             .expect("embedded start");
             let runtime = runtime();
@@ -3558,7 +3689,6 @@ mod tests {
                 WriterHook::default(),
                 Lifecycle::new(),
                 Some(reader_drain(DEADLINE)),
-                None,
             )
             .expect("hosted start");
             let runtime = runtime();
@@ -3791,8 +3921,7 @@ mod tests {
     }
 
     const CLOSED_LOGS: LogOutcomes = LogOutcomes {
-        service: LogOutcome::Completed,
-        host: LogOutcome::Absent,
+        host: LogOutcome::Completed,
     };
 
     /// The drain-limit events seen since the last call.
@@ -3804,15 +3933,9 @@ mod tests {
     }
 
     #[test]
-    fn a_log_step_that_unwound_leaves_both_logs_for_the_late_close() {
+    fn a_log_step_that_unwound_leaves_the_log_for_the_late_close() {
         bounded(|| {
             let mut run = Run::new("late-logs");
-            let sinks = MemoryGovernor::new(256 << 20);
-            run.service
-                .adopt_host_log(host_log(&sinks))
-                .expect("adopted");
-            let held = sinks.in_use_by(MemoryOwner::Logging);
-            assert!(held > 0);
 
             // `JoinWriter`, then `JoinLog` running it first.
             let report = run.shut_down_unfinished(DurableOp::Writer, 2);
@@ -3826,7 +3949,6 @@ mod tests {
                 ])
             );
             assert_eq!(report.log_outcomes(), None);
-            assert_eq!(sinks.in_use_by(MemoryOwner::Logging), held);
             run.assert_left_open();
 
             // Finishing the work first leaves the late close still to do.
@@ -3836,17 +3958,12 @@ mod tests {
             let close = run.hold(DurableOp::Close, false);
             let status = late_close(&run.service);
             close.wait_until_arrived();
-            // Both logs are closed by the time the database is.
-            assert!(run.log_closed.load(Ordering::SeqCst), "service log open");
-            assert_eq!(sinks.in_use_by(MemoryOwner::Logging), 0);
+            // The log is closed by the time the database is.
+            assert_eq!(run.log_closed(), Some(true), "log open");
             close.open();
             let late = ran(status.recv_timeout(BOUND).expect("the late close returns"));
 
-            let both = LogOutcomes {
-                service: LogOutcome::Completed,
-                host: LogOutcome::Completed,
-            };
-            assert_eq!(late.log_outcomes(), Some(both));
+            assert_eq!(late.log_outcomes(), Some(CLOSED_LOGS));
             assert_eq!(late.reader_drain(), None);
             assert_eq!(late.release_status(), RELEASED);
             assert_eq!(late.close_detail(), None);
@@ -3863,12 +3980,14 @@ mod tests {
                 (DurableOp::Scheduler, 4, false),
                 (DurableOp::Writer, 2, true),
             ] {
-                let run = Run::start_with(
+                let mut run = Run::start_with(
                     "late-drain",
                     WriterHook::default(),
                     grax_storage::FaultPlan::new(),
                     reader_drain(WAIT),
                 );
+                // Holds the late close just before it closes the log, however long it takes to get there.
+                let logs = run.hold(DurableOp::LateLogs, false);
                 let runtime = runtime();
                 let hold = run.service.hold_reads_until_dropped();
                 let _context = runtime.enter();
@@ -3885,13 +4004,11 @@ mod tests {
 
                 let started = Instant::now();
                 let status = late_close(&run.service);
-                if !waited {
-                    while !matches!(
-                        run.events.recv_timeout(BOUND).expect("the late drain"),
-                        TestEvent::ReaderDrainBounded(limit) if limit == WAIT
-                    ) {}
-                    assert!(!run.log_closed.load(Ordering::SeqCst), "log closed first");
-                }
+                logs.wait_until_arrived();
+                let drained = drain_waits(&run.events);
+                assert_eq!(drained, usize::from(!waited), "the drain comes first");
+                assert_eq!(run.log_closed(), Some(false), "log closed first");
+                logs.open();
                 let late = ran(status.recv_timeout(BOUND).expect("the late close returns"));
 
                 assert_eq!(drain_waits(&run.events), 0, "a second drain");
@@ -3994,7 +4111,7 @@ mod tests {
             assert_eq!(late.release_status(), RELEASED);
             assert_eq!(late.close_detail(), None);
             assert_eq!(returned(&run.service), LateCloseStatus::Ran(late));
-            assert!(!run.log_closed.load(Ordering::SeqCst), "run again");
+            assert_eq!(run.log_closed(), Some(false), "run again");
             run.assert_closed_late();
 
             let run = Run::new("late-release-unwind");

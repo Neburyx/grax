@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfig};
-use grax_storage::FaultPlan;
+use grax_storage::{FaultPlan, FaultStatusKind};
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
     decode_error_response, decode_index_list, decode_terminal_envelope, from_json, proto, to_json,
@@ -36,6 +36,13 @@ const STATEMENTS: [&str; 5] = [
     "CREATE INDEX ON :Item(other)",
     "DROP INDEX ON :Item(name)",
 ];
+
+/// The code in the detail of a failed gRPC call.
+fn grpc_code(details: Option<prost::bytes::Bytes>) -> proto::ErrorCode {
+    let details = details.expect("a typed failure carries details");
+    let detail = proto::ErrorDetail::decode(details).expect("an error detail");
+    proto::ErrorCode::try_from(detail.code).expect("a known code")
+}
 
 struct Store {
     service: Arc<ExecutionService>,
@@ -297,6 +304,54 @@ async fn a_profiled_schema_change_is_never_unknown() {
         .query("PROFILE CREATE INDEX ON :Item(other)", handle())
         .await;
     assert_eq!(failure(&body).0, WireErrorCode::UnsupportedStatement);
+}
+
+/// A client that was told the outcome is unknown sends the write again once the store takes no
+/// writes: it must not be told that the write was not applied, for it was.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unknown_write_sent_again_to_a_store_that_takes_none_is_not_called_unapplied() {
+    let store = Store::start("unknown-stopped").await;
+    let statement = "CREATE (:Item {name: 'unknown'})";
+    let (over_http, over_grpc) = (handle(), handle());
+    store.plan.arm_after_commit_failure();
+    let (status, body) = store.query(statement, over_http.clone()).await;
+    assert_unknown("HTTP", status, &body);
+    store.plan.arm_after_commit_failure();
+    let outcome = store.run(statement, &over_grpc).await;
+    assert_eq!(outcome.status, tonic::Code::Unknown);
+    assert_eq!(grpc_code(outcome.details), proto::ErrorCode::OutcomeUnknown);
+
+    // A commit that fails for want of space, after which the store refuses every write.
+    store.plan.arm_next_commit_failure_with_status(
+        FaultStatusKind::Io,
+        format!("IO error: No space left on device: {ENGINE_TEXT}"),
+    );
+    let (status, body) = store.query("CREATE (:Item {name: 'full'})", handle()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(failure(&body).0, WireErrorCode::IoError);
+
+    let (status, body) = store.query(statement, over_http).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(failure(&body).0, WireErrorCode::InvalidArgument, "{body}");
+    let resent = store.run(statement, &over_grpc).await;
+    assert_eq!(resent.status, tonic::Code::InvalidArgument);
+    assert_eq!(grpc_code(resent.details), proto::ErrorCode::InvalidArgument);
+
+    let (status, body) = store.query(statement, handle()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(failure(&body).0, WireErrorCode::StorageUnavailable);
+    let refused = store.run(statement, &handle()).await;
+    assert_eq!(refused.status, tonic::Code::Unavailable);
+    assert_eq!(
+        grpc_code(refused.details),
+        proto::ErrorCode::StorageUnavailable
+    );
+
+    let (status, body) = store
+        .query("MATCH (n:Item {name: 'unknown'}) RETURN n.name", handle())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.matches("\"unknown\"").count(), 2, "{body}");
 }
 
 /// The write did not reach the engine's commit, so it keeps the failure's own code.

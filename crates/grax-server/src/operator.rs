@@ -156,6 +156,12 @@ pub(crate) struct Operator {
     /// Runs on the operation's thread, before the operation.
     #[cfg(test)]
     pub(crate) before_run: Probe,
+    /// A time limit for a backup in place of storage's own.
+    #[cfg(test)]
+    pub(crate) backup_time_limit: Mutex<Option<std::time::Duration>>,
+    /// Runs on a joining thread once it has taken the operation's thread, before it waits for it.
+    #[cfg(test)]
+    pub(crate) before_join: Probe,
     /// Runs on the operation's thread once it holds nothing of the service's and has sent.
     #[cfg(test)]
     pub(crate) before_end: Probe,
@@ -346,6 +352,10 @@ impl Operator {
     pub(crate) fn join(&self) {
         let _one = self.joining.lock().unwrap_or_else(PoisonError::into_inner);
         let thread = self.lock().thread.take();
+        #[cfg(test)]
+        if thread.is_some() {
+            run_probe(&self.before_join);
+        }
         if let Some(Err(payload)) = thread.map(JoinHandle::join) {
             // The caller was told. Its destructor may panic too.
             isolate(|| drop(payload));

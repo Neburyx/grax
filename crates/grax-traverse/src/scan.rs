@@ -6,7 +6,7 @@ use grax_storage::{QueryReadProduct, StorageError};
 use crate::cell::EvalCell;
 use crate::cursor::{self, Counted};
 use crate::error::TraverseError;
-use crate::exec::{ExecCtx, OpId, Operator};
+use crate::exec::{ExecCtx, OpId, Operator, Pace};
 use crate::frame::Frame;
 use crate::profile::ProfileSink;
 
@@ -128,12 +128,64 @@ impl<P: ProfileSink, R: QueryReadProduct> Operator<P> for LabelScan<'_, R> {
     }
 }
 
-/// Binds each given node into `slot`, in the given order: the compiled form of an index seek,
-/// whose candidates are collected before the plan runs.
-///
-/// It records rows only. The compiler records the seek's work against this operator's id when it
-/// collects the candidates (`grax-query`'s `compile_index_seek`), so recording it here would count
-/// it twice.
+/// The candidates of one index seek, in the index's order.
+pub type SeekCandidates<'t> = Box<dyn Iterator<Item = Result<NodeId, TraverseError>> + 't>;
+
+/// Opens an index seek's cursor when the plan first pulls it.
+pub type SeekOpenFn<'t, P> =
+    Box<dyn FnOnce(&ExecCtx<'_, P>) -> Result<SeekCandidates<'t>, TraverseError> + 't>;
+
+enum SeekStream<'t, P> {
+    Unopened(SeekOpenFn<'t, P>),
+    Open(Counted<SeekCandidates<'t>>),
+    Done,
+}
+
+/// Binds each candidate of an index seek into `slot`. The candidates are read one per pull and never
+/// collected. The cursor is opened on the first pull and dropped at the end of input or on the first
+/// error; the operator is fused after either.
+pub struct IndexSeek<'t, P> {
+    id: OpId,
+    slot: usize,
+    stream: SeekStream<'t, P>,
+    pace: Pace,
+}
+
+impl<'t, P> IndexSeek<'t, P> {
+    pub fn new(id: OpId, slot: usize, open: SeekOpenFn<'t, P>) -> Self {
+        Self {
+            id,
+            slot,
+            stream: SeekStream::Unopened(open),
+            pace: Pace::default(),
+        }
+    }
+}
+
+impl<P: ProfileSink> Operator<P> for IndexSeek<'_, P> {
+    fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        // `Done` is what stays behind on every early return below.
+        let mut cursor = match std::mem::replace(&mut self.stream, SeekStream::Done) {
+            SeekStream::Unopened(open) => {
+                ctx.check_control()?;
+                Counted::new(open(ctx)?)
+            }
+            SeekStream::Open(cursor) => cursor,
+            SeekStream::Done => return Ok(false),
+        };
+        self.pace.turn(ctx)?;
+        let Some(node) = cursor.next().transpose()? else {
+            return Ok(false);
+        };
+        self.stream = SeekStream::Open(cursor);
+        frame.set_slot(self.slot, EvalCell::NodeRef(node));
+        ctx.profile().record_work(self.id, 1);
+        ctx.profile().record_row(self.id);
+        Ok(true)
+    }
+}
+
+/// Binds each given node into `slot`, in the given order. It records rows only.
 pub struct NodesByIds {
     id: OpId,
     ids: std::vec::IntoIter<NodeId>,
@@ -163,18 +215,26 @@ impl<P: ProfileSink> Operator<P> for NodesByIds {
 
 #[cfg(test)]
 mod tests {
-    use grax_core::{LabelId, MemoryGovernor, MemoryOwner, NodeId, PropMap};
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::time::Duration;
+
+    use grax_core::{
+        CancellationToken, Deadline, LabelId, MemoryGovernor, MemoryOwner, NodeId, PropMap,
+    };
     use grax_storage::{Database, StorageError};
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
     };
 
-    use super::{AllNodesScan, LabelScan, NodeStream, NodesByIds};
+    use super::{AllNodesScan, IndexSeek, LabelScan, NodeStream, NodesByIds, SeekCandidates};
     use crate::cell::EvalCell;
+    use crate::control_test::{set_deadline_forced, ResetGuard};
     use crate::cursor::{live_cursors, Counted};
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
+    use crate::pipe::Limit;
     use crate::profile::{CollectProfile, NoProfile};
 
     fn temp_db(tag: &str) -> OwnedTemporaryDatabase<Database> {
@@ -444,5 +504,170 @@ mod tests {
         let mut op = NodesByIds::new(OpId(0), Vec::new(), 0);
         assert!(matches!(op.next(&mut frame, &ctx), Ok(false)));
         assert_eq!(profile.rows_for(OpId(0)), 0);
+    }
+
+    /// A seek over `total` candidates that runs `at_tenth` while its tenth is read, and counts
+    /// its opens and reads.
+    fn seek<'t>(
+        total: u64,
+        opens: &'t Cell<u32>,
+        reads: &'t Cell<u64>,
+        at_tenth: impl Fn() + 't,
+    ) -> IndexSeek<'t, CollectProfile> {
+        IndexSeek::new(
+            OpId(1),
+            0,
+            Box::new(move |_: &ExecCtx<'_, CollectProfile>| {
+                opens.set(opens.get() + 1);
+                let candidates = (0..total).map(move |i| {
+                    reads.set(reads.get() + 1);
+                    if i == 9 {
+                        at_tenth();
+                    }
+                    Ok(NodeId(i))
+                });
+                Ok(Box::new(candidates) as SeekCandidates<'t>)
+            }),
+        )
+    }
+
+    /// Pulls `scan` to its end or first error.
+    fn run(
+        scan: &mut IndexSeek<'_, CollectProfile>,
+        ctx: &ExecCtx<'_, CollectProfile>,
+    ) -> Result<(), TraverseError> {
+        let mut frame = Frame::new(1, 0);
+        while scan.next(&mut frame, ctx)? {}
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancel_or_deadline_inside_a_long_seek_ends_it() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+
+        let token = CancellationToken::new();
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token.clone());
+        let (opens, reads) = (Cell::new(0), Cell::new(0));
+        let mut scan = seek(10_000, &opens, &reads, || token.cancel());
+        assert!(matches!(
+            run(&mut scan, &ctx),
+            Err(TraverseError::Cancelled)
+        ));
+        assert!(reads.get() < 600, "read {}", reads.get());
+        assert_eq!(live_cursors(), 0);
+        assert!(matches!(run(&mut scan, &ctx), Ok(())), "fused");
+
+        // Far enough that only the forced expiry, inside the tenth read, can end the seek.
+        let _reset = ResetGuard::new();
+        let deadline = Deadline::after(Duration::from_secs(3600));
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_deadline(deadline);
+        let (opens, reads) = (Cell::new(0), Cell::new(0));
+        let mut scan = seek(10_000, &opens, &reads, || set_deadline_forced(true));
+        assert!(matches!(
+            run(&mut scan, &ctx),
+            Err(TraverseError::DeadlineExceeded)
+        ));
+        assert_eq!(opens.get(), 1);
+        assert!((10..600).contains(&reads.get()), "read {}", reads.get());
+        assert_eq!(live_cursors(), 0);
+    }
+
+    /// Sets its flag when dropped.
+    struct Dropped<'a>(&'a Cell<bool>);
+
+    impl Drop for Dropped<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    /// A seek over `step(1)`, `step(2)` and so on, holding `probe` as long as its cursor lives.
+    fn scripted<'t>(
+        probe: Dropped<'t>,
+        mut step: impl FnMut() -> Result<NodeId, TraverseError> + 't,
+    ) -> IndexSeek<'t, CollectProfile> {
+        IndexSeek::new(
+            OpId(1),
+            0,
+            Box::new(move |_: &ExecCtx<'_, CollectProfile>| {
+                let candidates = std::iter::from_fn(move || {
+                    let _held = &probe;
+                    Some(step())
+                });
+                Ok(Box::new(candidates) as SeekCandidates<'t>)
+            }),
+        )
+    }
+
+    #[test]
+    fn a_failed_read_is_its_error_and_ends_the_seek() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let (dropped, reads) = (Cell::new(false), Cell::new(0));
+        // A row, a failure, and a row that must never be read.
+        let mut scan = scripted(Dropped(&dropped), || {
+            reads.set(reads.get() + 1);
+            match reads.get() {
+                2 => Err(TraverseError::Storage(StorageError::Io("planted".into()))),
+                n => Ok(NodeId(n)),
+            }
+        });
+        let mut frame = Frame::new(1, 0);
+        assert!(matches!(scan.next(&mut frame, &ctx), Ok(true)));
+        assert_eq!((dropped.get(), live_cursors()), (false, 1));
+        assert!(matches!(
+            scan.next(&mut frame, &ctx),
+            Err(TraverseError::Storage(StorageError::Io(_)))
+        ));
+        assert_eq!((dropped.get(), live_cursors()), (true, 0));
+        assert!(matches!(scan.next(&mut frame, &ctx), Ok(false)));
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_panic_in_a_read_releases_the_cursor() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let dropped = Cell::new(false);
+        let mut scan = scripted(Dropped(&dropped), || panic!("planted"));
+        let mut frame = Frame::new(1, 0);
+        let pulled = catch_unwind(AssertUnwindSafe(|| scan.next(&mut frame, &ctx)));
+        assert!(pulled.is_err());
+        assert_eq!((dropped.get(), live_cursors()), (true, 0));
+        assert!(matches!(scan.next(&mut frame, &ctx), Ok(false)));
+    }
+
+    #[test]
+    fn a_limit_reads_no_candidate_past_its_last_row() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(3);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        for (limit, opened) in [(3, 1), (0, 0)] {
+            let (opens, reads) = (Cell::new(0), Cell::new(0));
+            let scan = seek(10, &opens, &reads, || {});
+            let mut limited = Limit::new(OpId(2), Box::new(scan), limit);
+            let mut frame = Frame::new(1, 0);
+            while limited.next(&mut frame, &ctx).expect("pull") {}
+            assert_eq!((opens.get(), reads.get()), (opened, limit), "LIMIT {limit}");
+        }
+    }
+
+    #[test]
+    fn a_cancel_before_the_first_pull_opens_no_cursor() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let token = CancellationToken::new();
+        token.cancel();
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token);
+        let (opens, reads) = (Cell::new(0), Cell::new(0));
+        let mut scan = seek(10, &opens, &reads, || {});
+        assert!(matches!(
+            run(&mut scan, &ctx),
+            Err(TraverseError::Cancelled)
+        ));
+        assert_eq!((opens.get(), reads.get()), (0, 0));
     }
 }

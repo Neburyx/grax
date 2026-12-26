@@ -15,9 +15,9 @@ use grax_storage::{Database, QueryReadProduct};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_traverse::{
     hydrate_reserved_rows_product, preflight_rows_extra_bytes_product, AllNodesScan, Caps,
-    CollectProfile, Distinct, Eager, EvalCell, ExecCtx, Filter, Frame, LabelScan, Limit,
+    CollectProfile, Distinct, Eager, EvalCell, ExecCtx, Filter, Frame, IndexSeek, LabelScan, Limit,
     MaterializeResults, NoProfile, NodesByIds, OpId, Operator, Predicate, ProfileSink, Project,
-    ProjectFn, Skip, Timed, TraverseError,
+    ProjectFn, SeekCandidates, SeekOpenFn, Skip, Timed, TraverseError,
 };
 
 /// `execute.rs:2657`.
@@ -33,7 +33,15 @@ fn all_nodes_scan<'t, P: ProfileSink + 't, R: QueryReadProduct>(
     src
 }
 
-/// `execute.rs:3392`: `NodesByIds::new(id, ids, slot)` over collected seek candidates.
+/// `compile_index_seek`: `IndexSeek::new(id, slot, open)`, the open deferred to the first pull.
+fn index_seek<'t, P: ProfileSink + 't>(id: OpId, ids: Vec<NodeId>, slot: usize) -> BoxedOp<'t, P> {
+    let open: SeekOpenFn<'t, P> = Box::new(move |_ctx: &ExecCtx<'_, P>| {
+        Ok(Box::new(ids.into_iter().map(Ok)) as SeekCandidates<'t>)
+    });
+    Box::new(IndexSeek::new(id, slot, open))
+}
+
+/// `NodesByIds::new(id, ids, slot)` over given ids.
 fn nodes_by_ids<'t, P: ProfileSink + 't>(
     id: OpId,
     ids: Vec<NodeId>,
@@ -145,6 +153,10 @@ fn read_scan_shapes_compile_and_run() {
         [b, a]
     );
     assert!(drain(empty_nodes_by_ids(OpId(0)), &profile).is_empty());
+    assert_eq!(
+        drain(index_seek(OpId(0), vec![b, a], 0), &NoProfile),
+        [b, a]
+    );
 
     // `phase5_sink.rs:673`: `NodesByIds::new(OpId(0), vec![n], 0)`, used unboxed.
     let src = NodesByIds::new(OpId(0), vec![a], 0);

@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{
-    drive::{expect, runs, Phase, WritePath},
+    drive::{expect, runs, Phase, Source, WritePath},
     engine_records::Flushed,
     gate::Run,
     parity::{
@@ -331,8 +331,11 @@ fn line(kind: &str, arm: &str, family: &str, point: &str, size: Size) -> String 
 /// input, and, on the arm whose engine records its flushes, the run's flushes are of the rows the
 /// run wrote. The arm is the record's. Returns a line for each figure, marked derived or observed.
 pub fn denominators(run: &Run, record: &str, base: &str, end: &str) -> Outcome<String> {
-    let (input, phases) = (&run.cell.input, &run.cell.phases);
-    let expected = expect(input, phases)?;
+    let Source::Stream(input) = &run.cell.input else {
+        return Err("a fixture run has no derived writes".into());
+    };
+    let phases = &run.cell.phases;
+    let expected = expect(&run.cell.input, phases)?;
     let parsed = Record::read(record)?;
     let arm = parsed.build.engine.as_str();
     hold_record(record, arm, run, &expected)?;
@@ -342,7 +345,7 @@ pub fn denominators(run: &Run, record: &str, base: &str, end: &str) -> Outcome<S
     let last = expected
         .after
         .last()
-        .map_or(expected.base, |point| point.at);
+        .map_or(expected.base()?, |point| point.at);
     let at = |edges, commits| -> Outcome<Store> {
         Ok(for_arm(
             &derived(&stream, edges, commits, named)?,
@@ -352,12 +355,12 @@ pub fn denominators(run: &Run, record: &str, base: &str, end: &str) -> Outcome<S
     };
     let held = held_edges(input, phases);
     let states = [
-        ("base", at(input.loaded, commits(expected.base))?, base),
+        ("base", at(input.loaded, commits(expected.base()?))?, base),
         ("end", at(held, commits(last))?, end),
     ];
     let written = written(&states[0].1, &states[1].1);
     let writes = writes(&stream, input.loaded, phases, &written)?;
-    if writes.commits != last.commits - expected.base.commits {
+    if writes.commits != last.commits - expected.base()?.commits {
         return Err("the commits of the phases are not those the input expects".into());
     }
 
@@ -433,7 +436,7 @@ mod tests {
     use super::super::{
         drive::{
             drive,
-            tests::{apply, asked_at, cell, loaded, pause},
+            tests::{apply, asked_at, cell, loaded},
             verify, Context, Input, WritePath,
         },
         gate::{Cell, Mode},
@@ -441,7 +444,7 @@ mod tests {
         observe::Sources,
         prefix,
         second::{Edge, Payload},
-        tests::Scratch,
+        tests::{pause, Scratch},
     };
     use super::*;
 
@@ -719,7 +722,7 @@ mod tests {
                 phases.push(Phase::Maintain {});
             }
             let cell = Cell {
-                input: input.clone(),
+                input: input.clone().into(),
                 phases,
                 ..cell(false)
             };
@@ -750,15 +753,15 @@ mod tests {
             );
             let record = record.unwrap().write().unwrap();
 
-            let stream = cell.input.stream().unwrap();
-            let named = interns_names(&cell.input);
-            let own = cell.input.own_commits();
+            let stream = input.stream().unwrap();
+            let named = interns_names(input);
+            let own = input.own_commits();
             let dump = |edges, commits: u64| {
                 let common = derived(&stream, edges, commits + own, named).unwrap();
                 render(&for_arm(&common, arm::ARM, edges), arm::ARM)
             };
-            let base = dump(cell.input.loaded, expected.base.commits);
-            let end = dump(cell.input.edges, expected.after[0].at.commits);
+            let base = dump(input.loaded, expected.base().unwrap().commits);
+            let end = dump(input.edges, expected.after[0].at.commits);
             let report = denominators(&run, &record, &base, &end).unwrap();
 
             let observed: Vec<_> = report

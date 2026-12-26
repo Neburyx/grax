@@ -3731,7 +3731,7 @@ impl Database {
     /// `ty = None` averages total edges over nodes; `Some(ty)` averages that type's edges. Reads
     /// both the node count and the edge/reltype count through **one** [`crate::SnapshotRead`] (not two
     /// independent fresh reads, which could straddle a concurrent commit and divide numbers that
-    /// never coexisted in any real snapshot) — see [`crate::StoreGraphStats::avg_degree`].
+    /// never coexisted in any real snapshot) — the rule [`crate::StoreGraphStats`] keeps too.
     pub fn avg_degree(&self, ty: Option<RelTypeId>) -> Result<f64, StorageError> {
         self.snapshot_read()?.avg_degree(ty)
     }
@@ -4649,9 +4649,9 @@ impl EdgeCounterAccumulator {
 /// per-edge, checking `current_txn_local_value.checked_add(1)` -- the value this transaction's own
 /// mutation batch currently reads back, which may already reflect this same transaction's own
 /// earlier uncommitted writes, not necessarily the durably-committed value. `Batch::create_edge`
-/// instead coalesces them into `counters` (an [`EdgeCounterAccumulator`]) with **three** distinct
+/// instead coalesces them into `counters` (an `EdgeCounterAccumulator`) with **three** distinct
 /// failure sites, not one, only the last of which is deferred: (1)
-/// [`EdgeCounterAccumulator::charge_new_key`]'s governor `try_grow`/`try_reserve` can refuse
+/// `EdgeCounterAccumulator::charge_new_key`'s governor `try_grow`/`try_reserve` can refuse
 /// immediately, per edge, on the first touch of a new key; (2)
 /// `EdgeCounterAccumulator::bump_degree`/`bump_reltype_count` check
 /// `in_memory_delta.checked_add(1)` immediately, per edge, inside this same `create_edge` call.

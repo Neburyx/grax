@@ -6,7 +6,8 @@ use std::{collections::BTreeMap, io};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    drive::{Input, Phase},
+    drive::{Phase, Source},
+    fixture_run::Restore,
     identity::is_sha256,
     record::{Commits, Filter},
     settings::Requested,
@@ -22,7 +23,7 @@ pub struct Cell {
     /// False for a run under the sync filter, which answers sync calls without running them.
     pub disk_waits: bool,
     pub settings: Requested,
-    pub input: Input,
+    pub input: Source,
     pub phases: Vec<Phase>,
 }
 
@@ -65,6 +66,14 @@ pub struct Supplied {
     /// Where to publish the record; a measuring run needs it. Neither the file nor the one of
     /// the same name ending in `.part` may exist.
     pub record: Option<String>,
+    /// The side file a memory scenario's samples go to, which must not exist.
+    pub series: Option<String>,
+    /// The proof of the prepared store that a fixture run's store is a copy of.
+    pub base_proof: Option<String>,
+    /// What copying that store took.
+    pub restore: Option<Restore>,
+    /// Whether the runner lifts the memory cap once the run has said it ended.
+    pub cap_lifted: bool,
     /// Where what `verify` printed of the base store is; a run needs it.
     pub base_check: Option<String>,
     /// Where the compaction step after a run publishes its record, and keeps the engine's log of
@@ -264,7 +273,7 @@ mod tests {
                 warm: true,
                 disk_waits: true,
                 settings: Requested::defaults(1 << 25),
-                input: crate::paired::drive::tests::input(),
+                input: crate::paired::drive::tests::input().into(),
                 phases: Vec::new(),
             },
             repetition: 1,
@@ -326,8 +335,8 @@ mod tests {
             |run: &mut Run| run.cell.settings.total_ceiling_bytes += 1,
             |run: &mut Run| run.cell.settings.write_buffer_percent += 1,
             |run: &mut Run| run.cell.settings.log_flush_trigger_bytes += 1,
-            |run: &mut Run| run.cell.input.edges += 1,
-            |run: &mut Run| run.cell.input.loaded += 1,
+            |run: &mut Run| run.cell.input.stream_mut().edges += 1,
+            |run: &mut Run| run.cell.input.stream_mut().loaded += 1,
             |run: &mut Run| {
                 run.cell.phases.push(Phase::Apply {
                     write_path: crate::paired::drive::WritePath::Ingest,

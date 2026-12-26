@@ -33,6 +33,7 @@ pub struct ResolvedBootstrapCandidate {
     shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
     close_time_limit_source: BootstrapValueSource,
     backup_root_source: BootstrapValueSource,
+    slow_client_timeout_source: BootstrapValueSource,
 }
 
 impl ResolvedBootstrapCandidate {
@@ -47,6 +48,7 @@ impl ResolvedBootstrapCandidate {
             ExtendedSlot::Shutdown(place) => self.shutdown_sources[place],
             ExtendedSlot::CloseTimeLimit => self.close_time_limit_source,
             ExtendedSlot::BackupRoot => self.backup_root_source,
+            ExtendedSlot::SlowClientTimeout => self.slow_client_timeout_source,
         }
     }
 
@@ -69,6 +71,10 @@ impl fmt::Debug for ResolvedBootstrapCandidate {
             .field("shutdown_sources", &self.shutdown_sources)
             .field("close_time_limit_source", &self.close_time_limit_source)
             .field("backup_root_source", &self.backup_root_source)
+            .field(
+                "slow_client_timeout_source",
+                &self.slow_client_timeout_source,
+            )
             .finish()
     }
 }
@@ -108,6 +114,8 @@ struct Working {
     close_time_limit_source: BootstrapValueSource,
     backup_root: Option<PathBuf>,
     backup_root_source: BootstrapValueSource,
+    slow_client_timeout: Duration,
+    slow_client_timeout_source: BootstrapValueSource,
 }
 
 impl Working {
@@ -131,6 +139,8 @@ impl Working {
             close_time_limit_source: BootstrapValueSource::CompiledDefault,
             backup_root: None,
             backup_root_source: BootstrapValueSource::CompiledDefault,
+            slow_client_timeout: defaults.slow_client_timeout,
+            slow_client_timeout_source: BootstrapValueSource::CompiledDefault,
         }
     }
 
@@ -144,6 +154,10 @@ impl Working {
         if let Some(value) = file.server().grpc_listen() {
             self.grpc_listen = value;
             self.grpc_listen_source = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.server().slow_client_timeout_ms() {
+            self.slow_client_timeout = Duration::from_millis(value);
+            self.slow_client_timeout_source = BootstrapValueSource::SelectedFile;
         }
         if let Some(value) = file.database().path() {
             self.database_path = value.to_path_buf();
@@ -207,6 +221,10 @@ impl Working {
             self.grpc_listen = value;
             self.grpc_listen_source = source;
         }
+        if let Some(value) = layer.slow_client_timeout_ms {
+            self.slow_client_timeout = Duration::from_millis(value);
+            self.slow_client_timeout_source = source;
+        }
         apply!(layer.database_path, database_path, 2);
         apply!(layer.log_filter, log_filter, 3);
         apply!(layer.log_format, log_format, 4);
@@ -240,6 +258,7 @@ impl Working {
         config.shutdown = super::BootstrapShutdownLimits(self.shutdown);
         config.close_time_limit = self.close_time_limit;
         config.backup_root = self.backup_root;
+        config.slow_client_timeout = self.slow_client_timeout;
         ResolvedBootstrapCandidate {
             config,
             sources: self.sources,
@@ -247,6 +266,7 @@ impl Working {
             shutdown_sources: self.shutdown_sources,
             close_time_limit_source: self.close_time_limit_source,
             backup_root_source: self.backup_root_source,
+            slow_client_timeout_source: self.slow_client_timeout_source,
         }
     }
 }

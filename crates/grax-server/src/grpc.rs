@@ -54,9 +54,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http_body::Frame;
 use tokio::net::TcpListener;
-use tokio_stream::wrappers::TcpListenerStream;
 use tokio_stream::Stream;
-use tokio_stream::StreamExt as _;
 use tonic::codegen::{http, BoxFuture, Service as TowerService};
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Request, Response, Status};
@@ -79,7 +77,7 @@ use crate::read_executor::ServerReadBatch;
 use crate::resolver::ResolvedStatementOutcome;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome};
 use crate::stall_guard::{Abandoned, Ending, Guarded, Paced, Progress, StreamedRead};
-use crate::write_limit::{Call, ConnectionHandle, WriteLimited};
+use crate::write_limit::{Call, ConnectionHandle, WriteLimitedListener};
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadHandle};
 
 /// The metadata key carrying the server-owned correlation id on every adapter-built [`Status`], and —
@@ -2230,22 +2228,20 @@ fn build_grpc_graceful(
     let checks = Arc::clone(&service);
     let svc = GrpcAdapter::new(service, cfg).into_service();
     let svc = crate::request_checks::grpc_service(&checks, svc);
-    let limit = checks.slow_client_timeout();
-    let stopping_limit = checks.stopping_limit();
+    let accepted = WriteLimitedListener {
+        listener,
+        limit: checks.slow_client_timeout(),
+        listeners: checks.listener_control().clone(),
+        stopping_limit: checks.stopping_limit(),
+    }
+    .incoming();
 
     async move {
         tonic::transport::Server::builder()
             .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
             .serve_with_incoming_shutdown(
                 svc,
-                TcpListenerStream::new(listener).map(move |stream| {
-                    let stopping = crate::write_limit::stop(checks.listener_control());
-                    stream.map(|stream| {
-                        WriteLimited::new(stream, limit)
-                            .closing_on(stopping, stopping_limit)
-                            .counting_calls()
-                    })
-                }),
+                accepted,
                 async move { receiver.wait_for_stop().await }, // async move OWNS receiver (Send+'static)
             )
             .await

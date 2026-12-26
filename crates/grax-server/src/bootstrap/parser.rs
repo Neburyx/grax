@@ -92,6 +92,8 @@ impl BootstrapConfigKey {
 pub enum BootstrapExtendedKey {
     /// `server.grpc_listen`.
     ServerGrpcListen,
+    /// `server.slow_client_timeout_ms`.
+    ServerSlowClientTimeoutMs,
     /// `shutdown.reader_drain_ms`.
     ShutdownReaderDrainMs,
     /// `shutdown.transport_join_ms`.
@@ -110,6 +112,7 @@ impl BootstrapExtendedKey {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::ServerGrpcListen => "server.grpc_listen",
+            Self::ServerSlowClientTimeoutMs => "server.slow_client_timeout_ms",
             Self::ShutdownReaderDrainMs => "shutdown.reader_drain_ms",
             Self::ShutdownTransportJoinMs => "shutdown.transport_join_ms",
             Self::ShutdownRuntimeTeardownMs => "shutdown.runtime_teardown_ms",
@@ -123,6 +126,7 @@ impl BootstrapExtendedKey {
     pub(super) fn slot(self) -> ExtendedSlot {
         match self {
             Self::ServerGrpcListen => ExtendedSlot::GrpcListen,
+            Self::ServerSlowClientTimeoutMs => ExtendedSlot::SlowClientTimeout,
             Self::ShutdownReaderDrainMs => ExtendedSlot::Shutdown(0),
             Self::ShutdownTransportJoinMs => ExtendedSlot::Shutdown(1),
             Self::ShutdownRuntimeTeardownMs => ExtendedSlot::Shutdown(2),
@@ -140,6 +144,7 @@ pub(super) enum ExtendedSlot {
     Shutdown(usize),
     CloseTimeLimit,
     BackupRoot,
+    SlowClientTimeout,
 }
 
 /// The number of `shutdown.*` keys.
@@ -171,7 +176,7 @@ const SHUTDOWN_LEAVES: [(&str, BootstrapExtendedKey); SHUTDOWN_KEY_COUNT] = [
 ];
 
 /// The one canonical order of the extended values.
-pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 3 + SHUTDOWN_KEY_COUNT] = [
+pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 4 + SHUTDOWN_KEY_COUNT] = [
     BootstrapExtendedKey::ServerGrpcListen,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
@@ -179,6 +184,7 @@ pub(super) const EXTENDED_VALUE_KEYS: [BootstrapExtendedKey; 3 + SHUTDOWN_KEY_CO
     BootstrapExtendedKey::ShutdownLogJoinMs,
     BootstrapExtendedKey::StorageCloseTimeLimitMs,
     BootstrapExtendedKey::StorageBackupRoot,
+    BootstrapExtendedKey::ServerSlowClientTimeoutMs,
 ];
 
 /// A schema location: the nearest [`BootstrapConfigKey`], and the extended key when there is one.
@@ -188,6 +194,11 @@ const ROOT: Location = (BootstrapConfigKey::Root, None);
 const GRPC_LISTEN: Location = (
     BootstrapConfigKey::Server,
     Some(BootstrapExtendedKey::ServerGrpcListen),
+);
+const SLOW_CLIENT_TIMEOUT_LEAF: &str = "slow_client_timeout_ms";
+const SLOW_CLIENT_TIMEOUT: Location = (
+    BootstrapConfigKey::Server,
+    Some(BootstrapExtendedKey::ServerSlowClientTimeoutMs),
 );
 
 /// The closed bootstrap failure taxonomy.
@@ -642,6 +653,9 @@ fn bounded_location(path: &[String]) -> Location {
             BootstrapConfigKey::ServerListen
         }
         [root, leaf, ..] if root == "server" && leaf == "grpc_listen" => return GRPC_LISTEN,
+        [root, leaf, ..] if root == "server" && leaf == SLOW_CLIENT_TIMEOUT_LEAF => {
+            return SLOW_CLIENT_TIMEOUT;
+        }
         [root, leaf, ..] if root == "shutdown" => {
             let extended = SHUTDOWN_LEAVES
                 .iter()
@@ -715,7 +729,7 @@ const ROOT_KEYS: [&str; 7] = [
     "shutdown",
     "storage",
 ];
-const SERVER_KEYS: [&str; 2] = ["listen", "grpc_listen"];
+const SERVER_KEYS: [&str; 3] = ["listen", "grpc_listen", SLOW_CLIENT_TIMEOUT_LEAF];
 const DATABASE_KEYS: [&str; 1] = ["path"];
 const LOGGING_KEYS: [&str; 3] = ["filter", "format", "destination"];
 const QUERY_KEYS: [&str; 2] = ["default_deadline_ms", "max_deadline_ms"];
@@ -761,6 +775,7 @@ fn validate_schema(table: &toml::Table) -> Result<(), BootstrapConfigError> {
             })?;
             parse_grpc_listen(text)?;
         }
+        validate_optional_u64(server, SLOW_CLIENT_TIMEOUT_LEAF, SLOW_CLIENT_TIMEOUT)?;
     }
 
     if let Some(database) = database {
@@ -964,9 +979,14 @@ impl BootstrapIngress {
     fn into_file_layer(self) -> Result<BootstrapFileLayer, BootstrapConfigError> {
         debug_assert_eq!(self.config_version, 1);
 
-        let (listen, grpc_listen) = self
-            .server
-            .map_or((None, None), |server| (server.listen, server.grpc_listen));
+        let (listen, grpc_listen, slow_client_timeout_ms) =
+            self.server.map_or((None, None, None), |server| {
+                (
+                    server.listen,
+                    server.grpc_listen,
+                    server.slow_client_timeout_ms,
+                )
+            });
         let grpc_listen = grpc_listen
             .map(|text| parse_grpc_listen(&text))
             .transpose()?;
@@ -991,7 +1011,9 @@ impl BootstrapIngress {
 
         Ok(BootstrapFileLayer::new(
             BootstrapSchemaVersion::V1,
-            BootstrapServerLayer::new(listen).with_grpc_listen(grpc_listen),
+            BootstrapServerLayer::new(listen)
+                .with_grpc_listen(grpc_listen)
+                .with_slow_client_timeout_ms(slow_client_timeout_ms),
             BootstrapDatabaseLayer::new(database_path),
             BootstrapLoggingLayer::new(
                 logging.filter,
@@ -1020,6 +1042,7 @@ impl BootstrapIngress {
 struct ServerIngress {
     listen: Option<String>,
     grpc_listen: Option<String>,
+    slow_client_timeout_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]

@@ -25,12 +25,12 @@ grax-server [--config <file>] [--set <key>=<value>]...
 
 No configuration file is looked for unless `--config` names one; a relative file name is taken from
 the directory the command was started in. Keys are the schema-v1 names, such as `server.listen`.
-The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`,
-`GRAX_DATABASE_PATH`, `GRAX_LOGGING_FILTER`, `GRAX_LOGGING_FORMAT`, `GRAX_LOGGING_DESTINATION`,
+The environment variables are `GRAX_SERVER_LISTEN`, `GRAX_SERVER_GRPC_LISTEN`, `GRAX_DATABASE_PATH`,
+`GRAX_LOGGING_FILTER`, `GRAX_LOGGING_FORMAT`, `GRAX_LOGGING_DESTINATION`,
 `GRAX_QUERY_DEFAULT_DEADLINE_MS`, `GRAX_QUERY_MAX_DEADLINE_MS`, `GRAX_SHUTDOWN_READER_DRAIN_MS`,
-`GRAX_SHUTDOWN_TRANSPORT_JOIN_MS`, `GRAX_SHUTDOWN_RUNTIME_TEARDOWN_MS` and
-`GRAX_SHUTDOWN_LOG_JOIN_MS`; any other name starting with `GRAX_SERVER_`, `GRAX_DATABASE_`,
-`GRAX_LOGGING_`, `GRAX_QUERY_`, `GRAX_SHUTDOWN_` or `GRAX_STORAGE_` is refused.
+`GRAX_SHUTDOWN_TRANSPORT_JOIN_MS`, `GRAX_SHUTDOWN_RUNTIME_TEARDOWN_MS`, `GRAX_SHUTDOWN_LOG_JOIN_MS`
+and `GRAX_SERVER_SLOW_CLIENT_TIMEOUT_MS`; any other name starting with `GRAX_SERVER_`,
+`GRAX_DATABASE_`, `GRAX_LOGGING_`, `GRAX_QUERY_`, `GRAX_SHUTDOWN_` or `GRAX_STORAGE_` is refused.
 The command line overrides the environment, which overrides the file.
 
 | Key | Default |
@@ -43,11 +43,21 @@ The command line overrides the environment, which overrides the file.
 | `logging.destination` | `stderr` (or `stdout`) |
 | `query.default_deadline_ms` | 30000 |
 | `query.max_deadline_ms` | 300000 |
+| `server.slow_client_timeout_ms` | 30000 |
 
 A maximum set below 30000 lowers the default deadline with it, unless the default is set as well; a
 default set above the maximum is refused, and the refusal names both keys.
 
 `server.listen` and `server.grpc_listen` must be loopback addresses; the binary refuses any other.
+
+`server.slow_client_timeout_ms` is how long a client that takes nothing of a response is waited for,
+from 1000 to 3600000. A longer limit lets a slower client finish, and also lets one that has stopped
+hold its read slot and memory longer; a shorter one cuts clients that are only slow. Once the server
+is stopping, the limit on a blocked write and on a quiet connection is this or a quarter of
+`shutdown.transport_join_ms`, whichever is less. Over HTTP/2, a streamed read that has finished but
+has not been taken, beside a call that is still served, is let go only by this limit, so a value
+above `shutdown.reader_drain_ms` can make a shutdown run out of its reader drain. "Concurrency and
+bounded resources" says which clients are cut.
 
 The limits of a shutdown, in milliseconds, each from 1 to 3600000:
 
@@ -517,11 +527,12 @@ are larger; other networks and systems have other steps, and have not been measu
 the floor is taken for one that has stopped: its connection is closed part-way through the response,
 so it gets a body cut short (over HTTP) or a failed connection (over gRPC) instead of a complete
 result, and retrying at the same rate ends the same way. A longer `slow_client_timeout` lowers the
-floor, for a program that builds its own `ServerConfig`; the server binary has no setting for it and
-runs with 30 s.
+floor. The server binary takes it from `server.slow_client_timeout_ms`; a program that builds its
+own `ServerConfig` sets the field.
 
 Once a listener is stopping, the limit on a blocked write becomes `slow_client_timeout` or a quarter
-of the transport join deadline, whichever is less, and each listener gains a second bound: a
+of the transport join deadline, whichever is less, and each listener gains a second bound, on the
+quiet time of a connection, so `server.slow_client_timeout_ms` bounds that too: a
 connection with no call the server is still working on, on which nothing moves for that long, is
 failed (over HTTP/2, while it has calls, only what is taken of their answers counts: pings and
 window updates do not). A request is a call from its head on, so one whose body is still arriving

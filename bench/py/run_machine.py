@@ -107,6 +107,9 @@ class Host:
             time.sleep(TICK)
         raise Stop("the device did not fall still")
 
+    def same_device(self, one, other):
+        return os.stat(one).st_dev == os.stat(other).st_dev
+
     def free_disk(self, path):
         return shutil.disk_usage(path).free
 
@@ -174,15 +177,14 @@ class Host:
     def kill_group(self, group):
         put(os.path.join(group, "cgroup.kill"), "1")
 
-    def remove_group(self, group):
-        """Kills whatever is in the group and removes it once it is empty."""
+    def empty_group(self, group):
+        """Kills whatever is in the group and returns once nothing is."""
         self.kill_group(group)
         deadline = self.now() + EMPTY_LIMIT
         while self.members(group):
             if self.now() > deadline:
                 raise Stop("processes of the cgroup did not end")
             time.sleep(0.05)
-        self.delete_group(group)
 
     def delete_group(self, group):
         os.rmdir(group)

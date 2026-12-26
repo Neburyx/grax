@@ -1,20 +1,26 @@
 """One attempt, with a stub driver and a stub machine: the order of its controls, and how it ends when one of them
 fails. Nothing is measured and nothing is timed."""
 
+import glob
 import json
 import os
+import pathlib
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 
 import run_attempts
+import run_conditions
 import run_machine
 import run_one
 import run_shapes as shapes
+import write_conform
+import write_steps
 from run_attempts import Refused
 
 MACHINE = "stub"
@@ -26,7 +32,7 @@ SYSTEM = {"machine": "1" * 64, "boot": "b", "os": "linux", "arch": "a", "kernel"
 # As the driver does: it takes an unwarmed copy only once it is told the cache was dropped, and publishes on
 # `continue`.
 DRIVER = """#!%s
-import json, os, shutil, signal, subprocess, sys, time
+import hashlib, json, os, shutil, signal, subprocess, sys, time
 what, args = sys.argv[1], sys.argv[2:]
 mode = os.environ.get("STUB_MODE", "")
 with open(os.environ["STUB_LOG"], "a") as log:
@@ -38,6 +44,29 @@ if mode == "hang " + what:
 if what == "restore":
     shutil.copytree(args[0], args[1])
     print(json.dumps({"bytes": 1, "nanos": 1}))
+elif what == "compact":
+    supplied = json.load(open(args[1]))["supplied"]
+    made, run = supplied["compaction_record"], open(args[2], "rb").read()
+    if mode == "step refused":
+        sys.exit("planted refusal")
+    with open(made + ".started", "w") as out:
+        out.write(hashlib.sha256(run).hexdigest())
+    if mode == "step published then killed":
+        with open(made, "w") as out:
+            out.write("{\\"run_record_sha256\\": \\"the driver's own\\"}")
+        os.kill(os.getpid(), signal.SIGKILL)
+    if mode == "step killed":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if mode == "step hangs":
+        time.sleep(60)
+    if mode != "step unrecorded":
+        failed = mode == "step failed"
+        end = {"state": "failed", "stage": "maintain", "cause": "other", "error": "planted"} if failed else {
+            "state": "completed"}
+        with open(made, "w") as out:
+            json.dump({"mode": "measure", "run_record_sha256": hashlib.sha256(run).hexdigest(), "end": end}, out)
+    if mode in ("step failed", "step unrecorded"):
+        sys.exit(1)
 elif what != "measure":
     print("{}")
 else:
@@ -122,7 +151,7 @@ class Machine(run_machine.Host):
         os.makedirs(os.path.join(self.cgroup_root, "service"))
         run_machine.put(self.own_cgroup, "0::/service\n")
         run_machine.put(os.path.join(self.cgroup_root, "service", "cgroup.procs"), "")
-        self.read, self.facts, self.group, self.late = 0, dict(SYSTEM), None, False
+        self.read, self.facts, self.group, self.late, self.emptied = 0, dict(SYSTEM), None, False, []
 
     def log(self, what):
         with open(self.log_file, "a") as out:
@@ -169,6 +198,9 @@ class Machine(run_machine.Host):
             raise run_one.Stop("the device did not fall still")
         guard()
 
+    def same_device(self, one, other):
+        return "one device" in self.planted
+
     def free_disk(self, path):
         if self.reached("stop"):
             self.ask("operator")
@@ -209,8 +241,12 @@ class Machine(run_machine.Host):
         if "no figures" in self.planted and "measure" in self.calls():
             raise OSError("unreadable")
         found = super().group_figures(group)
-        if "oom" in self.planted and "measure" in self.calls():
-            found["events"]["oom_kill"] = 1
+        if "measure" in self.calls():
+            # The run's own limit, or only the machine's shortage.
+            if "oom" in self.planted:
+                found["events"].update(oom=1, oom_kill=1)
+            if "shortage" in self.planted:
+                found["events"]["oom_kill"] = 1
         return found
 
     # A process group stands for the cgroup.
@@ -236,6 +272,12 @@ class Machine(run_machine.Host):
                 os.killpg(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
+
+    def empty_group(self, group):
+        if "never empties" in self.planted and os.path.basename(group).startswith("step."):
+            raise run_one.Stop("processes of the cgroup did not end")
+        super().empty_group(group)
+        self.emptied.append(group)
 
     def delete_group(self, group):
         if "not removable" in self.planted:
@@ -290,7 +332,7 @@ class OneTest(unittest.TestCase):
 
     def world(self, fixture=False, disk_waits=True, **stated):
         """A job whose attempt succeeds. `stated` replaces fields of the go-ahead, or of the job as `job_...`."""
-        for part in ("lists", "results", "records", "stamps", "observations", "base"):
+        for part in ("lists", "results", "records", "stamps", "observations", "compactions", "base"):
             os.makedirs(self.path(part), exist_ok=True)
         self.put("base/data", "x" * 100)
         self.put("base.loaded", "{}")
@@ -322,7 +364,7 @@ class OneTest(unittest.TestCase):
                     "base": "base", "base_proof": "proof" if fixture else None, "machine": MACHINE,
                     "attempts": {MACHINE: "attempts"}, "lists": "lists", "environment": "environment.json",
                     "lock": None, "work": "work", "results": "results", "records": "records", "stamps": "stamps",
-                    "observations": "observations"}
+                    "observations": "observations", "compactions": "compactions"}
         if fixture:
             self.put("proof", {})
         if not disk_waits:
@@ -362,6 +404,19 @@ class OneTest(unittest.TestCase):
     def observed(self):
         return shapes.parse(self.left("observations"), shapes.OBSERVATION, "the observation")
 
+    def compactions(self):
+        return os.listdir(self.path("compactions"))
+
+    def stated_errors(self):
+        with open(os.path.join(self.folder(), "step-stderr")) as found:
+            return found.read()
+
+    def stepped(self):
+        """The one step record of the compactions folder."""
+        [name] = [name for name in self.compactions() if name.endswith(".json")]
+        with open(self.path("compactions", name), "rb") as found:
+            return found.read()
+
     def ended(self):
         return list(run_attempts.read({MACHINE: self.path("attempts")}).values())
 
@@ -378,10 +433,10 @@ class OneTest(unittest.TestCase):
     def test_the_controls_run_in_order_and_nothing_copies_or_writes_after_the_check(self):
         outcome = self.attempt()
         self.assertEqual((outcome["end_state"], outcome["cause"], outcome["unwritten"]), ("finished", None, []))
-        # A stream's store is copied by the runner itself. Its cell is followed by a step, so no end dump yet.
+        # A stream's store is copied by the runner itself. Its cell is followed by a step, then by the end dump.
         self.assertEqual(self.machine.calls(), [
             "expect", "copy", "verify", "base dump", "sync", "drop_caches", "resident store store.loaded", "cgroup",
-            "device", "measure", "drain", "device"])
+            "device", "measure", "drain", "device", "sync", "drain", "cgroup", "compact", "end dump"])
         self.assertTrue(os.path.isfile(self.path("work", "store.loaded")))
         record = self.left("records")
         self.assertEqual(os.listdir(self.path("records")), [shapes.digest(record)])
@@ -394,15 +449,24 @@ class OneTest(unittest.TestCase):
         self.assertEqual(self.observed(), {
             "attempt": line["id"], "exit_code": 0, "record_published": True, "resident_bytes": 0, "disturbances": [],
             "device": {"read_bytes": 512, "written_bytes": 1024}, "base_dump_sha256": "b" * 64,
-            "end_dump_sha256": None, "end_dump_step_sha256": None})
+            "end_dump_sha256": "e" * 64, "end_dump_step_sha256": shapes.digest(self.stepped()), "step_started": True})
         figures = self.read("cgroup.json")
         self.assertEqual((figures["memory_max"], figures["swap_max"]), (LIMIT, 0))
-        self.assertEqual(len(self.machine.removed), 1)
         supplied = self.read("run.json")["supplied"]
         for key, name in (("base_check", "base-check"), ("record", "record.json"), ("engine_log", "engine-log"),
-                          ("series", "series")):
+                          ("series", "series"), ("compaction_record", "compaction-record"),
+                          ("compaction_engine_log", "compaction-engine-log")):
             self.assertEqual(supplied.pop(key), os.path.join(self.folder(), name))
         self.assertEqual(supplied, self.supplied)
+        self.assertEqual(len(self.machine.removed), 2)
+        self.assertEqual(sorted(self.compactions()), [shapes.digest(record) + ".json",
+                                                      shapes.digest(record) + ".json.started"])
+        self.assertEqual(self.read("step.json"), {"exit_code": 0, "page_cache": "warm, not dropped"})
+        self.assertEqual(self.read("step-cgroup.json")["memory_max"], LIMIT)
+        cost = self.read("runner.json")
+        self.assertEqual(sorted(cost), ["cpu_seconds", "wall_seconds"])
+        self.assertGreater(cost["wall_seconds"], 0)
+        self.assertGreaterEqual(cost["cpu_seconds"], 0)
 
     def test_a_fixture_run_under_the_filter_is_told_the_cache_was_dropped(self):
         self.fresh(fixture=True, disk_waits=False)
@@ -440,6 +504,9 @@ class OneTest(unittest.TestCase):
             ("crashed", "crash", (), False),
             ("killed", "killed", (), False),
             ("limit breach", "killed", ["oom"], False),
+            # A kill the run's own limit did not make is never the engine's.
+            ("interrupted", "killed", ["shortage"], False),
+            ("interrupted", "", ["shortage"], True),
             ("timed out", "hang", ["late in measure"], False),
             ("operator stop", "hang", ["stop in measure"], False),
             ("interrupted", "hang", ["end in measure"], False),
@@ -461,8 +528,10 @@ class OneTest(unittest.TestCase):
                 outcome = self.check(state, mode, planted)
                 self.assertEqual(self.observed()["record_published"], published)
                 self.assertEqual(outcome["record_sha256"] is not None, published)
-                self.assertNotIn("end dump", self.machine.calls())
-                self.assertEqual(len(self.machine.removed), 0 if planted == ["not removable"] else 1)
+                # A stream's end dump is taken only after its step, which only a run with figures has.
+                stepped = state == "evidence incomplete"
+                self.assertEqual("end dump" in self.machine.calls(), stepped)
+                self.assertEqual(len(self.machine.removed), 0 if planted == ["not removable"] else 1 + stepped)
 
     def test_a_record_that_cannot_be_read_or_is_of_another_run_is_no_result(self):
         for mode in ("empty", "truncated", "braces"):
@@ -565,7 +634,7 @@ class OneTest(unittest.TestCase):
 
     def test_nothing_the_driver_leaves_behind_outlives_the_attempt(self):
         self.check("finished", "leaves a child")
-        self.assertEqual(len(self.machine.removed), 1)
+        self.assertEqual(len(self.machine.removed), 2)
 
     def test_what_is_not_written_after_the_attempt_began_does_not_leave_it_open(self):
         for mode, state, gone in (("takes observation", "evidence incomplete", "observations"),
@@ -578,7 +647,8 @@ class OneTest(unittest.TestCase):
         real = run_one.write_new
 
         def write_new(path, data):
-            if os.path.dirname(path) == self.path("stamps"):
+            # The probe before the attempt passes: the disk fills after it.
+            if os.path.dirname(path) == self.path("stamps") and not path.endswith(".part"):
                 raise OSError("no space left")
             real(path, data)
 
@@ -698,7 +768,8 @@ class OneTest(unittest.TestCase):
         # Every file written from the end of the run to the end line.
         at = [os.path.basename(name) for name in written]
         after = written[at.index("cgroup.json"):at.index("outcome.json")]
-        self.assertEqual(len(after), 4, after)  # cgroup, disturbances, the record kept, the observation
+        # The run's cgroup, disturbances and record, four of the step, the observation and the runner's own use.
+        self.assertEqual(len(after), 9, after)
         for name in after:
             for state, happens in said:
                 with self.subTest(after=name, state=state):
@@ -943,6 +1014,7 @@ class OneTest(unittest.TestCase):
         self.assertEqual(self.attempt()["end_state"], "finished")
 
     def test_the_files_of_the_command_are_read_before_the_device_counters_are(self):
+        self.fresh(fixture=True)  # no step, whose command reads them again
         seen = []
         device, checked = self.machine.device, run_one.Attempt.checked
 
@@ -1036,6 +1108,286 @@ class OneTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.path("results")), [])
 
 
+    def stated(self):
+        """The observation, read by admission's shape and as the report reads it."""
+        observed = self.observed()
+        attempts = [types.SimpleNamespace(id=line["id"], record_sha256=line["record_sha256"]) for line in self.ended()]
+        said = write_steps.started(pathlib.Path(self.path("observations")), attempts)
+        self.assertEqual(said, {observed["attempt"]: observed["step_started"]})
+        return observed
+
+    def test_a_step_that_fails_leaves_the_run_as_it_ended(self):
+        for mode, exit_code, recorded in (("step failed", 1, True), ("step unrecorded", 1, False),
+                                          ("step refused", 1, False)):
+            with self.subTest(mode=mode):
+                self.check("finished", mode)
+                observed = self.stated()
+                self.assertEqual((observed["step_started"], observed["end_dump_sha256"]), (True, "e" * 64))
+                self.assertEqual(self.read("step.json")["exit_code"], exit_code)
+                self.assertEqual(observed["end_dump_step_sha256"],
+                                 shapes.digest(self.stepped()) if recorded else None)
+                # A driver that refuses leaves no marker either.
+                self.assertEqual(len(self.compactions()), {"step failed": 2, "step unrecorded": 1}.get(mode, 0))
+
+    def count_in_the_step(self, **events):
+        """The memory events the step's cgroup counts, all there once nothing is left in it."""
+        figures = self.machine.group_figures
+
+        def counted(group):
+            found = figures(group)
+            if os.path.basename(group).startswith("step.") and group in self.machine.emptied:
+                found["events"].update(events)
+            return found
+
+        self.machine.group_figures = counted
+
+    def test_a_step_the_memory_limit_kills_is_a_failed_step_of_the_engine(self):
+        self.count_in_the_step(oom=1, oom_kill=1)
+        os.environ["STUB_MODE"] = "step killed"
+        outcome = self.attempt()
+        self.assertEqual(outcome["end_state"], "finished", outcome["cause"])
+        data = self.stepped()
+        made, run = json.loads(data), json.loads(self.left("records"))
+        self.assertEqual(set(made), set(write_conform.STEP))
+        self.assertEqual((made["run_record_sha256"], made["session"], made["host"]),
+                         (shapes.digest(self.left("records")), "s", run["host"]))
+        # As the report reads it.
+        reads = types.SimpleNamespace(
+            engine="rocksdb", build_commit=run["build"]["commit"], machine=run["host"]["machine"],
+            boot=run["host"]["boot"], session="s", base_session="s", scope=run["scope"], repetition=run["repetition"],
+            binary_sha256=run["binary_sha256"], driver_source=run["driver_source_sha256"],
+            stated_cell=json.dumps(run["cell"], sort_keys=True), sha256=made["run_record_sha256"],
+            store_mark=run["store_mark"], cell=types.SimpleNamespace(disk_waits=True))
+        self.assertEqual(write_steps._step(made, reads).failure, "out_of_memory")
+        # And as admission does.
+        self.assertEqual(run_conditions.step(run, {"session": "s"}, made), "failed")
+        observed = self.stated()
+        self.assertEqual(observed["end_dump_step_sha256"], shapes.digest(data))
+
+    def test_the_runner_writes_no_record_for_a_kill_that_is_not_shown_to_be_the_limits(self):
+        for mode, events in (
+                # The machine's own shortage kills here too, and counts no more than that.
+                ("step killed", {"oom_kill": 1, "oom": 0, "max": 0}),
+                ("step unrecorded", {"oom_kill": 1, "oom": 0, "max": 0}),
+                # The limit was reached and something was killed, but the step ended by itself.
+                ("step unrecorded", {"oom_kill": 1, "oom": 1}),
+                ("step killed", {"oom": 1}),
+                ("step killed", {})):
+            with self.subTest(mode=mode, events=events):
+                self.fresh()
+                self.count_in_the_step(**events)
+                os.environ["STUB_MODE"] = mode
+                outcome = self.attempt()
+                self.assertEqual(outcome["end_state"], "finished", outcome["cause"])
+                self.assertEqual(len(self.compactions()), 1)  # the marker alone
+                self.assertIsNone(self.stated()["end_dump_step_sha256"])
+
+    def test_a_record_the_driver_published_is_never_written_over(self):
+        self.count_in_the_step(oom=1, oom_kill=1)
+        os.environ["STUB_MODE"] = "step published then killed"
+        outcome = self.attempt()
+        self.assertEqual(outcome["end_state"], "finished", outcome["cause"])
+        self.assertEqual(json.loads(self.stepped()), {"run_record_sha256": "the driver's own"})
+
+    def test_a_step_the_runner_stopped_is_not_written_as_killed_by_its_limit(self):
+        self.count_in_the_step(oom=1)
+        self.machine.planted = {"stop in compact"}
+        os.environ["STUB_MODE"] = "step hangs"
+        self.assertEqual(self.attempt()["end_state"], "operator stop")
+        self.assertEqual(len(self.compactions()), 1)
+
+    def test_a_cgroup_that_does_not_empty_shows_no_kill_and_stays(self):
+        figures = self.machine.group_figures
+
+        def counted(group):
+            found = figures(group)
+            if os.path.basename(group).startswith("step.") and "compact" in self.machine.calls():
+                found["events"].update(oom=1, oom_kill=1)
+            return found
+
+        self.machine.group_figures = counted
+        self.machine.planted = {"never empties"}
+        os.environ["STUB_MODE"] = "step killed"
+        outcome = self.attempt()
+        self.assertEqual(len(self.compactions()), 1, outcome)
+        self.assertEqual(len(self.machine.removed), 1)
+
+    def test_a_kill_by_the_limit_stands_beside_a_stop_seen_first(self):
+        # The step still runs when the stop is seen; the counts show that its limit killed before the runner did.
+        self.count_in_the_step(oom=1, oom_kill=1)
+        self.machine.planted = {"stop in compact"}
+        os.environ["STUB_MODE"] = "step hangs"
+        self.assertEqual(self.attempt()["end_state"], "operator stop")
+        self.assertEqual(json.loads(self.stepped())["end"]["cause"], "out_of_memory")
+
+    def test_a_stop_or_the_time_limit_while_a_program_is_made_ready_launches_nothing(self):
+        for what, happens, state in (
+                ("step.", lambda: self.machine.ask("operator"), "operator stop"),
+                ("step.", lambda: setattr(self.machine, "late", True), "timed out"),
+                ("attempt.", lambda: self.machine.ask("operator"), "operator stop")):
+            with self.subTest(what=what, state=state):
+                self.fresh()
+                limit_group = self.machine.limit_group
+
+                def limited(group, limit, real=limit_group, what=what, happens=happens):
+                    real(group, limit)
+                    if os.path.basename(group).startswith(what):
+                        happens()
+
+                self.machine.limit_group = limited
+                outcome = self.attempt()
+                self.assertEqual(outcome["end_state"], state, outcome["cause"])
+                self.assertNotIn("compact", self.machine.calls())
+                self.assertEqual(len(self.machine.removed), self.machine.calls().count("cgroup"))
+                self.assertFalse(self.stated()["step_started"])
+        # While the disk is read for the last time before the program starts.
+        free_disk = self.machine.free_disk
+        for errors, program, happens, state in (
+                ("step-stderr", "compact", lambda: self.machine.ask("operator"), "operator stop"),
+                ("step-stderr", "compact", lambda: setattr(self.machine, "late", True), "timed out"),
+                ("stderr", "measure", lambda: self.machine.ask("operator"), "operator stop"),
+                ("stderr", "measure", lambda: setattr(self.machine, "late", True), "before measuring")):
+            with self.subTest(program=program, state=state):
+                self.fresh()
+
+                def read(path, errors=errors, happens=happens):
+                    if glob.glob(os.path.join(self.path("results"), "*", errors)):
+                        happens()
+                    return free_disk(path)
+
+                self.machine.free_disk = read
+                outcome = self.attempt()
+                self.assertEqual(outcome["end_state"], state, outcome["cause"])
+                self.assertNotIn(program, self.machine.calls())
+        self.machine.free_disk = free_disk
+        # After the counters are read, the last thing before the driver is started.
+        self.check("operator stop", planted=["stop in device"])
+        self.assertIsNone(self.observed()["exit_code"])  # it was never started
+
+    def test_a_folder_that_takes_no_file_is_refused_before_the_go_ahead_is_used(self):
+        for part in ("compactions", "records", "stamps", "observations"):
+            with self.subTest(part=part):
+                self.fresh()
+                os.chmod(self.path(part), 0o500)
+                self.addCleanup(lambda path=self.path(part): os.path.exists(path) and os.chmod(path, 0o700))
+                with self.assertRaisesRegex(Refused, "a file cannot be written"):
+                    self.attempt()
+                self.assertEqual((self.ended(), os.listdir(self.path("results"))), ([], []))
+                os.chmod(self.path(part), 0o700)
+        # A file can be made and not linked: some file systems have no links.
+        link, without = os.link, []
+
+        def refused(source, target):
+            if os.path.dirname(target) in without:
+                raise OSError("no links here")
+            link(source, target)
+
+        self.patch(os, "link", refused)
+        for part in ("results", "records", "stamps", "observations", "compactions"):
+            with self.subTest(links=part):
+                self.fresh()
+                without[:] = [self.path(part).rstrip(os.sep)]
+                with self.assertRaisesRegex(Refused, "no links here"):
+                    self.attempt()
+                self.assertEqual((self.ended(), os.listdir(self.path("results"))), ([], []))
+        # Nothing is linked where the work folder is made, the test's own folder here.
+        self.fresh()
+        without[:] = [self.root]
+        self.assertEqual(self.attempt()["end_state"], "finished")
+        without.clear()
+        # A run with no step leaves nothing there.
+        self.fresh(fixture=True)
+        os.chmod(self.path("compactions"), 0o500)
+        self.addCleanup(os.chmod, self.path("compactions"), 0o700)
+        self.assertEqual(self.attempt()["end_state"], "finished")
+
+    def test_a_work_folder_that_cannot_be_made_and_written_is_refused(self):
+        mkdir = os.mkdir
+        for what in ("no folder", "no file in it"):
+            with self.subTest(what):
+                self.fresh()
+
+                def made(path, mode=0o777, what=what):
+                    probe = os.path.dirname(path) == self.root and path.endswith(".probe")
+                    if probe and what == "no folder":
+                        raise PermissionError("no folders here")
+                    mkdir(path, 0o500 if probe else mode)
+
+                self.patch(os, "mkdir", made)
+                with self.assertRaisesRegex(Refused, "the work folder cannot be made and written"):
+                    self.attempt()
+                self.assertEqual((self.ended(), os.listdir(self.path("results"))), ([], []))
+                self.assertEqual([name for name in os.listdir(self.root) if name.endswith(".probe")], [])
+
+    def test_a_kill_by_the_limit_stands_beside_a_stop_seen_after_it(self):
+        self.count_in_the_step(oom=1, oom_kill=1)
+        os.environ["STUB_MODE"] = "step killed"
+        start = subprocess.Popen
+
+        def started(args, **how):
+            child = start(args, **how)
+            if "compact" in args:
+                poll, first = child.poll, [True]
+
+                def polled():
+                    if not first:
+                        return poll()
+                    # It runs at this look and dies before the next, while the operator's stop comes.
+                    first.clear()
+                    child.wait()
+                    self.machine.ask("operator")
+                    return None
+
+                child.poll = polled
+            return child
+
+        self.patch(subprocess, "Popen", started)
+        self.assertEqual(self.attempt()["end_state"], "operator stop")
+        self.assertEqual(json.loads(self.stepped())["end"]["cause"], "out_of_memory")
+
+    def test_a_stop_or_the_time_limit_during_the_step_ends_the_attempt(self):
+        for planted, state in (("stop in compact", "operator stop"), ("late in compact", "timed out")):
+            with self.subTest(planted=planted):
+                self.check(state, "step hangs", [planted])
+                observed = self.stated()
+                self.assertEqual((observed["step_started"], observed["end_dump_sha256"]), (True, None))
+                self.assertEqual(len(self.compactions()), 1)  # the marker alone
+                self.assertEqual(len(self.machine.removed), 2)
+
+    def test_no_step_after_a_run_that_has_none_or_did_not_finish(self):
+        for state, mode, world in (("finished", "", {"fixture": True}), ("finished", "", {"disk_waits": False}),
+                                   ("crashed", "fails after", {}), ("before measuring", "fail verify", {})):
+            with self.subTest(mode=mode, world=world):
+                self.check(state, mode, **world)
+                observed = self.stated()
+                self.assertEqual((observed["step_started"], observed["end_dump_step_sha256"]), (False, None))
+                self.assertNotIn("compact", self.machine.calls())
+                self.assertEqual(self.compactions(), [])
+
+    def test_a_step_is_not_run_on_a_record_that_has_changed(self):
+        drain = self.machine.drain
+
+        def changed(path, guard):
+            drain(path, guard)
+            if self.machine.calls().count("drain") == 2:
+                with open(os.path.join(self.folder(), "record.json"), "a") as out:
+                    out.write(" ")
+
+        self.machine.drain = changed
+        outcome = self.attempt()
+        self.assertIn("no longer what was published", outcome["cause"])
+        self.assertNotIn("compact", self.machine.calls())
+        self.assertFalse(self.stated()["step_started"])
+
+    def test_the_step_is_not_left_on_the_stores_device(self):
+        self.machine.planted = {"one device"}
+        self.refused("on the store's device", lambda: self.machine.planted.add("one device"))
+        # A run with no step leaves nothing there.
+        self.fresh(fixture=True)
+        self.machine.planted = {"one device"}
+        self.assertEqual(self.attempt()["end_state"], "finished")
+
+
 @unittest.skipUnless(os.environ.get("PAIRED_DRIVER"), "the driver's own test names the built program in PAIRED_DRIVER")
 class AgainstTheDriver(unittest.TestCase):
     """The same steps with the real driver on a tiny stream. It checks where it would measure, so nothing is measured;
@@ -1071,16 +1423,31 @@ class AgainstTheDriver(unittest.TestCase):
 
         command, run_one.Attempt.command = run_one.Attempt.command, check
         self.addCleanup(setattr, run_one.Attempt, "command", command)
+        # The step, likewise checked where it would measure.
+        def compact_check(attempt):
+            args = [attempt.checked("driver"), "compact-check", attempt.store, attempt.checked("run.json")]
+            return args + [attempt.at("record.json")]
+
+        step, run_one.Attempt.step_command = run_one.Attempt.step_command, compact_check
+        self.addCleanup(setattr, run_one.Attempt, "step_command", step)
+        # The runner is not told of them, so that the step follows.
         seen = []
         differences = run_one.differences
-        run_one.differences = lambda *args: seen.append(differences(*args)) or seen[-1]
+        run_one.differences = lambda *args: seen.append(differences(*args)) or []
         self.addCleanup(setattr, run_one, "differences", differences)
         outcome = test.attempt()
         self.assertEqual(test.observed()["exit_code"], 0, outcome)
         # What only a measuring run states. Everything else the record states is what the runner expects of it.
         self.assertEqual(seen, [["mode", "debug build", "build commit", "host", "system", "agreed terms",
                                  "filter state"]], outcome)
-        self.assertEqual(outcome["end_state"], "wrong run")
+        self.assertEqual(outcome["end_state"], "finished", outcome)
+        self.assertEqual(test.read("step.json")["exit_code"], 0, test.stated_errors())
+        made = json.loads(test.stepped())
+        self.assertEqual((made["mode"], made["end"], made["run_record_sha256"]),
+                         ("check", {"state": "completed"}, outcome["record_sha256"]))
+        self.assertEqual(len(test.compactions()), 2)  # the record and the marker of the start
+        self.assertEqual((test.observed()["step_started"], test.observed()["end_dump_step_sha256"]),
+                         (True, shapes.digest(test.stepped())))
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ import run_admit
 import run_conditions
 import run_shapes as shapes
 import run_stub
+import write_steps
 from test_run_admit import Case
 
 GAP = {"gap_nanos": {"state": "measured", "value": 1}}
@@ -548,10 +549,44 @@ class Steps(Case):
                 *(("not this run's", {key: value}) for key, value in (
                     ("mode", "check"), ("binary_sha256", "0" * 64), ("driver_source_sha256", None),
                     ("scope", "other"), ("repetition", 1), ("session", "s9"), ("cell", {}), ("host", None),
-                    ("build", {"engine": "redb"})))):
+                    ("build", {"engine": "redb"}), ("build", {"engine": "rocksdb"}), ("store_mark", "0" * 64),
+                    ("store_mark", None),
+                    ("build", {"engine": "rocksdb", "commit": "c" * 40, "debug": False}),
+                    ("build", {"engine": "rocksdb", "commit": run_stub.COMMITS["rocksdb"], "debug": True})))):
             with self.subTest(change=change):
                 entry = self.entry(lambda world, made: made.update(compaction=change))
                 self.assertEqual((entry["step"], entry["reasons"]), (state, []))
+
+    def test_a_completed_step_is_one_only_as_the_whole_record_the_report_takes(self):
+        for engine in ("rocksdb", "redb"):
+            world = run_stub.World("tuning")
+            found = run_stub.compaction(world.run("c", engine)["record"], "0" * 64)
+            figures = found["figures"]
+            changes = {
+                "settings": {"settings": []}, "version": {"version": 2}, "version as a flag": {"version": True},
+                "a cause beside completed": {"end": {"state": "completed", "cause": "out_of_memory"}},
+                "no quiescence": {"quiescence": ""}, "no byte window": {"byte_window": None},
+                "a name too many": {"other": 1},
+                "sizes": {"figures": {**figures, "store_grown_bytes": {"state": "measured", "value": 1}}},
+                "a figure too many": {"figures": {**figures, "other": {"state": "measured", "value": 1}}},
+                "a negative figure": {"figures": {**figures, "device_read_bytes": {"state": "measured", "value": -1}}},
+                **{f"a log: {log!r}": {"engine_log_sha256": log} for log in
+                   (("no hash", "6" * 63) if engine == "redb" else (None, "6" * 63))}}
+            for what, change in changes.items():
+                world = run_stub.World("tuning")
+                world.run("c", engine)["compaction"] = change
+                with self.subTest(what, engine=engine):
+                    entry, = self.admit(world)
+                    # The run's own figures stand.
+                    self.assertEqual((entry["step"], entry["reasons"]), ("failed", []))
+
+    def test_a_step_claimed_to_have_started_on_a_cell_with_none_is_refused(self):
+        def claimed(world, made):
+            made["record"]["filter"].update(installed=True, launcher_sha256=run_stub.LAUNCHER)
+            made["observed"]["step_started"] = True
+
+        entry = self.entry(claimed, disk_waits=False)
+        self.assertEqual((entry["step"], entry["reasons"]), ("none", [shapes.NO_STEP_TO_START]))
 
     def test_a_run_without_disk_waits_has_no_step(self):
         world = run_stub.World("tuning")
@@ -585,7 +620,7 @@ class Steps(Case):
     def test_a_completed_step_states_its_bytes(self):
         none = {"state": "inapplicable", "reason": "none"}
         for engine in ("rocksdb", "redb"):
-            for name in run_conditions.STEP_FIGURES:
+            for name in write_steps.FIGURES:
                 for how, change in (("dropped", lambda found: found.pop(name)),
                                     ("inapplicable", lambda found: found.update({name: none})),
                                     ("failed", lambda found: found.update({name: {"state": "failed", "value": 1}}))):
@@ -594,8 +629,7 @@ class Steps(Case):
                     found = run_stub.compaction(made["record"], "0" * 64)["figures"]
                     change(found)
                     made["compaction"] = {"figures": found}
-                    logged = name in run_conditions.ENGINE or name == "unsampled_reopen_table_bytes"
-                    allowed = how == "inapplicable" and engine == "redb" and logged
+                    allowed = how == "inapplicable" and engine == "redb" and name not in write_steps.ALWAYS
                     with self.subTest(name, engine=engine, how=how):
                         entry, = self.admit(world)
                         self.assertEqual(entry["step"], "completed" if allowed else "failed")

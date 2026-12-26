@@ -208,6 +208,111 @@ class Stopped(Case):
             with self.subTest(name):
                 self.refused(after=self.edit(name, change))
 
+    def stepped(self, record=True, marker="run", started=True, extra=None):
+        """One finished run, with what its step left and what the runner said of it."""
+        world = run_stub.World()
+        made = world.run("c")
+        if not record:
+            made["compaction"] = None
+            made["observed"]["step_started"] = started
+        folder = self.folder()
+        set_file = world.write(folder)
+        kept, records = os.path.join(folder, "compactions"), os.path.join(folder, "records")
+        sha256 = next(name for name in os.listdir(records) if self.engine_of(records, name) == "rocksdb")
+        name = sha256 + ".json"
+        if marker:
+            with open(os.path.join(kept, name + ".started"), "w") as out:
+                out.write({"run": sha256, "other": "0" * 64}.get(marker, marker))
+        if extra:
+            extra(kept, name, sha256)
+        entries = run_admit.admit(run_admit.load(set_file))["attempts"]
+        [entry] = [entry for entry in entries if entry["engine"] == "rocksdb"]
+        return entry["step"], entry["reasons"]
+
+    def test_what_a_writer_had_not_named_is_not_read(self):
+        def half_written(kept, name, sha256):
+            top = os.path.dirname(kept)
+            for part in ("compactions", "observations", "stamps", "records", "parity", "sides"):
+                if os.path.isdir(os.path.join(top, part)):
+                    for data, left in ((b"", "dead.part"), (b"{", "torn.json.started.part")):
+                        with open(os.path.join(top, part, left), "wb") as out:
+                            out.write(data)
+
+        self.assertEqual(self.stepped(extra=half_written), ("completed", []))
+
+    def test_two_copies_of_an_observation_are_one_by_what_they_state(self):
+        def copied(change):
+            def extra(kept, name, sha256):
+                folder = os.path.join(os.path.dirname(kept), "observations")
+                for found in os.listdir(folder):
+                    with open(os.path.join(folder, found)) as source:
+                        text = source.read()
+                    with open(os.path.join(folder, "copy-of-" + found), "w") as out:
+                        out.write(change(text))
+
+            return extra
+
+        for change in (lambda text: text + " ", lambda text: json.dumps(json.loads(text), indent=1)):
+            self.assertEqual(self.stepped(extra=copied(change)), ("completed", []))
+        for change in (lambda text: json.dumps(dict(json.loads(text), disturbances=["other"])),
+                       lambda text: json.dumps(dict(json.loads(text), exit_code=1))):
+            with self.assertRaisesRegex(Refused, "two observations"):
+                self.stepped(extra=copied(change))
+
+    def engine_of(self, records, name):
+        with open(os.path.join(records, name)) as found:
+            return json.load(found)["build"]["engine"]
+
+    def test_a_marker_of_a_steps_start_is_held_to_its_record_and_its_run(self):
+        self.assertEqual(self.stepped(), ("completed", []))
+        for said, change in (
+                ("of no record", {"marker": "other"}),
+                ("of no record", {"record": False, "marker": "other"}),
+                ("not of its record's run", {"extra": self.beside_another_runs}),
+                ("contradicts itself", {"extra": self.second_marker})):
+            with self.subTest(said=said, change=change), self.assertRaisesRegex(Refused, said):
+                self.stepped(**change)
+
+    def beside_another_runs(self, kept, name, sha256):
+        """The marker names another run of the set than its record does."""
+        records = os.path.join(os.path.dirname(kept), "records")
+        [other, *_] = [found for found in os.listdir(records) if found != sha256]
+        with open(os.path.join(kept, name + ".started"), "w") as out:
+            out.write(other)
+
+    def second_marker(self, kept, name, sha256):
+        with open(os.path.join(kept, "again.json.started"), "w") as out:
+            out.write(sha256)
+
+    def test_a_step_that_left_only_its_marker_failed_and_was_started(self):
+        self.assertEqual(self.stepped(record=False), ("failed", []))
+        self.assertEqual(self.stepped(record=False, marker=None, started=False), ("missing", []))
+        self.assertEqual(self.stepped(record=False, started=False), ("failed", [shapes.STEP_NOT_STARTED]))
+
+    def test_two_copies_of_a_steps_record_are_one_only_byte_for_byte(self):
+        def copied(prefix, tail):
+            def extra(kept, name, sha256):
+                with open(os.path.join(kept, name), "rb") as found:
+                    data = found.read()
+                with open(os.path.join(kept, prefix + name), "wb") as out:
+                    out.write(data + tail)
+
+            return extra
+
+        self.assertEqual(self.stepped(extra=copied("0-", b"")), ("completed", []))
+        for prefix in ("0-", "z-"):  # whichever sorts first
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(Refused, "two compaction records"):
+                self.stepped(extra=copied(prefix, b" "))
+
+    def test_a_redb_run_is_admitted_only_with_its_close_checked(self):
+        for said, reasons in ((True, []), (False, [shapes.CLOSE_UNCHECKED]), (None, [shapes.CLOSE_UNCHECKED])):
+            with self.subTest(said=said):
+                world = run_stub.World()
+                made = world.run("c", "redb")
+                made["observed"]["close_checked"] = said
+                found = [entry for entry in self.admit(world) if entry["engine"] == "redb"]
+                self.assertEqual([entry["reasons"] for entry in found], [reasons])
+
     def test_a_list_of_a_case_with_no_record(self):
         def after(folder):
             with open(os.path.join(folder, "lists", "d.redb.json"), "w", encoding="utf-8") as out:

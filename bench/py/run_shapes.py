@@ -83,6 +83,10 @@ class optional:
         self.shape = shape
 
 
+class absent_ok(optional):
+    """The shape, null, or a key that is not there."""
+
+
 def engine_name(found):
     return found in ENGINES
 
@@ -91,8 +95,9 @@ def fits(found, shape, exact=True):
     if isinstance(shape, optional):
         return found is None or fits(found, shape.shape, exact)
     if isinstance(shape, dict):
-        return (isinstance(found, dict) and (set(found) == set(shape) if exact else set(shape) <= set(found))
-                and all(fits(found[key], inner, exact) for key, inner in shape.items()))
+        return (isinstance(found, dict) and (not exact or set(found) <= set(shape))
+                and all(fits(found[key], inner, exact) if key in found else isinstance(inner, absent_ok)
+                        for key, inner in shape.items()))
     if isinstance(shape, list):
         return isinstance(found, list) and all(fits(item, shape[0], exact) for item in found)
     if isinstance(shape, type):
@@ -130,11 +135,13 @@ IDENTITY_RECORD = {"go_ahead_sha256": sha256,
                        isinstance(value, str) and IDENTITY.fullmatch(value) for value in found.values())}
 # What the runner saw of one attempt. `resident_bytes` is what stayed cached after eviction, null if not checked;
 # `end_dump_step_sha256` is the hash of the compaction record that was there when the end dump was taken.
+# `step_started` is whether the runner started the step's command. `close_checked` is whether a redb store's close was
+# checked: nothing checks it yet, so no run of redb is admitted.
 OBSERVATION = {
     "attempt": text, "exit_code": optional(integer), "record_published": flag, "resident_bytes": optional(number),
     "disturbances": [said], "device": optional({"read_bytes": integer, "written_bytes": integer}),
     "base_dump_sha256": optional(sha256), "end_dump_sha256": optional(sha256),
-    "end_dump_step_sha256": optional(sha256),
+    "end_dump_step_sha256": optional(sha256), "step_started": flag, "close_checked": absent_ok(flag),
 }
 # One run of the row comparison, over the two arms' records and dumps.
 ARMS_SHA256 = {engine: sha256 for engine in ENGINES}
@@ -250,6 +257,10 @@ BASE_UNSTATED = "base check states no expected state"
 BASE_PROOF = "base check is not of the record's proof"
 NO_SIDE_NAMED = "no side file named where one is due"
 STEP_NOT_IN_SET = "the end dump names a compaction record that is not in the set"
+STEP_NOT_STARTED = "evidence of a compaction step the runner did not start"
+NO_STEP_TO_START = "a compaction step is claimed to have started on a cell that has none"
+CLOSE_UNCHECKED = "the redb store's close was not checked"
+CAP_LIFTED = "the record states a lifted memory cap"
 BAD_APPLY_END = "an apply phase does not state its end"
 BAD_INPUT = "the cell's input is not an object of numbers"
 NO_FIXTURE_END = "a fixture's run did not end as its base and bursts say"

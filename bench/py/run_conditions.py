@@ -2,9 +2,12 @@
 
 import json
 import re
+import types
 
 import run_attempts
 import run_shapes as shapes
+import write_records
+import write_steps
 from run_plan import ENGINES
 
 # No size is agreed below which what the open flushed for an earlier run does not matter, so any of it refuses.
@@ -14,9 +17,6 @@ DEVICE = ("device_read_bytes", "device_written_bytes")
 # What an engine with a log says it wrote, and what follows from it. An engine without one has none of these.
 ENGINE = ("engine_flushed_bytes", "engine_recovery_flushed_bytes", "engine_compacted_bytes",
           "log_and_everything_else_by_subtraction_bytes")
-# The bytes a completed compaction step states.
-STEP_FIGURES = (*PROCESS, *DEVICE, *ENGINE, "store_allocated_start_bytes", "store_allocated_end_bytes",
-                "store_grown_bytes", "store_shrunk_bytes", "unsampled_reopen_table_bytes")
 BACKLOG = ("backlog_running_flushes", "backlog_running_compactions", "backlog_pending_compaction_bytes",
            "backlog_level0_files", "backlog_write_stopped", "backlog_delayed_write_rate")
 # The points of a run each kind of reading can be taken at.
@@ -287,8 +287,9 @@ def reads(record):
     return reasons
 
 
-def runner(record, attempt, observed, sides, step_sha256):
-    """Why what the runner saw of the run does not hold. `step_sha256` is the hash of the run's compaction record."""
+def runner(record, attempt, observed, sides, step_sha256, unfinished=False):
+    """Why what the runner saw of the run does not hold. `step_sha256` is the hash of the run's compaction record,
+    `unfinished` whether a marker shows a step that left none."""
     reasons = [] if [phase["kind"] for phase in record["phases"]] == [
         phase["kind"] for phase in record["cell"]["phases"]] else [shapes.PHASES_UNLIKE]
     named = side_files(record)
@@ -298,6 +299,8 @@ def runner(record, attempt, observed, sides, step_sha256):
         reasons.append(shapes.NO_SIDE_FILE)
     if attempt["end_state"] not in run_attempts.WITH_FIGURES:
         reasons.append(shapes.NOT_COMPLETE)
+    if record.get("cap_lifted", False) is not False:
+        reasons.append(shapes.CAP_LIFTED)
     if "fixture" in input_of(record["cell"]) and not ended(record):
         reasons.append(shapes.NO_FIXTURE_END)
     if observed is None:
@@ -318,6 +321,12 @@ def runner(record, attempt, observed, sides, step_sha256):
         reasons.append(shapes.DUMP_BEFORE_STEP)
     if step_sha256 is None and observed["end_dump_step_sha256"] is not None:
         reasons.append(shapes.STEP_NOT_IN_SET)
+    if (step_sha256 is not None or unfinished) and not observed["step_started"]:
+        reasons.append(shapes.STEP_NOT_STARTED)
+    if observed["step_started"] and not has_step(record["cell"]):
+        reasons.append(shapes.NO_STEP_TO_START)
+    if record["build"]["engine"] == "redb" and observed.get("close_checked") is not True:
+        reasons.append(shapes.CLOSE_UNCHECKED)
     device = observed["device"]
     if device is None:
         reasons.append(shapes.NO_DEVICE)
@@ -326,14 +335,36 @@ def runner(record, attempt, observed, sides, step_sha256):
     return reasons
 
 
-def step(record, attempt, found):
-    """What became of the compaction step: `found` is the run's compaction record, or None."""
+def whole(record, found):
+    """Whether the report takes the compaction record `found` as the whole record of a completed step of this run, by
+    its own checks. Only then are its figures granted."""
+    host, cell, build = record["host"] or {}, record["cell"], record["build"]
+    run = types.SimpleNamespace(
+        engine=build["engine"], build_commit=build.get("commit"), cell=types.SimpleNamespace(disk_waits=True),
+        name=cell.get("name"), stated_cell=json.dumps(cell, sort_keys=True), sha256=found["run_record_sha256"],
+        machine=host.get("machine"), boot=host.get("boot"), session=host.get("session"),
+        base_session=(record.get("base_check") or {}).get("session"), scope=record.get("scope"),
+        repetition=record.get("repetition"), binary_sha256=record.get("binary_sha256"),
+        driver_source=record.get("driver_source_sha256"), store_mark=record.get("store_mark"),
+        settings=record.get("settings"))
+    try:
+        write_steps._step(found, run)
+    except write_records.Refused:
+        return False
+    return True
+
+
+def step(record, attempt, found, unfinished=False):
+    """What became of the compaction step: `found` is the run's compaction record, or None, and `unfinished` whether
+    the driver's marker shows a step that left none."""
     if not has_step(record["cell"]):
-        return "none" if found is None else "not this run's"
+        return "none" if found is None and not unfinished else "not this run's"
     if found is None:
-        return "missing"
+        return "failed" if unfinished else "missing"
     host = record["host"]
-    ours = (found["mode"] == "measure" and found["build"]["engine"] == record["build"]["engine"]
+    mark = record.get("store_mark")
+    ours = (found["mode"] == "measure" and shapes.canonical(found["build"]) == shapes.canonical(record["build"])
+            and shapes.sha256(mark) and found.get("store_mark") == mark
             and all(found[key] == record[key] for key in
                     ("binary_sha256", "driver_source_sha256", "scope", "repetition"))
             and shapes.canonical(found["cell"]) == shapes.canonical(record["cell"])
@@ -341,10 +372,7 @@ def step(record, attempt, found):
             and found["session"].strip() == attempt["session"])
     if not ours:
         return "not this run's"
-    logged = record["build"]["engine"] != "redb"
-    finished = found["end"].get("state") == "completed" and all_sound(found["figures"]) and all(
-        stated(found["figures"], name, logged or name not in (*ENGINE, "unsampled_reopen_table_bytes"))
-        for name in STEP_FIGURES)
+    finished = found["end"].get("state") == "completed" and whole(record, found)
     return "completed" if finished else "failed"
 
 

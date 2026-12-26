@@ -504,12 +504,39 @@ pub fn check(details: &Details, ran: &Ran<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// The side file of a run whose reads after a burst were timed: its hash and first line.
+/// No two successive lines of such a run's side file, from the burst's start to the end of the
+/// reads, lie further apart. A span shorter than a sampling interval may hold no timed sample.
+pub const LONGEST_GAP: Duration = Duration::from_secs(5);
+const LOST: &str = "the samples beside the burst and its reads stopped for too long";
+
+/// The side file of a run whose reads after a burst were timed: its hash, first line, and how it
+/// was sampled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sampled {
     pub side_sha256: String,
     pub baseline: Entry,
+    /// The lines the sampler took beside the burst and the reads, the boundaries not counted.
+    pub samples: u64,
+    pub longest_gap_ms: u64,
+}
+
+/// The timed samples of the lines, and the longest time between two successive ones, from the
+/// burst's start to the reads' end.
+fn spread(lines: &[Entry]) -> Outcome<(u64, u64)> {
+    let at = |point: &str| {
+        let found = lines.iter().position(|line| line.point == point);
+        found.ok_or_else(|| format!("the side file has no {point} line"))
+    };
+    let span = lines.get(at("burst-start")?..=at("reads-end")?);
+    let span = span.ok_or("the reads ended before the burst began")?;
+    let timed = span
+        .iter()
+        .filter(|l| l.point == "burst" || l.point == "reads");
+    let gaps = span
+        .windows(2)
+        .map(|two| two[1].at_ms.saturating_sub(two[0].at_ms));
+    Ok((timed.count() as u64, gaps.max().unwrap_or(0)))
 }
 
 /// Applies the required readings to the whole side file of such a run.
@@ -517,12 +544,13 @@ pub fn sampled(side: &Path) -> Outcome<Sampled> {
     let bytes = fs::read(side)?;
     let lines = entries(side)?;
     required(&lines, arm::ARM == "rocksdb")?;
-    for point in ["burst", "reads-end"] {
-        if !lines.iter().any(|line| line.point == point) {
-            return Err(format!("the side file has no {point} line").into());
-        }
+    let (samples, longest_gap_ms) = spread(&lines)?;
+    if u128::from(longest_gap_ms) > LONGEST_GAP.as_millis() {
+        return Err(LOST.into());
     }
     Ok(Sampled {
+        samples,
+        longest_gap_ms,
         side_sha256: sha256_hex(&bytes),
         baseline: lines.into_iter().next().ok_or("the side file is empty")?,
     })
@@ -541,6 +569,9 @@ pub fn check_sampled(record: &Record) -> Result<(), String> {
     };
     if !wanted || !is_sha256(&sampled.side_sha256) {
         return Err("samples that are not of a measured read after a burst".into());
+    }
+    if u128::from(sampled.longest_gap_ms) > LONGEST_GAP.as_millis() {
+        return Err(LOST.into());
     }
     required(
         slice::from_ref(&sampled.baseline),
@@ -631,6 +662,39 @@ mod tests {
             level_files: levels,
             ..EngineWork::default()
         }
+    }
+
+    #[test]
+    fn a_side_file_whose_samples_stopped_is_refused_and_a_short_one_says_it_has_none() {
+        let (scratch, database, mut series) = small("scenario-spread");
+        for point in ["burst-start", "reads", "reads-end"] {
+            series.boundary(point, &database, &host_answers).unwrap();
+        }
+        let side = scratch.0.join("side");
+        let lines = entries(&side).unwrap();
+        // The lines with these times after the baseline's, in another file.
+        let at = |times: [u64; 3], kept: &[usize]| {
+            let mut text = String::new();
+            for &line in kept {
+                let mut entry: serde_json::Value = serde_json::to_value(&lines[line]).unwrap();
+                entry["at_ms"] = [0, times[0], times[1], times[2]][line].into();
+                text += &format!("{entry}\n");
+            }
+            let other = scratch.0.join("other");
+            fs::write(&other, text).unwrap();
+            sampled(&other)
+        };
+        let all = [0, 1, 2, 3];
+        let held = at([10, 1_010, 6_010], &all).unwrap();
+        assert_eq!((held.samples, held.longest_gap_ms), (1, 5_000));
+        // The sample left out: the two boundaries alone, a short and then a long time apart.
+        let short = at([10, 0, 900], &[0, 1, 3]).unwrap();
+        assert_eq!((short.samples, short.longest_gap_ms), (0, 890));
+        for refused in [at([10, 1_010, 6_011], &all), at([10, 0, 5_011], &[0, 1, 3])] {
+            assert_eq!(refused.unwrap_err().to_string(), LOST);
+        }
+        assert!(at([10, 1_010, 2_000], &[0, 2, 3]).is_err());
+        arm::close(database, arm::CLOSE_LIMIT).unwrap();
     }
 
     #[test]

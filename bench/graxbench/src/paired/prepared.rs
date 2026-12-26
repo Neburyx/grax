@@ -65,6 +65,9 @@ pub struct Proof {
     pub kind: Kind,
     pub commits: u64,
     pub edges: u64,
+    /// The edges to a commit of the load, and the settings the store was made and loaded with.
+    pub edges_per_commit: u64,
+    pub settings: Requested,
     /// What each call of `maintain` reported, in order.
     pub maintained: Vec<Maintained>,
     /// How the wait after `maintain` ended.
@@ -127,7 +130,7 @@ fn prepare_with(
     };
     let quiet = quiesce::await_quiescence(&database, &RULE, clock, pause)?;
     arm::close(database, arm::CLOSE_LIMIT)?;
-    seal(base, maintained, quiet.verdict)
+    seal(base, per_commit, maintained, quiet.verdict)
 }
 
 /// Calls `maintain` until it reports a fixed point.
@@ -188,7 +191,12 @@ fn witness(engine: &str, kind: Kind, quiescence: &Verdict) -> Outcome<()> {
 }
 
 /// Opens the closed store, checks every row, closes it and puts its proof in place.
-fn seal(base: Base, maintained: Vec<Maintained>, quiescence: Verdict) -> Outcome<Proof> {
+fn seal(
+    base: Base,
+    per_commit: u64,
+    maintained: Vec<Maintained>,
+    quiescence: Verdict,
+) -> Outcome<Proof> {
     let Base {
         store,
         requested,
@@ -210,6 +218,8 @@ fn seal(base: Base, maintained: Vec<Maintained>, quiescence: Verdict) -> Outcome
         kind,
         commits,
         edges,
+        edges_per_commit: per_commit,
+        settings: *requested,
         maintained,
         quiescence,
         files: prepared_arm::files(store)?,
@@ -240,6 +250,18 @@ impl Proof {
             return Err("a proof of another kind of base".into());
         }
         self.settled()
+    }
+
+    /// Refuses the proof of a base loaded at another grouping or with other settings than the
+    /// run's: the run's record states both as fact of the store it read.
+    pub fn is_loaded_as(&self, edges_per_commit: u64, settings: &Requested) -> Outcome<()> {
+        if self.edges_per_commit != edges_per_commit {
+            return Err("the base was loaded at another number of edges to a commit".into());
+        }
+        if self.settings != *settings {
+            return Err("the base was loaded with other settings than the run's".into());
+        }
+        Ok(())
     }
 
     fn settled(&self) -> Outcome<()> {
@@ -587,7 +609,7 @@ pub(super) mod tests {
             order: Order::Complete,
         };
         // What the good preparation saw, so that only the rows differ.
-        assert!(seal(base, good.maintained, good.quiescence).is_err());
+        assert!(seal(base, 16, good.maintained, good.quiescence).is_err());
         assert!(!proof.exists());
     }
 

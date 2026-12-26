@@ -24,6 +24,7 @@ use super::{
         GAP_FIGURE,
     },
     scenario::{self, Scenario},
+    settings::Requested,
     Outcome,
 };
 use crate::arm;
@@ -275,6 +276,7 @@ fn proof_of(run: &Run, input: &FixtureInput) -> Outcome<Proof> {
     let at = run.supplied.base_proof.as_deref();
     let proof = Proof::read(Path::new(at.ok_or("no proof of the store's base")?))?;
     proof.is_of(input.loaded, Kind::of(input.base))?;
+    proof.is_loaded_as(input.edges_per_commit, &run.cell.settings)?;
     Ok(proof)
 }
 
@@ -669,6 +671,10 @@ pub fn check_record(record: &Record) -> Result<(), String> {
     };
     proof
         .is_of(input.loaded, Kind::of(input.base))
+        .map_err(|error| error.to_string())?;
+    let settings = Requested::deserialize(&record.cell["settings"]).map_err(|e| e.to_string())?;
+    proof
+        .is_loaded_as(input.edges_per_commit, &settings)
         .map_err(|error| error.to_string())?;
     if proof.engine != record.build.engine {
         return Err("a proof of another engine's store".into());
@@ -1764,6 +1770,20 @@ mod tests {
             ..proof.clone()
         };
         assert_eq!(with("loaded", loaded), "a proof of another kind of base");
+        let grouped = Proof {
+            edges_per_commit: proof.edges_per_commit + 1,
+            ..proof.clone()
+        };
+        assert_eq!(
+            with("grouped", grouped),
+            "the base was loaded at another number of edges to a commit"
+        );
+        let mut set = proof.clone();
+        set.settings.write_buffer_percent += 1;
+        assert_eq!(
+            with("settings", set),
+            "the base was loaded with other settings than the run's"
+        );
     }
 
     #[test]
@@ -1795,6 +1815,19 @@ mod tests {
             break_it(broken.base_check.as_mut().unwrap());
             assert!(broken.check().is_err(), "{at}");
         }
+        let said = |change: fn(&mut Record)| {
+            let mut broken = record.clone();
+            change(&mut broken);
+            broken.check().unwrap_err()
+        };
+        assert_eq!(
+            said(|r| r.cell["input"]["edges_per_commit"] = json!(17)),
+            "the base was loaded at another number of edges to a commit"
+        );
+        assert_eq!(
+            said(|r| r.cell["settings"]["log_flush_trigger_bytes"] = json!(1 << 20)),
+            "the base was loaded with other settings than the run's"
+        );
         let mut unmarked = record.clone();
         unmarked.store_mark = None;
         assert!(unmarked.check().is_err());
@@ -2259,6 +2292,10 @@ mod tests {
         );
         refused(&|r| r.series.as_mut().unwrap().side_sha256.clear());
         refused(&|r| r.series.as_mut().unwrap().baseline.point = "reads".into());
+        assert_eq!(
+            refused(&|r| r.series.as_mut().unwrap().longest_gap_ms = 5_001),
+            "the samples beside the burst and its reads stopped for too long"
+        );
         assert_eq!(
             refused(&|r| {
                 r.phases[1]

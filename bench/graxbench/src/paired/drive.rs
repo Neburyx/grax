@@ -1005,7 +1005,7 @@ fn driven<'scope, 'a: 'scope>(
             let side = run.supplied.series.as_deref();
             let side = Path::new(side.ok_or("no side file for the run's samples")?);
             let mut series = scenario::start(path, side, &database, sources.read)?;
-            series.boundary("burst", &database, sources.read)?;
+            series.boundary("burst-start", &database, sources.read)?;
             let (shared, read) = (Arc::clone(&database), sources.read);
             let take = move || Series::sampler(&shared, read)();
             let beside = Beside::start(scope, series, "burst", scenario::INTERVAL, take);

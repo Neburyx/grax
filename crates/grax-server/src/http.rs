@@ -3,7 +3,8 @@
 //! all routed through the one unified engine entry point), `POST /query/cancel` owner control,
 //! `GET /health` (Slice 14e), `GET /ready`, and the Slice 18 admin routes — `POST`/`DELETE`/`GET /indexes`,
 //! `GET /index-jobs/{id}`, and `GET /schema` — whose wire boundary lives in the sibling `admin`
-//! module.
+//! module, and `POST /admin/compaction` and `POST /admin/backup`, whose handlers are in
+//! `operator_routes`.
 //!
 //! **One engine contract, wire-agnostic; the adapter is genuinely thin.** `ExecutionService` takes
 //! and returns only native `grax_core`/`grax-server` types; the `POST /query` `grax-wire` types
@@ -39,21 +40,26 @@
 //! failure and must never masquerade as a clean EOF.
 //! Non-read outcomes remain one capped response-envelope record. No gRPC (Slice 19) here.
 
+use std::collections::VecDeque;
 use std::future::Future as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{header, HeaderValue, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bytes::{Bytes, BytesMut};
 use http_body::{Body as HttpBody, Frame};
 
-use grax_core::{CancellationToken, Deadline, ErrorCode, StatementFailure, StatementOutcome};
+use grax_core::{
+    CancellationToken, Deadline, ErrorCode, MemoryOwner, Reservation, StatementFailure,
+    StatementOutcome,
+};
 use grax_wire::{
     convert_failure, convert_outcome, convert_value, convert_wire_params, decode_cancel_request,
     decode_request, encode_buffered_json, encode_buffered_json_value, encode_ndjson_record_capped,
@@ -64,6 +70,7 @@ use grax_wire::{
     WireTerminalStats, MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 
+use crate::admission::AdmissionLease;
 use crate::capabilities::{
     CapabilitySnapshotFailureCode, CapabilitySnapshotState, MAX_HEALTH_RESPONSE_ENCODED_BYTES,
 };
@@ -72,10 +79,12 @@ use crate::lifecycle::ShutdownResult;
 use crate::query_registry::{QueryHandle, QueryTerminalOutcome};
 use crate::read_executor::ServerReadBatch;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome, ServerAdminError};
-use crate::{ExecutionService, QueryMode, ServerQueryError};
+use crate::stall_guard::{Abandoned, Guarded, Progress, StreamedRead};
+use crate::write_limit::{CallTurn, ConnectionHandle};
+use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadError};
 
 /// The exhaustive `grax_core::ErrorCode` → HTTP `StatusCode` mapping (Phase 5 Slice 14a, Design
-/// Decision D2). No wildcard arm: a future 37th `ErrorCode` variant must be classified here to
+/// Decision D2). No wildcard arm: a new `ErrorCode` variant must be classified here to
 /// compile, so a new code can never silently inherit an arbitrary status. Semantically-distinct
 /// codes are deliberately kept on distinct statuses (e.g. `Busy` → 429 vs. `DatabaseBusy` → 503;
 /// `Cancelled` → 503 vs. `DeadlineExceeded` → 504) so a parity test cannot collapse two different
@@ -300,6 +309,7 @@ pub(crate) struct AppState {
     service: Arc<ExecutionService>,
     max_response_bytes: usize,
     max_request_bytes: usize,
+    operator_routes: bool,
 }
 
 impl AppState {
@@ -317,6 +327,11 @@ impl AppState {
     /// The buffered-response byte cap for this router.
     pub(crate) fn max_response_bytes(&self) -> usize {
         self.max_response_bytes
+    }
+
+    /// Whether this router answers the operator's requests.
+    pub(crate) fn operator_routes(&self) -> bool {
+        self.operator_routes
     }
 }
 
@@ -399,13 +414,20 @@ impl NdjsonBody {
     /// itself cannot be encoded, that IS the transport failure (Story 16: "never a clean terminus"),
     /// so it falls back to `fail` too rather than ending cleanly.
     fn finish_with_terminal(&mut self) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
-        let Some(winner) = self
+        match self
             .handle
             .as_ref()
             .and_then(|handle| handle.terminal_outcome())
-        else {
-            return self.fail(BodyError::Read, None);
-        };
+        {
+            Some(winner) => self.finish_as(winner),
+            None => self.fail(BodyError::Read, None),
+        }
+    }
+
+    fn finish_as(
+        &mut self,
+        winner: QueryTerminalOutcome,
+    ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         let effective_deadline = self
             .handle
             .as_ref()
@@ -574,9 +596,60 @@ impl http_body::Body for NdjsonBody {
     }
 }
 
+impl StreamedRead for NdjsonBody {
+    type Item = Result<Frame<Bytes>, BodyError>;
+
+    fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        http_body::Body::poll_frame(Pin::new(self), cx)
+    }
+
+    fn handle(&self) -> Option<&crate::ServerReadHandle> {
+        self.handle.as_ref()
+    }
+
+    fn abandon(mut self, outcome: QueryTerminalOutcome) -> Abandoned<Self::Item> {
+        let mut ending = VecDeque::new();
+        if let Some(chunk) = self.primed_chunk.take() {
+            ending.push_back(Ok(Frame::data(chunk)));
+        }
+        if let Some(handle) = self.handle.as_mut() {
+            handle.end_unread(outcome);
+        }
+        // Another end may have been recorded since `outcome` was chosen.
+        let winner = self.handle.as_ref().and_then(|h| h.terminal_outcome());
+        let outcome = winner
+            .filter(|winner| *winner != QueryTerminalOutcome::Clean)
+            .unwrap_or(outcome);
+        self.current_batch = None;
+        if let Poll::Ready(Some(item)) = self.finish_as(outcome) {
+            ending.push_back(item);
+        }
+        Abandoned {
+            ending,
+            recorded: None,
+        }
+    }
+}
+
+impl http_body::Body for Guarded<NdjsonBody> {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.poll_item(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.is_end(http_body::Body::is_end_stream)
+    }
+}
+
 const _: fn() = || {
     fn assert_send_static<T: Send + 'static>() {}
-    assert_send_static::<NdjsonBody>();
+    assert_send_static::<Guarded<NdjsonBody>>();
 };
 
 /// The production HTTP adapter over the shared, wire-agnostic [`ExecutionService`] (Phase 5 Slice
@@ -591,6 +664,7 @@ pub struct HttpAdapter {
     service: Arc<ExecutionService>,
     max_response_bytes: usize,
     max_request_bytes: usize,
+    operator_routes: bool,
 }
 
 impl HttpAdapter {
@@ -605,7 +679,15 @@ impl HttpAdapter {
             service,
             max_response_bytes,
             max_request_bytes,
+            operator_routes: false,
         }
+    }
+
+    /// Answer the operator's requests, or refuse them. Only for a listener that accepts loopback
+    /// connections alone: there is no authentication.
+    pub(crate) fn open_operator_routes(mut self, open: bool) -> Self {
+        self.operator_routes = open;
+        self
     }
 
     /// The shared, already-started [`ExecutionService`] this adapter wraps (Phase 5 Slice 19.3,
@@ -626,8 +708,12 @@ impl HttpAdapter {
     /// to `max_response_bytes`. The fixed-shape `POST /query/cancel` acknowledgement, `GET /health`,
     /// `GET /ready`, `GET /metrics` and bounded-by-construction error envelopes are exempt from that
     /// response cap. The transport surface is `POST /query`, `POST /query/cancel`, `GET /health`,
-    /// `GET /ready`, `GET /metrics`, and the Slice 18 admin routes
-    /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`).
+    /// `GET /ready`, `GET /metrics`, the Slice 18 admin routes
+    /// (`POST`/`DELETE`/`GET /indexes`, `GET /index-jobs/{id}`, `GET /schema`) and the operator's
+    /// `POST /admin/compaction` and `POST /admin/backup`. Those two are refused as not permitted,
+    /// their bodies unread, unless the server's own listener built the router and accepts loopback
+    /// connections alone; code that builds its own router calls [`ExecutionService::compact`] and
+    /// [`ExecutionService::backup`]. Their answers are exempt from the response cap too.
     ///
     /// # Panics
     /// Panics if `max_response_bytes < grax_wire::MIN_RESPONSE_BYTES` (Slice 14a, Design Decision D5) —
@@ -646,6 +732,7 @@ impl HttpAdapter {
             service: self.service,
             max_response_bytes: self.max_response_bytes,
             max_request_bytes: self.max_request_bytes,
+            operator_routes: self.operator_routes,
         };
         Router::new()
             .route("/query", post(handle_query))
@@ -664,6 +751,12 @@ impl HttpAdapter {
             .route("/index-jobs/{id}", get(crate::admin::handle_get_index_job))
             // Phase 5 Slice 18.2: the read-only schema enumeration.
             .route("/schema", get(crate::admin::handle_get_schema))
+            .route(
+                "/admin/compaction",
+                post(crate::operator_routes::handle_compaction),
+            )
+            .route("/admin/backup", post(crate::operator_routes::handle_backup))
+            .layer(axum::middleware::from_fn(crate::write_limit::count_call))
             .layer(crate::request_checks::layer(&state.service))
             .with_state(state)
     }
@@ -707,7 +800,12 @@ async fn handle_cancel_inner(
 /// # Panics
 /// Panics if `max_response_bytes < grax_wire::MIN_RESPONSE_BYTES` (see [`HttpAdapter::into_router`]).
 pub fn router(service: Arc<ExecutionService>, max_response_bytes: usize) -> Router {
-    router_with_request_limit(service, max_response_bytes, DEFAULT_MAX_REQUEST_BYTES)
+    router_with_request_limit(
+        service,
+        max_response_bytes,
+        DEFAULT_MAX_REQUEST_BYTES,
+        false,
+    )
 }
 
 /// Build the router with the HTTP-listener-owned request limit. Kept crate-private so the stable
@@ -717,8 +815,11 @@ pub(crate) fn router_with_request_limit(
     service: Arc<ExecutionService>,
     max_response_bytes: usize,
     max_request_bytes: usize,
+    operator_routes: bool,
 ) -> Router {
-    HttpAdapter::new(service, max_response_bytes, max_request_bytes).into_router()
+    HttpAdapter::new(service, max_response_bytes, max_request_bytes)
+        .open_operator_routes(operator_routes)
+        .into_router()
 }
 
 /// `GET /health` (Phase 5 Slice 14e): report the service lifecycle state plus its live introspection
@@ -1007,6 +1108,14 @@ async fn handle_query_inner(
     // 1. Manual, extractor-bypassing bounded body collection (Decision D3): no axum extractor's
     //    `DefaultBodyLimit` machinery runs ahead of this module's own uniform error handling. The
     //    request-size limit is enforced before UTF-8/JSON/version/structural decode.
+    // HTTP/1 only, where what the socket takes is this response's. Absent too for a router served
+    // without one, as in process.
+    let connection = request
+        .extensions()
+        .get::<ConnectInfo<ConnectionHandle>>()
+        .filter(|_| request.version() != Version::HTTP_2)
+        .map(|info| info.0.clone());
+    let call = request.extensions().get::<Arc<CallTurn>>().cloned();
     let body = request.into_body();
     let bytes = collect_request_body(body, state.max_request_bytes).await?;
 
@@ -1059,7 +1168,8 @@ async fn handle_query_inner(
     // exact clone pattern `service.rs`'s own `execute_query_controlled` already uses.
     let terminal_registration = query_registration.clone();
     let control =
-        ExecutionControl::registered(cancellation, normalized_deadline, query_registration);
+        ExecutionControl::registered(cancellation, normalized_deadline, query_registration)
+            .sent_by_transport();
     // H3 (HC4): a buffered JSON read records its terminal only after its complete response is
     // built, so the registry winner agrees with what the client receives.
     let control = match framing {
@@ -1235,13 +1345,29 @@ async fn handle_query_inner(
                             // first (AC10) is projected with zero rows: buffered JSON is atomic and
                             // its accumulated rows are discarded unsent.
                             let finished = writer.finish();
-                            let claimed = match &finished {
-                                Ok(_) => QueryTerminalOutcome::Clean,
-                                Err(e) => QueryTerminalOutcome::Error(e.code()),
+                            // The answer is memory held until the client has taken it.
+                            let charged = finished
+                                .as_ref()
+                                .ok()
+                                .map(|bytes| {
+                                    state
+                                        .service
+                                        .governor()
+                                        .try_reserve(MemoryOwner::OutputChannel, bytes.capacity())
+                                        .map_err(ServerReadError::Resource)
+                                })
+                                .transpose();
+                            let claimed = match (&finished, &charged) {
+                                (Err(e), _) => QueryTerminalOutcome::Error(e.code()),
+                                (_, Err(e)) => QueryTerminalOutcome::Error(e.code()),
+                                _ => QueryTerminalOutcome::Clean,
                             };
                             let winner = handle.finalize_buffered(claimed);
+                            // An answer there is no room to hold fails the read like any other
+                            // failure of the statement.
                             if let Some(winner) = winner.filter(|winner| {
-                                *winner != claimed && *winner != QueryTerminalOutcome::Clean
+                                *winner != QueryTerminalOutcome::Clean
+                                    && (*winner != claimed || charged.is_err())
                             }) {
                                 let effective_deadline = handle.effective_deadline();
                                 drop(handle);
@@ -1260,10 +1386,10 @@ async fn handle_query_inner(
                                     code_out,
                                 );
                             }
-                            return match finished {
-                                Ok(bytes) => Ok(json_response(StatusCode::OK, bytes)),
-                                Err(e) => Err(HttpAdapterError::Encode(e)),
-                            };
+                            let bytes = finished.map_err(HttpAdapterError::Encode)?;
+                            let charge = charged
+                                .map_err(|e| HttpAdapterError::Query(ServerQueryError::Read(e)))?;
+                            return Ok(held_json_response(bytes, handle.take_lease(), charge));
                         }
                         Err(e) => {
                             // An admitted read that failed always owes a truthful terminal, even on
@@ -1303,6 +1429,10 @@ async fn handle_query_inner(
                     state.service.max_batch_bytes(),
                     query_handle,
                     response_deadline,
+                    Stall {
+                        limit: state.service.slow_client_timeout(),
+                        progress: Progress::http(connection, call),
+                    },
                     code_out,
                 )
                 .await
@@ -1334,6 +1464,7 @@ async fn prime_ndjson_read(
     max_batch_bytes: usize,
     query_handle: grax_wire::WireQueryHandle,
     deadline: Deadline,
+    stall: Stall,
     code_out: &mut Option<ErrorCode>,
 ) -> Result<Response, HttpAdapterError> {
     let columns = handle.columns().to_vec();
@@ -1381,7 +1512,7 @@ async fn prime_ndjson_read(
                     query_handle,
                     timer: deadline_timer(deadline),
                 };
-                return Ok(ndjson_stream_response(body));
+                return Ok(ndjson_stream_response(body, stall));
             }
             Ok(None) => {
                 // A cause that won AFTER the drive computed its `Done` leaves the registry
@@ -1433,7 +1564,11 @@ async fn prime_ndjson_read(
                     query_handle,
                     timer: None,
                 };
-                return Ok(ndjson_stream_response_with_status(terminal_status, body));
+                return Ok(ndjson_stream_response_with_status(
+                    terminal_status,
+                    body,
+                    stall,
+                ));
             }
             Err(e) => {
                 // An admitted read that failed during priming always owes a truthful terminal.
@@ -1474,6 +1609,7 @@ async fn prime_ndjson_read(
                     return Ok(ndjson_stream_response_with_status(
                         http_status_for(code),
                         body,
+                        stall,
                     ));
                 }
                 return Err(HttpAdapterError::Query(ServerQueryError::Read(e)));
@@ -1602,6 +1738,31 @@ pub(crate) fn json_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
+/// A buffered read's answer, which keeps the read's admission and the charge for its own bytes until
+/// the transport has sent it or dropped it: until then it is memory the read still holds.
+fn held_json_response(
+    bytes: Vec<u8>,
+    lease: Option<AdmissionLease>,
+    charge: Option<Reservation>,
+) -> Response {
+    struct Held {
+        bytes: Vec<u8>,
+        _lease: Option<AdmissionLease>,
+        _charge: Option<Reservation>,
+    }
+    impl AsRef<[u8]> for Held {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    let held = Bytes::from_owner(Held {
+        bytes,
+        _lease: lease,
+        _charge: charge,
+    });
+    ([(header::CONTENT_TYPE, "application/json")], held).into_response()
+}
+
 /// One already-capped NDJSON response record (the non-read outcome path).
 fn ndjson_response(bytes: Vec<u8>) -> Response {
     ndjson_response_with_status(StatusCode::OK, bytes)
@@ -1618,11 +1779,17 @@ fn ndjson_response_with_status(status: StatusCode, bytes: Vec<u8>) -> Response {
         .into_response()
 }
 
+/// How long a streamed answer's piece may wait for its client, and how that is seen.
+struct Stall {
+    limit: Duration,
+    progress: Arc<Progress>,
+}
+
 /// A live NDJSON read response over the hand-rolled pull-driven body, always `200 OK` (the only
 /// status this call site can ever legitimately report — a real row/header has committed to
 /// streaming, or a clean empty-result terminal was reached).
-fn ndjson_stream_response(body: NdjsonBody) -> Response {
-    ndjson_stream_response_with_status(StatusCode::OK, body)
+fn ndjson_stream_response(body: NdjsonBody, stall: Stall) -> Response {
+    ndjson_stream_response_with_status(StatusCode::OK, body, stall)
 }
 
 /// S3a-c Story 15/16: the priming-phase counterpart of [`ndjson_stream_response`] for a body whose
@@ -1631,11 +1798,15 @@ fn ndjson_stream_response(body: NdjsonBody) -> Response {
 /// status (e.g. `504` for a `Deadline` winner), unlike a TRUE mid-stream failure
 /// ([`NdjsonBody::finish_with_terminal`]), which can only affect body content because `200` was
 /// already committed the moment streaming began.
-fn ndjson_stream_response_with_status(status: StatusCode, body: NdjsonBody) -> Response {
+fn ndjson_stream_response_with_status(
+    status: StatusCode,
+    body: NdjsonBody,
+    stall: Stall,
+) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "application/x-ndjson")],
-        Body::new(body),
+        Body::new(Guarded::new(body, stall.limit, stall.progress)),
     )
         .into_response()
 }

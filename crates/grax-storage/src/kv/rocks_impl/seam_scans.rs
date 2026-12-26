@@ -1874,7 +1874,7 @@ const UNRECORDED_STATUSES: [(&str, &str, usize); 6] = [
     ("definitions.rs", "fn create_reserved_around(", 1),
     ("definitions.rs", "fn open_native(", 2),
     ("lifecycle.rs", "fn validate_copy_source(", 1),
-    ("lifecycle.rs", "fn destroy_complete_store(", 2),
+    ("lifecycle.rs", "fn destroy_complete_store_with(", 2),
     ("owner.rs", "fn open_with_walk(", 2),
 ];
 

@@ -42,10 +42,10 @@ use grax_traverse::{
     map_write_error, AfterWrites, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn,
     ApplySeek, ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec,
     Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IntoTarget,
-    LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId, Operator,
+    ItemFn, LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId, Operator,
     Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec, ResultRow,
     ScopeMark, SetItemSpec, SetProp, SingleRow, Skip, Sort, SortColumn, Timed, TraverseError,
-    UnwindSource, VarLengthExpand, VarTarget, WriteClause,
+    UnwindExpr, UnwindSource, VarLengthExpand, VarTarget, WriteClause,
 };
 
 use crate::ast::{Expr, ExprKind};
@@ -150,6 +150,12 @@ pub enum ExecError {
     /// A plan shape a later slice owns (see this module's top doc).
     #[error("unsupported in this slice: {0}")]
     Unsupported(&'static str),
+    /// A `MATCH` looks a node up by a value from `UNWIND` or `WITH`, and no online index serves it.
+    #[error(
+        "MATCH on a value from UNWIND or WITH needs an online index on {0}: create it with \
+         CREATE INDEX ON and wait until it is online"
+    )]
+    MissingIndex(String),
     /// A sort key is written as an item, reads a variable renamed onto a name, and takes a
     /// property, label or function result from a name that a computed item of the same clause hides
     /// (`b AS a, a.k AS b ... ORDER BY b.k + a.k`), so neither the old nor the new names fit it.
@@ -183,9 +189,9 @@ impl ExecError {
         match self {
             ExecError::UnknownParameter(_) => grax_core::ErrorCode::UnknownParameter,
             ExecError::InvalidSkipLimit(_) => grax_core::ErrorCode::InvalidArgument,
-            ExecError::Unsupported(_) | ExecError::HiddenSortName(_) => {
-                grax_core::ErrorCode::UnsupportedStatement
-            }
+            ExecError::Unsupported(_)
+            | ExecError::MissingIndex(_)
+            | ExecError::HiddenSortName(_) => grax_core::ErrorCode::UnsupportedStatement,
             ExecError::DdlRequiresAutoCommit => grax_core::ErrorCode::DdlRequiresAutoCommit,
             ExecError::Traverse(source) => source.code(),
             ExecError::Storage(source) => source.code(),
@@ -2901,6 +2907,29 @@ where
         }
     }
 
+    /// `:Label(property)` for each pair, as `CREATE INDEX ON` takes it.
+    fn index_names(&self, pairs: &[(BoundLabel, BoundPropKey)]) -> Result<String, ExecError> {
+        let mut names = Vec::with_capacity(pairs.len());
+        for (label, property) in pairs {
+            let label = match label {
+                BoundLabel::Known(id) => self.catalog.label_name(*id)?,
+                BoundLabel::Unknown(name) => Some(name.clone()),
+            };
+            let property = match property {
+                BoundPropKey::Known(id) => self.catalog.propkey_name(*id)?,
+                BoundPropKey::Unknown(name) => Some(name.clone()),
+            };
+            let (Some(label), Some(property)) = (label, property) else {
+                return Err(TraverseError::Dangling("name").into());
+            };
+            let name = format!(":{label}({property})");
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Ok(names.join(" or "))
+    }
+
     /// The one place a write clause enters the plan. Whatever is compiled above it, the
     /// statement's root runs it first ([`AfterWrites`]), so it runs exactly once and every later
     /// part reads what it wrote. `op` must run its whole write on its first pull.
@@ -2976,7 +3005,13 @@ where
             // Admitted at bind time (Core-P6B ADR-082, axis A or axis B), but this slice owns
             // admission only — refuse before compiling any child or reaching mutation, exactly like
             // the existing DDL-via-non-DDL-entrypoint precedent (`ddl.rs`).
-            PhysicalOp::Unsupported { reason, .. } => Err(ExecError::Unsupported(reason)),
+            PhysicalOp::Unsupported {
+                reason, unindexed, ..
+            } => Err(if unindexed.is_empty() {
+                ExecError::Unsupported(reason)
+            } else {
+                ExecError::MissingIndex(self.index_names(unindexed)?)
+            }),
             // Core-P6B sub-slice 4b Pass 6 (R12): the admitted generator becomes executable.
             // `child` is `None` for a leading generator and `Some(Unit)` post-`WITH`, and `Unit`'s
             // own arm supplies the real carried stream out of `incoming` -- so the driving child is
@@ -2997,12 +3032,8 @@ where
                     Some(c) => Some(self.compile_op(c)?),
                     None => None,
                 };
-                let source = self.lower_unwind_source(source)?;
                 let id = self.fresh_id_for(group);
-                let mut unwind = ApplyUnwind::new(id, child, source, self.params, slot.0);
-                if self.writing {
-                    unwind = unwind.strict();
-                }
+                let unwind = self.lower_unwind(id, child, source, slot.0)?;
                 Ok(self.maybe_timed(id, Box::new(unwind)))
             }
             PhysicalOp::ResidualFilter {
@@ -3657,37 +3688,73 @@ where
         self.maybe_timed(id, Box::new(Filter::new(id, op, keep)))
     }
 
-    /// Lower an ADR-083-admitted bound `UNWIND` source into `grax-traverse`'s own traversal-level
-    /// representation. Total over exactly the two shapes `crate::bind`'s own `bind_unwind_source`
-    /// admits: a bare `$name`, or `<var>.<key>` over a bare UNWIND-origin variable. The lowering
-    /// lives here, not in `grax-traverse`, because that crate sits below this one and cannot depend
-    /// on the AST -- it reimplements the shape destructuring, never calls into it.
+    /// The generator for an `UNWIND` of `source` into `slot`. A parameter, a variable and a
+    /// property of a map are read in place; anything else is computed, and fails as a value
+    /// carried on does.
     ///
-    /// The nested case resolves its base slot from [`Self::cur_scope`], the segment's own
-    /// post-`UNWIND`-augmented name scope, because [`UnwindSource::Property`] needs the slot at
-    /// *compile* time whereas `crate::eval` resolves variables per row at run time. Provenance is
-    /// already guaranteed upstream: the binder only admits a nested source whose base is one of its
-    /// own recorded UNWIND-origin slots.
-    ///
-    /// Both fallback arms are structurally unreachable -- every other shape was rejected at bind
-    /// time -- so they refuse rather than panic, matching [`Self::write_txn`]'s own
-    /// deflect-don't-panic discipline for a state the binder is supposed to make impossible.
-    fn lower_unwind_source(&self, source: &Expr) -> Result<UnwindSource, ExecError> {
-        let unresolved = || ExecError::Unsupported(crate::logical::APPLY_UNWIND_SOURCE_UNRESOLVED);
-        match &source.kind {
-            ExprKind::Parameter(name) => Ok(UnwindSource::Parameter(name.clone())),
+    /// A variable resolves to its slot through [`Self::cur_scope`] at compile time; a name the
+    /// binder admitted is always there, so the refusal is structurally unreachable.
+    fn lower_unwind(
+        &self,
+        id: OpId,
+        child: Option<BoxedOp<'t, P>>,
+        source: &Expr,
+        slot: usize,
+    ) -> Result<ApplyUnwind<'t, P>, ExecError> {
+        let slot_of = |name: &str| {
+            self.cur_scope
+                .get(name)
+                .map(|slot| slot.0)
+                .ok_or(ExecError::Unsupported(
+                    crate::logical::APPLY_UNWIND_SOURCE_UNRESOLVED,
+                ))
+        };
+        let read = |child, source| ApplyUnwind::new(id, child, source, self.params, slot);
+        let computed = |child, source| ApplyUnwind::computed(id, child, source, self.params, slot);
+        Ok(match &source.kind {
+            ExprKind::Parameter(name) => read(child, UnwindSource::Parameter(name.clone())),
+            ExprKind::Variable(name) => read(child, UnwindSource::Slot(slot_of(name)?)),
             ExprKind::PropertyAccess(base, key) => match &base.kind {
-                ExprKind::Variable(name) => match self.cur_scope.get(name) {
-                    Some(slot) => Ok(UnwindSource::Property {
-                        slot: slot.0,
+                ExprKind::Variable(name) => {
+                    let property = UnwindSource::Property {
+                        slot: slot_of(name)?,
                         key: key.clone(),
-                    }),
-                    None => Err(unresolved()),
-                },
-                _ => Err(unresolved()),
+                    };
+                    read(child, property).or_else(self.carried_fn(source.clone()))
+                }
+                _ => computed(child, UnwindExpr::Value(self.carried_fn(source.clone()))),
             },
-            _ => Err(unresolved()),
-        }
+            ExprKind::ListLiteral(items) => {
+                let list = UnwindExpr::List {
+                    len: items.len(),
+                    item: self.item_of(items.clone()),
+                };
+                computed(child, list)
+            }
+            _ => computed(child, UnwindExpr::Value(self.carried_fn(source.clone()))),
+        })
+    }
+
+    /// [`Compiler::carried_fn`] over the items of a written list.
+    fn item_of(&self, items: Vec<Expr>) -> ItemFn<'t> {
+        let view = self.view;
+        let catalog = self.catalog;
+        let params = self.params;
+        let scope = self.cur_scope;
+        let db = self.db;
+        let writing = self.writing;
+        Box::new(move |index, frame: &Frame| {
+            let ectx = EvalCtx {
+                view,
+                catalog,
+                params,
+                scope,
+                db,
+                strict: writing,
+                strict_properties: writing,
+            };
+            eval(&items[index], frame, &ectx)
+        })
     }
 
     /// A [`KeepFn`] closure evaluating all `checks` over the shared frame + the read snapshot.

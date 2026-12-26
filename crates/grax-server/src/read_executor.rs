@@ -384,10 +384,15 @@ impl ServerReadBatch {
 /// path) the producer sends `Done` without claiming or retiring, and the consumer claims `Clean` or its
 /// response-encoding error once the complete response is (or cannot be) built, so the registry winner
 /// and the delivered response agree. Error terminals keep the producer claim under both policies.
+///
+/// `TransportProducer` is `Producer` for a response an HTTP or gRPC transport sends as it is
+/// produced. The transport releases a client that stops taking it, so the producer does not also
+/// cancel the read for leaving its row channel full.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ReadTerminalAuthority {
     #[default]
     Producer,
+    TransportProducer,
     BufferedConsumer,
 }
 
@@ -2131,6 +2136,8 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
                 tx: owner.row_tx.as_ref().expect("row sender is live"),
                 cancel: &owner.cancel,
                 slow_client_timeout: owner.slow_client_timeout,
+                watched_by_transport: owner.terminal_authority
+                    == ReadTerminalAuthority::TransportProducer,
                 full_since: None,
                 catalog: snapshot.catalog(),
                 governor: db.governor(),
@@ -2847,6 +2854,10 @@ struct ChannelChunkSink<'a, R: grax_storage::QueryReadProduct> {
     tx: &'a mpsc::Sender<ServerReadMessage>,
     cancel: &'a CancellationToken,
     slow_client_timeout: Duration,
+    /// Set for a response whose transport releases the read itself when its client takes nothing.
+    /// The channel then stays full for as long as a slow client takes over one large piece, which
+    /// says nothing about whether it is still taking it.
+    watched_by_transport: bool,
     /// Start of the current continuous-full interval, shared across columns and batch sends.
     full_since: Option<Instant>,
     catalog: grax_storage::RefCatalog<'a, R>,
@@ -2901,7 +2912,7 @@ impl<R: grax_storage::QueryReadProduct> ChannelChunkSink<'_, R> {
                         return false;
                     }
                     let started = *self.full_since.get_or_insert_with(Instant::now);
-                    if started.elapsed() >= self.slow_client_timeout {
+                    if started.elapsed() >= self.slow_client_timeout && !self.watched_by_transport {
                         self.cancel.cancel();
                         drop(returned_message);
                         return false;
@@ -3007,7 +3018,8 @@ pub struct ServerReadHandle {
     /// The consumer-side admission lease (Slice 10b): the inflight slot + receiver-side channel-slot
     /// share. Dropped the instant a terminal is CONSUMED (`next_batch`
     /// observing `Done`/`Err`) OR on handle drop — so admission capacity recovers on
-    /// terminal consumption, not only on handle drop (BINDING #1).
+    /// terminal consumption, not only on handle drop (BINDING #1). A buffered consumer keeps it
+    /// past the terminal and hands it to its answer (`take_lease`).
     lease: Option<AdmissionLease>,
     /// Shared with the blocking task; the handle's `Drop` claims Disconnect before cancelling it.
     cancel: CancellationToken,
@@ -3042,6 +3054,19 @@ impl ServerReadHandle {
             &self.cancel,
         );
         self.cancel_on_drop = false;
+    }
+
+    /// End a read whose client is not taking the response: record `outcome` and signal the
+    /// producer. The caller drops the handle.
+    pub(crate) fn end_unread(&mut self, outcome: QueryTerminalOutcome) {
+        self.registration
+            .claim_cause_and_cancel(outcome, &self.cancel);
+        self.cancel_on_drop = false;
+    }
+
+    /// The admission a buffered response keeps until it has been sent.
+    pub(crate) fn take_lease(&mut self) -> Option<AdmissionLease> {
+        self.lease.take()
     }
 
     /// End a live read because the server cannot encode or bound its response. Publish the server
@@ -3180,12 +3205,16 @@ impl ServerReadHandle {
     /// Mark the stream exhausted and RELEASE admission capacity + the row/terminal receivers on TERMINAL
     /// CONSUMPTION (Slice 10b, PR-1): dropping `lease` frees the inflight slot + receiver-side
     /// channel-slot share the instant the consumer observes the terminal — not only on
-    /// handle drop. Called only after a terminal has resolved (cancellation-safe).
+    /// handle drop. A buffered consumer's lease stays: its answer is still to be sent. Called only
+    /// after a terminal has resolved (cancellation-safe).
     fn finish(&mut self) {
         self.done = true;
         self.rx = None;
         self.terminal = None;
-        self.lease = None;
+        // A buffered response takes the lease with its bytes.
+        if self.terminal_authority != ReadTerminalAuthority::BufferedConsumer {
+            self.lease = None;
+        }
     }
 
     fn observe_done(&mut self) {

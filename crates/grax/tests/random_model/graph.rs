@@ -63,6 +63,8 @@ pub struct Graph {
     pub rels: Vec<Option<Rel>>,
     /// Set by the evaluator where the outcome depends on an order that no rule fixes.
     pub tied: bool,
+    /// Set by the evaluator where a statement has more than [`MOST_ROWS`] rows.
+    pub huge: bool,
 }
 
 impl Graph {
@@ -117,7 +119,7 @@ impl Graph {
 
 pub fn random_graph(rng: &mut Rng) -> Graph {
     let mut graph = Graph::default();
-    for i in 0..2 + rng.below(4) {
+    for i in 0..2 + rng.below(5) {
         let mut node = Node::default();
         for label in &LABELS[..2] {
             if rng.chance(55) {
@@ -136,7 +138,7 @@ pub fn random_graph(rng: &mut Rng) -> Graph {
         }
         graph.nodes.push(Some(node));
     }
-    for i in 0..4 + rng.below(6) {
+    for i in 0..4 + rng.below(8) {
         let from = rng.below(graph.nodes.len());
         // Self-loops and relationships parallel to the previous one, more often than by chance.
         let (from, to) = match (graph.rels.last(), rng.below(10)) {

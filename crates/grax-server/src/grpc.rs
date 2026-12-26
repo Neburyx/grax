@@ -78,7 +78,8 @@ use crate::query_registry::{QueryHandle, QueryRegistration, QueryTerminalOutcome
 use crate::read_executor::ServerReadBatch;
 use crate::resolver::ResolvedStatementOutcome;
 use crate::service::{ExecutionControl, ResolvedQueryOutcome};
-use crate::write_limit::{ConnectionHandle, InCall, WriteLimited};
+use crate::stall_guard::{Abandoned, Ending, Guarded, Paced, Progress, StreamedRead};
+use crate::write_limit::{Call, ConnectionHandle, WriteLimited};
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadHandle};
 
 /// The metadata key carrying the server-owned correlation id on every adapter-built [`Status`], and —
@@ -93,6 +94,10 @@ const REQUEST_ID_HEADER: http::HeaderName = http::HeaderName::from_static(REQUES
 /// The length of the standard uncompressed unary gRPC message envelope (a 1-byte compression flag + a
 /// 4-byte big-endian message length), read by the [`GrpcService`] request-size preflight (D9).
 const GRPC_HEADER_LEN: usize = 5;
+
+/// The most calls one connection may have open: further ones wait in the client. What a released
+/// response leaves behind is bounded by it, and it is what the HTTP listener's server allows too.
+const MAX_CONCURRENT_STREAMS: u32 = 200;
 
 /// The compiled `.grax.v1` `FileDescriptorSet` (decision D4), emitted by `build.rs` under `OUT_DIR`.
 ///
@@ -695,6 +700,8 @@ struct AccessLog {
     /// clean completion or a client-abandon, which carry no Grax error).
     grax_code: Option<ErrorCode>,
     reached_terminal: bool,
+    /// Holds the line back until the response has been sent or given up.
+    progress: Arc<Progress>,
 }
 
 impl Drop for AccessLog {
@@ -705,14 +712,12 @@ impl Drop for AccessLog {
             // Dropped before any terminal with no error observed → the client abandoned the stream.
             Code::Cancelled
         };
-        emit_access_event(
-            &self.request_id,
-            self.rpc,
-            self.lane,
-            code,
-            self.grax_code,
-            self.start,
-        );
+        let request_id = std::mem::take(&mut self.request_id);
+        let (rpc, lane, grax_code, start) = (self.rpc, self.lane, self.grax_code, self.start);
+        self.progress.log(Box::new(move |sent| {
+            let (code, grax_code) = sent.unwrap_or((code, grax_code));
+            emit_access_event(&request_id, rpc, lane, code, grax_code, start);
+        }));
     }
 }
 
@@ -748,7 +753,7 @@ enum RunState {
     Buffered(VecDeque<proto::RowBatch>),
     /// A live read. Boxed so the enum stays small (the read state owns the handle, columns, and the
     /// retained batch).
-    Read(Box<ReadState>),
+    Read(Guarded<ReadState>),
     /// Exhausted.
     Done,
 }
@@ -769,6 +774,9 @@ struct PendingState {
 struct PendingDispatch {
     future: DispatchFuture,
     disconnect: PendingDisconnect,
+    /// How long a read's message may wait for the transport before the read is released.
+    stall_limit: Duration,
+    progress: Arc<Progress>,
 }
 
 struct PendingDisconnect {
@@ -851,6 +859,7 @@ impl RunStream {
         start: Instant,
     ) -> Self {
         let access_request_id = request_id.clone();
+        let progress = Arc::clone(&dispatch.progress);
         RunStream {
             state: RunState::Pending(Box::new(PendingState {
                 dispatch,
@@ -868,6 +877,7 @@ impl RunStream {
                 status: Code::Ok,
                 grax_code: None,
                 reached_terminal: false,
+                progress,
             },
         }
     }
@@ -984,14 +994,19 @@ impl Stream for RunStream {
                                 }
                                 Ok(ResolvedQueryOutcome::Read(handle)) => {
                                     let columns = handle.columns().to_vec();
-                                    this.state = RunState::Read(Box::new(ReadState::new(
+                                    let state = ReadState::new(
                                         handle,
                                         columns,
                                         std::mem::take(&mut pending.request_id),
                                         pending.deadline,
                                         pending.max_message_bytes_read,
                                         pending.query_handle,
-                                    )));
+                                    );
+                                    this.state = RunState::Read(Guarded::new(
+                                        state,
+                                        pending.dispatch.stall_limit,
+                                        Arc::clone(&pending.dispatch.progress),
+                                    ));
                                     continue;
                                 }
                                 Ok(ResolvedQueryOutcome::Write(resolved)) => {
@@ -1028,11 +1043,14 @@ impl Stream for RunStream {
                         Poll::Ready(None)
                     }
                 },
-                RunState::Read(read) => {
-                    let item = read.poll(cx);
-                    error_grax_code = read.last_error_code;
-                    item
-                }
+                RunState::Read(read) => match read.poll_item(cx) {
+                    Poll::Ready(Some((item, code))) => {
+                        error_grax_code = code;
+                        Poll::Ready(Some(item))
+                    }
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                },
             };
             // Record the disposition for the deferred access event (decision D12): on a terminal error,
             // both the gRPC status AND the stable Grax code.
@@ -1041,6 +1059,11 @@ impl Stream for RunStream {
                     this.access.status = status.code();
                     this.access.grax_code = error_grax_code;
                     this.access.reached_terminal = true;
+                    // Earlier messages may still be waiting for the client.
+                    this.access.progress.failed(Ending {
+                        status: status.clone(),
+                        code: error_grax_code,
+                    });
                 }
                 Poll::Ready(Some(Ok(batch)))
                     if matches!(batch.body, Some(proto::row_batch::Body::Terminal(_))) =>
@@ -1048,6 +1071,10 @@ impl Stream for RunStream {
                     if let Some(grax_code) = error_grax_code {
                         this.access.status = grpc_code_for(grax_code);
                         this.access.grax_code = Some(grax_code);
+                        this.access.progress.failed(Ending {
+                            status: status_for(grax_code, &this.access.request_id, None),
+                            code: Some(grax_code),
+                        });
                     }
                     this.access.reached_terminal = true;
                 }
@@ -1298,6 +1325,53 @@ impl ReadState {
     }
 }
 
+impl StreamedRead for ReadState {
+    /// A message and the stable Grax code it reports, if it reports a failure.
+    type Item = (Result<proto::RowBatch, Status>, Option<ErrorCode>);
+
+    fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = self.poll(cx);
+        item.map(|item| item.map(|item| (item, self.last_error_code)))
+    }
+
+    fn handle(&self) -> Option<&ServerReadHandle> {
+        self.handle.as_ref()
+    }
+
+    fn abandon(mut self, outcome: QueryTerminalOutcome) -> Abandoned<Self::Item> {
+        let mut ending = VecDeque::new();
+        if self.phase == ReadPhase::Header {
+            let header = cap_or_overflow(
+                header_row_batch(&self.columns),
+                self.max_message_bytes,
+                &self.request_id,
+            );
+            if let Ok(header) = header {
+                ending.push_back((Ok(header), None));
+            }
+        }
+        if let Some(handle) = self.handle.as_mut() {
+            handle.end_unread(outcome);
+        }
+        // Another end may have been recorded since `outcome` was chosen.
+        let winner = self.handle.as_ref().and_then(|h| h.terminal_outcome());
+        let outcome = winner
+            .filter(|winner| *winner != QueryTerminalOutcome::Clean)
+            .unwrap_or(outcome);
+        self.current = None;
+        if let Poll::Ready(Some(item)) = self.finish_with_terminal(outcome) {
+            ending.push_back((item, self.last_error_code));
+        }
+        let code = crate::http::admitted_error_code(outcome);
+        let status = status_for(code, &self.request_id, None);
+        let code = Some(code);
+        Abandoned {
+            ending,
+            recorded: Some((outcome, Ending { status, code })),
+        }
+    }
+}
+
 // The `Grax::RunStream` associated type must be `Send + 'static` — assert it structurally.
 const _: fn() = || {
     fn assert_send_static<T: Send + 'static>() {}
@@ -1357,6 +1431,12 @@ impl Grax for GrpcAdapter {
 
         // Parse the optional grpc-timeout duration before consuming the request (needs metadata).
         let timeout = parse_timeout_duration(request.metadata());
+        // Put there by the listener, which hands the response's body over piece by piece.
+        let progress = request
+            .extensions()
+            .get::<Arc<Progress>>()
+            .cloned()
+            .unwrap_or_default();
         let req = request.into_inner();
 
         // Validation order: grpc-timeout grammar → format version → mandatory canonical handle →
@@ -1430,7 +1510,8 @@ impl Grax for GrpcAdapter {
             cancellation: cancellation.clone(),
         };
         let control =
-            ExecutionControl::registered(cancellation, normalized_deadline, query_registration);
+            ExecutionControl::registered(cancellation, normalized_deadline, query_registration)
+                .sent_by_transport();
 
         // Finding-1 fix (D7): build a DEFERRED-dispatch stream. The owned future calls the ONE
         // controlled engine seam (threading a fresh cancellation token + the deadline) on the FIRST
@@ -1466,6 +1547,8 @@ impl Grax for GrpcAdapter {
             PendingDispatch {
                 future: dispatch,
                 disconnect: pending_disconnect,
+                stall_limit: self.service.slow_client_timeout(),
+                progress,
             },
             request_id.clone(),
             Some(normalized_deadline.deadline),
@@ -1887,7 +1970,10 @@ where
             let call = parts
                 .extensions
                 .get::<ConnectionHandle>()
-                .map(ConnectionHandle::call);
+                .map(|connection| {
+                    connection.multiplexed();
+                    connection.call()
+                });
 
             // Replace any client-supplied `x-request-id` with the server-owned value, so the handler and
             // its query/writer-outcome logs all join on the id the server controls.
@@ -1946,6 +2032,8 @@ where
             // Reconstruct the request by replaying the peeked prefix ahead of the streamed remainder, and
             // delegate to the generated server. Its own max-decoding-message-size is the actual-size
             // defense in depth beneath this preflight.
+            let progress = Progress::grpc(call.as_ref().map(Call::turn));
+            parts.extensions.insert(Arc::clone(&progress));
             let inner_req = http::Request::from_parts(parts, tonic::body::Body::new(reconstructed));
             let response = match inner.call(inner_req).await {
                 Ok(response) => response,
@@ -1968,7 +2056,7 @@ where
 
             // (4) Correlate the response; a handler-reached request already logged its own event.
             let response = correlate_response(response, &request_id, rpc, start);
-            Ok(response.map(|body| tonic::body::Body::new(InCall { body, _call: call })))
+            Ok(response.map(|body| tonic::body::Body::new(Paced::new(body, progress, call))))
         })
     }
 }
@@ -2143,20 +2231,19 @@ fn build_grpc_graceful(
     let svc = GrpcAdapter::new(service, cfg).into_service();
     let svc = crate::request_checks::grpc_service(&checks, svc);
     let limit = checks.slow_client_timeout();
-    // Well inside the time the shutdown waits for this listener.
-    let quiet_limit = limit.min(checks.transport_join_limit() / 4);
+    let stopping_limit = checks.stopping_limit();
 
     async move {
         tonic::transport::Server::builder()
+            .max_concurrent_streams(MAX_CONCURRENT_STREAMS)
             .serve_with_incoming_shutdown(
                 svc,
                 TcpListenerStream::new(listener).map(move |stream| {
-                    let mut stopping = checks.listener_control().subscribe();
+                    let stopping = crate::write_limit::stop(checks.listener_control());
                     stream.map(|stream| {
-                        WriteLimited::new(stream, limit).closing_on(
-                            Box::pin(async move { stopping.wait_for_stop().await }),
-                            quiet_limit,
-                        )
+                        WriteLimited::new(stream, limit)
+                            .closing_on(stopping, stopping_limit)
+                            .counting_calls()
                     })
                 }),
                 async move { receiver.wait_for_stop().await }, // async move OWNS receiver (Send+'static)
@@ -2245,6 +2332,137 @@ pub(crate) async fn spawn_grpc_listener(
 #[cfg(test)]
 mod phase5_tests {
     use super::*;
+
+    /// The failure is recorded as the reading records it, while rows are still queued for a client
+    /// that takes nothing for longer than a failed read is allowed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_grpc_read_keeps_its_code_when_the_response_is_cut() {
+        use crate::querylog_capture::{begin_session, TARGET_ACCESS, TARGET_KEY};
+
+        const ROWS: usize = 4_000;
+        let capture = begin_session();
+        let db = TemporaryDatabase::create("cut-failed-read");
+        let write = db.storage().begin_write().unwrap();
+        let blob = write.intern_propkey("blob").unwrap();
+        for _ in 0..ROWS {
+            let mut properties = grax_core::PropMap::new();
+            properties.insert(blob, grax_core::Value::Str("x".repeat(8 * 1024)));
+            write.create_node(Vec::new(), properties).unwrap();
+        }
+        write.commit().unwrap();
+        let config = ServerConfig {
+            batch_channel_capacity: 1,
+            slow_client_timeout: Duration::from_secs(120),
+            ..ServerConfig::default()
+        };
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            config,
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let listener =
+            crate::listener::Listener::bind_grpc(Arc::clone(&service), GrpcConfig::default())
+                .await
+                .expect("gRPC binds");
+        let socket = tokio::net::TcpStream::connect(listener.bound_addr())
+            .await
+            .expect("connect");
+        let (connection, driven) = h2::client::handshake(socket).await.expect("a connection");
+        let driven = tokio::spawn(driven);
+
+        let handle = WireQueryHandle::from_bytes([61; 16]);
+        let run = proto::RunRequest {
+            format_version: WIRE_VERSION.0,
+            statement: "MATCH (n) RETURN n.blob AS blob".to_owned(),
+            mode: proto::ExecutionMode::Read as i32,
+            query_handle: Some(proto::wire_query_handle_to_proto(&handle)),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut message = vec![0];
+        message.extend(u32::try_from(run.len()).unwrap().to_be_bytes());
+        message.extend(run);
+        let request = http::Request::post("http://localhost/grax.v1.Grax/Run")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .expect("a request");
+        let mut connection = connection.ready().await.expect("the connection");
+        let (response, mut sent) = connection.send_request(request, false).expect("a call");
+        sent.send_data(message.into(), true).expect("the request");
+        let mut body = response.await.expect("a response").into_body();
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let failed = crate::query_registry::QueryTerminalOutcome::Error(ErrorCode::IoError);
+        service
+            .claim_query_cause_for_test(&QueryHandle::from_wire(handle), failed)
+            .expect("the read is still live");
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        let mut data = Vec::new();
+        while let Some(piece) = body.data().await {
+            let piece = piece.expect("the stream was reset");
+            body.flow_control()
+                .release_capacity(piece.len())
+                .expect("capacity");
+            data.extend_from_slice(&piece);
+        }
+        let trailers = body.trailers().await.expect("trailers").expect("a status");
+
+        // Part of the result was sent; the rest, the failure's message with it, was dropped.
+        let mut after = &data[..];
+        let mut rows = 0;
+        while let [_, a, b, c, d, rest @ ..] = after {
+            let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+            if rest.len() < length {
+                break;
+            }
+            match proto::RowBatch::decode(&rest[..length])
+                .expect("a batch")
+                .body
+            {
+                Some(proto::row_batch::Body::Rows(batch)) => rows += batch.rows.len(),
+                Some(proto::row_batch::Body::Terminal(_)) => panic!("a terminal message came"),
+                _ => {}
+            }
+            after = &rest[length..];
+        }
+        assert!(!after.is_empty(), "no message was cut");
+        assert!(rows < ROWS, "every row arrived");
+        let status = Status::from_header_map(&trailers).expect("a status");
+        assert_eq!(
+            status.code(),
+            grpc_code_for(ErrorCode::IoError),
+            "{status:?}"
+        );
+        let detail = proto::ErrorDetail::decode(status.details()).expect("a detail");
+        let expected = proto::wire_error_code_to_proto(WireErrorCode::from(ErrorCode::IoError));
+        assert_eq!(detail.code, expected as i32);
+
+        let access: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.get(TARGET_KEY).map(String::as_str) == Some(TARGET_ACCESS))
+            .collect();
+        assert_eq!(access.len(), 1, "one access event");
+        let logged = (status.code() as i32).to_string();
+        assert_eq!(access[0].get("status"), Some(&logged));
+        assert_eq!(
+            access[0].get("code").map(String::as_str),
+            Some("Some(IoError)")
+        );
+
+        driven.abort();
+        crate::shutdown(Arc::clone(&service))
+            .await
+            .expect("shutdown");
+        let _ = listener
+            .join_until(std::time::Instant::now() + Duration::from_secs(30))
+            .await;
+        drop(service);
+    }
 
     #[test]
     fn a_rows_message_counted_row_by_row_is_as_long_as_the_whole() {

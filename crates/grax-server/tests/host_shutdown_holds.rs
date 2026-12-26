@@ -4,6 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -49,6 +50,15 @@ impl Fixture {
         std::fs::create_dir_all(root.join("holds")).unwrap();
         std::fs::write(root.join("grax.toml"), CONFIG).unwrap();
         Self { root, cleanup }
+    }
+
+    /// Configure a backup root, outside the database directory, and give it.
+    fn backup_root(&self) -> PathBuf {
+        let backups = self.root.join("backups");
+        std::fs::create_dir(&backups).unwrap();
+        let config = format!("{CONFIG}backup_root = '{}'\n", backups.display());
+        std::fs::write(self.root.join("grax.toml"), config).unwrap();
+        backups
     }
 
     fn database(&self) -> PathBuf {
@@ -200,26 +210,16 @@ impl Server {
     }
 }
 
-/// Send `statement` on a thread of its own, which gives whatever came back once the server closes
-/// the connection.
-fn send(
-    address: SocketAddr,
-    call: u8,
-    statement: &'static str,
-    mode: &'static str,
-) -> JoinHandle<String> {
+/// Send `body` to `path` on a thread of its own, which gives whatever came back once the server
+/// closes the connection.
+fn post(address: SocketAddr, path: &'static str, body: String) -> JoinHandle<String> {
     thread::spawn(move || {
-        let body = format!(
-            r#"{{"query_handle":"{}","statement":{statement:?},"params":{{}},"mode":"{mode}","framing":"json","format_version":{}}}"#,
-            handle(call),
-            WIRE_VERSION.0
-        );
         let mut stream = TcpStream::connect_timeout(&address, BOUND).unwrap();
         stream
             .set_read_timeout(Some(PAST_EVERY_LIMIT + BOUND))
             .unwrap();
         let request = format!(
-            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
@@ -229,6 +229,22 @@ fn send(
         let _ = stream.read_to_end(&mut answer);
         String::from_utf8_lossy(&answer).into_owned()
     })
+}
+
+/// Send `statement` on a thread of its own, which gives whatever came back once the server closes
+/// the connection.
+fn send(
+    address: SocketAddr,
+    call: u8,
+    statement: &'static str,
+    mode: &'static str,
+) -> JoinHandle<String> {
+    let body = format!(
+        r#"{{"query_handle":"{}","statement":{statement:?},"params":{{}},"mode":"{mode}","framing":"json","format_version":{}}}"#,
+        handle(call),
+        WIRE_VERSION.0
+    );
+    post(address, "/query", body)
 }
 
 /// The host's lines begin with the engine's name, and `line` is what follows it.
@@ -379,4 +395,57 @@ fn a_request_still_arriving_at_the_join_limit_fails_the_run_and_the_database_is_
         "exit=shutdown_step_failed result=failed_steps release=released",
     );
     fixture.remove_holding(0);
+}
+
+#[test]
+fn the_built_server_backs_up_and_a_held_backup_is_waited_for_past_every_limit() {
+    let fixture = Fixture::new("backup");
+    let backups = fixture.backup_root();
+    let version = WIRE_VERSION.0;
+    let compaction = format!(r#"{{"format_version":{version}}}"#);
+    let backup = |label: &str| format!(r#"{{"format_version":{version},"label":"{label}"}}"#);
+
+    let server = Server::start(&fixture, None);
+    http(server.address, 1, "CREATE (:A)", "write");
+    for (path, body) in [
+        ("/admin/compaction", compaction),
+        ("/admin/backup", backup("nightly")),
+    ] {
+        let answer = post(server.address, path, body).join().unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+    }
+    server.terminate();
+    let (code, text) = server.end();
+    assert_eq!(code, Some(0), "{text}");
+    let mode = std::fs::metadata(backups.join("nightly"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+    let copy = Database::open(backups.join("nightly")).expect("the backup opens");
+    assert_eq!(copy.node_count().unwrap(), 1);
+    drop(copy);
+
+    let mut server = Server::start(&fixture, Some("hold-backup"));
+    let held = post(server.address, "/admin/backup", backup("held"));
+    fixture.arrived("backup");
+
+    server.stop_and_outlast_every_limit();
+    fixture.assert_in_use();
+    assert!(!backups.join("held").exists());
+
+    fixture.release("backup");
+    let (code, text) = server.end();
+    let answer = held.join().unwrap();
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    assert!(answer.contains(r#""refusal":"cancelled""#), "{answer}");
+    assert_eq!(code, Some(0), "{text}");
+    says(&text, "event=database_close status=released");
+    // The stop cancelled it: nothing was published and nothing is left behind.
+    let left: Vec<_> = std::fs::read_dir(&backups)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["nightly"], "{text}");
+    fixture.remove_holding(1);
 }

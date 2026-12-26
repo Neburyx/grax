@@ -114,24 +114,22 @@ fn public_arg(key: &str, value: impl Into<String>) -> PlanArg {
     (key.to_owned(), value.into())
 }
 
-fn unwind_source_shape(source: &Expr) -> Option<&'static str> {
+fn unwind_source_shape(source: &Expr) -> &'static str {
     match &source.kind {
-        ExprKind::Parameter(_) => Some("parameter"),
+        ExprKind::Parameter(_) => "parameter",
         ExprKind::PropertyAccess(base, _) if matches!(&base.kind, ExprKind::Variable(_)) => {
-            Some("nested_unwind_map_field")
+            "nested_unwind_map_field"
         }
-        _ => None,
+        ExprKind::ListLiteral(_) => "list_literal",
+        ExprKind::Variable(_) => "variable",
+        _ => "expression",
     }
 }
 
 fn apply_unwind_args(source: &Expr, slot: crate::Slot, caps: Caps) -> Vec<PlanArg> {
     let mut args = vec![arg("slot", slot)];
-    let Some(source_shape) = unwind_source_shape(source) else {
-        args.push(public_arg("source_shape", "unrecognized"));
-        return args;
-    };
     args.extend([
-        public_arg("source_shape", source_shape),
+        public_arg("source_shape", unwind_source_shape(source)),
         public_arg(
             "capability_refs",
             format!("{UNWIND_SUBSET_ID},{UNWIND_LIMITS_ID},{UNWIND_PLAN_SHAPE_ID}"),
@@ -675,51 +673,4 @@ pub fn render_plan_logged(
     let doc = render_plan(physical);
     log_query(src, params, physical, start.elapsed(), Ok(0), ctx);
     StatementOutcome::Plan { plan: doc.into() }
-}
-
-#[cfg(test)]
-mod phase6b_slice4c_plan_tests {
-    use super::*;
-
-    #[test]
-    fn impossible_unwind_source_shape_never_advertises_supported_capability_refs() {
-        let source = Expr {
-            kind: ExprKind::Literal(Value::Int(7)),
-            span: crate::Span::new(0, 1),
-        };
-        let args = apply_unwind_args(&source, crate::Slot(0), Caps::default());
-        assert_eq!(
-            args,
-            vec![
-                ("slot".to_owned(), "Slot(0)".to_owned()),
-                ("source_shape".to_owned(), "unrecognized".to_owned()),
-            ]
-        );
-
-        let literal_base = Expr {
-            kind: ExprKind::Literal(Value::Int(7)),
-            span: crate::Span::new(0, 1),
-        };
-        let property_on_literal = Expr {
-            kind: ExprKind::PropertyAccess(Box::new(literal_base), "field".to_owned()),
-            span: crate::Span::new(0, 1),
-        };
-        let deep_property = Expr {
-            kind: ExprKind::PropertyAccess(
-                Box::new(property_on_literal.clone()),
-                "deep".to_owned(),
-            ),
-            span: crate::Span::new(0, 1),
-        };
-        for impossible in [property_on_literal, deep_property] {
-            let args = apply_unwind_args(&impossible, crate::Slot(0), Caps::default());
-            assert_eq!(
-                args,
-                vec![
-                    ("slot".to_owned(), "Slot(0)".to_owned()),
-                    ("source_shape".to_owned(), "unrecognized".to_owned()),
-                ]
-            );
-        }
-    }
 }

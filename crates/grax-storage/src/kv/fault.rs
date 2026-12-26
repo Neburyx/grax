@@ -208,6 +208,21 @@ struct Rendezvous {
     changed: std::sync::Condvar,
 }
 
+impl Rendezvous {
+    /// Says that the run arrived and waits until it is released.
+    fn park(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.1 {
+            return;
+        }
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+}
+
 /// The controller of one armed hold. Dropping it releases the hold, so a test that fails before
 /// its explicit release never leaves a run parked.
 #[derive(Debug)]
@@ -293,6 +308,7 @@ struct FaultState {
     durability_stage_panic_payload: Mutex<Option<String>>,
     durability_stage_panic_armed: std::sync::atomic::AtomicBool,
     maintenance_pauses: Mutex<[Option<Arc<Rendezvous>>; 5]>,
+    backup_pause: Mutex<Option<Arc<Rendezvous>>>,
     figure_answers: Mutex<std::collections::HashMap<(FigureProperty, usize), FigureAnswer>>,
     headroom_answer: Mutex<Option<FigureAnswer>>,
     step_failure: Mutex<Option<StepFailure>>,
@@ -704,6 +720,14 @@ impl FaultPlan {
         MaintenancePause { rendezvous }
     }
 
+    /// Arm a one-shot hold of a backup: the next backup of a database sharing this plan parks
+    /// once it has the write lane, until the returned controller releases it (or is dropped).
+    pub fn arm_backup_pause(&self) -> MaintenancePause {
+        let rendezvous = Arc::new(Rendezvous::default());
+        *self.state.backup_pause.lock().unwrap() = Some(rendezvous.clone());
+        MaintenancePause { rendezvous }
+    }
+
     /// Arm a persistent answer for one family's reading of `property`, in place of the engine's.
     /// `family` counts from zero in the order of the store's families. Every reading of it by any
     /// database sharing this plan gets the answer until a later call replaces it. A reading with
@@ -893,17 +917,15 @@ impl FaultPlan {
     /// never called from outside `grax-storage`.
     pub(crate) fn pause_maintenance_at(&self, point: MaintenancePoint) {
         let armed = self.state.maintenance_pauses.lock().unwrap()[point.slot()].take();
-        let Some(rendezvous) = armed else {
-            return;
-        };
-        let mut state = rendezvous.state.lock().unwrap();
-        if state.1 {
-            return;
+        if let Some(rendezvous) = armed {
+            rendezvous.park();
         }
-        state.0 = true;
-        rendezvous.changed.notify_all();
-        while !state.1 {
-            state = rendezvous.changed.wait(state).unwrap();
+    }
+
+    pub(crate) fn pause_backup(&self) {
+        let armed = self.state.backup_pause.lock().unwrap().take();
+        if let Some(rendezvous) = armed {
+            rendezvous.park();
         }
     }
 }

@@ -459,6 +459,9 @@ pub fn database_physical_bytes(path: impl AsRef<Path>) -> Result<u64, StorageErr
 }
 
 /// Destroy one closed database target through the selected storage lifecycle.
+///
+/// On Unix a store that is a mount point, or that a sticky parent keeps this user from removing, is
+/// refused with nothing removed, as is one without the needed write access.
 pub fn destroy_database(path: impl AsRef<Path>) -> Result<(), StorageError> {
     let target = SelectedDatabaseLifecycle::resolve_target(path.as_ref())?;
     let _path_lock = PathLock::acquire(&target)?;

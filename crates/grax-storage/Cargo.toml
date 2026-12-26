@@ -24,7 +24,7 @@ postcard.workspace = true
 serde.workspace = true
 getrandom.workspace = true
 ouroboros.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process", "thread"] }
 
 [target.'cfg(windows)'.dependencies]
 fence-windows.workspace = true

@@ -149,6 +149,7 @@ BoundParsedStatement {
                                     start: 33,
                                     end: 44,
                                 },
+                                clause: 0,
                             },
                         ],
                         unsupported_independent_anchor: None,

@@ -49,8 +49,8 @@ pub use capability::{
 };
 pub use ddl::{ddl_job_status, execute_create_index, execute_ddl, execute_drop_index, DdlOutcome};
 pub use dispatch::{
-    dispatch_parsed_statement, dispatch_statement, execute_dispatched_statement, execute_statement,
-    DispatchError, DispatchedStatement,
+    dispatch_parsed_statement, dispatch_parsed_statement_controlled, dispatch_statement,
+    execute_dispatched_statement, execute_statement, DispatchError, DispatchedStatement,
 };
 pub use eval::{eval, eval_predicate, EvalCtx};
 pub use execute::{

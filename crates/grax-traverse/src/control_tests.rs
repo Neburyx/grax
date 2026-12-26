@@ -21,6 +21,7 @@ use grax_core::{
 };
 use grax_storage::{Database, SnapshotRead, WriteLimits, WriteTxn};
 use grax_testkit::TemporaryCleanupAuthority;
+use grax_topology::StoreProductTopology;
 
 use crate::applyseek::{AppliedSeekFn, ApplySeek};
 use crate::cell::EvalCell;
@@ -31,16 +32,19 @@ use crate::control_test::{
 use crate::create::{shape_is_batchable, Create, CreateEdgeSpec, CreateNodeSpec, CHUNK_ROWS};
 use crate::cursor::{self, live_cursors};
 use crate::delete::Delete;
+use crate::distinct::Distinct;
 use crate::eager::Eager;
 use crate::error::TraverseError;
 use crate::exec::{Caps, ExecCtx, OpId, Operator};
 use crate::frame::Frame;
+use crate::into::{ExpandInto, IntoTarget};
 use crate::materialize::MaterializeResults;
 use crate::ops::Expand;
-use crate::pipe::{Filter, Project, ProjectFn};
+use crate::pipe::{Filter, Project, ProjectFn, Skip};
 use crate::profile::{CollectProfile, NoProfile, ProfileSink};
 use crate::remove::{Remove, RemoveItemSpec};
 use crate::scan::AllNodesScan;
+use crate::shortestpath::ShortestPath;
 use crate::test_ops::{
     assert_err, assert_panicked_with, fresh, node_ids, over_graph, refused_by, reopen, stopped,
     Graph, Owned, Probe, Probed, Rows, Trip,
@@ -898,13 +902,13 @@ fn a_controlled_drive_or_an_unbatchable_shape_streams() {
 fn the_chunk_is_charged_to_the_eager_frontier() {
     use MemoryOwner::{EagerFrontier, Query};
     let (authority, owned, ends) = write_db("create-chunk", WriteLimits::default());
-    // Every row has the same charge: its frame, and one `Int` property entry.
+    // Every row has the same charge: its frame, and one `Int` property entry until storage takes it.
     let mut frame = Frame::new(4, 0);
     for (slot, cell) in rows(1, &ends).remove(0).into_iter().enumerate() {
         frame.set_slot(slot, cell);
     }
-    let per =
-        frame.measured_bytes().expect("measure") + size_of::<PropKeyId>() + size_of::<Value>();
+    let row = frame.measured_bytes().expect("measure");
+    let per = row + size_of::<PropKeyId>() + size_of::<Value>();
 
     let gov = MemoryGovernor::new(1 << 30);
     let ctx = control(&gov, false, false);
@@ -923,7 +927,7 @@ fn the_chunk_is_charged_to_the_eager_frontier() {
     for emitted in 1..=10 {
         assert!(op.next(&mut frame, &ctx).expect("a row"));
         let held = (gov.in_use_by(Query), gov.in_use_by(EagerFrontier));
-        assert_eq!(held, (0, per * (10 - emitted)), "released as emitted");
+        assert_eq!(held, (0, row * (11 - emitted)), "released at the next pull");
     }
     let charged: Vec<_> = (0..10).map(|k| (0, per * k)).collect();
     assert_eq!(
@@ -941,7 +945,7 @@ fn the_chunk_is_charged_to_the_eager_frontier() {
     for _ in 0..3 {
         assert!(op.next(&mut frame, &ctx).expect("a row"));
     }
-    assert_eq!(gov.in_use_by(EagerFrontier), per * 7);
+    assert_eq!(gov.in_use_by(EagerFrontier), row * 8);
     drop(op);
     assert_eq!(gov.in_use(), 0, "dropped mid-chunk");
     write.rollback();
@@ -1725,4 +1729,182 @@ fn delete_stops_its_drain_at_a_pull() {
         drop(op);
         write.rollback();
     }
+}
+
+// Loops that can run on without yielding a row.
+
+/// Far more rows than a loop may pull between two control checks.
+const MANY: u64 = 10_000;
+/// The pull on which the source stops the statement.
+const STOP_AT: u64 = 1_000;
+
+/// Yields [`MANY`] rows of the same two nodes, which no topology holds, in slots 0 and 1, and runs
+/// `stop` on pull [`STOP_AT`].
+struct Fruitless {
+    pulls: Rc<Cell<u64>>,
+    stop: Box<dyn Fn()>,
+}
+
+impl<P: ProfileSink> Operator<P> for Fruitless {
+    fn next(&mut self, frame: &mut Frame, _: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
+        self.pulls.set(self.pulls.get() + 1);
+        if self.pulls.get() == STOP_AT {
+            (self.stop)();
+        }
+        frame.set_slot(0, EvalCell::NodeRef(NodeId(1_000_000)));
+        frame.set_slot(1, EvalCell::NodeRef(NodeId(1_000_001)));
+        Ok(self.pulls.get() <= MANY)
+    }
+}
+
+type Source<'t> = Box<dyn Operator<NoProfile> + 't>;
+
+/// Drives the operator `over` builds above a [`Fruitless`] source, once cancelled and once past its
+/// deadline: each must report it within a few hundred pulls, after `rows` rows.
+fn stops_without_a_row<'t>(rows: usize, over: impl Fn(Source<'t>) -> Source<'t>) {
+    let gov = MemoryGovernor::new(1 << 20);
+    for deadline in [false, true] {
+        let _reset = ResetGuard::new();
+        let token = CancellationToken::new();
+        let ctx = far(&gov, &token);
+        let pulls = Rc::new(Cell::new(0));
+        let cancel = token.clone();
+        let source = Fruitless {
+            pulls: Rc::clone(&pulls),
+            stop: Box::new(move || {
+                if deadline {
+                    set_deadline_forced(true);
+                } else {
+                    cancel.cancel();
+                }
+            }),
+        };
+        let (passed, end) = drive(over(Box::new(source)).as_mut(), &ctx);
+        let want = if deadline {
+            TraverseError::DeadlineExceeded
+        } else {
+            TraverseError::Cancelled
+        };
+        assert_err(&end, &want);
+        assert_eq!(passed, rows);
+        assert!(
+            pulls.get() < STOP_AT + 500,
+            "stopped after {} pulls",
+            pulls.get()
+        );
+        assert_eq!(gov.in_use(), 0);
+    }
+}
+
+/// A topology over one node, which none of a [`Fruitless`] source's rows names.
+fn beside_one_node(body: impl FnOnce(&StoreProductTopology<SnapshotRead>)) {
+    over_graph("control-fruitless", 1, |graph| body(&graph.topo));
+}
+
+#[test]
+fn a_filter_that_rejects_everything_stops() {
+    stops_without_a_row(0, |input| {
+        Box::new(Filter::new(OpId(1), input, Box::new(|_| Ok(false))))
+    });
+}
+
+#[test]
+fn a_skip_past_every_row_stops() {
+    stops_without_a_row(0, |input| Box::new(Skip::new(OpId(1), input, u64::MAX)));
+}
+
+#[test]
+fn a_distinct_over_repeated_rows_stops() {
+    stops_without_a_row(1, |input| Box::new(Distinct::new(OpId(1), input, vec![0])));
+}
+
+#[test]
+fn an_expand_that_finds_nothing_stops() {
+    beside_one_node(|topo| {
+        stops_without_a_row(0, |input| {
+            let out = Direction::Outgoing;
+            Box::new(Expand::new(OpId(1), input, topo, 0, 2, 3, out, None))
+        });
+    });
+}
+
+#[test]
+fn an_expand_into_that_finds_nothing_stops() {
+    beside_one_node(|topo| {
+        stops_without_a_row(0, |input| {
+            let (out, target) = (Direction::Outgoing, IntoTarget::Node(1));
+            Box::new(ExpandInto::new(
+                OpId(1),
+                input,
+                topo,
+                0,
+                2,
+                out,
+                None,
+                target,
+            ))
+        });
+    });
+}
+
+#[test]
+fn a_shortest_path_that_finds_nothing_stops() {
+    beside_one_node(|topo| {
+        stops_without_a_row(0, |input| {
+            let out = Direction::Outgoing;
+            Box::new(ShortestPath::new(
+                OpId(1),
+                input,
+                topo,
+                0,
+                1,
+                2,
+                out,
+                None,
+                0,
+            ))
+        });
+    });
+}
+
+#[test]
+fn a_write_under_a_filter_that_is_cancelled_stores_nothing() {
+    let (authority, owned) = fresh("control-filter-write", WriteLimits::default());
+    let db = owned.handle();
+    let nodes = 1_000;
+    for _ in 0..nodes {
+        db.create_node(Vec::new(), PropMap::new()).expect("node");
+    }
+    {
+        let gov = MemoryGovernor::new(1 << 20);
+        let token = CancellationToken::new();
+        let ctx = far(&gov, &token);
+        let view = db.snapshot_read().expect("snapshot");
+        let write = db.begin_write().expect("write");
+        // Only the first row is written; the statement is cancelled while the rest are rejected.
+        let seen = Cell::new(0);
+        let cancel = token.clone();
+        let filter = Filter::new(
+            OpId(1),
+            Box::new(AllNodesScan::new(OpId(0), &view, 0)),
+            Box::new(move |_| {
+                seen.set(seen.get() + 1);
+                if seen.get() == 2 {
+                    cancel.cancel();
+                }
+                Ok(seen.get() == 1)
+            }),
+        );
+        let node = CreateNodeSpec {
+            slot: 3,
+            labels: vec![LabelId(1)],
+            props: Vec::new(),
+        };
+        let mut create = Create::new(OpId(2), Box::new(filter), vec![node], Vec::new(), &write);
+        let mut frame = Frame::new(4, 0);
+        assert!(create.next(&mut frame, &ctx).expect("the one match"));
+        assert_err(&create.next(&mut frame, &ctx), &TraverseError::Cancelled);
+    }
+    let owned = reopen(&authority, owned);
+    assert_eq!(node_ids(owned.handle()).len(), nodes, "nothing stored");
 }

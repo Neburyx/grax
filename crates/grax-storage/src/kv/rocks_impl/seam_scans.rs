@@ -1560,6 +1560,7 @@ fn commit_path_findings(files: &[(&str, String)]) -> Vec<String> {
         "checked_add(1)",
         "self.txn.put_cf(&meta,tables::M_COMMIT_SEQ",
         "self.owner.before_commit(&self.txn)",
+        "crate::commit_mark::raise()",
         "self.txn.commit()",
     ] {
         let in_order = commit[from..]
@@ -1698,13 +1699,19 @@ fn commit_path_guard_rejects_each_mutation() {
         ("write.rs", "tables::M_COMMIT_SEQ, true)", "tables::M_COMMIT_SEQ, false)", "tracked read order"),
         (
             "write.rs",
-            "self.owner.before_commit(&self.txn)?;\n        // Every error of the engine's own commit leaves the outcome unknown: one status covers both\n        // the validation, which writes nothing, and the write after it.\n        self.txn.commit().map_err(|error| CommitError {\n            error: latch.engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;",
-            "self.txn.commit().map_err(|error| CommitError {\n            error: latch.engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;\n        self.owner.before_commit(&self.txn)?;",
+            "self.owner.before_commit(&self.txn)?;\n        crate::commit_mark::raise();\n        // An error of the engine's own commit leaves the outcome unknown, save one it is known to\n        // report from validation, which writes nothing.\n        self.txn.commit().map_err(|error| CommitError {\n            outcome: if refused_in_validation(&error.kind(), error.as_ref()) {\n                CommitOutcome::Definite\n            } else {\n                CommitOutcome::Unknown\n            },\n            error: latch.engine_status(&error, Site::Commit),\n        })?;",
+            "self.txn.commit().map_err(|error| CommitError {\n            outcome: if refused_in_validation(&error.kind(), error.as_ref()) {\n                CommitOutcome::Definite\n            } else {\n                CommitOutcome::Unknown\n            },\n            error: latch.engine_status(&error, Site::Commit),\n        })?;\n        self.owner.before_commit(&self.txn)?;\n        crate::commit_mark::raise();",
             "tracked read order",
         ),
         (
             "write.rs",
-            "self.txn.commit().map_err(|error| CommitError {\n            error: latch.engine_status(&error, Site::Commit),\n            outcome: CommitOutcome::Unknown,\n        })?;",
+            "crate::commit_mark::raise();",
+            "",
+            "tracked read order",
+        ),
+        (
+            "write.rs",
+            "self.txn.commit().map_err(|error| CommitError {\n            outcome: if refused_in_validation(&error.kind(), error.as_ref()) {\n                CommitOutcome::Definite\n            } else {\n                CommitOutcome::Unknown\n            },\n            error: latch.engine_status(&error, Site::Commit),\n        })?;",
             "loop {\n            if self.txn.commit().is_ok() {\n                break;\n            }\n        }",
             "write session commit contains a looping construct",
         ),
@@ -1867,7 +1874,7 @@ const UNRECORDED_STATUSES: [(&str, &str, usize); 6] = [
     ("definitions.rs", "fn create_reserved_around(", 1),
     ("definitions.rs", "fn open_native(", 2),
     ("lifecycle.rs", "fn validate_copy_source(", 1),
-    ("lifecycle.rs", "fn destroy_complete_store(", 2),
+    ("lifecycle.rs", "fn destroy_complete_store_with(", 2),
     ("owner.rs", "fn open_with_walk(", 2),
 ];
 

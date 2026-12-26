@@ -18,10 +18,10 @@ use grax_core::{PropMap, Value};
 use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfig};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    decode_index_list, decode_response, decode_schema_response, from_json, proto, to_json,
-    WireCancelRequest, WireCell, WireErrorCode, WireExecutionMode, WireFramingPreference,
-    WireQueryHandle, WireRequest, WireResponseBody, WireTerminalBody, WireTerminalEnvelope,
-    WireTerminalReason, WIRE_VERSION,
+    decode_error_response, decode_index_list, decode_response, decode_schema_response, from_json,
+    proto, to_json, WireCancelRequest, WireCell, WireErrorCode, WireExecutionMode,
+    WireFramingPreference, WireQueryHandle, WireRequest, WireResponseBody, WireTerminalBody,
+    WireTerminalEnvelope, WireTerminalReason, WIRE_VERSION,
 };
 use tower::ServiceExt;
 
@@ -505,4 +505,24 @@ async fn each_statement_is_its_own_transaction_and_a_failed_one_leaves_nothing()
     assert_eq!(server.ints(ITEMS).await, [1, 2]);
     assert_ne!(server.grpc(DELETE, &handle()).await.status, tonic::Code::Ok);
     assert_eq!(server.grpc_ints(ITEMS).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn a_statement_over_a_bound_is_refused_as_too_large_and_the_next_one_runs() {
+    let server = Server::start("over-bound", 64);
+    let tall = format!("RETURN 1{} AS n", "+1".repeat(96));
+    let long = vec!["CREATE (:Item)"; 201].join(" ");
+    for statement in [tall, long] {
+        let (status, bytes) = server.query(&statement, &handle()).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        // Refused before it was admitted, so the body is an error response, not a terminal.
+        let refused = decode_error_response(&bytes).expect("decode the refusal");
+        assert_eq!(refused.code, WireErrorCode::RequestTooLarge);
+        assert_eq!(server.ints("RETURN 1 AS n").await, [1]);
+
+        let outcome = server.grpc(&statement, &handle()).await;
+        assert_eq!(outcome.status, tonic::Code::ResourceExhausted);
+        assert_eq!(server.grpc_ints("RETURN 1 AS n").await, [1]);
+    }
+    assert_eq!(server.nodes(), 0, "a refused write leaves nothing");
 }

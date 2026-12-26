@@ -63,6 +63,10 @@ pub struct Scan {
     pub violations: Vec<Violation>,
     /// The literal names given to threads.
     pub names: BTreeSet<String>,
+    /// Those given the stack a statement needs.
+    pub sized: BTreeSet<String>,
+    /// Those started without it; a name is in both if two threads share it and differ.
+    pub unsized_names: BTreeSet<String>,
     /// Whether the one runtime that is allowed has been seen.
     runtime: bool,
 }
@@ -99,7 +103,7 @@ pub fn scan(root: &Path) -> Result<Scan, Violation> {
     files.sort();
 
     // The proof wants one possible parent, and a crate with a binary beside its library has two
-    // roots. A `main.rs` that declares no module is the parent of none.
+    // roots. A `main.rs` that declares no module kept in a file is the parent of none.
     let mut read = |path: &RepoPath| match fs::read_to_string(root.join(path.as_str())) {
         Ok(text) if path.as_str().ends_with("/src/main.rs") && declares_nothing(&text) => Ok(None),
         Ok(text) => Ok(Some(text)),
@@ -122,12 +126,16 @@ pub fn scan(root: &Path) -> Result<Scan, Violation> {
     Ok(scan)
 }
 
-/// Whether a file holds no module declaration, at any depth, and no macro that could write one.
+/// Whether a file declares no module kept in another file, at any depth, and holds no macro that
+/// could write such a declaration. An inline module is read into.
 fn declares_nothing(text: &str) -> bool {
     struct Declarations(bool);
     impl<'ast> Visit<'ast> for Declarations {
-        fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {
-            self.0 = true;
+        fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+            match module.content {
+                None => self.0 = true,
+                Some(_) => visit::visit_item_mod(self, module),
+            }
         }
 
         fn visit_item_macro(&mut self, _: &'ast syn::ItemMacro) {
@@ -287,13 +295,13 @@ impl<'ast> Visit<'ast> for Inspector<'_> {
         if call.method == "spawn" {
             if let Some((builder, name)) = named_builder(&call.receiver) {
                 self.named.insert(builder);
-                self.scan.names.insert(name);
+                self.record(&call.receiver, "stack_size", name);
             }
         }
         if call.method == "build" && self.path == HOST_RUNTIME && !self.scan.runtime {
             if let Some((builder, name)) = runtime_builder(&call.receiver) {
                 self.named.insert(builder);
-                self.scan.names.insert(name);
+                self.record(&call.receiver, "thread_stack_size", name);
                 self.scan.runtime = true;
             }
         }
@@ -322,6 +330,18 @@ impl<'ast> Visit<'ast> for Inspector<'_> {
             self.fail("a thread builder without a `grax-` name before `spawn`");
         }
         visit::visit_path(self, path);
+    }
+}
+
+impl Inspector<'_> {
+    /// Files the thread `chain` builds under `name`, by whether `method` gives it the stack.
+    fn record(&mut self, chain: &Expr, method: &str, name: String) {
+        if statement_sized(chain, method) {
+            self.scan.sized.insert(name.clone());
+        } else {
+            self.scan.unsized_names.insert(name.clone());
+        }
+        self.scan.names.insert(name);
     }
 }
 
@@ -402,6 +422,21 @@ fn runtime_builder(mut expr: &Expr) -> Option<(*const syn::Path, String)> {
     }
 }
 
+/// Whether a builder chain calls `method` with the statement threads' stack size.
+fn statement_sized(mut expr: &Expr, method: &str) -> bool {
+    while let Expr::MethodCall(call) = expr {
+        if call.method == method {
+            return matches!(
+                call.args.first(),
+                Some(Expr::Path(path))
+                    if segments(&path.path).last().is_some_and(|s| s == "STATEMENT_THREAD_STACK_BYTES")
+            );
+        }
+        expr = &call.receiver;
+    }
+    false
+}
+
 /// A string literal, as it is or made owned.
 fn literal(expr: &Expr) -> Option<String> {
     match expr {
@@ -471,6 +506,85 @@ mod tests {
         }
     }
 
+    /// The server's threads that parse, bind, plan, run or drop a statement. A new one belongs
+    /// here; a thread that does none of these belongs only in the list of every name.
+    const STATEMENT_THREADS: [&str; 4] = [
+        "grax-host-worker",
+        "grax-main",
+        "grax-stream-producer",
+        "grax-writer",
+    ];
+
+    #[test]
+    fn every_statement_thread_is_given_the_statement_stack() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let server = scan(&root).expect("the tree is read");
+        let sized: Vec<_> = server.sized.iter().map(String::as_str).collect();
+        assert_eq!(sized, STATEMENT_THREADS);
+        // A new thread is either given the stack or listed here as running no statement.
+        let others: Vec<_> = server.unsized_names.iter().map(String::as_str).collect();
+        assert_eq!(
+            others,
+            [
+                "grax-bounded-log-writer",
+                "grax-index-scheduler",
+                "grax-log-closer",
+                "grax-log-writer",
+                "grax-metrics-sample",
+                "grax-operator",
+                "grax-readiness",
+                "grax-readiness-probe",
+                "grax-signals",
+                "grax-test-holds",
+                "grax-watchdog",
+            ]
+        );
+
+        // The REPL is exempt from the scan above, and every thread it starts but the address
+        // lookup and the admin deadline runs or renders a statement.
+        let mut files = Vec::new();
+        sources(&root, "crates/grax-cli/src", &mut files).expect("the sources are listed");
+        let mut cli = Scan::default();
+        for path in &files {
+            let text = fs::read_to_string(root.join(path)).expect("read");
+            let repo = RepoPath::parse(path).expect("a repository path");
+            let mut read = |path: &RepoPath| Ok(fs::read_to_string(root.join(path.as_str())).ok());
+            if !is_test_only(&repo, &mut read) {
+                inspect(path, &syn::parse_file(&text).expect("parses"), &mut cli);
+            }
+        }
+        let unnamed: Vec<_> = cli
+            .violations
+            .iter()
+            .filter(|violation| violation.rule.contains("thread"))
+            .collect();
+        assert!(unnamed.is_empty(), "{unnamed:?}");
+        let unsized_names: Vec<_> = cli.unsized_names.iter().map(String::as_str).collect();
+        assert_eq!(unsized_names, ["grax-admin-deadline", "grax-resolve"]);
+        assert!(cli.sized.contains("grax-main") && cli.sized.contains("grax-statement"));
+    }
+
+    #[test]
+    fn an_unsized_thread_is_seen_under_a_sized_threads_name() {
+        let source = r#"
+            fn start() {
+                std::thread::Builder::new()
+                    .name("grax-writer".into())
+                    .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
+                    .spawn(run);
+                std::thread::Builder::new().name("grax-writer".into()).spawn(run);
+            }
+        "#;
+        let mut scan = Scan::default();
+        inspect(
+            "lib.rs",
+            &syn::parse_file(source).expect("parses"),
+            &mut scan,
+        );
+        assert!(scan.sized.contains("grax-writer"));
+        assert!(scan.unsized_names.contains("grax-writer"));
+    }
+
     #[test]
     fn the_tree_starts_only_covered_threads() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -485,12 +599,14 @@ mod tests {
                 "grax-index-scheduler",
                 "grax-log-closer",
                 "grax-log-writer",
+                "grax-main",
                 "grax-metrics-sample",
                 "grax-operator",
                 "grax-readiness",
                 "grax-readiness-probe",
                 "grax-signals",
                 "grax-stream-producer",
+                "grax-test-holds",
                 "grax-watchdog",
                 "grax-writer",
             ]
@@ -607,6 +723,15 @@ mod tests {
             ("deep/src/lib.rs", "#[cfg(test)] mod shared;"),
             ("deep/src/main.rs", "fn main() { mod inner {} }"),
             ("deep/src/shared.rs", spawns),
+            ("filed/src/lib.rs", "#[cfg(test)] mod shared;"),
+            ("filed/src/main.rs", "fn main() {} mod inner { mod other; }"),
+            ("filed/src/shared.rs", spawns),
+            ("written/src/lib.rs", "#[cfg(test)] mod shared;"),
+            (
+                "written/src/main.rs",
+                "fn main() {} mod inner { declare!(); }",
+            ),
+            ("written/src/shared.rs", spawns),
         ] {
             let path = root.join("crates").join(path);
             fs::create_dir_all(path.parent().expect("a parent")).expect("directories");
@@ -630,7 +755,8 @@ mod tests {
                 "crates/added/src/deep/undeclared.rs",
                 "crates/added/src/shipped.rs",
                 "crates/both/src/shared.rs",
-                "crates/deep/src/shared.rs",
+                "crates/filed/src/shared.rs",
+                "crates/written/src/shared.rs",
             ]
         );
         assert_eq!(missing.expect_err("refused").path, "grax-cli");

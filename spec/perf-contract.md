@@ -70,9 +70,9 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
 ```
 
 - **Scope**: the governor is owned **per opened `Database`** (not a process-global static). "Per-
-  `Database`" = engine-wide across one database's subsystems. It is **process-wide only** when a host
-  **injects** one governor across several databases; otherwise `N` un-injected databases each hold
-  their own ceiling and **true process RSS scales with `N`** (a deployment must budget for that).
+  `Database`" = engine-wide across one database's subsystems. Each opened database has its own
+  ceiling, so memory use **grows with the number of open databases** (a deployment must budget for
+  that).
 - **Fixed vs elastic classes** (one RAII API, `MemoryGovernor::try_reserve` → `Reservation`):
   - **Fixed** (reserved at startup, not reclaimable by Grax): the configured **store cache maximum
     plus measured overhead**, minimum dictionary/log buffers, server channel floors. An **impossible
@@ -81,7 +81,7 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
     channels, cache-build allocations, write-txn dictionary overlays, effect sets, eager-write
     frontier buffers, bounded detach/job staging, and a foreground write transaction's pending
     batch (accounted as its logical byte charge).
-- **Engine-owned only**: a result already handed to an embedding host is **host-owned** and outside
+- **Engine-owned only**: a result already handed to the calling program is **its own** and outside
   the ceiling; queued/server `RowBatch` memory remains **engine-owned and charged until
   serialization/drop**. Because the engine owns its block cache, Grax **reserves the configured store
   cache maximum** rather than pretending it can evict individual pages. The engine adapter accepts
@@ -91,6 +91,9 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
   partly cleaned index generations, the key a cleanup resumes after: one key each, no longer than an
   encoded value's `prop_index` key (the index key bound plus 16 bytes). It is retained state, not
   staging, and is not charged.
+- **Open adjacency cursors are not charged.** An open adjacency cursor's memory (4,096 nominal bytes
+  per cursor) is not charged; it follows the number of open cursors, not the amount of data. A known
+  limit: the governor is not connected to the topology.
 - **Variable-length traversal is `O(depth)` on both storage backings.**
   `VarLengthExpand`'s resumable DFS holds one neighbor cursor per current-path node, so its resident
   state scales with **path depth, not the enumerated-path count** (DFS, never a BFS frontier). On the
@@ -215,10 +218,15 @@ compared with the full cache capacity) and the resident-memory ceiling are **sof
   sample after each step. Off Linux the resident reading is a fixed injected figure, so those runs do
   not measure resident memory. A run at the default budget with real resident readings has not been
   made; a probe for it exists and has not been run. No timing is recorded.
-- **The server consumes this state for readiness only.** Pressure, or a failure to read it, makes a
+- **The server acts on this state for readiness only.** Pressure, or a failure to read it, makes a
   service not ready. After pressure it stays so until the state has been seen clear for 10 s; a
-  state that could not be read starts no such hold. No endpoint, wire field or metric carries it
-  yet.
+  state that could not be read starts no such hold.
+- **Where the server shows it.** The health answer, over HTTP and gRPC, carries `memory_pressure`
+  and, among the readiness reasons and holds, `memory_pressure`; `GET /ready` carries the reason and
+  the hold. `GET /metrics` has the reason and the hold, `store_memory_pressure` (clear, pressured or
+  unknown) and `store_memory_pressure_raised`, which is 1 for each bound that is raised. The server
+  log's `readiness changed` lines name the reason and the hold, and the readiness line written at
+  start names the reason.
 
 ## 5. Workloads (goals measured per workload)
 

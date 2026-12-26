@@ -33,7 +33,10 @@ impl Write for Log {
 }
 
 async fn scrape(app: axum::Router) -> (Response<()>, String) {
-    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let request = Request::get("/metrics")
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
     let (parts, body) = app.oneshot(request).await.unwrap().into_parts();
     let bytes = body.collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
@@ -78,8 +81,12 @@ async fn a_scrape_answers_while_serving_and_after_the_service_has_shut_down() {
     assert!(response.headers().contains_key("x-request-id"));
     assert!(text.len() > grax_wire::MIN_RESPONSE_BYTES, "{}", text.len());
     assert!(text.contains("store_engine_info{engine=\"rocksdb\"} 1\n"));
-    // The sampler reads each group when the service starts.
-    sampled_scrape(&app).await;
+    // The index group is read only once the route has been scraped.
+    let text = sampled_scrape(&app).await;
+    assert!(
+        text.contains("\nstore_index_cleanup_backlog_entries 0\n"),
+        "{text}"
+    );
 
     grax_server::shutdown(service).await.unwrap();
     // Nothing of the service holds the database now.
@@ -92,14 +99,14 @@ async fn a_scrape_answers_while_serving_and_after_the_service_has_shut_down() {
     assert!(after.contains("\nstore_wal_bytes "), "{after}");
 }
 
-/// Whether both groups have been sampled.
+/// Whether every group has been sampled.
 fn sampled(text: &str) -> bool {
-    ["engine", "files"]
+    ["engine", "files", "index"]
         .iter()
         .all(|group| text.contains(&format!("store_sample_age_seconds{{group=\"{group}\"}}")))
 }
 
-/// Scrapes until both groups have been sampled.
+/// Scrapes until every group has been sampled.
 async fn sampled_scrape(app: &axum::Router) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -110,6 +117,37 @@ async fn sampled_scrape(app: &axum::Router) -> String {
         assert!(Instant::now() < deadline, "{text}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn the_listed_metric_names_are_the_ones_a_scrape_shows() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("metrics-names").unwrap());
+    let database =
+        OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let service =
+        ExecutionService::start(database.handle().clone(), ServerConfig::default()).unwrap();
+    let app = router(service.clone(), grax_wire::MIN_RESPONSE_BYTES);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The scheduler's state is shown once the store has been polled.
+    let text = loop {
+        let text = scrape(app.clone()).await.1;
+        if text.contains("\n# TYPE store_scheduler_state ") {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let shown: BTreeSet<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+    let listed = grax_server::scrape_metric_names();
+    let distinct: BTreeSet<&str> = listed.iter().copied().collect();
+    assert_eq!(distinct.len(), listed.len(), "{listed:?}");
+    assert_eq!(shown, distinct);
+    grax_server::shutdown(service).await.unwrap();
 }
 
 fn value<T: Copy + Into<u64>>(figure: &Figure<T>) -> u64 {
@@ -253,5 +291,36 @@ async fn every_published_value_is_the_one_its_source_gives() {
         let line = format!("{series} {figure}");
         assert!(text.lines().any(|shown| shown == line), "{line}\n{text}");
     }
+    grax_server::shutdown(service).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_held_write_and_a_held_read_do_not_stop_the_route() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("metrics-held").unwrap());
+    let owned =
+        OwnedTemporaryDatabase::create(&authority, |path| StorageDatabase::create(path)).unwrap();
+    let storage = owned.handle();
+    let database = Database::from_storage(storage.clone(), SchedulerConfig::default()).unwrap();
+    let write = storage.begin_write().unwrap();
+    write.create_node(Vec::new(), Default::default()).unwrap();
+    let read = storage.begin_read().unwrap();
+    let service = ExecutionService::start(database, ServerConfig::default()).unwrap();
+    let app = router(service.clone(), grax_wire::MIN_RESPONSE_BYTES);
+
+    let ages = ["engine", "files", "index", "process"]
+        .map(|group| format!("store_sample_age_seconds{{group=\"{group}\"}}"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (parts, text) = scrape(app.clone()).await;
+        assert_eq!(parts.status(), StatusCode::OK);
+        if ages.iter().all(|age| text.contains(age.as_str())) {
+            assert!(text.contains("\nstore_wal_bytes "), "{text}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop((write, read));
     grax_server::shutdown(service).await.unwrap();
 }

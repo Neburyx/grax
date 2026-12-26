@@ -421,7 +421,10 @@ fn a_dangling_output_releases_the_partial_reservation() {
             Frame::new(1, 0),
         );
         let err = mat.into_batch(&ctx).err().expect("missing node");
-        assert!(matches!(err, TraverseError::Dangling("node")), "{err:?}");
+        assert!(
+            matches!(err, TraverseError::DanglingNode(NodeId(9_999))),
+            "{err:?}"
+        );
         assert_eq!((profile.rows_for(MAT), profile.work_for(MAT)), (1, 1));
         assert_eq!(gov.in_use(), 0);
 

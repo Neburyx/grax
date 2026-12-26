@@ -804,6 +804,7 @@ dependencies = [
  "grax-storage",
  "grax-testkit",
  "grax-wire",
+ "h2",
  "http-body",
  "http-body-util",
  "prost",
@@ -812,6 +813,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "socket2",
  "tokio",
  "tokio-stream",
  "toml 0.9.12+spec-1.1.0",
@@ -908,6 +910,7 @@ dependencies = [
  "grax-storage",
  "grax-testkit",
  "grax-traverse",
+ "rocksdb-spike-workload",
  "serde",
  "serde_json",
  "tokio",
@@ -2854,7 +2857,9 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "grax-wire",
  "proc-macro2",
+ "prost",
  "serde",
  "serde_json",
  "syn 2.0.119",

@@ -2,6 +2,36 @@
   {
     "encoding": "json",
     "family": "admin",
+    "id": "admin.backup_report",
+    "path": "admin/backup_report.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.backup_request",
+    "path": "admin/backup_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.compaction_report_completed",
+    "path": "admin/compaction_report_completed.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.compaction_report_stopped",
+    "path": "admin/compaction_report_stopped.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.compaction_request",
+    "path": "admin/compaction_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
     "id": "admin.index_ddl_request",
     "path": "admin/index_ddl_request.json"
   },
@@ -14,8 +44,26 @@
   {
     "encoding": "json",
     "family": "admin",
+    "id": "admin.index_job_failed",
+    "path": "admin/index_job_failed.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
     "id": "admin.index_list",
     "path": "admin/index_list.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.operation_refusal_busy_reads",
+    "path": "admin/operation_refusal_busy_reads.json"
+  },
+  {
+    "encoding": "json",
+    "family": "admin",
+    "id": "admin.operation_refusal_failed",
+    "path": "admin/operation_refusal_failed.json"
   },
   {
     "encoding": "json",
@@ -476,6 +524,18 @@
   {
     "encoding": "json",
     "family": "control",
+    "id": "control.unsupported_version_backup_report",
+    "path": "control/unsupported_version_backup_report.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_backup_request",
+    "path": "control/unsupported_version_backup_request.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
     "id": "control.unsupported_version_cancel_request",
     "path": "control/unsupported_version_cancel_request.json"
   },
@@ -502,6 +562,18 @@
     "family": "control",
     "id": "control.unsupported_version_capability_advertisement.protobuf",
     "path": "control/unsupported_version_capability_advertisement.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_compaction_report",
+    "path": "control/unsupported_version_compaction_report.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_compaction_request",
+    "path": "control/unsupported_version_compaction_request.json"
   },
   {
     "encoding": "json",
@@ -556,6 +628,18 @@
     "family": "control",
     "id": "control.unsupported_version_ndjson_terminal",
     "path": "control/unsupported_version_ndjson_terminal.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_operation_refusal",
+    "path": "control/unsupported_version_operation_refusal.json"
+  },
+  {
+    "encoding": "json",
+    "family": "control",
+    "id": "control.unsupported_version_readiness_response",
+    "path": "control/unsupported_version_readiness_response.json"
   },
   {
     "encoding": "json",
@@ -712,6 +796,18 @@
     "family": "error",
     "id": "error.deadline_exceeded.protobuf",
     "path": "error/deadline_exceeded.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.deadline_exceeded_with_partial_plan",
+    "path": "error/deadline_exceeded_with_partial_plan.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.deadline_exceeded_with_partial_plan.protobuf",
+    "path": "error/deadline_exceeded_with_partial_plan.pb"
   },
   {
     "encoding": "json",
@@ -892,6 +988,18 @@
     "family": "error",
     "id": "error.not_permitted.protobuf",
     "path": "error/not_permitted.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "error",
+    "id": "error.outcome_unknown",
+    "path": "error/outcome_unknown.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "error",
+    "id": "error.outcome_unknown.protobuf",
+    "path": "error/outcome_unknown.pb"
   },
   {
     "encoding": "json",
@@ -1111,6 +1219,12 @@
   },
   {
     "encoding": "json",
+    "family": "health",
+    "id": "health.readiness_populated",
+    "path": "health/readiness_populated.json"
+  },
+  {
+    "encoding": "json",
     "family": "ndjson",
     "id": "ndjson.header",
     "path": "ndjson/header.json"
@@ -1252,6 +1366,18 @@
     "family": "response",
     "id": "response.plan.protobuf",
     "path": "response/plan.pb"
+  },
+  {
+    "encoding": "json",
+    "family": "response",
+    "id": "response.plan_with_args",
+    "path": "response/plan_with_args.json"
+  },
+  {
+    "encoding": "protobuf",
+    "family": "response",
+    "id": "response.plan_with_args.protobuf",
+    "path": "response/plan_with_args.pb"
   },
   {
     "encoding": "json",

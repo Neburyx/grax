@@ -2,4 +2,4 @@
 
 cap.fixture.example
 
-examplefixtureRrocksdbXb0.1.0
+examplefixtureRrocksdbXb0.1.0j€€€€€€ €€€€€€px‚	ˆ€€€€€€’€€€€€€

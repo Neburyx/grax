@@ -120,6 +120,20 @@ const RESPONSES: Record<string, WireResponse> = {
     kind: 'plan',
     plan: { segments: [operator(0n, 'Create', '294750', operator(1n, 'Unit', '458'))] },
   }),
+  'response.plan_with_args': answer({
+    kind: 'plan',
+    plan: {
+      segments: [
+        {
+          id: 0n,
+          name: 'NodeByLabelScan',
+          args: [{ name: 'label', value: 'Person' }],
+          children: [],
+          profile: null,
+        },
+      ],
+    },
+  }),
   'response.rows': table('rows', 'n'),
   'response.write': table('write', 'created'),
 };
@@ -143,6 +157,21 @@ const REFUSALS = DECODERS.flatMap(({ decode, refused }) =>
 );
 const HANDLED = [...ACCEPTED, ...REFUSALS].map(([id]) => id);
 const entries = manifest();
+/** The server's documents that no decoder of the browser reads. */
+const NOT_DECODED_BY_THE_BROWSER = [
+  'admin.backup_report',
+  'admin.backup_request',
+  'control.unsupported_version_backup_report',
+  'control.unsupported_version_backup_request',
+  'admin.compaction_report_completed',
+  'admin.compaction_report_stopped',
+  'admin.compaction_request',
+  'control.unsupported_version_compaction_report',
+  'control.unsupported_version_compaction_request',
+  'admin.operation_refusal_busy_reads',
+  'admin.operation_refusal_failed',
+  'control.unsupported_version_operation_refusal',
+];
 const source = (id: string) => textOf(entries.find((entry) => entry.id === id)?.path ?? '');
 
 /** Whether the value needs no envelope and no escape (`grax-wire`'s native value model). */
@@ -180,8 +209,14 @@ describe('fixture cells', () => {
   });
 
   it('lists every file, and every JSON case as handled or pending', () => {
-    expect(partitionProblems(entries, corpusFiles(), HANDLED, [])).toEqual([]);
-    expect(HANDLED).toHaveLength(136);
+    expect(partitionProblems(entries, corpusFiles(), HANDLED, NOT_DECODED_BY_THE_BROWSER)).toEqual(
+      [],
+    );
+    expect(HANDLED).toHaveLength(142);
+  });
+
+  it.each(NOT_DECODED_BY_THE_BROWSER)('leaves %s unread', (id) => {
+    expect(HANDLED).not.toContain(id);
   });
 
   /** Each document that is sent, from what its own decoder reads out of it. */

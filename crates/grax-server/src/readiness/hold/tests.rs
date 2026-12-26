@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use grax::{PressureState, SchedulerObservation, SchedulerState, StallSignal, StorageHealthState};
 
-use super::{assess_over_time, Evaluation, HeldCondition, Holds, Limits};
+use super::{assess_over_time, Evaluation, HeldCondition, Holds, Limits, ObservedCondition};
 use crate::{
     readiness::{
         Observation, ReadCheckOutcome, Readiness, Reason, StorageReading, WriteCheckOutcome,
@@ -101,7 +101,16 @@ fn readiness(evaluation: &Evaluation) -> Readiness {
 fn held(reason: Reason, remaining: u64) -> HeldCondition {
     HeldCondition {
         reason,
+        observed: ObservedCondition::Absent,
         remaining: secs(remaining),
+    }
+}
+
+/// [`held`], where the latest observation could not show the condition gone.
+fn unseen(reason: Reason, remaining: u64) -> HeldCondition {
+    HeldCondition {
+        observed: ObservedCondition::Unknown,
+        ..held(reason, remaining)
     }
 }
 
@@ -161,7 +170,7 @@ fn a_stale_interval_suspends_the_hold_and_keeps_its_progress() {
         // The observation of second 5 is asked about again as it ages past the bound.
         let stale = node.ask(&healthy(), 5, 11);
         assert_eq!(reasons(&stale), [Reason::StorageUnknown, reason]);
-        assert_eq!(stale.held, [held(reason, 6)]);
+        assert_eq!(stale.held, [unseen(reason, 6)]);
 
         // The stale interval is not counted.
         assert_eq!(node.see(&healthy(), 12).held, [held(reason, 6)]);
@@ -314,7 +323,7 @@ fn an_unread_value_neither_advances_nor_releases_a_hold() {
         node.see_each_second(&healthy(), 1, 4);
         let evaluation = node.see_each_second(&unread, 5, 30);
         assert!(reasons(&evaluation).contains(&reason));
-        assert_eq!(evaluation.held, [held(reason, 7)]);
+        assert_eq!(evaluation.held, [unseen(reason, 7)]);
         assert_eq!(node.see(&healthy(), 31).held, [held(reason, 7)]);
     }
 }

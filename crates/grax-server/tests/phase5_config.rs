@@ -591,6 +591,46 @@ mod phase5_config {
     }
 
     #[test]
+    fn zero_max_batch_bytes_is_rejected() {
+        // No row fits in zero bytes, so every read would be refused as too large.
+        let cfg = ServerConfig {
+            max_batch_bytes: 0,
+            ..ServerConfig::default()
+        };
+        let c = cap(1024 * MIB, 256 * MIB, MIB, 128);
+        match cfg.validate(&c) {
+            Err(Error::InvalidServerConfig(msg)) => {
+                assert_eq!(msg, "max_batch_bytes must be greater than zero")
+            }
+            other => panic!("expected the zero-batch-bytes InvalidServerConfig, got {other:?}"),
+        }
+        assert_eq!(
+            cfg.validate(&c).unwrap_err().code(),
+            ErrorCode::InvalidConfiguration
+        );
+    }
+
+    #[test]
+    fn zero_slow_client_timeout_is_rejected() {
+        // Zero would cancel a read the first time its row channel is full, however fast the client.
+        let cfg = ServerConfig {
+            slow_client_timeout: Duration::ZERO,
+            ..ServerConfig::default()
+        };
+        let c = cap(1024 * MIB, 256 * MIB, MIB, 128);
+        match cfg.validate(&c) {
+            Err(Error::InvalidServerConfig(msg)) => {
+                assert_eq!(msg, "slow_client_timeout must be greater than zero")
+            }
+            other => panic!("expected the zero-slow-client-timeout refusal, got {other:?}"),
+        }
+        assert_eq!(
+            cfg.validate(&c).unwrap_err().code(),
+            ErrorCode::InvalidConfiguration
+        );
+    }
+
+    #[test]
     fn over_tokio_max_inflight_reads_is_rejected() {
         // `usize::MAX` far exceeds `tokio::sync::Semaphore::MAX_PERMITS` — rejected up front rather than
         // panicking the admission `Semaphore` constructor.

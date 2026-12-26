@@ -1,13 +1,21 @@
 //! A fresh open of an existing store: its settings, what opening cost when measuring, and the
 //! read-only warm-up.
 
-use std::{io, path::Path, time::Duration};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use grax_core::NodeId;
 use grax_storage::Database;
 
 use super::{
     gate::Mode,
+    memory_series::Read as Reader,
+    prepared::Proof,
+    read_phase::{self, Planned},
+    reads::Read,
     record::{Agreed, Figure, Figures, WarmUp},
     second::mix::mix,
     settings::{Requested, Setting, SettingRecord},
@@ -23,11 +31,15 @@ pub(super) fn warm_up_nodes(nodes: u64) -> impl Iterator<Item = u64> {
     (0..WARM_UP_READS).map(move |read| mix(WARM_UP_SEED.wrapping_add(read)) % nodes)
 }
 
-/// Where the figures of an open come from. Neither is used in checking mode.
+/// Where a run's readings come from, and how it waits between them. An open reads neither clock nor
+/// file in checking mode; a wait for a quiet engine uses the clock and the pause in both.
 pub struct Sources<'a> {
     /// Time since any fixed point.
     pub clock: &'a mut dyn FnMut() -> Duration,
-    pub read: &'a dyn Fn(&str) -> io::Result<String>,
+    /// The wall clock, read on either side of a measured close.
+    pub wall: &'a mut dyn FnMut() -> SystemTime,
+    pub read: &'a Reader<'a>,
+    pub pause: &'a mut dyn FnMut(Duration),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,6 +111,21 @@ impl Opened {
     /// still fresh is written only by taking this value.
     pub(super) fn commit_seq(&self) -> Outcome<u64> {
         Ok(self.database.commit_seq()?)
+    }
+
+    /// Refuses a copy that does not hold what its proof says, or in which an index job is due:
+    /// its reads would run beside the job.
+    pub(super) fn require_base(&self, proof: &Proof) -> Outcome<()> {
+        proof.compare_counts(&self.database)?;
+        if !self.database.due_index_jobs()?.is_empty() {
+            return Err("an index job is due".into());
+        }
+        Ok(())
+    }
+
+    /// The warm-up reads of one cell.
+    pub(super) fn warm_cell(&mut self, read: Read, planned: &Planned) -> Outcome<()> {
+        read_phase::warm(&self.database, read, planned)
     }
 
     /// Ends the fresh-open state: whoever writes holds the database, and no warm-up is offered on
@@ -246,7 +273,7 @@ mod tests {
                 warm: false,
                 disk_waits: true,
                 settings: Requested::defaults(32 << 20),
-                input: crate::paired::drive::tests::input(),
+                input: crate::paired::drive::tests::input().into(),
                 phases: Vec::new(),
             },
             repetition: 0,
@@ -283,6 +310,8 @@ mod tests {
         store(&path, 4);
         let sources = Sources {
             clock: &mut || panic!("checking read the clock"),
+            wall: &mut || panic!("an open reads no wall clock"),
+            pause: &mut |_| panic!("an open waits for nothing"),
             read: &|path| panic!("checking read {path}"),
         };
         let requested = Requested::defaults(32 << 20);
@@ -307,6 +336,8 @@ mod tests {
         let mut ticks = [7, 12].into_iter().map(Duration::from_nanos);
         let sources = Sources {
             clock: &mut || ticks.next().unwrap(),
+            wall: &mut SystemTime::now,
+            pause: &mut |_| panic!("an open waits for nothing"),
             read: &|path| match path {
                 "/proc/self/status" => Ok("Name:\tx\nVmRSS:\t  3 kB\nRssFile:\t2 kB\n".into()),
                 "/proc/self/cgroup" => Ok("0::/a/b\n".into()),
@@ -366,6 +397,8 @@ mod tests {
         let names = store(&path, 4);
         let sources = Sources {
             clock: &mut || Duration::ZERO,
+            wall: &mut SystemTime::now,
+            pause: &mut |_| panic!("an open waits for nothing"),
             read: &|_| Ok(String::new()),
         };
         let requested = Requested::defaults(32 << 20);

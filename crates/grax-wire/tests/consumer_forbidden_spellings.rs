@@ -1,6 +1,7 @@
-//! W5 criterion 4 (spec :115-135): the `FORBIDDEN_SPELLINGS` test. The uncertain-outcome
-//! classification is client-side only (ADR-037), so no consumer type, variant, `Debug`/`Display`
-//! text, encoded payload or `grax-wire` source spells it in any case or separator style.
+//! The `FORBIDDEN_SPELLINGS` test. A client's own classification of a lost answer is not part of the
+//! wire (ADR-037), so no consumer type, variant, `Debug`/`Display` text, encoded payload or
+//! `grax-wire` source spells it in any case or separator style. The one exception is the name of the
+//! error code a server sends for a commit it cannot vouch for, where it names that code.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,30 @@ fn names_it(text: &str) -> bool {
 
 fn says_unknown(text: &str) -> bool {
     text.to_lowercase().contains(BARE_UNKNOWN)
+}
+
+fn camel(word: &str) -> String {
+    word[..1].to_uppercase() + &word[1..]
+}
+
+/// The source without the error code's variant: as a path through an error code type, or as the
+/// line that declares or lists it.
+fn without_the_code_variant(source: &str) -> String {
+    let variant = camel(HEAD) + &camel(BARE_UNKNOWN);
+    let declared = [format!("{variant},"), format!("{variant} = 42,")];
+    let lines: Vec<&str> = source
+        .lines()
+        .filter(|line| !declared.iter().any(|own| line.trim() == own))
+        .collect();
+    lines
+        .join("\n")
+        .replace(&format!("ErrorCode::{variant}"), "ErrorCode::_")
+}
+
+/// The encoded failure without the error code's name as the value of a JSON string.
+fn without_the_code_value(text: &str) -> String {
+    let name = format!("{HEAD}_{BARE_UNKNOWN}").to_uppercase();
+    text.replace(&format!("\"{name}\""), "\"\"")
 }
 
 fn assert_never_named(label: &str, text: &str) {
@@ -396,7 +421,7 @@ fn all_wire_codes() -> Vec<WireErrorCode> {
         .collect();
     let distinct: std::collections::BTreeSet<String> =
         codes.iter().map(|code| format!("{code:?}")).collect();
-    assert_eq!((codes.len(), distinct.len()), (41, 41), "{codes:?}");
+    assert_eq!((codes.len(), distinct.len()), (42, 42), "{codes:?}");
     codes
 }
 
@@ -587,7 +612,7 @@ fn encoded_success_and_failure_text_never_names_it() {
         );
     }
     for (label, text) in failure_texts() {
-        assert_never_named(&label, &text);
+        assert_never_named(&label, &without_the_code_value(&text));
     }
 }
 
@@ -614,7 +639,10 @@ fn grax_wire_sources_never_name_it() {
     );
     for file in files {
         let text = std::fs::read_to_string(&file).expect("source reads");
-        assert_never_named(&file.display().to_string(), &text);
+        assert_never_named(
+            &file.display().to_string(),
+            &without_the_code_variant(&text),
+        );
     }
 }
 
@@ -634,7 +662,6 @@ fn this_file_never_names_it() {
 
 #[test]
 fn checker_reports_every_planted_spelling() {
-    let camel = |word: &str| word[..1].to_uppercase() + &word[1..];
     let (head, tail) = (HEAD, BARE_UNKNOWN);
     let planted = [
         camel(head) + &camel(tail),
@@ -649,4 +676,24 @@ fn checker_reports_every_planted_spelling() {
     assert!(!names_it("outcome: Committed; UNKNOWN_FUNCTION"));
     assert!(says_unknown(&BARE_UNKNOWN.to_uppercase()));
     assert!(!says_unknown("Committed"));
+
+    // What is let through is the code's variant and value, and nothing shaped like them.
+    let variant = camel(head) + &camel(tail);
+    let value = format!("{head}_{tail}").to_uppercase();
+    assert!(!names_it(&without_the_code_variant(&format!(
+        "    {variant},\n    {variant} = 42,\n    WireErrorCode::{variant} => ErrorCode::{variant},"
+    ))));
+    assert!(!names_it(&without_the_code_value(&format!(
+        "\"code\":\"{value}\""
+    ))));
+    for spelling in [
+        format!("Consumer{variant}"),
+        format!("ConsumerOutcome::{variant}"),
+    ] {
+        assert!(
+            names_it(&without_the_code_variant(&spelling)),
+            "let through {spelling:?}"
+        );
+    }
+    assert!(names_it(&without_the_code_value(&format!("the {value}"))));
 }

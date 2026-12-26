@@ -7,107 +7,13 @@ import { join } from 'node:path';
 import { type Cell, decodeHealth, encodeQueryHandle, encodeRequest } from '@grax/wire';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { APP, OUTPUT } from '../scripts/outputs.ts';
+import { relay, test } from './app-page.ts';
 import { closing } from './closing.ts';
 import { editor, lines, paste, readable, token } from './editor-page.ts';
 import { holding } from './holding.ts';
 import { OCCUPANTS, occupy } from './occupy.ts';
 import { withServer } from './served.ts';
 import { staticServer } from './static-server.ts';
-
-/**
- * Stands before the database server. It passes every answer on, unless told to hold them until
- * `release`, or to break one off after the server has given it whole.
- */
-async function relay(database: string) {
-  /** `hold-until-cancel` holds as `hold` does, until the page asks for a cancel. */
-  let how: 'pass' | 'hold' | 'hold-until-cancel' | 'break' = 'pass';
-  const held: { pass: () => void; cut: () => void }[] = [];
-  /** A text of every answer from now on, or of one path's, and what stands in its place. */
-  let altered: { texts: [string, string]; path: string | undefined } | undefined;
-  const server = createServer(async (incoming, answer) => {
-    const parts: Buffer[] = [];
-    for await (const part of incoming) parts.push(part as Buffer);
-    if (how === 'hold-until-cancel' && incoming.url === '/query/cancel') {
-      // At once, and here: the page gives the answer only so long after it has asked.
-      how = 'pass';
-      for (const { pass } of held.splice(0)) pass();
-    }
-    const from = await fetch(`${database}${incoming.url}`, {
-      method: incoming.method ?? 'GET',
-      headers: { 'content-type': incoming.headers['content-type'] ?? 'application/json' },
-      ...(incoming.method === 'POST' && { body: Buffer.concat(parts) }),
-    });
-    const given = Buffer.from(await from.arrayBuffer());
-    const changed =
-      altered && (altered.path ?? incoming.url) === incoming.url ? altered : undefined;
-    const body = changed ? Buffer.from(given.toString().replace(...changed.texts)) : given;
-    const headers = { 'content-type': from.headers.get('content-type') ?? '' };
-    // Begun, so that the browser does not send it again by itself, and never finished.
-    const cut = () => {
-      answer.writeHead(from.status, headers).write(body.subarray(0, 1), () => answer.destroy());
-    };
-    const pass = () => answer.writeHead(from.status, headers).end(body);
-    if (how === 'break') cut();
-    else if (how === 'pass') pass();
-    else held.push({ pass, cut });
-  });
-  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
-  return {
-    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    set: (next: typeof how) => {
-      how = next;
-    },
-    alter: (from: string, to: string, path?: string) => {
-      altered = { texts: [from, to], path };
-    },
-    held: () => held.length,
-    release: () => {
-      for (const { pass } of held.splice(0)) pass();
-    },
-    /** Breaks off what is held. */
-    cut: () => {
-      for (const { cut } of held.splice(0)) cut();
-    },
-    close: () => {
-      server.closeAllConnections();
-      server.close();
-    },
-  };
-}
-
-interface Console {
-  between: Awaited<ReturnType<typeof relay>>;
-  /** The bodies of the statements the page has sent. */
-  sent: { statement: string; mode: string; requested_deadline: unknown }[];
-  /** And those of its requests to cancel one. */
-  cancels: unknown[];
-}
-
-/** Every case ends with no policy violation and no error of the page's own. */
-const test = withServer.extend<{ app: Console }>({
-  app: async ({ page, database }, use) => {
-    const between = await relay(database);
-    const server = await staticServer(APP, between.origin);
-    const sent: Console['sent'] = [];
-    const cancels: unknown[] = [];
-    const errors: string[] = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    page.context().on('request', (request) => {
-      const { pathname } = new URL(request.url());
-      if (pathname === '/query') sent.push(request.postDataJSON());
-      if (pathname === '/query/cancel') cancels.push(request.postDataJSON());
-    });
-    try {
-      await page.goto(server.origin);
-      await expect(page.locator('html[data-ready]')).toHaveCount(1);
-      await use({ between, sent, cancels });
-      expect([server.violations, errors]).toEqual([[], []]);
-    } finally {
-      between.close();
-      await server.close();
-    }
-  },
-});
 
 /** Asks the database itself, past the page. */
 async function ask(database: string, statement: string, params?: Map<string, Cell>) {
@@ -179,8 +85,8 @@ async function stops(page: Page, tone: 'warn' | 'unk') {
   await expect(line).toHaveCSS('border-top-color', await token(page, `--${tone}-line`));
 }
 
-/** The buttons of an ended card that has nothing to fold. */
-const ENDED = ['Put in editor', 'Close'];
+/** All that a card with nothing to fold may offer beside its view. */
+const OFFERED = /^(Put in editor|Close|Download|Pin|Unpin|Turn on Read-only)$/;
 const NONE = 'The statement completed with no rows to show.';
 const UNKNOWN =
   'This statement may or may not have changed data. Check the data before you run it again: a second run could write twice.';
@@ -196,6 +102,25 @@ const FULL =
 const stop = (page: Page, result: number) =>
   page.getByRole('button', { name: `Stop result ${result}` });
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+/**
+ * These cards, ended and with nothing to fold, offer no more than they may, and none of them
+ * Read-only. Nothing on the page offers to run a statement again.
+ */
+async function offersNoRepeat(page: Page, count: number) {
+  await expect(cards(page)).toHaveCount(count);
+  for (const card of await cards(page).all()) {
+    await expect(card.getByRole('button', { name: /^Put in editor/ })).toHaveCount(1);
+    await expect(card.getByRole('button', { name: /^Close result/ })).toHaveCount(1);
+    await expect(card.getByRole('button').filter({ hasNotText: OFFERED })).toHaveCount(0);
+    await expect(card.getByRole('button', { name: /^Turn on Read-only/ })).toHaveCount(0);
+  }
+  await expect(button(page, 'Run')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: /again|retry|resend|repeat/i })).toHaveCount(0);
+}
+
+/** The Run button under the editor: a dialog mounted beside it has buttons of the same class. */
+const RUN = '.top > .actions > button.run';
+
 /** Folds the one result by the keyboard: what it says stays, its view goes, and comes back. */
 async function folds(page: Page, mark: string, ...said: string[]) {
   const fold = button(page, 'Fold result 1');
@@ -233,10 +158,34 @@ async function picture(page: Page, name: string, texts: [string, string][]) {
   }
 }
 
+test('the relay holds, breaks and alters statements, and not the read of the schema', async ({
+  database,
+}) => {
+  const between = await relay(database);
+  try {
+    const read = async () => {
+      const signal = AbortSignal.timeout(10_000);
+      return (await fetch(`${between.origin}/schema`, { signal })).text();
+    };
+    const given = await read();
+    expect(given).toContain('"labels"');
+    between.alter('"labels"', '"altered"');
+    for (const how of ['hold', 'hold-until-cancel', 'break'] as const) {
+      between.set(how);
+      expect(await read()).toBe(given);
+    }
+    expect(between.held()).toBe(0);
+    between.alter('"labels"', '"altered"', '/schema');
+    expect(await read()).toContain('"altered"');
+  } finally {
+    between.close();
+  }
+});
+
 test('a statement is sent as it is, outside read mode, and a write is saved', async ({
   page,
   database,
-  app: { sent },
+  app: { sent, bodies },
 }) => {
   const name = label();
   await write(page, `  CREATE (:${name})\r\n `);
@@ -250,6 +199,7 @@ test('a statement is sent as it is, outside read mode, and a write is saved', as
     },
   ]);
   expect(await stored(database, name)).toBe(1);
+  expect(bodies.map((body) => JSON.parse(body))).toEqual(sent);
 });
 
 test('a statement the server refuses is said with its message, and markup stays text', async ({
@@ -393,12 +343,9 @@ test('three run at once and no press sends a fourth; a stop that gets no end is 
   for (const card of [cards(page).nth(1), cards(page).nth(2)]) {
     await expect(card.getByRole('heading')).toHaveText('Saved');
   }
-  // Ended, every card has its own two buttons, and none a Stop.
-  await expect(page.getByRole('button')).toHaveText([
-    'Dark',
-    'Run',
-    ...Array(3).fill(ENDED).flat(),
-  ]);
+  // Ended, every card has its own buttons, and none a Stop.
+  await offersNoRepeat(page, 3);
+  await expect(page.getByRole('button', { name: /^Stop/ })).toHaveCount(0);
 });
 
 test('a statement that ends for all that Stop was pressed says how it ended', async ({
@@ -450,8 +397,7 @@ test('an answer lost after the commit is an unknown outcome, sent once', async (
   await ended(page, 'Outcome unknown', 'The connection to the server broke.', UNKNOWN);
   expect(sent).toHaveLength(1);
   expect(await stored(database, name)).toBe(1);
-  // Nothing on the page offers to run it again.
-  await expect(page.getByRole('button')).toHaveText(['Dark', 'Run', ...ENDED]);
+  await offersNoRepeat(page, 1);
 });
 
 /** The JSON of a result, and its lines that are in the page. */
@@ -1564,7 +1510,7 @@ test('an unknown outcome is offered nothing that runs it again', async ({
   await write(page, `CREATE (:${label()})`);
   await run(page).click();
   await ended(page, 'Outcome unknown', 'The connection to the server broke.', UNKNOWN);
-  await expect(cards(page).getByRole('button')).toHaveText(ENDED);
+  await offersNoRepeat(page, 1);
   await button(page, 'Put in editor: result 1').click();
   await button(page, 'Close result 1').click();
   await expect(cards(page)).toHaveCount(0);
@@ -1575,7 +1521,7 @@ const [OURS, THEIRS] = ['"format_version":3', '"format_version":4'];
 const VERSIONS = 'This server and this page speak different wire versions. Reload the page.';
 const panel = (page: Page) => page.getByRole('alert');
 const PANEL =
-  'Reload this page. The server and this page speak different wire versions. Reloading clears the editor, the results and the history of this page.';
+  'Reload this page. The server and this page speak different wire versions. Reloading clears the editor, the parameters, the results and the history of this page.';
 
 test('an answer in another version asks for a reload, and nothing more is sent', async ({
   page,
@@ -1610,7 +1556,7 @@ test('an answer in another version asks for a reload, and nothing more is sent',
   await picture(page, 'reload', [
     ['.stale p', '--text'],
     ['.stale button', '--text'],
-    ['.top button.run', '--text-2'],
+    [RUN, '--text-2'],
   ]);
   await panel(page).getByRole('button', { name: 'Reload' }).click();
   await expect(panel(page)).toHaveCount(0);
@@ -1739,11 +1685,11 @@ test('the console is pictured, and what it says can be read', async ({
     ['.card h2', '--text'],
     ['.card p', '--text'],
     ['.card pre', '--text-2'],
-    ['.top button.run', '--on-accent'],
+    [RUN, '--on-accent'],
   ];
   await picture(page, 'empty', [
     ['.empty p', '--text-2'],
-    ['.top button.run', '--on-accent'],
+    [RUN, '--on-accent'],
   ]);
   between.set('hold');
   await write(page, "MATCH (p:Person {name: 'Ada'}) RETURN p");
@@ -1752,13 +1698,13 @@ test('the console is pictured, and what it says can be read', async ({
   await picture(page, 'running', [
     ['.card h2', '--text'],
     ['.card button', '--text'],
-    ['.top button.run', '--on-accent'],
+    [RUN, '--on-accent'],
   ]);
   await run(page).click();
   await run(page).click();
   await picture(page, 'three', [
     ['#busy', '--text-2'],
-    ['.top button.run', '--text-2'],
+    [RUN, '--text-2'],
   ]);
   // The worker is not told, so that the card stays stopping for as long as the pictures take: the
   // client's own wait would end it after 2 s.
@@ -1802,9 +1748,9 @@ test('the console is pictured, and what it says can be read', async ({
   await write(page, 'PROFILE MATCH (n) RETURN n');
   await run(page).click();
   await picture(page, 'confirm', [
-    ['dialog h2', '--text'],
-    ['dialog p', '--text'],
-    ['dialog button.run', '--on-accent'],
+    ['dialog[open] h2', '--text'],
+    ['dialog[open] p', '--text'],
+    ['dialog[open] button.run', '--on-accent'],
   ]);
 });
 
@@ -1836,7 +1782,7 @@ test('each end that a result can come to is drawn unlike the others', async ({
   await ends(`MATCH (n:${name}) RETURN 7`, 'Cut');
   await answer(() => ({
     code: 'CANCELLED',
-    message: 'The operation was cancelled before commit.',
+    message: 'The operation was cancelled before it took effect.',
   }));
   await ends('RETURN 2', 'Stopped');
   await answer(() => ({
@@ -1927,7 +1873,9 @@ test('the oldest result is let go past ten, said above the others, the focus han
   // A press while Run refuses would start nothing.
   await expect(run(page)).toHaveAttribute('aria-disabled', 'false');
   await run(page).evaluate((element: HTMLElement) => element.click());
-  await expect(removed).toHaveText('The oldest result was removed. This page keeps 10.');
+  await expect(removed).toHaveText(
+    'The oldest result that is not pinned was removed. This page keeps 10, and the pinned ones.',
+  );
   await expect(oldest).toHaveCount(0);
   await expect(cards(page)).toHaveCount(10);
   await expect(page.getByRole('article', { name: /^Result 2,/ })).toBeFocused();

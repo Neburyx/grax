@@ -191,6 +191,9 @@ impl Database {
             return Err(StorageError::Cancelled);
         }
         let _claim = claim?;
+        // Ahead of the pause: inside a scheduler's own commit, the tick it waits for is the
+        // caller's.
+        self.core.gate.refuse_barred()?;
         // Held until the call returns, after publication or cleanup; declared after the claim,
         // so it ends first. The wait for the running tick shares the lane's deadline.
         let pause = SchedulerPause::take(&self.core);
@@ -206,11 +209,14 @@ impl Database {
             destination,
             &mut bounds,
             |by| {
-                Ok(self.core.gate.acquire(
+                let lane = self.core.gate.acquire(
                     WriterClass::Foreground,
                     stop,
                     Some(Deadline::at_instant(by)),
-                )?)
+                )?;
+                #[cfg(any(test, feature = "fault-injection"))]
+                self.core.owner.pause_backup_for_test();
+                Ok(lane)
             },
             || self.commit_seq(),
         )?;

@@ -598,6 +598,30 @@ fn a_run_that_panics_lets_the_scheduler_run_again() {
 }
 
 #[test]
+fn a_run_that_panics_in_a_step_lets_go_of_everything_and_the_database_still_works() {
+    case("pause-step-panic", |scope, db, plan| {
+        let scheduler = spawn_idle(db);
+        for (step, label) in [
+            (MaintenanceStep::Flush, 1),
+            (MaintenanceStep::Compaction, 2),
+        ] {
+            plan.arm_maintenance_step_panic(step);
+            let run = scope.spawn(|| db.maintain_with(within(LONG)));
+            assert!(run.join().is_err(), "{step:?}");
+            assert!(!db.scheduler_paused(), "{step:?}");
+            assert!(!db.write_lane_held(), "{step:?}");
+            assert!(!db.reads_held_by_maintenance(), "{step:?}");
+            drop(db.snapshot_read().unwrap());
+            build(db, label);
+            await_online(db, label);
+            // The claim is free: a run that found it taken would be refused.
+            db.maintain_with(within(LONG)).unwrap();
+        }
+        Some(scheduler)
+    });
+}
+
+#[test]
 fn a_worker_that_panics_ends_the_wait_for_its_tick() {
     case("pause-worker-panic", |scope, db, plan| {
         let scheduler = spawn(db);

@@ -10,9 +10,10 @@ use grax_wire::proto::{self, ServiceState};
 use grax_wire::{
     WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
     WireCapabilityId, WireCapabilityMetadata, WireControlMetadata, WireError, WireHealthResponse,
-    WireQueryHandle, WireSchemaResponse, WireServiceState, WireVersion, MAX_CAPABILITY_ENTRIES,
-    MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
-    MAX_CAPABILITY_METADATA_VALUE_BYTES, WIRE_VERSION,
+    WireMemoryPressure, WireQueryHandle, WireReadiness, WireReadinessReason, WireSchemaResponse,
+    WireServiceState, WireStorageHealth, WireStorageHealthState, WireVersion,
+    MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
+    MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES, WIRE_VERSION,
 };
 use prost::Message;
 
@@ -120,6 +121,17 @@ fn health(state: WireServiceState) -> WireHealthResponse {
         storage_engine: "e".to_owned(),
         schema_version: 1,
         build_version: "v".to_owned(),
+        storage_health: WireStorageHealth {
+            state: WireStorageHealthState::Healthy,
+            observed_state: None,
+            observed_age_ms: None,
+            background_errors: None,
+        },
+        memory_pressure: WireMemoryPressure::Clear,
+        readiness: WireReadiness::Ready,
+        reasons: Vec::new(),
+        generation: 1,
+        holds: Vec::new(),
     }
 }
 
@@ -401,6 +413,241 @@ fn health_identity_members_are_bounded() {
         decode(&|m| m.schema_version = 0),
         Err(WireError::InvalidMetadata)
     );
+}
+
+/// Each value goes to its own protobuf number and comes back as itself. The reasons are listed
+/// most severe first.
+#[test]
+fn health_enums_convert_both_ways() {
+    use proto::StorageHealthState as Store;
+    use proto::{MemoryPressure as Pressure, Readiness, ReadinessReason as Reason};
+    use WireReadinessReason as Why;
+
+    let round_trip = |wire: &WireHealthResponse| {
+        let message = proto::wire_health_to_proto(wire);
+        let back = proto::proto_health_to_wire(&through_bytes(&message));
+        assert_eq!(back.as_ref(), Ok(wire));
+        message
+    };
+
+    let reasons = [
+        (Why::LifecycleFailed, Reason::LifecycleFailed),
+        (Why::Stopped, Reason::Stopped),
+        (Why::Stopping, Reason::Stopping),
+        (Why::Draining, Reason::Draining),
+        (Why::StorageFailed, Reason::StorageFailed),
+        (Why::WriteUnavailable, Reason::WriteUnavailable),
+        (Why::WriteCheckFailing, Reason::WriteCheckFailing),
+        (Why::ReadCheckFailing, Reason::ReadCheckFailing),
+        (Why::StorageUnknown, Reason::StorageUnknown),
+        (Why::Maintenance, Reason::Maintenance),
+        (Why::WriterStopped, Reason::WriterStopped),
+        (Why::SchedulerStopped, Reason::SchedulerStopped),
+        (Why::Stalled, Reason::Stalled),
+        (Why::MemoryPressure, Reason::MemoryPressure),
+        (Why::SchedulerFailing, Reason::SchedulerFailing),
+    ];
+    let mut wire = health(WireServiceState::Running);
+    wire.readiness = WireReadiness::NotReady;
+    wire.reasons = reasons.iter().map(|&(why, _)| why).collect();
+    let numbers: Vec<_> = reasons.iter().map(|&(_, number)| number as i32).collect();
+    assert_eq!(round_trip(&wire).reasons, numbers);
+
+    for (readiness, number, why) in [
+        (WireReadiness::Ready, Readiness::Ready, vec![]),
+        (
+            WireReadiness::Degraded,
+            Readiness::Degraded,
+            vec![Why::SchedulerFailing],
+        ),
+        (
+            WireReadiness::NotReady,
+            Readiness::NotReady,
+            vec![Why::Stopped],
+        ),
+    ] {
+        let mut wire = health(WireServiceState::Running);
+        wire.readiness = readiness;
+        wire.reasons = why;
+        assert_eq!(round_trip(&wire).readiness, number as i32);
+    }
+
+    for (state, number) in [
+        (WireStorageHealthState::Healthy, Store::Healthy),
+        (WireStorageHealthState::Stalled, Store::Stalled),
+        (WireStorageHealthState::Unknown, Store::Unknown),
+        (
+            WireStorageHealthState::WriteUnavailable,
+            Store::WriteUnavailable,
+        ),
+        (WireStorageHealthState::Failed, Store::Failed),
+    ] {
+        let mut wire = health(WireServiceState::Running);
+        wire.storage_health.state = state;
+        wire.storage_health.observed_state = Some(state);
+        wire.storage_health.observed_age_ms = Some(1);
+        let storage = round_trip(&wire).storage_health.expect("storage health");
+        assert_eq!(storage.state, number as i32);
+        assert_eq!(storage.observed_state, Some(number as i32));
+    }
+
+    for (pressure, number) in [
+        (WireMemoryPressure::Clear, Pressure::Clear),
+        (WireMemoryPressure::Pressured, Pressure::Pressured),
+        (WireMemoryPressure::Unknown, Pressure::Unknown),
+    ] {
+        let mut wire = health(WireServiceState::Running);
+        wire.memory_pressure = pressure;
+        assert_eq!(round_trip(&wire).memory_pressure, number as i32);
+    }
+}
+
+#[test]
+fn health_readiness_members_are_strict() {
+    use proto::{Readiness, ReadinessReason as Reason};
+    let valid = proto::wire_health_to_proto(&health(WireServiceState::Running));
+    let decode = |readiness: i32, reasons: &[i32]| {
+        let mut message = valid.clone();
+        message.readiness = readiness;
+        message.reasons = reasons.to_vec();
+        proto::proto_health_to_wire(&through_bytes(&message))
+    };
+    let (ready, degraded, not_ready) = (
+        Readiness::Ready as i32,
+        Readiness::Degraded as i32,
+        Readiness::NotReady as i32,
+    );
+    let stalled = Reason::Stalled as i32;
+    let failing = Reason::SchedulerFailing as i32;
+
+    assert!(decode(ready, &[]).is_ok());
+    assert!(decode(degraded, &[failing]).is_ok());
+    assert!(decode(not_ready, &[stalled, failing]).is_ok());
+    for (readiness, reasons) in [
+        (not_ready, vec![failing, stalled]),
+        (not_ready, vec![stalled, stalled]),
+        (ready, vec![stalled]),
+        (degraded, vec![]),
+        (not_ready, vec![failing]),
+    ] {
+        assert_eq!(
+            decode(readiness, &reasons),
+            Err(WireError::InvalidMetadata),
+            "{readiness} {reasons:?}"
+        );
+    }
+    for bad in [0, 99] {
+        assert_eq!(decode(bad, &[]), Err(WireError::UnknownEnum));
+        assert_eq!(decode(not_ready, &[bad]), Err(WireError::UnknownEnum));
+    }
+}
+
+#[test]
+fn health_holds_are_strict() {
+    use proto::{ConditionObserved as Observed, Readiness, ReadinessReason as Reason};
+    let mut valid = proto::wire_health_to_proto(&health(WireServiceState::Running));
+    valid.readiness = Readiness::NotReady as i32;
+    valid.reasons = vec![
+        Reason::Draining as i32,
+        Reason::Stalled as i32,
+        Reason::MemoryPressure as i32,
+    ];
+    let decode = |holds: &[(i32, i32)]| {
+        let mut message = valid.clone();
+        message.holds = holds
+            .iter()
+            .map(|&(reason, condition_observed)| proto::ReadinessHold {
+                reason,
+                condition_observed,
+                remaining_ms: 1,
+            })
+            .collect();
+        proto::proto_health_to_wire(&through_bytes(&message))
+    };
+    let absent = Observed::Absent as i32;
+    let stalled = (Reason::Stalled as i32, absent);
+    let pressured = (Reason::MemoryPressure as i32, Observed::Unknown as i32);
+
+    assert!(decode(&[]).is_ok());
+    assert!(decode(&[stalled, pressured]).is_ok());
+    // Both ways, with each observed condition.
+    let held = decode(&[stalled, pressured]).expect("two holds");
+    let again = proto::wire_health_to_proto(&held);
+    assert_eq!(
+        proto::proto_health_to_wire(&through_bytes(&again)),
+        Ok(held)
+    );
+    let mut timeless = valid.clone();
+    timeless.holds = vec![proto::ReadinessHold {
+        reason: stalled.0,
+        condition_observed: absent,
+        remaining_ms: 0,
+    }];
+    assert_eq!(
+        proto::proto_health_to_wire(&through_bytes(&timeless)),
+        Err(WireError::InvalidMetadata)
+    );
+    for holds in [
+        vec![pressured, stalled],
+        vec![stalled, stalled],
+        vec![(Reason::Draining as i32, absent)],
+        vec![(Reason::SchedulerFailing as i32, absent)],
+    ] {
+        assert_eq!(decode(&holds), Err(WireError::InvalidMetadata), "{holds:?}");
+    }
+    for bad in [0, 99] {
+        assert_eq!(decode(&[(bad, absent)]), Err(WireError::UnknownEnum));
+        assert_eq!(decode(&[(stalled.0, bad)]), Err(WireError::UnknownEnum));
+    }
+}
+
+#[test]
+fn health_storage_members_are_strict() {
+    let valid = proto::wire_health_to_proto(&health(WireServiceState::Running));
+    let decode = |change: &dyn Fn(&mut proto::HealthResponse)| {
+        let mut message = valid.clone();
+        change(&mut message);
+        proto::proto_health_to_wire(&through_bytes(&message))
+    };
+    let storage = |change: &dyn Fn(&mut proto::StorageHealth)| {
+        decode(&|m| change(m.storage_health.as_mut().expect("storage health")))
+    };
+
+    assert_eq!(
+        decode(&|m| m.storage_health = None),
+        Err(WireError::InvalidEnvelope)
+    );
+    for bad in [0, 99] {
+        assert_eq!(
+            decode(&|m| m.memory_pressure = bad),
+            Err(WireError::UnknownEnum)
+        );
+        assert_eq!(storage(&|s| s.state = bad), Err(WireError::UnknownEnum));
+        assert_eq!(
+            storage(&|s| {
+                s.observed_state = Some(bad);
+                s.observed_age_ms = Some(1);
+            }),
+            Err(WireError::UnknownEnum)
+        );
+    }
+
+    let read = storage(&|s| {
+        s.observed_state = Some(proto::StorageHealthState::Stalled as i32);
+        s.observed_age_ms = Some(u64::MAX);
+        s.background_errors = Some(0);
+    })
+    .expect("a zero count is a value");
+    assert_eq!(read.storage_health.observed_age_ms, Some(u64::MAX));
+    assert_eq!(read.storage_health.background_errors, Some(0));
+
+    let state_alone =
+        storage(&|s| s.observed_state = Some(proto::StorageHealthState::Healthy as i32));
+    let age_alone = storage(&|s| s.observed_age_ms = Some(1));
+    let count_alone = storage(&|s| s.background_errors = Some(1));
+    for broken in [state_alone, age_alone, count_alone] {
+        assert_eq!(broken, Err(WireError::InvalidMetadata));
+    }
 }
 
 #[test]

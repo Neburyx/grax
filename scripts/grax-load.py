@@ -98,6 +98,8 @@ def send(host, port, statement, mode="auto", retries=6):
         one still running.
       * STORAGE_UNAVAILABLE, a 503: the store takes no writes until a restart, so never send it
         again. After a lost response it raises UnknownOutcome.
+      * OUTCOME_UNKNOWN: the server cannot say whether it was applied, so it raises
+        UnknownOutcome and is not sent again.
     """
     def new_body():
         return json.dumps({
@@ -132,6 +134,8 @@ def send(host, port, statement, mode="auto", retries=6):
             if lost:
                 raise UnknownOutcome(f"response lost and the store takes no writes; check before repeating\n  stmt: {statement[:200]}")
             raise RuntimeError(f"HTTP 503: {text}\n  stmt: {statement[:200]}")
+        if _error_code(text) == "OUTCOME_UNKNOWN":
+            raise UnknownOutcome(f"HTTP {resp.status}: {text}\n  stmt: {statement[:200]}")
         if resp.status in (429, 503):  # writer lane momentarily saturated — back off and retry
             last = f"HTTP {resp.status}: {text}"
             if not lost:

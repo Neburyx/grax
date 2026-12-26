@@ -9,4 +9,5 @@ NestingTooDeep {
         end: 65,
     },
     limit: 64,
+    bound: "levels of nested expression",
 }

@@ -5,9 +5,17 @@ import { App } from './app.tsx';
 import { Boundary } from './boundary.tsx';
 import { PRODUCT } from './name.ts';
 import { createController } from './state/controller.ts';
+import { watch } from './state/history.ts';
+import { watch as readSchema } from './state/schema.ts';
 import { restore } from './state/theme.ts';
 import './styles/tokens.css';
 import './styles/app.css';
+import './styles/schema.css';
+import './styles/params.css';
+import './styles/download.css';
+import './styles/history.css';
+import './styles/saved.css';
+import './styles/pin.css';
 
 document.title = PRODUCT;
 // Before the application is drawn. The page's own ground may show in the system's scheme first.
@@ -19,6 +27,9 @@ const controller = createController(
   (draw) => requestAnimationFrame(draw),
   () => window.sessionStorage,
 );
+// Before any run: what has left the page is not listed.
+watch(controller);
+readSchema(controller);
 // Strict mode mounts everything twice under the development server: what is not cleaned up shows.
 if (root) {
   createRoot(root).render(

@@ -84,7 +84,7 @@ fn validate_verified(
         || raw.provenance.request.regime != run.coordinate.regime
         || raw.provenance.request.grouping_setting != run.coordinate.grouping_setting
         || raw.provenance.request.device_name != raw.provenance.host.device_name
-        || !raw.provenance.request.database_path.starts_with("/ins")
+        || !raw.provenance.request.database_path.starts_with("/bench")
     {
         rejected.push("full_cell_coordinate".into());
     }
@@ -570,7 +570,7 @@ pub fn validate_summary_document(value: &CellSummary) -> Result<(), String> {
         || value.cold_cache_method != "linux_drop_caches_v1"
         || value.denominators != expected_denominators
         || value.runner.package != "rocksdb-spike-redb-baseline"
-        || value.runner.repository_path != "/ins/hellp"
+        || value.runner.repository_path != "/bench/grax"
         || value.runner.redb_version != "4.2.0"
         || !value.runner.redb_features.is_empty()
         || value.runner.tracked_dirty

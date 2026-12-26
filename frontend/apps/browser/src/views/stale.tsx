@@ -7,7 +7,7 @@ export function Stale() {
     <div className="stale" role="alert">
       <p id="stale">
         <strong>Reload this page.</strong> The server and this page speak different wire versions.
-        Reloading clears the editor, the results and the history of this page.
+        Reloading clears the editor, the parameters, the results and the history of this page.
       </p>
       <button type="button" onClick={() => window.location.reload()}>
         Reload

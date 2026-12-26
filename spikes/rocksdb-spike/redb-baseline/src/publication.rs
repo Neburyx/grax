@@ -135,7 +135,7 @@ pub fn validate_baseline_publication(value: &BaselinePublication) -> Result<(), 
         || value.schema_identity != "grax-production-schema-24-tables-v2"
         || value.arm != AttributionArm::engine_only()
         || value.runner.package != "rocksdb-spike-redb-baseline"
-        || value.runner.repository_path != "/ins/hellp"
+        || value.runner.repository_path != "/bench/grax"
         || value.runner.redb_version != "4.2.0"
         || value.runner.tracked_dirty
         || value.runner.producing_revision.len() != 40

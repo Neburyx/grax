@@ -1,6 +1,9 @@
 /** The statement's words as the server's lexer takes them, for colour only. */
 export type Kind = 'keyword' | 'string' | 'number' | 'parameter';
 
+/** The length, in UTF-16 units, above which a statement is neither coloured nor completed. */
+export const LIMIT = 100_000;
+
 /** The lexer's reserved words; `true`, `false` and `null` among them. */
 export const KEYWORDS = new Set(
   [

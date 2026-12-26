@@ -218,6 +218,24 @@ fn panic_after_refusal() {
     );
 }
 
+/// Wait until the server has read what was sent on `stream`: it answers a ping in its turn.
+fn read_by_the_server(stream: &mut TcpStream) {
+    const PING: u8 = 6;
+    const ACK: u8 = 1;
+    let mut ping = [0; 17];
+    (ping[2], ping[3]) = (8, PING);
+    stream.write_all(&ping).unwrap();
+    loop {
+        let mut head = [0; 9];
+        stream.read_exact(&mut head).expect("a frame");
+        let mut body = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+        stream.read_exact(&mut body).expect("a frame");
+        if (head[3], head[4]) == (PING, ACK) {
+            return;
+        }
+    }
+}
+
 in_a_child!(
     a_grpc_call_that_outlasts_the_deadline_fails_the_run,
     grpc_outlasts
@@ -228,10 +246,8 @@ fn grpc_outlasts() {
     let quiet = "logging.filter=warn";
     let arguments = ["--set", "shutdown.transport_join_ms=100", "--set", quiet];
     let ([_, grpc], stop, run, error) = serving(&fixture, &arguments);
-    let _held = h2::call(grpc, false);
-    // Answered after it, so the server has read the call above.
-    assert!(!h2::health(grpc).is_empty());
-    thread::sleep(Duration::from_millis(200));
+    let mut held = h2::call(grpc, false);
+    read_by_the_server(&mut held);
     stop.request();
     let run = run.join().unwrap();
     assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
@@ -255,14 +271,21 @@ fn outlasts() {
     let ([address, _], stop, run, error) = serving(&fixture, &arguments);
     let mut stream = connect(address);
     let head = "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-                Content-Length: 100\r\n\r\n{";
+                Content-Length: 100\r\nExpect: 100-continue\r\n\r\n";
     stream.write_all(head.as_bytes()).unwrap();
-    // Answered after it, so the server has read the request above.
-    assert!(health(address).starts_with("HTTP/1.1 200"));
-    thread::sleep(Duration::from_millis(200));
+    // Sent once the server reads for the body: the request is being served from here on.
+    let mut interim = [0; 25];
+    stream.read_exact(&mut interim).unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stream.write_all(b"{").unwrap();
     stop.request();
-    // While the listener is waited for, as a second signal would come.
-    thread::sleep(Duration::from_millis(500));
+    // While the listener is waited for, as a second signal would come: it has taken the stop once
+    // it refuses a connection.
+    let until = Instant::now() + BOUND;
+    while TcpStream::connect_timeout(&address, BOUND).is_ok() {
+        assert!(Instant::now() < until, "still accepting");
+        thread::sleep(Duration::from_millis(5));
+    }
     stop.request();
     stop.request();
     let run = run.join().unwrap();

@@ -13,6 +13,7 @@ use grax_storage::{path_is_claimed_for_test, Database as Storage, FaultPlan};
 use super::open_tests::{in_module_children, input, prepared, Captured, Cases};
 use super::{run_host, ExitClass, HostInput, HostRun, HostStop};
 use crate::hosted::ReleaseStatus;
+use crate::readiness::{plant_spawn_failure, Spawned};
 use crate::ListenerOutcome;
 
 const NOTICE: &str = "event=stopping phase=startup";
@@ -367,5 +368,45 @@ fn a_stop_during_the_start_releases_what_was_acquired() {
         "a_stop_during_the_start_releases_what_was_acquired",
         STOPS.len() * 2,
         |taken| on_both(taken, &STOPS, stopped_start),
+    );
+}
+
+/// The service's readiness poller spawns two threads; each in turn is refused.
+fn refused_readiness_thread(thread: Spawned, existing: bool) {
+    let fixture = prepared("no-readiness-thread", existing);
+    let context = format!("{thread:?} existing={existing}");
+    let error = Captured::default();
+    let input = input(&fixture.root, &[], &error);
+    plant_spawn_failure(thread);
+
+    let run = run_host(input);
+
+    let lines = error.lines();
+    assert_eq!(
+        run.exit_class(),
+        ExitClass::ServiceRefused,
+        "{context}: {lines:?}"
+    );
+    assert_eq!(
+        said(&lines, "event=failed exit=service_refused detail=service "),
+        1,
+        "{context}: {lines:?}"
+    );
+    assert!(!listening(&lines, "http"), "{context}: {lines:?}");
+    assert!(released(&run), "{context}: {lines:?}");
+    drop(run);
+    assert_free(&fixture.database());
+}
+
+#[test]
+fn a_readiness_thread_that_cannot_start_refuses_the_service_and_releases_the_database() {
+    in_module_children(
+        "start_tests",
+        "a_readiness_thread_that_cannot_start_refuses_the_service_and_releases_the_database",
+        4,
+        |taken| {
+            let both = [Spawned::Probe, Spawned::Publisher];
+            on_both(taken, &both, refused_readiness_thread);
+        },
     );
 }

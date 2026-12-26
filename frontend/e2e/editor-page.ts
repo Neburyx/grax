@@ -14,8 +14,17 @@ export const test = base.extend<{ app: Server }>({
     const server = await staticServer(APP);
     try {
       const { load, settled } = await watch(page.context(), server.origin);
-      const answer = await open(page, server.origin, load.errors);
+      // The read of the schema and the worker's file, which the page asks for as it loads: a case
+      // that loads the page again would break either off.
+      const asked = (path: RegExp) =>
+        page.context().waitForEvent('response', (response) => path.test(response.url()));
+      const [answer, ...late] = await Promise.all([
+        open(page, server.origin, load.errors),
+        asked(/\/schema$/),
+        asked(/\/assets\/worker-[^/]*$/),
+      ]);
       expect(answer?.headers()['content-security-policy']).toBe(POLICY);
+      await Promise.all(late.map((response) => response.finished()));
       await use(server);
       // Nothing was asked for beyond the page's own files, at the load or in use.
       expect(loadProblems(server, await settled())).toEqual([]);

@@ -77,7 +77,8 @@ pub trait Topology {
     ) -> Result<Self::Neighbors<'_>, TopologyError>;
 }
 
-/// Streaming neighbor cursor over one node's outgoing then incoming adjacency cursors.
+/// Streaming neighbor cursor over an outgoing then an incoming cursor: a node's adjacency, or the
+/// relationships joining a pair of nodes.
 ///
 /// Items are pulled one at a time from the storage cursors; nothing is buffered. A direction's
 /// cursor (and its governor charge) is dropped as soon as it reports its end, and both are dropped
@@ -138,7 +139,7 @@ impl<C> StoreCursor<'_, C> {
 pub enum Neighbors<'t, C = grax_storage::AdjCursor> {
     /// Streams from storage adjacency cursors.
     Store(Box<StoreCursor<'t, C>>),
-    /// An already-bounded item list (pair lookups and test fakes).
+    /// An already-bounded item list (test fakes).
     Owned(std::vec::IntoIter<Result<EdgeRef, TopologyError>>),
 }
 
@@ -255,20 +256,30 @@ impl<R: grax_storage::TopologyReadProduct> Topology for StoreProductTopology<R> 
         d: Direction,
         t: Option<RelTypeId>,
     ) -> Result<Self::Neighbors<'_>, TopologyError> {
+        let (a, b) = (from.get(), into.get());
         let ty = t.map(RelTypeId::get);
-        let mut items = Vec::new();
-        if matches!(d, Direction::Outgoing | Direction::Both) {
-            for (edge, ty) in self.read.pair(from.get(), into.get(), ty, true)? {
-                items.push(Ok(edge_ref(edge, into.get(), ty, Direction::Outgoing)));
+        let governor = self.governor.as_ref();
+        let out = match d {
+            Direction::Outgoing | Direction::Both => {
+                Some(self.read.pair_cursor(a, b, ty, true, governor)?)
             }
-        }
+            Direction::Incoming => None,
+        };
         // With `from == into` the incoming pass would find exactly the self-loops already emitted.
-        if matches!(d, Direction::Incoming) || (matches!(d, Direction::Both) && from != into) {
-            for (edge, ty) in self.read.pair(from.get(), into.get(), ty, false)? {
-                items.push(Ok(edge_ref(edge, into.get(), ty, Direction::Incoming)));
+        let inc = match d {
+            Direction::Both if from == into => None,
+            Direction::Incoming | Direction::Both => {
+                Some(self.read.pair_cursor(a, b, ty, false, governor)?)
             }
-        }
-        Ok(Neighbors::owned(items))
+            Direction::Outgoing => None,
+        };
+        Ok(Neighbors::Store(Box::new(StoreCursor {
+            out,
+            inc,
+            node: a,
+            skip_incoming_self_loops: false,
+            _borrow: PhantomData,
+        })))
     }
 }
 

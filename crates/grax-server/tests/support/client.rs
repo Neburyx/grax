@@ -1,7 +1,7 @@
 //! A Phase-5-only client classifier for ADR-037/049 outcome tests.
 //!
 //! This deliberately lives under `tests/support`: production client classification is deferred to
-//! Phase 6, and the server never returns or records `OutcomeUnknown`.
+//! Phase 6. The server answers `OUTCOME_UNKNOWN` only for a commit it cannot vouch for.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,7 +102,10 @@ impl TestClient {
         } else {
             let wire: WireErrorResponse =
                 from_json(text).expect("decode definitive typed error response");
-            ClientWriteOutcome::Failed(error_code_for_public_message(&wire.message))
+            match error_code_for_public_message(&wire.message) {
+                ErrorCode::OutcomeUnknown => ClientWriteOutcome::OutcomeUnknown,
+                code => ClientWriteOutcome::Failed(code),
+            }
         }
     }
 
@@ -118,7 +121,7 @@ impl TestClient {
 /// machine-readable discriminant lands in Slice 17. This test-only client reverses that allowlist so
 /// it can expose the requested `Failed(ErrorCode)` classification without changing `grax-wire`.
 fn error_code_for_public_message(message: &str) -> ErrorCode {
-    const CODES: [ErrorCode; 41] = [
+    const CODES: [ErrorCode; 42] = [
         ErrorCode::SyntaxError,
         ErrorCode::UnsupportedStatement,
         ErrorCode::UnsupportedVersion,
@@ -160,6 +163,7 @@ fn error_code_for_public_message(message: &str) -> ErrorCode {
         ErrorCode::SchedulerStopped,
         ErrorCode::StorageUnavailable,
         ErrorCode::NotPermitted,
+        ErrorCode::OutcomeUnknown,
     ];
 
     CODES

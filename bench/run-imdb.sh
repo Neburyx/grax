@@ -43,7 +43,7 @@ if (( WITH_UNWIND_LOAD )); then
   BUILD_BINS+=(--bin imdb-load-unwind)
 fi
 step "0. build (${BUILD_BINS[*]})"
-( cd "${CARGO_CWD:-/root/test}" && \
+( cd "${CARGO_CWD:-$ROOT}" && \
   cargo build --release --manifest-path "$ROOT/bench/graxbench/Cargo.toml" "${BUILD_BINS[@]}" )
 
 step "1. download IMDB non-commercial datasets (skips files already present)"

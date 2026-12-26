@@ -19,6 +19,8 @@ pub(crate) const DEFAULT_SHUTDOWN_LIMITS: BootstrapShutdownLimits = BootstrapShu
 
 pub(super) const DEFAULT_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(30);
 
+pub(super) const DEFAULT_SLOW_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl Default for BootstrapConfig {
     fn default() -> Self {
         Self::new(

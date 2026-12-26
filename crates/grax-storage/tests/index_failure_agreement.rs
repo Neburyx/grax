@@ -311,9 +311,8 @@ fn a_foreground_set_failing_a_progressed_building_generation_removes_the_stale_e
 }
 
 #[test]
-fn an_unencodable_write_against_an_online_generation_poisons_the_transaction_and_leaves_row_and_job_unchanged(
-) {
-    let (authority, owned) = open("agreement-online-poison");
+fn an_unencodable_write_against_an_online_generation_is_refused_and_leaves_row_and_job_unchanged() {
+    let (authority, owned) = open("agreement-online-refused");
     let db = owned.handle();
     let nodes: Vec<NodeId> = (0..4).map(|i| node(db, Value::Int(i))).collect();
     let indexed: Vec<Entry> = (0..4).map(|i| entry(i as i64, nodes[i])).collect();
@@ -338,17 +337,10 @@ fn an_unencodable_write_against_an_online_generation_poisons_the_transaction_and
         }
         other => panic!("expected IndexEncodingError, got {other:?}"),
     }
-    assert!(matches!(
-        w.create_node(vec![], Props::new()),
-        Err(StorageError::IndexEncodingError { .. })
-    ));
-    assert!(matches!(
-        w.commit().unwrap_err(),
-        StorageError::IndexEncodingError { .. }
-    ));
+    w.commit().unwrap();
     assert!(
-        db.node(earlier).unwrap().is_none(),
-        "the whole transaction aborted"
+        db.node(earlier).unwrap().is_some(),
+        "the create before the refused one is committed"
     );
 
     reg.assert_agreement(db, &online, "after the refused write");

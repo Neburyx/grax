@@ -1,7 +1,7 @@
 //! What the engine's own log says it wrote to table files, read after the store is closed.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::Path,
@@ -134,13 +134,19 @@ pub fn files(store: &Path) -> io::Result<Files> {
 /// Bytes of tables flushed, flushed at the open from the write-ahead log, and compacted.
 pub type Written = [u64; 3];
 
-/// What the tables the one open of the store since `before` wrote, and of those the tables
-/// finished from `mark` on.
-pub fn written(store: &Path, before: &Files, mark: u64) -> Result<(Written, Written), String> {
+/// Refuses a store whose log is not that of the one open since `before`.
+pub fn one_open(store: &Path, before: &Files) -> Result<(), String> {
     let now = files(store).map_err(|error| error.to_string())?;
     if !now.current || now.old != before.old + usize::from(before.current) {
         return Err("the engine's log was rotated in the run, or there is none".into());
     }
+    Ok(())
+}
+
+/// What the tables the one open of the store since `before` wrote, and of those the tables
+/// finished from `mark` on.
+pub fn written(store: &Path, before: &Files, mark: u64) -> Result<(Written, Written), String> {
+    one_open(store, before)?;
     let log = fs::read(store.join("LOG")).map_err(|error| error.to_string())?;
     let (mut whole, mut later) = (Written::default(), Written::default());
     for table in tables(&String::from_utf8_lossy(&log))? {
@@ -159,6 +165,74 @@ pub fn written(store: &Path, before: &Files, mark: u64) -> Result<(Written, Writ
         }
     }
     Ok((whole, later))
+}
+
+/// The bytes of the tables that the store's last open made, by its log.
+pub fn last_open_table_bytes(store: &Path) -> Result<u64, String> {
+    let log = fs::read(store.join("LOG")).map_err(|error| format!("the engine's log: {error}"))?;
+    let tables = tables(&String::from_utf8_lossy(&log))?;
+    let bytes = tables.iter().map(|table| table.bytes);
+    bytes
+        .into_iter()
+        .try_fold(0u64, |sum, bytes| sum.checked_add(bytes))
+        .ok_or_else(|| "more than 64 bits".into())
+}
+
+/// Refuses a store whose last open made a table from its write-ahead log: what the log held was
+/// not flushed when the store was closed before it. It reads that open's log and opens nothing.
+/// `old_logs` is how many logs of earlier opens the store must keep by now, so that a log read
+/// before the open in question is refused.
+pub fn reopened_clean(store: &Path, old_logs: usize) -> Result<(), String> {
+    let now = files(store).map_err(|error| format!("the engine's log: {error}"))?;
+    if !now.current || now.old != old_logs {
+        let found = now.old;
+        return Err(format!(
+            "the store was not opened again: it keeps {found} old logs, not {old_logs}"
+        ));
+    }
+    let log = fs::read(store.join("LOG")).map_err(|error| format!("the engine's log: {error}"))?;
+    let tables = tables(&String::from_utf8_lossy(&log))?;
+    if tables.iter().any(|table| table.origin == Origin::Recovery) {
+        return Err("the store was not closed: its last open flushed its write-ahead log".into());
+    }
+    Ok(())
+}
+
+/// Refuses the open whose log the store now holds if it made a table from the write-ahead log:
+/// what that log held was not flushed when the store was closed before. It is asked right after
+/// the open, whose recovery is then over; the log need not have ended.
+pub fn recovered_nothing(store: &Path) -> Result<(), String> {
+    let log = fs::read(store.join("LOG")).map_err(|error| format!("the engine's log: {error}"))?;
+    let log = String::from_utf8_lossy(&log);
+    // The engine writes this line, and all before it to the file, when an open is done.
+    let opening = log.split_once("DB pointer").filter(|(before, _)| {
+        before
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains("RocksDB version:"))
+    });
+    let Some((opening, _)) = opening else {
+        return Err("the engine's log does not tell of the whole open".into());
+    };
+    let mut recovery = BTreeSet::new();
+    for line in opening.lines() {
+        let Some((_, event)) = line.split_once("EVENT_LOG_v1 ") else {
+            continue;
+        };
+        let unread = || format!("an unreadable event in the engine's log: {event}");
+        let event: Value = serde_json::from_str(event).map_err(|_| unread())?;
+        let job = || event["job"].as_u64().ok_or_else(unread);
+        match event["event"].as_str() {
+            Some("recovery_started") => {
+                recovery.insert(job()?);
+            }
+            Some("table_file_creation") if recovery.contains(&job()?) => {
+                return Err("the last flush left writes behind: this open recovered them".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The folder a file is named in.

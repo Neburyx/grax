@@ -86,7 +86,7 @@ test('a statement past its deadline says the limit that the server had', async (
       // The button turns the switch on and runs nothing; it is there while the switch is off.
       await expect(readOnly(page)).toHaveAttribute('aria-checked', 'false');
       // Not in the status, which is read out as the answer's words.
-      await expect(card.getByRole('status').getByRole('button')).toHaveCount(0);
+      await expect(card.locator('div[role="status"]').getByRole('button')).toHaveCount(0);
       await offered(page).press('Enter');
       await expect(readOnly(page)).toHaveAttribute('aria-checked', 'true');
       await expect(offered(page)).toHaveCount(0);

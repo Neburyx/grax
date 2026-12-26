@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn fixture() -> (CampaignPlan, PathBuf) {
     let root = PathBuf::from(format!(
-        "/ins/phase0-2b-campaign-test-{}-{}",
+        "/bench/phase0-2b-campaign-test-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -68,7 +68,7 @@ fn fixture() -> (CampaignPlan, PathBuf) {
     let runner = seal_runner(RunnerIdentity {
         producing_revision: "a".repeat(40),
         tracked_dirty: false,
-        repository_path: "/ins/hellp".into(),
+        repository_path: "/bench/grax".into(),
         package: "rocksdb-spike-redb-baseline".into(),
         binary_sha256: "b".repeat(64),
         source_sha256: "c".repeat(64),
@@ -77,7 +77,7 @@ fn fixture() -> (CampaignPlan, PathBuf) {
         capture_sha256: String::new(),
     })
     .unwrap();
-    let capture = capture_live_host("campaign-focused-test", Path::new("/ins/hellp")).unwrap();
+    let capture = capture_live_host("campaign-focused-test", Path::new("/bench/grax")).unwrap();
     let preflight = HostPreflightRecord {
         schema_version: 1,
         kind: rocksdb_spike_redb_baseline::preflight::PREFLIGHT_KIND.into(),
@@ -86,7 +86,7 @@ fn fixture() -> (CampaignPlan, PathBuf) {
             .unwrap()
             .as_secs(),
         operator: "campaign-focused-test".into(),
-        checkout_path: "/ins/hellp".into(),
+        checkout_path: "/bench/grax".into(),
         repository_revision: "a".repeat(40),
         manifest_id: rocksdb_spike_redb_baseline::provenance::HOST_MANIFEST_ID.into(),
         manifest_publication_commit:
@@ -111,7 +111,7 @@ fn fixture() -> (CampaignPlan, PathBuf) {
             campaign_id: "fixture".into(),
             artifact_dir: artifacts,
             database_dir,
-            repository: PathBuf::from("/ins/hellp"),
+            repository: PathBuf::from("/bench/grax"),
             operator: "campaign-focused-test".into(),
             device_name: "nvme1n1".into(),
             redb_cache_bytes: 4 * 1024 * 1024 * 1024,
@@ -122,7 +122,7 @@ fn fixture() -> (CampaignPlan, PathBuf) {
                 .into(),
             initial_preflight_sha256: preflight_id.sha256,
             runner_executable: PathBuf::from(
-                "/ins/hellp/spikes/rocksdb-spike/target/release/redb-baseline",
+                "/bench/grax/spikes/rocksdb-spike/target/release/redb-baseline",
             ),
             runner,
             slots,
@@ -269,7 +269,7 @@ fn a_published_plan_still_cannot_finalize_partial_evidence() {
 #[test]
 fn campaign_surface_has_no_rocksdb_or_matrix_reduction_switch() {
     let source = std::fs::read_to_string(Path::new(
-        "/ins/hellp/spikes/rocksdb-spike/redb-baseline/src/campaign.rs",
+        "/bench/grax/spikes/rocksdb-spike/redb-baseline/src/campaign.rs",
     ))
     .unwrap();
     for prohibited in [

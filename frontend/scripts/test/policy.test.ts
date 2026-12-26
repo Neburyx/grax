@@ -348,7 +348,8 @@ describe('the edges of applications', () => {
   it('accepts what the application and the language package are built on', () => {
     const local = { '@grax/client': 'workspace:*', '@grax/language': 'workspace:*' };
     expect(refused('apps/browser', { ...local, react: '19.3.1' })).toEqual([]);
-    expect(refused('packages/language', { '@codemirror/view': '6.44.4' })).toEqual([]);
+    const editor = { '@codemirror/view': '6.44.4', '@codemirror/autocomplete': '6.20.4' };
+    expect(refused('packages/language', editor)).toEqual([]);
   });
 
   it.each([
@@ -356,6 +357,7 @@ describe('the edges of applications', () => {
     ['packages/language', { react: '19.3.1' }],
     ['packages/language', { '@grax/client': 'workspace:*' }],
     ['apps/browser', { vite: '8.4.5' }],
+    ['apps/browser', { '@codemirror/autocomplete': '6.20.4' }],
     ['apps/browser', { '@grax/browser': 'workspace:*' }],
     ['apps/other', { react: '19.3.1' }],
     ['tools/x', { react: '19.3.1' }],

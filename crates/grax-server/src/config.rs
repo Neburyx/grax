@@ -27,6 +27,11 @@ const REASON_ZERO_READ_CONCURRENCY: &str = "max_read_concurrency must be greater
 /// The reason when `batch_channel_capacity == 0` — a zero-capacity bounded `tokio::sync::mpsc`
 /// channel panics on construction (Slice 10a).
 const REASON_ZERO_BATCH_CAPACITY: &str = "batch_channel_capacity must be greater than zero";
+/// The reason when `max_batch_bytes == 0` — no row fits, so every read would be refused.
+const REASON_ZERO_BATCH_BYTES: &str = "max_batch_bytes must be greater than zero";
+/// The reason when `slow_client_timeout` is zero — a read would be cancelled the first time its row
+/// channel is full, however fast the client.
+const REASON_ZERO_SLOW_CLIENT_TIMEOUT: &str = "slow_client_timeout must be greater than zero";
 /// The reason when `max_inflight_reads == 0` — a zero-permit admission semaphore would reject every
 /// read (Slice 10b).
 const REASON_ZERO_INFLIGHT: &str = "max_inflight_reads must be greater than zero";
@@ -84,7 +89,7 @@ const REASON_FRACTIONAL_QUERY_DEADLINE: &str =
     "query deadline policy must use exact whole milliseconds";
 const REASON_QUERY_DEADLINE_TOO_LARGE: &str =
     "query deadline policy exceeds the u64 millisecond maximum";
-const REASON_INVERTED_QUERY_DEADLINE: &str =
+pub(crate) const REASON_INVERTED_QUERY_DEADLINE: &str =
     "default_query_deadline must not exceed max_query_deadline";
 
 /// The transport-neutral server tuning surface (Phase 5 Slice 09b). Constructed by a host embedding
@@ -101,9 +106,10 @@ pub struct ServerConfig {
     /// Slice 09: it must not exceed the database's `max_open_read_txns`, and it is a term in ADR-070's
     /// concurrency-covering memory inequality.
     pub max_read_concurrency: usize,
-    /// The bound on TOTAL in-flight reads — queued PLUS actively executing (not waiting-only): the FIFO
-    /// admission cap enforced by the bounded admission gate (Slice 10b). **Validated** intrinsically
-    /// (non-zero, within `tokio::sync::Semaphore::MAX_PERMITS`; `< max_read_concurrency` is allowed).
+    /// The bound on TOTAL in-flight reads — queued, actively executing, or holding a buffered answer
+    /// not yet sent: the FIFO admission cap enforced by the bounded admission gate (Slice 10b).
+    /// **Validated** intrinsically (non-zero, within `tokio::sync::Semaphore::MAX_PERMITS`;
+    /// `< max_read_concurrency` is allowed).
     pub max_inflight_reads: usize,
     /// The per-query memory budget, in bytes. **Validated** in Slice 09 as the multiplicand of the
     /// ADR-070 concurrency-covering term (`max_read_concurrency * min_per_query_budget`).
@@ -136,7 +142,9 @@ pub struct ServerConfig {
     pub batch_channel_capacity: usize,
     /// The maximum serialized batch size, in bytes (Slice 15/wire). Defined-not-used in Slice 09.
     pub max_batch_bytes: usize,
-    /// The slow-client timeout that reclaims a read slot (Slice 15). Defined-not-used in Slice 09.
+    /// How long a response may wait for its client to take more of it before the read is released
+    /// and, where nothing more is taken, the connection closed. For a read handle consumed
+    /// directly, how long its row channel may stay full before the read is cancelled.
     pub slow_client_timeout: Duration,
     /// The programmatic deadline applied when a query request supplies no explicit duration.
     /// S3a-e/S3a-f later map validated `grax.toml` schema-v1 input onto this already-live field.
@@ -195,7 +203,8 @@ impl ServerConfig {
     ///    max_read_concurrency` is ALLOWED (the inflight cap just becomes the tighter bound);
     ///    `max_write_queue_depth` (Slice 11b) must be non-zero (a zero-capacity `sync_channel` is a
     ///    rendezvous channel, so bounded FIFO write submission would reject nearly every write) and
-    ///    within [`MAX_WRITE_QUEUE_DEPTH`]. Checked FIRST so a structurally-broken knob is a clean
+    ///    within [`MAX_WRITE_QUEUE_DEPTH`]; `max_batch_bytes` and `slow_client_timeout` must be non-zero
+    ///    (zero would refuse every row, or cancel a read at its first full channel). Checked FIRST so a structurally-broken knob is a clean
     ///    `InvalidServerConfig` regardless of capacity, never a later runtime panic.
     /// 1. **deadline policy** — default and maximum must be nonzero, exact whole milliseconds,
     ///    losslessly representable as `u64` milliseconds, and ordered default <= maximum.
@@ -264,6 +273,14 @@ impl ServerConfig {
         if self.max_write_batch_size > self.max_write_queue_depth {
             return Err(grax::Error::InvalidServerConfig(
                 REASON_WRITE_BATCH_EXCEEDS_QUEUE,
+            ));
+        }
+        if self.max_batch_bytes == 0 {
+            return Err(grax::Error::InvalidServerConfig(REASON_ZERO_BATCH_BYTES));
+        }
+        if self.slow_client_timeout.is_zero() {
+            return Err(grax::Error::InvalidServerConfig(
+                REASON_ZERO_SLOW_CLIENT_TIMEOUT,
             ));
         }
         self.validate_query_deadline_policy()?;

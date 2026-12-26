@@ -1,8 +1,10 @@
 import { memo, type RefObject, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { LINE, type Lines, lineAt, lineCount, lineShown, planLines } from '../format/json.ts';
 import { bounded } from '../format/text.ts';
-import type { Entry } from '../state/controller.ts';
+import type { Controller, Entry } from '../state/controller.ts';
+import { CardPin } from './card-pin.tsx';
 import { DbStatement, DbText } from './db-text.tsx';
+import { Download } from './download.tsx';
 import { JsonView } from './json-view.tsx';
 import { boxOf, EndMark } from './mark.tsx';
 import { type View, Views } from './views.tsx';
@@ -47,6 +49,7 @@ interface Props {
   onStop: (id: number) => void;
   onClose: (id: number) => void;
   onPut: (statement: string) => void;
+  controller: Controller;
 }
 
 interface StopProps {
@@ -82,7 +85,7 @@ function useLines({ table, plan, count = 0, end }: Entry): Lines | undefined {
  * it was scrolled to.
  */
 export const Card = memo(function Card(props: Props) {
-  const { entry, offers, onReadOnly, onStop, onClose, onPut } = props;
+  const { entry, offers, onReadOnly, onStop, onClose, onPut, controller } = props;
   const { id, statement, readOnly, end, table, count, stopping = false } = entry;
   const lines = useLines(entry);
   const [folded, setFolded] = useState(false);
@@ -189,6 +192,8 @@ export const Card = memo(function Card(props: Props) {
           >
             Close
           </button>
+          <Download entry={entry} />
+          <CardPin entry={entry} controller={controller} />
           {/* It runs nothing. It goes once pressed, and the focus stays with the card: last in the
               row, so that no other button moves to where it was. */}
           {offers && (

@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::config::REASON_INVERTED_QUERY_DEADLINE;
 use crate::{GrpcConfig, HttpConfig, ListenerError, ServerConfig};
 
 use super::path::{classify_database_path, resolve_backup_root};
@@ -17,6 +18,8 @@ const MIN_SHUTDOWN_LIMIT: Duration = Duration::from_millis(1);
 const MAX_SHUTDOWN_LIMIT: Duration = Duration::from_secs(3600);
 const MIN_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(1);
 const MAX_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(3600);
+const MIN_SLOW_CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_SLOW_CLIENT_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// A bounded bootstrap listener preflight failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,9 +72,12 @@ pub enum BootstrapValidationError {
     Listener(BootstrapListenerError),
     /// The explicit logging policy was invalid.
     Logging(BootstrapLoggingError),
-    /// The query deadline policy was zero, unrepresentable, fractional, or inverted, or a
-    /// shutdown limit was outside 1 ms to 1 h, or the close time limit outside 1 s to 1 h.
+    /// The query deadline policy was zero, unrepresentable or fractional, or a shutdown
+    /// limit was outside 1 ms to 1 h, or the close time limit or the slow-client limit outside
+    /// 1 s to 1 h.
     DeadlinePolicy,
+    /// The default query deadline that was set is above the maximum.
+    DefaultDeadlineAboveMaximum,
 }
 
 impl fmt::Display for BootstrapValidationError {
@@ -83,6 +89,9 @@ impl fmt::Display for BootstrapValidationError {
             Self::Listener(_) => "invalid bootstrap listener policy",
             Self::Logging(_) => "invalid bootstrap logging policy",
             Self::DeadlinePolicy => "invalid bootstrap deadline policy",
+            Self::DefaultDeadlineAboveMaximum => {
+                "query.default_deadline_ms is above query.max_deadline_ms"
+            }
         };
         f.write_str(message)
     }
@@ -96,7 +105,7 @@ impl std::error::Error for BootstrapValidationError {
             Self::DatabasePath(error) => Some(error),
             Self::Listener(error) => Some(error),
             Self::Logging(error) => Some(error),
-            Self::DeadlinePolicy => None,
+            Self::DeadlinePolicy | Self::DefaultDeadlineAboveMaximum => None,
         }
     }
 }
@@ -251,7 +260,12 @@ pub(crate) fn classify_bootstrap(
     config
         .server_config()
         .validate_query_deadline_policy()
-        .map_err(|_| BootstrapValidationError::DeadlinePolicy)?;
+        .map_err(|error| match error {
+            grax::Error::InvalidServerConfig(REASON_INVERTED_QUERY_DEADLINE) => {
+                BootstrapValidationError::DefaultDeadlineAboveMaximum
+            }
+            _ => BootstrapValidationError::DeadlinePolicy,
+        })?;
     if !config
         .shutdown
         .0
@@ -261,6 +275,9 @@ pub(crate) fn classify_bootstrap(
         return Err(BootstrapValidationError::DeadlinePolicy.into());
     }
     if !(MIN_CLOSE_TIME_LIMIT..=MAX_CLOSE_TIME_LIMIT).contains(&config.close_time_limit) {
+        return Err(BootstrapValidationError::DeadlinePolicy.into());
+    }
+    if !(MIN_SLOW_CLIENT_TIMEOUT..=MAX_SLOW_CLIENT_TIMEOUT).contains(&config.slow_client_timeout) {
         return Err(BootstrapValidationError::DeadlinePolicy.into());
     }
 
@@ -641,18 +658,19 @@ mod tests {
             assert_plan_failure(invocation, &[], &invalid_logging),
             BootstrapValidationError::Logging(BootstrapLoggingError::InvalidFilter)
         );
-        for invalid_deadline in [
-            vec![BootstrapOverride::new("query.default_deadline_ms", "0")],
-            vec![
-                BootstrapOverride::new("query.default_deadline_ms", "30"),
-                BootstrapOverride::new("query.max_deadline_ms", "20"),
-            ],
-        ] {
-            assert_eq!(
-                assert_plan_failure(invocation, &[], &invalid_deadline),
-                BootstrapValidationError::DeadlinePolicy
-            );
-        }
+        let zero_deadline = [BootstrapOverride::new("query.default_deadline_ms", "0")];
+        assert_eq!(
+            assert_plan_failure(invocation, &[], &zero_deadline),
+            BootstrapValidationError::DeadlinePolicy
+        );
+        let inverted_deadline = [
+            BootstrapOverride::new("query.default_deadline_ms", "30"),
+            BootstrapOverride::new("query.max_deadline_ms", "20"),
+        ];
+        assert_eq!(
+            assert_plan_failure(invocation, &[], &inverted_deadline),
+            BootstrapValidationError::DefaultDeadlineAboveMaximum
+        );
     }
 
     #[test]

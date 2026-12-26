@@ -15,8 +15,11 @@ use serde_json::value::RawValue;
 use crate::codec::{serde_message, wire_error};
 use crate::WireError;
 
-const TAG_KEY: &str = "$grax";
-const PAYLOAD_KEY: &str = "v";
+pub(crate) const TAG_KEY: &str = "$grax";
+pub(crate) const PAYLOAD_KEY: &str = "v";
+pub(crate) const NODE_MEMBERS: [&str; 4] = ["db", "id", "labels", "props"];
+pub(crate) const EDGE_MEMBERS: [&str; 6] = ["db", "id", "type", "src", "dst", "props"];
+pub(crate) const PATH_MEMBERS: [&str; 3] = ["db", "nodes", "edges"];
 /// A user map with a key starting with this prefix must travel inside the `map` escape.
 pub(crate) const RESERVED_PREFIX: &str = "$grax";
 /// 2^53 − 1: the largest integer magnitude a JSON number carries exactly in JavaScript.
@@ -295,7 +298,7 @@ impl Serialize for EntityPayload<'_> {
     }
 }
 
-fn uuid_string(db: DatabaseId) -> String {
+pub(crate) fn uuid_string(db: DatabaseId) -> String {
     format!("{:032x}", db.0)
 }
 
@@ -545,7 +548,7 @@ fn decode_map_escape(payload: RawJson<'_>, depth: usize) -> Result<WireCell, Wir
 }
 
 fn decode_node(payload: RawJson<'_>, depth: usize) -> Result<WireCell, WireError> {
-    let [db, id, labels, props] = entity_members(payload, ["db", "id", "labels", "props"])?;
+    let [db, id, labels, props] = entity_members(payload, NODE_MEMBERS)?;
     Ok(WireCell::Node(WireNode {
         db: decode_uuid(db)?,
         id: NodeId(decode_id(id)?),
@@ -555,8 +558,7 @@ fn decode_node(payload: RawJson<'_>, depth: usize) -> Result<WireCell, WireError
 }
 
 fn decode_edge(payload: RawJson<'_>, depth: usize) -> Result<WireCell, WireError> {
-    let [db, id, ty, src, dst, props] =
-        entity_members(payload, ["db", "id", "type", "src", "dst", "props"])?;
+    let [db, id, ty, src, dst, props] = entity_members(payload, EDGE_MEMBERS)?;
     Ok(WireCell::Edge(WireEdge {
         db: decode_uuid(db)?,
         id: EdgeId(decode_id(id)?),
@@ -568,7 +570,7 @@ fn decode_edge(payload: RawJson<'_>, depth: usize) -> Result<WireCell, WireError
 }
 
 fn decode_path(payload: RawJson<'_>) -> Result<WireCell, WireError> {
-    let [db, nodes, edges] = entity_members(payload, ["db", "nodes", "edges"])?;
+    let [db, nodes, edges] = entity_members(payload, PATH_MEMBERS)?;
     let path = WirePath {
         db: decode_uuid(db)?,
         nodes: decode_array(nodes, |id| decode_id(id).map(NodeId))?,
@@ -604,7 +606,7 @@ fn decode_string(span: &RawValue) -> Result<String, WireError> {
 }
 
 /// Lowercase 32-hex, no dashes.
-fn decode_uuid(span: &RawValue) -> Result<DatabaseId, WireError> {
+pub(crate) fn decode_uuid(span: &RawValue) -> Result<DatabaseId, WireError> {
     let s = decode_string(span)?;
     let canonical = s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     match u128::from_str_radix(&s, 16) {

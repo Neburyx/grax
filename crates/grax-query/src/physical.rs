@@ -38,14 +38,15 @@ use grax_index::{Index, IndexKey, SelectedIndex};
 use crate::ast::Expr;
 use crate::bind::{
     BoundCreateClause, BoundCreateIndexStatement, BoundDeleteClause, BoundDropIndexStatement,
-    BoundPropKey, BoundRelType, BoundRemoveClause, BoundSetClause, BoundValueAnchor, Slot,
+    BoundLabel, BoundPropKey, BoundRelType, BoundRemoveClause, BoundSetClause, BoundValueAnchor,
+    Slot,
 };
 use crate::logical::{
     AggregateItem, LogicalParsedStatement, LogicalPlan, LogicalQuery, LogicalRelationship,
     LogicalStatement, PatternGraphPlan, PlanStep, SeedKind, SelectionState,
 };
 use crate::optimize::{index_seek_candidate, slot_known_labels, SeekAtom, SeekSource, ValueSource};
-use crate::pattern::Direction as PatternDirection;
+use crate::pattern::{Direction as PatternDirection, VarLength};
 use crate::span::Span;
 use crate::statement::{OrderItem, ReturnItem, StatementModifier};
 
@@ -118,7 +119,8 @@ pub enum PhysicalOp {
     Unit { span: Span },
     /// [`PatternGraphPlan::has_unknown_name`] was true — some label/rel-type/prop-key the pattern
     /// names was never interned, so this segment's whole pattern is *provably* unmatchable (a name
-    /// nothing in storage could ever carry). Short-circuits to zero rows instead of scanning at all.
+    /// nothing in storage could ever carry). The exception is a relationship whose range starts at
+    /// zero, which needs none of the names it gives. Short-circuits to zero rows instead of scanning at all.
     /// `child` (Core-P6B sub-slice 4a) is `Some` only when this same segment also opens with
     /// `UNWIND` (`PatternGraphPlan::driving`) — a fully self-contained `ApplyUnwind` node (its own
     /// `child` already correctly `None`/`Some(Unit)`), never overwritten or repurposed. `EmptyScan`
@@ -150,6 +152,9 @@ pub enum PhysicalOp {
     /// marker-routed shape refusing).
     Unsupported {
         reason: &'static str,
+        /// The label and property pairs, any of which an online index would have to cover; empty
+        /// when the refusal is not for want of an index.
+        unindexed: Vec<(BoundLabel, BoundPropKey)>,
         child: Option<Box<PhysicalOp>>,
         span: Span,
     },
@@ -182,8 +187,8 @@ pub enum PhysicalOp {
         child: Option<Box<PhysicalOp>>,
         span: Span,
     },
-    /// A `SeedKind::Carried` slot's own inline pattern-property filters (`WITH a MATCH (a {x:1})-
-    /// [:R]->(b)`) — that slot gets no scan node of its own (its value is already in the row) and,
+    /// What the pattern says about a `SeedKind::Carried` slot: its labels and its own inline
+    /// pattern-property filters (`WITH a MATCH (a:L {x:1})-[:R]->(b)`) — that slot gets no scan node of its own (its value is already in the row) and,
     /// unlike a `SeedKind::Build` slot, is not guaranteed to ever be the target of a later `Close`
     /// either (it can just as well drive an ordinary `Expand`), so there is nowhere else in the
     /// tree to attach them. `child` is `Unit` when this is the very first thing in the walk, or
@@ -195,6 +200,8 @@ pub enum PhysicalOp {
         /// operator, this node has no other slot field). `pushed_where` conjuncts reference their
         /// variables by name and are self-contained, but `prop_filters` are keyed by property alone.
         slot: Slot,
+        /// Every label the pattern requires on `slot`.
+        labels: Vec<LabelId>,
         prop_filters: Vec<(BoundPropKey, Expr)>,
         pushed_where: Vec<Expr>,
         span: Span,
@@ -258,6 +265,8 @@ pub enum PhysicalOp {
         /// drives the scan and the rest land in `residual_labels`), a non-seed target has no
         /// driving label at all — so *all* its required labels are residual and live here.
         to_labels: Vec<LabelId>,
+        /// The `MATCH` clause it belongs to, within which it uses a relationship once.
+        clause: u32,
         span: Span,
     },
     /// Fixed-length, both endpoints already bound when scheduled (a cycle/repeated-variable
@@ -282,6 +291,8 @@ pub enum PhysicalOp {
         to_pushed_where: Vec<Expr>,
         /// See [`Self::Expand::to_labels`] — same semantics for a closing step's target.
         to_labels: Vec<LabelId>,
+        /// The `MATCH` clause it belongs to, within which it uses a relationship once.
+        clause: u32,
         span: Span,
     },
     /// Variable-length, either target shape (`VarTarget::Any`/`Node`/`Set` — "`VarLengthExpandInto`"
@@ -313,6 +324,8 @@ pub enum PhysicalOp {
         to_pushed_where: Vec<Expr>,
         /// See [`Self::Expand::to_labels`] — same semantics for a variable-length step's terminal.
         to_labels: Vec<LabelId>,
+        /// The `MATCH` clause it belongs to, within which it uses a relationship once.
+        clause: u32,
         span: Span,
     },
 }
@@ -449,10 +462,12 @@ fn lower_physical_plan(plan: LogicalPlan, index: &impl Index) -> PhysicalPlan {
         // `max_slot_op`/`collect_params_op`/`EXPLAIN`.
         LogicalPlan::Unsupported {
             reason,
+            unindexed,
             driving,
             span,
         } => PhysicalPlan::Scan(PhysicalOp::Unsupported {
             reason,
+            unindexed,
             child: lower_driving_unwind(&driving).map(Box::new),
             span,
         }),
@@ -530,6 +545,7 @@ fn lower_physical_plan(plan: LogicalPlan, index: &impl Index) -> PhysicalPlan {
             } else if !value_anchor_selection_is_exact(&graph, &value_anchors) {
                 PhysicalPlan::Scan(PhysicalOp::Unsupported {
                     reason: crate::logical::INDEPENDENT_ANCHOR_UNSUPPORTED,
+                    unindexed: unindexed_anchors(&graph, &value_anchors, index),
                     // A same-segment generator must remain structurally visible on the refusal
                     // path too: missing/offline index selection cannot erase its parameter/slot
                     // from prevalidation, EXPLAIN, or bounded-plan walks.
@@ -670,6 +686,51 @@ fn value_anchor_selection_is_exact(graph: &PatternGraphPlan, anchors: &[BoundVal
             .all(|slot| value_anchor_winner_is_exact(graph, anchors, *slot))
 }
 
+/// The pairs that would serve the first anchored node that no online index covers. One node only,
+/// so that the pairs are alternatives.
+fn unindexed_anchors(
+    graph: &PatternGraphPlan,
+    anchors: &[BoundValueAnchor],
+    index: &impl Index,
+) -> Vec<(BoundLabel, BoundPropKey)> {
+    for anchor in anchors {
+        let slot = anchor.target_slot;
+        let of_node = || {
+            anchors
+                .iter()
+                .filter(move |other| other.target_slot == slot)
+        };
+        let served = slot_known_labels(graph, slot).into_iter().any(|label| {
+            of_node().any(|other| {
+                index.is_online(IndexKey {
+                    label,
+                    prop: other.target_property,
+                })
+            })
+        });
+        if served {
+            continue;
+        }
+        let labels = graph
+            .scans
+            .iter()
+            .filter(|scan| scan.slot == slot)
+            .flat_map(|scan| scan.labels.iter());
+        let wanted: Vec<_> = labels
+            .flat_map(|label| {
+                of_node().map(move |other| {
+                    let property = BoundPropKey::Known(other.target_property);
+                    (label.clone(), property)
+                })
+            })
+            .collect();
+        if !wanted.is_empty() {
+            return wanted;
+        }
+    }
+    Vec::new()
+}
+
 fn to_topology_direction(d: PatternDirection) -> TopoDirection {
     match d {
         PatternDirection::Outgoing => TopoDirection::Outgoing,
@@ -808,6 +869,15 @@ fn driving_side(
     }
 }
 
+/// The range's upper end. A type the store does not know matches no relationship, so a range that
+/// reaches this point with one (it starts at zero) stops there.
+fn longest_path(rel: &LogicalRelationship, range: &VarLength) -> Option<i64> {
+    match rel.rel_type {
+        BoundRelType::Unknown(_) => Some(0),
+        _ => range.max,
+    }
+}
+
 fn lower_expand(
     graph: &PatternGraphPlan,
     rel: &LogicalRelationship,
@@ -831,7 +901,7 @@ fn lower_expand(
             edge: rel.slot,
             edge_order,
             min: var_length.min,
-            max: var_length.max,
+            max: longest_path(rel, var_length),
             rel_type: rel.rel_type.clone(),
             direction,
             edge_prop_filters: rel.prop_filters.clone(),
@@ -840,6 +910,7 @@ fn lower_expand(
             to_pushed_where,
             to_labels,
             span: rel.span,
+            clause: rel.clause,
         };
     }
     PhysicalOp::Expand {
@@ -855,6 +926,7 @@ fn lower_expand(
         to_pushed_where,
         to_labels,
         span: rel.span,
+        clause: rel.clause,
     }
 }
 
@@ -866,7 +938,12 @@ fn lower_close(
     build_targets: &HashMap<Slot, (SelectedIndex, SeekSource)>,
 ) -> PhysicalOp {
     let (from, to, direction) = driving_side(rel, bound_slots);
-    let target = match build_targets.get(&to) {
+    // A build set stands in for `to` only until a hop has bound it: every later hop closes on that
+    // node.
+    let build = build_targets
+        .get(&to)
+        .filter(|_| !bound_slots.contains(&to));
+    let target = match build {
         Some((selected, seek)) => PhysicalCloseTarget::BuildSet {
             key: selected.key,
             selected: *selected,
@@ -908,7 +985,7 @@ fn lower_close(
             edge: rel.slot,
             edge_order,
             min: var_length.min,
-            max: var_length.max,
+            max: longest_path(rel, var_length),
             rel_type: rel.rel_type.clone(),
             direction,
             edge_prop_filters: rel.prop_filters.clone(),
@@ -917,6 +994,7 @@ fn lower_close(
             to_pushed_where,
             to_labels,
             span: rel.span,
+            clause: rel.clause,
         };
     }
     PhysicalOp::ExpandInto {
@@ -932,6 +1010,7 @@ fn lower_close(
         to_pushed_where,
         to_labels,
         span: rel.span,
+        clause: rel.clause,
     }
 }
 
@@ -1078,18 +1157,20 @@ fn lower_pattern_inner(
                 // (whose own filters are picked up at its eventual closing step, since `to_prop_
                 // filters` is fetched unconditionally there), a carried slot may *never* be the
                 // target of any `Close` in this pattern (it can just as well be the driving side of
-                // an ordinary `Expand`) -- so its own inline filters, if any, have nowhere else to
-                // attach and must be checked here, wrapping whatever `current` already is (or a
+                // an ordinary `Expand`) -- so its labels and inline filters, if any, have nowhere
+                // else to attach and must be checked here, wrapping whatever `current` already is (or a
                 // fresh `Unit` if this is the very first thing in the walk).
                 bound_slots.insert(*slot);
                 let (pf, pw, span) = collect_scan_filters(graph, *slot);
+                let labels = slot_known_labels(graph, *slot);
                 let base = current.take().unwrap_or(PhysicalOp::Unit { span });
-                current = Some(if pf.is_empty() && pw.is_empty() {
+                current = Some(if labels.is_empty() && pf.is_empty() && pw.is_empty() {
                     base
                 } else {
                     PhysicalOp::ResidualFilter {
                         child: Box::new(base),
                         slot: *slot,
+                        labels,
                         prop_filters: pf,
                         pushed_where: pw,
                         span,

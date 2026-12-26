@@ -301,7 +301,7 @@ fn rel_property_residual_filters_on_the_edge() {
 #[test]
 fn relationship_uniqueness_holds_end_to_end() {
     // One undirected-usable edge a—b. A 2-hop `Both` walk from a must not return to a by reusing
-    // that same edge (ADR-040 whole-pattern uniqueness), so the pattern yields no rows.
+    // that same edge (ADR-040: a clause uses a relationship once), so the pattern yields no rows.
     let authority =
         TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("uniqueness").unwrap());
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
@@ -1983,4 +1983,27 @@ fn skip_and_limit_take_parameters_and_constant_expressions() {
                    RETURN n";
         assert_eq!(rows(src), vec![40]);
     });
+}
+
+/// `LIMIT` under an aggregate ends without pulling its input again.
+#[test]
+fn a_limit_under_an_aggregate_counts_the_one_collected_row() {
+    let target = TemporaryDatabaseTarget::reserve("limit-under-aggregate").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    let s = schema(db);
+    for name in ["a", "b"] {
+        let name = (s.name, Value::Str(name.to_owned()));
+        db.create_node(vec![s.person], props(&[name]))
+            .expect("node");
+    }
+    for src in [
+        "MATCH (n) WITH collect(n.name) AS xs LIMIT 1 RETURN count(*)",
+        "MATCH (n) WITH collect(n.name) AS xs ORDER BY xs LIMIT 1 RETURN count(*)",
+    ] {
+        let rs = run_with(db, src, &HashMap::new(), Caps::default()).expect(src);
+        assert_eq!(format!("{:?}", rs.rows), "[[Value(Int(1))]]", "{src}");
+    }
 }

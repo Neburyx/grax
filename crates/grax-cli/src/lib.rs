@@ -116,6 +116,12 @@ pub trait OutputSink {
     /// Write `text` followed by exactly one newline to the result channel, then flush.
     fn write_line_out(&mut self, text: &str) -> std::io::Result<()>;
 
+    /// [`OutputSink::write_line_out`] for a statement's result, which formats itself piece by piece.
+    /// A sink that writes to a stream overrides this so the result is never held as one string.
+    fn write_result(&mut self, result: &dyn std::fmt::Display) -> std::io::Result<()> {
+        self.write_line_out(&result.to_string())
+    }
+
     /// Write `text` followed by exactly one newline to the diagnostic channel. Infallible, matching
     /// `eprintln!`.
     fn write_line_err(&mut self, text: &str);
@@ -347,4 +353,19 @@ pub fn execute_terminal(
     tap: &ObservationTap,
 ) -> std::process::ExitCode {
     application::execute_terminal(target, terminal, out, tap)
+}
+
+/// Starts a thread that runs a statement, with the stack one needs.
+///
+/// # Panics
+///
+/// If the thread cannot be started, as `std::thread::spawn` does.
+pub(crate) fn spawn_statement_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new()
+        .name("grax-statement".to_owned())
+        .stack_size(grax_core::STATEMENT_THREAD_STACK_BYTES)
+        .spawn(work)
+        .expect("spawn a statement thread")
 }

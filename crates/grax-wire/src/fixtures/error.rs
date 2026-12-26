@@ -6,7 +6,10 @@ use grax_core::ErrorCode;
 use super::build::{json_case, protobuf_bytes_case};
 use super::{FixtureCase, FixtureFamily};
 use crate::proto::{self, ErrorDetail};
-use crate::{to_json, WireErrorCode, WireErrorResponse, WireVersion, WIRE_VERSION};
+use crate::{
+    to_json, WireErrorCode, WireErrorResponse, WirePlanDocument, WirePlanNode, WireVersion,
+    WIRE_VERSION,
+};
 
 /// The listed codes; the `match` has no wildcard, so a variant left out fails to compile here.
 macro_rules! all_wire_error_codes_exhaustive {
@@ -64,6 +67,7 @@ pub(super) fn cases() -> Vec<FixtureCase> {
         SchedulerStopped,
         StorageUnavailable,
         NotPermitted,
+        OutcomeUnknown,
     );
     let mut cases = Vec::new();
     for code in codes {
@@ -88,7 +92,44 @@ pub(super) fn cases() -> Vec<FixtureCase> {
             proto::encode_error_detail(&detail),
         ));
     }
+    deadline_with_partial_plan(&mut cases);
     cases
+}
+
+/// A deadline that passed before commit, with the plan the statement would have run.
+fn deadline_with_partial_plan(cases: &mut Vec<FixtureCase>) {
+    let name = "deadline_exceeded_with_partial_plan";
+    let code = WireErrorCode::DeadlineExceeded;
+    let message = ErrorCode::from(code).public_message().to_owned();
+    let plan = WirePlanDocument {
+        segments: vec![WirePlanNode {
+            id: 0,
+            name: "Unit".to_owned(),
+            args: Vec::new(),
+            children: Vec::new(),
+            profile: None,
+        }],
+    };
+    let detail = ErrorDetail {
+        format_version: WIRE_VERSION.0,
+        code: i32::from(proto::wire_error_code_to_proto(code)),
+        message: message.clone(),
+        partial_plan: Some(
+            proto::wire_plan_document_to_proto_checked(&plan).expect("a shallow plan converts"),
+        ),
+    };
+    let response = WireErrorResponse {
+        format_version: WireVersion::CURRENT,
+        code,
+        message,
+        partial_plan: Some(plan),
+    };
+    cases.push(json_case(FixtureFamily::Error, name, &response));
+    cases.push(protobuf_bytes_case(
+        FixtureFamily::Error,
+        name,
+        proto::encode_error_detail(&detail),
+    ));
 }
 
 /// The wire spelling (`"SYNTAX_ERROR"`), unquoted and lower-cased.

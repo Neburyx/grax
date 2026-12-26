@@ -10,3 +10,4 @@ export {
 export { newQueryHandle } from './handle.ts';
 export { classify, type State } from './outcome.ts';
 export type { Failure, Released, RunEnd } from './protocol.ts';
+export { readSchema, type SchemaRead } from './schema.ts';

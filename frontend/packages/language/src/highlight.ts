@@ -5,10 +5,7 @@ import {
   EditorView,
   highlightSpecialChars,
 } from '@codemirror/view';
-import { type Kind, tokens } from './tokens.ts';
-
-/** The length, in UTF-16 units, above which nothing is coloured. */
-export const LIMIT = 100_000;
+import { type Kind, LIMIT, tokens } from './tokens.ts';
 
 const mark = (kind: Kind) => Decoration.mark({ class: `tok-${kind}` });
 const MARKS = {

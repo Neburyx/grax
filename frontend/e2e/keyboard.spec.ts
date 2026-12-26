@@ -3,11 +3,11 @@
  * the accessibility check of the states are made in both themes; the keys are worked in one.
  */
 import { join } from 'node:path';
-import AxeBuilder from '@axe-core/playwright';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { APP, OUTPUT } from '../scripts/outputs.ts';
-import { contrast, editor, lines, paste, readable, token } from './editor-page.ts';
+import { editor, lines, paste, readable } from './editor-page.ts';
 import { resendProxy } from './resend-proxy.ts';
+import { checked, focused, SCHEMES, seen, walk } from './seen.ts';
 import { withServer } from './served.ts';
 import { staticServer } from './static-server.ts';
 
@@ -32,7 +32,6 @@ const test = withServer.extend<{ network: Proxy }>({
   },
 });
 
-const SCHEMES = ['light', 'dark'] as const;
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 const newest = (page: Page) => page.getByRole('article').first();
 const heading = (page: Page) => newest(page).getByRole('heading');
@@ -46,105 +45,6 @@ async function run(page: Page, statement: string) {
   await paste(page, statement);
   await page.keyboard.press('ControlOrMeta+Enter');
   await expect(cards).toHaveCount(before + 1);
-}
-
-/** Nothing on the page has an accessibility fault of WCAG's levels A and AA, in either theme. */
-async function checked(page: Page, state: string) {
-  for (const colorScheme of SCHEMES) {
-    await page.emulateMedia({ colorScheme });
-    const { violations, incomplete } = await new AxeBuilder({ page })
-      // A second page to finish in, and the fetching of style sheets, are both refused here.
-      .setLegacyMode(true)
-      .options({ preload: false })
-      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
-      .analyze();
-    const found = violations.map(({ id, nodes }) => [id, nodes.map(({ target }) => target)]);
-    expect(found, `${state}, ${colorScheme}`).toEqual([]);
-    // Only a contrast is left undecided, and only for one of these reasons.
-    const unsure = incomplete.flatMap(({ id, nodes }) =>
-      nodes.flatMap(({ any, target }) => {
-        const said = `${id}: ${any.map(({ data }) => data?.messageKey).join()}`;
-        return UNSURE.has(said) ? [] : [`${said} at ${target.join(' ')}`];
-      }),
-    );
-    expect(unsure, `${state}, ${colorScheme}: left undecided`).toEqual([]);
-  }
-}
-
-/**
- * What axe may leave undecided here. Its colours are those of texts that `readable` and the token
- * tests hold.
- */
-const UNSURE = new Set([
-  // Text that a box which scrolls, or draws one line, cuts off in part.
-  'color-contrast: elmPartiallyObscured',
-  // The same, told of the box behind the text: the cut one lies over part of it.
-  'color-contrast: elmPartiallyObscuring',
-  // One character, as the number in a cell.
-  'color-contrast: shortTextContent',
-]);
-
-/**
- * Marks what has the focus, through the editor's shadow root, and says how its ring is drawn: on
- * the editor's frame for its text, and against what is behind the ring, which is outside the
- * control unless the ring is drawn inwards.
- */
-const focused = (page: Page) =>
-  page.evaluate(() => {
-    let at = document.activeElement as HTMLElement | null;
-    while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement as HTMLElement;
-    // Kept by itself: a query of the document does not find one in a shadow root.
-    const marked = window as { marked?: Element };
-    marked.marked?.removeAttribute('data-at');
-    marked.marked = at ?? undefined;
-    if (!at || at === document.body) return undefined;
-    at.setAttribute('data-at', '');
-    const ringed = at.closest<HTMLElement>('.cm-editor') ?? at;
-    const own = getComputedStyle(ringed);
-    let under: Element | null =
-      Number.parseFloat(own.outlineOffset) < 0 ? ringed : ringed.parentElement;
-    let behind = 'rgba(0, 0, 0, 0)';
-    while (behind === 'rgba(0, 0, 0, 0)' && under) {
-      behind = getComputedStyle(under).backgroundColor;
-      under = under.parentElement ?? (under.getRootNode() as ShadowRoot).host ?? null;
-    }
-    return { ring: [own.outlineStyle, own.outlineWidth], colour: own.outlineColor, behind };
-  });
-
-/** What has the focus has a name, and a ring that can be seen. */
-async function seen(page: Page) {
-  const at = await focused(page);
-  if (!at) throw new Error('nothing has the focus');
-  // The editor's text is found through its shadow root, as any element is.
-  const element = page.locator('[data-at]');
-  const name = await element.evaluate(
-    (each) =>
-      each.getAttribute('aria-label') ??
-      (each as HTMLSelectElement).labels?.[0]?.textContent ??
-      each.textContent?.trim() ??
-      '',
-  );
-  await expect(element, name).toHaveAccessibleName(/\S/);
-  // The library marks the editor's focus a moment after the browser gives it.
-  await expect.poll(async () => (await focused(page))?.ring, name).toEqual(['solid', '2px']);
-  const ring = await focused(page);
-  expect(ring?.colour, name).toBe(await token(page, '--focus'));
-  expect(contrast(ring?.colour ?? '', ring?.behind ?? ''), name).toBeGreaterThanOrEqual(3);
-  return name;
-}
-
-/** The stops of Tab from the theme's button round to it again, each seen. */
-async function walk(page: Page) {
-  const theme = page.getByRole('button', { name: /^Use (dark|light) theme$/ });
-  await theme.focus();
-  const names: string[] = [];
-  for (let press = 0; press < 60; press++) {
-    await page.keyboard.press('Tab');
-    if (!(await focused(page))) continue;
-    names.push((await seen(page)).slice(0, 40));
-    if (await theme.evaluate((each) => each === document.activeElement)) return names;
-  }
-  throw new Error(`Tab did not come round: ${names.join(', ')}`);
 }
 
 /** In both themes, wide and narrow, with the focus on this. */
@@ -182,13 +82,17 @@ test('every control is reached by Tab, is named, and shows where the focus is', 
   for (const colorScheme of SCHEMES) {
     await page.emulateMedia({ colorScheme });
     const theme = `Use ${colorScheme === 'dark' ? 'light' : 'dark'} theme`;
-    expect(await walk(page), colorScheme).toEqual([
+    const stops = await walk(page);
+    expect(stops, colorScheme).toEqual([
       'Statement',
       'Run',
       'Read-only',
       'Time limit',
+      'Save statement',
+      'Parameters',
       'Put in editor: result 3',
       'Close result 3',
+      'Pin result 3',
       'Statement of result 2',
       'Table',
       'Previous columns of result 2',
@@ -197,12 +101,18 @@ test('every control is reached by Tab, is named, and shows where the focus is', 
       'Fold result 2',
       'Put in editor: result 2',
       'Close result 2',
+      'Download result 2',
+      'Pin result 2',
       'Statement of result 1',
       'Result 1 as JSON',
       'Whole line 2',
       'Fold result 1',
       'Put in editor: result 1',
       'Close result 1',
+      'Pin result 1',
+      'Schema',
+      'History',
+      'Saved',
       theme,
     ]);
   }

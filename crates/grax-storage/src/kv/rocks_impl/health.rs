@@ -30,7 +30,7 @@ impl RocksDatabaseOwner {
 fn signals(read: PropertySource<'_>) -> (StallSignal, Option<u64>) {
     let read = |property| read(DEFAULT_COLUMN_FAMILY_NAME, property);
     let figure = |property| read(property).ok().flatten();
-    // The rate is zero while writes are stopped, so it is read before the stopped flag and, when
+    // A stop can leave the rate at zero, so it is read before the stopped flag and, when
     // both are zero, again: a move between delayed and stopped during the reads is then seen.
     let delayed = figure(ACTUAL_DELAYED_WRITE_RATE);
     let stopped = figure(IS_WRITE_STOPPED);

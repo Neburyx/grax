@@ -65,6 +65,8 @@ type Write = (Option<(NodeId, NodeId)>, PropMap);
 struct Buffered {
     snapshot: FrameSnapshot,
     bytes: usize,
+    /// What the properties in `writes` hold, charged until storage takes them.
+    property_bytes: usize,
     writes: Vec<Write>,
     node: Option<NodeId>,
 }
@@ -82,8 +84,11 @@ struct Buffered {
 ///
 /// When the shape is one of the two bulk-loading shapes and the context has neither a cancellation
 /// token nor a deadline, rows are taken [`CHUNK_ROWS`] at a time: the whole chunk is evaluated,
-/// held under `EagerFrontier`, staged in one `WriteTxn::ingest`, then yielded row by row. Otherwise
-/// each row is staged as it is pulled.
+/// held under `EagerFrontier`, staged in one `WriteTxn::ingest` (each row's property values are
+/// released as storage takes them), then yielded row by row. A yielded
+/// row stays charged until the next pull (across a chunk boundary, until the next chunk has
+/// filled), and the pull that finds no more rows clears the frame's slots before releasing the
+/// last. Otherwise each row is staged as it is pulled.
 ///
 /// Each input row passes one control checkpoint after it is pulled and before it is staged or
 /// evaluated into a chunk, so a cancel or a deadline stops the operator between rows with nothing
@@ -103,6 +108,8 @@ pub struct Create<'t, P> {
     batched: Option<bool>,
     chunk: VecDeque<Buffered>,
     reservation: Option<Reservation>,
+    /// On the batched path, the bytes still charged for the row in the frame.
+    emitted: usize,
 }
 
 impl<'t, P> Create<'t, P> {
@@ -124,6 +131,7 @@ impl<'t, P> Create<'t, P> {
             batched: None,
             chunk: VecDeque::new(),
             reservation: None,
+            emitted: 0,
         }
     }
 
@@ -188,20 +196,22 @@ impl<'t, P> Create<'t, P> {
             // No control is attached on this path, so only the hook runs; kept fallible regardless.
             ctx.checkpoint()?;
             let writes = self.evaluate(frame)?;
-            let bytes = writes
-                .iter()
-                .fold(frame.measured_bytes()?, |total, (_, props)| {
-                    total.saturating_add(prop_map_extra_bytes(props))
-                });
-            reservation.try_grow(bytes)?;
+            let bytes = frame.measured_bytes()?;
+            let property_bytes = writes.iter().fold(0usize, |total, (_, props)| {
+                total.saturating_add(prop_map_extra_bytes(props))
+            });
+            reservation.try_grow(bytes.saturating_add(property_bytes))?;
             self.chunk.push_back(Buffered {
                 snapshot: frame.snapshot(),
                 bytes,
+                property_bytes,
                 writes,
                 node: None,
             });
         }
+        // The last row of the previous chunk stayed charged while this one filled.
         self.reservation = Some(reservation);
+        self.emitted = 0;
         Ok(())
     }
 
@@ -210,6 +220,7 @@ impl<'t, P> Create<'t, P> {
     fn write_chunk(&mut self) -> Result<(), TraverseError> {
         let (nodes, edges) = (&self.nodes, &self.edges);
         let chunk = &mut self.chunk;
+        let reservation = &mut self.reservation;
         // The closure's error type is `StorageError`, so an injected failure is carried out.
         let mut carried = None;
         self.write
@@ -229,6 +240,10 @@ impl<'t, P> Create<'t, P> {
                                 batch.create_edge(from, to, edges[i].rel_type, props)?;
                             }
                         }
+                    }
+                    // Storage has taken the row's properties and charges what it keeps of them.
+                    if let Some(reservation) = reservation.as_mut() {
+                        reservation.shrink(row.property_bytes);
                     }
                     if injected_failure() {
                         carried = Some(INJECTED);
@@ -271,6 +286,11 @@ impl<'t, P> Create<'t, P> {
     where
         P: ProfileSink,
     {
+        if !self.chunk.is_empty() {
+            if let Some(reservation) = self.reservation.as_mut() {
+                reservation.shrink(self.emitted);
+            }
+        }
         if self.chunk.is_empty() && self.input.is_some() {
             self.fill_chunk(frame, ctx)?;
             // An input that ends at a chunk boundary leaves nothing to stage.
@@ -285,12 +305,7 @@ impl<'t, P> Create<'t, P> {
         if let Some(id) = row.node {
             frame.set_slot(self.nodes[0].slot, EvalCell::NodeRef(id));
         }
-        if let Some(reservation) = self.reservation.as_mut() {
-            reservation.shrink(row.bytes);
-        }
-        if self.chunk.is_empty() {
-            self.reservation = None;
-        }
+        self.emitted = row.bytes;
         Ok(true)
     }
 }
@@ -350,6 +365,9 @@ impl<P: ProfileSink> Operator<P> for Create<'_, P> {
         if let Ok(true) = step {
             ctx.profile().record_row(self.id);
         } else {
+            if matches!(step, Ok(false)) && self.reservation.is_some() {
+                frame.clear_slots();
+            }
             self.input = None;
             self.chunk.clear();
             self.reservation = None;
@@ -360,15 +378,17 @@ impl<P: ProfileSink> Operator<P> for Create<'_, P> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::rc::Rc;
 
     use grax_core::{
-        CancellationToken, EdgeId, LabelId, MemoryGovernor, NodeId, PropKeyId, PropMap, RelTypeId,
-        Value,
+        CancellationToken, EdgeId, LabelId, MemoryGovernor, MemoryOwner, NodeId, PropKeyId,
+        PropMap, RelTypeId, Value,
     };
     use grax_storage::{Database, StorageError, WriteLimits, WriteTxn};
 
-    use super::{property_value, Create, CreateEdgeSpec, CreateNodeSpec};
+    use super::{property_value, Create, CreateEdgeSpec, CreateNodeSpec, CHUNK_ROWS};
     use crate::cell::EvalCell;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
@@ -854,5 +874,95 @@ mod tests {
         write.commit().expect("commit");
         let owned = reopen(&authority, owned);
         assert_eq!(node_ids(owned.handle()).len(), 4);
+    }
+
+    /// `rows` one-list rows in slot 0, noting the frontier's charge on entry to each pull.
+    struct Frontier {
+        rows: usize,
+        seen: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl Operator<CollectProfile> for Frontier {
+        fn next(&mut self, frame: &mut Frame, ctx: &Ctx<'_>) -> Result<bool, TraverseError> {
+            let held = ctx.governor.in_use_by(MemoryOwner::EagerFrontier);
+            self.seen.borrow_mut().push(held);
+            if self.rows == 0 {
+                return Ok(false);
+            }
+            self.rows -= 1;
+            frame.set_slot(0, EvalCell::List(vec![int(1); 4]));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn an_emitted_row_stays_charged_until_the_next_pull() {
+        let (_authority, owned) = fresh("create-emitted", WriteLimits::default());
+        let write = owned.handle().begin_write().expect("write");
+        let gov = MemoryGovernor::new(1 << 30);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let held = || gov.in_use_by(MemoryOwner::EagerFrontier);
+        let seen = Rc::default();
+        let input = Frontier {
+            rows: CHUNK_ROWS + 2,
+            seen: Rc::clone(&seen),
+        };
+        let nodes = vec![node_spec(1, Vec::new())];
+        let mut op = Create::new(OP, Box::new(input), nodes, Vec::new(), &write);
+        let mut frame = Frame::new(2, 0);
+
+        assert!(op.next(&mut frame, &ctx).expect("row"));
+        let row = frame.measured_bytes().expect("measure");
+        assert_eq!(held(), CHUNK_ROWS * row, "the emitted row is still charged");
+        for emitted in 2..=CHUNK_ROWS {
+            assert!(op.next(&mut frame, &ctx).expect("row"));
+            assert_eq!(held(), (CHUNK_ROWS + 1 - emitted) * row);
+        }
+        assert!(op.next(&mut frame, &ctx).expect("the second chunk"));
+        assert_eq!(
+            seen.borrow()[CHUNK_ROWS..],
+            [row, 2 * row, 3 * row],
+            "the old chunk's last row is charged while the next fills"
+        );
+        assert_eq!(held(), 2 * row, "and released once it has");
+        assert!(op.next(&mut frame, &ctx).expect("the last row"));
+        assert_eq!(held(), row);
+
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0);
+        assert!((0..2).all(|s| matches!(frame.get(s), EvalCell::Empty)));
+        frame.set_slot(0, int(7));
+        for _ in 0..2 {
+            assert!(!op.next(&mut frame, &ctx).expect("past the end"));
+            assert!(matches!(frame.get(0), EvalCell::Value(Value::Int(7))));
+        }
+        drop(op);
+        write.rollback();
+    }
+
+    #[test]
+    fn a_stored_value_is_not_charged_after_the_write_has_taken_it() {
+        let (_authority, owned) = fresh("create-consumed", WriteLimits::default());
+        let write = owned.handle().begin_write().expect("write");
+        let gov = MemoryGovernor::new(1 << 24);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let big = EvalCell::List(vec![int(1); 1000]);
+        let (probe, _) = Probe::new(vec![vec![big.clone()], vec![big]], Trip::Never);
+        let nodes = vec![node_spec(1, vec![(PropKeyId(0), slot_of(0))])];
+        let mut op = Create::new(OP, Box::new(probe), nodes, Vec::new(), &write);
+        let mut frame = Frame::new(2, 0);
+        for left in [2, 1] {
+            assert!(op.next(&mut frame, &ctx).expect("row"));
+            let row = frame.measured_bytes().expect("measure");
+            assert_eq!(
+                gov.in_use_by(MemoryOwner::EagerFrontier),
+                left * row,
+                "the frames only: storage has the values"
+            );
+        }
+        drop(op);
+        write.rollback();
     }
 }

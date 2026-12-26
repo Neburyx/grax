@@ -253,10 +253,8 @@ r16_event() {
 }
 
 step "0. build"
-# Cargo must run with the working directory in the PRIMARY checkout: this worktree carries a
-# committed .cargo/config.toml pointing at an internal Artifactory mirror that is unreachable here
-# (and is deliberately left untouched), while /root/test's working tree has no such override.
-( cd "${CARGO_CWD:-/root/test}" &&   cargo build --release --manifest-path "$ROOT/bench/graxbench/Cargo.toml" --bins )
+# Cargo reads its configuration from the working directory: CARGO_CWD, or the repository root.
+( cd "${CARGO_CWD:-$ROOT}" &&   cargo build --release --manifest-path "$ROOT/bench/graxbench/Cargo.toml" --bins )
 echo "shape: $NODES nodes, $((NODES*EPN)) edges, batch $BATCH elements/txn"
 python3 "$PY/r15_provenance.py" --write-artifact "$R15_ARTIFACT" \
   --serve-artifact "$R15_SERVER_ARTIFACT" --storage-path "$DATA" --repo-root "$ROOT" \

@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::Path;
 
 use grax::{BackupLimits, BackupReport, CancellationToken, Database};
+use grax_core::ErrorCode;
 use grax_storage::StorageError;
 
 use crate::operator::{OperationOutcome, Unstarted};
@@ -84,6 +85,15 @@ impl From<Unstarted> for BackupError {
             Unstarted::AlreadyRunning => Self::AlreadyRunning,
             Unstarted::NotStarted => Self::NotStarted,
         }
+    }
+}
+
+/// The code of the error a backup ended with, if it ended with one of storage's.
+pub(crate) fn code(backed: &Result<BackupReport, BackupError>) -> Option<ErrorCode> {
+    match backed {
+        Err(BackupError::LimitReached) => Some(StorageError::DeadlineExceeded.code()),
+        Err(BackupError::Failed(error)) => Some(error.code()),
+        _ => None,
     }
 }
 

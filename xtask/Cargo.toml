@@ -8,6 +8,8 @@ publish = false
 description = "Grax workspace automation: feature policy, wire contract and coverage."
 
 [dependencies]
+grax-wire.workspace = true
+prost.workspace = true
 serde.workspace = true
 proc-macro2 = { version = "1", features = ["span-locations"] }
 serde_json.workspace = true

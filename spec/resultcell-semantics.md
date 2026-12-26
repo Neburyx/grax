@@ -17,7 +17,7 @@ pub enum ResultCell {
     Value(Value),                          // a stored value, wrapped as-is (recurses only via Value)
     Node(NodeSnapshot),                    // { db_uuid, NodeId, labels, props }
     Edge(EdgeSnapshot),                    // { db_uuid, EdgeId, ty, src, dst, props }
-    Path(PathSnapshot),                    // { db_uuid, [NodeSnapshot, EdgeSnapshot, …, NodeSnapshot] }
+    Path(PathSnapshot),                    // { db_uuid, [NodeId], [EdgeId] }
     List(Vec<ResultCell>),                 // runtime list — MAY mix scalars and entities
     Map(BTreeMap<String, ResultCell>),     // runtime map — MAY mix scalars and entities
 }

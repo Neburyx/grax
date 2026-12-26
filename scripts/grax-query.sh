@@ -12,7 +12,7 @@
 #     scripts/grax-query.sh -p '{"n": "Ada"}' 'MATCH (p:Person) WHERE p.name = $n RETURN p.age AS age'
 #     scripts/grax-query.sh --health
 #
-# Options:
+# Options go before the statement, which is the last argument:
 #     -m MODE     execution mode: read | write | auto   (default: auto)
 #     -f FRAMING  response framing: json | ndjson        (default: json)
 #     -p PARAMS   query parameters as a JSON object       (default: {})
@@ -58,7 +58,7 @@ for a in "$@"; do
     *) args+=("$a") ;;
   esac
 done
-set -- "${args[@]:-}"
+set -- ${args[@]+"${args[@]}"}
 
 while getopts "m:f:p:u:h" opt; do
   case "$opt" in
@@ -72,11 +72,20 @@ while getopts "m:f:p:u:h" opt; do
 done
 shift $((OPTIND - 1))
 
+# getopts stops at the first word that is not an option. Whatever follows the statement would be
+# dropped, and a dropped `-m read` or `-u URL` changes what the statement does, so refuse it.
+refuse_extra() {
+  echo "error: unexpected argument '$1': options go before the statement (run with -h for usage)" >&2
+  exit 2
+}
+
 if [ "$HEALTH" -eq 1 ]; then
+  [ "$#" -eq 0 ] || refuse_extra "$1"
   run_curl "$URL/health"
   exit 0
 fi
 
+[ "$#" -le 1 ] || refuse_extra "$2"
 STMT="${1:-}"
 if [ -z "$STMT" ]; then
   echo "error: no statement given (run with -h for usage)" >&2

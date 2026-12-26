@@ -8,25 +8,54 @@ use grax_storage::Database;
 
 use crate::arm;
 
+mod compaction;
+mod denominators;
 mod disk;
 mod drive;
 mod engine_log;
+mod engine_records;
+mod fixture;
+mod fixture_run;
+mod fixture_store;
 mod gate;
 mod identity;
 mod latency;
 mod lookup;
 pub mod memory;
+mod memory_series;
 mod observe;
+mod parity;
+mod prepared;
+// The shared replay source, the same the storage tests replay, used here for the remapped prefix.
+#[path = "../../../frozen-replay/mapping.rs"]
+#[allow(dead_code, reason = "the driver uses a part of the shared replay")]
+mod mapping;
+mod prefix;
+#[path = "../../../frozen-replay/projection.rs"]
+#[allow(dead_code, reason = "the driver uses a part of the shared replay")]
+mod projection;
+pub mod quiesce;
+mod read_phase;
+mod reads;
 pub mod record;
+mod scenario;
 mod second;
 pub mod settings;
 
-pub use drive::{drive, exchange, expect, load, verify, Context, Expected};
+pub use compaction::{compact, conclude, Process};
+pub use denominators::denominators;
+#[cfg(test)]
+pub use drive::expect;
+pub use drive::{drive, exchange, load, verify, Context, Expected};
+pub use engine_log::reopened_clean;
+pub use fixture_run::{expect_cell, prepare, restore};
 #[cfg(test)]
 use gate::Cell;
 pub use gate::{authorise, covered, filter_state, Mode, Run};
 pub use identity::{identify, pair};
 pub use observe::Sources;
+pub use parity::{parity, Files};
+pub use read_phase::PLANTED;
 pub use record::publish;
 #[cfg(test)]
 pub use record::{Reached, Record};
@@ -209,6 +238,11 @@ edge 1 1->0 type 0 props {PropKeyId(1): Int(1)}
 edge 2 2->1 type 0 props {PropKeyId(1): Int(2)}
 edge 3 3->1 type 0 props {PropKeyId(1): Int(3)}
 "#;
+
+    /// For a wait for a quiet engine: readings a millisecond apart, not a second.
+    pub(super) fn pause(_: std::time::Duration) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
     pub(super) struct Scratch(pub(super) PathBuf);
 

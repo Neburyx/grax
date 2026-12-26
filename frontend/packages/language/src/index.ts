@@ -1,3 +1,5 @@
-export { CONTROLS, controls, highlight, LIMIT } from './highlight.ts';
+export { complete, writable } from './complete.ts';
+export { completion } from './completion.ts';
+export { CONTROLS, controls, highlight } from './highlight.ts';
 export { theme } from './theme.ts';
-export { closing, tokens } from './tokens.ts';
+export { closing, LIMIT, tokens } from './tokens.ts';

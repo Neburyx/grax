@@ -1,7 +1,7 @@
 //! Phase 3 slice 4 gates: the Coordinator's per-mutation `prop_index` maintenance (create/delete
 //! node, add/remove label, set/remove node prop) against directly-seeded `Online`/`Building`
 //! definitions (Slice 6's DDL still doesn't exist), plus the ADR-030 state-sensitive encodability
-//! rule: an `Online` generation's unencodable value poisons the **entire** explicit transaction,
+//! rule: an `Online` generation's unencodable value refuses that write before it stages anything,
 //! while a `Building` generation's own failure records `Failed` in the same commit and lets the
 //! write through. A `Failed`/`Dropping` generation is never resurrected by further writes.
 #![cfg(unix)]
@@ -366,9 +366,9 @@ fn remove_node_prop_deletes_the_entry() {
 }
 
 #[test]
-fn online_unencodable_value_on_create_poisons_the_entire_explicit_transaction() {
+fn online_unencodable_value_on_create_refuses_only_that_create() {
     let authority = TemporaryCleanupAuthority::new(
-        TemporaryDatabaseTarget::reserve("online-create-poison").unwrap(),
+        TemporaryDatabaseTarget::reserve("online-create-refused").unwrap(),
     );
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
     let db = owned.handle();
@@ -392,28 +392,19 @@ fn online_unencodable_value_on_create_poisons_the_entire_explicit_transaction() 
         other => panic!("expected IndexEncodingError, got {other:?}"),
     }
 
-    // fail-fast: an unrelated further call in the same txn is also rejected now
-    assert!(matches!(
-        w.create_node(vec![], Props::new()),
-        Err(StorageError::IndexEncodingError { .. })
-    ));
-
-    let commit_err = w.commit().unwrap_err();
-    assert!(matches!(
-        commit_err,
-        StorageError::IndexEncodingError { .. }
-    ));
-
-    // the whole transaction aborted -- even the earlier, individually-successful create is gone
-    assert!(db.node(earlier).unwrap().is_none());
+    // the transaction goes on, and commits the creates on either side of the refused one
+    let later = w.create_node(vec![], Props::new()).unwrap();
+    w.commit().unwrap();
+    assert!(db.node(earlier).unwrap().is_some());
+    assert!(db.node(later).unwrap().is_some());
 
     owned.close().unwrap();
 }
 
 #[test]
-fn online_unencodable_value_on_set_node_prop_aborts_without_mutating_old_state() {
+fn online_unencodable_value_on_set_node_prop_leaves_old_state() {
     let authority = TemporaryCleanupAuthority::new(
-        TemporaryDatabaseTarget::reserve("online-set-poison").unwrap(),
+        TemporaryDatabaseTarget::reserve("online-set-refused").unwrap(),
     );
     let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
     let db = owned.handle();
@@ -430,17 +421,17 @@ fn online_unencodable_value_on_set_node_prop_aborts_without_mutating_old_state()
         .set_node_prop(node, prop, Value::Bytes(vec![1, 2, 3]))
         .unwrap_err();
     assert!(matches!(err, StorageError::IndexEncodingError { .. }));
-    drop(w); // aborts, never committed
+    w.commit().unwrap();
 
     let view = db.snapshot_read().unwrap();
     assert!(
         entry_exists(&view, index_id, generation, &Value::Int(1), node),
-        "old entry must survive an aborted set"
+        "old entry must survive a refused set"
     );
     let n = db.node(node).unwrap().unwrap();
     assert!(
         matches!(n.props.get(&prop), Some(Value::Int(1))),
-        "old value must survive an aborted set"
+        "old value must survive a refused set"
     );
 
     drop(view);

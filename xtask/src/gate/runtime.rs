@@ -97,6 +97,21 @@ pub fn list_args(leg: RuntimeLeg, selection: &Selection, features: bool) -> Vec<
     args
 }
 
+/// `nextest list` over the tests that a `nextest run` with `args` selects: the same arguments
+/// without those that only a run takes.
+pub fn listing_of(args: &[String]) -> Vec<String> {
+    let mut listing: Vec<String> = ["nextest", "list", "--message-format", "oneline"]
+        .map(String::from)
+        .to_vec();
+    listing.extend(
+        args.iter()
+            .skip(2)
+            .filter(|arg| !matches!(arg.as_str(), "--no-fail-fast" | "--no-tests=fail"))
+            .cloned(),
+    );
+    listing
+}
+
 /// The tests only the feature adds: listed with it on, absent with it off. Empty means the leg
 /// would run nothing the default legs do not, which fails. The leg runs every listed test, so
 /// each of these is in its run set.
@@ -174,6 +189,16 @@ mod tests {
         assert_eq!(
             list_args(RuntimeLeg::ControlTest, &selection(), false).join(" "),
             "nextest list --locked --message-format oneline -p grax-traverse"
+        );
+    }
+
+    #[test]
+    fn a_run_is_listed_with_its_own_selection() {
+        let run = nextest_args(RuntimeLeg::Query, &selection());
+        assert_eq!(
+            listing_of(&run).join(" "),
+            "nextest list --message-format oneline --locked --profile default \
+             -p grax-query --lib --test phase4_agg --test phase6b_gate"
         );
     }
 

@@ -168,6 +168,11 @@ impl QueryRegistration {
         self.lease.terminal.close_control()
     }
 
+    /// Reopen terminal control for work that did not cross the boundary and will be run again.
+    pub(crate) fn reopen_control(&self, cancellation: &CancellationToken) {
+        self.lease.terminal.reopen_control(cancellation);
+    }
+
     pub(crate) fn has_signal_cause_winner(&self) -> bool {
         matches!(
             self.lease.terminal.winner(),
@@ -318,6 +323,10 @@ pub(crate) enum QueryTerminalClaimResult {
 /// (Story 9) — and an `Err` return means a cause already won, so that path must abort rather than
 /// cross the boundary. Closure bars CAUSES only: the proceeding path's own publisher must still
 /// record its true `Clean`/`Error` outcome through [`QueryTerminalAuthority::claim`].
+///
+/// A shared commit that is refused before it is entered runs its other members again, so it
+/// reopens their control. The first cause that arrived while control was closed is kept and wins
+/// at that moment.
 #[derive(Clone)]
 struct QueryTerminalAuthority {
     state: Arc<Mutex<QueryTerminalState>>,
@@ -327,6 +336,8 @@ struct QueryTerminalAuthority {
 struct QueryTerminalState {
     winner: Option<QueryTerminalOutcome>,
     control_closed: bool,
+    /// The first cause that arrived while control was closed, kept in case control is reopened.
+    refused_cause: Option<QueryTerminalOutcome>,
     /// Set once, monotonically `false` -> `true`, at the single point this query's registration and
     /// handoff succeeded (`ExecutionService::execute_query_controlled`). Distinguishes an
     /// admitted-then-failed terminal (eligible for `WireTerminalEnvelope` projection, S3a-c Story 15)
@@ -349,6 +360,7 @@ impl QueryTerminalAuthority {
             state: Arc::new(Mutex::new(QueryTerminalState {
                 winner: None,
                 control_closed: false,
+                refused_cause: None,
                 admitted: false,
                 may_have_written: false,
                 effective_deadline: None,
@@ -374,6 +386,7 @@ impl QueryTerminalAuthority {
     fn claim_cause(&self, outcome: QueryTerminalOutcome) -> Option<QueryTerminalClaimResult> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.control_closed {
+            state.refused_cause.get_or_insert(outcome);
             return None;
         }
         match state.winner {
@@ -412,6 +425,28 @@ impl QueryTerminalAuthority {
         }
         state.control_closed = true;
         Ok(())
+    }
+
+    /// Undo [`Self::close_control`] for work that was stopped before it crossed the boundary and
+    /// will be run again. A cause that arrived in between wins now and cancels the work.
+    fn reopen_control(&self, cancellation: &CancellationToken) {
+        let won = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.control_closed = false;
+            let cause = state
+                .refused_cause
+                .take()
+                .filter(|_| state.winner.is_none());
+            if cause.is_some() {
+                state.winner = cause;
+                self.cause_claimed.notify_one();
+            }
+            cause.is_some()
+        };
+        // Outside the lock: cancelling runs the token's callbacks.
+        if won {
+            cancellation.cancel();
+        }
     }
 
     fn winner(&self) -> Option<QueryTerminalOutcome> {
@@ -1234,6 +1269,41 @@ mod tests {
         assert_eq!(generated.handle().as_str(), handle(2).as_str());
         assert!(candidates.lock().unwrap().is_empty());
         assert!(callback_saw_unlocked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn query_registry_reopened_control_takes_causes_again() {
+        let token = CancellationToken::new();
+        let authority = QueryTerminalAuthority::new();
+        authority.close_control().unwrap();
+        authority.reopen_control(&token);
+        assert!(!token.is_cancelled());
+        let cause = QueryTerminalOutcome::Reason(WireTerminalReason::Cancelled);
+        assert!(matches!(
+            authority.claim_cause_and_cancel(cause, &token),
+            Some(QueryTerminalClaimResult::Won)
+        ));
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn query_registry_reopen_applies_a_kept_cause_outside_the_lock() {
+        let token = CancellationToken::new();
+        let authority = QueryTerminalAuthority::new();
+        authority.close_control().unwrap();
+        let cause = QueryTerminalOutcome::Reason(WireTerminalReason::Cancelled);
+        assert!(authority.claim_cause_and_cancel(cause, &token).is_none());
+        assert!(!token.is_cancelled());
+
+        let seen = Arc::new(Mutex::new(None));
+        let (callback_seen, callback_authority) = (Arc::clone(&seen), authority.clone());
+        let _subscription = token.register(move || {
+            *callback_seen.lock().unwrap() = callback_authority.winner();
+        });
+        authority.reopen_control(&token);
+
+        assert!(token.is_cancelled());
+        assert_eq!(*seen.lock().unwrap(), Some(cause));
     }
 
     #[test]

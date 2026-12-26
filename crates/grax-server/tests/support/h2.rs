@@ -48,7 +48,7 @@ fn send(address: SocketAddr, path: &str, message: Option<&[u8]>) -> TcpStream {
     header(&mut block, ":method", "POST");
     header(&mut block, ":scheme", "http");
     header(&mut block, ":path", path);
-    header(&mut block, ":authority", "test");
+    header(&mut block, ":authority", &address.to_string());
     header(&mut block, "content-type", "application/grpc");
     header(&mut block, "te", "trailers");
     let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();

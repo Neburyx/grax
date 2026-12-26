@@ -8,15 +8,17 @@ runner's observation of the attempt does, under `step_started`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import run_shapes
 import write_bytes
 import write_collect
 import write_conform
-from write_records import Refused, Run, load_json
+from write_records import ENGINES, Refused, Run, load_json
 
 COMPLETED = "completed"
 FAILED = "failed"
@@ -142,7 +144,9 @@ def _step(record: dict, run: Run) -> write_bytes.Step:
     mark = record["store_mark"]
     if not _sha256(mark) or mark != run.store_mark:
         raise Refused("the record of a step is not of the store the run left")
-    if type(record["repetition"]) is not int or build["debug"] is not False:
+    # A measuring run is not of a debug build; a record turned down for being one says so itself.
+    debug = build["debug"] is not False and build["debug"] is not getattr(run, "debug", False)
+    if type(record["repetition"]) is not int or debug:
         raise Refused("the record of a step is not whole")
     # Each against the source the driver takes it from: the host is the run record's, and the
     # session beside it is the run's own spelling, which the base check holds.
@@ -172,22 +176,53 @@ def _step(record: dict, run: Run) -> write_bytes.Step:
     return _completed(record, run)
 
 
-def read(folder: Path, runs, unread) -> tuple[dict, frozenset]:
-    """The steps by their run's record hash, and the runs whose step left no record.
+def named(data: bytes):
+    """What a step copies from its run's record, of a record the reader turns down, whatever it is
+    turned down for; `None` where the text does not state it."""
+    try:
+        record = load_json(data.decode())
+        build, host, cell = record["build"], record["host"], record["cell"]
+        if build["engine"] not in ENGINES or type(cell["disk_waits"]) is not bool:
+            return None
+        return SimpleNamespace(
+            sha256=hashlib.sha256(data).hexdigest(), name=cell["name"], engine=build["engine"],
+            build_commit=build["commit"], debug=build["debug"], machine=host["machine"],
+            boot=host["boot"], session=host["session"],
+            base_session=record["base_check"]["session"], scope=record["scope"],
+            repetition=record["repetition"], binary_sha256=record["binary_sha256"],
+            driver_source=record["driver_source_sha256"], store_mark=record["store_mark"],
+            settings=record["settings"], stated_cell=json.dumps(cell, sort_keys=True),
+            cell=SimpleNamespace(disk_waits=cell["disk_waits"]),
+        )
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
 
-    `unread` are the hashes of records that could not be read: their steps are passed over.
-    """
+
+def read(folder: Path, runs, unread, attempts=(), machines=None) -> tuple[dict, dict]:
+    """Every step the files give that holds to its run's record, and why for every other, both by
+    record hash. `unread` is `{hash: what named() gives}` of the records the reader turns down."""
     records, markers = write_collect.compactions(folder)
-    given = {run.sha256: run for run in runs}
-    found, unfinished = write_collect.steps_by_run(records, markers, set(given) | set(unread))
-    steps = {}
-    for sha256, of_run in found.items():
-        if sha256 not in given:
-            continue
-        if len(of_run) > 1 or sha256 in unfinished:
-            raise Refused(f"the step evidence of one run contradicts itself: {sha256}")
-        steps[sha256] = _step(of_run[0], given[sha256])
-    return steps, frozenset(unfinished & set(given))
+    held = {**unread, **{run.sha256: run for run in runs}}
+    found, unfinished = write_collect.steps_by_run(records, markers, set(held))
+    of_record = {attempt.record_sha256: attempt for attempt in attempts}
+    steps, faults = {}, {}
+    for sha256 in set(found) | unfinished:
+        run, attempt = held[sha256], of_record.get(sha256)
+        try:
+            if sha256 not in found:
+                raise Refused("a step began and left no record")
+            if len(found[sha256]) > 1 or sha256 in unfinished:
+                raise Refused("the step evidence of one run contradicts itself")
+            if run is None:
+                raise Refused("its run's record cannot be read, so it cannot be held to it")
+            if attempt and (run.name, run.engine, run.repetition, run.machine) != (
+                    attempt.cell, attempt.engine, attempt.repetition,
+                    machines.get(attempt.machine)):
+                raise Refused("its run's record is not of the attempt")
+            steps[sha256] = _step(found[sha256][0], run)
+        except Refused as why:
+            faults[sha256] = str(why)
+    return steps, faults
 
 
 # What the runner states of an attempt, and whether the attempt's step started.

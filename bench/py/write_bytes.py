@@ -34,11 +34,9 @@ class Step:
     reopen_table_bytes: int | None = None
 
 
-def unavailable(step: Step | None, unfinished: bool) -> str | None:
+def unavailable(step: Step | None) -> str | None:
     """Why no figure through the compaction step can be had of a run, or `None`: every such figure
     is held to this."""
-    if unfinished:
-        return "the compaction step began and left no record"
     if step is None:
         return "no compaction step"
     if step.failure is not None:

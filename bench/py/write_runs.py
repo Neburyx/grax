@@ -41,13 +41,17 @@ class Evidence:
     machines: dict
     # `{record's sha256: write_bytes.Step}`.
     steps: dict = field(default_factory=dict)
-    # The records' sha256 of the runs whose step began and left no record.
-    unfinished: frozenset = frozenset()
+    # Why the step files of a run cannot be held to it, by record hash.
+    faults: dict = field(default_factory=dict)
     # `{attempt id: whether its step started}`, as the runner states it; `None` where it says only
     # that the attempt published a record.
     started: dict = field(default_factory=dict)
     # The attempts that a written decision excludes, by id.
     excluded: frozenset = frozenset()
+    # The attempts that admission found invalid: one that counts gives no figure.
+    invalid: frozenset = frozenset()
+    # The record hashes of those admission turned down whose file is there and is not read.
+    set_aside: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -110,6 +114,28 @@ def _lost_partner(attempt, evidence: Evidence):
     return None
 
 
+def step_of(evidence: Evidence, attempt):
+    """The one reading of an attempt's step: the step, completed or failed, or `None` where none is
+    there and none is due. Anything else refuses the whole evidence."""
+    sha256 = attempt.record_sha256
+    step, said = evidence.steps.get(sha256), evidence.started.get(attempt.id)
+    # A step can be lost, so only the runner's own word shows that none ran after a published
+    # record on a cell with disk waits. An excluded attempt can have lost its record's hash.
+    published = sha256 is not None or (attempt.id in evidence.excluded and said is None
+                                       and attempt.id in evidence.started)
+    if sha256 in evidence.faults:
+        why = evidence.faults[sha256]
+    elif step is not None and said is False:
+        why = "the runner says no step started, and one is kept"
+    elif step is None and (said is True or (
+            published and said is not False and attempt.cell in evidence.names
+            and evidence.names[attempt.cell][0].disk_waits)):
+        why = "a step is due and none is there"
+    else:
+        return step
+    raise Refused(f"the step of the attempt {attempt.id}: {why}")
+
+
 def checked(evidence: Evidence):
     """The runs that can enter a verdict, by record hash, and the counted attempts, or a refusal of
     the whole evidence."""
@@ -162,6 +188,8 @@ def checked(evidence: Evidence):
             continue
         run = given.get(attempt.record_sha256)
         if run is None:
+            if attempt.record_sha256 in evidence.set_aside:
+                continue
             raise Refused(f"an attempt with figures and no record: {attempt.id}")
         stated = (attempt.cell, attempt.engine, attempt.repetition)
         if stated != (run.name, run.engine, run.repetition):
@@ -171,34 +199,20 @@ def checked(evidence: Evidence):
         if evidence.names[run.name] != (run.cell, run.warm):
             raise Refused(f"a record unlike its cell's name: {run.name}")
         runs[attempt.record_sha256] = run
-    if (set(evidence.steps) | evidence.unfinished) - set(given):
+    if (set(evidence.steps) | set(evidence.faults)) - set(of_record):
         raise Refused("a step of a record that is not given")
     if any(step.failure not in (None, *write_bytes.FAILURES) for step in evidence.steps.values()):
         raise Refused("an unknown end of a step")
     for attempt in evidence.attempts:
-        sha256 = attempt.record_sha256
-        kept = sha256 in evidence.steps or sha256 in evidence.unfinished
-        if kept and evidence.started.get(attempt.id) is False:
-            raise Refused(f"the runner says no step started, and one is kept: {attempt.id}")
-    # A store that filled the disk or ran out of memory in its step did so itself, however the
-    # attempt ended. A step that began and left no record may be such a one, and files can be
-    # lost: without a step's record, only the runner's own statement shows that none ran.
-    for key in sorted(evidence.excluded):
-        if by_id[key].record_sha256 in evidence.unfinished:
-            raise Refused(f"the step began and left no record, so no decision can exclude {key}")
-        sha256 = by_id[key].record_sha256
-        step = evidence.steps.get(sha256)
-        # Only a run with a published record, on a cell with disk waits, can have had a step. An
-        # attempt can lose its record's hash, so the runner's word of a record counts too.
-        published = sha256 is not None or key in evidence.started
-        may = published and evidence.names[by_id[key].cell][0].disk_waits
-        said = evidence.started.get(key)
-        if step is None and (said is True or (may and said is not False)):
-            raise Refused(f"the runner does not say that no step started, so {key} stays")
-        if step is not None and step.failure in write_bytes.STORE_FAILURES:
-            raise Refused(f"the step failed {step.failure}, so no decision can exclude {key}")
+        step = step_of(evidence, attempt)
+        # A store that filled the disk or ran out of memory in its step did so itself, however
+        # the attempt ended.
+        if attempt.id in evidence.excluded and step and step.failure in write_bytes.STORE_FAILURES:
+            raise Refused(f"the step failed {step.failure}, so no decision can exclude {attempt.id}")
+    # A run that admission found invalid gives no figure, so it is not compared with the others.
+    invalid = {a.record_sha256 for a in counted if a.id in evidence.invalid}
     for judged in (lambda run: run.commits, lambda run: run.driver_source):
-        if len({judged(run) for run in runs.values()}) > 1:
+        if len({judged(run) for sha256, run in runs.items() if sha256 not in invalid}) > 1:
             raise Refused("the runs are of different comparisons")
     return runs, counted
 
@@ -216,6 +230,12 @@ def _repetition(evidence, runs, attempts, result: CellRuns, index: int) -> _Repe
         return _Repetition(dict.fromkeys(FIGURES, False))
     no_vote = _Repetition(dict.fromkeys(FIGURES))
     if not states <= {wa.FINISHED, wa.INCOMPLETE}:
+        return no_vote
+    if {redb.id, rocksdb.id} & evidence.invalid:
+        # A store that broke down in its step failed, whatever else is wrong with the run.
+        step = evidence.steps.get(rocksdb.record_sha256)
+        if step and step.failure in write_bytes.STORE_FAILURES:
+            no_vote.votes[BYTES] = False
         return no_vote
     try:
         found = _figures(evidence, runs, redb, rocksdb, result, index)
@@ -240,8 +260,6 @@ def _figures(evidence, runs, redb, rocksdb, result: CellRuns, index: int) -> _Re
         {name: clock.factor for name, clock in pair.clocks.items()},
     )
     steps = [evidence.steps.get(run.sha256) for run in pair_runs]
-    if any(run.sha256 in evidence.unfinished for run in pair_runs):
-        raise _NoVerdict(f"run {index}: a compaction step began and left no record")
     if None in steps:
         raise _NoVerdict(f"run {index}: a compaction step is not given")
     if any(step.failure is not None for step in steps):

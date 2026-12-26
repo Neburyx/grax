@@ -156,6 +156,7 @@ fn write_verdicts_hold_on_planted_records() {
         "test_write_flags.py",
         "test_write_runs.py",
         "test_write_hypothesis.py",
+        "test_write_admission.py",
         "test_write_report.py",
         "test_write_lists.py",
         "test_write_collect.py",

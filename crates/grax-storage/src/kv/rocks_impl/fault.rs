@@ -13,7 +13,9 @@
 //! lane is released, and the figures of its report answer from armed values where a test set them,
 //! and the result of a flush or compaction step is replaced by an armed failure, and a run can be
 //! armed to stop right after a step passed its check, by cancelling its token or, without one, by
-//! spending its limit. Every item is test or fault-injection surface.
+//! spending its limit, and the step itself can be armed to panic. A backup parks at an armed hold
+//! once it has the write lane, and a checkpoint just before the engine is asked for it. Every item
+//! is test or fault-injection surface.
 
 #[cfg(any(test, feature = "fault-injection"))]
 use rocksdb::{ErrorKind, FlushOptions};
@@ -83,6 +85,13 @@ impl RocksDatabaseOwner {
         }
     }
 
+    /// Parks the calling checkpoint if its plan armed a hold.
+    pub(super) fn pause_checkpoint_for_test(&self) {
+        if let Some(plan) = &self.faults {
+            plan.pause_checkpoint();
+        }
+    }
+
     /// Runs the limit out right after a step of this kind passed its check, if the plan armed it.
     pub(super) fn expire_after_admission(&self, control: &mut RunControl, stage: RunStage) {
         let step = match stage {
@@ -106,6 +115,13 @@ impl RocksDatabaseOwner {
         site: Site,
         result: Result<(), StorageError>,
     ) -> Result<(), StorageError> {
+        if self
+            .faults
+            .as_ref()
+            .is_some_and(|plan| plan.take_step_panic(step))
+        {
+            panic!("planted in a maintenance step");
+        }
         match self
             .faults
             .as_ref()

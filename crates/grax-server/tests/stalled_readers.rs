@@ -219,6 +219,11 @@ async fn slow_reader(transport: Transport) {
     };
     let service = ExecutionService::start(store.db().clone(), config).expect("start");
     let (listener, mut client) = open(&service, transport).await;
+    // macOS grows a receive buffer and then reopens its window in steps that can outlast the limit.
+    // With a fixed buffer the client reads as steadily as this test means it to.
+    socket2::SockRef::from(&client)
+        .set_recv_buffer_size(256 * 1024)
+        .expect("receive buffer");
 
     let rows = tokio::task::spawn_blocking(move || match transport {
         Transport::Http => read_http_rows(&mut client, SLOW),

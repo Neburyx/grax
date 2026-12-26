@@ -197,18 +197,19 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   without the Grax initialization, which `open` rejects (as not a Grax store, or as lacking its
   schema); or a complete store (ended after the initialization commit was durable). `destroy` removes
   a directory only if the engine can read its family inventory and it is exactly the Grax families
-  plus the engine's own `default` family (25 plus `default`); it refuses anything else. On Unix
-  `destroy` also refuses, before removing anything, a store it cannot write to, a path ending in `.`
-  or `..`, a store directory that is a mount point, and a store whose parent has the sticky bit when
-  the process owns neither the store nor that parent and cannot override it. These are checks made
-  before removal, not a guarantee: the filesystem can change afterwards. On Linux before 5.8 a bind
-  mount from the same filesystem is not detected. `create` never adopts any of them. Only a directory confirmed to be the leftover of an interrupted create
-  (empty, or engine files without the Grax initialization, as described above) that `destroy`
-  refuses is **deleted by hand**; Grax writes no marker file in it. A refusal because the store is
-  held elsewhere (busy), because the directory is not removable (permission, mount point, sticky parent), or because an
-  inventory could not be read for lack of permission does not show a leftover: those clear when the
-  holder ends or the permission is fixed, and nothing is deleted by hand on that evidence. A crash leaves no
-  process-held state: the engine's lock goes with the process.
+  plus the engine's own `default` family (25 plus `default`); it refuses anything else, and `create`
+  never adopts any of them. On Unix `destroy` also refuses, before removing anything, a store it
+  cannot write to, a path ending in `.` or `..`, a store directory that is a mount point, and a store
+  whose parent has the sticky bit when the process owns neither the store nor that parent and cannot
+  override it. These are checks made before removal, not a guarantee: the filesystem can change
+  afterwards. On Linux before 5.8 a bind mount from the same filesystem is not detected. Only a
+  directory confirmed to be the leftover of an interrupted create (empty, or engine files without the
+  Grax initialization, as described above) that `destroy` refuses is **deleted by hand**; Grax writes
+  no marker file in it. A refusal because the store is held elsewhere (busy), because the directory
+  is not removable (permission, mount point, sticky parent), or because an inventory could not be
+  read for lack of permission does not show a leftover: those clear when the holder ends or the
+  permission, mount or ownership is fixed, and nothing is deleted by hand on that evidence. A crash
+  leaves no process-held state: the engine's lock goes with the process.
 
 ### Lifecycle summary
 

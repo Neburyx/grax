@@ -322,7 +322,8 @@ fn is_mount_point(store: &Path) -> std::io::Result<bool> {
 /// stands for the filesystem user id. In a user namespace the capability that overrides sticky
 /// does not reach an owner the namespace does not map, and that case is not refused. A network
 /// filesystem may decide differently on the server. Without the direct answer (Linux before 5.8,
-/// and other systems) a bind mount from the same filesystem is not seen.
+/// and other systems) a bind mount from the same filesystem is not seen. Before Linux 5.8 a btrfs
+/// subvolume is also refused as a mount point.
 #[cfg(unix)]
 fn require_removable(
     store: &Path,

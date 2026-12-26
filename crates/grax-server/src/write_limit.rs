@@ -715,8 +715,9 @@ mod tests {
         (server, client)
     }
 
-    /// Sends with `write` until the socket takes no more, lets the client take all of it, and asks
-    /// for one more send before the runtime has heard that there is room again.
+    /// Sends with `write` until `Pending`, lets the client take all of it, and asks for one more
+    /// send before the runtime has heard that there is room again. The pause between tries is
+    /// replaced, so this does not test when the tries are made.
     async fn sends_directly(
         write: impl Fn(Pin<&mut WriteLimited>, &mut Context<'_>, &[u8]) -> Poll<io::Result<usize>>,
     ) {
@@ -734,9 +735,18 @@ mod tests {
         // One poll of this task, so the runtime cannot look at the socket in between.
         tokio::task::unconstrained(std::future::poll_fn(|cx| {
             let mut sent = 0;
-            while let Poll::Ready(written) = write(Pin::new(&mut server), cx, &bytes) {
-                sent += written.expect("send");
+            let mut full = false;
+            // Far more than the two sockets' buffers hold.
+            for _ in 0..4096 {
+                let Poll::Ready(written) = write(Pin::new(&mut server), cx, &bytes) else {
+                    full = true;
+                    break;
+                };
+                let written = written.expect("send");
+                assert!(written > 0, "a send of no bytes");
+                sent += written;
             }
+            assert!(full, "the socket never stopped taking");
             assert!(sent > 0, "the socket took nothing");
             client
                 .read_exact(&mut vec![0; sent])
@@ -744,7 +754,7 @@ mod tests {
 
             let tried_since = std::time::Instant::now();
             loop {
-                // The next try is due now rather than after a pause.
+                // Retry until success: force the retry deadline, so the next try is due now.
                 let due = Instant::now() - Duration::from_secs(1);
                 let (_, next) = server.stalled.as_mut().expect("a blocked write");
                 *next = Box::pin(tokio::time::sleep_until(due));
@@ -763,12 +773,12 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_blocked_write_is_sent_directly_when_the_socket_has_room() {
         sends_directly(|server, cx, bytes| server.poll_write(cx, bytes)).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_blocked_vectored_write_is_sent_directly_when_the_socket_has_room() {
         sends_directly(|server, cx, bytes| {
             server.poll_write_vectored(cx, &[io::IoSlice::new(bytes)])

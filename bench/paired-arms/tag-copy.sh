@@ -14,6 +14,14 @@ tree=${1:?usage: tag-copy.sh TREE|--main-hash}
 shared=(graxbench/src/bin/paired-driver.rs
     graxbench/src/paired/{mod,compaction,denominators,disk,drive,engine_log,engine_records,gate,identity,latency,lookup,memory,mix,observe,parity,quiesce,record,settings}.rs
     graxbench/src/paired/second/{mod,expected,interval}.rs
+    graxbench/src/paired/fixture.rs
+    graxbench/src/paired/fixture_store.rs
+    graxbench/src/paired/reads.rs
+    graxbench/src/paired/memory_series.rs
+    graxbench/src/paired/scenario.rs
+    graxbench/src/paired/read_phase.rs
+    graxbench/src/paired/prepared.rs
+    graxbench/src/paired/fixture_run.rs
     graxbench/src/paired/prefix.rs
     frozen-replay/{mapping,projection}.rs)
 
@@ -40,6 +48,8 @@ for file in "${shared[@]}"; do
     cp "$bench/$file" "$tree/bench/$file"
 done
 cp "$arms/arm_tag.rs" "$tree/bench/paired-arms/arm.rs"
+cp "$arms/series_arm_tag.rs" "$tree/bench/paired-arms/series_arm.rs"
+cp "$arms/prepared_arm_tag.rs" "$tree/bench/paired-arms/prepared_arm.rs"
 
 # The shared replay needs the workload crate, which the tag's harness does not depend on. The copy's
 # lock gains its packages, with the hash crate at this tree's version.

@@ -16,11 +16,14 @@ use super::{
     drive::{Input, WritePath},
     engine_log,
     engine_records::EngineRecords,
-    identity::{is_sha256, Host},
+    fixture_run::{self, FixtureEnd, NotExpressible, ReadDetails, Restore},
+    identity::{is_sha256, sha256_hex, Host},
     latency::COMMIT_FIGURES,
     lookup::{Observation, Since},
     memory::{self, Pressure, ENGINE_FIGURES},
+    prepared::{Listed, Proof},
     quiesce,
+    scenario::{self, Sampled},
     second::Base,
     settings::{Requested, SettingRecord},
     Outcome,
@@ -28,7 +31,14 @@ use super::{
 
 const VERSION: u32 = 1;
 /// The phase kinds this reader knows, each with its one version.
-const KINDS: [(&str, u32); 4] = [("apply", 1), ("maintain", 1), ("lookup", 1), ("quiesce", 1)];
+const KINDS: [(&str, u32); 6] = [
+    ("apply", 1),
+    ("maintain", 1),
+    ("lookup", 1),
+    ("quiesce", 1),
+    ("read", 1),
+    ("memory", 1),
+];
 /// The figures a measuring run must have. What else a run acquires is added here with it.
 pub const RUN_FIGURES: [&str; 5] = [
     "open_nanos",
@@ -197,7 +207,8 @@ pub struct ApplyDetails {
     pub write_path: WritePath,
     pub edges_per_commit: u64,
     pub end: u64,
-    /// The stream's commits once the phase ended.
+    /// The commits once the phase ended: the stream's, or all of a fixture's store, its base's
+    /// included.
     pub commits: u64,
     pub grouping: String,
 }
@@ -293,13 +304,44 @@ pub struct BaseCheck {
     pub repetition: u32,
     /// The hash of the expectations the base was held to.
     pub expected_sha256: String,
-    /// What the store was read to hold.
-    pub base: Base,
-    /// What `load` kept beside the store of how it built it, which is what the run asks for.
+    /// What a stream's store was read to hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<Base>,
+    /// What `load` kept beside a stream's store of how it built it, which is what the run asks
+    /// for. A fixture's is told by the record's proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loaded_with: Option<LoadedWith>,
+    /// And what was found of a fixture's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture: Option<CheckedCopy>,
     /// When it was checked, and what that does not claim.
     pub when: String,
+}
+
+/// A copy of a prepared store, which `verify` compared with its proof before it opened it and held
+/// to every row. The check changes the store's files, so the run compares its store with the list
+/// made after it. The record holds the proof too: proof, check and run are a chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckedCopy {
+    pub proof_sha256: String,
+    pub commits: u64,
+    pub edges: u64,
+    /// The files that prove the store, as the check left them. Of a redb store that is the size of
+    /// its one file and no more.
+    pub files: Vec<Listed>,
+}
+
+impl CheckedCopy {
+    /// What the check of a copy of the store `proof` is of states, where it left `files`.
+    pub fn of(proof: &Proof, files: Vec<Listed>) -> Outcome<Self> {
+        Ok(CheckedCopy {
+            proof_sha256: sha256_hex(serde_json::to_string(proof)?.as_bytes()),
+            commits: proof.commits,
+            edges: proof.edges,
+            files,
+        })
+    }
 }
 
 /// The only time a base is checked at.
@@ -378,11 +420,24 @@ pub struct Record {
     /// The check of the base store that the run was started on.
     #[serde(default)]
     pub base_check: Option<BaseCheck>,
-    /// What a reopen found.
-    pub end: Base,
+    /// What a reopen found of a stream's store.
+    pub end: Option<Base>,
+    /// And of a fixture's, with the proof of its base and what copying that took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_end: Option<FixtureEnd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_proof: Option<Proof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Restore>,
+    /// The memory cap was lifted once the run had ended: no memory figure is of a later time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cap_lifted: bool,
     /// The store's files as the run left them, from their names, inodes, lengths and times.
     #[serde(default)]
     pub store_mark: Option<String>,
+    /// The samples taken beside a measuring run's burst and the reads after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<Sampled>,
     pub figures: Figures,
     /// What a commit's time spans, when measuring.
     pub commit_interval: Option<String>,
@@ -475,7 +530,7 @@ pub(super) fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), 
     )])
 }
 
-fn require_backlog(figures: &Figures, engine: &str) -> Result<(), String> {
+pub(super) fn require_backlog(figures: &Figures, engine: &str) -> Result<(), String> {
     require_figures(figures, &BACKLOG_FIGURES)?;
     let measured = |name| matches!(figures.get(name), Some(Figure::Measured { .. }));
     rules(&[(
@@ -514,7 +569,7 @@ pub enum Reached {
 }
 
 /// The name a record is written under before it has its own.
-fn part(to: &Path) -> PathBuf {
+pub(super) fn part(to: &Path) -> PathBuf {
     let mut name = to.as_os_str().to_owned();
     name.push(".part");
     name.into()
@@ -599,7 +654,17 @@ impl Record {
                 self.base_check.as_ref().is_some_and(|check| {
                     check.arm == self.build.engine
                         && is_sha256(&check.expected_sha256)
-                        && check.base.commits == self.base_commits
+                        && match &check.base {
+                            Some(base) => {
+                                check.fixture.is_none()
+                                    && self.cell["input"].get("fixture").is_none()
+                                    && base.commits == self.base_commits
+                            }
+                            // Held to the proof with the rest of a fixture's record.
+                            None => {
+                                check.fixture.is_some() && self.cell["input"].get("fixture").is_some()
+                            }
+                        }
                         && check.repetition == self.repetition
                         // A record holds its run's session only with the host's identity.
                         && self
@@ -612,10 +677,13 @@ impl Record {
             ),
             (
                 self.base_check.as_ref().is_some_and(|check| {
-                    check
-                        .loaded_with
-                        .as_ref()
-                        .is_some_and(|loaded| loaded.is_as_asked_by(&self.cell))
+                    let fixture = self.cell["input"].get("fixture").is_some();
+                    match &check.loaded_with {
+                        Some(loaded) => !fixture && loaded.is_as_asked_by(&self.cell),
+                        // Never on its absence alone: the proof then says it, and is held to the
+                        // cell.
+                        None => fixture && self.base_proof.is_some(),
+                    }
                 }),
                 "the base was not loaded with the cell's settings from its input",
             ),
@@ -681,6 +749,8 @@ impl Record {
                 (self.end_memory_at.is_some(), "no memory reading point"),
             ])?;
         }
+        fixture_run::check_record(self)?;
+        scenario::check_sampled(self)?;
         self.check_phases(warm)
     }
 
@@ -700,11 +770,14 @@ impl Record {
             .flat_map(|phase| phase.figures.values())
             .chain(self.figures.values());
         let pressures = self.pressure.is_some() || self.phases.iter().any(|p| p.pressure.is_some());
+        // A memory phase's baseline is the one exception: it is evidence that the scenario was
+        // sampled, held in the phase's details and in neither run's figures.
         rules(&[(
             measuring || (figures.count() == 0 && !pressures),
             "a check record with a figure",
         )])?;
         self.check_order()?;
+        fixture_run::check_reads(self)?;
         // The stream's commits and edges before the phase at hand.
         let mut commits = self.base_commits;
         let mut held = self.cell["input"]["loaded"].as_u64().unwrap_or(0);
@@ -738,6 +811,11 @@ impl Record {
                     (commits, held) = (details.commits, details.end);
                 }
                 "maintain" => phase.details::<MaintainDetails>().map(|_| ())?,
+                "read" if phase.details.get("not_expressible").is_some() => {
+                    phase.details::<NotExpressible>().map(|_| ())?
+                }
+                "read" => phase.details::<ReadDetails>().map(|_| ())?,
+                "memory" => phase.details::<scenario::Details>().map(|_| ())?,
                 "quiesce" => {
                     let details: QuiesceDetails = phase.details()?;
                     let rule = quiesce::RULE;
@@ -1053,7 +1131,15 @@ pub(in crate::paired) mod tests {
                 };
             },
             |r| r.base_check.as_mut().unwrap().expected_sha256.clear(),
-            |r| r.base_check.as_mut().unwrap().base.commits += 1,
+            |r| {
+                r.base_check
+                    .as_mut()
+                    .unwrap()
+                    .base
+                    .as_mut()
+                    .unwrap()
+                    .commits += 1
+            },
             |r| r.base_check.as_mut().unwrap().when = "after eviction".into(),
             |r| r.base_check.as_mut().unwrap().repetition += 1,
             |r| r.base_check.as_mut().unwrap().session = "another".into(),

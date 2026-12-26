@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    disk, engine_log,
+    disk,
+    drive::Source,
+    engine_log,
     gate::{Mode, Run},
     identity::{is_sha256, sha256_hex, Host},
     observe::{cgroup, field, Sources},
@@ -117,6 +119,10 @@ impl CompactionRecord {
         };
         rules(self.version == 1, "another schema version")?;
         rules(
+            self.cell["input"].get("fixture").is_none(),
+            "a fixture run has no compaction step",
+        )?;
+        rules(
             is_sha256(&self.run_record_sha256) && is_sha256(&self.store_mark),
             "not tied to a run",
         )?;
@@ -171,6 +177,10 @@ fn refusals(
 ) -> Outcome<String> {
     let measuring = matches!(mode, Mode::Measure(_));
     let refused = |reason: &str| Err(format!("no compaction step: {reason}").into());
+    let input = &run.cell.input;
+    if matches!(input, Source::Fixture(_)) || record.fixture_end.is_some() {
+        return refused("a fixture run has none, and this is a fixture run's record");
+    }
     if (record.mode == RunMode::Measure) != measuring {
         return refused("the run's record is of the other mode");
     }
@@ -328,7 +338,10 @@ fn worked(
         return Err(("open", "the store's settings are not the run's".into()));
     }
     let commits = database.commit_seq().map_err(at("open"))?;
-    if commits != record.end.commits + run.cell.input.own_commits() {
+    let end = record
+        .end
+        .ok_or(("open", "the record has no end of a stream".into()))?;
+    if commits != end.commits + run.cell.input.own_commits() {
         return Err(("open", "the store holds another number of commits".into()));
     }
     quiesce::step("compact maintain");
@@ -466,13 +479,13 @@ mod tests {
             drive::{
                 tests::{
                     apply, asked_at, cell, check, expected, loaded, measure, measuring, ours,
-                    pause, steady,
+                    steady,
                 },
                 WritePath,
             },
             gate::Cell,
             memory::tests::host_answers,
-            tests::Scratch,
+            tests::{pause, Scratch},
         },
         *,
     };
@@ -647,6 +660,13 @@ mod tests {
             change(&mut broken);
             assert!(broken.write().is_err(), "{at}");
         }
+        let mut of_a_fixture = made.clone();
+        of_a_fixture.cell["input"] = serde_json::json!({"fixture": "tiny"});
+        let refused = of_a_fixture.write().unwrap_err().to_string();
+        assert!(
+            refused.ends_with("a fixture run has no compaction step"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -756,7 +776,7 @@ mod tests {
         let run = ran.run.clone();
         // The step's settings are the cell's, so the failure is made by the record.
         let mut record = Record::read(&ran.published).unwrap();
-        record.end.commits += 1;
+        record.end.as_mut().unwrap().commits += 1;
         record.base_check.as_mut().unwrap().session = run.session.clone();
         let made = step(&ran, &run, &record.write().unwrap(), false).unwrap();
         let End::Failed {

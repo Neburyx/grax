@@ -51,9 +51,9 @@ const line = (at: number, pad: number) =>
 /** A header, `rows` rows and a clean terminal, together exactly `total` bytes. */
 export function bigStream(rows: number, total: number) {
   const names = Array.from(cells(0, 0).keys(), (at) => `"c${at}"`);
-  const header = `{"kind":"header","format_version":2,"columns":[${names.join()}]}\n`;
+  const header = `{"kind":"header","format_version":3,"columns":[${names.join()}]}\n`;
   const terminal = (handle: string) =>
-    `{"kind":"terminal","format_version":2,"handle":"${handle}","body":{"kind":"clean","stats":{"rows_returned":${rows}}}}\n`;
+    `{"kind":"terminal","format_version":3,"handle":"${handle}","body":{"kind":"clean","stats":{"rows_returned":${rows}}}}\n`;
   const room = total - Buffer.byteLength(header) - terminal('A'.repeat(22)).length;
   const each = Math.floor(room / rows);
   const pads = Array.from({ length: rows }, (_, at) => {

@@ -36,22 +36,25 @@ describe('version', () => {
   // Faults that would each be refused by a document of the supported version.
   const faulty = '"extra":1,"extra":2,"handle":7,"body":{"kind":"none","x":1e999}';
 
-  it.each(['0', '1', '3', '4294967295'])('reports version %s before any other fault', (version) => {
-    refuses(`{${faulty},"format_version":${version}}`, 'version-mismatch');
-    refuses(`{"format\\u005fversion":${version},"body":null}`, 'version-mismatch');
-  });
+  it.each(['0', '1', '2', '4', '4294967295'])(
+    'reports version %s before any other fault',
+    (version) => {
+      refuses(`{${faulty},"format_version":${version}}`, 'version-mismatch');
+      refuses(`{"format\\u005fversion":${version},"body":null}`, 'version-mismatch');
+    },
+  );
 
   it('wants the version once, under its name however spelled', () => {
-    expect(() => decodeResponse(`{"format\\u005fversion":2,"body":${COMMITTED}}`)).not.toThrow();
+    expect(() => decodeResponse(`{"format\\u005fversion":3,"body":${COMMITTED}}`)).not.toThrow();
     refuses(committed({ format_version: undefined }), 'missing-member');
     refuses(`{"body":{"format_version":1}}`, 'missing-member');
-    for (const second of ['"format_version":2', '"format\\u005fversion":1']) {
+    for (const second of ['"format_version":3', '"format\\u005fversion":1']) {
       refuses(`{"format_version":1,${second},"body":${COMMITTED}}`, 'duplicate-key');
     }
   });
 
   it('wants a u32 in an object', () => {
-    for (const version of ['null', '-0', '2.0', '2e0', '"2"', '4294967296', '[2]']) {
+    for (const version of ['null', '-0', '3.0', '3e0', '"3"', '4294967296', '[3]']) {
       refuses(committed({ format_version: version }), 'invalid-member');
     }
     for (const text of ['[2]', 'null', '2']) refuses(text, 'invalid-member');
@@ -68,9 +71,9 @@ describe('response envelope', () => {
 
   it('refuses a member it does not list, a repeated one and a missing body', () => {
     refuses(committed({ extra: '1' }), 'unknown-member');
-    refuses(`{"format_version":2,"__proto__":1,"body":${COMMITTED}}`, 'unknown-member');
-    refuses(`{"format_version":2,"body":${COMMITTED},"bod\\u0079":1}`, 'duplicate-key');
-    refuses('{"format_version":2}', 'missing-member');
+    refuses(`{"format_version":3,"__proto__":1,"body":${COMMITTED}}`, 'unknown-member');
+    refuses(`{"format_version":3,"body":${COMMITTED},"bod\\u0079":1}`, 'duplicate-key');
+    refuses('{"format_version":3}', 'missing-member');
   });
 
   it('holds a handle to 22 canonical characters', () => {

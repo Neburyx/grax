@@ -1,5 +1,6 @@
 //! A job that fails on its own rows, or a row or record that cannot be read, is passed over: the
 //! rest of the work still runs, the damaged rows stay as they were, and the scheduler reports them.
+//! A build that meets a damaged node is not passed over: it ends `Failed`.
 #![cfg(unix)]
 
 mod bounded_support;
@@ -10,7 +11,7 @@ use bounded_support::{lane_is_free, run_within, Scheduler};
 use grax_core::{ErrorCode, LabelId, NodeId, Value};
 use grax_storage::{
     order_key, Database, FailureSubject, Generation, IndexId, IndexJobId, IndexReadProduct,
-    IndexState, JobStatus, SchedulerFailure, SchedulerFailures, WriteLimits,
+    IndexState, JobStatus, SchedulerFailure, SchedulerFailures, StorageError, WriteLimits,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use segment_support::{family, limits, parked, wait_until_within, StoreRows, PROP};
@@ -29,6 +30,15 @@ fn plant(path: &Path, family: &str, key: &[u8], value: &[u8]) {
     let db = rocksdb::DB::open_cf(&options, path, &families).unwrap();
     let handle = db.cf_handle(family).unwrap();
     db.put_cf(&handle, key, value).unwrap();
+}
+
+/// Removes `key` of `family` straight from the closed store.
+fn unplant(path: &Path, family: &str, key: &[u8]) {
+    let options = rocksdb::Options::default();
+    let families = rocksdb::DB::list_cf(&options, path).unwrap();
+    let db = rocksdb::DB::open_cf(&options, path, &families).unwrap();
+    let handle = db.cf_handle(family).unwrap();
+    db.delete_cf(&handle, key).unwrap();
 }
 
 /// The value stored under `key` of `family` in the closed store.
@@ -302,20 +312,111 @@ fn a_short_property_index_key_is_one_jobs_error() {
     );
 }
 
-#[test]
-fn a_node_the_label_index_names_but_nodes_lacks_is_one_jobs_error() {
-    // Sorts after the real nodes, so their entries are staged by the time it is met.
-    let damage: Damage = |path, _| {
-        let key = [&1u32.to_be_bytes()[..], &999_999u64.to_be_bytes()].concat();
-        plant(path, "label_index", &key, &[]);
-    };
-    skipped(
-        "dr-missing-node",
-        Work::Build,
-        damage,
-        ErrorCode::NodeNotFound,
-        None,
+/// A label row for a node that was never made. It sorts after the real nodes, so their entries are
+/// staged by the time it is met.
+fn missing_node(path: &Path, _: &Target) {
+    plant(path, "label_index", &missing_node_key(), &[]);
+}
+
+fn missing_node_key() -> Vec<u8> {
+    [&1u32.to_be_bytes()[..], &999_999u64.to_be_bytes()].concat()
+}
+
+/// The message a build over `missing_node` or `unreadable_node` fails with.
+fn node_failure(target: &Target, missing: bool) -> String {
+    match missing {
+        true => "node 999999: record is missing".to_owned(),
+        false => format!(
+            "node {}: record is unreadable",
+            target.nodes[target.nodes.len() - 1].0
+        ),
+    }
+}
+
+/// The rows a damaged node is in.
+fn node_rows(db: &Database) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
+    let rows = db.store_rows_for_test().unwrap();
+    ["nodes", "label_index"]
+        .map(|name| family(&rows, name).to_vec())
+        .to_vec()
+}
+
+fn record_of(db: &Database, job: IndexJobId) -> (JobStatus, Option<String>) {
+    let read = db.snapshot_read().unwrap();
+    let record = read.index_job(job.get()).unwrap().unwrap();
+    (record.status, record.error)
+}
+
+/// Builds over a damaged node ahead of a healthy build and lets a scheduler run until it is idle:
+/// the damaged job ends `Failed` with a message naming the node, and its generation is retired. The
+/// store is then mended and every derived row checked against the records.
+fn fails_over_a_node(tag: &str, missing: bool) {
+    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| {
+        Ok::<_, StorageError>(path.to_path_buf())
+    })
+    .unwrap();
+    let path = owned.handle();
+
+    let db = Database::create(path).unwrap();
+    let (job, nodes) = build(&db, 1);
+    let target = Target::new(&db, 1, job, nodes);
+    let healthy = build_target(&db, 2);
+    drop(db);
+    let node = target.nodes[target.nodes.len() - 1].0.to_be_bytes();
+    let sound = raw_row(path, "nodes", &node);
+    match missing {
+        true => missing_node(path, &target),
+        false => unreadable_node(path, &target),
+    }
+
+    let db = Arc::new(Database::open(path).unwrap());
+    let damaged = node_rows(&db);
+    // The damaged rows do not change, only the job's own state does: a build that cannot finish
+    // ends and says why, rather than being retried for as long as the damage lasts.
+    run_within(&db, target.job, 100, 2);
+    assert_eq!(state(&db, &target), IndexState::Failed, "{tag}");
+    assert_eq!(
+        record_of(&db, target.job),
+        (JobStatus::Failed, Some(node_failure(&target, missing))),
+        "{tag}"
     );
+
+    let mut scheduler = Scheduler::spawn(&db, parked());
+    assert!(
+        wait_until_within(STOP, || scheduler.idle_waits() >= 1),
+        "{tag}: the worker did not settle: {:?}",
+        scheduler.failures()
+    );
+    assert_eq!(scheduler.consecutive_failures(), 0, "{tag}");
+    assert!(scheduler.failures().entries.is_empty(), "{tag}");
+    scheduler.stop();
+    drop(scheduler);
+
+    assert_eq!(state(&db, &healthy), IndexState::Online, "{tag}");
+    assert_eq!(node_rows(&db), damaged, "{tag}");
+    let left = generation_rows(&db.store_rows_for_test().unwrap(), &target);
+    assert!(
+        left.iter().all(|(family, _)| *family == "index_jobs"),
+        "{tag}: the failed generation left rows behind: {left:?}"
+    );
+    drop(db);
+
+    // With the damage taken away again, nothing the failed build wrote is out of step.
+    match missing {
+        true => unplant(path, "label_index", &missing_node_key()),
+        false => plant(path, "nodes", &node, &sound),
+    }
+    Database::open(path)
+        .unwrap()
+        .verify_consistency_for_test()
+        .unwrap_or_else(|error| panic!("{tag}: {error}"));
+    owned.close().unwrap();
+}
+
+#[test]
+fn a_node_the_label_index_names_but_nodes_lacks_fails_that_jobs_build() {
+    fails_over_a_node("dr-missing-node", true);
 }
 
 #[test]
@@ -372,14 +473,8 @@ fn unreadable_node(path: &Path, target: &Target) {
 }
 
 #[test]
-fn an_unreadable_node_record_is_one_jobs_error() {
-    skipped(
-        "dr-node",
-        Work::Build,
-        unreadable_node,
-        ErrorCode::CodecError,
-        None,
-    );
+fn an_unreadable_node_record_fails_that_jobs_build() {
+    fails_over_a_node("dr-node", false);
 }
 
 /// The count of the last node's value, which the build has yet to add.
@@ -1097,4 +1192,45 @@ fn the_public_pruning_within_the_cap_still_ignores_a_damaged_key() {
     assert_eq!(db.prune_index_job_history().unwrap(), 0);
 
     assert_eq!(db.store_rows_for_test().unwrap(), before);
+}
+
+/// A damaged node ends the build in one segment, so no tick fails over it and the worker settles.
+/// The same index created again ends the same way.
+#[test]
+fn a_build_over_a_damaged_node_ends_failed_and_is_not_retried() {
+    for (tag, missing) in [("dr-ends-missing", true), ("dr-ends-unreadable", false)] {
+        let damage = match missing {
+            true => missing_node as Damage,
+            false => unreadable_node as Damage,
+        };
+        let seed = |db: &Database| (build_target(db, 1), build_target(db, 2));
+        let (owned, (target, healthy)) =
+            damaged_store(tag, WriteLimits::default(), seed, |path, t| {
+                damage(path, &t.0)
+            });
+        let db = owned.handle();
+        let message = node_failure(&target, missing);
+        let ended = (JobStatus::Failed, Some(message));
+        let mut scheduler = Scheduler::spawn(db, parked());
+        assert!(
+            wait_until_within(STOP, || scheduler.idle_waits() >= 1),
+            "{tag}: the worker did not settle: {:?}",
+            scheduler.failures()
+        );
+
+        assert_eq!(scheduler.consecutive_failures(), 0, "{tag}");
+        assert_eq!(record_of(db, target.job), ended, "{tag}");
+        assert_eq!(state(db, &healthy), IndexState::Online, "{tag}");
+        lane_is_free(db);
+
+        let again = db.create_index(LabelId(1), PROP).unwrap();
+        assert!(
+            wait_until_within(STOP, || status(db, again) == Some(JobStatus::Failed)),
+            "{tag}: the new build did not end: {:?}",
+            scheduler.failures()
+        );
+        assert_eq!(record_of(db, again), ended, "{tag}");
+        assert_eq!(scheduler.consecutive_failures(), 0, "{tag}");
+        scheduler.stop();
+    }
 }

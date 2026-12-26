@@ -1,4 +1,4 @@
-//! The checked-in corpus under `fixtures/v2/` equals the producer byte for byte, `manifest.json`
+//! The checked-in corpus under `fixtures/v3/` equals the producer byte for byte, `manifest.json`
 //! included, with no extra or missing file; its extensions; the test-only regeneration path; and a
 //! checked-in `.pb` file that is not UTF-8.
 //!
@@ -16,7 +16,7 @@ const REGENERATE: &str =
 
 /// The directory `grax-testkit/src/fixtures.rs:24-25` pins as `GRAX_WIRE_FIXTURE_DIR`.
 fn corpus_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/v2")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/v3")
 }
 
 /// Copied from `grax-testkit/src/fixtures.rs:27-40`, reversed.
@@ -128,7 +128,7 @@ fn real_checked_corpus_matches_its_canonical_producer() {
 
 /// The only writer of the corpus. It never runs in the gate.
 #[test]
-#[ignore = "rewrites fixtures/v2 from the producer; run by hand"]
+#[ignore = "rewrites fixtures/v3 from the producer; run by hand"]
 fn regenerate_checked_corpus() {
     let root = corpus_dir();
     if root.exists() {

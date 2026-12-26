@@ -46,6 +46,9 @@ tonic = { workspace = true, features = ["codegen", "server"] }
 tonic-prost.workspace = true
 # `TcpListenerStream` for `serve_with_incoming` (Slice 19.3 listener). `net` only.
 tokio-stream.workspace = true
+# A send that bypasses the runtime's writability, for the listeners' write limit. Already present
+# through axum/hyper.
+socket2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The host's SIGINT and SIGTERM, read on a thread of its own.
@@ -60,7 +63,9 @@ rustix.workspace = true
 # unified on for this crate's own test and bench targets by the self dev-dependency below, so no
 # gate stage or command line names it.
 occupier-hold = []
-# Test seam: `GRAX_HOST_SELECTOR` names a failure of the start. Unified on as `occupier-hold` is.
+# Test seam: `GRAX_HOST_SELECTOR` names a failure or a hold. Unified on as `occupier-hold` is, which
+# the read hold needs. `cargo xtask production-binary` checks that the release server holds none of the
+# texts of `src/host/seam_texts.rs`.
 host-selectors = []
 
 [build-dependencies]
@@ -86,6 +91,8 @@ grax-cli = { path = "../grax-cli", default-features = false }
 tracing-subscriber.workspace = true
 # Slice 15c: `BodyExt::frame` pulls the in-process NDJSON response at a controlled one-frame rate.
 http-body-util.workspace = true
+# An HTTP/2 client whose windows a test sets. Already in the tree through hyper.
+h2.workspace = true
 # Unifies the `fault-injection` feature on for this crate's own test targets (`service.rs` and
 # `phase5_gate.rs` arm the neutral `FaultPlan` seam on a storage handle), under a `--workspace` build.
 grax-storage = { path = "../grax-storage", default-features = false, features = ["fault-injection"] }

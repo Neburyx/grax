@@ -2,6 +2,7 @@
 //! the order version, cells, table, plan.
 
 use grax_core::{DatabaseId, NodeId};
+use grax_wire::WIRE_VERSION;
 use grax_wire::{
     consume_json_response, decode_response, ConsumerError, ConsumerOutcome, ReadStreamViolation,
     WireCell, WireEffectiveDeadline, WireError, WireErrorCode, WireIndexJobState, WirePath,
@@ -25,7 +26,7 @@ fn response(version: u32, body: WireResponseBody) -> WireResponse {
 }
 
 fn consume(body: WireResponseBody) -> Result<ConsumerOutcome, ConsumerError> {
-    consume_json_response(response(2, body))
+    consume_json_response(response(WIRE_VERSION.0, body))
 }
 
 fn columns(n: usize) -> Vec<String> {
@@ -174,7 +175,7 @@ fn each_body_folds_to_its_outcome() {
     let decoded = |text: &str| consume_json_response(decode_response(text.as_bytes()).unwrap());
     assert_eq!(
         decoded(
-            r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"rows","columns":["expr"],"rows":[[1]],"stats":{"rows_returned":1}}}"#
+            r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"rows","columns":["expr"],"rows":[[1]],"stats":{"rows_returned":1}}}"#
         ),
         Ok(ConsumerOutcome::Rows {
             columns: vec!["expr".to_owned()],
@@ -184,13 +185,13 @@ fn each_body_folds_to_its_outcome() {
     );
     assert_eq!(
         decoded(
-            r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}"#
+            r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}"#
         ),
         Ok(ConsumerOutcome::Committed)
     );
     assert!(matches!(
         decoded(
-            r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Create","args":[],"children":[{"id":1,"name":"Unit","args":[],"children":[],"profile":{"rows":1,"work":0,"time_coarse":"458"}}],"profile":{"rows":1,"work":0,"time_coarse":"294750"}}]}}}"#
+            r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Create","args":[],"children":[{"id":1,"name":"Unit","args":[],"children":[],"profile":{"rows":1,"work":0,"time_coarse":"458"}}],"profile":{"rows":1,"work":0,"time_coarse":"294750"}}]}}}"#
         ),
         Ok(ConsumerOutcome::Plan { .. })
     ));
@@ -211,7 +212,7 @@ fn version_is_checked_first() {
         plan_body(vec![plan_chain(MAX_NESTING_DEPTH + 1, false)]),
         WireResponseBody::Committed,
     ];
-    for version in [0, 1, 3, u32::MAX] {
+    for version in [0, 1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         for body in bodies.clone() {
             assert_eq!(
                 consume_json_response(response(version, body.clone())),

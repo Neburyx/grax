@@ -1,5 +1,5 @@
 //! The scalar, enum, handle and deadline conversions of `grax_wire::proto`. This file proves
-//! exhaustiveness and the 39-code `ErrorCode` round trip only; the declaration-order proof of
+//! exhaustiveness and the 42-code `ErrorCode` round trip only; the declaration-order proof of
 //! `grax_core`'s `ErrorCode` lives in `proto_tags.rs`.
 
 use std::collections::BTreeSet;
@@ -12,7 +12,7 @@ use grax_wire::{
     WireQueryHandle,
 };
 
-const CORE_CODES: [CoreCode; 39] = [
+const CORE_CODES: [CoreCode; 42] = [
     CoreCode::SyntaxError,
     CoreCode::UnsupportedStatement,
     CoreCode::UnsupportedVersion,
@@ -52,13 +52,16 @@ const CORE_CODES: [CoreCode; 39] = [
     CoreCode::InternalError,
     CoreCode::ResponseBufferOverflow,
     CoreCode::SchedulerStopped,
+    CoreCode::StorageUnavailable,
+    CoreCode::NotPermitted,
+    CoreCode::OutcomeUnknown,
 ];
 
 /// `HANDLE` is `WireQueryHandle::from_bytes([0, 1, …, 15])`.
 const HANDLE: &str = "AAECAwQFBgcICQoLDA0ODw";
 
 #[test]
-fn error_codes_round_trip_all_39() {
+fn error_codes_round_trip_all_42() {
     let mut values = BTreeSet::new();
     for core in CORE_CODES {
         let wire = WireErrorCode::from(core);
@@ -73,7 +76,7 @@ fn error_codes_round_trip_all_39() {
             "{core:?}"
         );
     }
-    assert_eq!(values, (1..=39).collect::<BTreeSet<i32>>());
+    assert_eq!(values, (1..=42).collect::<BTreeSet<i32>>());
 }
 
 #[test]
@@ -83,7 +86,7 @@ fn error_code_unspecified_and_unknown_are_rejected() {
         Err(WireError::UnknownEnum)
     );
     assert_eq!(ErrorCode::try_from(0), Ok(ErrorCode::Unspecified));
-    for raw in [40, -1, i32::MIN, i32::MAX] {
+    for raw in [43, -1, i32::MIN, i32::MAX] {
         assert!(ErrorCode::try_from(raw).is_err(), "{raw}");
     }
 }
@@ -142,8 +145,8 @@ fn match_arms(name: &str) -> Vec<(String, bool)> {
 #[test]
 fn error_code_matches_are_wildcard_free() {
     for (name, scrutinee, arms) in [
-        ("wire_error_code_to_proto", "WireErrorCode", 39),
-        ("proto_error_code_to_wire", "ErrorCode", 40),
+        ("wire_error_code_to_proto", "WireErrorCode", 42),
+        ("proto_error_code_to_wire", "ErrorCode", 43),
         // W4 holistic N1: the other two scalar enum helpers in `src/proto.rs`.
         ("proto_execution_mode", "ExecutionMode", 4),
         ("proto_job_state_to_wire", "IndexJobState", 7),

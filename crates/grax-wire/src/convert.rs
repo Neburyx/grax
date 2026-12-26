@@ -192,11 +192,15 @@ fn cell_to_value(cell: &WireCell) -> Result<Value, WireError> {
         WireCell::Float(f) => Ok(Value::Float(*f)),
         WireCell::Str(s) => Ok(Value::Str(s.clone())),
         WireCell::Bytes(bytes) => Ok(Value::Bytes(bytes.clone())),
-        WireCell::List(items) => items
-            .iter()
-            .map(cell_to_value)
-            .collect::<Result<_, _>>()
-            .map(Value::List),
+        WireCell::List(items) => {
+            // Sized up front: collecting through `Result` loses the length and can leave a list
+            // with twice the capacity it needs, held as long as the statement is.
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(cell_to_value(item)?);
+            }
+            Ok(Value::List(values))
+        }
         WireCell::Map(map) => map
             .iter()
             .map(|(key, value)| Ok((key.clone(), cell_to_value(value)?)))

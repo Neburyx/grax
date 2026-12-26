@@ -4,7 +4,7 @@
  */
 import { type ChildProcess, type ChildProcessByStdio, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { type AddressInfo, createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -32,6 +32,61 @@ export function buildServer(repository: string, target: string): string {
     .find(({ reason, target: built }) => reason === 'compiler-artifact' && built.name === 'serve');
   if (!made?.executable) throw new Error('cargo built no server program');
   return made.executable;
+}
+
+/** Names the copy of the server that the browser stage made for its run. */
+export const SERVER_COPY = 'GRAX_BROWSER_SERVER';
+
+/**
+ * The program a test starts: the stage's copy, else the one built here. A copy is taken only when
+ * it is the program just built, so that nothing can name another.
+ */
+export function serverProgram(repository: string, target: string, build = buildServer): string {
+  const built = build(repository, target);
+  const copy = process.env[SERVER_COPY];
+  if (!copy) return built;
+  if (!readFileSync(copy).equals(readFileSync(built))) {
+    throw new Error('the copy of the server is not the program just built');
+  }
+  return copy;
+}
+
+/**
+ * Runs `body` with a copy of the program in a folder of its own, removed afterwards, after a
+ * failure and an interrupt too. Measured on a loaded Mac whose build is on an external drive: after
+ * a pause the program took 9 to 30 s to start from there, and its copy on the internal disk under
+ * 1 s.
+ */
+export async function withCopy<T>(
+  program: string,
+  parent: string,
+  body: (copy: string) => T | Promise<T>,
+): Promise<T> {
+  const folder = mkdtempSync(join(parent, 'grax-browser-test-server-'));
+  const remove = () => rmSync(folder, { recursive: true, force: true });
+  // A listener, so that a signal does not end this process while it waits for the tests with the
+  // loop held. One sent to the group ends the tests too. One sent to this process alone takes effect
+  // only when the tests have ended.
+  const interrupted = (signal: NodeJS.Signals) => {
+    remove();
+    if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+  };
+  process.once('exit', remove);
+  process.once('SIGINT', interrupted);
+  process.once('SIGTERM', interrupted);
+  try {
+    const copy = join(folder, 'serve');
+    copyFileSync(program, copy);
+    return await body(copy);
+  } finally {
+    // A signal that came while the loop was held is handed over now, to a listener still there. Two
+    // turns: the first may come before the loop has looked for signals again.
+    for (let turn = 0; turn < 2; turn++) await new Promise((done) => setImmediate(done));
+    remove();
+    process.off('exit', remove);
+    process.off('SIGINT', interrupted);
+    process.off('SIGTERM', interrupted);
+  }
 }
 
 export async function freePort(): Promise<number> {
@@ -217,6 +272,22 @@ export async function startServer(options: Options) {
       throw error;
     }
   }
+}
+
+/** Much longer than a start takes: the first one of a new program has been seen to take 30 s. */
+const FIRST = { ready: 300_000, request: 2_000, stop: 5_000 };
+
+/**
+ * Starts the server once and stops it before any test runs, so that one that does not come up fails
+ * here, and no test is the first to start it. Says how long that took when it was long.
+ */
+export async function firstStart(options: Options, say: (line: string) => void) {
+  const { clock = CLOCK, limits = FIRST } = options;
+  const began = clock.now();
+  const server = await startServer({ ...options, limits });
+  const took = clock.now() - began;
+  await server.stop();
+  if (took > 5_000) say(`the server's first start took ${(took / 1_000).toFixed(1)} s`);
 }
 
 /** Stops the child, harder if it does not go, and waits until it has gone. */

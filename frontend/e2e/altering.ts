@@ -10,7 +10,7 @@ export type Change = 'none' | 'request' | 'answer' | 'answer-held' | 'terminal-h
 
 /** The bytes with the version changed wherever it is written, or only where it is written last. */
 function newer(parts: Buffer[], only?: 'last'): Buffer {
-  const [ours, theirs] = ['"format_version":2', '"format_version":3'];
+  const [ours, theirs] = ['"format_version":3', '"format_version":4'];
   // One byte for each character, so that all else passes as it is; the length stays.
   const text = Buffer.concat(parts).toString('latin1');
   const at = text.lastIndexOf(ours);

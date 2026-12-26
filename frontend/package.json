@@ -10,11 +10,15 @@
     "gate": "node scripts/gate.ts"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
     "@biomejs/biome": "2.6.11",
+    "@codemirror/view": "6.44.4",
     "@grax/client": "workspace:*",
+    "@grax/language": "workspace:*",
     "@grax/wire": "workspace:*",
     "@playwright/test": "1.66.1",
     "@types/node": "24.19.5",
+    "axe-core": "4.14.1",
     "typescript": "7.1.2",
     "vite": "8.4.5",
     "vitest": "5.1.2"

@@ -11,6 +11,8 @@ use crate::arm;
 #[cfg(test)]
 mod chain;
 mod chain_input;
+mod compaction;
+mod denominators;
 mod disk;
 mod drive;
 mod engine_log;
@@ -23,15 +25,23 @@ mod identity;
 mod latency;
 mod lookup;
 pub mod memory;
-#[cfg(test)]
 mod memory_series;
 mod observe;
 mod parity;
 mod prepared;
+// The shared replay source, the same the storage tests replay, used here for the remapped prefix.
+#[path = "../../../frozen-replay/mapping.rs"]
+#[allow(dead_code, reason = "the driver uses a part of the shared replay")]
+mod mapping;
+mod prefix;
+#[path = "../../../frozen-replay/projection.rs"]
+#[allow(dead_code, reason = "the driver uses a part of the shared replay")]
+mod projection;
 pub mod quiesce;
 mod read_phase;
 mod reads;
 pub mod record;
+mod scenario;
 mod second;
 pub mod settings;
 #[cfg(test)]
@@ -40,6 +50,8 @@ mod space;
 #[path = "../../../paired-arms/survivor_arm.rs"]
 mod survivor_arm;
 
+pub use compaction::{compact, conclude, Process};
+pub use denominators::denominators;
 #[cfg(test)]
 pub use drive::expect;
 pub use drive::{drive, exchange, load, verify, Context, Expected};
@@ -51,6 +63,7 @@ pub use gate::{authorise, covered, filter_state, Mode, Run};
 pub use identity::{identify, pair};
 pub use observe::Sources;
 pub use parity::{parity, Files};
+pub use read_phase::PLANTED;
 pub use record::publish;
 #[cfg(test)]
 pub use record::{Reached, Record};

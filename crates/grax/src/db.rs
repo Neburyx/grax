@@ -44,21 +44,21 @@ use grax_core::{
 };
 use grax_index::PropIndex;
 use grax_query::{
-    bind_statement, default_caps_for, dispatch_parsed_statement, execute_dispatched_statement,
-    execute_logged_controlled_product, execute_profile_and_commit_logged_controlled,
-    execute_profile_logged_controlled_product, execute_write_and_commit_logged_with,
-    execute_write_and_commit_logged_with_entry,
+    bind_statement, default_caps_for, dispatch_parsed_statement_controlled,
+    execute_dispatched_statement, execute_logged_controlled_product,
+    execute_profile_and_commit_logged_controlled, execute_profile_logged_controlled_product,
+    execute_write_and_commit_logged_with, execute_write_and_commit_logged_with_entry,
     execute_write_and_commit_logged_with_fallible_entry, execute_write_logged_controlled_product,
-    lower_physical, lower_statement, parse_statement, prepare_statement_with_product,
-    push_down_filters, render_plan_logged, select_seed_and_order, BoundParsedStatement,
-    BoundStatement, DispatchError, ParsedStatement, PhysicalParsedStatement, PrepareError, Query,
-    QueryLogCtx, ResultSet as CollectedResultSet, Slot, Statement, StatementClass,
-    StatementModifier,
+    first_unbound_parameter, intern_names_matched_after_written, lower_physical, lower_statement,
+    parse_statement, prepare_statement_with_product, prepare_write_statement, push_down_filters,
+    render_plan_logged, select_seed_and_order, BoundParsedStatement, BoundStatement, DispatchError,
+    ParsedStatement, PhysicalParsedStatement, PrepareError, Query, QueryLogCtx,
+    ResultSet as CollectedResultSet, Slot, Statement, StatementClass, StatementModifier,
 };
 use grax_storage::{
     CloseError, CloseLimits, CloseReport, Database as StorageDatabase, IndexJobId, IndexScheduler,
-    QueryReadProduct, RefCatalog, SchedulerConfig, SchedulerState, SnapshotRead, StorageError,
-    StoreGraphStats, WriteGateTurns, WriteGateWaiters, WriteLimits,
+    IndexSummary, IndexSummaryUnavailable, RefCatalog, SchedulerConfig, SchedulerState,
+    SnapshotRead, StoreGraphStats, WriteGateTurns, WriteGateWaiters, WriteLimits,
 };
 use grax_topology::TopologyImpl;
 
@@ -494,6 +494,16 @@ impl Database {
         Ok(AdminRead::new(value, reservation))
     }
 
+    /// Index generations by state, index jobs by kind and status, and the cleanup backlog, all
+    /// at one commit. See [`grax_storage::Database::index_summary`]; an async caller must run it
+    /// on a blocking thread.
+    pub fn index_summary(
+        &self,
+        row_budget: u64,
+    ) -> std::result::Result<IndexSummary, IndexSummaryUnavailable> {
+        self.inner.storage.index_summary(row_budget)
+    }
+
     /// This database's stable lineage id (ADR-043/045).
     pub fn database_id(&self) -> DatabaseId {
         self.inner.storage.database_id()
@@ -792,11 +802,11 @@ impl<'db> Session<'db> {
     /// `Read`/`Write` arms call the exact same controlled execution helpers `run_controlled` already
     /// uses (`run_read_controlled`/
     /// `run_write_autocommit_controlled_with_entry`); the `Ddl` arm
-    /// (Phase 6 Slice 4d Story 3) still dispatches and executes through the shared
-    /// `grax_query::dispatch_parsed_statement`/`execute_dispatched_statement` pipeline --
-    /// `grax-server`'s own writer lane's DDL path -- checking cancellation/deadline once immediately
-    /// before dispatch (no controlled DDL dispatch/execution variant exists to check mid-drive),
-    /// mirroring [`grax_storage::WriteTxn::commit`]'s own pre-commit cancel-then-deadline boundary.
+    /// (Phase 6 Slice 4d Story 3) dispatches and executes through the shared
+    /// `grax_query::dispatch_parsed_statement_controlled`/`execute_dispatched_statement` pipeline,
+    /// as `grax-server`'s writer lane does: it waits for the write lane, held also by a run of
+    /// maintenance, and `cancel` or `deadline` can refuse it until its commit begins, and nothing is
+    /// then stored.
     ///
     /// `EXPLAIN`/`PROFILE` (Phase 6 Slice 6a Story 2) are handled per-class rather than as a single
     /// blanket pre-check, because [`grax_query::ParsedStatement::class`] forces `Read` for **every**
@@ -804,9 +814,8 @@ impl<'db> Session<'db> {
     /// can never observe `Some(StatementModifier::Explain)` -- that combination is unreachable by
     /// the classifier's own contract, not merely by convention (its `Write` arm below asserts this
     /// with `unreachable!` rather than a silent wildcard, matching this method's existing
-    /// exhaustive-match discipline). `EXPLAIN` never executes (plans over a fresh read snapshot, or
-    /// -- for `Ddl` -- the same temporary counted snapshot `dispatch_parsed_statement`'s own DDL
-    /// lane uses, released before returning). `PROFILE` over a `Read`/`Write` statement threads
+    /// exhaustive-match discipline). `EXPLAIN` never executes (it plans over a fresh read
+    /// snapshot, of index DDL too). `PROFILE` over a `Read`/`Write` statement threads
     /// `cancel`/`deadline` through Story 1's new controlled profile adapters exactly like the
     /// `None`-modifier arms do; a `PROFILE`-wrapped DDL returns `Error::ProfileFailed` with no
     /// snapshot or transaction ever opened
@@ -911,10 +920,7 @@ impl<'db> Session<'db> {
                 }
                 Some(StatementModifier::Profile) => {
                     let write = self.db.storage().begin_write_controlled(cancel, deadline)?;
-                    let prepared = {
-                        let read = write.local_read();
-                        prepare_statement_with_product(&parsed, &read)?
-                    };
+                    let prepared = prepare_write_statement(&parsed, &write)?;
                     let diagnostics = prepared.diagnostics.clone();
                     let outcome = execute_profile_and_commit_logged_controlled(
                         src,
@@ -943,30 +949,23 @@ impl<'db> Session<'db> {
             },
             StatementClass::Ddl => match parsed.modifier {
                 None => {
-                    // No controlled DDL dispatch/execution variant exists to call into (this
-                    // method's own doc comment above), so this checks cancellation then deadline
-                    // once, immediately before dispatch, mirroring `WriteTxn::commit`/
-                    // `commit_with_entry`'s own pre-commit boundary idiom and reusing its
-                    // `StorageError` vocabulary rather than inventing a DDL-specific one.
-                    if cancel.is_cancelled() {
-                        return Err(Error::Storage(StorageError::Cancelled));
-                    }
-                    if deadline.is_some_and(|d| d.is_expired()) {
-                        return Err(Error::Storage(StorageError::DeadlineExceeded));
-                    }
-                    // `dispatch_parsed_statement`'s `Parse` failure is structurally unreachable
+                    // The dispatch's `Parse` failure is structurally unreachable
                     // here: it is only ever produced by re-parsing raw source
                     // (`dispatch_statement`), and this call passes an already-parsed
                     // `ParsedStatement`. All three arms are still matched exhaustively rather
                     // than wildcarded, since `DispatchError` carries no such guarantee in its own
                     // type.
-                    let dispatched = dispatch_parsed_statement(self.db.storage(), parsed).map_err(
-                        |e| match e {
-                            DispatchError::Parse(e) => Error::Parse(e),
-                            DispatchError::Storage(e) => Error::Storage(e),
-                            DispatchError::Prepare(e) => Error::Prepare(e),
-                        },
-                    )?;
+                    let dispatched = dispatch_parsed_statement_controlled(
+                        self.db.storage(),
+                        parsed,
+                        cancel,
+                        deadline,
+                    )
+                    .map_err(|e| match e {
+                        DispatchError::Parse(e) => Error::Parse(e),
+                        DispatchError::Storage(e) => Error::Storage(e),
+                        DispatchError::Prepare(e) => Error::Prepare(e),
+                    })?;
                     let diagnostics = dispatched.diagnostics().to_vec();
                     let caps = dispatched.default_caps();
                     execute_dispatched_statement(
@@ -1389,14 +1388,27 @@ fn run_read_on(
 /// from `run_write_autocommit`/`run_in_write_txn` so there is exactly ONE such assembly (Phase 5
 /// Slice 11a).
 #[allow(clippy::type_complexity)]
-fn assemble_write_plan<R: QueryReadProduct>(
-    read: &R,
+fn assemble_write_plan(
+    write: &grax_storage::WriteTxn<'_>,
     parsed: &ParsedStatement,
+    src: &str,
+    params: &HashMap<String, Value>,
 ) -> Result<(
     Vec<BTreeMap<String, Slot>>,
     PhysicalParsedStatement,
     Vec<grax_core::Diagnostic>,
 )> {
+    let unbound = || first_unbound_parameter(src, params);
+    if let Some(name) =
+        intern_names_matched_after_written(parsed, write, unbound).map_err(|error| match error {
+            PrepareError::Bind(error) => Error::Bind(error),
+            PrepareError::Storage(error) => Error::Storage(error),
+        })?
+    {
+        return Err(Error::Exec(grax_query::ExecError::UnknownParameter(name)));
+    }
+    let local = write.local_read();
+    let read = &local;
     let catalog = RefCatalog::new(read);
     let bound = bind_statement(parsed, &catalog)?;
     let diagnostics = bound.diagnostics.clone();
@@ -1472,10 +1484,7 @@ pub fn drive_write_autocommit_with<R>(
 ) -> Result<(CollectedResultSet, R)> {
     // Plan through the exact local product, then end its lexical borrow before moving the one write
     // owner into the existing product-backed commit/rollback terminal below.
-    let (scopes, physical, _diagnostics) = {
-        let local = write.local_read();
-        assemble_write_plan(&local, parsed)?
-    };
+    let (scopes, physical, _diagnostics) = assemble_write_plan(&write, parsed, src, params)?;
     let result = execute_write_and_commit_logged_with(
         src,
         &physical,
@@ -1545,10 +1554,7 @@ pub fn drive_write_autocommit_with_fallible_entry<R>(
     map: impl FnOnce(&CollectedResultSet, &dyn grax_storage::Catalog) -> R,
     on_commit_entry: impl FnOnce() -> std::result::Result<(), grax_storage::StorageError>,
 ) -> Result<(CollectedResultSet, R)> {
-    let (scopes, physical, _diagnostics) = {
-        let local = write.local_read();
-        assemble_write_plan(&local, parsed)?
-    };
+    let (scopes, physical, _diagnostics) = assemble_write_plan(&write, parsed, src, params)?;
     let result = execute_write_and_commit_logged_with_fallible_entry(
         src,
         &physical,
@@ -1586,8 +1592,8 @@ pub fn drive_write_autocommit_with_fallible_entry<R>(
 /// *caller* exactly once, immediately around itself (`grax-server`'s `process_job`/`process_batch`
 /// own the `ExecutionUnitPanicGuard`/`catch_unwind` machinery — private to that crate). For a batch
 /// specifically, the caller must be the one to catch each member's own call, because only the
-/// caller knows whether other members already share the same `write` and must be told
-/// `BatchAborted` rather than have their own panic guard/log emitted redundantly.
+/// caller knows whether other members already share the same `write` and must be rolled back
+/// rather than have their own panic guard/log emitted redundantly.
 #[allow(clippy::too_many_arguments)]
 pub fn drive_write_batch_member(
     db: &Database,
@@ -1599,8 +1605,8 @@ pub fn drive_write_batch_member(
     deadline: Option<Deadline>,
     request_id: Option<&str>,
 ) -> Result<CollectedResultSet> {
+    let (scopes, physical, _diagnostics) = assemble_write_plan(write, parsed, src, params)?;
     let local = write.local_read();
-    let (scopes, physical, _diagnostics) = assemble_write_plan(&local, parsed)?;
     let topo = TopologyImpl::store(local);
     let catalog = RefCatalog::new(topo.read());
     let result = execute_write_logged_controlled_product(
@@ -1665,10 +1671,7 @@ fn run_write_autocommit_controlled_with_entry(
     on_commit_entry: impl FnOnce(),
 ) -> Result<(CollectedResultSet, Vec<grax_core::Diagnostic>)> {
     let write = db.storage().begin_write_controlled(cancel, deadline)?;
-    let (scopes, physical, diagnostics) = {
-        let local = write.local_read();
-        assemble_write_plan(&local, parsed)?
-    };
+    let (scopes, physical, diagnostics) = assemble_write_plan(&write, parsed, src, params)?;
     let (result, ()) = execute_write_and_commit_logged_with_entry(
         src,
         &physical,
@@ -1839,6 +1842,9 @@ impl<'db> WriteTxn<'db> {
     /// for the same statement without the prefix, so one transaction can never poison or not poison
     /// for the same class of failure purely because of a `PROFILE` prefix. That includes the
     /// permanent DDL rejection above -- "matching direct DDL" per AC6's own text.
+    ///
+    /// `EXPLAIN` interns no names, so where a later part matches a name only an earlier part
+    /// writes, the plan it shows matches nothing there, while running the statement does.
     pub fn run_statement_controlled_with_diagnostics(
         &mut self,
         src: &str,
@@ -1903,8 +1909,9 @@ impl<'db> WriteTxn<'db> {
                 let db = self.db;
                 let result = {
                     let write = self.live();
+                    let prepared = prepare_write_statement(&parsed, write);
                     let local = write.local_read();
-                    match prepare_statement_with_product(&parsed, &local) {
+                    match prepared {
                         Ok(prepared) => {
                             let diagnostics = prepared.diagnostics.clone();
                             let topo = TopologyImpl::store(local);
@@ -2023,8 +2030,8 @@ fn run_in_write_txn(
 ) -> Result<CollectedResultSet> {
     // Same one shared bind→plan assembly as the auto-commit path (Phase 5 Slice 11a), on this
     // explicit transaction's local product from bind through execution.
+    let (scopes, physical, _diagnostics) = assemble_write_plan(write, parsed, src, params)?;
     let local = write.local_read();
-    let (scopes, physical, _diagnostics) = assemble_write_plan(&local, parsed)?;
     let topo = TopologyImpl::store(local);
     let catalog = RefCatalog::new(topo.read());
     let result = execute_write_logged_controlled_product(
@@ -2065,8 +2072,8 @@ fn run_in_write_txn_controlled(
     cancel: &CancellationToken,
     deadline: Option<Deadline>,
 ) -> Result<(CollectedResultSet, Vec<grax_core::Diagnostic>)> {
+    let (scopes, physical, diagnostics) = assemble_write_plan(write, parsed, src, params)?;
     let local = write.local_read();
-    let (scopes, physical, diagnostics) = assemble_write_plan(&local, parsed)?;
     let topo = TopologyImpl::store(local);
     let catalog = RefCatalog::new(topo.read());
     let result = execute_write_logged_controlled_product(
@@ -2229,6 +2236,115 @@ mod tests {
         assert!(job_progress(&reopened, job).is_some());
         assert_eq!(reopened.node_count().unwrap(), 2);
         reopened.close_with(Default::default()).unwrap();
+    }
+
+    const INDEX_STATEMENTS: [&str; 2] = ["CREATE INDEX ON :P(v)", "DROP INDEX ON :P(kept)"];
+
+    /// Run `test` over a database with one index, `:P(kept)`, whose faults `plan` arms.
+    fn with_one_index(name: &str, test: impl FnOnce(&Database, &grax_storage::FaultPlan)) {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(name).unwrap());
+        let plan = grax_storage::FaultPlan::new();
+        let handle = StorageDatabase::create_with_fault_plan_for_test(
+            authority.path().unwrap(),
+            plan.clone(),
+        )
+        .unwrap();
+        let database = Database::from_storage(handle, SchedulerConfig::default()).unwrap();
+        database.storage().create_index_named("P", "kept").unwrap();
+        test(&database, &plan);
+        drop(database);
+        authority.checked_cleanup().unwrap();
+    }
+
+    fn indexed_properties(database: &Database) -> Vec<String> {
+        let indexes = database.indexes().unwrap();
+        indexes
+            .value()
+            .iter()
+            .map(|index| index.property.clone())
+            .collect()
+    }
+
+    /// Wait until `statement` queues for the write lane; fail if it ends without doing so.
+    fn wait_for_the_lane<T>(database: &Database, statement: &std::thread::ScopedJoinHandle<'_, T>) {
+        wait_until("the statement queued for the write lane", || {
+            assert!(!statement.is_finished(), "ended without waiting");
+            database.storage().write_gate_waiters().foreground == 1
+        });
+    }
+
+    fn run_index_statement(
+        database: &Database,
+        src: &str,
+        cancel: &CancellationToken,
+        deadline: Option<Deadline>,
+    ) -> Result<()> {
+        database
+            .session()
+            .run_statement_controlled_with_diagnostics(src, HashMap::new(), cancel, deadline)
+            .map(drop)
+    }
+
+    #[test]
+    fn an_index_statement_waits_for_a_compaction() {
+        for (src, after) in INDEX_STATEMENTS.into_iter().zip([&["kept", "v"][..], &[]]) {
+            with_one_index("facade-ddl-compaction", |database, plan| {
+                std::thread::scope(|scope| {
+                    // Dropped by a failed assertion, which releases the run before the joins.
+                    let pause = plan.arm_maintenance_pause(grax_storage::MaintenancePoint::InRun);
+                    let run = scope.spawn(|| {
+                        database
+                            .storage()
+                            .maintain_with_cancel(Default::default(), &CancellationToken::new())
+                    });
+                    assert!(pause.wait_until_paused(Duration::from_secs(30)));
+                    let statement = scope.spawn(|| {
+                        run_index_statement(database, src, &CancellationToken::new(), None)
+                    });
+                    wait_for_the_lane(database, &statement);
+                    pause.release();
+                    run.join().unwrap().expect("a report");
+                    statement.join().unwrap().expect(src);
+                });
+                assert_eq!(indexed_properties(database), after, "{src}");
+            });
+        }
+    }
+
+    #[test]
+    fn an_index_statement_waiting_for_the_lane_is_refused_by_cancel_or_deadline() {
+        for src in INDEX_STATEMENTS {
+            for expires in [false, true] {
+                with_one_index("facade-ddl-refused", |database, _| {
+                    let cancel = CancellationToken::new();
+                    std::thread::scope(|scope| {
+                        // Dropped by a failed assertion, which frees the lane before the join.
+                        let held = database.storage().begin_write().unwrap();
+                        // Long enough for the statement to queue before it expires.
+                        let deadline = expires.then(|| Deadline::after(Duration::from_secs(10)));
+                        let cancel = &cancel;
+                        let statement = scope
+                            .spawn(move || run_index_statement(database, src, cancel, deadline));
+                        wait_for_the_lane(database, &statement);
+                        if !expires {
+                            cancel.cancel();
+                        }
+                        // It ends while the lane is still held, so it cannot have stored anything.
+                        wait_until("the statement's refusal", || statement.is_finished());
+                        let refused = statement.join().unwrap().expect_err(src);
+                        let code = if expires {
+                            grax_core::ErrorCode::DeadlineExceeded
+                        } else {
+                            grax_core::ErrorCode::Cancelled
+                        };
+                        assert_eq!(refused.code(), code, "{src}");
+                        drop(held);
+                    });
+                    assert_eq!(indexed_properties(database), ["kept"], "{src}");
+                });
+            }
+        }
     }
 
     #[test]

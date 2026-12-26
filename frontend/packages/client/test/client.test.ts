@@ -182,7 +182,6 @@ describe('client', () => {
     ['a refusing terminal said to follow a header', [response200, refusing({}, 0, false)]],
     ['an end with another status', [{ ...response200, status: 201 }, ended]],
     ['a failure only the page declares', [{ type: 'end', end: posted('closed') }]],
-    ['an overdue end of a run with no deadline', [{ type: 'end', end: posted('overdue') }]],
   ])('takes %s for a broken worker', async (_, messages) => {
     const { client, worker, sink } = setup();
     const run = client.start(statement, sink);
@@ -332,7 +331,7 @@ describe('client', () => {
   });
 
   it.each<[StatementMode, number | undefined, string]>([
-    ['read', undefined, 'null'],
+    ['read', undefined, '{"timeout_ms":300000}'],
     ['write', undefined, '{"timeout_ms":20000}'],
     ['auto', undefined, '{"timeout_ms":20000}'],
     ['write', 20_000, '{"timeout_ms":20000}'],
@@ -341,7 +340,7 @@ describe('client', () => {
     vi.useFakeTimers();
     const { client, sent, sink } = setup();
     const run = client.start({ ...statement, mode, deadlineMs }, sink);
-    const ms = member === 'null' ? undefined : Number(/\d+/.exec(member));
+    const ms = Number(/\d+/.exec(member));
     expect(sent).toMatchObject([
       { body: expect.stringContaining(`"requested_deadline":${member},`) },
     ]);
@@ -355,6 +354,8 @@ describe('client', () => {
     const drawn = vi.spyOn(crypto, 'getRandomValues');
     const refused: [StatementMode, unknown][] = [
       ['read', 20_000],
+      // What a read is sent, too, is not to be asked for.
+      ['read', 300_000],
       ['read', null],
       ['write', 19_999],
       ['write', 300_001],

@@ -95,7 +95,7 @@ def http_backend(extra):
         query_handle = base64.urlsafe_b64encode(os.urandom(16)).decode("ascii").rstrip("=")
         body = json.dumps({"query_handle": query_handle, "requested_deadline": None,
                            "statement": stmt, "params": params, "mode": "write",
-                           "framing": "json", "format_version": 2})
+                           "framing": "json", "format_version": 3})
         c.request("POST", "/query", body=body,
                   headers={"Content-Type": "application/json",
                            "Content-Length": str(len(body))})
@@ -107,7 +107,7 @@ def http_backend(extra):
         if not isinstance(doc, dict) or set(doc) != {
                 "format_version", "handle", "effective_deadline", "body"}:
             raise RuntimeError("malformed Grax success envelope")
-        if doc["format_version"] != 2 or doc["handle"] != query_handle:
+        if doc["format_version"] != 3 or doc["handle"] != query_handle:
             raise RuntimeError("mismatched Grax success identity")
         deadline = doc["effective_deadline"]
         if (not isinstance(deadline, dict) or set(deadline) != {"timeout_ms", "clamped"}

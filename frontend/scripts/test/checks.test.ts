@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, matchesGlob } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import config from '../../vitest.config.ts';
 import {
   browserResults,
   caseProblems,
@@ -11,6 +12,10 @@ import {
   gateChoice,
   gateSummary,
   inventoryDifference,
+  isCode,
+  isSource,
+  isTypeSource,
+  needsProject,
   REQUIRED_CASES,
   STREAM_FULL,
   STREAM_SMALL,
@@ -108,15 +113,15 @@ it('runs both stream cases, or all but exactly the full one', () => {
 });
 
 const CELLS_TEST = '/w/packages/wire/test/fixtures/cells.test.ts';
-const ids = Array.from({ length: 134 }, (_, at) => `cell.c${at}`);
+const ids = Array.from({ length: 154 }, (_, at) => `cell.c${at}`);
 const decoded = ids.map((id, at) => ({
-  name: `${CELLS_TEST}: fixture cells > ${at % 2 ? `refuses ${id} as syntax` : `decodes ${id}`}`,
+  name: `${CELLS_TEST}: fixture cells > ${[`decodes ${id}`, `refuses ${id} as syntax`, `leaves ${id} unread`][at % 3]}`,
   status: 'passed',
 }));
 
-it('asks for every case of the corpus to be decoded or refused once, and for 134', () => {
+it('asks for every case of the corpus to be decoded, refused or left once, and for 154', () => {
   expect(corpusProblems(ids, decoded)).toEqual([]);
-  const missed = ['not decoded or refused once: cell.c0'];
+  const missed = ['not decoded, refused or left once: cell.c0'];
   const [first = { name: '', status: '' }, ...rest] = decoded;
   for (const results of [
     rest,
@@ -127,7 +132,7 @@ it('asks for every case of the corpus to be decoded or refused once, and for 134
   ]) {
     expect(corpusProblems(ids, results)).toEqual(missed);
   }
-  expect(corpusProblems(ids.slice(1), decoded)).toEqual(['the corpus has 133 JSON cases, not 134']);
+  expect(corpusProblems(ids.slice(1), decoded)).toEqual(['the corpus has 153 JSON cases, not 154']);
 });
 
 const fixtures = [
@@ -256,14 +261,33 @@ it('refuses a whole run that does not say it takes the benchmark, and says why',
 it('asks for every spec file to be listed, and for those that must be there', () => {
   const names = [
     'admission',
+    'app',
+    'clear',
+    'completion',
+    'console',
     'deadline',
+    'download',
+    'editor',
     'frame',
     'health',
+    'history',
+    'highlight',
+    'hostile',
+    'hostile-2b',
+    'keyboard',
+    'keyboard-2b',
     'limits',
     'load',
+    'params',
+    'pin',
+    'resend',
     'run',
+    'saved',
+    'schema',
     'shapes',
+    'shell',
     'states',
+    'states-app',
     'stop',
     'stream',
   ];
@@ -357,9 +381,57 @@ describe('inventory difference', () => {
 
 describe('unsupported sources', () => {
   it('names script formats the checks cannot read', () => {
-    const refused = ['a.jsx', 'b/c.tsx', 'd.cjsx', 'e.vue', 'f.svelte', 'g.TS'];
-    const read = ['a.js', 'b.mjs', 'c.cts', 'd.d.ts', 'e.json', 'f.html', 'g.md'];
+    const refused = ['a.jsx', 'd.cjsx', 'e.vue', 'f.svelte', 'g.TS', 'h.TSX', 'i.Tsx', 'j.mdx'];
+    const read = ['a.js', 'b.mjs', 'c.cts', 'd.d.ts', 'e.json', 'f.html', 'g.md', 'h/i.tsx'];
     expect(unsupportedSources([...refused, ...read])).toEqual(refused);
+  });
+
+  it('names every style sheet but plain CSS', () => {
+    const refused = ['scss', 'sass', 'less', 'styl', 'stylus', 'pcss', 'postcss', 'sss', 'CSS'];
+    const names = refused.map((kind) => `a.${kind}`);
+    expect(unsupportedSources([...names, 'a.css', 'module.css'])).toEqual(names);
+  });
+
+  it('names a CSS Module, plain CSS or not', () => {
+    const modules = ['a.module.css', 'b/a.MODULE.css', 'a.module.scss'];
+    expect(unsupportedSources([...modules, 'editor.module.ts', 'a.module.json'])).toEqual(modules);
+  });
+});
+
+describe('what each stage looks at', () => {
+  const paths = [
+    'apps/x/src/a.tsx',
+    'packages/x/src/a.ts',
+    'a.mjs',
+    'a.json',
+    'a.css',
+    'apps/x/index.html',
+    'a.jsx',
+    'a.png',
+    'a.tsx.orig',
+  ];
+
+  it.each([
+    ['format and lint', isSource, paths.slice(0, 6)],
+    [
+      'the boundaries',
+      isCode,
+      ['apps/x/src/a.tsx', 'packages/x/src/a.ts', 'a.mjs', 'a.css', 'apps/x/index.html'],
+    ],
+    ['the types', isTypeSource, ['apps/x/src/a.tsx', 'packages/x/src/a.ts']],
+  ])('for %s', (_, takes, taken) => {
+    expect(paths.filter(takes)).toEqual(taken);
+  });
+
+  it('asks a TypeScript project of each package and application, and of no other folder', () => {
+    const asked = ['packages/x/package.json', 'apps/x/package.json'];
+    const others = [
+      'package.json',
+      'apps/x/sub/package.json',
+      'apps/package.json',
+      'apps/x/a.json',
+    ];
+    expect([...asked, ...others].filter(needsProject)).toEqual(asked);
   });
 });
 
@@ -499,5 +571,24 @@ describe('the fewest cases of each test file', () => {
     expect(caseProblems('browser', one, one, true)).toHaveLength(2);
     const two = without('browser', file, 2);
     expect(caseProblems('browser', two, two, false)).toHaveLength(2);
+  });
+});
+
+describe('the tests of an application', () => {
+  const runs = (project: string, path: string) => {
+    const found = config.test?.projects?.find(
+      (entry) => typeof entry === 'object' && 'test' in entry && entry.test?.name === project,
+    );
+    const { include = [], exclude = [] } = (found as { test: Record<string, string[]> }).test;
+    const matches = (glob: string) => matchesGlob(path, glob);
+    return include.some(matches) && !exclude.some(matches);
+  };
+
+  it.each([
+    ['apps/x/test/a.test.ts', true, false],
+    ['apps/x/test/deep/a.test.ts', true, false],
+    ['apps/x/test/fixtures/a.test.ts', false, true],
+  ])('%s is run by one project', (path, unit, fixtures) => {
+    expect([runs('unit', path), runs('fixtures', path)]).toEqual([unit, fixtures]);
   });
 });

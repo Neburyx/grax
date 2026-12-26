@@ -10,7 +10,7 @@ use super::{
 pub(super) const DEFAULT_GRPC_LISTEN: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7475);
 
-pub(super) const DEFAULT_SHUTDOWN_LIMITS: BootstrapShutdownLimits = BootstrapShutdownLimits([
+pub(crate) const DEFAULT_SHUTDOWN_LIMITS: BootstrapShutdownLimits = BootstrapShutdownLimits([
     Duration::from_secs(30),
     Duration::from_secs(30),
     Duration::from_secs(5),
@@ -18,6 +18,8 @@ pub(super) const DEFAULT_SHUTDOWN_LIMITS: BootstrapShutdownLimits = BootstrapShu
 ]);
 
 pub(super) const DEFAULT_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(30);
+
+pub(super) const DEFAULT_SLOW_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Default for BootstrapConfig {
     fn default() -> Self {

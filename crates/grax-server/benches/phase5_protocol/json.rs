@@ -49,6 +49,7 @@ pub(crate) fn run_json(
     let router = grax_server::router(Arc::clone(service), MAX_RESPONSE_BYTES);
     let (status, body_bytes) = runtime.block_on(async {
         let http_request = axum::http::Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/query")
             .header(axum::http::header::CONTENT_TYPE, "application/json")

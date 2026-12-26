@@ -37,3 +37,8 @@ pub use resource::{MemoryGovernor, MemoryOwner, Reservation};
 pub use resultcell::{EdgeSnapshot, NodeSnapshot, PathSnapshot, PropMap, ResultCell, RowBatch};
 pub use serving::{ActiveServiceClaim, ActiveServiceGuard};
 pub use value::Value;
+
+/// The stack of every thread of Grax's own that parses, binds, plans, runs or drops a statement.
+/// The statement limits in `grax-query` are set so that the deepest accepted statement needs at
+/// most half of it in a debug build.
+pub const STATEMENT_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;

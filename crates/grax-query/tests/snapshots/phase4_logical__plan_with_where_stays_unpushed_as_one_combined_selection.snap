@@ -65,6 +65,7 @@ LogicalParsedStatement {
                                             start: 16,
                                             end: 27,
                                         },
+                                        clause: 0,
                                     },
                                 ],
                                 order: [],

@@ -1,0 +1,1 @@
+2The operation was cancelled before it took effect.

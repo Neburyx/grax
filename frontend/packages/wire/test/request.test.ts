@@ -21,7 +21,7 @@ const good: StatementRequest = {
 describe('request', () => {
   it.each(['read', 'write', 'auto'] as const)('is spelled as the canonical one (%s)', (mode) => {
     expect(encodeRequest({ ...good, mode })).toBe(
-      `{"query_handle":"ABEiM0RVZneImaq7zN3u_w","requested_deadline":null,"statement":"RETURN 1 AS n","params":{},"mode":"${mode}","framing":"ndjson","format_version":2}`,
+      `{"query_handle":"ABEiM0RVZneImaq7zN3u_w","requested_deadline":null,"statement":"RETURN 1 AS n","params":{},"mode":"${mode}","framing":"ndjson","format_version":3}`,
     );
   });
 
@@ -288,7 +288,8 @@ describe('a request that is read', () => {
     decodeRequest(encodeRequest(good).replace(change, to));
 
   it.each<[string, string, string]>([
-    ['"format_version":2', '"format_version":3', 'version-mismatch'],
+    ['"format_version":3', '"format_version":2', 'version-mismatch'],
+    ['"format_version":3', '"format_version":4', 'version-mismatch'],
     [
       '"params":{}',
       '"params":{"p":{"$grax":"path","v":{"db":"00000000000000000000000000000000","nodes":["1"],"edges":[]}}}',

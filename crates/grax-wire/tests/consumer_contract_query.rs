@@ -301,7 +301,7 @@ fn cancel_and_control_shapes() {
     let (registered, ack) = handle_cancel(cancel_body.as_bytes()).expect("a valid cancel");
     assert_eq!(registered.as_wire(), &handle);
     // http.rs:2584: the acknowledgement bytes.
-    assert_eq!(ack, r#"{"format_version":2}"#);
+    assert_eq!(ack, r#"{"format_version":3}"#);
 
     // http.rs:2723-2730,3394-3400: bounded metadata built with `new(..).expect(..)`.
     let sentinel = WireCancelRequest {

@@ -62,9 +62,9 @@ def read_json(path: Path) -> tuple[object, str]:
 
 
 def supported_ids(health: object) -> None:
-    if not isinstance(health, dict) or health.get("format_version") != 2 \
+    if not isinstance(health, dict) or health.get("format_version") != 3 \
             or not isinstance(health.get("capabilities"), dict) \
-            or health["capabilities"].get("format_version") != 2 \
+            or health["capabilities"].get("format_version") != 3 \
             or not isinstance(health["capabilities"].get("entries"), list):
         raise EvidenceError("missing live capability advertisement")
     seen, supported = set(), set()

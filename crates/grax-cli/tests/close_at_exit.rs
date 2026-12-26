@@ -248,8 +248,8 @@ mod failed_close {
         }
     }
 
-    /// Takes every table file number the store's next flush can use.
-    fn block_table_files(path: &Path) -> Vec<PathBuf> {
+    /// Every table file number the store's next flush can use, as paths not yet taken.
+    fn next_table_files(path: &Path) -> Vec<PathBuf> {
         let newest = std::fs::read_dir(path)
             .unwrap()
             .filter_map(|entry| {
@@ -265,12 +265,17 @@ mod failed_close {
             .max()
             .unwrap();
         (newest + 1..=newest + 40)
-            .map(|number| {
-                let file = path.join(format!("{number:06}.sst"));
-                std::fs::create_dir(&file).unwrap();
-                file
-            })
+            .map(|number| path.join(format!("{number:06}.sst")))
             .collect()
+    }
+
+    /// Takes every table file number the store's next flush can use with a directory.
+    fn block_table_files(path: &Path) -> Vec<PathBuf> {
+        let files = next_table_files(path);
+        for file in &files {
+            std::fs::create_dir(file).unwrap();
+        }
+        files
     }
 
     /// Writes one node, stops the store's flushes from succeeding, then ends with `rest`.
@@ -366,16 +371,16 @@ mod failed_close {
     fn a_close_out_of_time_says_the_process_may_be_killed_before_it_destroys_the_handle() {
         let authority = store("close-out-of-time");
         let path = authority.path().unwrap();
+        // A compaction that opening the store began may still be running here. It waits on a pipe
+        // as a flush does, but fails at once on a directory, so no number is ever a directory.
         let block = Between(Some(|| {
-            let pipes = block_table_files(&path);
-            for pipe in &pipes {
-                std::fs::remove_dir(pipe).unwrap();
-            }
-            let made = std::process::Command::new("mkfifo")
+            let pipes = next_table_files(&path);
+            std::process::Command::new("mkfifo")
                 .args(&pipes)
                 .status()
                 .unwrap();
-            assert!(made.success());
+            // That compaction may create its table first, and `mkfifo` then refuses that name.
+            assert!(pipes.iter().all(|pipe| pipe.exists()));
         }));
         let mut reader = BufReader::new(Cursor::new(b"CREATE (n:Kept);\n".to_vec()).chain(block));
         let mut out = Releases {

@@ -1,0 +1,26 @@
+# Tests run by each gate stage, per package or test file. The gate fails if a count is lower.
+# Written from a gate log by `cargo xtask test-counts update <log>`; do not edit by hand.
+# Lines: `platform <os>`, then `<stage> <name> <tests>`; `unfilled` before the first update.
+platform linux
+doctests grax 1
+doctests grax-core 1
+doctests grax-server 1
+doctests grax-storage 3
+doctests grax-traverse 2
+python-tests bench/py/test_claim_sweep.py 9
+python-tests scripts/test_grax_load.py 4
+release-statement-height grax-query 30
+runtime-bench graxbench 322
+runtime-control-test grax-traverse 552
+runtime-query grax-query 838
+runtime-workspace grax 292
+runtime-workspace grax-cli 842
+runtime-workspace grax-core 52
+runtime-workspace grax-index 22
+runtime-workspace grax-server 1278
+runtime-workspace grax-storage 1855
+runtime-workspace grax-testkit 183
+runtime-workspace grax-topology 26
+runtime-workspace grax-traverse 527
+runtime-workspace grax-wire 418
+runtime-workspace xtask 476

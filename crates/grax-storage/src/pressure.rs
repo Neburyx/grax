@@ -114,8 +114,8 @@ pub struct Unverified {
 /// cause, such as write-buffer reservations charged to the cache, can raise several) and nothing
 /// is subtracted. `Normal` with a non-empty `unverified` means no signal was raised by the
 /// figures that were read, and the listed ones could not be verified. It is an observation:
-/// nothing here acts on it. The server counts it as a reason not to be ready; it is on no endpoint,
-/// wire field or metric.
+/// nothing here acts on it. The server counts it as a reason not to be ready, and publishes which
+/// signals are raised on `GET /metrics`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryPressure {
     pub state: PressureState,

@@ -38,6 +38,7 @@ fn unknown_or_missing_command_is_a_usage_error() {
         &["no-such-stage"],
         &["feature-policy", "extra"],
         &["wire-contract", "extra"],
+        &["production-binary", "extra"],
     ] {
         assert_eq!(xtask(args).status.code(), Some(2), "args {args:?}");
     }
@@ -65,6 +66,20 @@ fn a_failing_wire_contract_step_fails_the_stage() {
         .expect("run the xtask binary");
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("step `grax-wire clippy` failed"));
+}
+
+#[test]
+fn a_production_binary_that_does_not_build_fails_the_stage() {
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("production-binary")
+        .env("CARGO", "false")
+        .output()
+        .expect("run the xtask binary");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "production-binary: the server did not build\n"
+    );
 }
 
 #[test]
@@ -403,6 +418,17 @@ fn gate(args: &[&str]) -> (Option<i32>, String, String, String) {
 
 #[cfg(unix)]
 fn stubbed(stage: &str, args: &[&str]) -> (Option<i32>, String, String, String) {
+    let (code, stdout, stderr, calls, _) = stubbed_with(stage, args, &[]);
+    (code, stdout, stderr, calls)
+}
+
+/// [`stubbed`] with `envs` added to the environment; also returns the environment the stand-in saw.
+#[cfg(unix)]
+fn stubbed_with(
+    stage: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (Option<i32>, String, String, String, String) {
     use std::os::unix::fs::PermissionsExt;
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -414,9 +440,14 @@ fn stubbed(stage: &str, args: &[&str]) -> (Option<i32>, String, String, String) 
     std::fs::create_dir_all(&dir).unwrap();
     let log = dir.join("calls.log");
     let stub = dir.join("cargo");
+    let env_log = dir.join("env.log");
     std::fs::write(
         &stub,
-        format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", log.display()),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nenv >> '{}'\nexit 1\n",
+            log.display(),
+            env_log.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -424,16 +455,51 @@ fn stubbed(stage: &str, args: &[&str]) -> (Option<i32>, String, String, String) 
         .arg(stage)
         .args(args)
         .env("CARGO", &stub)
+        .envs(envs.iter().copied())
         .output()
         .expect("run the xtask binary");
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    let seen = std::fs::read_to_string(&env_log).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
         calls,
+        seen,
     )
+}
+
+#[cfg(unix)]
+#[test]
+fn the_gate_does_not_pass_outside_test_or_build_settings_to_its_children() {
+    let removed = [
+        "NEXTEST_RETRIES",
+        "NEXTEST_FLAKY_RESULT",
+        "CARGO_PROFILE_DEV_OVERFLOW_CHECKS",
+        "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+    ];
+    let kept = ["NEXTEST_TEST_THREADS", "CARGO_PROFILE_DEV_DEBUG"];
+    let envs: Vec<(&str, &str)> = removed
+        .iter()
+        .chain(&kept)
+        .map(|name| (*name, "2"))
+        .collect();
+    let (_, stdout, _, _, seen) = stubbed_with("gate", &[], &envs);
+    let names: Vec<&str> = seen
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+    for name in removed {
+        assert!(!names.contains(&name), "{name}: {stdout}");
+    }
+    for name in kept {
+        assert!(names.contains(&name), "{name}: {stdout}");
+    }
 }
 
 #[cfg(unix)]
@@ -484,7 +550,7 @@ fn ci_takes_no_arguments_and_adds_the_release_stage_last() {
     assert_eq!(summary[summary.len() - 2], "gate ci:   release: not run");
     assert_eq!(summary.last(), Some(&"gate ci: FAIL"));
     let (_, gate_stdout, _, _) = gate(&["all"]);
-    assert!(!gate_stdout.contains("release"), "{gate_stdout}");
+    assert!(!gate_stdout.contains("  release:"), "{gate_stdout}");
 }
 
 #[cfg(unix)]

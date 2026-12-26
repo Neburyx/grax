@@ -12,6 +12,8 @@ LogicalParsedStatement {
             prop: Known(
                 PropKeyId(2),
             ),
+            source_label: "Person",
+            source_prop: "age",
             span: Span {
                 start: 0,
                 end: 26,

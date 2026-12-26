@@ -1,8 +1,13 @@
 import { posix } from 'node:path';
-import { bare, literalText, type Node, propertyName, syntaxNodes } from './source.ts';
+import { EDGES } from './policy.ts';
+import { bare, literalText, markupTags, type Node, propertyName, syntaxNodes } from './source.ts';
 
 const REQUEST_APIS = new Set(['fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'sendBeacon']);
-const GLOBAL_OBJECTS = new Set(['window', 'self', 'globalThis', 'navigator']);
+/** The global objects, and the ways from one window to another. */
+const GLOBAL_OBJECTS = new Set([
+  ...['window', 'self', 'globalThis', 'navigator'],
+  ...['parent', 'top', 'opener', 'frames', 'defaultView', 'contentWindow'],
+]);
 const WORKERS = new Set(['Worker', 'SharedWorker']);
 const ABSOLUTE = /^([a-z][a-z0-9+.-]*:|\/\/)/i;
 const IMPORTS = new Set([
@@ -38,20 +43,41 @@ const isModuleUrl = (value: unknown) => {
   );
 };
 
+/** What the HTML of an application or package may be made of; each other element can name a file. */
+const ELEMENTS = new Set(['html', 'head', 'meta', 'title', 'body', 'div', 'script', 'link']);
+const THROUGH_MODULES = /(^|\/)node_modules(\/|$)/i;
+/** What CSS Modules take in by, none of which is read here. */
+const CSS_MODULES = /@value\b|:(import|export)\b|\bcompose(s|-with)\s*:[^;}]*\bfrom\b/i;
+
+/** What a style sheet names, comments aside; `image-set` comes back as itself. */
+function styleReferences(css: string): string[] {
+  const named =
+    /@import\s*(?:"([^"]*)"|'([^']*)')|\burl\(\s*(?:"([^"]*)"|'([^']*)'|([^"')]*?))\s*\)|\b(image-set)\(/gi;
+  return [...css.replace(/\/\*[\s\S]*?\*\//g, ' ').matchAll(named)].map(
+    ([, ...found]) => found.find((value) => value !== undefined) ?? '',
+  );
+}
+
 /**
  * What `path` (relative to the workspace root) imports or uses that its folder may not. It follows
  * no values: what it cannot read is refused. It guards against mistakes, not a hostile author.
  */
 export async function boundaryBreaches(path: string, source: string): Promise<string[]> {
-  const own = /^(packages\/[^/]+|test-page)\//.exec(path)?.[1];
+  const own = /^(packages\/[^/]+|apps\/[^/]+|test-page)\//.exec(path)?.[1];
+  const packaged = /^(apps|packages)\//.test(path);
+  if (packaged && !EDGES[`${own}/package.json`]) return [`${path}: in no folder that EDGES knows`];
   if (!own) return [];
   const isWire = own === 'packages/wire';
   const isTest = path.startsWith(`${own}/test/`);
-  const mayRequest = !isWire && own !== 'test-page';
+  const mayRequest = own === 'packages/client';
   const breaches: string[] = [];
   const breach = (what: string) => breaches.push(`${path}: ${what}`);
 
   const checkRelative = (specifier: string) => {
+    // What pnpm links into `node_modules` is another folder's source.
+    if (THROUGH_MODULES.test(specifier)) {
+      return breach(`import through node_modules: ${specifier}`);
+    }
     const target = posix.join(posix.dirname(path), specifier);
     if (!`${target}/`.startsWith(`${own}/`)) breach(`import leaves ${own}: ${specifier}`);
   };
@@ -66,14 +92,47 @@ export async function boundaryBreaches(path: string, source: string): Promise<st
       }
     } else if (specifier.startsWith('/') || /^@grax\/[^/]+\//.test(specifier)) {
       breach(`deep or absolute import: ${specifier}`);
+    } else if (own !== 'test-page') {
+      // What the root has installed resolves from every folder: the manifest alone stops nothing.
+      const name = specifier.split('/', specifier.startsWith('@') ? 2 : 1).join('/');
+      const tool = isTest && (name === 'vitest' || name.startsWith('node:'));
+      if (!tool && !EDGES[`${own}/package.json`]?.includes(name)) {
+        breach(`${own} may not import ${specifier}`);
+      }
     }
   };
 
+  // The build reads a reference decoded; one that could be is refused rather than decoded here.
+  const checkReference = (reference: string | undefined, absent: string) => {
+    if (reference === undefined) breach(absent);
+    else if (/[&%]/.test(reference)) breach(`encoded reference: ${reference}`);
+    else checkImport(reference);
+  };
+
   if (path.endsWith('.html')) {
-    for (const [, attributes] of source.matchAll(/<script\b([^>]*)>/gi)) {
-      const src = /\ssrc="([^"]*)"/.exec(attributes ?? '')?.[1];
-      if (src === undefined) breach('inline script');
-      else checkImport(src);
+    for (const { text, name, index, attributes } of markupTags(source)) {
+      if (text === '<') breach(`unreadable markup: ${source.slice(index, index + 30)}`);
+      if (name === '' || text.startsWith('</')) continue;
+      const element = name.toLowerCase();
+      if (packaged && !ELEMENTS.has(element)) breach(`element ${name}`);
+      // Only a value in double quotes is taken as read.
+      const named = (key: string) => attributes.find((attribute) => attribute.key === key);
+      const quoted = (key: string) => (named(key)?.double ? named(key)?.value : undefined);
+      if (element === 'script') checkReference(quoted('src'), 'inline script');
+      if (element === 'link' && named('href')) {
+        checkReference(quoted('href'), 'link that cannot be read');
+      }
+    }
+    return breaches;
+  }
+
+  if (path.endsWith('.css')) {
+    if (packaged && CSS_MODULES.test(source)) breach('CSS Modules are not supported');
+    // A bare name may be a package's: only what says it is beside the sheet is followed.
+    for (const reference of packaged ? styleReferences(source) : []) {
+      if (!/^(\.\.?\/|#)/.test(reference) || /[\\%&]/.test(reference)) {
+        breach(`style sheet may not name: ${reference}`);
+      } else if (reference.startsWith('.')) checkRelative(reference);
     }
     return breaches;
   }
@@ -115,7 +174,8 @@ export async function boundaryBreaches(path: string, source: string): Promise<st
       } else if (!ABSOLUTE.test(target)) {
         // A test may read files beside the workspace, such as shared fixtures.
         const beside = posix.join(posix.dirname(path), target).startsWith('../');
-        if (!(isTest && beside)) checkRelative(target);
+        // Whatever it names beside the workspace, not by way of `node_modules`.
+        if (!(isTest && beside) || THROUGH_MODULES.test(target)) checkRelative(target);
       }
     }
     if (node.type === 'MemberExpression') {

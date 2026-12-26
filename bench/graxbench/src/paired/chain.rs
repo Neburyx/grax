@@ -151,8 +151,8 @@ mod tests {
     use super::*;
     use crate::paired::{
         chain_input::observe,
-        drive::tests::input,
-        second::{State, Stream, TUNING},
+        drive::{tests::input, DRIVER_COMMITS},
+        second::{Base, State, Stream, TUNING},
         tests::Scratch,
     };
 
@@ -238,9 +238,14 @@ mod tests {
         };
         let database = base(&path, &settings(), &first).unwrap();
         interval(&database, &input, 12..EDGES).unwrap();
-        drop(database);
         let expected = drive::expect(&input.into(), &[]).unwrap();
-        drive::verify(&path, &settings(), &expected).unwrap();
+        // A store the chain made has no record of a load, so `verify` itself cannot read it.
+        let none = Selection::none(EDGES).unwrap();
+        let found = Base {
+            state: observe(&database, stream().nodes(), &none).unwrap(),
+            commits: database.commit_seq().unwrap() - DRIVER_COMMITS,
+        };
+        assert_eq!(found, expected.base().unwrap());
     }
 
     #[test]

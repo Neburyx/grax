@@ -1,201 +1,193 @@
 ---
 source: crates/grax-query/tests/phase4_snap.rs
-assertion_line: 256
 expression: e
 ---
 Expr {
     kind: Binary {
         op: And,
-        lhs: Expr {
-            kind: Binary {
-                op: And,
-                lhs: Expr {
-                    kind: Unary {
-                        op: Not,
-                        expr: Expr {
-                            kind: Binary {
-                                op: Gte,
-                                lhs: Expr {
-                                    kind: PropertyAccess(
-                                        Expr {
-                                            kind: Variable(
-                                                "a",
-                                            ),
-                                            span: Span {
-                                                start: 4,
-                                                end: 5,
-                                            },
-                                        },
-                                        "age",
-                                    ),
-                                    span: Span {
-                                        start: 4,
-                                        end: 9,
-                                    },
-                                },
-                                rhs: Expr {
-                                    kind: Literal(
-                                        Int(
-                                            21,
+        operands: [
+            Expr {
+                kind: Unary {
+                    op: Not,
+                    expr: Expr {
+                        kind: Binary {
+                            op: Gte,
+                            lhs: Expr {
+                                kind: PropertyAccess(
+                                    Expr {
+                                        kind: Variable(
+                                            "a",
                                         ),
-                                    ),
-                                    span: Span {
-                                        start: 13,
-                                        end: 15,
+                                        span: Span {
+                                            start: 4,
+                                            end: 5,
+                                        },
                                     },
+                                    "age",
+                                ),
+                                span: Span {
+                                    start: 4,
+                                    end: 9,
                                 },
                             },
-                            span: Span {
-                                start: 4,
-                                end: 15,
+                            rhs: Expr {
+                                kind: Literal(
+                                    Int(
+                                        21,
+                                    ),
+                                ),
+                                span: Span {
+                                    start: 13,
+                                    end: 15,
+                                },
                             },
                         },
-                    },
-                    span: Span {
-                        start: 0,
-                        end: 15,
+                        span: Span {
+                            start: 4,
+                            end: 15,
+                        },
                     },
                 },
-                rhs: Expr {
-                    kind: Binary {
-                        op: Or,
-                        lhs: Expr {
-                            kind: Binary {
-                                op: StartsWith,
-                                lhs: Expr {
-                                    kind: PropertyAccess(
-                                        Expr {
-                                            kind: Variable(
-                                                "b",
-                                            ),
-                                            span: Span {
-                                                start: 21,
-                                                end: 22,
-                                            },
-                                        },
-                                        "name",
-                                    ),
-                                    span: Span {
-                                        start: 21,
-                                        end: 27,
-                                    },
-                                },
-                                rhs: Expr {
-                                    kind: Literal(
-                                        Str(
-                                            "A",
+                span: Span {
+                    start: 0,
+                    end: 15,
+                },
+            },
+            Expr {
+                kind: Binary {
+                    op: Or,
+                    lhs: Expr {
+                        kind: Binary {
+                            op: StartsWith,
+                            lhs: Expr {
+                                kind: PropertyAccess(
+                                    Expr {
+                                        kind: Variable(
+                                            "b",
                                         ),
-                                    ),
-                                    span: Span {
-                                        start: 40,
-                                        end: 43,
+                                        span: Span {
+                                            start: 21,
+                                            end: 22,
+                                        },
                                     },
+                                    "name",
+                                ),
+                                span: Span {
+                                    start: 21,
+                                    end: 27,
                                 },
                             },
-                            span: Span {
-                                start: 21,
-                                end: 43,
+                            rhs: Expr {
+                                kind: Literal(
+                                    Str(
+                                        "A",
+                                    ),
+                                ),
+                                span: Span {
+                                    start: 40,
+                                    end: 43,
+                                },
                             },
                         },
-                        rhs: Expr {
-                            kind: InList {
-                                expr: Expr {
-                                    kind: PropertyAccess(
+                        span: Span {
+                            start: 21,
+                            end: 43,
+                        },
+                    },
+                    rhs: Expr {
+                        kind: InList {
+                            expr: Expr {
+                                kind: PropertyAccess(
+                                    Expr {
+                                        kind: Variable(
+                                            "b",
+                                        ),
+                                        span: Span {
+                                            start: 47,
+                                            end: 48,
+                                        },
+                                    },
+                                    "id",
+                                ),
+                                span: Span {
+                                    start: 47,
+                                    end: 51,
+                                },
+                            },
+                            list: Expr {
+                                kind: ListLiteral(
+                                    [
                                         Expr {
-                                            kind: Variable(
-                                                "b",
+                                            kind: Literal(
+                                                Int(
+                                                    1,
+                                                ),
                                             ),
                                             span: Span {
-                                                start: 47,
-                                                end: 48,
+                                                start: 56,
+                                                end: 57,
                                             },
                                         },
-                                        "id",
-                                    ),
-                                    span: Span {
-                                        start: 47,
-                                        end: 51,
-                                    },
+                                        Expr {
+                                            kind: Literal(
+                                                Int(
+                                                    2,
+                                                ),
+                                            ),
+                                            span: Span {
+                                                start: 58,
+                                                end: 59,
+                                            },
+                                        },
+                                        Expr {
+                                            kind: Literal(
+                                                Int(
+                                                    3,
+                                                ),
+                                            ),
+                                            span: Span {
+                                                start: 60,
+                                                end: 61,
+                                            },
+                                        },
+                                    ],
+                                ),
+                                span: Span {
+                                    start: 55,
+                                    end: 62,
                                 },
-                                list: Expr {
-                                    kind: ListLiteral(
-                                        [
-                                            Expr {
-                                                kind: Literal(
-                                                    Int(
-                                                        1,
-                                                    ),
-                                                ),
-                                                span: Span {
-                                                    start: 56,
-                                                    end: 57,
-                                                },
-                                            },
-                                            Expr {
-                                                kind: Literal(
-                                                    Int(
-                                                        2,
-                                                    ),
-                                                ),
-                                                span: Span {
-                                                    start: 58,
-                                                    end: 59,
-                                                },
-                                            },
-                                            Expr {
-                                                kind: Literal(
-                                                    Int(
-                                                        3,
-                                                    ),
-                                                ),
-                                                span: Span {
-                                                    start: 60,
-                                                    end: 61,
-                                                },
-                                            },
-                                        ],
-                                    ),
-                                    span: Span {
-                                        start: 55,
-                                        end: 62,
-                                    },
-                                },
-                            },
-                            span: Span {
-                                start: 47,
-                                end: 62,
                             },
                         },
-                    },
-                    span: Span {
-                        start: 20,
-                        end: 63,
-                    },
-                },
-            },
-            span: Span {
-                start: 0,
-                end: 63,
-            },
-        },
-        rhs: Expr {
-            kind: IsNull {
-                expr: Expr {
-                    kind: Variable(
-                        "c",
-                    ),
-                    span: Span {
-                        start: 68,
-                        end: 69,
+                        span: Span {
+                            start: 47,
+                            end: 62,
+                        },
                     },
                 },
-                negated: true,
+                span: Span {
+                    start: 20,
+                    end: 63,
+                },
             },
-            span: Span {
-                start: 68,
-                end: 81,
+            Expr {
+                kind: IsNull {
+                    expr: Expr {
+                        kind: Variable(
+                            "c",
+                        ),
+                        span: Span {
+                            start: 68,
+                            end: 69,
+                        },
+                    },
+                    negated: true,
+                },
+                span: Span {
+                    start: 68,
+                    end: 81,
+                },
             },
-        },
+        ],
     },
     span: Span {
         start: 0,

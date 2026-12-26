@@ -59,13 +59,13 @@ const TOP = /^(?:---|lockfileVersion: '9\.0'|settings:|importers:|packages:|snap
 
 interface LockDocument {
   packages: Map<string, string[]>;
-  snapshots: string[];
+  snapshots: Map<string, string[]>;
 }
 
 /** Reads every line of those two sections; one that is in no known form refuses the file. */
 function lockDocuments(lock: string): LockDocument[] {
   return lock.split(/^---$/m).flatMap((document) => {
-    const found: LockDocument = { packages: new Map(), snapshots: [] };
+    const found: LockDocument = { packages: new Map(), snapshots: new Map() };
     let section = '';
     let under: string[] | undefined;
     let locks = false;
@@ -82,8 +82,7 @@ function lockDocuments(lock: string): LockDocument[] {
       const key = KEY.exec(line)?.[2];
       if (key !== undefined) {
         under = [];
-        if (section === 'snapshots:') found.snapshots.push(key);
-        else found.packages.set(key, under);
+        found[section === 'snapshots:' ? 'snapshots' : 'packages'].set(key, under);
       } else if (under && UNDER.test(line)) under.push(line.trim());
       else throw new Error(`the lock file: unknown line: ${line}`);
     }
@@ -95,6 +94,63 @@ const nameAndVersion = (id: string) => {
   const at = id.indexOf('@', 1);
   return { name: id.slice(0, at), version: id.slice(at + 1) };
 };
+
+/** The keys of the snapshots one snapshot depends on. */
+function dependenciesOf(under: string[]): string[] {
+  let section = '';
+  return under.flatMap((line) => {
+    if (line.endsWith(':')) section = line;
+    else if (section === 'dependencies:' || section === 'optionalDependencies:') {
+      const [name = '', version = ''] = line.replaceAll("'", '').split(': ');
+      return [`${name}@${version}`];
+    }
+    return [];
+  });
+}
+
+/**
+ * What an application's manifest declares for run time, and all that this needs: the folders of
+ * workspace packages, and the locked packages by name and version.
+ */
+export function runtimeClosure(workspace: string, app: string) {
+  const manifest = (folder: string) =>
+    JSON.parse(readFileSync(join(workspace, folder, 'package.json'), 'utf8')) as {
+      name?: string;
+      dependencies?: Record<string, string>;
+    };
+  const members = new Map(
+    readdirSync(join(workspace, 'packages'))
+      .filter((name) => existsSync(join(workspace, 'packages', name, 'package.json')))
+      .map((name) => [manifest(`packages/${name}`).name, `packages/${name}`]),
+  );
+  const lock = readFileSync(join(workspace, 'pnpm-lock.yaml'), 'utf8');
+  const snapshots = lockDocuments(lock).at(-1)?.snapshots ?? new Map<string, string[]>();
+  const folders = new Set([app]);
+  const wanted: string[] = [];
+  // Both lists grow while they are walked.
+  for (const folder of folders) {
+    for (const [name, version] of Object.entries(manifest(folder).dependencies ?? {})) {
+      const member = members.get(name);
+      if (version.startsWith('workspace:') && member) folders.add(member);
+      else wanted.push(`${name}@${version}`);
+    }
+  }
+  const keys = new Set<string>();
+  const packages = new Set<string>();
+  for (const one of wanted) {
+    // A manifest names a version; its snapshot may name the peers it was resolved with too.
+    for (const key of snapshots.keys()) {
+      if (keys.has(key) || (key !== one && !key.startsWith(`${one}(`))) continue;
+      keys.add(key);
+      packages.add(key.split('(', 1)[0] ?? '');
+      wanted.push(...dependenciesOf(snapshots.get(key) ?? []));
+    }
+  }
+  const ids = [...snapshots.keys()].map((key) => key.split('(', 1)[0]);
+  const twice = [...packages].filter((one) => ids.indexOf(one) !== ids.lastIndexOf(one));
+  folders.delete(app);
+  return { folders: [...folders], packages, twice };
+}
 
 /** The packages of every document in a lock file, installed here or not. */
 export function lockEntries(lock: string): LockEntry[] {
@@ -159,14 +215,15 @@ export function installProblems(
   const documents = lockDocuments(lock);
   // Each document, the manager's too: a snapshot has a package and a package a snapshot.
   const unmatched = documents.flatMap(({ packages, snapshots }) => {
-    const resolved = new Set(snapshots.map(idOf));
+    const resolved = new Set([...snapshots.keys()].map(idOf));
     return [
       ...[...packages.keys()].filter((id) => !resolved.has(id)).map((id) => `no snapshot: ${id}`),
       ...[...resolved].filter((id) => !packages.has(id)).map((id) => `not in packages: ${id}`),
     ];
   });
-  const none: LockDocument = { packages: new Map(), snapshots: [] };
-  const { packages, snapshots } = documents.at(-1) ?? none;
+  const none: LockDocument = { packages: new Map(), snapshots: new Map() };
+  const { packages, snapshots: under } = documents.at(-1) ?? none;
+  const snapshots = [...under.keys()];
   const at = (snapshot: string) => `${storeEntry(snapshot, maxLength)}/${idOf(snapshot)}`;
   const here = new Set(installed.map(({ entry, name, version }) => `${entry}/${name}@${version}`));
   const locked = new Set(snapshots.map(at));

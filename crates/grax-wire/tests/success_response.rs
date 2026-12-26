@@ -1,5 +1,6 @@
 //! Criterion 3d: the success response JSON, its five bodies and `decode_response`.
 
+use grax_wire::WIRE_VERSION;
 use grax_wire::{
     decode_error_response, decode_response, decode_terminal_envelope, from_json, to_json, WireCell,
     WireEffectiveDeadline, WireError, WireIndexJobState, WirePlanArg, WirePlanDocument,
@@ -14,22 +15,22 @@ const DEADLINE: &str = r#"{"timeout_ms":30000,"clamped":false}"#;
 const DB: &str = "00000000000000000000000000001234";
 
 /// terminal_shell.rs:2310 (`RETURN 1`).
-const SHELL_ROWS: &str = r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"rows","columns":["expr"],"rows":[[1]],"stats":{"rows_returned":1}}}"#;
+const SHELL_ROWS: &str = r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"rows","columns":["expr"],"rows":[[1]],"stats":{"rows_returned":1}}}"#;
 
 /// embedded_backend.rs:1318-1319.
-const EMBEDDED_DDL: &str = r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":1,"index_id":1,"generation":0,"state":"building"}}"#;
+const EMBEDDED_DDL: &str = r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":1,"index_id":1,"generation":0,"state":"building"}}"#;
 
 /// phase5_gate.rs:8453-8459.
-const GATE_PLAN: &str = r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":7,"name":"Root","args":[{"name":"second","value":"2"},{"name":"first","value":"1"}],"children":[{"id":8,"name":"Child","args":[],"children":[]}],"profile":{"rows":3,"work":5,"time_coarse":"12000000345"}}]}}}"#;
+const GATE_PLAN: &str = r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":7,"name":"Root","args":[{"name":"second","value":"2"},{"name":"first","value":"1"}],"children":[{"id":8,"name":"Child","args":[],"children":[]}],"profile":{"rows":3,"work":5,"time_coarse":"12000000345"}}]}}}"#;
 
 /// spec :321.
-const SPEC_PLAN: &str = r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Projection","args":[{"name":"distinct","value":"false"}],"children":[{"id":1,"name":"LabelScan","args":[],"children":[]}]}]}}}"#;
+const SPEC_PLAN: &str = r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Projection","args":[{"name":"distinct","value":"false"}],"children":[{"id":1,"name":"LabelScan","args":[],"children":[]}]}]}}}"#;
 
 /// spec :365.
-const SPEC_PROFILE: &str = r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Create","args":[],"children":[{"id":1,"name":"Unit","args":[],"children":[],"profile":{"rows":1,"work":0,"time_coarse":"458"}}],"profile":{"rows":1,"work":0,"time_coarse":"294750"}}]}}}"#;
+const SPEC_PROFILE: &str = r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"plan","plan":{"segments":[{"id":0,"name":"Create","args":[],"children":[{"id":1,"name":"Unit","args":[],"children":[],"profile":{"rows":1,"work":0,"time_coarse":"458"}}],"profile":{"rows":1,"work":0,"time_coarse":"294750"}}]}}}"#;
 
 /// spec :370.
-const SPEC_COMMITTED: &str = r#"{"format_version":2,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}"#;
+const SPEC_COMMITTED: &str = r#"{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}"#;
 
 const JOB_STATES: [(WireIndexJobState, &str); 6] = [
     (WireIndexJobState::Building, "building"),
@@ -153,7 +154,7 @@ fn goldens() -> Vec<String> {
         SPEC_COMMITTED.to_owned(),
     ];
     goldens.push(envelope(
-        2,
+        WIRE_VERSION.0,
         r#"{"kind":"write","columns":[],"rows":[],"stats":{"rows_returned":0}}"#,
     ));
     goldens
@@ -169,7 +170,7 @@ fn consumer_goldens_are_byte_exact() {
         r#"{{"$grax":"edge","v":{{"db":"{DB}","id":"0","type":"KNOWS","src":"0","dst":"1","props":{{}}}}}}"#
     );
     let read = envelope(
-        2,
+        WIRE_VERSION.0,
         &format!(
             r#"{{"kind":"rows","columns":["a","r"],"rows":[[{node_cell},{edge_cell}]],"stats":{{"rows_returned":1}}}}"#
         ),
@@ -193,7 +194,7 @@ fn consumer_goldens_are_byte_exact() {
     assert_eq!(from_json::<WireResponse>(&read), Ok(decoded));
 
     let write = envelope(
-        2,
+        WIRE_VERSION.0,
         &format!(
             r#"{{"kind":"write","columns":["n"],"rows":[[{node_cell}]],"stats":{{"rows_returned":1}}}}"#
         ),
@@ -285,7 +286,7 @@ fn plan_and_committed_goldens_are_byte_exact() {
 fn every_index_job_state_spelling() {
     for (state, spelling) in JOB_STATES {
         let json = format!(
-            r#"{{"format_version":2,"handle":null,"effective_deadline":null,"body":{{"kind":"ddl","job_id":1,"index_id":1,"generation":0,"state":"{spelling}"}}}}"#
+            r#"{{"format_version":3,"handle":null,"effective_deadline":null,"body":{{"kind":"ddl","job_id":1,"index_id":1,"generation":0,"state":"{spelling}"}}}}"#
         );
         assert_round_trip(&bare(ddl(state)), &json);
     }
@@ -298,7 +299,7 @@ fn every_index_job_state_spelling() {
     assert_round_trip(
         &response(extremes),
         &envelope(
-            2,
+            WIRE_VERSION.0,
             r#"{"kind":"ddl","job_id":4294967295,"index_id":0,"generation":4294967295,"state":"removed"}"#,
         ),
     );
@@ -313,7 +314,7 @@ fn held_version_is_stamped() {
         };
         assert_eq!(
             to_json(&full).as_deref(),
-            Ok(envelope(2, r#"{"kind":"committed"}"#).as_str())
+            Ok(envelope(WIRE_VERSION.0, r#"{"kind":"committed"}"#).as_str())
         );
     }
 }
@@ -323,7 +324,7 @@ fn over_deep_plan_fails_to_encode() {
     let plan = |plan| bare(WireResponseBody::Plan { plan });
     let at_limit = plan(chain(MAX_NESTING_DEPTH));
     let json = format!(
-        r#"{{"format_version":2,"handle":null,"effective_deadline":null,"body":{{"kind":"plan","plan":{}}}}}"#,
+        r#"{{"format_version":3,"handle":null,"effective_deadline":null,"body":{{"kind":"plan","plan":{}}}}}"#,
         chain_json(MAX_NESTING_DEPTH)
     );
     assert_round_trip(&at_limit, &json);
@@ -335,7 +336,7 @@ fn over_deep_plan_fails_to_encode() {
             "{depth}"
         );
         let over = envelope(
-            2,
+            WIRE_VERSION.0,
             &format!(r#"{{"kind":"plan","plan":{}}}"#, chain_json(depth)),
         );
         assert_eq!(decode(&over), Err(WireError::NestingTooDeep), "{depth}");
@@ -349,7 +350,7 @@ fn over_deep_plan_fails_to_encode() {
 #[test]
 fn absent_optional_members_and_any_member_order() {
     // remote_backend.rs:6352-6360, verbatim in shape.
-    let raw = "{\n  \"format_version\"   :   2,\n  \"body\":   {\n    \"rows\" :  [[1]] ,\n    \
+    let raw = "{\n  \"format_version\"   :   3,\n  \"body\":   {\n    \"rows\" :  [[1]] ,\n    \
                \"kind\":\"write\",\n\"stats\":{\"rows_returned\":1},\n      \"columns\"  : [\"n\"]\n  }\n}";
     assert_eq!(
         decode(raw),
@@ -362,9 +363,9 @@ fn absent_optional_members_and_any_member_order() {
 
     let committed = r#""body":{"kind":"committed"}"#;
     for text in [
-        format!(r#"{{"format_version":2,{committed}}}"#),
-        format!(r#"{{"format_version":2,"handle":null,{committed}}}"#),
-        format!(r#"{{ {committed} , "effective_deadline" : null , "format_version" : 2 }}"#),
+        format!(r#"{{"format_version":3,{committed}}}"#),
+        format!(r#"{{"format_version":3,"handle":null,{committed}}}"#),
+        format!(r#"{{ {committed} , "effective_deadline" : null , "format_version" : 3 }}"#),
     ] {
         assert_eq!(
             decode(&text),
@@ -373,21 +374,21 @@ fn absent_optional_members_and_any_member_order() {
         );
     }
     let reversed = format!(
-        r#"{{"body":{{"stats":{{"rows_returned":1}},"rows":[[1]],"columns":["expr"],"kind":"rows"}},"effective_deadline":{DEADLINE},"handle":"{HANDLE}","format_version":2}}"#
+        r#"{{"body":{{"stats":{{"rows_returned":1}},"rows":[[1]],"columns":["expr"],"kind":"rows"}},"effective_deadline":{DEADLINE},"handle":"{HANDLE}","format_version":3}}"#
     );
     assert_eq!(
         decode(&reversed),
         Ok(response(rows(&["expr"], vec![vec![WireCell::Int(1)]], 1)))
     );
     let reversed_ddl = envelope(
-        2,
+        WIRE_VERSION.0,
         r#"{"state":"online","generation":0,"index_id":1,"job_id":1,"kind":"ddl"}"#,
     );
     assert_eq!(
         decode(&reversed_ddl),
         Ok(response(ddl(WireIndexJobState::Online)))
     );
-    let reversed_plan = envelope(2, r#"{"plan":{"segments":[]},"kind":"plan"}"#);
+    let reversed_plan = envelope(WIRE_VERSION.0, r#"{"plan":{"segments":[]},"kind":"plan"}"#);
     assert_eq!(
         decode(&reversed_plan),
         Ok(response(WireResponseBody::Plan {
@@ -398,7 +399,7 @@ fn absent_optional_members_and_any_member_order() {
     // remote_backend.rs:4081-4086: a row-count mismatch and ragged rows are consumer faults, so
     // they still decode structurally.
     let mismatch = envelope(
-        2,
+        WIRE_VERSION.0,
         r#"{"kind":"rows","columns":["n"],"rows":[[1]],"stats":{"rows_returned":5}}"#,
     );
     assert_eq!(
@@ -406,7 +407,7 @@ fn absent_optional_members_and_any_member_order() {
         Ok(response(rows(&["n"], vec![vec![WireCell::Int(1)]], 5)))
     );
     let ragged = envelope(
-        2,
+        WIRE_VERSION.0,
         r#"{"kind":"rows","columns":["n"],"rows":[[1,2],[]],"stats":{"rows_returned":2}}"#,
     );
     assert_eq!(
@@ -426,7 +427,7 @@ fn version_is_checked_before_the_body() {
         decode(&format!(r#"{{"format_version":{},"body":null}}"#, u32::MAX)),
         Err(WireError::UnsupportedVersion)
     );
-    for version in [1, 3, u32::MAX] {
+    for version in [1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         for text in [
             envelope(version, r#"{"kind":"nope"}"#),
             envelope(version, r#"["committed"]"#),
@@ -440,13 +441,13 @@ fn version_is_checked_before_the_body() {
     for text in [
         "{not valid json",
         r#"{"handle":null,"body":{"kind":"committed"}}"#,
-        r#"{"format_version":"2","body":{"kind":"committed"}}"#,
-        r#"[2,null,null,{"kind":"committed"}]"#,
+        r#"{"format_version":"3","body":{"kind":"committed"}}"#,
+        r#"[3,null,null,{"kind":"committed"}]"#,
     ] {
         assert!(is_codec(&decode(text)), "{text}");
     }
     assert!(matches!(
-        decode_response(b"{\"format_version\":2,\xff}"),
+        decode_response(b"{\"format_version\":3,\xff}"),
         Err(WireError::Codec(_))
     ));
 }
@@ -496,33 +497,33 @@ fn unknown_kinds_and_members_are_rejected() {
         r#"{"kind":"plan","plan":null}"#.to_owned(),
     ];
     for body in &cases {
-        let result = decode(&envelope(2, body));
+        let result = decode(&envelope(WIRE_VERSION.0, body));
         assert!(is_codec(&result), "{body}: {result:?}");
     }
     for (i, body) in cases.iter().enumerate() {
-        if let Err(WireError::Codec(message)) = decode(&envelope(2, body)) {
+        if let Err(WireError::Codec(message)) = decode(&envelope(WIRE_VERSION.0, body)) {
             assert!(!message.contains(SENTINEL), "{i}: {message}");
         }
     }
     // The ids carry fixed text; serde's own message would name the number.
-    let Err(WireError::Codec(message)) = decode(&envelope(2, &cases[22])) else {
+    let Err(WireError::Codec(message)) = decode(&envelope(WIRE_VERSION.0, &cases[22])) else {
         panic!("an overflowing id is Codec");
     };
     assert!(!message.contains("4294967296"), "{message}");
 
     let committed = r#"{"kind":"committed"}"#;
     for text in [
-        r#"{"format_version":2,"handle":null,"effective_deadline":null}"#.to_owned(),
-        r#"{"format_version":2,"body":null}"#.to_owned(),
-        format!(r#"{{"kind":"rows","format_version":2,"body":{committed}}}"#),
-        format!(r#"{{"format_version":2,"body":{committed},"{SENTINEL}":0}}"#),
+        r#"{"format_version":3,"handle":null,"effective_deadline":null}"#.to_owned(),
+        r#"{"format_version":3,"body":null}"#.to_owned(),
+        format!(r#"{{"kind":"rows","format_version":3,"body":{committed}}}"#),
+        format!(r#"{{"format_version":3,"body":{committed},"{SENTINEL}":0}}"#),
         format!(
-            r#"{{"format_version":2,"body":{committed},"effective_deadline":{{"timeout_ms":1,"clamped":false,"x":1}}}}"#
+            r#"{{"format_version":3,"body":{committed},"effective_deadline":{{"timeout_ms":1,"clamped":false,"x":1}}}}"#
         ),
         format!(
-            r#"{{"format_version":2,"body":{committed},"effective_deadline":{{"timeout_ms":1}}}}"#
+            r#"{{"format_version":3,"body":{committed},"effective_deadline":{{"timeout_ms":1}}}}"#
         ),
-        format!(r#"{{"format_version":2,"body":{committed},"effective_deadline":5}}"#),
+        format!(r#"{{"format_version":3,"body":{committed},"effective_deadline":5}}"#),
     ] {
         let result = decode(&text);
         assert!(is_codec(&result), "{text}: {result:?}");
@@ -531,7 +532,7 @@ fn unknown_kinds_and_members_are_rejected() {
         }
     }
     for handle in ["5", "[]", "{}", "\"A\"", "\"AAAAAAAAAAAAAAAAAAAAAB\""] {
-        let text = format!(r#"{{"format_version":2,"handle":{handle},"body":{committed}}}"#);
+        let text = format!(r#"{{"format_version":3,"handle":{handle},"body":{committed}}}"#);
         assert_eq!(decode(&text), Err(WireError::InvalidQueryHandle), "{text}");
     }
 }
@@ -539,11 +540,11 @@ fn unknown_kinds_and_members_are_rejected() {
 #[test]
 fn array_form_and_duplicates_are_rejected_at_every_level() {
     let array_forms = [
-        r#"[2,null,null,{"kind":"committed"}]"#,
-        r#"{"format_version":2,"body":["committed"]}"#,
-        r#"{"format_version":2,"body":{"kind":"rows","columns":[],"rows":[],"stats":[0]}}"#,
-        r#"{"format_version":2,"body":{"kind":"write","columns":[],"rows":[],"stats":[0]}}"#,
-        r#"{"format_version":2,"effective_deadline":[30000,false],"body":{"kind":"committed"}}"#,
+        r#"[3,null,null,{"kind":"committed"}]"#,
+        r#"{"format_version":3,"body":["committed"]}"#,
+        r#"{"format_version":3,"body":{"kind":"rows","columns":[],"rows":[],"stats":[0]}}"#,
+        r#"{"format_version":3,"body":{"kind":"write","columns":[],"rows":[],"stats":[0]}}"#,
+        r#"{"format_version":3,"effective_deadline":[30000,false],"body":{"kind":"committed"}}"#,
     ];
     for text in array_forms {
         assert!(is_codec(&decode(text)), "{text}");
@@ -569,14 +570,14 @@ fn array_form_and_duplicates_are_rejected_at_every_level() {
     }
 
     for text in [
-        r#"{"format_version":2,"body":{"kind":"committed"},"handle":null,"handle":null}"#,
-        r#"{"format_version":2,"body":{"kind":"committed","kind":"committed"}}"#,
-        r#"{"format_version":2,"body":{"kind":"rows","columns":[],"columns":[],"rows":[],"stats":{"rows_returned":0}}}"#,
-        r#"{"format_version":2,"body":{"kind":"rows","columns":[],"rows":[],"stats":{"rows_returned":0,"rows_returned":0}}}"#,
-        r#"{"format_version":2,"effective_deadline":{"timeout_ms":1,"timeout_ms":1,"clamped":true},"body":{"kind":"committed"}}"#,
-        r#"{"format_version":2,"body":{"kind":"rows","columns":["m"],"rows":[[{"a":1,"a":2}]],"stats":{"rows_returned":1}}}"#,
+        r#"{"format_version":3,"body":{"kind":"committed"},"handle":null,"handle":null}"#,
+        r#"{"format_version":3,"body":{"kind":"committed","kind":"committed"}}"#,
+        r#"{"format_version":3,"body":{"kind":"rows","columns":[],"columns":[],"rows":[],"stats":{"rows_returned":0}}}"#,
+        r#"{"format_version":3,"body":{"kind":"rows","columns":[],"rows":[],"stats":{"rows_returned":0,"rows_returned":0}}}"#,
+        r#"{"format_version":3,"effective_deadline":{"timeout_ms":1,"timeout_ms":1,"clamped":true},"body":{"kind":"committed"}}"#,
+        r#"{"format_version":3,"body":{"kind":"rows","columns":["m"],"rows":[[{"a":1,"a":2}]],"stats":{"rows_returned":1}}}"#,
         // The body's `kind` is read level by level too, so a repeated key inside it is caught there.
-        r#"{"format_version":2,"body":{"kind":{"a":1,"a":2}}}"#,
+        r#"{"format_version":3,"body":{"kind":{"a":1,"a":2}}}"#,
     ] {
         assert_eq!(decode(text), Err(WireError::DuplicateKey), "{text}");
     }
@@ -586,7 +587,7 @@ fn array_form_and_duplicates_are_rejected_at_every_level() {
 fn cells_keep_the_w1_limits() {
     let body = |cell: &str| {
         envelope(
-            2,
+            WIRE_VERSION.0,
             &format!(
                 r#"{{"kind":"rows","columns":["c"],"rows":[[{cell}]],"stats":{{"rows_returned":1}}}}"#
             ),
@@ -620,9 +621,9 @@ fn cells_keep_the_w1_limits() {
 #[test]
 fn error_and_terminal_envelopes_never_decode_as_success() {
     for text in [
-        r#"{"format_version":2,"code":"INTERNAL_ERROR","message":"An internal error occurred."}"#,
-        r#"{"format_version":2,"code":"RESOURCE_LIMIT","message":"m","partial_plan":{"segments":[]}}"#,
-        r#"{"format_version":2,"code":"BUSY","message":"m","body":{"kind":"committed"}}"#,
+        r#"{"format_version":3,"code":"INTERNAL_ERROR","message":"An internal error occurred."}"#,
+        r#"{"format_version":3,"code":"RESOURCE_LIMIT","message":"m","partial_plan":{"segments":[]}}"#,
+        r#"{"format_version":3,"code":"BUSY","message":"m","body":{"kind":"committed"}}"#,
     ] {
         assert!(is_codec(&decode(text)), "{text}");
     }
@@ -631,10 +632,10 @@ fn error_and_terminal_envelopes_never_decode_as_success() {
         r#"{"kind":"error","code":"BUSY","message":"m"}"#,
         r#"{"kind":"reason","reason":"deadline","stats":{"rows_returned":0}}"#,
     ] {
-        let text = envelope(2, body);
+        let text = envelope(WIRE_VERSION.0, body);
         assert!(is_codec(&decode(&text)), "{text}");
         let bare = format!(
-            r#"{{"format_version":2,"handle":null,"effective_deadline":null,"body":{body}}}"#
+            r#"{{"format_version":3,"handle":null,"effective_deadline":null,"body":{body}}}"#
         );
         assert!(is_codec(&decode(&bare)), "{bare}");
     }

@@ -168,3 +168,122 @@ describe('other files', () => {
     }
   });
 });
+
+describe('what react-dom ships that reads like a risk', () => {
+  const blocked =
+    "javascript:throw new Error('React has blocked a javascript: URL as a security precaution.')";
+  const submitted =
+    "javascript:throw new Error('A React form was unexpectedly submitted. If you called form.submit() manually, consider using form.requestSubmit() instead. If you\\'re trying to use event.stopPropagation() in a submit event handler, consider also calling event.preventDefault().')";
+  const script = async (source: string) => (await contentProblems('a.js', source)).length;
+  const literal = (text: string) => JSON.stringify(text);
+  /** As the build writes it: a template literal holding the same text. */
+  const template = (text: string) => `\`${text.replaceAll('\\', '\\\\')}\``;
+
+  it.each([blocked, submitted])('is allowed as the whole string: %s', async (text) => {
+    for (const whole of [literal(text), template(text)]) {
+      const own =
+        text === blocked
+          ? `function f(u) { return t.test(u) ? ${whole} : u; }`
+          : `e.setAttribute(key, ${whole});`;
+      expect(await script(own)).toBe(0);
+    }
+  });
+
+  it.each([blocked, submitted])('and in no other form: %s', async (text) => {
+    for (const other of [text.replace('new', 'now'), text.slice(0, -1), `${text};go()`]) {
+      expect(await script(`x = ${literal(other)};`)).toBeGreaterThan(0);
+    }
+    for (const source of [`a.href = ${literal(text)};`, `new URL(${literal(text)}, base);`]) {
+      expect(await script(source)).toBeGreaterThan(0);
+    }
+    expect(await contentProblems('a.json', JSON.stringify({ a: text }))).toHaveLength(1);
+    const markup = `<a href="${text}">x</a>`;
+    expect(await contentProblems('a.html', markup)).not.toEqual([]);
+  });
+
+  it.each([blocked, submitted])('passes in its place only as it is: %s', async (text) => {
+    for (const other of [text.replace('new', 'now'), text.slice(0, -1), `${text};go()`]) {
+      const whole = literal(other);
+      const own =
+        text === blocked
+          ? `function f(u) { return t.test(u) ? ${whole} : u; }`
+          : `e.setAttribute(key, ${whole});`;
+      expect(await script(own)).toBe(1);
+    }
+  });
+
+  it.each([blocked, submitted])('is no address to go to: %s', async (text) => {
+    for (const source of [
+      `location.assign(${literal(text)});`,
+      `window.location.replace(${literal(text)});`,
+      `document['location'].assign(${template(text)});`,
+      `location = ${literal(text)};`,
+      `window.location = ${literal(text)};`,
+    ]) {
+      expect(await script(source)).toBeGreaterThan(0);
+    }
+  });
+
+  it.each([blocked, submitted])('is not added to: %s', async (text) => {
+    for (const whole of [literal(text), template(text)]) {
+      for (const source of [
+        `x = ${whole} + more;`,
+        `x = more + (${whole});`,
+        `x += ${whole};`,
+        `x = \`\${${whole}}\${more}\`;`,
+        `x = ${whole}.concat(more);`,
+        `x = ''.concat(${whole}, more);`,
+        `x = [${whole}, more].join('');`,
+      ]) {
+        expect(await script(source)).toBeGreaterThan(0);
+      }
+    }
+    expect(await script(`x = \`${text.replaceAll('\\', '\\\\')}\${more}\`;`)).toBeGreaterThan(0);
+  });
+
+  it.each([blocked, submitted])('is nowhere else: %s', async (text) => {
+    const whole = literal(text);
+    for (const source of [
+      `x = ${whole};`,
+      `x = a ? ${whole} : b;`,
+      `location.assign(ready ? ${whole} : '/');`,
+      `x = (ready ? ${whole} : '') + suffix;`,
+      `location.assign(new URL(${whole}));`,
+      `function f() { return ${whole}; }`,
+      `function f(u) { return t(u) ? u : ${whole}; }`,
+      `e.setAttribute('formaction', ${whole});`,
+      `e.setAttribute(key, ${whole}, more);`,
+      `e.setAttribute(key, a ? ${whole} : b);`,
+      `f(key, ${whole});`,
+      // The other string's place.
+      text === blocked
+        ? `e.setAttribute(key, ${whole});`
+        : `function f(u) { return t(u) ? ${whole} : u; }`,
+    ]) {
+      expect(await script(source)).toBeGreaterThan(0);
+    }
+  });
+
+  it('reads the one address of a `URL` as an address', async () => {
+    expect(await script("new URL('http://www.w3.org/2000/svg');")).toBe(1);
+    expect(await script("new URL('/a', location.href); new URL(address);")).toBe(0);
+  });
+
+  it('allows the probe for the input event, spelled either way', async () => {
+    expect(await script("e.setAttribute('oninput', 'return;');")).toBe(0);
+    expect(await script('e.setAttribute(`oninput`, `return;`);')).toBe(0);
+  });
+
+  it.each([
+    "e.setAttribute('oninput', 'return 1;');",
+    "e.setAttribute('onclick', 'return;');",
+    "e.setAttribute('OnInput', 'return;');",
+    "e.setAttribute('oninput', body);",
+    "e.setAttribute(name ? 'oninput' : 'onclick', 'return;');",
+    "e.setAttribute(name, 'return;');",
+    "e.setAttribute('oninput', a);",
+    "e.setAttribute('oninput', 'return;', more);",
+  ])('refuses %s', async (source) => {
+    expect(await script(source)).toBe(1);
+  });
+});

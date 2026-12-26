@@ -299,6 +299,8 @@ fn stress_index_seek_at_scale() {
         t_scan.as_secs_f64() / t_eq.as_secs_f64().max(1e-9),
     );
     assert_eq!(n_eq, 1);
+    // `val-1…` with N = 30,000: 1 + 10 + 100 + 1,000 + 10,000.
+    assert_eq!(n_range, 11_111);
     assert_eq!(
         n_range, n_prefix,
         "Range val-1* and Prefix val-1 select the same set"
@@ -320,6 +322,8 @@ fn stress_index_concurrent_seeks_during_backfill() {
     const N: u64 = 20_000;
     const SEGMENT: u64 = 250;
     const READERS: usize = 3;
+    // The values `val-1…-0` with N = 20,000: 1 + 10 + 100 + 1,000 + 10,000.
+    const MATCHES: usize = 11_111;
     let authority = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("concurrent-seek").unwrap(),
     );
@@ -365,15 +369,24 @@ fn stress_index_concurrent_seeks_during_backfill() {
                     }
                     Some(seek) => {
                         saw_online = true;
-                        for item in seek {
-                            item.unwrap();
-                        }
+                        let found = seek.map(Result::unwrap).count();
+                        assert_eq!(found, MATCHES, "an offered index answers in full");
                         seeks_online.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
         }));
     }
+
+    // The first segment waits for a reader that has met the building index.
+    let met_by = Instant::now() + Duration::from_secs(30);
+    while seeks_offline.load(Ordering::Relaxed) == 0 && Instant::now() < met_by {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        seeks_offline.load(Ordering::Relaxed) > 0,
+        "no reader met the building index"
+    );
 
     let t = Instant::now();
     loop {
@@ -718,7 +731,7 @@ fn stress_index_concurrent_ddl_races() {
         let unexpected = unexpected.clone();
         let busy_retries = busy_retries.clone();
         handles.push(thread::spawn(move || {
-            for _ in 0..ITERS {
+            for iter in 0..ITERS {
                 match db.create_index(LabelId(0), PropKeyId(0)) {
                     Ok(job) => {
                         ok_create.fetch_add(1, Ordering::Relaxed);
@@ -740,6 +753,10 @@ fn stress_index_concurrent_ddl_races() {
                         already.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(e) => unexpected.lock().unwrap().push(format!("create: {e}")),
+                }
+                // No thread drops after its last create, so the race ends with an index.
+                if iter + 1 == ITERS {
+                    break;
                 }
                 match db.drop_index(LabelId(0), PropKeyId(0)) {
                     Ok(job) => {
@@ -780,7 +797,7 @@ fn stress_index_concurrent_ddl_races() {
          segment attempts refused as busy and retried: {}\n\
          unexpected errors: {}",
         elapsed.as_secs_f64(),
-        (THREADS * ITERS * 2) as f64 / elapsed.as_secs_f64(),
+        (THREADS * (ITERS * 2 - 1)) as f64 / elapsed.as_secs_f64(),
         ok_create.load(Ordering::Relaxed),
         already.load(Ordering::Relaxed),
         ok_drop.load(Ordering::Relaxed),
@@ -793,6 +810,36 @@ fn stress_index_concurrent_ddl_races() {
         "unexpected DDL errors under concurrency: {unexpected:?}"
     );
     drop(unexpected);
+
+    // Every transition has one winner: each successful create but the last was dropped once, and
+    // the threads did meet each other.
+    assert!(already.load(Ordering::Relaxed) > 0, "no create lost a race");
+    assert!(notfound.load(Ordering::Relaxed) > 0, "no drop lost a race");
+    assert_eq!(
+        ok_create.load(Ordering::Relaxed) - ok_drop.load(Ordering::Relaxed),
+        1,
+        "creates minus drops must be the one index left behind"
+    );
+    let view = db.snapshot_read().unwrap();
+    let (id, gen) = view.index_definition(0, 0).unwrap().expect("an index");
+    let row = view.index_catalog(id.get(), gen.get()).unwrap().unwrap();
+    assert_eq!(row.state, IndexState::Online);
+    let key = IndexKey {
+        label: LabelId(0),
+        prop: PropKeyId(0),
+    };
+    let all = Predicate::Range {
+        lo: Bound::Unbounded,
+        hi: Bound::Unbounded,
+    };
+    let seek = prop_seek(&view, key, &all, None).unwrap().expect("Online");
+    assert_eq!(
+        seek.map(Result::unwrap).count(),
+        2_000,
+        "the raced build left entries out"
+    );
+    drop(view);
+    db.verify_consistency_for_test().unwrap();
 
     // settle to a known terminal state, then confirm the race left no dangling mapping/leak.
     match db.drop_index(LabelId(0), PropKeyId(0)) {
@@ -814,10 +861,9 @@ fn stress_index_concurrent_ddl_races() {
 //    being indexed (update/delete/create), a DDL thread flipping CREATE/DROP on that same
 //    (label, prop), and reader threads hammering `prop_seek` -- all racing at once for a fixed
 //    operation budget. This is `prop_oracle.rs`'s state machine's real-thread counterpart: it can't
-//    check per-step parity (too much is concurrently in flight to snapshot a "step"), but it settles
-//    to a known state afterward and checks *that* against the writer's own model of what should be
-//    alive -- the strongest correctness signal real concurrency can give without serializing
-//    everything back down to a single thread.
+//    check per-step parity (too much is concurrently in flight to snapshot a "step"), so after the
+//    DDL race it leaves one last index for the scheduler to build while the writer goes on writing,
+//    and checks what that index holds against the writer's own model of what should be alive.
 // ============================================================================================
 #[test]
 fn stress_index_scheduler_chaos_under_concurrent_writes() {
@@ -863,18 +909,26 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
     .unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
+    let stop_writer = Arc::new(AtomicBool::new(false));
+    let commits = Arc::new(AtomicU64::new(0));
+    let online_seeks = Arc::new(AtomicU64::new(0));
     let key = IndexKey {
         label: LabelId(0),
         prop: PropKeyId(0),
     };
 
     // Writer: the sole mutator of node existence/props, so its local `model` needs no lock -- it
-    // is handed back via the JoinHandle once the fixed op budget is spent.
+    // is handed back via the JoinHandle. It makes at least `WRITER_OPS` operations and goes on
+    // until the last index is online. `commits` counts an operation once it has committed.
     let writer_db = db.clone();
+    let (writer_stop, committed) = (stop_writer.clone(), commits.clone());
     let writer = thread::spawn(move || {
         let mut next_id = SEED_NODES;
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
-        for i in 0..WRITER_OPS {
+        for i in 0u64.. {
+            if i >= WRITER_OPS && writer_stop.load(Ordering::Relaxed) {
+                break;
+            }
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
@@ -886,12 +940,14 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
                             .set_node_prop(NodeId(id), PropKeyId(0), val.clone())
                             .unwrap();
                         model.insert(id, val);
+                        committed.fetch_add(1, Ordering::Release);
                     }
                 }
                 1 if model.len() > MIN_ALIVE => {
                     if let Some((&id, _)) = model.iter().nth((rng as usize) % model.len()) {
                         writer_db.delete_node(NodeId(id)).unwrap();
                         model.remove(&id);
+                        committed.fetch_add(1, Ordering::Release);
                     }
                 }
                 _ => {
@@ -906,6 +962,7 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
                     );
                     next_id += 1;
                     model.insert(id.get(), val);
+                    committed.fetch_add(1, Ordering::Release);
                 }
             }
         }
@@ -964,6 +1021,7 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
     for _ in 0..READERS {
         let db = db.clone();
         let stop = stop.clone();
+        let online_seeks = online_seeks.clone();
         readers.push(thread::spawn(move || {
             let mut seen_online = 0u64;
             let mut seen_offline = 0u64;
@@ -982,6 +1040,7 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
                             item.unwrap();
                         }
                         seen_online += 1;
+                        online_seeks.fetch_add(1, Ordering::Relaxed);
                     }
                     None => seen_offline += 1,
                 }
@@ -991,8 +1050,62 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
     }
 
     let t = Instant::now();
-    let model = writer.join().unwrap();
     let (ddl_ok_create, ddl_ok_drop, ddl_patient_saw_online) = ddl.join().unwrap();
+    // One more index, left in place: the scheduler backfills it while the writer goes on writing,
+    // and what those two made of it is what is compared below. A write is known to fall inside the
+    // backfill when two more are counted while the row is still `Building` at a later watermark; a
+    // backfill that ended first is dropped and built again.
+    let building_by = Instant::now() + Duration::from_secs(60);
+    let mut builds = 0;
+    loop {
+        builds += 1;
+        assert!(builds <= 10, "no write fell inside a backfill");
+        db.create_index(LabelId(0), PropKeyId(0)).unwrap();
+        let mut first = None;
+        let mut raced = false;
+        loop {
+            let committed = commits.load(Ordering::Acquire);
+            let view = db.snapshot_read().unwrap();
+            let (id, generation) = view.index_definition(0, 0).unwrap().unwrap();
+            let row = view.index_catalog(id.get(), generation.get()).unwrap();
+            drop(view);
+            let row = row.expect("the last index has a catalog row");
+            match row.state {
+                IndexState::Online => break,
+                IndexState::Building => {}
+                state => panic!("the last index is {state:?}: {:?}", scheduler.failures()),
+            }
+            match (row.watermark, first) {
+                (Some(mark), None) => first = Some((mark, commits.load(Ordering::Acquire))),
+                (Some(mark), Some((earlier, base))) => {
+                    raced |= mark > earlier && committed >= base + 2;
+                }
+                (None, _) => {}
+            }
+            assert!(
+                Instant::now() < building_by,
+                "not online: {:?}",
+                scheduler.failures()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        if raced {
+            break;
+        }
+        db.drop_index(LabelId(0), PropKeyId(0)).unwrap();
+    }
+    let seeks_before = online_seeks.load(Ordering::Relaxed);
+    let waiting = Instant::now();
+    while online_seeks.load(Ordering::Relaxed) == seeks_before {
+        assert!(
+            waiting.elapsed() < Duration::from_secs(30),
+            "no seek met the online index: {:?}",
+            scheduler.failures()
+        );
+        thread::yield_now();
+    }
+    stop_writer.store(true, Ordering::Relaxed);
+    let model = writer.join().unwrap();
     let chaos_wall = t.elapsed();
     stop.store(true, Ordering::Relaxed);
     let mut total_online = 0u64;
@@ -1005,10 +1118,29 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
 
     scheduler.close();
 
-    // Settle to a known, deterministic Online generation before checking parity.
+    let model_ids: BTreeSet<u64> = model.keys().copied().collect();
+    let every_value = Predicate::Range {
+        lo: Bound::Unbounded,
+        hi: Bound::Unbounded,
+    };
+    let indexed_ids = || -> BTreeSet<u64> {
+        let view = db.snapshot_read().unwrap();
+        let seek = prop_seek(&view, key, &every_value, None)
+            .unwrap()
+            .expect("the index is online");
+        seek.map(|r| r.unwrap().get()).collect()
+    };
+    // The index as the writer and the scheduler left it, before anything is dropped.
+    assert_eq!(
+        indexed_ids(),
+        model_ids,
+        "the index built under writes must match the writer's final model"
+    );
+    db.verify_consistency_for_test().unwrap();
+
+    // A second check: an index built again with nothing writing holds the same nodes.
     match db.drop_index(LabelId(0), PropKeyId(0)) {
         Ok(job) => run_to_completion(db, job, 500),
-        Err(StorageError::IndexNotFound { .. }) => {}
         Err(e) => panic!("unexpected settle-phase drop error: {e}"),
     }
     for job in db.reclaim_failed_generations().unwrap() {
@@ -1017,45 +1149,28 @@ fn stress_index_scheduler_chaos_under_concurrent_writes() {
     let job = db.create_index(LabelId(0), PropKeyId(0)).unwrap();
     run_to_completion(db, job, 500);
 
+    let seek_ids = indexed_ids();
     let view = db.snapshot_read().unwrap();
-    let seek = prop_seek(
-        &view,
-        key,
-        &Predicate::Range {
-            lo: Bound::Unbounded,
-            hi: Bound::Unbounded,
-        },
-        None,
-    )
-    .unwrap()
-    .expect("must be Online after the settle phase");
-    let seek_ids: BTreeSet<u64> = seek.map(|r| r.unwrap().get()).collect();
-    let model_ids: BTreeSet<u64> = model.keys().copied().collect();
 
     eprintln!(
-        "\n=== SCHEDULER CHAOS ({WRITER_OPS} writer ops, {DDL_TOGGLES} ddl toggles, {READERS} readers) ===\n\
+        "\n=== SCHEDULER CHAOS ({} writer commits, {DDL_TOGGLES} ddl toggles, {READERS} readers) ===\n\
          chaos wall   = {:.2}s\n\
          ddl: {ddl_ok_create} creates landed / {ddl_ok_drop} drops landed (rest raced into the\n\
               expected already-exists/not-found error) | {ddl_patient_saw_online}/{} patient\n\
               waits actually observed Online/Failed before dropping\n\
          reader seeks: {total_online} while Online / {total_offline} while not, 0 errors\n\
          final alive nodes (writer's model) = {}\n\
-         final index contents (fresh seek)  = {}\n\
-         => {}",
+         rebuilt index contents (fresh seek) = {}",
+        commits.load(Ordering::Relaxed),
         chaos_wall.as_secs_f64(),
         DDL_TOGGLES.div_ceil(5),
         model.len(),
         seek_ids.len(),
-        if seek_ids == model_ids {
-            "MATCH: the index exactly reflects the live node set after real concurrent chaos"
-        } else {
-            "MISMATCH"
-        },
     );
 
     assert_eq!(
         seek_ids, model_ids,
-        "the settled index must exactly match the writer's final model after chaos"
+        "the rebuilt index must exactly match the writer's final model"
     );
     for (&id, val) in model.iter().take(25) {
         let s = prop_seek(&view, key, &Predicate::Eq(val.clone()), None)

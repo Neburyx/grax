@@ -1,6 +1,7 @@
 //! W5 criterion 2b: `consume_json_failure` and `consume_proto_failure` fold every canonical failure
 //! to the same `ConsumerFailure`, and reject the same faults, each encoding in a fixed precedence.
 
+use grax_wire::WIRE_VERSION;
 use std::time::Duration;
 
 use grax_core::{
@@ -19,7 +20,7 @@ use prost::Message;
 const NON_CANONICAL: &str = "time_coarse is not a canonical u128 decimal string";
 
 /// Every core code with its wire spelling, written out independently of the `From` impls.
-const CODES: [(ErrorCode, WireErrorCode); 39] = [
+const CODES: [(ErrorCode, WireErrorCode); 42] = [
     (ErrorCode::SyntaxError, WireErrorCode::SyntaxError),
     (
         ErrorCode::UnsupportedStatement,
@@ -95,6 +96,12 @@ const CODES: [(ErrorCode, WireErrorCode); 39] = [
         WireErrorCode::ResponseBufferOverflow,
     ),
     (ErrorCode::SchedulerStopped, WireErrorCode::SchedulerStopped),
+    (
+        ErrorCode::StorageUnavailable,
+        WireErrorCode::StorageUnavailable,
+    ),
+    (ErrorCode::NotPermitted, WireErrorCode::NotPermitted),
+    (ErrorCode::OutcomeUnknown, WireErrorCode::OutcomeUnknown),
 ];
 
 /// A uniformly profiled two-node core plan.
@@ -296,19 +303,24 @@ fn non_canonical_messages_are_rejected_on_both_encodings() {
         for message in variants {
             let rejected = Err(ConsumerError::NonCanonicalFailureMessage { code });
             assert_eq!(
-                consume_json_failure(json(2, code, &message, None)),
+                consume_json_failure(json(WIRE_VERSION.0, code, &message, None)),
                 rejected
             );
             assert_eq!(
-                consume_proto_failure(&detail(2, wire_code(code), &message, None)),
+                consume_proto_failure(&detail(WIRE_VERSION.0, wire_code(code), &message, None)),
                 rejected
             );
         }
     }
     // remote_backend.rs:4045-4057: the text never reaches the error's Display.
     let planted = "secret request text";
-    let error =
-        consume_json_failure(json(2, WireErrorCode::InvalidQuery, planted, None)).unwrap_err();
+    let error = consume_json_failure(json(
+        WIRE_VERSION.0,
+        WireErrorCode::InvalidQuery,
+        planted,
+        None,
+    ))
+    .unwrap_err();
     assert!(!error.to_string().contains(planted));
 }
 
@@ -316,9 +328,14 @@ fn non_canonical_messages_are_rejected_on_both_encodings() {
 fn partial_plans_are_checked_on_both_encodings() {
     let code = WireErrorCode::ResourceLimit;
     let message = public(code);
-    let json_with = |plan| consume_json_failure(json(2, code, &message, Some(plan)));
+    let json_with = |plan| consume_json_failure(json(WIRE_VERSION.0, code, &message, Some(plan)));
     let proto_with = |plan: WirePlanDocument| {
-        consume_proto_failure(&detail(2, wire_code(code), &message, Some(&plan)))
+        consume_proto_failure(&detail(
+            WIRE_VERSION.0,
+            wire_code(code),
+            &message,
+            Some(&plan),
+        ))
     };
     assert_eq!(
         json_with(mixed_plan()),
@@ -361,7 +378,7 @@ fn partial_plans_are_checked_on_both_encodings() {
 #[test]
 fn unsupported_versions_are_rejected_on_both_encodings() {
     let code = WireErrorCode::InvalidQuery;
-    for version in [0, 1, 3, u32::MAX] {
+    for version in [0, 1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         assert_eq!(
             consume_json_failure(json(version, code, &public(code), None)),
             Err(ConsumerError::UnsupportedVersion)
@@ -375,9 +392,9 @@ fn unsupported_versions_are_rejected_on_both_encodings() {
 
 #[test]
 fn unknown_protobuf_codes_are_rejected() {
-    for raw in [0, 40, -1, i32::MAX] {
+    for raw in [0, 43, -1, i32::MAX] {
         assert_eq!(
-            consume_proto_failure(&detail(2, raw, "", None)),
+            consume_proto_failure(&detail(WIRE_VERSION.0, raw, "", None)),
             Err(ConsumerError::InvalidPayload(WireError::UnknownEnum)),
             "raw code {raw}"
         );
@@ -394,11 +411,11 @@ fn json_failure_precedence() {
     );
     // plan > message
     assert_eq!(
-        consume_json_failure(json(2, code, "bad", Some(mixed_plan()))),
+        consume_json_failure(json(WIRE_VERSION.0, code, "bad", Some(mixed_plan()))),
         Err(ConsumerError::MixedPlanProfiles)
     );
     assert_eq!(
-        consume_json_failure(json(2, code, "bad", Some(deep_plan()))),
+        consume_json_failure(json(WIRE_VERSION.0, code, "bad", Some(deep_plan()))),
         Err(ConsumerError::InvalidPayload(WireError::NestingTooDeep))
     );
 }
@@ -408,21 +425,21 @@ fn proto_failure_precedence() {
     let code = wire_code(WireErrorCode::Busy);
     // version > code
     assert_eq!(
-        consume_proto_failure(&detail(3, 0, "bad", Some(&mixed_plan()))),
+        consume_proto_failure(&detail(WIRE_VERSION.0 + 1, 0, "bad", Some(&mixed_plan()))),
         Err(ConsumerError::UnsupportedVersion)
     );
     // code > plan
     assert_eq!(
-        consume_proto_failure(&detail(2, 40, "bad", Some(&mixed_plan()))),
+        consume_proto_failure(&detail(WIRE_VERSION.0, 43, "bad", Some(&mixed_plan()))),
         Err(ConsumerError::InvalidPayload(WireError::UnknownEnum))
     );
     // plan > message, for both the conversion and the plan check
     assert_eq!(
-        consume_proto_failure(&detail(2, code, "bad", Some(&mixed_plan()))),
+        consume_proto_failure(&detail(WIRE_VERSION.0, code, "bad", Some(&mixed_plan()))),
         Err(ConsumerError::MixedPlanProfiles)
     );
     assert_eq!(
-        consume_proto_failure(&detail(2, code, "bad", Some(&deep_plan()))),
+        consume_proto_failure(&detail(WIRE_VERSION.0, code, "bad", Some(&deep_plan()))),
         Err(ConsumerError::InvalidPayload(WireError::NestingTooDeep))
     );
 }

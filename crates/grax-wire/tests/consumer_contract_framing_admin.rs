@@ -24,12 +24,14 @@ use grax_wire::{
     to_json, BufferedRowsWriter, EntityNameResolver, WireCapabilityAdvertisement,
     WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata, WireCell, WireEffectiveDeadline,
     WireError, WireFramingPreference, WireHealthResponse, WireIndexDdlRequest, WireIndexDescriptor,
-    WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind, WireNdjsonHeader,
-    WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireResponse, WireResponseBody,
-    WireSchemaResponse, WireServiceState, WireStats, WireTerminalBody, WireTerminalEnvelope,
-    WireTerminalReason, WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES,
-    MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
-    MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH, MIN_RESPONSE_BYTES, WIRE_VERSION,
+    WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState, WireJobKind,
+    WireMemoryPressure, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle,
+    WireReadiness, WireReadinessHold, WireReadinessReason, WireResponse, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStats, WireStorageHealth, WireStorageHealthState,
+    WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
+    MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
+    MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH,
+    MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 
 const OVERFLOW: WireError = WireError::ResponseBufferOverflow;
@@ -455,9 +457,9 @@ fn buffered_and_ndjson_encoder_shapes() {
     let rendered = render_ndjson(&[], &[vec![]]).unwrap();
     assert_eq!(
         rendered,
-        "{\"kind\":\"header\",\"format_version\":2,\"columns\":[]}\n\
+        "{\"kind\":\"header\",\"format_version\":3,\"columns\":[]}\n\
          {\"kind\":\"row\",\"values\":[]}\n\
-         {\"kind\":\"terminal\",\"format_version\":2,\"handle\":null,\"effective_deadline\":null,\
+         {\"kind\":\"terminal\",\"format_version\":3,\"handle\":null,\"effective_deadline\":null,\
          \"body\":{\"kind\":\"clean\",\"stats\":{\"rows_returned\":1}}}\n"
     );
     let MachineRenderError::Conversion(error) =
@@ -1380,7 +1382,7 @@ fn admin_gate_read_shapes() {
 /// `capabilities.rs:19-24`.
 const MAX_HEALTH_CAPABILITY_ENTRIES: usize = MAX_CAPABILITY_ENTRIES;
 const MAX_HEALTH_CAPABILITY_ENCODED_BYTES: usize = 32 * 1024;
-const MAX_HEALTH_RESPONSE_ENCODED_BYTES: usize = MAX_HEALTH_CAPABILITY_ENCODED_BYTES + 1024;
+const MAX_HEALTH_RESPONSE_ENCODED_BYTES: usize = MAX_HEALTH_CAPABILITY_ENCODED_BYTES + 2048;
 
 /// The S3a baseline, in the `(id, metadata)` table shape of `tests/phase5_gate.rs:143-168`
 /// (`capabilities.rs:26-60` holds the same facts as `CapabilityFact` constants).
@@ -1409,7 +1411,7 @@ const S3A_FACTS: &[(&str, &[(&str, &str)])] = &[
         "cap.v2.streaming_terminal",
         &[("grammar", "header-rows-terminal")],
     ),
-    ("cap.v2.wire_format", &[("version", "2")]),
+    ("cap.v2.wire_format", &[("version", "3")]),
 ];
 
 /// `capabilities.rs:62-67`: one borrowed contribution.
@@ -1783,7 +1785,7 @@ fn capability_read_shapes() {
             .reserved()
             .get("version")
             .map(String::as_str),
-        Some("2")
+        Some("3")
     );
 
     // capabilities.rs:620-640: every metadata pair, by reference.
@@ -1857,6 +1859,33 @@ struct Service {
     scheduler_id: u64,
     config_fingerprint: u64,
     capability_snapshot_state: Arc<CapabilitySnapshotState>,
+    identity: BuildIdentity,
+    storage_health: WireStorageHealth,
+    memory_pressure: WireMemoryPressure,
+    readiness: WireReadiness,
+    reasons: Vec<WireReadinessReason>,
+    generation: u64,
+    holds: Vec<WireReadinessHold>,
+}
+
+/// The members of a health answer's storage block, as a reader takes them.
+const _: fn(&WireStorageHealth) = |health| {
+    let _ = (health.observed_state, health.background_errors);
+    let _ = health.observed_age_ms.is_some();
+};
+
+/// The members of a held condition, as a reader takes them and as an adapter gives them.
+const _: fn(&WireReadinessHold) -> WireReadinessHold = |hold| WireReadinessHold {
+    reason: hold.reason,
+    condition_observed: hold.condition_observed,
+    remaining_ms: hold.remaining_ms,
+};
+
+/// `grax::build_identity()`, the engine already spelled.
+struct BuildIdentity {
+    storage_engine: &'static str,
+    schema_version: u32,
+    build_version: &'static str,
 }
 
 impl Service {
@@ -1876,6 +1905,22 @@ fn service(matrix: &CoreCapabilitySnapshot) -> Service {
         scheduler_id: u64::MAX,
         config_fingerprint: 12_833_570_212_886_165_854,
         capability_snapshot_state: production_capability_snapshot_state(matrix),
+        identity: BuildIdentity {
+            storage_engine: "e",
+            schema_version: 1,
+            build_version: "v",
+        },
+        storage_health: WireStorageHealth {
+            state: WireStorageHealthState::Healthy,
+            observed_state: None,
+            observed_age_ms: None,
+            background_errors: None,
+        },
+        memory_pressure: WireMemoryPressure::Clear,
+        readiness: WireReadiness::Ready,
+        reasons: Vec::new(),
+        generation: 1,
+        holds: Vec::new(),
     }
 }
 
@@ -1898,6 +1943,15 @@ fn health_response(svc: &Service) -> Result<Response, HttpAdapterError> {
         scheduler_id: svc.scheduler_id,
         config_fingerprint: svc.config_fingerprint,
         capabilities,
+        storage_engine: svc.identity.storage_engine.to_owned(),
+        schema_version: svc.identity.schema_version,
+        build_version: svc.identity.build_version.to_owned(),
+        storage_health: svc.storage_health,
+        memory_pressure: svc.memory_pressure,
+        readiness: svc.readiness,
+        reasons: svc.reasons.clone(),
+        generation: svc.generation,
+        holds: svc.holds.clone(),
     };
     let body = encode_buffered_json_value(&health, MAX_HEALTH_RESPONSE_ENCODED_BYTES)
         .map_err(HttpAdapterError::Encode)?;
@@ -1917,6 +1971,15 @@ fn grpc_health_response(svc: &Service) -> Result<WireHealthResponse, ErrorCode> 
         scheduler_id: svc.scheduler_id,
         config_fingerprint: svc.config_fingerprint,
         capabilities,
+        storage_engine: svc.identity.storage_engine.to_owned(),
+        schema_version: svc.identity.schema_version,
+        build_version: svc.identity.build_version.to_owned(),
+        storage_health: svc.storage_health,
+        memory_pressure: svc.memory_pressure,
+        readiness: svc.readiness,
+        reasons: svc.reasons.clone(),
+        generation: svc.generation,
+        holds: svc.holds.clone(),
     })
 }
 

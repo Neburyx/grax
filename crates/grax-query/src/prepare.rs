@@ -16,13 +16,18 @@
 //! caller owns the transaction and its lifetime; preparation only borrows its view long enough to
 //! produce an owned [`PreparedStatement`] that retains no view/transaction/catalog/snapshot borrow.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use grax_core::Diagnostic;
+use grax_core::{Diagnostic, Value};
 use grax_index::PropIndex;
-use grax_storage::{QueryReadProduct, RefCatalog, StorageError, StoreGraphStats};
+use grax_storage::{QueryReadProduct, RefCatalog, StorageError, StoreGraphStats, WriteTxn};
 
-use crate::bind::{bind_statement, BindError, BoundStatement, Slot};
+use crate::ast::Expr;
+use crate::bind::{
+    bind_statement, BindError, BoundLabel, BoundPropKey, BoundRelType, BoundSetItem,
+    BoundStatement, BoundWriteClause, Slot,
+};
+use crate::lexer::{lex, TokenKind};
 use crate::logical::lower_statement;
 use crate::optimize::{push_down_filters, select_seed_and_order};
 use crate::physical::{lower_physical, PhysicalParsedStatement};
@@ -134,4 +139,167 @@ pub fn prepare_statement_with_product<R: QueryReadProduct>(
         scopes,
         diagnostics,
     })
+}
+
+/// [`prepare_statement_with_product`] for a statement that executes in `write`: first
+/// [`intern_names_matched_after_written`], then the preparation through `write`'s own view.
+pub fn prepare_write_statement(
+    parsed: &ParsedStatement,
+    write: &WriteTxn<'_>,
+) -> Result<PreparedStatement, PrepareError> {
+    intern_names_matched_after_written(parsed, write, || None)?;
+    prepare_statement_with_product(parsed, &write.local_read())
+}
+
+/// Interns into `write` every label, relationship type and property key that one part of the
+/// statement writes and a later part's pattern matches, so that binding the statement through
+/// `write` afterwards resolves it. A pattern holding a name that is not interned is planned as
+/// empty, which would hide from the later part what the earlier part wrote.
+///
+/// `unbound` is asked, only when there is a name to intern, for a parameter the caller has not
+/// bound. If it names one, that name is returned and nothing is interned, so that the caller can
+/// refuse the statement before it has changed the transaction.
+///
+/// Nothing is interned for any other statement. The names go with the transaction: they are kept
+/// only if it commits. A statement prepared without this, or through a read view, keeps the empty
+/// plan for such a part.
+pub fn intern_names_matched_after_written(
+    parsed: &ParsedStatement,
+    write: &WriteTxn<'_>,
+    unbound: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>, PrepareError> {
+    let bound = {
+        let local = write.local_read();
+        bind_statement(parsed, &RefCatalog::new(&local)).map_err(PrepareError::Bind)?
+    };
+    let BoundStatement::Query(query) = &bound.statement else {
+        return Ok(None);
+    };
+    let mut written = Names::default();
+    let mut matched = Names::default();
+    for segment in &query.segments {
+        for node in &segment.pattern.nodes {
+            matched.labels(&written.labels, &node.labels);
+            matched.keys(&written.keys, &node.props);
+        }
+        for edge in &segment.pattern.edges {
+            if let BoundRelType::Unknown(name) = &edge.rel_type {
+                if written.types.contains(name.as_str()) {
+                    matched.types.insert(name);
+                }
+            }
+            matched.keys(&written.keys, &edge.props);
+        }
+        for clause in &segment.writes {
+            written.add(clause);
+        }
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    if let Some(name) = unbound() {
+        return Ok(Some(name));
+    }
+    let storage = PrepareError::Storage;
+    for name in matched.labels {
+        write.intern_label(name).map_err(storage)?;
+    }
+    for name in matched.types {
+        write.intern_reltype(name).map_err(storage)?;
+    }
+    for name in matched.keys {
+        write.intern_propkey(name).map_err(storage)?;
+    }
+    Ok(None)
+}
+
+/// The first `$name` written in `src` that `params` does not bind.
+pub fn first_unbound_parameter(src: &str, params: &HashMap<String, Value>) -> Option<String> {
+    let tokens = lex(src).ok()?;
+    tokens.into_iter().find_map(|token| match token.kind {
+        TokenKind::Param(name) if !params.contains_key(&name) => Some(name),
+        _ => None,
+    })
+}
+
+/// Not-yet-interned names, by kind.
+#[derive(Default)]
+struct Names<'a> {
+    labels: BTreeSet<&'a str>,
+    types: BTreeSet<&'a str>,
+    keys: BTreeSet<&'a str>,
+}
+
+impl<'a> Names<'a> {
+    fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.types.is_empty() && self.keys.is_empty()
+    }
+
+    fn labels(&mut self, among: &BTreeSet<&str>, labels: &'a [BoundLabel]) {
+        for label in labels {
+            if let BoundLabel::Unknown(name) = label {
+                if among.contains(name.as_str()) {
+                    self.labels.insert(name);
+                }
+            }
+        }
+    }
+
+    fn keys(&mut self, among: &BTreeSet<&str>, props: &'a [(BoundPropKey, Expr)]) {
+        for (key, _) in props {
+            if let BoundPropKey::Unknown(name) = key {
+                if among.contains(name.as_str()) {
+                    self.keys.insert(name);
+                }
+            }
+        }
+    }
+
+    fn write_label(&mut self, label: &'a BoundLabel) {
+        if let BoundLabel::Unknown(name) = label {
+            self.labels.insert(name);
+        }
+    }
+
+    fn write_key(&mut self, key: &'a BoundPropKey) {
+        if let BoundPropKey::Unknown(name) = key {
+            self.keys.insert(name);
+        }
+    }
+
+    /// The names `clause` interns when it runs.
+    fn add(&mut self, clause: &'a BoundWriteClause) {
+        match clause {
+            BoundWriteClause::Create(create) => {
+                for path in &create.patterns {
+                    let nodes = std::iter::once(&path.start).chain(path.steps.iter().map(|s| &s.1));
+                    for node in nodes {
+                        node.labels.iter().for_each(|l| self.write_label(l));
+                        node.props.iter().for_each(|(k, _)| self.write_key(k));
+                    }
+                    for (edge, _) in &path.steps {
+                        if let BoundRelType::Unknown(name) = &edge.rel_type {
+                            self.types.insert(name);
+                        }
+                        edge.props.iter().for_each(|(k, _)| self.write_key(k));
+                    }
+                }
+            }
+            BoundWriteClause::Set(set) => {
+                for item in &set.items {
+                    match item {
+                        BoundSetItem::Property { key, .. } => self.write_key(key),
+                        BoundSetItem::Label { labels, .. } => {
+                            labels.iter().for_each(|l| self.write_label(l));
+                        }
+                        BoundSetItem::ReplaceProperties { props, .. }
+                        | BoundSetItem::MergeProperties { props, .. } => {
+                            props.iter().for_each(|(k, _)| self.write_key(k));
+                        }
+                    }
+                }
+            }
+            BoundWriteClause::Remove(_) | BoundWriteClause::Delete(_) => {}
+        }
+    }
 }

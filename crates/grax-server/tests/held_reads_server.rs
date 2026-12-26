@@ -162,6 +162,7 @@ async fn change(service: &ExecutionService, model: &mut Model, round: i64) {
 
 async fn post(app: &Router, path: &str, body: String) -> Response {
     let request = Request::builder()
+        .header("host", "localhost")
         .method("POST")
         .uri(path)
         .header(header::CONTENT_TYPE, "application/json")

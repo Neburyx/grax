@@ -245,7 +245,7 @@ fn inline_value_anchor_binds_through_marker() {
 
     let err = run(db, src).unwrap_err();
     assert!(
-        matches!(err, ExecError::Unsupported(_)),
+        matches!(err, ExecError::MissingIndex(_)),
         "execution must refuse before compiling any real operator, got {err:?}"
     );
     assert_eq!(
@@ -269,7 +269,7 @@ fn where_value_anchor_binds_through_marker() {
     bind_only(db, src).expect("axis-B WHERE form must bind, not PatternNotConnected");
 
     let err = run(db, src).unwrap_err();
-    assert!(matches!(err, ExecError::Unsupported(_)));
+    assert!(matches!(err, ExecError::MissingIndex(_)));
 
     owned.close().unwrap();
 }
@@ -288,7 +288,7 @@ fn where_value_anchor_reversed_operand_order_binds() {
     bind_only(db, src).expect("reversed operand order must still qualify");
 
     let err = run(db, src).unwrap_err();
-    assert!(matches!(err, ExecError::Unsupported(_)));
+    assert!(matches!(err, ExecError::MissingIndex(_)));
 
     owned.close().unwrap();
 }
@@ -307,7 +307,7 @@ fn carried_vertex_property_source_binds_through_marker() {
     bind_only(db, src).expect("a carried vertex's own property must qualify as a source");
 
     let err = run(db, src).unwrap_err();
-    assert!(matches!(err, ExecError::Unsupported(_)));
+    assert!(matches!(err, ExecError::MissingIndex(_)));
 
     owned.close().unwrap();
 }
@@ -331,7 +331,7 @@ fn property_access_rooted_in_carried_other_binds_through_marker() {
         .expect("a property access rooted in a carried Other value must qualify as a source");
 
     let err = run(db, src).unwrap_err();
-    assert!(matches!(err, ExecError::Unsupported(_)));
+    assert!(matches!(err, ExecError::MissingIndex(_)));
 
     owned.close().unwrap();
 }
@@ -628,7 +628,7 @@ fn unsupported_marker_takes_precedence_over_unknown_name() {
 
     let err = run(db, src).unwrap_err();
     assert!(
-        matches!(err, ExecError::Unsupported(_)),
+        matches!(err, ExecError::MissingIndex(_)),
         "the unsupported marker must take precedence over an unknown-name EmptyScan, got {err:?}"
     );
 
@@ -681,7 +681,7 @@ fn unsupported_component_alongside_an_unrelated_write_prevents_any_mutation() {
                 None,
             );
             assert!(
-                matches!(result, Err(ExecError::Unsupported(_))),
+                matches!(result, Err(ExecError::MissingIndex(_))),
                 "the unrelated write must never run once any component is admitted-but-unsupported"
             );
             drop(result);
@@ -774,8 +774,8 @@ fn profile_over_marker_reports_failed_unsupported() {
     let src = "WITH 1 AS k MATCH (a:Person {key: k}) RETURN a";
     let outcome = run_profile(db, src);
     match outcome {
-        ProfileOutcome::Failed(ExecError::Unsupported(_)) => {}
-        other => panic!("expected ProfileOutcome::Failed(Unsupported), got {other:?}"),
+        ProfileOutcome::Failed(ExecError::MissingIndex(_)) => {}
+        other => panic!("expected ProfileOutcome::Failed(MissingIndex), got {other:?}"),
     }
 
     owned.close().unwrap();
@@ -859,7 +859,7 @@ fn two_value_anchored_siblings_with_bridge_binds_through_marker() {
         .expect("two bridged value-anchored siblings must bind through axis-A, not clause 6's cap");
 
     let err = run(db, src).unwrap_err();
-    assert!(matches!(err, ExecError::Unsupported(_)));
+    assert!(matches!(err, ExecError::MissingIndex(_)));
 
     owned.close().unwrap();
 }
@@ -879,7 +879,7 @@ fn mixed_anchor_status_bridge_binds_through_marker() {
     bind_only(db, src).expect("mixed literal/value-anchor status must not block axis-A admission");
 
     let err = run(db, src).unwrap_err();
-    assert!(matches!(err, ExecError::Unsupported(_)));
+    assert!(matches!(err, ExecError::MissingIndex(_)));
 
     owned.close().unwrap();
 }
@@ -2078,8 +2078,8 @@ fn derived_source_profile_reports_failed_unsupported() {
                MATCH (a:Person {key: k}) MATCH (b:Person {key: k}) CREATE (a)-[:R]->(b)";
     let outcome = run_profile(db, src);
     match outcome {
-        ProfileOutcome::Failed(ExecError::Unsupported(_)) => {}
-        other => panic!("expected ProfileOutcome::Failed(Unsupported), got {other:?}"),
+        ProfileOutcome::Failed(ExecError::MissingIndex(_)) => {}
+        other => panic!("expected ProfileOutcome::Failed(MissingIndex), got {other:?}"),
     }
 
     owned.close().unwrap();
@@ -2155,7 +2155,7 @@ fn derived_source_prevents_any_mutation_and_reports_unsupported() {
     });
     let result = result.unwrap();
     assert!(
-        matches!(result, Err(ExecError::Unsupported(_))),
+        matches!(result, Err(ExecError::MissingIndex(_))),
         "a derived-exclusion-admitted bridge must never mutate, got {result:?}"
     );
     assert_eq!(
@@ -2170,8 +2170,8 @@ fn derived_source_prevents_any_mutation_and_reports_unsupported() {
     );
     assert_eq!(
         events[0].get("error_kind").map(String::as_str),
-        Some("unsupported"),
-        "the query log must classify this as unsupported, got {:?}",
+        Some("missing_index"),
+        "the query log must classify this as a missing index, got {:?}",
         events[0]
     );
     drop(owned);

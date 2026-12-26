@@ -1,1 +1,0 @@
-PersonKNOWS"name"age

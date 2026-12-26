@@ -13,29 +13,31 @@ use serde_json::Value;
 
 use super::{
     disk,
-    drive::WritePath,
+    drive::{Input, WritePath},
     engine_log,
     engine_records::EngineRecords,
-    fixture_run::{self, FixtureEnd, ReadDetails, Restore},
-    identity::{is_sha256, Host},
+    fixture_run::{self, FixtureEnd, NotExpressible, ReadDetails, Restore},
+    identity::{is_sha256, sha256_hex, Host},
     latency::COMMIT_FIGURES,
     lookup::{Observation, Since},
     memory::{self, Pressure, ENGINE_FIGURES},
-    prepared::Proof,
+    prepared::{Listed, Proof},
     quiesce,
+    scenario::{self, Sampled},
     second::Base,
-    settings::SettingRecord,
+    settings::{Requested, SettingRecord},
     Outcome,
 };
 
 const VERSION: u32 = 1;
 /// The phase kinds this reader knows, each with its one version.
-const KINDS: [(&str, u32); 5] = [
+const KINDS: [(&str, u32); 6] = [
     ("apply", 1),
     ("maintain", 1),
     ("lookup", 1),
     ("quiesce", 1),
     ("read", 1),
+    ("memory", 1),
 ];
 /// The figures a measuring run must have. What else a run acquires is added here with it.
 pub const RUN_FIGURES: [&str; 5] = [
@@ -273,6 +275,123 @@ pub struct SkippedLookup {
     pub skipped: String,
 }
 
+/// What `load` built a base store with: the settings and the input it was given. The rows of a
+/// store say neither how it was written nor what the engine was set to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadedWith {
+    pub settings: Requested,
+    pub input: Input,
+}
+
+impl LoadedWith {
+    /// Whether these are the settings and the input a record's cell states.
+    fn is_as_asked_by(&self, cell: &Value) -> bool {
+        serde_json::to_value(self.settings).is_ok_and(|held| held == cell["settings"])
+            && serde_json::to_value(&self.input).is_ok_and(|held| held == cell["input"])
+    }
+}
+
+/// That a base store held what its input leaves, as `verify` read it. That opens the store and so
+/// changes its files, and reads it whole: it is done once, before the process of the run. It says
+/// nothing of what any cache holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseCheck {
+    pub arm: String,
+    /// The session and repetition of the run it was made for.
+    pub session: String,
+    pub repetition: u32,
+    /// The hash of the expectations the base was held to.
+    pub expected_sha256: String,
+    /// What a stream's store was read to hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<Base>,
+    /// What `load` kept beside a stream's store of how it built it, which is what the run asks
+    /// for. A fixture's is told by the record's proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_with: Option<LoadedWith>,
+    /// And what was found of a fixture's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture: Option<CheckedCopy>,
+    /// When it was checked, and what that does not claim.
+    pub when: String,
+}
+
+/// A copy of a prepared store, which `verify` compared with its proof before it opened it and held
+/// to every row. The check changes the store's files, so the run compares its store with the list
+/// made after it. The record holds the proof too: proof, check and run are a chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckedCopy {
+    pub proof_sha256: String,
+    pub commits: u64,
+    pub edges: u64,
+    /// The files that prove the store, as the check left them. Of a redb store that is the size of
+    /// its one file and no more.
+    pub files: Vec<Listed>,
+}
+
+impl CheckedCopy {
+    /// What the check of a copy of the store `proof` is of states, where it left `files`.
+    pub fn of(proof: &Proof, files: Vec<Listed>) -> Outcome<Self> {
+        Ok(CheckedCopy {
+            proof_sha256: sha256_hex(serde_json::to_string(proof)?.as_bytes()),
+            commits: proof.commits,
+            edges: proof.edges,
+            files,
+        })
+    }
+}
+
+/// The only time a base is checked at.
+pub const BASE_CHECKED: &str =
+    "by verify, before the process of this run; no eviction of any cache is claimed";
+
+/// The edges and the time of each tenth of an `apply` phase's commits.
+pub const TENTHS: [&str; 20] = [
+    "tenth_01_edges",
+    "tenth_01_nanos",
+    "tenth_02_edges",
+    "tenth_02_nanos",
+    "tenth_03_edges",
+    "tenth_03_nanos",
+    "tenth_04_edges",
+    "tenth_04_nanos",
+    "tenth_05_edges",
+    "tenth_05_nanos",
+    "tenth_06_edges",
+    "tenth_06_nanos",
+    "tenth_07_edges",
+    "tenth_07_nanos",
+    "tenth_08_edges",
+    "tenth_08_nanos",
+    "tenth_09_edges",
+    "tenth_09_nanos",
+    "tenth_10_edges",
+    "tenth_10_nanos",
+];
+
+/// Ten commits or more have every tenth, whose edges are the phase's; fewer have none.
+fn require_tenths(figures: &Figures, commits: u64, edges: u64) -> Result<(), String> {
+    require_figures(figures, &TENTHS)?;
+    let value = |name: &str| match figures.get(name) {
+        Some(Figure::Measured { value }) => Some(*value),
+        _ => None,
+    };
+    let holds = if commits < 10 {
+        TENTHS.iter().all(|name| value(name).is_none())
+    } else {
+        let tenths = TENTHS.iter().step_by(2).map(|name| value(name));
+        TENTHS.iter().all(|name| value(name).is_some())
+            && tenths.map(|edges| edges.unwrap_or(0)).sum::<u64>() == edges
+    };
+    rules(&[(
+        holds,
+        "the tenths are not those of the phase's commits and edges",
+    )])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -298,6 +417,9 @@ pub struct Record {
     pub warm_up: Option<WarmUp>,
     /// The stream's commits in the base store.
     pub base_commits: u64,
+    /// The check of the base store that the run was started on.
+    #[serde(default)]
+    pub base_check: Option<BaseCheck>,
     /// What a reopen found of a stream's store.
     pub end: Option<Base>,
     /// And of a fixture's, with the proof of its base and what copying that took.
@@ -310,6 +432,12 @@ pub struct Record {
     /// The memory cap was lifted once the run had ended: no memory figure is of a later time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cap_lifted: bool,
+    /// The store's files as the run left them, from their names, inodes, lengths and times.
+    #[serde(default)]
+    pub store_mark: Option<String>,
+    /// The samples taken beside a measuring run's burst and the reads after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<Sampled>,
     pub figures: Figures,
     /// What a commit's time spans, when measuring.
     pub commit_interval: Option<String>,
@@ -385,7 +513,7 @@ fn read_whole(pressure: &Option<Pressure>) -> bool {
 
 /// The figures of a wait for a quiet engine. An engine with background work has every one, and
 /// those of its accepted window: nothing running, and the rule's readings.
-fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), String> {
+pub(super) fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), String> {
     require_figures(figures, &quiesce::FIGURES)?;
     let measured = |name| matches!(figures.get(name), Some(Figure::Measured { .. }));
     rules(&[(
@@ -402,7 +530,7 @@ fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), String> {
     )])
 }
 
-fn require_backlog(figures: &Figures, engine: &str) -> Result<(), String> {
+pub(super) fn require_backlog(figures: &Figures, engine: &str) -> Result<(), String> {
     require_figures(figures, &BACKLOG_FIGURES)?;
     let measured = |name| matches!(figures.get(name), Some(Figure::Measured { .. }));
     rules(&[(
@@ -441,7 +569,7 @@ pub enum Reached {
 }
 
 /// The name a record is written under before it has its own.
-fn part(to: &Path) -> PathBuf {
+pub(super) fn part(to: &Path) -> PathBuf {
     let mut name = to.as_os_str().to_owned();
     name.push(".part");
     name.into()
@@ -519,6 +647,47 @@ impl Record {
             ),
             (!self.settings.is_empty(), "no settings"),
             (
+                self.store_mark.as_deref().is_some_and(is_sha256),
+                "no mark of the store as the run left it",
+            ),
+            (
+                self.base_check.as_ref().is_some_and(|check| {
+                    check.arm == self.build.engine
+                        && is_sha256(&check.expected_sha256)
+                        && match &check.base {
+                            Some(base) => {
+                                check.fixture.is_none()
+                                    && self.cell["input"].get("fixture").is_none()
+                                    && base.commits == self.base_commits
+                            }
+                            // Held to the proof with the rest of a fixture's record.
+                            None => {
+                                check.fixture.is_some() && self.cell["input"].get("fixture").is_some()
+                            }
+                        }
+                        && check.repetition == self.repetition
+                        // A record holds its run's session only with the host's identity.
+                        && self
+                            .host
+                            .as_ref()
+                            .is_none_or(|host| host.session == check.session.trim())
+                        && check.when == BASE_CHECKED
+                }),
+                "no check of this arm's base, for this run, at the point a base is checked",
+            ),
+            (
+                self.base_check.as_ref().is_some_and(|check| {
+                    let fixture = self.cell["input"].get("fixture").is_some();
+                    match &check.loaded_with {
+                        Some(loaded) => !fixture && loaded.is_as_asked_by(&self.cell),
+                        // Never on its absence alone: the proof then says it, and is held to the
+                        // cell.
+                        None => fixture && self.base_proof.is_some(),
+                    }
+                }),
+                "the base was not loaded with the cell's settings from its input",
+            ),
+            (
                 self.warm_up.is_some() == warm,
                 "the warm-up is not the cell's",
             ),
@@ -581,6 +750,7 @@ impl Record {
             ])?;
         }
         fixture_run::check_record(self)?;
+        scenario::check_sampled(self)?;
         self.check_phases(warm)
     }
 
@@ -600,12 +770,17 @@ impl Record {
             .flat_map(|phase| phase.figures.values())
             .chain(self.figures.values());
         let pressures = self.pressure.is_some() || self.phases.iter().any(|p| p.pressure.is_some());
+        // A memory phase's baseline is the one exception: it is evidence that the scenario was
+        // sampled, held in the phase's details and in neither run's figures.
         rules(&[(
             measuring || (figures.count() == 0 && !pressures),
             "a check record with a figure",
         )])?;
         self.check_order()?;
         fixture_run::check_reads(self)?;
+        // The stream's commits and edges before the phase at hand.
+        let mut commits = self.base_commits;
+        let mut held = self.cell["input"]["loaded"].as_u64().unwrap_or(0);
         for (phase, asked) in self.phases.iter().zip(listed).filter(|(p, _)| p.known()) {
             // What the cell asked of the phase is what the phase says it did.
             let asked = asked.as_object().ok_or("a phase that is no object")?;
@@ -622,14 +797,25 @@ impl Record {
                         require_figures(&phase.figures, &COMMIT_FIGURES)?;
                         require_figures(&phase.figures, &ENGINE_FIGURES)?;
                         require_backlog(&phase.figures, &self.build.engine)?;
+                        let details: ApplyDetails = phase.details()?;
+                        let count = details.commits.checked_sub(commits);
+                        let edges = details.end.checked_sub(held);
+                        let (count, edges) = count.zip(edges).ok_or("a phase that goes back")?;
+                        require_tenths(&phase.figures, count, edges)?;
                         rules(&[(
                             read_whole(&phase.pressure),
                             "the memory pressure after an apply was not read whole",
                         )])?;
                     }
+                    let details: ApplyDetails = phase.details()?;
+                    (commits, held) = (details.commits, details.end);
                 }
                 "maintain" => phase.details::<MaintainDetails>().map(|_| ())?,
+                "read" if phase.details.get("not_expressible").is_some() => {
+                    phase.details::<NotExpressible>().map(|_| ())?
+                }
                 "read" => phase.details::<ReadDetails>().map(|_| ())?,
+                "memory" => phase.details::<scenario::Details>().map(|_| ())?,
                 "quiesce" => {
                     let details: QuiesceDetails = phase.details()?;
                     let rule = quiesce::RULE;
@@ -746,8 +932,14 @@ pub(in crate::paired) mod tests {
     use serde_json::json;
 
     use super::{
-        super::{drive::tests::recorded, tests::Scratch},
-        *,
+        super::{
+            drive::{
+                tests::{apply, cell, expected, loaded, measure, recorded},
+                WritePath,
+            },
+            tests::Scratch,
+        },
+        TENTHS, *,
     };
     use crate::arm;
 
@@ -763,6 +955,7 @@ pub(in crate::paired) mod tests {
     /// engine's own.
     pub(in crate::paired) fn as_engine(record: &mut Record, engine: &str) {
         record.build.engine = engine.into();
+        record.base_check.as_mut().unwrap().arm = engine.into();
         let ended = match engine {
             "redb" => "no_background_work",
             _ => "quiet",
@@ -775,6 +968,48 @@ pub(in crate::paired) mod tests {
     }
 
     type Break = fn(&mut Record);
+
+    #[test]
+    fn a_phase_of_ten_commits_or_more_holds_its_own_tenths_and_no_other() {
+        let scratch = Scratch::new("tenths");
+        let mut cell = cell(false);
+        // 3 commits, then 17 of one edge each.
+        cell.phases = vec![
+            apply(WritePath::Ordinary, 4, 23),
+            apply(WritePath::Ordinary, 1, 40),
+        ];
+        let expected = expected(&cell);
+        let path = loaded(&scratch, &cell);
+        let mut now = std::time::Duration::ZERO;
+        let mut clock = || {
+            now += std::time::Duration::from_nanos(1);
+            now
+        };
+        let record = measure(&path, &cell, &expected, &mut clock).unwrap();
+        record.check().unwrap();
+        let edges: u64 = TENTHS
+            .iter()
+            .step_by(2)
+            .map(|name| match record.phases[1].figures[*name] {
+                Figure::Measured { value } => value,
+                _ => panic!("{name} is not measured"),
+            })
+            .sum();
+        assert_eq!(edges, 17);
+        let mut wrong = record.clone();
+        let one_more = Figure::Measured { value: 3 };
+        wrong.phases[1].figures.insert(TENTHS[4].into(), one_more);
+        assert!(wrong.check().unwrap_err().contains("tenths"));
+        let mut missing = record.clone();
+        missing.phases[1].figures.remove(TENTHS[9]);
+        assert!(missing.check().unwrap_err().contains(TENTHS[9]));
+        let mut left_out = record;
+        let none = Figure::Inapplicable {
+            reason: "left out".into(),
+        };
+        left_out.phases[1].figures.insert(TENTHS[9].into(), none);
+        assert!(left_out.check().unwrap_err().contains("tenths"));
+    }
 
     #[test]
     fn a_record_round_trips() {
@@ -798,13 +1033,20 @@ pub(in crate::paired) mod tests {
         // The device's figures are not this run's to take.
         assert!(record.check().is_err());
         disk::leave_device_to_runner(&mut record.figures);
-        // Neither statement of a run with disk waits holds for this one.
-        for waited in [&record.quiescence, &record.persist] {
-            assert!(waited.is_some());
-            assert!(record.check().is_err());
-        }
+        // Neither statement of a run with disk waits holds for this one: each is refused alone.
+        let waited = (record.quiescence.clone(), record.persist.clone());
+        assert!(waited.0.is_some() && waited.1.is_some());
+        record.persist = Some(arm::persist(false));
+        assert!(
+            record.check().is_err(),
+            "the quiescence of a run with disk waits"
+        );
         record.quiescence = Some(arm::quiescence(false));
-        assert!(record.check().is_err());
+        record.persist = waited.1;
+        assert!(
+            record.check().is_err(),
+            "the persisting of a run with disk waits"
+        );
         record.persist = Some(arm::persist(false));
         let text = record.write().unwrap();
         assert_eq!(Record::read(&text).unwrap(), record);
@@ -823,7 +1065,7 @@ pub(in crate::paired) mod tests {
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 50] = [
+        let breaks: [Break; 63] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -880,6 +1122,43 @@ pub(in crate::paired) mod tests {
                 r.phases[2]
                     .figures
                     .insert(BACKLOG_FIGURES[0].into(), failed);
+            },
+            |r| r.base_check = None,
+            |r| {
+                r.base_check.as_mut().unwrap().arm = match arm::ARM {
+                    "redb" => "rocksdb".into(),
+                    _ => "redb".into(),
+                };
+            },
+            |r| r.base_check.as_mut().unwrap().expected_sha256.clear(),
+            |r| {
+                r.base_check
+                    .as_mut()
+                    .unwrap()
+                    .base
+                    .as_mut()
+                    .unwrap()
+                    .commits += 1
+            },
+            |r| r.base_check.as_mut().unwrap().when = "after eviction".into(),
+            |r| r.base_check.as_mut().unwrap().repetition += 1,
+            |r| r.base_check.as_mut().unwrap().session = "another".into(),
+            |r| r.base_check.as_mut().unwrap().loaded_with = None,
+            |r| {
+                let check = r.base_check.as_mut().unwrap();
+                let loaded = check.loaded_with.as_mut().unwrap();
+                loaded.settings.write_buffer_percent += 1;
+            },
+            |r| {
+                let check = r.base_check.as_mut().unwrap();
+                check.loaded_with.as_mut().unwrap().input.edges_per_commit += 1;
+            },
+            |r| r.store_mark = None,
+            |r| drop(r.phases[0].figures.remove(TENTHS[19])),
+            |r| {
+                // A tenth of a phase with too few commits for one.
+                let measured = Figure::Measured { value: 1 };
+                r.phases[0].figures.insert(TENTHS[0].into(), measured);
             },
             |r| r.runs = 0,
             |r| r.engine_log_sha256 = (arm::ARM == "redb").then(|| "1".repeat(64)),

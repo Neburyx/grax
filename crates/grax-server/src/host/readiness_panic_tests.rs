@@ -3,19 +3,20 @@
 //! error.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use grax_storage::Database as Storage;
 
 use super::open_tests::{in_module_child, input, Captured, Fixture};
 use super::{run_host, ExitClass, HostRun};
 use crate::lifecycle::DurableOp;
+use crate::panic_hook::reported_panics;
 use crate::readiness::plant_poll_hook;
 use crate::{ExecutionService, ReleaseStatus, ShutdownStatus, ShutdownStep};
 
 const SECRET: &str = "SECRET_READINESS_PAYLOAD";
 /// What a run ends with once a readiness thread has panicked.
-pub(super) const AFTER_PANIC: ExitClass = ExitClass::ShutdownStepFailed;
+pub(super) const AFTER_PANIC: ExitClass = ExitClass::TaskPanicked;
 
 /// A run whose first poll panics. `arm` acts on the service before it is shut down.
 fn panicked_run(label: &str, arm: fn(&ExecutionService)) -> (HostRun, Vec<String>) {
@@ -36,6 +37,12 @@ fn panicked_run(label: &str, arm: fn(&ExecutionService)) -> (HostRun, Vec<String
             polled
                 .recv_timeout(Duration::from_secs(20))
                 .expect("a poll began");
+            // The hook counts the panic a moment after the poll is seen to begin.
+            let bound = Instant::now() + Duration::from_secs(20);
+            while reported_panics() == 0 {
+                assert!(Instant::now() < bound, "the poll did not panic");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             arm(&service);
         })
     }));

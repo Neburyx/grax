@@ -6,16 +6,16 @@ import type { FromWorker, ToWorker } from '../src/protocol.ts';
 import { createClient } from './clients.ts';
 
 export const HANDLE = 'ABEiM0RVZneImaq7zN3u_w';
-export const header = '{"kind":"header","format_version":2,"columns":["n"]}\n';
+export const header = '{"kind":"header","format_version":3,"columns":["n"]}\n';
 export const row = '{"kind":"row","values":[1]}\n';
-export const clean = `{"kind":"terminal","format_version":2,"handle":"${HANDLE}","body":{"kind":"clean","stats":{"rows_returned":0}}}\n`;
+export const clean = `{"kind":"terminal","format_version":3,"handle":"${HANDLE}","body":{"kind":"clean","stats":{"rows_returned":0}}}\n`;
 /** One row more than may be kept. */
 export const overRows = header + row.repeat(10_001);
-export const meta = `"format_version":2,"handle":"${HANDLE}"`;
-export const ack = '{"format_version":2}';
-export const OTHER = '{"format_version":3}';
+export const meta = `"format_version":3,"handle":"${HANDLE}"`;
+export const ack = '{"format_version":3}';
+export const OTHER = '{"format_version":4}';
 export const INVALID = 'The operation received an invalid argument.';
-export const error = (code: string, message: string, version = 2) =>
+export const error = (code: string, message: string, version = 3) =>
   `{"format_version":${version},"code":"${code}","message":"${message}"}`;
 
 /** `body` is that of the request answered. */

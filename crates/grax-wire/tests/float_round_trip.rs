@@ -8,7 +8,7 @@ use proptest::prelude::*;
 /// A request body whose one parameter is spelled `param`.
 fn request_body(param: &str) -> String {
     format!(
-        r#"{{"query_handle":"AAECAwQFBgcICQoLDA0ODw","requested_deadline":null,"statement":"RETURN $p","params":{{"p":{param}}},"mode":"read","framing":"json","format_version":2}}"#
+        r#"{{"query_handle":"AAECAwQFBgcICQoLDA0ODw","requested_deadline":null,"statement":"RETURN $p","params":{{"p":{param}}},"mode":"read","framing":"json","format_version":3}}"#
     )
 }
 

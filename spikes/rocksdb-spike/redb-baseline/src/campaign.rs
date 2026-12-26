@@ -38,7 +38,7 @@ pub const CELL_COMPLETE_KIND: &str = "phase0_slice2_redb_cell_complete";
 pub const BLOCK_COMPLETE_KIND: &str = "phase0_slice2_redb_block_complete";
 pub const CAMPAIGN_COMPLETE_KIND: &str = "phase0_slice2_redb_campaign_complete";
 pub const REQUIRED_REPETITIONS: u32 = 3;
-const RELEASE_RUNNER: &str = "/ins/hellp/spikes/rocksdb-spike/target/release/redb-baseline";
+const RELEASE_RUNNER: &str = "/bench/grax/spikes/rocksdb-spike/target/release/redb-baseline";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -458,13 +458,13 @@ pub fn build_campaign_plan(
     if operator.is_empty() || operator.contains(['\n', '\r', '\0']) {
         return Err("operator is empty or unsafe".into());
     }
-    let artifact_dir = exact_directory(artifact_dir, "/ins")?;
+    let artifact_dir = exact_directory(artifact_dir, "/bench")?;
     let database_parent = ensure_exact_directory(database_parent)?;
     let repository = repository
         .canonicalize()
         .map_err(|error| format!("repository is unavailable: {error}"))?;
-    if repository != Path::new("/ins/hellp") {
-        return Err("campaign repository is not /ins/hellp".into());
+    if repository != Path::new("/bench/grax") {
+        return Err("campaign repository is not /bench/grax".into());
     }
     validate_preflight_record(&preflight.record).map_err(|reasons| {
         format!(
@@ -570,11 +570,11 @@ pub fn verify_campaign_plan(plan: &CampaignPlan) -> Result<(), String> {
     if plan.operator.is_empty()
         || plan.operator.len() > 256
         || plan.operator.contains(['\n', '\r', '\0'])
-        || plan.repository != Path::new("/ins/hellp")
+        || plan.repository != Path::new("/bench/grax")
         || plan.runner_executable != Path::new(RELEASE_RUNNER)
         || plan.artifact_dir.canonicalize().ok().as_deref() != Some(plan.artifact_dir.as_path())
         || plan.database_dir.canonicalize().ok().as_deref() != Some(plan.database_dir.as_path())
-        || !plan.database_dir.starts_with("/ins")
+        || !plan.database_dir.starts_with("/bench")
     {
         return Err("campaign plan paths or operator are invalid".into());
     }
@@ -2570,22 +2570,24 @@ fn exact_directory(path: &Path, prefix: &str) -> Result<PathBuf, String> {
         .canonicalize()
         .map_err(|error| format!("directory {} unavailable: {error}", path.display()))?;
     if canonical != path || !canonical.starts_with(prefix) {
-        return Err("directory is aliased or outside /ins".into());
+        return Err("directory is aliased or outside /bench".into());
     }
     Ok(canonical)
 }
 
 fn ensure_exact_directory(path: &Path) -> Result<PathBuf, String> {
-    if !path.is_absolute() || path.parent() != Some(Path::new("/ins")) || path.file_name().is_none()
+    if !path.is_absolute()
+        || path.parent() != Some(Path::new("/bench"))
+        || path.file_name().is_none()
     {
-        return Err("database parent must be one direct normalized child of /ins".into());
+        return Err("database parent must be one direct normalized child of /bench".into());
     }
     if !path.exists() {
         std::fs::create_dir(path)
             .map_err(|error| format!("database parent creation failed: {error}"))?;
-        sync_directory(Path::new("/ins"))?;
+        sync_directory(Path::new("/bench"))?;
     }
-    exact_directory(path, "/ins")
+    exact_directory(path, "/bench")
 }
 
 fn validate_safe_id(value: &str) -> Result<(), String> {
@@ -2985,7 +2987,7 @@ mod tests {
 
     fn controller_fixture() -> (CampaignPlan, ArtifactIdentity, PublishedPreflight, PathBuf) {
         let root = PathBuf::from(format!(
-            "/ins/redb-campaign-controller-test-{}-{}",
+            "/bench/redb-campaign-controller-test-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2997,11 +2999,11 @@ mod tests {
         std::fs::create_dir_all(&artifacts).unwrap();
         std::fs::create_dir_all(&databases).unwrap();
         let operator = "campaign-runtime-test";
-        let capture = crate::capture_live_host(operator, Path::new("/ins/hellp")).unwrap();
+        let capture = crate::capture_live_host(operator, Path::new("/bench/grax")).unwrap();
         let runner = seal_runner(RunnerIdentity {
             producing_revision: "a".repeat(40),
             tracked_dirty: false,
-            repository_path: "/ins/hellp".into(),
+            repository_path: "/bench/grax".into(),
             package: "rocksdb-spike-redb-baseline".into(),
             binary_sha256: "b".repeat(64),
             source_sha256: "c".repeat(64),
@@ -3015,7 +3017,7 @@ mod tests {
             kind: crate::preflight::PREFLIGHT_KIND.into(),
             captured_utc_unix_seconds: capture.host_projection.captured_utc_unix_seconds,
             operator: operator.into(),
-            checkout_path: "/ins/hellp".into(),
+            checkout_path: "/bench/grax".into(),
             repository_revision: runner.producing_revision.clone(),
             manifest_id: crate::provenance::HOST_MANIFEST_ID.into(),
             manifest_publication_commit: MANIFEST_PUBLICATION_COMMIT.into(),
@@ -3034,7 +3036,7 @@ mod tests {
             "controller".into(),
             artifacts,
             databases,
-            PathBuf::from("/ins/hellp"),
+            PathBuf::from("/bench/grax"),
             operator.into(),
             preflight.artifact.sha256.clone(),
             PathBuf::from(RELEASE_RUNNER),
@@ -3137,7 +3139,7 @@ mod tests {
                 description: "signal: 9".into(),
             }),
         };
-        let executable = Path::new("/ins/exact-runner");
+        let executable = Path::new("/bench/exact-runner");
         let arguments = vec!["__campaign-worker".into(), "--plan".into(), "p".into()];
         let exit = executor.execute(executable, &arguments).unwrap();
         assert!(!exit.success);

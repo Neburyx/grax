@@ -73,8 +73,8 @@ test('a statement run by the page reaches the database and its values are shown'
       handle: expect.stringMatching(/^[A-Za-z0-9_-]{21}[AQgw]$/),
       mode,
       framing: 'ndjson',
-      version: 2,
-      timeoutMs: mode === 'write' ? 20_000 : null,
+      version: 3,
+      timeoutMs: mode === 'write' ? 20_000 : 300_000,
     })),
   );
   expect(new Set(sent.map(({ handle }) => handle)).size).toBe(4);

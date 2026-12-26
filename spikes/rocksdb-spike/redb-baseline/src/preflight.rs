@@ -231,14 +231,14 @@ fn capture_system_host(operator: &str, repository: &Path) -> Result<LiveHostCapt
             "-o",
             "SOURCE,FSTYPE,VFS-OPTIONS,FS-OPTIONS",
             "--target",
-            "/ins/hellp",
+            "/bench/grax",
         ],
     )?;
     capture.fact("storage.evidence_mount", evidence_mount)?;
     capture.command_fact(
         "storage.evidence_target",
         "findmnt",
-        &["-n", "-o", "TARGET", "--target", "/ins/hellp"],
+        &["-n", "-o", "TARGET", "--target", "/bench/grax"],
     )?;
     for (key, column) in [
         ("storage.mount_source", "SOURCE"),
@@ -247,7 +247,7 @@ fn capture_system_host(operator: &str, repository: &Path) -> Result<LiveHostCapt
         let value = capture.command(
             key,
             "findmnt",
-            &["-n", "-o", column, "--target", "/ins/hellp"],
+            &["-n", "-o", column, "--target", "/bench/grax"],
         )?;
         capture.fact(key, value)?;
     }
@@ -258,7 +258,7 @@ fn capture_system_host(operator: &str, repository: &Path) -> Result<LiveHostCapt
         let value = capture.command(
             key,
             "findmnt",
-            &["-n", "-o", column, "--target", "/ins/hellp"],
+            &["-n", "-o", column, "--target", "/bench/grax"],
         )?;
         capture.fact(key, normalized_csv_set(&value))?;
     }
@@ -387,8 +387,8 @@ fn capture_system_host(operator: &str, repository: &Path) -> Result<LiveHostCapt
         normalized_set(&required(&ext4, "Filesystem features")?),
     )?;
     let fstab = capture.file("storage.fstab", "/etc/fstab")?;
-    capture.fact("filesystem.fstab", normalized_fstab_line(&fstab, "/ins")?)?;
-    let capacity = capture.command("storage.df", "df", &["-B1", "-T", "/ins"])?;
+    capture.fact("filesystem.fstab", normalized_fstab_line(&fstab, "/bench")?)?;
+    let capacity = capture.command("storage.df", "df", &["-B1", "-T", "/bench"])?;
     capture.observe("filesystem.capacity", capacity)?;
     let root_mount = capture.command(
         "storage.root_findmnt",
@@ -649,7 +649,7 @@ pub fn build_preflight_record(
     if validate_resource(&resources).is_err() {
         reasons.push("resource_envelope".into());
     }
-    if checkout_path != "/ins/hellp" {
+    if checkout_path != "/bench/grax" {
         reasons.push("checkout_path".into());
     }
     if revision.len() != 40
@@ -797,7 +797,7 @@ pub fn validate_preflight_record(record: &HostPreflightRecord) -> Result<(), Vec
     if record.manifest_publication_commit != MANIFEST_PUBLICATION_COMMIT {
         reasons.push("manifest_publication_commit".into());
     }
-    if record.checkout_path != "/ins/hellp" {
+    if record.checkout_path != "/bench/grax" {
         reasons.push("checkout_path".into());
     }
     if record.repository_revision.len() != 40
@@ -945,8 +945,8 @@ fn expected_frozen_facts() -> BTreeMap<String, String> {
         ("memory.swap_kib", "0"), ("memory.huge_pages_total", "0"),
         ("memory.huge_page_size_kib", "2048"), ("memory.swap_devices", "0"),
         ("storage.evidence_mount", "/dev/nvme1n1 ext4   rw,relatime rw,seclabel"),
-        ("storage.evidence_target", "/ins"),
-        ("storage.full_lsblk", "NAME=\"nvme1n1\" TYPE=\"disk\" SIZE=\"950000000000\" FSTYPE=\"ext4\" FSVER=\"1.0\" LABEL=\"instance-store\" UUID=\"4145614c-9ada-4bd6-99be-44a51636f317\" MOUNTPOINTS=\"/ins\""),
+        ("storage.evidence_target", "/bench"),
+        ("storage.full_lsblk", "NAME=\"nvme1n1\" TYPE=\"disk\" SIZE=\"950000000000\" FSTYPE=\"ext4\" FSVER=\"1.0\" LABEL=\"instance-store\" UUID=\"4145614c-9ada-4bd6-99be-44a51636f317\" MOUNTPOINTS=\"/bench\""),
         ("storage.mount_source", "/dev/nvme1n1"),
         ("storage.mount_type", "ext4"),
         ("storage.mount_vfs_options", "relatime,rw"),
@@ -971,7 +971,7 @@ fn expected_frozen_facts() -> BTreeMap<String, String> {
         ("filesystem.blocks", "231933593"), ("filesystem.block_size", "4096"),
         ("filesystem.fragment_size", "4096"),
         ("filesystem.features", "64bit dir_index dir_nlink ext_attr extent extra_isize filetype flex_bg has_journal huge_file large_file metadata_csum needs_recovery resize_inode sparse_super"),
-        ("filesystem.fstab", "UUID=4145614c-9ada-4bd6-99be-44a51636f317 /ins ext4 defaults,nofail 0 2"),
+        ("filesystem.fstab", "UUID=4145614c-9ada-4bd6-99be-44a51636f317 /bench ext4 defaults,nofail 0 2"),
         ("root.mount", "/dev/nvme0n1p1 xfs    rw,noatime"),
         ("root.device", "NAME=\"nvme0n1\" MODEL=\"Amazon Elastic Block Store\" SERIAL=\"vol0815022e75123bf5b\" SIZE=\"107374182400\" ROTA=\"0\" LOG_SEC=\"512\" PHY_SEC=\"4096\""),
         ("root.filesystem_uuid", "4b7ea247-4d74-4bce-bcf7-ef8fa84bf31b"),
@@ -991,7 +991,7 @@ fn expected_frozen_facts() -> BTreeMap<String, String> {
         ("vm.swappiness", "60"), ("vm.overcommit_memory", "0"),
         ("vm.dirty_ratio", "20"), ("vm.dirty_background_ratio", "10"),
         ("rust.toolchain_declaration", "[toolchain]\nchannel = \"stable\"\ncomponents = [\"rustfmt\", \"clippy\"]\nprofile = \"default\""),
-        ("rust.active_toolchain", "stable-x86_64-unknown-linux-gnu (overridden by '/ins/hellp/rust-toolchain.toml')"),
+        ("rust.active_toolchain", "stable-x86_64-unknown-linux-gnu (overridden by '/bench/grax/rust-toolchain.toml')"),
         ("rust.components", "cargo-x86_64-unknown-linux-gnu clippy-x86_64-unknown-linux-gnu llvm-tools-x86_64-unknown-linux-gnu rust-docs-x86_64-unknown-linux-gnu rust-std-x86_64-unknown-linux-gnu rustc-x86_64-unknown-linux-gnu rustfmt-x86_64-unknown-linux-gnu"),
         ("rust.targets", "x86_64-unknown-linux-gnu"),
         ("rust.rustup", "rustup 1.29.1 (d95a37b6a 2026-08-13)"),
@@ -1647,12 +1647,12 @@ mod tests {
         let error = capture_with_probe(
             &FailingProbe,
             "fixture-operator",
-            Path::new("/ins/fixture-repository"),
+            Path::new("/bench/fixture-repository"),
         )
         .unwrap_err();
         assert_eq!(
             error,
-            "injected probe failure for fixture-operator at /ins/fixture-repository"
+            "injected probe failure for fixture-operator at /bench/fixture-repository"
         );
     }
 

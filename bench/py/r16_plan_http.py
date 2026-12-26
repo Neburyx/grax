@@ -37,7 +37,7 @@ def capture(host, port):
     handle = base64.urlsafe_b64encode(os.urandom(16)).decode().rstrip("=")
     request = json.dumps({"query_handle": handle, "requested_deadline": None,
                           "statement": STATEMENT, "params": {"rows": spec.r16_relationship_rows()},
-                          "mode": "read", "framing": "json", "format_version": 2})
+                          "mode": "read", "framing": "json", "format_version": 3})
     connection = http.client.HTTPConnection(host, port, timeout=600)
     try:
         connection.request("POST", "/query", body=request,
@@ -53,7 +53,7 @@ def capture(host, port):
     document = json.loads(raw)
     if (not isinstance(document, dict)
             or set(document) != {"format_version", "handle", "effective_deadline", "body"}
-            or document["format_version"] != 2 or document["handle"] != handle):
+            or document["format_version"] != 3 or document["handle"] != handle):
         raise ValueError("malformed plan response envelope")
     body = document["body"]
     if not isinstance(body, dict) or set(body) != {"kind", "plan"} or body["kind"] != "plan":

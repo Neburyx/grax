@@ -200,13 +200,15 @@ fn check_reserved(reserved: &BTreeMap<String, String>) -> Result<(), WireError> 
     }
 }
 
+pub(crate) const RESERVED_KEY: &str = "reserved";
+
 /// The `{"reserved":{..}}` decode shared by both metadata carriers; the caller applies the bounds.
 fn decode_reserved(text: &str, not_object: &str) -> Result<BTreeMap<String, String>, WireError> {
     let RawJson::Object(members) = parse_level(text)? else {
         return Err(WireError::Codec(not_object.to_owned()));
     };
     let reserved = members
-        .get("reserved")
+        .get(RESERVED_KEY)
         .ok_or_else(|| WireError::Codec("missing member `reserved`".to_owned()))?;
     let RawJson::Object(entries) = parse_level(reserved.get())? else {
         return Err(WireError::Codec(
@@ -699,6 +701,92 @@ pub enum WireServiceState {
     Failed,
 }
 
+/// A store's health, from the best state to the worst.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireStorageHealthState {
+    Healthy,
+    Stalled,
+    Unknown,
+    WriteUnavailable,
+    Failed,
+}
+
+/// Whether memory is under pressure; `Unknown` claims neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireMemoryPressure {
+    Clear,
+    Pressured,
+    Unknown,
+}
+
+/// The `storage_health` member of a health response. `state` is what the server acts on; the other
+/// members are what its last poll read, and are absent before one ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireStorageHealth {
+    pub state: WireStorageHealthState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_state: Option<WireStorageHealthState>,
+    /// How long before this answer that poll began. Present with `observed_state`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_age_ms: Option<u64>,
+    /// Absent also when the poll could not read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_errors: Option<u64>,
+}
+
+/// Whether the server should be given work; `Degraded` still should.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireReadiness {
+    Ready,
+    Degraded,
+    NotReady,
+}
+
+/// A condition that holds against readiness. A lesser value is more severe, and a list of them is
+/// in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireReadinessReason {
+    LifecycleFailed,
+    Stopped,
+    Stopping,
+    Draining,
+    StorageFailed,
+    WriteUnavailable,
+    WriteCheckFailing,
+    ReadCheckFailing,
+    StorageUnknown,
+    Maintenance,
+    WriterStopped,
+    SchedulerStopped,
+    Stalled,
+    MemoryPressure,
+    SchedulerFailing,
+}
+
+/// What the latest observation says about a condition that is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireConditionObserved {
+    /// The observation is current and shows the condition gone.
+    Absent,
+    /// The condition could not be read, or the observation is too old to show that it has gone.
+    Unknown,
+}
+
+/// A condition that still counts although it was last not seen: how much longer it must be seen to
+/// be clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireReadinessHold {
+    pub reason: WireReadinessReason,
+    pub condition_observed: WireConditionObserved,
+    /// Rounded up.
+    pub remaining_ms: u64,
+}
+
 /// The `GET /health` response; field order is the wire key order. Always encodes `CURRENT`;
 /// [`crate::decode_health_response`] is the strict decoder. The derived decode is lax except for
 /// the advertisement, so `"capabilities":null` is refused on both paths.
@@ -715,4 +803,33 @@ pub struct WireHealthResponse {
     pub config_fingerprint: u64,
     #[serde(default)]
     pub capabilities: WireCapabilityAdvertisement,
+    /// The engine of the server's build.
+    pub storage_engine: String,
+    /// The storage schema version of the server's build.
+    pub schema_version: u32,
+    pub build_version: String,
+    pub storage_health: WireStorageHealth,
+    pub memory_pressure: WireMemoryPressure,
+    pub readiness: WireReadiness,
+    /// Every condition that holds, most severe first.
+    pub reasons: Vec<WireReadinessReason>,
+    /// Within one run of the server, answers of one generation say the same. It starts again after
+    /// a restart.
+    pub generation: u64,
+    /// The reasons that are held, in the order of `reasons`. A listed reason without an entry is
+    /// active or could not be read.
+    pub holds: Vec<WireReadinessHold>,
+}
+
+/// The `GET /ready` response; field order is the wire key order. Its members mean what they mean on
+/// [`WireHealthResponse`]. Always encodes `CURRENT`; [`crate::decode_readiness_response`] is the
+/// decoder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WireReadinessResponse {
+    #[serde(serialize_with = "stamp_current")]
+    pub format_version: WireVersion,
+    pub readiness: WireReadiness,
+    pub reasons: Vec<WireReadinessReason>,
+    pub holds: Vec<WireReadinessHold>,
+    pub generation: u64,
 }

@@ -7,8 +7,8 @@ const HANDLE = 'ABEiM0RVZneImaq7zN3u_w';
 const MAX_RECORD = 1_048_576;
 const MAX_ANSWER = 10_485_760;
 const BATCH = 524_288;
-const meta = `"format_version":2,"handle":"${HANDLE}"`;
-const header = '{"kind":"header","format_version":2,"columns":["é"]}\n';
+const meta = `"format_version":3,"handle":"${HANDLE}"`;
+const header = '{"kind":"header","format_version":3,"columns":["é"]}\n';
 const row = '{"kind":"row","values":[1]}\n';
 const clean = (rows: number) =>
   `{"kind":"terminal",${meta},"body":{"kind":"clean","stats":{"rows_returned":${rows}}}}\n`;
@@ -16,7 +16,7 @@ const failed = `{"kind":"terminal",${meta},"body":{"kind":"error","code":"SYNTAX
 const reason = (rows: number) =>
   `{"kind":"terminal",${meta},"body":{"kind":"reason","reason":"deadline","stats":{"rows_returned":${rows}}}}\n`;
 const refused =
-  '{"format_version":2,"code":"SYNTAX_ERROR","message":"The statement is not valid."}';
+  '{"format_version":3,"code":"SYNTAX_ERROR","message":"The statement is not valid."}';
 const response = `{${meta},"body":{"kind":"committed"}}`;
 
 /** A header whose column name holds a byte that no UTF-8 text has. */
@@ -203,9 +203,9 @@ describe('a run in the worker', () => {
   });
 });
 
-const other = (document: string) => document.replace('"format_version":2', '"format_version":3');
+const other = (document: string) => document.replace('"format_version":3', '"format_version":4');
 const unread = '"code":"UNSUPPORTED_VERSION","message":"The wire format version is not supported."';
-const unreadError = `{"format_version":2,${unread}}`;
+const unreadError = `{"format_version":3,${unread}}`;
 const unreadTerminal = `{"kind":"terminal",${meta},"body":{"kind":"error",${unread}}}\n`;
 
 describe('another version', () => {
@@ -282,10 +282,10 @@ describe('another version', () => {
   });
 
   it.each<[string, string[]]>([
-    ['without a version', [response.replace('"format_version":2,', '')]],
-    ['with its version twice', [`{"format_version":3,${other(response).slice(1)}`]],
-    ['with a version that is no integer', [response.replace(':2', ':3.0')]],
-    ['with a version that is a string', [response.replace(':2', ':"3"')]],
+    ['without a version', [response.replace('"format_version":3,', '')]],
+    ['with its version twice', [`{"format_version":4,${other(response).slice(1)}`]],
+    ['with a version that is no integer', [response.replace(':3', ':4.0')]],
+    ['with a version that is a string', [response.replace(':3', ':"4"')]],
     ['with a new kind and our version', [`{${meta},"kind":"new"}`]],
     ['broken, whatever it says of its version', [other(response).slice(0, -1)]],
     ["with more after the server's refusal of ours", [`${unreadError}\n`, response]],

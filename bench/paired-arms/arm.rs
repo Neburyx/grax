@@ -143,6 +143,11 @@ pub fn engine_work(database: &Database) -> Result<Option<EngineWork>, String> {
     }))
 }
 
+/// Why this build cannot express a read cell, where it cannot: only the planted one, so far.
+pub fn inexpressible(cell: &str) -> Option<&'static str> {
+    (cell == crate::paired::PLANTED).then_some("planted: no build expresses this cell")
+}
+
 /// The engine's background work and backpressure now, in the order of [`BACKLOG_FIGURES`].
 pub fn backlog(database: &Database) -> Figures {
     let signals = database.store_signals();

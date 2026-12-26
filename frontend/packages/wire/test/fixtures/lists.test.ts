@@ -3,7 +3,14 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { INDEX_STATES, JOB_KINDS } from '../../src/admin.ts';
-import { SERVICE_STATES } from '../../src/health.ts';
+import {
+  CONDITIONS_OBSERVED,
+  MEMORY_PRESSURES,
+  READINESS_REASONS,
+  READINESS_STATES,
+  SERVICE_STATES,
+  STORAGE_HEALTH_STATES,
+} from '../../src/health.ts';
 import {
   decodeCapabilities,
   decodeTerminal,
@@ -56,7 +63,7 @@ describe('closed lists', () => {
     for (const [, name = '', message] of found) {
       const code = snake(name).toUpperCase();
       const body = { kind: 'error', code, message };
-      expect(decodeTerminal(JSON.stringify({ format_version: 2, body })).body).toEqual(body);
+      expect(decodeTerminal(JSON.stringify({ format_version: 3, body })).body).toEqual(body);
     }
   });
 
@@ -67,6 +74,11 @@ describe('closed lists', () => {
 
   it.each([
     ['service state', 'WireServiceState', 'lowercase', SERVICE_STATES],
+    ['storage health state', 'WireStorageHealthState', 'snake_case', STORAGE_HEALTH_STATES],
+    ['memory pressure', 'WireMemoryPressure', 'snake_case', MEMORY_PRESSURES],
+    ['readiness answer', 'WireReadiness', 'snake_case', READINESS_STATES],
+    ['readiness reason', 'WireReadinessReason', 'snake_case', READINESS_REASONS],
+    ['observed condition', 'WireConditionObserved', 'snake_case', CONDITIONS_OBSERVED],
     ['job kind', 'WireJobKind', 'lowercase', JOB_KINDS],
     ['index state', 'WireIndexState', 'lowercase', INDEX_STATES],
     ['job state', 'WireIndexJobState', 'snake_case', JOB_STATES],
@@ -89,7 +101,7 @@ describe('capability bounds', () => {
     metadata: { reserved },
   });
   const decode = (...entries: Entry[]) =>
-    decodeCapabilities(JSON.stringify({ format_version: 2, entries }));
+    decodeCapabilities(JSON.stringify({ format_version: 3, entries }));
   const holds = (limit: number, built: (size: number) => Entry[]) => {
     expect(() => decode(...built(limit))).not.toThrow();
     expect(() => decode(...built(limit + 1))).toThrow(new WireError('invalid-metadata'));

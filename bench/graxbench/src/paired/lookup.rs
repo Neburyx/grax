@@ -11,6 +11,7 @@ use grax_storage::Database;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    latency,
     observe::WARM_UP_SEED,
     second::{mix::mix, Stream},
     Outcome,
@@ -158,13 +159,16 @@ pub fn read_sample(
     let mut latencies = Vec::with_capacity(if clock.is_some() { count as usize } else { 0 });
     let mut answers = Found::default();
     for node in sample_nodes(seed, count, nodes) {
-        let start = clock.as_mut().map(|clock| clock());
-        let found = database.out_neighbors(NodeId(node))?;
-        if let (Some(clock), Some(start)) = (clock.as_mut(), start) {
-            let taken = clock()
-                .checked_sub(start)
-                .ok_or("the clock went backwards")?;
-            latencies.push(taken);
+        let timer = clock
+            .as_mut()
+            .map(|clock| &mut **clock as &mut dyn FnMut() -> Duration);
+        let (found, span) = latency::timed(timer, || {
+            let found = database.out_neighbors(NodeId(node));
+            latency::note("looked up");
+            found
+        })?;
+        if let Some((start, end)) = span {
+            latencies.push(end.checked_sub(start).ok_or("the clock went backwards")?);
         }
         let mut out: Vec<_> = found
             .into_iter()

@@ -5,13 +5,27 @@ const BUILT_FRONTEND = /^frontend\/(.*\/)?(dist|build|coverage|test-results|play
 const DISABLERS = new Set(['skip', 'skipIf', 'runIf', 'todo', 'only', 'fail', 'fails', 'fixme']);
 const TEST_APIS = ['it', 'test', 'describe', 'suite'];
 const HOOKS = ['beforeEach', 'afterEach'];
-const UNSUPPORTED = /\.([cm]?[jt]sx?|vue|svelte|astro|mdx)$/i;
-const SUPPORTED = /\.[cm]?[jt]s$/;
+const UNSUPPORTED =
+  /\.([cm]?[jt]sx?|vue|svelte|astro|mdx|css|scss|sass|less|styl|stylus|pcss|postcss|sss)$/i;
+const SUPPORTED = /\.([cm]?[jt]s|tsx|css)$/;
+/** A CSS Module, which imports in forms of its own; other style kinds are refused as they are. */
+const MODULE_SHEET = /\.module\.css$/i;
 
-/** Script files that the checks cannot read. */
+/** Scripts and style sheets that the checks cannot read. */
 export function unsupportedSources(paths: string[]): string[] {
-  return paths.filter((path) => UNSUPPORTED.test(path) && !SUPPORTED.test(path));
+  return paths.filter(
+    (path) => (UNSUPPORTED.test(path) && !SUPPORTED.test(path)) || MODULE_SHEET.test(path),
+  );
 }
+
+/** What format and lint read. */
+export const isSource = (path: string) => /\.([cm]?[jt]s|tsx|json|css|html)$/.test(path);
+/** What lint also holds to the boundaries between folders. */
+export const isCode = (path: string) => /\.([cm]?[jt]s|tsx|html|css)$/.test(path);
+/** What has to be in a TypeScript project. */
+export const isTypeSource = (path: string) => /\.([cm]?ts|tsx)$/.test(path);
+/** A manifest whose folder has to have a TypeScript project. */
+export const needsProject = (path: string) => /^(packages|apps)\/[^/]+\/package\.json$/.test(path);
 
 /** Tracked paths, relative to the repository root, that are built output. */
 export function trackedBuildOutput(paths: string[]): string[] {
@@ -119,27 +133,63 @@ const projectOf = (path: string): TestProject => {
  */
 export const REQUIRED_CASES: Record<string, number> = {
   'e2e/admission.spec.ts': 1,
+  'e2e/clear.spec.ts': 10,
+  'e2e/completion.spec.ts': 8,
+  'e2e/download.spec.ts': 9,
+  'e2e/history.spec.ts': 12,
+  'e2e/hostile-2b.spec.ts': 5,
+  'e2e/keyboard-2b.spec.ts': 9,
+  'e2e/params.spec.ts': 12,
+  'e2e/pin.spec.ts': 7,
+  'e2e/saved.spec.ts': 14,
+  'e2e/schema.spec.ts': 15,
+  'e2e/shell.spec.ts': 3,
+  'e2e/app.spec.ts': 3,
+  'e2e/console.spec.ts': 48,
   'e2e/deadline.spec.ts': 2,
+  'e2e/editor.spec.ts': 11,
+  'e2e/keyboard.spec.ts': 4,
   'e2e/frame.spec.ts': 1,
   'e2e/health.spec.ts': 1,
+  'e2e/highlight.spec.ts': 9,
+  'e2e/hostile.spec.ts': 6,
   'e2e/limits.spec.ts': 2,
   'e2e/load.spec.ts': 1,
+  'e2e/resend.spec.ts': 5,
   'e2e/run.spec.ts': 2,
   'e2e/shapes.spec.ts': 11,
+  'e2e/states-app.spec.ts': 2,
   'e2e/states.spec.ts': 3,
   'e2e/stop.spec.ts': 2,
   'e2e/stream.spec.ts': 3,
+  'apps/browser/test/controller.test.ts': 77,
+  'apps/browser/test/csv.test.ts': 55,
+  'apps/browser/test/download-json.test.ts': 27,
+  'apps/browser/test/details.test.ts': 41,
+  'apps/browser/test/drawn.test.ts': 19,
+  'apps/browser/test/history.test.ts': 24,
+  'apps/browser/test/json.test.ts': 24,
+  'apps/browser/test/params.test.ts': 129,
+  'apps/browser/test/saved.test.ts': 67,
+  'apps/browser/test/schema.test.ts': 26,
+  'apps/browser/test/statement.test.ts': 30,
+  'apps/browser/test/value.test.ts': 68,
+  'apps/browser/test/words.test.ts': 109,
   'packages/client/test/cancel.test.ts': 41,
-  'packages/client/test/client.test.ts': 91,
+  'packages/client/test/client.test.ts': 90,
   'packages/client/test/execute.test.ts': 79,
   'packages/client/test/handle.test.ts': 2,
   'packages/client/test/lifetime.test.ts': 60,
   'packages/client/test/limits.test.ts': 65,
   'packages/client/test/lines.test.ts': 11,
   'packages/client/test/outcome.test.ts': 76,
+  'packages/client/test/schema.test.ts': 46,
   'packages/client/test/slots.test.ts': 25,
-  'packages/client/test/stop.test.ts': 100,
+  'packages/client/test/stop.test.ts': 111,
   'packages/client/test/worker.test.ts': 8,
+  'packages/language/test/complete.test.ts': 101,
+  'packages/language/test/completion.test.ts': 15,
+  'packages/language/test/tokens.test.ts': 26,
   'packages/wire/test/cells.test.ts': 144,
   'packages/wire/test/documents.test.ts': 23,
   'packages/wire/test/entities.test.ts': 23,
@@ -148,29 +198,32 @@ export const REQUIRED_CASES: Record<string, number> = {
   'packages/wire/test/plan.test.ts': 13,
   'packages/wire/test/query-handle.test.ts': 2,
   'packages/wire/test/reader.test.ts': 63,
-  'packages/wire/test/request.test.ts': 70,
-  'packages/wire/test/response.test.ts': 44,
+  'packages/wire/test/request.test.ts': 71,
+  'packages/wire/test/response.test.ts': 45,
   'packages/wire/test/shape.test.ts': 15,
   'packages/wire/test/stream.test.ts': 35,
   'packages/wire/test/terminal.test.ts': 25,
   'scripts/test/altering.test.ts': 3,
   'scripts/test/big-stream.test.ts': 27,
-  'scripts/test/boundaries.test.ts': 61,
-  'scripts/test/checks.test.ts': 95,
+  'scripts/test/boundaries.test.ts': 151,
+  'scripts/test/checks.test.ts': 104,
   'scripts/test/closing.test.ts': 10,
-  'scripts/test/content.test.ts': 91,
-  'scripts/test/dev-proxy.test.ts': 8,
+  'scripts/test/colours.test.ts': 8,
+  'scripts/test/content.test.ts': 113,
+  'scripts/test/dev-proxy.test.ts': 9,
   'scripts/test/fixtures/client-states.test.ts': 54,
   'scripts/test/fixtures/client-versions.test.ts': 14,
   'scripts/test/fixtures/splitting.test.ts': 1,
-  'scripts/test/forward.test.ts': 17,
-  'scripts/test/guard.test.ts': 81,
+  'scripts/test/forward.test.ts': 21,
+  'scripts/test/guard.test.ts': 97,
   'scripts/test/holding.test.ts': 15,
-  'scripts/test/load.test.ts': 37,
+  'scripts/test/load.test.ts': 60,
   'scripts/test/occupy.test.ts': 5,
-  'scripts/test/policy.test.ts': 80,
-  'scripts/test/provenance.test.ts': 19,
-  'scripts/test/server.test.ts': 40,
+  'scripts/test/outputs.test.ts': 12,
+  'scripts/test/policy.test.ts': 93,
+  'scripts/test/provenance.test.ts': 26,
+  'scripts/test/resend-proxy.test.ts': 4,
+  'scripts/test/server.test.ts': 50,
   'scripts/test/static-server.test.ts': 2,
   'test-page/test/show.test.ts': 55,
   'test-page/test/tally.test.ts': 12,
@@ -246,23 +299,26 @@ export function testFileProblems(
   ];
 }
 
-/** The JSON cases of the server's wire corpus, each of which one test decodes or refuses. */
-export const CORPUS_CASES = 134;
+/**
+ * The JSON cases of the server's wire corpus, each of which one test decodes, refuses, or names as
+ * one the browser does not read.
+ */
+export const CORPUS_CASES = 154;
 const CORPUS_TEST =
-  /\/test\/fixtures\/cells\.test\.ts: fixture cells > (?:decodes (\S+)|refuses (\S+) as \S+)$/;
+  /\/test\/fixtures\/cells\.test\.ts: fixture cells > (?:decodes (\S+)|refuses (\S+) as \S+|leaves (\S+) unread)$/;
 
 export function corpusProblems(ids: string[], results: TestResult[]): string[] {
   const decoded = results
     .filter(({ status }) => status === 'passed')
     .map(({ name }) => CORPUS_TEST.exec(name))
-    .map((found) => found?.[1] ?? found?.[2]);
+    .map((found) => found?.[1] ?? found?.[2] ?? found?.[3]);
   return [
     ...(ids.length === CORPUS_CASES
       ? []
       : [`the corpus has ${ids.length} JSON cases, not ${CORPUS_CASES}`]),
     ...ids
       .filter((id) => decoded.filter((other) => other === id).length !== 1)
-      .map((id) => `not decoded or refused once: ${id}`),
+      .map((id) => `not decoded, refused or left once: ${id}`),
   ];
 }
 

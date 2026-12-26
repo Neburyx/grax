@@ -18,7 +18,7 @@ let port = 0;
 
 const settings = (host?: string) => ({
   configFile: false as const,
-  root: join(WORKSPACE, 'test-page'),
+  root: join(WORKSPACE, 'apps/browser'),
   cacheDir: join(WORKSPACE, 'node_modules/.vite-proxy-test'),
   logLevel: 'silent' as const,
   optimizeDeps: { noDiscovery: true },
@@ -87,7 +87,7 @@ async function upgrade(
 describe('development server', { timeout: 60_000 }, () => {
   it('listens on loopback and serves the page', async () => {
     expect(server?.httpServer?.address()).toMatchObject({ address: '127.0.0.1' });
-    expect((await ask('GET', '/')).body).toContain('Client test page');
+    expect((await ask('GET', '/')).body).toContain('<div id="root">');
   });
 
   it('forwards without the origin, and nothing that was refused', async () => {
@@ -166,20 +166,21 @@ describe('development server', { timeout: 60_000 }, () => {
     }
   });
 
-  it('is configured so, and is no part of a build', async () => {
-    const configFile = join(WORKSPACE, 'vite.config.ts');
-    const serve = await resolveConfig({ configFile, logLevel: 'silent' }, 'serve');
-    expect(serve.server).toMatchObject({
-      host: '127.0.0.1',
-      port: 5173,
-      strictPort: true,
-      cors: false,
-    });
-    const names = async (command: 'serve' | 'build') => {
-      const { plugins } = await resolveConfig({ configFile, logLevel: 'silent' }, command);
-      return plugins.map(({ name }) => name);
-    };
-    expect(await names('serve')).toContain('grax-dev-proxy');
-    expect(await names('build')).not.toContain('grax-dev-proxy');
-  });
+  it.each(['vite.config.ts', 'vite.harness.config.ts'])(
+    'is configured so by %s, and is no part of a build',
+    async (name) => {
+      const configFile = join(WORKSPACE, name);
+      const serve = await resolveConfig({ configFile, logLevel: 'silent' }, 'serve');
+      expect(serve.server).toMatchObject({
+        host: '127.0.0.1',
+        port: 5173,
+        strictPort: true,
+        cors: false,
+      });
+      const built = await resolveConfig({ configFile, logLevel: 'silent' }, 'build');
+      const names = ({ plugins }: typeof serve) => plugins.map(({ name }) => name);
+      expect(names(serve)).toContain('grax-dev-proxy');
+      expect(names(built)).not.toContain('grax-dev-proxy');
+    },
+  );
 });

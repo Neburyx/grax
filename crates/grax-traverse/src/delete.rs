@@ -6,8 +6,8 @@ use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
 use std::mem::size_of;
 
-use grax_core::{EdgeId, MemoryOwner, NodeId, Reservation, Value};
-use grax_storage::{StorageError, WriteTxn};
+use grax_core::{DatabaseId, EdgeId, MemoryOwner, NodeId, Reservation, Value};
+use grax_storage::{QueryReadProduct, StorageError, WriteTxn};
 
 use crate::cell::EvalCell;
 use crate::error::{map_write_error, TraverseError};
@@ -16,10 +16,15 @@ use crate::frame::{Frame, FrameSnapshot};
 use crate::pipe::ProjectFn;
 use crate::profile::ProfileSink;
 
+/// Whether a relationship has no record, as the write reads it.
+type Gone<'t> = Box<dyn Fn(EdgeId) -> Result<bool, StorageError> + 't>;
+
 /// Drains its input, evaluating every item of every row into one statement-wide set of edges and
 /// one of nodes, each in first-seen order and holding an id once; then deletes every edge before any
 /// node, so `DELETE a, r, b` and a node matched on several rows with different edges succeed; then
-/// replays the buffered rows. Buffered rows and ids are charged to `EagerFrontier`.
+/// replays the buffered rows. Buffered rows and ids are charged to `EagerFrontier`; a replayed row
+/// stays charged until the next pull. The frame's slots are cleared when the input ends, and by the
+/// pull that finds no more rows, before the last charge is released.
 ///
 /// A node that still has relationships, without `detach`, is [`TraverseError::NodeHasEdges`];
 /// every other storage error goes through [`map_write_error`]. After an error whatever was already
@@ -36,8 +41,12 @@ pub struct Delete<'t, P> {
     detach: bool,
     items: Vec<ProjectFn<'t>>,
     write: &'t WriteTxn<'t>,
+    /// Set by [`Delete::recording`].
+    gone: Option<Gone<'t>>,
     buffered: VecDeque<(FrameSnapshot, usize)>,
     reservation: Option<Reservation>,
+    /// The bytes still charged for the row in the frame.
+    emitted: usize,
 }
 
 impl<'t, P> Delete<'t, P> {
@@ -56,9 +65,21 @@ impl<'t, P> Delete<'t, P> {
             detach,
             items,
             write,
+            gone: None,
             buffered: VecDeque::new(),
             reservation: None,
+            emitted: 0,
         }
+    }
+
+    /// Records what is deleted in the [`ExecCtx`], so that a later read of it is reported as a
+    /// missing node or relationship and not as a broken invariant. `read` must be the view of
+    /// `write`. The ids then stay charged to `EagerFrontier` for as long as the context lives.
+    pub fn recording<R: QueryReadProduct>(mut self, read: &'t R, db: DatabaseId) -> Self {
+        self.gone = Some(Box::new(move |edge| {
+            Ok(read.peek_edge_extra_bytes(edge, db)?.is_none())
+        }));
+        self
     }
 
     /// One control checkpoint before each deletion; a detached node is one deletion.
@@ -94,13 +115,44 @@ fn delete_error(e: StorageError) -> TraverseError {
 }
 
 /// The ids to delete. They are charged to their own reservation, released when the targets are
-/// dropped after the deletions.
+/// dropped after the deletions, or kept with the ids if those are recorded.
 struct Targets {
     edges: Vec<EdgeId>,
     nodes: Vec<NodeId>,
     seen_edges: HashSet<EdgeId>,
     seen_nodes: HashSet<NodeId>,
     reservation: Reservation,
+}
+
+/// The ids a statement's deletions removed, and what they stay charged to.
+#[derive(Default)]
+pub(crate) struct Deleted {
+    pub(crate) nodes: HashSet<NodeId>,
+    pub(crate) edges: HashSet<EdgeId>,
+    reservations: Vec<Reservation>,
+}
+
+/// Adds `ids` to `into`, taking the set as it is, not copying it, where `into` holds none.
+fn add_ids<T: Eq + Hash>(into: &mut HashSet<T>, ids: HashSet<T>) {
+    if into.is_empty() {
+        *into = ids;
+    } else {
+        into.extend(ids);
+    }
+}
+
+/// Calls `each` with every relationship `cell` names.
+fn edges_in(
+    cell: &EvalCell,
+    each: &mut impl FnMut(EdgeId) -> Result<(), TraverseError>,
+) -> Result<(), TraverseError> {
+    match cell {
+        EvalCell::EdgeRef(id) => each(*id),
+        EvalCell::PathRef { edges, .. } => edges.iter().try_for_each(|id| each(*id)),
+        EvalCell::List(cells) => cells.iter().try_for_each(|cell| edges_in(cell, each)),
+        EvalCell::Map(map) => map.values().try_for_each(|cell| edges_in(cell, each)),
+        EvalCell::Empty | EvalCell::NodeRef(_) | EvalCell::Value(_) => Ok(()),
+    }
 }
 
 /// Keeps `id` once, charging it before it is kept.
@@ -155,6 +207,66 @@ impl Targets {
 }
 
 impl<'t, P: ProfileSink> Delete<'t, P> {
+    /// The relationships the buffered rows name that `DETACH DELETE` may remove although no item
+    /// names them: those that are in no item and have a record before the first deletion.
+    fn named_edges(
+        &self,
+        targets: &Targets,
+        ctx: &ExecCtx<'_, P>,
+    ) -> Result<Option<(HashSet<EdgeId>, Reservation)>, TraverseError> {
+        let Some(gone) = &self.gone else {
+            return Ok(None);
+        };
+        if !self.detach || targets.nodes.is_empty() {
+            return Ok(None);
+        }
+        let mut edges = HashSet::new();
+        let mut reservation = ctx.governor.try_reserve(MemoryOwner::EagerFrontier, 0)?;
+        for (row, _) in &self.buffered {
+            ctx.check_control()?;
+            for cell in row.slots() {
+                edges_in(cell, &mut |edge| {
+                    if targets.seen_edges.contains(&edge) || edges.contains(&edge) {
+                        return Ok(());
+                    }
+                    ctx.check_control()?;
+                    if !gone(edge)? {
+                        reservation.try_grow(size_of::<EdgeId>())?;
+                        edges.insert(edge);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(Some((edges, reservation)))
+    }
+
+    /// Moves the ids that were deleted, still charged, into the context.
+    fn record(
+        &self,
+        targets: Targets,
+        named: Option<(HashSet<EdgeId>, Reservation)>,
+        ctx: &ExecCtx<'_, P>,
+    ) -> Result<(), TraverseError> {
+        let Some(gone) = &self.gone else {
+            return Ok(());
+        };
+        let mut deleted = ctx.deleted.borrow_mut();
+        add_ids(&mut deleted.nodes, targets.seen_nodes);
+        add_ids(&mut deleted.edges, targets.seen_edges);
+        deleted.reservations.push(targets.reservation);
+        if let Some((edges, reservation)) = named {
+            for edge in edges {
+                ctx.check_control()?;
+                if gone(edge)? {
+                    deleted.edges.insert(edge);
+                }
+            }
+            deleted.reservations.push(reservation);
+        }
+        Ok(())
+    }
+
     /// Control is checked before each pull. The cap is checked before the row's items are evaluated
     /// or the row is measured, reserved or cloned. `input` is owned here, so it is dropped (its
     /// cursors released) when the drain returns, on success and on every error, before any deletion.
@@ -187,6 +299,9 @@ impl<'t, P: ProfileSink> Delete<'t, P> {
             reservation.try_grow(bytes)?;
             self.buffered.push_back((frame.snapshot(), bytes));
         }
+        // An input that ends without pulling its own input again leaves that row's cells here,
+        // charged by an operator that the input's drop releases.
+        frame.clear_slots();
         self.reservation = Some(reservation);
         Ok(targets)
     }
@@ -194,15 +309,22 @@ impl<'t, P: ProfileSink> Delete<'t, P> {
     fn step(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         if let Some(input) = self.input.take() {
             let targets = self.drain(input, frame, ctx)?;
+            let named = self.named_edges(&targets, ctx)?;
             self.apply(&targets, ctx)?;
+            self.record(targets, named, ctx)?;
+            // Counted here, not as they are replayed: what runs above may take none of them.
+            for _ in &self.buffered {
+                ctx.profile().record_row(self.id);
+            }
         }
         let Some((snapshot, bytes)) = self.buffered.pop_front() else {
             return Ok(false);
         };
-        frame.restore(snapshot);
         if let Some(reservation) = self.reservation.as_mut() {
-            reservation.shrink(bytes);
+            reservation.shrink(self.emitted);
         }
+        frame.restore(snapshot);
+        self.emitted = bytes;
         Ok(true)
     }
 }
@@ -210,13 +332,13 @@ impl<'t, P: ProfileSink> Delete<'t, P> {
 impl<P: ProfileSink> Operator<P> for Delete<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         let step = self.step(frame, ctx);
-        match step {
-            Ok(true) => ctx.profile().record_row(self.id),
-            Ok(false) => {}
-            Err(_) => {
-                self.buffered.clear();
-                self.reservation = None;
-            }
+        if matches!(step, Ok(false)) && self.reservation.is_some() {
+            frame.clear_slots();
+            self.reservation = None;
+        }
+        if step.is_err() {
+            self.buffered.clear();
+            self.reservation = None;
         }
         step
     }
@@ -230,7 +352,8 @@ mod tests {
     use std::rc::Rc;
 
     use grax_core::{
-        EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId, ResourceLimit, Value,
+        CancellationToken, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId,
+        ResourceLimit, Value,
     };
     use grax_storage::{Database, StorageError, WriteLimits, WriteTxn};
 
@@ -632,8 +755,8 @@ mod tests {
         );
         assert_eq!(
             run.frontier,
-            [m, 0],
-            "ids released once deleted; each row's bytes at its replay"
+            [2 * m, m],
+            "ids released once deleted; each row's bytes at the pull after its replay"
         );
         write.rollback();
     }
@@ -877,7 +1000,8 @@ mod tests {
         assert!(run.rows.is_empty());
         let limit = ResourceLimit {
             owner: MemoryOwner::DetachStaging,
-            requested: 8,
+            // The first relationship id's table: 4 buckets of an 8-byte id and a control byte.
+            requested: 36,
             in_use: cap - 7,
             cap,
         };
@@ -1002,6 +1126,99 @@ mod tests {
             assert_err(&run.end, &TraverseError::WriteTooLarge(reason));
             assert!(write.is_poisoned());
             write.rollback();
+        }
+    }
+
+    #[test]
+    fn an_emitted_row_stays_charged_until_the_next_pull() {
+        let (_authority, owned) = fresh("delete-emitted", WriteLimits::default());
+        let s = seed(owned.handle());
+        let write = owned.handle().begin_write().expect("write");
+        let gov = gov();
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let held = || gov.in_use_by(MemoryOwner::EagerFrontier);
+        let big = EvalCell::List(vec![EvalCell::Value(Value::Int(1)); 1000]);
+        let rows = vec![
+            vec![EvalCell::NodeRef(s.i), big.clone()],
+            vec![EvalCell::NodeRef(s.j), big],
+        ];
+        let (input, _) = probe(rows, Trip::Never);
+        let mut op = Delete::new(OP, input, false, vec![slot(0)], &write);
+        let mut frame = Frame::new(WIDTH, 0);
+
+        assert!(op.next(&mut frame, &ctx).expect("first"));
+        let row = frame.measured_bytes().expect("measure");
+        assert_eq!(held(), 2 * row, "the emitted row is still charged");
+        assert!(op.next(&mut frame, &ctx).expect("second"));
+        assert_eq!(held(), row, "the first row left at this pull");
+
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0);
+        assert!((0..WIDTH).all(|s| matches!(frame.get(s), EvalCell::Empty)));
+        frame.set_slot(0, EvalCell::NodeRef(s.a));
+        for _ in 0..2 {
+            assert!(!op.next(&mut frame, &ctx).expect("past the end"));
+            assert!(matches!(frame.get(0), EvalCell::NodeRef(id) if *id == s.a));
+        }
+        drop(op);
+        write.rollback();
+    }
+
+    #[test]
+    fn the_frame_is_cleared_when_the_drain_ends_the_input() {
+        let (_authority, owned) = fresh("delete-drain-clear", WriteLimits::default());
+        let s = seed(owned.handle());
+        let write = owned.handle().begin_write().expect("write");
+        let gov = gov();
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let big = EvalCell::List(vec![EvalCell::Value(Value::Int(1)); 1000]);
+        let (input, _) = probe(vec![vec![EvalCell::NodeRef(s.a), big]], Trip::Never);
+        let mut op = Delete::new(OP, input, false, vec![slot(0)], &write);
+        let mut frame = Frame::new(WIDTH, 0);
+        // `a` has relationships, so the deletion fails before any row is replayed: the frame shows
+        // what the drain left in it.
+        assert_err(
+            &op.next(&mut frame, &ctx),
+            &TraverseError::NodeHasEdges(s.a),
+        );
+        assert!((0..WIDTH).all(|i| matches!(frame.get(i), EvalCell::Empty)));
+        drop(op);
+        write.rollback();
+    }
+
+    /// A recording `Delete` looks up each relationship its rows name before and after deleting, and
+    /// checks control before each lookup.
+    #[test]
+    fn each_lookup_of_a_recording_delete_checks_control() {
+        // Cancels during the first lookup before the deletion, then during the first one after it.
+        for trip in [1, 3] {
+            let (_authority, owned) = fresh("delete-record-cancel", WriteLimits::default());
+            let db = owned.handle();
+            let s = seed(db);
+            let write = db.begin_write().expect("write");
+            let gov = MemoryGovernor::new(1 << 30);
+            let token = CancellationToken::new();
+            let profile = CollectProfile::new(2);
+            let ctx = ExecCtx::new(&profile, &gov, Caps::default()).with_cancel(token.clone());
+            let named = EvalCell::List(vec![EvalCell::EdgeRef(s.r1), EvalCell::EdgeRef(s.r2)]);
+            let (input, _) = probe(vec![vec![EvalCell::NodeRef(s.i), named]], Trip::Never);
+            let mut op = Delete::new(OP, input, true, vec![slot(0)], &write);
+            let lookups = Rc::new(Cell::new(0));
+            let counted = lookups.clone();
+            op.gone = Some(Box::new(move |_| {
+                counted.set(counted.get() + 1);
+                if counted.get() == trip {
+                    token.cancel();
+                }
+                Ok(false)
+            }));
+            let end = op.next(&mut Frame::new(WIDTH, 0), &ctx);
+            assert_err(&end, &TraverseError::Cancelled);
+            assert_eq!(lookups.get(), trip, "no lookup after the cancel");
+            let deleted = write.mutation_progress().0 > 0;
+            assert_eq!(deleted, trip == 3, "the cancel after the deletion");
         }
     }
 }

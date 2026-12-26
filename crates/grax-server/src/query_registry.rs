@@ -124,10 +124,17 @@ impl QueryRegistration {
         QueryRegistry { inner }.retire_identity(&self.lease.handle, self.lease.generation)
     }
 
-    /// Record that this query runs on a path that cannot write. Without this call it is assumed
-    /// that it could, and its handle is kept longer when the retained tier is full.
-    pub(crate) fn mark_read_only(&self) {
-        self.lease.terminal.mark_read_only();
+    /// Record that this query's job is about to be offered to the writer queue, so from here on it
+    /// may have written and its handle is kept longer when the retained tier is full. Without this
+    /// call it is known not to have written. Call it before the job can start, never after.
+    pub(crate) fn mark_may_have_written(&self) {
+        self.lease.terminal.set_may_have_written(true);
+    }
+
+    /// Take the mark back. Only for a job the writer queue refused and handed back, which can
+    /// never run.
+    pub(crate) fn mark_job_refused(&self) {
+        self.lease.terminal.set_may_have_written(false);
     }
 
     /// Claim this query's one terminal. See [`QueryTerminalAuthority`] for the claim-before-signal
@@ -159,6 +166,11 @@ impl QueryRegistration {
     /// means a cause already won, so the caller must abort before crossing it.
     pub(crate) fn close_control(&self) -> Result<(), QueryTerminalOutcome> {
         self.lease.terminal.close_control()
+    }
+
+    /// Reopen terminal control for work that did not cross the boundary and will be run again.
+    pub(crate) fn reopen_control(&self, cancellation: &CancellationToken) {
+        self.lease.terminal.reopen_control(cancellation);
     }
 
     pub(crate) fn has_signal_cause_winner(&self) -> bool {
@@ -311,6 +323,10 @@ pub(crate) enum QueryTerminalClaimResult {
 /// (Story 9) — and an `Err` return means a cause already won, so that path must abort rather than
 /// cross the boundary. Closure bars CAUSES only: the proceeding path's own publisher must still
 /// record its true `Clean`/`Error` outcome through [`QueryTerminalAuthority::claim`].
+///
+/// A shared commit that is refused before it is entered runs its other members again, so it
+/// reopens their control. The first cause that arrived while control was closed is kept and wins
+/// at that moment.
 #[derive(Clone)]
 struct QueryTerminalAuthority {
     state: Arc<Mutex<QueryTerminalState>>,
@@ -320,6 +336,8 @@ struct QueryTerminalAuthority {
 struct QueryTerminalState {
     winner: Option<QueryTerminalOutcome>,
     control_closed: bool,
+    /// The first cause that arrived while control was closed, kept in case control is reopened.
+    refused_cause: Option<QueryTerminalOutcome>,
     /// Set once, monotonically `false` -> `true`, at the single point this query's registration and
     /// handoff succeeded (`ExecutionService::execute_query_controlled`). Distinguishes an
     /// admitted-then-failed terminal (eligible for `WireTerminalEnvelope` projection, S3a-c Story 15)
@@ -328,8 +346,9 @@ struct QueryTerminalState {
     /// `AdmissionClosed`-class registration failure (pre-registration) both surface through the same
     /// outer `ServerQueryError::Write` wrapper.
     admitted: bool,
-    /// Set once the query is known to run on a path that cannot write.
-    read_only: bool,
+    /// Set just before the query's job is offered to the writer queue, and kept unless the queue
+    /// refuses it.
+    may_have_written: bool,
     /// The query's already-computed deadline policy, snapshotted at the same admission instant as
     /// `admitted` (S3a-c Story 15's first production reader of `NormalizedQueryDeadline`).
     effective_deadline: Option<NormalizedQueryDeadline>,
@@ -341,8 +360,9 @@ impl QueryTerminalAuthority {
             state: Arc::new(Mutex::new(QueryTerminalState {
                 winner: None,
                 control_closed: false,
+                refused_cause: None,
                 admitted: false,
-                read_only: false,
+                may_have_written: false,
                 effective_deadline: None,
             })),
             cause_claimed: Arc::new(Notify::new()),
@@ -366,6 +386,7 @@ impl QueryTerminalAuthority {
     fn claim_cause(&self, outcome: QueryTerminalOutcome) -> Option<QueryTerminalClaimResult> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.control_closed {
+            state.refused_cause.get_or_insert(outcome);
             return None;
         }
         match state.winner {
@@ -406,6 +427,28 @@ impl QueryTerminalAuthority {
         Ok(())
     }
 
+    /// Undo [`Self::close_control`] for work that was stopped before it crossed the boundary and
+    /// will be run again. A cause that arrived in between wins now and cancels the work.
+    fn reopen_control(&self, cancellation: &CancellationToken) {
+        let won = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.control_closed = false;
+            let cause = state
+                .refused_cause
+                .take()
+                .filter(|_| state.winner.is_none());
+            if cause.is_some() {
+                state.winner = cause;
+                self.cause_claimed.notify_one();
+            }
+            cause.is_some()
+        };
+        // Outside the lock: cancelling runs the token's callbacks.
+        if won {
+            cancellation.cancel();
+        }
+    }
+
     fn winner(&self) -> Option<QueryTerminalOutcome> {
         self.state
             .lock()
@@ -419,19 +462,18 @@ impl QueryTerminalAuthority {
         state.effective_deadline = effective_deadline;
     }
 
-    fn mark_read_only(&self) {
+    fn set_may_have_written(&self, value: bool) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .read_only = true;
+            .may_have_written = value;
     }
 
-    fn may_write(&self) -> bool {
-        !self
-            .state
+    fn may_have_written(&self) -> bool {
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .read_only
+            .may_have_written
     }
 
     fn was_admitted(&self) -> bool {
@@ -516,9 +558,10 @@ struct RegistryState {
     /// lock) so `ensure_capacity` is `O(1)` rather than an `O(n)` scan-and-count on every registration.
     active_count: usize,
     retained_count: usize,
-    /// `(may_write, retire_seq) -> handle`. The smallest key is the next eviction candidate under
-    /// retained-capacity pressure: every query that could not have written (`false`) sorts before
-    /// every one that could, oldest first within each. `O(log n)` peek and remove, never a scan.
+    /// `(may_have_written, retire_seq) -> handle`. The smallest key is the next eviction candidate
+    /// under retained-capacity pressure: every query that could not have written (`false`) sorts
+    /// before every one that could, oldest first within each. `O(log n)` peek and remove, never a
+    /// scan.
     capacity_order: BTreeMap<(bool, u64), WireQueryHandle>,
     /// `(evict_at, retire_seq) -> handle` for entries with a real TTL (`evict_at: Some`) — ordered by
     /// actual deadline, NOT by retirement order, so a test/administrative early-expiry that jumps one
@@ -692,14 +735,14 @@ impl QueryRegistry {
     fn retire_identity(&self, handle: &WireQueryHandle, generation: u64) -> RetireQueryResult {
         let mut state = self.lock_state();
         let now = self.inner.clock.now();
-        let may_write = {
+        let may_have_written = {
             let Some(entry) = state.entries.get(handle) else {
                 return RetireQueryResult::Stale;
             };
             if entry.generation != generation || !matches!(entry.state, EntryState::Active { .. }) {
                 return RetireQueryResult::Stale;
             }
-            entry.terminal.may_write()
+            entry.terminal.may_have_written()
         };
         let evict_at = now.checked_add(self.inner.retention);
         let retire_seq = state.next_retire_seq;
@@ -716,7 +759,7 @@ impl QueryRegistry {
         state.retained_count += 1;
         state
             .capacity_order
-            .insert((may_write, retire_seq), handle.clone());
+            .insert((may_have_written, retire_seq), handle.clone());
         if let Some(deadline) = evict_at {
             state
                 .ttl_order
@@ -1226,6 +1269,41 @@ mod tests {
         assert_eq!(generated.handle().as_str(), handle(2).as_str());
         assert!(candidates.lock().unwrap().is_empty());
         assert!(callback_saw_unlocked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn query_registry_reopened_control_takes_causes_again() {
+        let token = CancellationToken::new();
+        let authority = QueryTerminalAuthority::new();
+        authority.close_control().unwrap();
+        authority.reopen_control(&token);
+        assert!(!token.is_cancelled());
+        let cause = QueryTerminalOutcome::Reason(WireTerminalReason::Cancelled);
+        assert!(matches!(
+            authority.claim_cause_and_cancel(cause, &token),
+            Some(QueryTerminalClaimResult::Won)
+        ));
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn query_registry_reopen_applies_a_kept_cause_outside_the_lock() {
+        let token = CancellationToken::new();
+        let authority = QueryTerminalAuthority::new();
+        authority.close_control().unwrap();
+        let cause = QueryTerminalOutcome::Reason(WireTerminalReason::Cancelled);
+        assert!(authority.claim_cause_and_cancel(cause, &token).is_none());
+        assert!(!token.is_cancelled());
+
+        let seen = Arc::new(Mutex::new(None));
+        let (callback_seen, callback_authority) = (Arc::clone(&seen), authority.clone());
+        let _subscription = token.register(move || {
+            *callback_seen.lock().unwrap() = callback_authority.winner();
+        });
+        authority.reopen_control(&token);
+
+        assert!(token.is_cancelled());
+        assert_eq!(*seen.lock().unwrap(), Some(cause));
     }
 
     #[test]
@@ -1923,8 +2001,8 @@ mod tests {
                     CancellationToken::new(),
                 )
                 .unwrap();
-            if read_only {
-                registration.mark_read_only();
+            if !read_only {
+                registration.mark_may_have_written();
             }
             assert_eq!(registry.retire(&registration), RetireQueryResult::Retired);
         };
@@ -1979,11 +2057,11 @@ mod tests {
             )
         };
         let write = register(1).unwrap();
+        write.mark_may_have_written();
         assert_eq!(registry.retire(&write), RetireQueryResult::Retired);
 
         clock.advance(Duration::from_secs(359));
         let read = register(2).unwrap();
-        read.mark_read_only();
         clock.advance(Duration::from_secs(2));
         assert_eq!(registry.retire(&read), RetireQueryResult::Retired);
 

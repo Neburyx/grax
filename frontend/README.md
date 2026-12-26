@@ -1,7 +1,33 @@
 # Grax frontend
 
-A pnpm workspace with two packages:
+A pnpm workspace with one application and three packages:
 
+- `apps/browser` (`@grax/browser`): the application. It runs the editor's statement, three at once at most, stops one
+  when asked, and says how each ended; it shows rows, as they come, in a table
+  or as JSON, and plans as JSON. A `PROFILE` is asked about before it is sent. A result can be folded or closed, and its statement put
+  back in the editor. It keeps 10 results, and no more than 150 MiB of streamed
+  rows. Up to 5 results can be pinned, listed first and kept besides those 10, within the same
+  150 MiB; a pin is refused where it would leave no room for the next run.
+  An ended result that has a table can be downloaded as CSV or JSON, with the rows the page kept.
+  In CSV a text or column name that a spreadsheet could take for a formula gets a `'` in front.
+  It has a read-only switch, a time limit for one run, a request to reload where the server speaks
+  another wire version, a view of a long value in parts, a light and a dark theme, and statements to
+  start from.
+  The editor colours a statement, marks control characters, leaves the text as typed and has undo.
+  While a statement is typed it offers the database's labels, relationship types and property keys;
+  `Enter` takes one and `Escape` closes the list. A name that a statement cannot write as it stands,
+  a keyword included, is not offered. Highlighting and completion are off above 100,000 characters.
+  `Parameters` gives a statement typed values, which are held in the page only and never stored.
+  Three drawers open beside the page. **Schema** lists those names, writes a chosen one at the
+  cursor and reads them again on `Refresh`. **History** lists the statements sent since the page was
+  loaded, at most 200 of them and 1 MiB of text, and is not stored. **Saved** lists the statements
+  kept with `Save`, at most 200 and 1 MiB. Choosing a statement puts it in the editor and does not
+  run it. **Clear local data**, in Saved, asks first, then deletes the saved statements, the history
+  and whatever else is stored for this address and port; the database is not touched.
+  What is stored in the browser: saved statements, with their names and without parameter values, in
+  `localStorage`, for this address and port; the theme and the Read-only choice in `sessionStorage`,
+  for this tab. Saved text can be read by anyone who can open that browser profile.
+- `packages/language` (`@grax/language`): the editor's look, its colouring and its completion.
 - `packages/wire` (`@grax/wire`): the wire format. It imports nothing else and makes no requests.
 - `packages/client` (`@grax/client`): the only package that makes requests.
 
@@ -21,12 +47,13 @@ At most three runs of a tab are not released, over all its clients: `start` refu
 A run's `stop()` asks the server to cancel the statement and waits up to 2 s for its answer to say how
 it ended; after that the run is `stopped`, or *unknown* if it could write. The page's Stop button calls
 it. Neither server lets the page be framed.
-A run that is not in read mode sends the server a deadline: `deadlineMs`, a whole number of
-milliseconds from 20,000 to 300,000, or 20,000 if none is given; `start` refuses any other value. If
-no whole answer has come 5 s after that deadline, the run ends with the failure `overdue`: the page's
-side has given up and sends no cancel, so the statement may have run and the run is *unknown*. An end
-that came before stands, and a cancel that Stop had sent keeps its own second. A read is sent no
-deadline and has no such end; the server's own time limit still holds for it.
+Every run sends the server a deadline. A read is sent 300,000 ms, and `start` takes none for it. A
+run that may write sends `deadlineMs`, a whole number of milliseconds from 20,000 to 300,000, or
+20,000 if none is given; `start` refuses any other value. The server may cut either shorter. If no
+whole answer has come 5 s after the deadline sent, the run ends with the failure `overdue`: the page's
+side has given up and sends no cancel. A read so ended has `failed`; a run that may write is
+*unknown*, since the statement may have run. An end that came before stands, and a cancel that Stop
+had sent keeps its own second.
 The page's `Deadline (ms)` field sets `deadlineMs`; left empty, none is given.
 Its Run button runs one statement at a time; `Start alongside` starts another beside it and says only
 how that one ended. It writes values in its own spelling: only strings and names are in quotes, and
@@ -44,17 +71,28 @@ pnpm install --frozen-lockfile --ignore-scripts
 ## Development server
 
 ```sh
-pnpm exec vite
+pnpm exec vite                                   # the application
+pnpm exec vite --config vite.harness.config.ts   # the test page
 ```
 
-It serves the test page on `http://127.0.0.1:5173` and forwards `GET /health`, `POST /query` and
-`POST /query/cancel` to a
+Both need a database server. From the repository root, with a folder for a scratch database (the first
+argument is the database folder, whatever it is):
+
+```sh
+cargo run -p grax-server --example serve -- <folder> 127.0.0.1:8080
+```
+
+Each serves on `http://127.0.0.1:5173` and forwards `GET /health`, `GET /schema`, `POST /query`
+and `POST /query/cancel` to a
 database server on `127.0.0.1:8080`, for requests of its own page only. That check is development and
 test tooling: a local program can forge the headers it reads, and it does not protect the database
 server's own port.
 
-The example database server accepts a `text/plain` POST from any web page, without a preflight, on
-both routes. Until it checks this itself, do not run it with data you value while untrusted pages are open.
+The database server has no authentication. It refuses a request with an `Origin` header or one not
+addressed to an IP address or `localhost`, and over HTTP a method other than `GET` or `HEAD` without
+`Content-Type: application/json` ([request headers](../spec/wire-format.md#request-headers)), so a web
+page cannot change anything or read an answer. Any program that can connect can. Do not run it with
+data you cannot lose.
 
 ## Gate
 
@@ -69,9 +107,9 @@ count and time. It starts and ends only with every change outside `frontend/` co
 aside.
 
 `browser` builds the database server from this checkout (minutes and gigabytes the first time, in
-`target/frontend/cargo/`), starts it on a database made for the run and deletes that afterwards. The database is in a
-`grax-browser-test-db-*` folder under the system's temporary folder, which a run that is killed or
-ends abruptly can leave there. It
+`target/frontend/cargo/`), runs a copy of it on databases made for the run, and deletes both afterwards. The copy is
+in a `grax-browser-test-server-*` folder under the system's temporary folder, and each database in a
+`grax-browser-test-db-*` folder there; a run that is killed or ends abruptly can leave them. It
 needs `cargo` and `lsof`, and refuses uncommitted changes to the Rust files: if you change those and
 `frontend/` together, commit the Rust part before running it.
 
@@ -84,21 +122,29 @@ whose `state` is `asserted` when every assertion of the case held, else `failed`
 test passed is the runner's verdict, not the file's. After a run with `--full-size` the stage reads the
 file and fails unless it is of that run, is of the full case, and is within both limits.
 
+The test page is a harness that the browser tests drive; it is not shipped.
+`build` builds both, the application to `target/frontend/dist` and the test page to
+`target/frontend/harness/dist`, checks what each emits, and writes one id beside both; `browser`
+refuses builds of two runs. `size` and `licences` read the application. The browser tests write
+screenshots of the application to `target/frontend/screenshots/`.
+
 The `size` and `browser` stages need the headless browser, installed once with
 `pnpm exec playwright install --only-shell chromium` (a download).
 
-`fixtures` decodes the server's wire fixtures in `crates/grax-wire/fixtures/v2/`; every case
+`fixtures` decodes the server's wire fixtures in `crates/grax-wire/fixtures/v3/`; every case
 must be handled.
 
 Stages so far: install, format, lint, types, unit, fixtures, build, size, licences, browser. Install and licences ask the
 public npm registry about every locked package, so they need the network. `install` takes a Linux
 machine to have glibc: on one with musl it fails. The build holds the
 notices of what it ships in `THIRD-PARTY-NOTICES.txt`; `size` and `licences` read the last build. `build`
-also refuses inline code, `eval`, telemetry calls and external references in what it emits. `size`
+also refuses inline code, `eval`, telemetry calls and external references in what it emits; the one
+exception to inline code is `react-dom`'s probe `setAttribute('oninput', 'return;')`. `size`
 loads the built page from a server on 127.0.0.1 that sends the database server's page headers, allows
-requests for built files only (the page must set `data-ready` on its root element when its first
-work is done), fails on any policy violation (in workers too), and limits what was loaded to 1,048,576
-bytes gzipped. Built and test output goes to `target/frontend/` in the repository root. The gate compares
+requests for built files and one `GET /schema` for each load of the page, which that server answers
+itself and which is not counted in the size (the page must set `data-ready` on its root element when
+its first work is done), fails on any policy violation (in workers too), and limits what was loaded to
+1,048,576 bytes gzipped. Built and test output goes to `target/frontend/` in the repository root. The gate compares
 the repository and the linked build folder before and after a run: a file that is new or changed there,
 outside `target/frontend/` and installed packages, fails it. It does not look elsewhere on the machine,
 such as the system's temporary folder, where the browser tests make their database.

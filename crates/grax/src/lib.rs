@@ -56,8 +56,14 @@ pub use grax_storage::IndexState;
 /// Whether a durable index job is a `CREATE INDEX` build or a `DROP INDEX` cleanup (Phase 6 Slice
 /// 4b). Re-exported for the same reason as `IndexState`/`IndexJobState`.
 pub use grax_storage::JobKind;
+/// What [`Database::index_summary`] returns, and [`JobStatus`], which [`JobCounts`] is read by.
+pub use grax_storage::{
+    CleanupBacklog, GenerationCounts, IndexSummary, IndexSummaryUnavailable, JobCounts, JobStatus,
+};
 /// The limits, the report and the storage refusal of [`Database::close_with`].
 pub use grax_storage::{CloseError, CloseLimits, CloseReport};
+/// What [`Database::scheduler_failures`] returns.
+pub use grax_storage::{FailureSubject, RowKey, SchedulerFailure, SchedulerFailures};
 pub use grax_storage::{
     MemoryPressure, PressureKind, PressureSignal, PressureState, SchedulerObservation, StallSignal,
     StorageHealth, StorageHealthState, StoreReadCheck, StoreWriteCheck, Unverified,
@@ -95,6 +101,24 @@ pub use result_set::ResultSet;
 
 /// Crate version (also the CLI/wire version surface).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What this build is. A database it has open is of this engine and at this schema version, since
+/// both are checked at open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BuildIdentity {
+    pub storage_engine: EngineIdentity,
+    pub schema_version: u32,
+    pub build_version: &'static str,
+}
+
+/// The identity of this build; reads no database.
+pub fn build_identity() -> BuildIdentity {
+    BuildIdentity {
+        storage_engine: EngineIdentity::of_this_build(),
+        schema_version: grax_storage::tables::SCHEMA_VERSION,
+        build_version: VERSION,
+    }
+}
 
 // Public re-exports of the core type system.
 pub use grax_core::{
@@ -266,7 +290,7 @@ pub enum Error {
     #[error(transparent)]
     Scheduler(#[from] grax_storage::SchedulerJoinError),
     /// A DDL statement (`CREATE INDEX`/`DROP INDEX`) dispatched and executed through the shared
-    /// `grax_query::dispatch_parsed_statement`/`execute_dispatched_statement` pipeline
+    /// `grax_query::dispatch_parsed_statement_controlled`/`execute_dispatched_statement` pipeline
     /// (`Session::run_statement_controlled`, Phase 6 Slice 4d Story 3) failed.
     /// `grax_core::StatementFailure` is a core-owned, classification-only shape (Phase 5 Slice
     /// 05f3) that *can* carry a real partial plan (`StatementFailure::with_partial_plan`) when a

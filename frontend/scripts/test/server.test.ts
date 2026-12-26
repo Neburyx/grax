@@ -1,6 +1,14 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import type { RequestListener } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -8,11 +16,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, v
 import { closing } from '../../e2e/closing.ts';
 import {
   childState,
+  firstStart,
   freePort,
   health,
   listens,
   type Options,
+  SERVER_COPY,
+  serverProgram,
   startServer,
+  withCopy,
 } from '../../e2e/server.ts';
 import { REPOSITORY, WORKSPACE } from '../repository.ts';
 
@@ -447,5 +459,122 @@ describe('looks', { timeout: 3 * AMPLE }, () => {
     await closing(async ({ listen }) => {
       expect(await health(await listen(listener), limit)).toBe(said);
     }, onTestFinished);
+  });
+});
+
+describe('the first start of a new server program', () => {
+  const first = (mode: string, more: Partial<Options>, said: string[] = []) =>
+    firstStart(
+      { command: [process.execPath, fake, mode], parent: join(folder, 'db'), ...more },
+      (line) => said.push(line),
+    );
+
+  it.each([
+    ['says nothing of a quick one', 0, []],
+    ['says how long a slow one took', 6_000, [expect.stringMatching(/first start took \d+\.\d s/)]],
+  ])('%s, and stops the server', async (_, step, line) => {
+    let now = 0;
+    const clock = {
+      now: () => (now += step),
+      pause: () => new Promise((done) => setTimeout(done, 50)),
+    };
+    const said: string[] = [];
+    // The clock only counts its readings, so no number of them may use up the time.
+    await first('ok', { clock, limits: { ...LIMITS, ready: 1e12 } }, said);
+    expect(said).toEqual(line);
+    expect(databases()).toEqual([]);
+  });
+
+  it('fails on a server that never listens, and leaves nothing behind', async () => {
+    const limits = { ready: 1_000, request: 500, stop: 200 };
+    await expect(first('silent', { limits })).rejects.toThrow('the server was not ready in time');
+    expect(databases()).toEqual([]);
+  });
+});
+
+describe('the copy of the server program that a run starts', () => {
+  const runs = () => mkdtempSync(join(folder, 'run-'));
+
+  it('is the program, and is removed afterwards', async () => {
+    const parent = runs();
+    const copy = await withCopy(fake, parent, (path) => {
+      expect(path.startsWith(join(parent, 'grax-browser-test-server-'))).toBe(true);
+      expect(readFileSync(path, 'utf8')).toBe(FAKE);
+      return path;
+    });
+    expect([existsSync(copy), readdirSync(parent)]).toEqual([false, []]);
+  });
+
+  it('is removed after a failure', async () => {
+    const parent = runs();
+    const failure = () => {
+      throw new Error('no good');
+    };
+    await expect(withCopy(fake, parent, failure)).rejects.toThrow('no good');
+    expect(readdirSync(parent)).toEqual([]);
+  });
+
+  // The stage waits for the tests without turning its event loop; a terminal signals both.
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'is removed on %s while the tests run',
+    async (signal) => {
+      const parent = runs();
+      const script = `
+      import { spawnSync } from 'node:child_process';
+      import { withCopy } from ${JSON.stringify(join(WORKSPACE, 'e2e/server.ts'))};
+      await withCopy(${JSON.stringify(fake)}, ${JSON.stringify(parent)}, () => {
+        spawnSync('/bin/sh', ['-c', 'echo >&2; exec /bin/sleep 30'], { stdio: 'inherit' });
+      });
+    `;
+      const runner = spawn(process.execPath, ['--input-type=module-typescript', '-e', script], {
+        detached: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      const exit = once(runner, 'exit');
+      await once(runner.stderr, 'data');
+      expect(readdirSync(parent)).toHaveLength(1);
+      // The group: the script and what it waits for.
+      process.kill(-(runner.pid ?? 0), signal);
+      await exit;
+      expect(readdirSync(parent)).toEqual([]);
+    },
+  );
+
+  // As after the first start: the last thing waited for is a child, and then the loop is held.
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'ends by a %s sent to the runner alone, when the tests have ended',
+    async (signal) => {
+      const parent = runs();
+      const script = `
+        import { spawn, spawnSync } from 'node:child_process';
+        import { once } from 'node:events';
+        import { withCopy } from ${JSON.stringify(join(WORKSPACE, 'e2e/server.ts'))};
+        await withCopy(${JSON.stringify(fake)}, ${JSON.stringify(parent)}, async () => {
+          await once(spawn('/bin/sh', ['-c', ':']), 'close');
+          spawnSync('/bin/sh', ['-c', 'echo >&2; exec /bin/sleep 3'], { stdio: 'inherit' });
+        });
+      `;
+      const runner = own('--input-type=module-typescript', '-e', script);
+      const exit = once(runner, 'exit');
+      await once(runner.stderr, 'data');
+      runner.kill(signal);
+      expect((await exit)[1]).toBe(signal);
+      expect(readdirSync(parent)).toEqual([]);
+    },
+  );
+
+  it('is started in place of the build only when it is that program', () => {
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const built = () => fake;
+    const copy = join(runs(), 'serve');
+    vi.stubEnv(SERVER_COPY, '');
+    expect(serverProgram('', '', built)).toBe(fake);
+    writeFileSync(copy, FAKE);
+    vi.stubEnv(SERVER_COPY, copy);
+    expect(serverProgram('', '', built)).toBe(copy);
+    writeFileSync(copy, `${FAKE} `);
+    expect(() => serverProgram('', '', built)).toThrow('not the program just built');
   });
 });

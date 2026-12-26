@@ -37,10 +37,10 @@ export interface Run {
   queryHandle: string;
   mode: StatementMode;
   /**
-   * The deadline sent, in whole milliseconds; a read is sent none. A run that has one and is still
-   * open 5 s after it, with no whole answer, ends with the failure `overdue`, of state `unknown`.
+   * The deadline sent, in whole milliseconds. A run still open 5 s after it, with no whole answer,
+   * ends with the failure `overdue`, of state `failed` for a read and `unknown` otherwise.
    */
-  deadlineMs?: number;
+  deadlineMs: number;
   /** How the run ended. It may still have a request outstanding. */
   done: Promise<RunResult>;
   /** Nothing of the run is outstanding any more, or its worker is ended. */
@@ -104,8 +104,8 @@ interface Live {
   /** Whether that `end` was a cut. Only such a run, or one told to stop, sends a cancel. */
   cut: boolean;
   status: number | null;
-  /** The one sent, if one was. */
-  deadlineMs?: number;
+  /** The one sent. */
+  deadlineMs: number;
   /** Set by the header. */
   width?: number;
   delivered: number;
@@ -191,8 +191,7 @@ function fits(run: Live, end: RunEnd): boolean {
       );
     case 'failure':
       if (end.failure === 'stopped') return run.stopping;
-      if (end.failure === 'overdue') return run.deadlineMs !== undefined;
-      return ['network', 'malformed', 'too-large', 'aborted'].includes(end.failure);
+      return ['network', 'malformed', 'too-large', 'aborted', 'overdue'].includes(end.failure);
     default:
       return false;
   }
@@ -259,18 +258,18 @@ function accepts(run: Live, data: FromWorker): boolean {
   }
 }
 
-/** The deadline sent where none is asked for, and the least that may be asked for. */
-const DEADLINE = 20_000;
-/** The server's own maximum. */
+/** The deadline sent where a run that may write asks for none, and the least it may ask for. */
+export const DEFAULT_DEADLINE_MS = 20_000;
+/** The server's own maximum, unless it is configured otherwise. */
 const MAX_DEADLINE = 300_000;
 
-/** The deadline to send; a read takes none, and every other mode has one. */
-function deadlineOf(mode: StatementMode, asked: unknown): number | undefined {
+/** The deadline to send. A read's is the most there is, and is not to be asked for. */
+function deadlineOf(mode: StatementMode, asked: unknown): number {
   if (mode === 'read') {
-    if (asked === undefined) return;
+    if (asked === undefined) return MAX_DEADLINE;
   } else {
-    const sent = asked === undefined ? DEADLINE : (asked as number);
-    if (Number.isInteger(sent) && sent >= DEADLINE && sent <= MAX_DEADLINE) return sent;
+    const sent = asked === undefined ? DEFAULT_DEADLINE_MS : (asked as number);
+    if (Number.isInteger(sent) && sent >= DEFAULT_DEADLINE_MS && sent <= MAX_DEADLINE) return sent;
   }
   throw new WireError('invalid-member');
 }
@@ -394,7 +393,7 @@ export function createClient(spawn = startWorker) {
     const deadlineMs = deadlineOf(mode, taken.deadlineMs);
     // Drawn here for every run and never taken from the caller, so none is used twice.
     const queryHandle = newQueryHandle();
-    const requestedDeadline = deadlineMs === undefined ? null : { timeoutMs: BigInt(deadlineMs) };
+    const requestedDeadline = { timeoutMs: BigInt(deadlineMs) };
     const body = encodeRequest({ queryHandle, statement, mode, params, requestedDeadline });
     return { queryHandle, mode, body, deadlineMs };
   };
@@ -416,7 +415,6 @@ export function createClient(spawn = startWorker) {
         throw error;
       }
       const { queryHandle, mode, body, deadlineMs } = made;
-      const timed = deadlineMs === undefined ? {} : { deadlineMs };
       const id = ++runs;
       // Neither is ever rejected. Both resolvers are set as the promises are made.
       let settle: Live['settle'];
@@ -432,7 +430,7 @@ export function createClient(spawn = startWorker) {
         settle,
         release,
         mode,
-        ...timed,
+        deadlineMs,
         ended: false,
         stopping: false,
         cut: false,
@@ -444,9 +442,9 @@ export function createClient(spawn = startWorker) {
       if (dead) {
         fail(run, dead, true);
         releaseRun(id);
-      } else send({ type: 'start', runId: id, queryHandle, body, ...timed });
+      } else send({ type: 'start', runId: id, queryHandle, body, deadlineMs });
       const close = () => abort(id, 'aborted');
-      return { id, queryHandle, mode, ...timed, done, released, stop: () => stop(id), close };
+      return { id, queryHandle, mode, deadlineMs, done, released, stop: () => stop(id), close };
     },
     close: () => shut('closed'),
   };

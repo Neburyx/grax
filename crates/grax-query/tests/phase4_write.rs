@@ -716,3 +716,38 @@ fn execute_write_and_commit_rolls_back_a_partial_nonpoisoning_failure() {
     drop(borrowed);
     owned.close().unwrap();
 }
+
+/// A closing pattern over parallel relationships, read through the write's own pending state while
+/// the same statement writes.
+#[test]
+fn a_closing_pattern_is_read_before_the_statement_writes() {
+    let target = TemporaryDatabaseTarget::reserve("close-then-create").expect("reserve");
+    let authority = TemporaryCleanupAuthority::new(target);
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path))
+        .expect("create the database");
+    let db = owned.handle();
+    schema(db);
+    run_write(
+        db,
+        "CREATE (:Person {name: 'a'})-[:KNOWS]->(:Person {name: 'b'})",
+    );
+    for _ in 0..2 {
+        run_write(
+            db,
+            "MATCH (a:Person {name: 'a'}), (b:Person {name: 'b'}) CREATE (a)-[:KNOWS]->(b)",
+        );
+    }
+    let close = "MATCH (a:Person {name: 'a'})-[:KNOWS]->(b), (a)-[:KNOWS]->(b)";
+    let count = |src: String| format!("{:?}", run_write(db, &src).rows);
+
+    // Three parallel relationships: six ordered pairs of distinct ones.
+    let got = count(format!("{close} CREATE (b)-[:KNOWS]->(a) RETURN count(*)"));
+    assert_eq!(got, "[[Value(Int(6))]]");
+    let got = count(format!(
+        "{close} WITH a, b LIMIT 1 CREATE (b)-[:KNOWS]->(a) \
+         WITH a, b LIMIT 1 CREATE (a)-[:LIKES]->(b) RETURN count(*)"
+    ));
+    assert_eq!(got, "[[Value(Int(1))]]");
+    let all = run(db, "MATCH ()-[r]->() RETURN count(r)");
+    assert_eq!(format!("{:?}", all.rows), "[[Value(Int(11))]]");
+}

@@ -17,26 +17,20 @@ fn workspace_root() -> PathBuf {
 #[test]
 fn forbids_unsafe_in_all_crates() {
     let root = workspace_root();
-    let entries = [
-        "crates/grax-core/src/lib.rs",
-        "crates/grax-storage/src/lib.rs",
-        "crates/grax-topology/src/lib.rs",
-        "crates/grax-index/src/lib.rs",
-        "crates/grax-traverse/src/lib.rs",
-        "crates/grax-query/src/lib.rs",
-        "crates/grax-server/src/lib.rs",
-        "crates/grax-server/src/main.rs",
-        "crates/grax/src/lib.rs",
-        "crates/grax-testkit/src/lib.rs",
-        "crates/grax-cli/src/main.rs",
-        "crates/grax-cli/src/lib.rs",
-        "xtask/src/main.rs",
+    let mut entries = vec![
+        root.join("xtask/src/lib.rs"),
+        root.join("xtask/src/main.rs"),
     ];
+    for krate in std::fs::read_dir(root.join("crates")).unwrap() {
+        let src = krate.unwrap().path().join("src");
+        let found = ["lib.rs", "main.rs"].map(|name| src.join(name));
+        entries.extend(found.into_iter().filter(|path| path.is_file()));
+    }
     for e in entries {
-        let text = std::fs::read_to_string(root.join(e)).unwrap_or_else(|_| panic!("read {e}"));
+        let text = std::fs::read_to_string(&e).unwrap_or_else(|_| panic!("read {e:?}"));
         assert!(
             text.contains("#![forbid(unsafe_code)]"),
-            "{e} missing #![forbid(unsafe_code)]"
+            "{e:?} missing #![forbid(unsafe_code)]"
         );
     }
 }
@@ -267,7 +261,7 @@ fn resultcell_holds_entities() {
 // ---- logging seam -------------------------------------------------------------------------
 
 #[test]
-fn logging_sink_nonblocking_and_reservation() {
+fn logging_sink_enqueues_and_reserves() {
     use grax::log::{LogConfig, LogSink};
     use std::io::Write;
     let gov = MemoryGovernor::new(512 * 1024 * 1024);
@@ -279,7 +273,7 @@ fn logging_sink_nonblocking_and_reservation() {
     // the fixed Logging reservation is charged
     assert!(gov.in_use_by(MemoryOwner::Logging) > 0);
     let mut w = sink.writer();
-    // enqueue does not block the caller (returns immediately)
+    // the sink takes events
     for _ in 0..100 {
         w.write_all(b"event").unwrap();
     }

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 #[allow(dead_code)] // not every file that includes this one asks for health
 const HEALTH: &str = "/grax.v1.Grax/Health";
-/// An uncompressed message of two bytes: `format_version` 2, the wire version.
+/// An uncompressed message of two bytes: `format_version` 3, the wire version.
 #[allow(dead_code)]
-const MESSAGE: [u8; 7] = [0, 0, 0, 0, 2, 0x08, 0x02];
+const MESSAGE: [u8; 7] = [0, 0, 0, 0, 2, 0x08, 0x03];
 
 const DATA: u8 = 0;
 const HEADERS: u8 = 1;
@@ -48,7 +48,7 @@ fn send(address: SocketAddr, path: &str, message: Option<&[u8]>) -> TcpStream {
     header(&mut block, ":method", "POST");
     header(&mut block, ":scheme", "http");
     header(&mut block, ":path", path);
-    header(&mut block, ":authority", "test");
+    header(&mut block, ":authority", &address.to_string());
     header(&mut block, "content-type", "application/grpc");
     header(&mut block, "te", "trailers");
     let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();

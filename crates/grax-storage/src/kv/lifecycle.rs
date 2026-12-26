@@ -459,6 +459,9 @@ pub fn database_physical_bytes(path: impl AsRef<Path>) -> Result<u64, StorageErr
 }
 
 /// Destroy one closed database target through the selected storage lifecycle.
+///
+/// On Unix a store that is a mount point, or that a sticky parent keeps this user from removing, is
+/// refused with nothing removed, as is one without the needed write access.
 pub fn destroy_database(path: impl AsRef<Path>) -> Result<(), StorageError> {
     let target = SelectedDatabaseLifecycle::resolve_target(path.as_ref())?;
     let _path_lock = PathLock::acquire(&target)?;
@@ -2243,8 +2246,14 @@ pub fn claim_owned_directory(path: &Path) -> Result<OwnedDirectoryTarget, Storag
     Ok(ownership)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The paths whose parent this thread flushed.
+    pub(crate) static FLUSHED_PARENTS_OF: std::cell::RefCell<Vec<PathBuf>> = Default::default();
+}
+
 /// Flushes the directory holding `path`; only a directory is opened (never a file put there).
-fn flush_parent(path: &Path) -> Result<(), StorageError> {
+pub(crate) fn flush_parent(path: &Path) -> Result<(), StorageError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -2255,6 +2264,10 @@ fn flush_parent(path: &Path) -> Result<(), StorageError> {
             with_context(error, |error| {
                 format!("flush of {}: {error}", parent.display())
             })
+        })
+        .inspect(|()| {
+            #[cfg(test)]
+            FLUSHED_PARENTS_OF.with_borrow_mut(|paths| paths.push(path.to_path_buf()));
         })
 }
 

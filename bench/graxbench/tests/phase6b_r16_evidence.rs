@@ -128,7 +128,7 @@ fn health() -> Value {
     .into_iter()
     .map(|id| json!({"id":id,"metadata":{"reserved":{"status":"supported"}}}))
     .collect::<Vec<_>>();
-    json!({"format_version":2,"capabilities":{"format_version":2,"entries":entries}})
+    json!({"format_version":3,"capabilities":{"format_version":3,"entries":entries}})
 }
 
 fn write(path: &Path, value: &Value) {

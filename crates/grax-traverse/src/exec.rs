@@ -1,7 +1,11 @@
 //! Execution limits, operator identity, the execution context and the operator contract.
 
-use grax_core::{CancellationToken, Deadline, MemoryGovernor};
+use std::cell::RefCell;
 
+use grax_core::{CancellationToken, Deadline, MemoryGovernor};
+use grax_storage::StorageError;
+
+use crate::delete::Deleted;
 use crate::error::TraverseError;
 use crate::frame::Frame;
 use crate::profile::ProfileSink;
@@ -33,6 +37,27 @@ impl Default for Caps {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OpId(pub u16);
 
+/// The turns of a loop between two control checks made through a [`Pace`].
+const CONTROL_STRIDE: u16 = 256;
+
+/// Spaces the control checks of a loop that may run on without yielding a row, so that no caller's
+/// check is reached. Every [`CONTROL_STRIDE`]th turn checks, and the count carries over from one row
+/// to the next. A loop that ends sooner is left to the caller's check.
+#[derive(Default)]
+pub(crate) struct Pace(u16);
+
+impl Pace {
+    /// Counts one turn and, when a check is due, returns [`ExecCtx::check_control`]'s result.
+    pub(crate) fn turn<P>(&mut self, ctx: &ExecCtx<'_, P>) -> Result<(), TraverseError> {
+        self.0 += 1;
+        if self.0 < CONTROL_STRIDE {
+            return Ok(());
+        }
+        self.0 = 0;
+        ctx.check_control()
+    }
+}
+
 /// What every operator sees while it runs: the profiling sink, the memory governor, the caps and
 /// the optional cancellation token and deadline.
 pub struct ExecCtx<'a, P> {
@@ -42,6 +67,8 @@ pub struct ExecCtx<'a, P> {
     caps: Caps,
     cancel: Option<CancellationToken>,
     deadline: Option<Deadline>,
+    /// What the statement's deletions removed.
+    pub(crate) deleted: RefCell<Deleted>,
 }
 
 impl<'a, P> ExecCtx<'a, P> {
@@ -53,6 +80,7 @@ impl<'a, P> ExecCtx<'a, P> {
             caps,
             cancel: None,
             deadline: None,
+            deleted: RefCell::default(),
         }
     }
 
@@ -103,6 +131,21 @@ impl<'a, P> ExecCtx<'a, P> {
     /// rows.
     pub(crate) fn is_controlled(&self) -> bool {
         self.cancel.is_some() || self.deadline.is_some()
+    }
+
+    /// `error`, or the storage error for a missing entity if it is a dangling reference to one that
+    /// this statement deleted.
+    pub(crate) fn settle(&self, error: TraverseError) -> TraverseError {
+        let deleted = self.deleted.borrow();
+        match error {
+            TraverseError::DanglingNode(id) if deleted.nodes.contains(&id) => {
+                TraverseError::Storage(StorageError::MissingNode(id))
+            }
+            TraverseError::DanglingEdge(id) if deleted.edges.contains(&id) => {
+                TraverseError::Storage(StorageError::MissingEdge(id))
+            }
+            error => error,
+        }
     }
 
     /// The caps this statement runs under.

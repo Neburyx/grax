@@ -1173,6 +1173,9 @@ mod phase5_statement {
             ErrorCode::InternalError => "InternalError",
             ErrorCode::ResponseBufferOverflow => "ResponseBufferOverflow",
             ErrorCode::SchedulerStopped => "SchedulerStopped",
+            ErrorCode::StorageUnavailable => "StorageUnavailable",
+            ErrorCode::NotPermitted => "NotPermitted",
+            ErrorCode::OutcomeUnknown => "OutcomeUnknown",
         }
     }
 
@@ -1262,9 +1265,9 @@ mod phase5_statement {
     #[test]
     fn error_code_variants_are_exhaustive_and_stable() {
         // ================================================================================================
-        // Part A: exhaustive 39-code proof.
+        // Part A: exhaustive 42-code proof.
         // ================================================================================================
-        let all_codes: [ErrorCode; 39] = [
+        let all_codes: [ErrorCode; 42] = [
             ErrorCode::SyntaxError,
             ErrorCode::UnsupportedStatement,
             ErrorCode::UnsupportedVersion,
@@ -1304,18 +1307,21 @@ mod phase5_statement {
             ErrorCode::InternalError,
             ErrorCode::ResponseBufferOverflow,
             ErrorCode::SchedulerStopped,
+            ErrorCode::StorageUnavailable,
+            ErrorCode::NotPermitted,
+            ErrorCode::OutcomeUnknown,
         ];
         assert_eq!(
             all_codes.len(),
-            39,
-            "the taxonomy must have exactly 39 codes"
+            42,
+            "the taxonomy must have exactly 42 codes"
         );
 
         let tags: HashSet<&'static str> = all_codes.iter().map(|c| error_code_tag(*c)).collect();
         assert_eq!(
         tags.len(),
-        39,
-        "all 39 tags must be pairwise unique -- a duplicate/missing entry would collapse this set"
+        42,
+        "all 42 tags must be pairwise unique -- a duplicate/missing entry would collapse this set"
     );
 
         for code in all_codes {
@@ -5094,12 +5100,9 @@ mod phase5_statement {
 
         // ================================================================================================
         // D11. `DROP INDEX` for an already-interned (label, prop) with no index definition: the exact
-        // `IndexNotFound` mapping through the *other* production path -- `resolve_names_for_drop`
-        // short-circuits on `(BoundLabel::Known, BoundPropKey::Known)` (`grax-query/src/ddl.rs`) with no
-        // provisional `WriteTxn`/rollback, so the failure comes straight out of
-        // `Database::drop_index`'s own auto-commit `WriteTxn` instead. Materially distinct from D10 (whose
-        // never-seen names force the provisional-intern-then-rollback branch) -- both legs are required,
-        // neither replaces the other.
+        // `IndexNotFound` mapping when both names are already stored, so `Database::drop_index_named`
+        // interns nothing. Materially distinct from D10, whose never-seen names are interned
+        // provisionally and rolled back -- both legs are required, neither replaces the other.
         // ================================================================================================
         {
             let authority = TemporaryCleanupAuthority::new(

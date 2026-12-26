@@ -203,7 +203,7 @@ class Connection:
         expected = {"timeout_ms": 300000} if explicit else None
         assert request["requested_deadline"] == expected
         assert request["mode"] == "read" and request["framing"] == "json"
-        assert request["format_version"] == 2
+        assert request["format_version"] == 3
         self.handles.append(handle)
         self.deadlines.append(request["requested_deadline"])
     def getresponse(self):
@@ -213,7 +213,7 @@ class Connection:
         deadline = {"timeout_ms": timeout_ms, "clamped": False}
         body = {"kind": "rows", "columns": ["n"], "rows": [[1]],
                 "stats": {"rows_returned": 1}}
-        document = {"format_version": 2, "handle": handle,
+        document = {"format_version": 3, "handle": handle,
                     "effective_deadline": deadline, "body": body}
         if self.case == "handle": document["handle"] = "AAAAAAAAAAAAAAAAAAAAAA"
         if self.case == "deadline": document["effective_deadline"] = {"timeout_ms": 0,

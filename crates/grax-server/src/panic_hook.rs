@@ -11,6 +11,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
 
 use grax_storage::EngineIdentity;
@@ -28,7 +29,19 @@ thread_local! {
 
 static INSTALL_HOOK: Once = Once::new();
 
+/// The panics the hook has reported for Grax's own threads. It only grows.
+static REPORTED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many panics the hook has reported for threads of Grax's own, in this process. A contained
+/// panic is not among them. A panic is counted before its thread unwinds.
+pub(crate) fn reported_panics() -> usize {
+    REPORTED.load(Ordering::SeqCst)
+}
+
 /// Marks one synchronous execution unit whose unwind is caught and converted to a sanitized error.
+///
+/// Taking it means "this panic is answered and does not change the exit code": the hook neither
+/// reports nor counts it. A holder that answers no caller has to set the exit class itself.
 ///
 /// The depth is nesting-safe because an execution boundary may itself call another guarded unit.
 pub(crate) struct ExecutionUnitPanicGuard;
@@ -101,25 +114,39 @@ pub(crate) fn install_sanitizing_panic_hook() {
                 });
                 return;
             }
-            let current = std::thread::current();
-            // An embedder's thread name is never printed.
-            let own = current
-                .name()
-                .filter(|name| name.starts_with(THREAD_PREFIX));
-            if own.is_some() || marked() {
-                // A failed write is let go: the hook must not panic.
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "engine_identity={} event=thread_panicked thread={} location={}",
-                    EngineIdentity::of_this_build().persisted_name(),
-                    own.unwrap_or("host"),
-                    printable_location(&location().unwrap_or_default())
-                );
-                return;
+            if !report(&location().unwrap_or_default()) {
+                prev(info);
             }
-            prev(info);
         }));
     });
+}
+
+/// Report and count a panic of the current thread, unless the thread is not Grax's to speak for.
+fn report(location: &str) -> bool {
+    let current = std::thread::current();
+    // An embedder's thread name is never printed.
+    let own = current
+        .name()
+        .filter(|name| name.starts_with(THREAD_PREFIX));
+    if own.is_none() && !marked() {
+        return false;
+    }
+    REPORTED.fetch_add(1, Ordering::SeqCst);
+    // A failed write is let go: the hook must not panic.
+    let _ = writeln!(
+        std::io::stderr(),
+        "engine_identity={} event=thread_panicked thread={} location={}",
+        EngineIdentity::of_this_build().persisted_name(),
+        own.unwrap_or("host"),
+        printable_location(location)
+    );
+    true
+}
+
+/// Report and count a caught guarded panic that is about to be raised again to end its thread,
+/// which `resume_unwind` does without running the hook.
+pub(crate) fn report_rethrown_panic() {
+    report(&take_stashed_location().unwrap_or_default());
 }
 
 /// Take and clear the sanitized panic location stashed by the guarded hook on this thread.
@@ -141,7 +168,6 @@ pub(crate) mod tests {
 
     use std::panic::{self, catch_unwind};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -250,6 +276,31 @@ pub(crate) mod tests {
         ) {
             assert_one_line(&lines, "grax-example", "panic_hook.rs");
         }
+    }
+
+    fn counted_panics() {
+        install_over_counter();
+        let before = reported_panics();
+        on_thread(Some("worker"), fail);
+        on_thread(Some("grax-example"), || {
+            let _guard = ExecutionUnitPanicGuard::new();
+            assert!(catch_unwind(fail).is_err());
+        });
+        assert_eq!(reported_panics(), before);
+        on_thread(Some("grax-example"), fail);
+        on_thread(Some("worker"), || {
+            let _scope = GraxThreadScope::new();
+            assert!(catch_unwind(fail).is_err());
+        });
+        assert_eq!(reported_panics(), before + 2);
+    }
+
+    #[test]
+    fn only_the_panics_reported_for_grax_threads_are_counted() {
+        in_child(
+            "panic_hook::tests::only_the_panics_reported_for_grax_threads_are_counted",
+            counted_panics,
+        );
     }
 
     fn marked_twice() {

@@ -29,6 +29,9 @@ struct State {
     /// consumes the latch.
     waiters: Vec<(u64, CancelWaker)>,
     next_ticket: u64,
+    /// Times a pause caller has looked for the tick's end.
+    #[cfg(test)]
+    looks: u64,
 }
 
 /// What a worker is told when it asks to run a tick.
@@ -158,6 +161,12 @@ impl SchedulerGate {
             }
             let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
             let expired = left.is_some_and(|left| left.is_zero());
+            #[cfg(test)]
+            let state = {
+                let mut state = state;
+                state.looks += 1;
+                state
+            };
             if state.running.is_none() && !(waited && expired) {
                 break Ok(());
             }
@@ -175,8 +184,9 @@ impl SchedulerGate {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, SchedulerGate};
+    use super::{Entry, PauseWait, SchedulerGate};
     use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_stopping_scheduler_enters_no_tick() {
@@ -201,6 +211,33 @@ mod tests {
         let gate = SchedulerGate::default();
         assert!(gate.wait_idle(None, None).is_ok());
         assert!(gate.lock().waiters.is_empty());
+    }
+
+    #[test]
+    fn a_tick_that_ends_after_the_deadline_refuses_the_caller_that_waited() {
+        let gate = SchedulerGate::default();
+        let Entry::Run(tick) = gate.enter(1, &AtomicBool::new(false)) else {
+            panic!("a new gate runs a tick");
+        };
+        let deadline = Instant::now() + Duration::from_millis(200);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| gate.wait_idle(Some(deadline), None));
+            let mut state = loop {
+                let state = gate.lock();
+                if state.looks > 0 {
+                    break state;
+                }
+                drop(state);
+                std::thread::yield_now();
+            };
+            // The caller has seen the tick running and cannot look again while this lock is held,
+            // so it next looks after the deadline, at a tick that has ended.
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            state.running = None;
+            drop(state);
+            assert!(matches!(waiter.join().unwrap(), Err(PauseWait::Expired)));
+        });
+        drop(tick);
     }
 
     #[test]

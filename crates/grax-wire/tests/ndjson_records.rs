@@ -1,6 +1,7 @@
 //! Criterion 3c: NDJSON header, row and terminal records, `kind` first, through the strict
 //! `from_json::<WireNdjsonRecord>`.
 
+use grax_wire::WIRE_VERSION;
 use grax_wire::{
     from_json, to_json, WireCell, WireEffectiveDeadline, WireError, WireErrorCode,
     WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireTerminalBody,
@@ -14,9 +15,9 @@ const DB: &str = "00000000000000000000000000001234";
 
 /// embedded_backend.rs:1278-1283, one record per line.
 const EMBEDDED: [&str; 3] = [
-    r#"{"kind":"header","format_version":2,"columns":[]}"#,
+    r#"{"kind":"header","format_version":3,"columns":[]}"#,
     r#"{"kind":"row","values":[]}"#,
-    r#"{"kind":"terminal","format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":1}}}"#,
+    r#"{"kind":"terminal","format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"clean","stats":{"rows_returned":1}}}"#,
 ];
 
 fn decode(text: &str) -> Result<WireNdjsonRecord, WireError> {
@@ -85,11 +86,14 @@ fn consumer_records_are_byte_exact() {
     // phase5_gate.rs:1061-1069: rows hold node and edge envelopes, so the row is proven by
     // re-encoding its decode.
     let gate = [
-        r#"{"kind":"header","format_version":2,"columns":["a","r"]}"#.to_owned(),
+        r#"{"kind":"header","format_version":3,"columns":["a","r"]}"#.to_owned(),
         format!(
             r#"{{"kind":"row","values":[{{"$grax":"node","v":{{"db":"{DB}","id":"0","labels":["Person"],"props":{{"age":36,"name":"Ada"}}}}}},{{"$grax":"edge","v":{{"db":"{DB}","id":"0","type":"KNOWS","src":"0","dst":"1","props":{{}}}}}}]}}"#
         ),
-        terminal_json(2, r#"{"kind":"clean","stats":{"rows_returned":1}}"#),
+        terminal_json(
+            WIRE_VERSION.0,
+            r#"{"kind":"clean","stats":{"rows_returned":1}}"#,
+        ),
     ];
     let decoded: Vec<WireNdjsonRecord> = gate
         .iter()
@@ -131,11 +135,11 @@ fn every_terminal_body_round_trips_as_a_record() {
     for (body, body_json) in bodies {
         assert_round_trip(
             &WireNdjsonRecord::Terminal(terminal(body)),
-            &terminal_json(2, body_json),
+            &terminal_json(WIRE_VERSION.0, body_json),
         );
     }
     // The record's `kind` may sit anywhere; the envelope members decode in any order.
-    let reordered = r#"{ "body" : {"stats":{"rows_returned":1},"kind":"clean"}, "format_version":2, "kind":"terminal" }"#;
+    let reordered = r#"{ "body" : {"stats":{"rows_returned":1},"kind":"clean"}, "format_version":3, "kind":"terminal" }"#;
     assert_eq!(
         decode(reordered),
         Ok(WireNdjsonRecord::Terminal(WireTerminalEnvelope {
@@ -154,7 +158,7 @@ fn header_is_stamped_and_rows_are_unversioned() {
     });
     assert_eq!(
         to_json(&held).as_deref(),
-        Ok(r#"{"kind":"header","format_version":2,"columns":["n"]}"#)
+        Ok(r#"{"kind":"header","format_version":3,"columns":["n"]}"#)
     );
     let held_terminal = WireNdjsonRecord::Terminal(WireTerminalEnvelope {
         format_version: WireVersion(u32::MAX),
@@ -163,7 +167,7 @@ fn header_is_stamped_and_rows_are_unversioned() {
     assert_eq!(
         to_json(&held_terminal),
         Ok(terminal_json(
-            2,
+            WIRE_VERSION.0,
             r#"{"kind":"clean","stats":{"rows_returned":1}}"#
         ))
     );
@@ -172,13 +176,13 @@ fn header_is_stamped_and_rows_are_unversioned() {
     });
     assert_round_trip(&row, r#"{"kind":"row","values":[1,null]}"#);
     assert!(is_codec(&decode(
-        r#"{"kind":"row","format_version":2,"values":[1]}"#
+        r#"{"kind":"row","format_version":3,"values":[1]}"#
     )));
 }
 
 #[test]
 fn unsupported_header_or_terminal_version_wins_over_the_remainder() {
-    for version in [1, u32::MAX] {
+    for version in [1, WIRE_VERSION.0 - 1, u32::MAX] {
         for text in [
             format!(r#"{{"kind":"header","format_version":{version},"columns":[]}}"#),
             format!(r#"{{"kind":"header","format_version":{version},"columns":[],"x":0}}"#),
@@ -195,7 +199,7 @@ fn unsupported_header_or_terminal_version_wins_over_the_remainder() {
     for text in [
         r#"{"kind":"header","columns":[]}"#,
         r#"{"kind":"terminal","body":{"kind":"clean","stats":{"rows_returned":1}}}"#,
-        r#"{"kind":"header","format_version":"2","columns":[]}"#,
+        r#"{"kind":"header","format_version":"3","columns":[]}"#,
     ] {
         assert!(is_codec(&decode(text)), "{text}");
     }
@@ -210,25 +214,28 @@ fn rejected_records() {
         r#"{"kind":5,"values":[]}"#.to_owned(),
         r#"{"values":[]}"#.to_owned(),
         r#"{"kind":"row","values":[],"stats":{"rows_returned":0}}"#.to_owned(),
-        r#"{"kind":"header","format_version":2,"columns":[],"stats":{"rows_returned":0}}"#
+        r#"{"kind":"header","format_version":3,"columns":[],"stats":{"rows_returned":0}}"#
             .to_owned(),
         r#"{"kind":"row","values":[],"columns":[]}"#.to_owned(),
-        r#"{"kind":"header","format_version":2,"columns":[],"values":[]}"#.to_owned(),
-        terminal_json(2, r#"{"kind":"clean","stats":{"rows_returned":1}}"#)
-            .replace(r#""body""#, r#""values":[],"body""#),
+        r#"{"kind":"header","format_version":3,"columns":[],"values":[]}"#.to_owned(),
         terminal_json(
-            2,
+            WIRE_VERSION.0,
+            r#"{"kind":"clean","stats":{"rows_returned":1}}"#,
+        )
+        .replace(r#""body""#, r#""values":[],"body""#),
+        terminal_json(
+            WIRE_VERSION.0,
             r#"{"kind":"error","code":{"INTERNAL_ERROR":null},"message":"m"}"#,
         ),
         terminal_json(
-            2,
+            WIRE_VERSION.0,
             r#"{"kind":"reason","reason":{"deadline":null},"stats":{"rows_returned":1}}"#,
         ),
         r#"{"kind":"row","values":{}}"#.to_owned(),
         r#"{"kind":"row","values":null}"#.to_owned(),
         r#"{"kind":"row"}"#.to_owned(),
-        r#"{"kind":"header","format_version":2,"columns":"a"}"#.to_owned(),
-        r#"{"kind":"header","format_version":2,"columns":[["a"]]}"#.to_owned(),
+        r#"{"kind":"header","format_version":3,"columns":"a"}"#.to_owned(),
+        r#"{"kind":"header","format_version":3,"columns":[["a"]]}"#.to_owned(),
         r#"["row",[1]]"#.to_owned(),
         r#"[{"kind":"row","values":[]}]"#.to_owned(),
         "null".to_owned(),
@@ -244,7 +251,7 @@ fn rejected_records() {
         r#"{"kind":"row","values":[],"values":[]}"#,
         r#"{"kind":"row","kind":"row","values":[]}"#,
         r#"{"kind":"row","values":[{"a":1,"a":2}]}"#,
-        r#"{"kind":"header","format_version":2,"columns":[],"columns":[]}"#,
+        r#"{"kind":"header","format_version":3,"columns":[],"columns":[]}"#,
     ] {
         assert_eq!(decode(text), Err(WireError::DuplicateKey), "{text}");
     }

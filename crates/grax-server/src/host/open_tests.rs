@@ -19,6 +19,7 @@ use grax_storage::{
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 use super::{configure, open, run_host, ExitClass, HostInput, HostRun, Probes};
+use crate::panic_hook::reported_panics;
 use crate::{CloseDetail, ReleaseStatus, RetainedDatabase};
 
 const CHILD: &str = "GRAX_TEST_HOST_CHILD";
@@ -925,6 +926,11 @@ fn worker_panic(existing: bool, sync_fails: bool) {
     let came = reached.clone();
     input.probes.after_construction = Some(Box::new(move |_: &Database| {
         came.store(panicking.recv_timeout(BOUND).is_ok(), Ordering::SeqCst);
+        // The hook counts the panic a moment after the worker says it is about to.
+        let until = Instant::now() + BOUND;
+        while reported_panics() == 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
     }));
     if sync_fails {
         plan.arm_close_sync_failure();
@@ -934,17 +940,26 @@ fn worker_panic(existing: bool, sync_fails: bool) {
         reached.load(Ordering::SeqCst),
         "{context}: the worker never came to commit"
     );
-    assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{context}");
+    assert_eq!(run.exit_class(), ExitClass::TaskPanicked, "{context}");
     let closed = if sync_fails {
         "status=not_completed close=StorageFailed scheduler_worker=panicked"
     } else {
         "status=released scheduler_worker=panicked"
     };
-    assert_ends(
-        &error,
-        closed,
-        "detail=scheduler_worker_panicked scheduler=panicked",
+    let lines = error.lines();
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            format!("event=database_close {closed}"),
+            "event=failed exit=task_panicked detail=scheduler_worker_panicked scheduler=panicked health=unknown"
+                .to_owned(),
+        ],
+        "{lines:?}"
     );
+    let failed = lines
+        .iter()
+        .filter(|line| line.starts_with("event=failed "));
+    assert_eq!(failed.count(), 1, "{lines:?}");
     assert!(!error.lines().concat().contains(WORKER_PANIC), "{context}");
     if sync_fails {
         assert_eq!(run.close_status(), Some(ReleaseStatus::NotCompleted));
@@ -968,6 +983,64 @@ fn worker_panics(cases: &mut Cases) {
             }
         }
     }
+}
+
+/// The worker is held in its commit until the host is settling it, so that it panics after the run
+/// was decided to end.
+fn late_worker_panic() {
+    let fixture = prepared("worker-panic-late", false);
+    let error = Captured::default();
+    let mut input = input(&fixture.root, &[], &error);
+    input.probes.no_service = true;
+    let plan = FaultPlan::new();
+    input.probes.fault_plan = Some(plan.clone());
+    let (notify, _panicking) = mpsc::channel();
+    let armed = plan.clone();
+    input.probes.before_construction = Some(Box::new(move |storage: &Storage| {
+        let registration = storage.create_index_named("P", "v").unwrap();
+        let props = PropMap::from([(registration.record.prop, Value::Int(1))]);
+        storage
+            .create_node(vec![registration.record.label], props)
+            .unwrap();
+        armed.configure_panic_on_commit_for_named_thread(
+            "grax-index-scheduler",
+            WORKER_PANIC,
+            notify,
+        );
+        armed.arm_commit_panic();
+        armed.arm_blocked_commit();
+    }));
+    let held = plan.clone();
+    input.probes.after_construction = Some(Box::new(move |_: &Database| {
+        let until = Instant::now() + BOUND;
+        while held.blocked_commit_arrivals() == 0 {
+            assert!(Instant::now() < until, "the worker never came to commit");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    let released = plan.clone();
+    input.probes.settlement = Some(Box::new(move || released.release_blocked_commit()));
+    let run = run_host(input);
+    let lines = error.lines();
+    assert_eq!(reported_panics(), 1, "{lines:?}");
+    assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed, "{lines:?}");
+    assert_ends(
+        &error,
+        "status=released scheduler_worker=panicked",
+        "detail=scheduler_worker_panicked scheduler=panicked",
+    );
+    let failed = lines
+        .iter()
+        .filter(|line| line.starts_with("event=failed "));
+    assert_eq!(failed.count(), 1, "{lines:?}");
+}
+
+#[test]
+fn a_scheduler_worker_that_panics_after_the_stop_fails_a_shutdown_step() {
+    in_child(
+        "a_scheduler_worker_that_panics_after_the_stop_fails_a_shutdown_step",
+        late_worker_panic,
+    );
 }
 
 #[test]

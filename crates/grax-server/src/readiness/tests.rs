@@ -18,6 +18,7 @@ fn healthy() -> Observation {
         storage: reading(StorageHealthState::Healthy, StallSignal::Clear),
         write_check: WriteCheckOutcome::Passed,
         read_check: ReadCheckOutcome::Passed,
+        maintenance: false,
         scheduler: SchedulerState::Running,
         scheduler_ticks: SchedulerObservation::default(),
         memory_pressure: Some(PressureState::Normal),
@@ -40,6 +41,7 @@ enum Part {
     Storage,
     WriteCheck,
     ReadCheck,
+    Maintenance,
     Scheduler,
     Ticks,
     Pressure,
@@ -143,6 +145,13 @@ fn conditions() -> Vec<Condition> {
             |o| o.storage = None,
             Reason::StorageUnknown,
             Health::Unknown,
+        ),
+        condition(
+            "maintenance",
+            Part::Maintenance,
+            |o| o.maintenance = true,
+            Reason::Maintenance,
+            Health::Healthy,
         ),
         condition(
             "scheduler stopped",
@@ -283,6 +292,7 @@ fn all_conditions_of_different_parts_are_listed_together() {
     observation.storage = reading(StorageHealthState::WriteUnavailable, StallSignal::Stalled);
     observation.write_check = WriteCheckOutcome::Failed;
     observation.read_check = ReadCheckOutcome::Failed;
+    observation.maintenance = true;
     observation.scheduler = SchedulerState::Panicked;
     observation.scheduler_ticks = ticks(1, true);
     observation.memory_pressure = Some(PressureState::Pressure);
@@ -294,6 +304,7 @@ fn all_conditions_of_different_parts_are_listed_together() {
             Reason::WriteUnavailable,
             Reason::WriteCheckFailing,
             Reason::ReadCheckFailing,
+            Reason::Maintenance,
             Reason::SchedulerStopped,
             Reason::Stalled,
             Reason::MemoryPressure,
@@ -365,6 +376,7 @@ fn the_identifiers_are_fixed() {
         Reason::WriteCheckFailing,
         Reason::ReadCheckFailing,
         Reason::StorageUnknown,
+        Reason::Maintenance,
         Reason::WriterStopped,
         Reason::SchedulerStopped,
         Reason::Stalled,
@@ -384,6 +396,7 @@ fn the_identifiers_are_fixed() {
             "write_check_failing",
             "read_check_failing",
             "storage_unknown",
+            "maintenance",
             "writer_stopped",
             "scheduler_stopped",
             "stalled",

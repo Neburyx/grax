@@ -33,6 +33,7 @@ use crate::host_log::{HostedLogs, LogOutcomes};
 use crate::hosted::{
     CloseDetail, DurableWork, LateCloseStatus, LateCloser, Release, ReleaseStatus, RetainedDatabase,
 };
+use crate::operator::OperationAtShutdown;
 use crate::writer::{WriteRecord, WritesAtShutdown};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,6 +65,9 @@ pub(crate) enum LifecycleState {
 pub(crate) enum WorkClass {
     Reader,
     Writer,
+    /// An operation and the request that asks for one. Shutdown joins the operation's thread and
+    /// then drains this class, which also covers a request with no thread yet.
+    Operator,
 }
 
 /// The five lifecycle-relevant execution shapes an admitted unit of work may take (Phase 5 Slice
@@ -77,6 +81,8 @@ pub(crate) enum WorkKind {
     AdminProjection,
     PlainWrite,
     DispatchWrite,
+    Compaction,
+    Backup,
 }
 
 impl WorkKind {
@@ -87,6 +93,7 @@ impl WorkKind {
                 WorkClass::Reader
             }
             WorkKind::PlainWrite | WorkKind::DispatchWrite => WorkClass::Writer,
+            WorkKind::Compaction | WorkKind::Backup => WorkClass::Operator,
         }
     }
 }
@@ -125,10 +132,6 @@ pub(crate) struct WorkRegistration {
 
 impl WorkRegistration {
     pub(crate) fn with_query(mut self, query: crate::query_registry::QueryRegistration) -> Self {
-        // A reader runs on a read snapshot and cannot write.
-        if self.lease.kind.class() == WorkClass::Reader {
-            query.mark_read_only();
-        }
         self.query = Some(query);
         self
     }
@@ -382,6 +385,7 @@ fn class_count(data: &LifecycleData, class: WorkClass) -> usize {
 struct WorkLease {
     lifecycle: Weak<LifecycleInner>,
     id: WorkId,
+    #[cfg(test)]
     kind: WorkKind,
     cancellation: CancellationToken,
 }
@@ -541,6 +545,7 @@ impl Lifecycle {
             lease: Arc::new(WorkLease {
                 lifecycle: Arc::downgrade(&self.inner),
                 id,
+                #[cfg(test)]
                 kind,
                 cancellation,
             }),
@@ -731,8 +736,11 @@ impl Lifecycle {
     pub(crate) fn cancel_registered_work(&self) -> bool {
         let snapshot: Vec<CancellationToken> = {
             let data = lock_state(&self.inner);
+            // Newest first: a statement still queued behind another is cancelled before the one
+            // whose end would let it be picked up.
             data.work
                 .values()
+                .rev()
                 .map(|work| work.cancellation.clone())
                 .collect()
         };
@@ -983,9 +991,25 @@ pub struct ShutdownReport {
     steps_finished_late: Option<Vec<ShutdownStep>>,
     release_status: Option<ReleaseStatus>,
     log_outcomes: Option<LogOutcomes>,
+    /// Boxed to keep a report small enough to be handed back inside an error.
+    operation_at_shutdown: Option<Box<OperationAtShutdown>>,
 }
 
 impl ShutdownReport {
+    /// The operation, [`ExecutionService::compact`](crate::ExecutionService::compact) or
+    /// [`ExecutionService::backup`](crate::ExecutionService::backup),
+    /// that was running when shutdown came to cancel it, as of when the report was made: how long
+    /// shutdown waited for it, and how it ended. `None` if none was running then: one that ended
+    /// after admission closed but before the cancellation is not reported. `None` also if shutdown
+    /// never got to cancel, in which case [`ShutdownReport::durable_work_settled`] is
+    /// `Some(false)` and the operation may still be running.
+    ///
+    /// The wait includes a compaction's reading of figures, and the time of the step which could
+    /// not be interrupted is not measured.
+    pub fn operation_at_shutdown(&self) -> Option<OperationAtShutdown> {
+        self.operation_at_shutdown.as_deref().copied()
+    }
+
     /// What became of each log, as of when the report was made: a log that timed out is still being
     /// closed. `None` for a service started with
     /// [`ExecutionService::start`](crate::ExecutionService::start), and if the log step did not
@@ -1161,12 +1185,13 @@ struct ShutdownRun {
     late_close: Option<Arc<LateCloser>>,
     /// Read from them as the result is published.
     log_outcomes: Option<LogOutcomes>,
+    operation_at_shutdown: Option<OperationAtShutdown>,
     /// Steps that ended with their own durable work not done.
     missed: Vec<ShutdownStep>,
     /// Read from it as the result is published, like `steps_finished_late`.
     durable_work_settled: Option<bool>,
     steps_finished_late: Option<Vec<ShutdownStep>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     faults: Vec<FaultPoint>,
     /// Entered by the first fault to fire, before it panics.
     #[cfg(test)]
@@ -1187,7 +1212,7 @@ enum StepProgress {
 }
 
 /// Where a test can make the coordinator itself panic. Each armed point fires once.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-selectors"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FaultPoint {
     Leadership,
@@ -1255,10 +1280,11 @@ impl ShutdownCoordinator {
                     logs: None,
                     late_close: None,
                     log_outcomes: None,
+                    operation_at_shutdown: None,
                     missed: Vec::new(),
                     durable_work_settled: None,
                     steps_finished_late: None,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "host-selectors"))]
                     faults: Vec::new(),
                     #[cfg(test)]
                     fault_hold: None,
@@ -1386,6 +1412,7 @@ impl ShutdownCoordinator {
             steps_finished_late: run.steps_finished_late.clone(),
             release_status: run.release_status,
             log_outcomes: run.log_outcomes,
+            operation_at_shutdown: run.operation_at_shutdown.map(Box::new),
         }
     }
 
@@ -1397,7 +1424,7 @@ impl ShutdownCoordinator {
         *actions.slot(step) = Some(action);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     pub(crate) fn arm_fault_for_test(&self, point: FaultPoint) {
         lock_run(&self.inner).faults.push(point);
     }
@@ -1417,20 +1444,42 @@ impl ShutdownCoordinator {
         lock_run(&self.inner).faults.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-selectors"))]
     fn fault_point(&self, point: FaultPoint) {
-        let hold = {
+        {
             let mut run = lock_run(&self.inner);
             let Some(index) = run.faults.iter().position(|armed| *armed == point) else {
                 return;
             };
             run.faults.remove(index);
-            run.fault_hold.take()
-        };
-        if let Some(gate) = hold {
-            gate.enter();
+            #[cfg(test)]
+            if let Some(gate) = run.fault_hold.take() {
+                drop(run);
+                gate.enter();
+            }
         }
-        panic!("injected coordinator panic at {point:?}");
+        #[cfg(feature = "host-selectors")]
+        let what = std::hint::black_box(crate::host::seam_texts::COORDINATOR_PANIC);
+        #[cfg(not(feature = "host-selectors"))]
+        let what = "injected coordinator panic";
+        panic!("{what} at {point:?}");
+    }
+
+    /// Let `step` do its work and then report that it failed. Only before shutdown has begun.
+    #[cfg(any(test, feature = "host-selectors"))]
+    pub(crate) fn fail_step_for_test(&self, step: ShutdownStep) {
+        let mut run = lock_run(&self.inner);
+        let actions = run.actions.as_mut().expect("shutdown has not begun");
+        let slot = actions.slot(step);
+        let mut real = slot.take().expect("every step has its action");
+        *slot = Some(Box::new(move || {
+            real()?;
+            #[cfg(feature = "host-selectors")]
+            let what = std::hint::black_box(crate::host::seam_texts::STEP_FAILURE);
+            #[cfg(not(feature = "host-selectors"))]
+            let what = "injected";
+            Err(ShutdownActionError::new(what))
+        }));
     }
 
     /// Replace exactly one action slot of an already-built, otherwise-real coordinator (Phase 5
@@ -1509,7 +1558,7 @@ impl ShutdownCoordinator {
         // Leader: drive all nine steps outside the `run` lock, then publish and store the result.
         let guard = LeaderGuard(self);
         let first = catch_unwind(AssertUnwindSafe(|| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "host-selectors"))]
             self.fault_point(FaultPoint::Leadership);
             self.run_shutdown(&mut actions, None)
         }));
@@ -1544,11 +1593,11 @@ impl ShutdownCoordinator {
             };
             let outcome = match progress {
                 StepProgress::NotStarted => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "host-selectors"))]
                     self.fault_point(FaultPoint::BeforeCore(step));
                     let core_ok = self.run_core(step);
                     lock_run(&self.inner).progress = StepProgress::CoreDone(core_ok);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "host-selectors"))]
                     self.fault_point(FaultPoint::AfterCore(step));
                     self.invoke(step, core_ok, actions)
                 }
@@ -1557,10 +1606,10 @@ impl ShutdownCoordinator {
                 StepProgress::Started => ShutdownStepOutcome::Panicked,
                 StepProgress::Returned(outcome) => outcome,
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "host-selectors"))]
             self.fault_point(FaultPoint::BeforeBarrier(step));
             let outcome = self.finish_step(step, outcome);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "host-selectors"))]
             self.fault_point(FaultPoint::AfterFinish(step));
             self.record_barrier(step, outcome);
         }
@@ -1601,7 +1650,7 @@ impl ShutdownCoordinator {
         } else {
             ShutdownStepOutcome::Panicked
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "host-selectors"))]
         self.fault_point(FaultPoint::ActionReturned(step));
         lock_run(&self.inner).progress = StepProgress::Returned(outcome.clone());
         outcome
@@ -1677,6 +1726,9 @@ impl ShutdownCoordinator {
             (run.durable.clone(), run.missed.clone())
         };
         let settled = durable.as_ref().map(|durable| durable.settled());
+        let operation = durable
+            .as_ref()
+            .and_then(|durable| durable.operation_at_shutdown());
         let release = lock_run(&self.inner).release.clone();
         let release_status = release.map(|release| release.status());
         let logs = lock_run(&self.inner).logs.clone();
@@ -1694,6 +1746,7 @@ impl ShutdownCoordinator {
             run.release_status = release_status;
             run.log_outcomes = log_outcomes;
             run.writes_at_shutdown = writes;
+            run.operation_at_shutdown = operation;
             #[cfg(test)]
             if let Some(gate) = run.publish_hold.take() {
                 gate.enter();
@@ -1766,12 +1819,11 @@ impl ShutdownCoordinator {
             run.progress = StepProgress::NotStarted;
         }
         #[cfg(test)]
-        {
-            self.inner
-                .lifecycle
-                .emit_event(TestEvent::BarrierRecorded(barrier));
-            self.fault_point(FaultPoint::BarrierRecorded(step));
-        }
+        self.inner
+            .lifecycle
+            .emit_event(TestEvent::BarrierRecorded(barrier));
+        #[cfg(any(test, feature = "host-selectors"))]
+        self.fault_point(FaultPoint::BarrierRecorded(step));
     }
 
     /// Construct a coordinator around a fresh, standalone, hook-bearing `Lifecycle`. Phase 5 Slice
@@ -2149,6 +2201,28 @@ mod phase5_tests {
             send(&tx, TestEvent::ActionCompleted(step));
             Ok(())
         })
+    }
+
+    #[test]
+    fn registered_work_is_cancelled_newest_first() {
+        let lifecycle = Lifecycle::new();
+        let cancelled = Arc::new(Mutex::new(Vec::new()));
+        let work: Vec<_> = (0..3)
+            .map(|registered| {
+                let token = CancellationToken::new();
+                let seen = Arc::clone(&cancelled);
+                let subscription = token.register(move || seen.lock().unwrap().push(registered));
+                let registration = lifecycle
+                    .register_work(WorkKind::PlainWrite, token)
+                    .expect("admitted");
+                (registration, subscription)
+            })
+            .collect();
+
+        assert!(lifecycle.cancel_registered_work());
+
+        assert_eq!(*cancelled.lock().unwrap(), [2, 1, 0]);
+        drop(work);
     }
 
     #[test]
@@ -3336,6 +3410,7 @@ mod phase5_tests {
                     steps_finished_late: None,
                     release_status: None,
                     log_outcomes: None,
+                    operation_at_shutdown: None,
                 };
                 let expected = (result, report);
 
@@ -3533,6 +3608,7 @@ mod phase5_tests {
                 steps_finished_late: None,
                 release_status: None,
                 log_outcomes: None,
+                operation_at_shutdown: None,
             };
 
             assert!(leader.is_err(), "the second unwind reaches the leader");

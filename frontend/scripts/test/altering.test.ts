@@ -28,7 +28,7 @@ describe('the altering relay', () => {
 
   it('ends no answer it holds, and gives it no length', async () => {
     await closing(async ({ listen }) => {
-      const sent = '{"format_version":2}\n';
+      const sent = '{"format_version":3}\n';
       const database = await listen((_, answer) => {
         answer.writeHead(200, { 'Content-Length': sent.length }).end(sent);
       });
@@ -39,7 +39,7 @@ describe('the altering relay', () => {
       let ended = false;
       answer.on('end', () => (ended = true)).on('error', () => {});
       const [first] = await once(answer, 'data');
-      expect(String(first)).toBe('{"format_version":3}\n');
+      expect(String(first)).toBe('{"format_version":4}\n');
       expect(answer.headers['content-length']).toBeUndefined();
       // Another round to the relay and back, after which an ending would have been here.
       await (await fetch(`${relay}/other`, { signal: AbortSignal.timeout(10_000) })).text();

@@ -1,5 +1,6 @@
 //! Criterion 2a: `decode_request` precedence (spec :210-235) and request encoding.
 
+use grax_wire::WIRE_VERSION;
 use std::collections::BTreeMap;
 
 use grax_core::ErrorCode;
@@ -22,7 +23,7 @@ fn body(fields: Value, remove: &[&str]) -> String {
         "params": {},
         "mode": "read",
         "framing": "json",
-        "format_version": 2,
+        "format_version": 3,
     });
     let object = base.as_object_mut().expect("object");
     object.extend(fields.as_object().expect("object").clone());
@@ -46,7 +47,7 @@ fn nested_list(depth: usize) -> String {
 
 #[test]
 fn version_is_checked_before_any_structural_decode() {
-    for version in [1, 3, u32::MAX] {
+    for version in [1, WIRE_VERSION.0 - 1, WIRE_VERSION.0 + 1, u32::MAX] {
         // phase5_gate.rs:614-617: no handle and an unknown tag in params.
         let gate = format!(
             r#"{{"statement":"RETURN 1","params":{{"p":{{"$grax":"unknown","v":0}}}},"mode":"read","framing":"json","format_version":{version}}}"#
@@ -90,18 +91,18 @@ fn syntax_and_probe_failures_are_codec() {
         // phase5_gate.rs:3808: 3 MiB of `x`.
         "x".repeat(3 << 20),
         // An oversized param in a truncated document: syntax wins over the size preflight.
-        format!(r#"{{"format_version":2,"query_handle":"{HANDLE}","params":{{"p":"{big}"}}"#),
+        format!(r#"{{"format_version":3,"query_handle":"{HANDLE}","params":{{"p":"{big}"}}"#),
         // An unequal version with a syntax error (U-23).
         r#"{"format_version":1,"statement":}"#.to_owned(),
-        r#"{"format_version":3} trailing"#.to_owned(),
+        r#"{"format_version":4} trailing"#.to_owned(),
         body(json!({}), &["format_version"]),
         body(json!({"format_version": null}), &[]),
-        body(json!({"format_version": "2"}), &[]),
+        body(json!({"format_version": "3"}), &[]),
         body(json!({"format_version": -2}), &[]),
-        body(json!({"format_version": 2.0}), &[]),
+        body(json!({"format_version": 3.0}), &[]),
         body(json!({"format_version": 4_294_967_298_u64}), &[]),
         body(json!({"format_version": [2]}), &[]),
-        r#"{"format_version":2,"format_version":2}"#.to_owned(),
+        r#"{"format_version":3,"format_version":3}"#.to_owned(),
         "[2]".to_owned(),
         " \n[2]".to_owned(),
         "2".to_owned(),
@@ -117,7 +118,7 @@ fn syntax_and_probe_failures_are_codec() {
         );
     }
     let invalid_utf8 = [
-        b"{\"format_version\":2,\"statement\":\"".as_slice(),
+        b"{\"format_version\":3,\"statement\":\"".as_slice(),
         &[0xFF, b'"', b'}'],
     ]
     .concat();
@@ -240,13 +241,13 @@ fn requested_deadline_matrix() {
         r#"{"timeout_ms":5,"clamped":false}"#,
     ] {
         let text = format!(
-            r#"{{"query_handle":"{HANDLE}","requested_deadline":{deadline},"statement":"RETURN 1","params":{{}},"mode":"read","framing":"json","format_version":2}}"#
+            r#"{{"query_handle":"{HANDLE}","requested_deadline":{deadline},"statement":"RETURN 1","params":{{}},"mode":"read","framing":"json","format_version":3}}"#
         );
         let result = decode(&text);
         assert!(is_codec(&result), "{deadline}: {result:?}");
     }
     let duplicate = format!(
-        r#"{{"query_handle":"{HANDLE}","requested_deadline":{{"timeout_ms":1,"timeout_ms":2}},"statement":"RETURN 1","params":{{}},"mode":"read","framing":"json","format_version":2}}"#
+        r#"{{"query_handle":"{HANDLE}","requested_deadline":{{"timeout_ms":1,"timeout_ms":2}},"statement":"RETURN 1","params":{{}},"mode":"read","framing":"json","format_version":3}}"#
     );
     assert_eq!(decode(&duplicate), Err(WireError::DuplicateKey));
 }
@@ -289,7 +290,7 @@ fn statement_mode_and_framing() {
         assert!(is_codec(&result), "{text}: {result:?}");
     }
     let duplicate = format!(
-        r#"{{"query_handle":"{HANDLE}","statement":"a","statement":"b","params":{{}},"mode":"read","framing":"json","format_version":2}}"#
+        r#"{{"query_handle":"{HANDLE}","statement":"a","statement":"b","params":{{}},"mode":"read","framing":"json","format_version":3}}"#
     );
     assert_eq!(decode(&duplicate), Err(WireError::DuplicateKey));
 }
@@ -300,7 +301,7 @@ fn precedence_pairs() {
     let duplicate_param = r#"{"p":1,"p":2}"#;
     let raw = |handle: &str, deadline: &str, mode: &str, extra: &str, params: &str| {
         format!(
-            r#"{{"query_handle":{handle},"requested_deadline":{deadline},"statement":"RETURN 1","params":{params},"mode":{mode},"framing":"json"{extra},"format_version":2}}"#
+            r#"{{"query_handle":{handle},"requested_deadline":{deadline},"statement":"RETURN 1","params":{params},"mode":{mode},"framing":"json"{extra},"format_version":3}}"#
         )
     };
     let good = format!("\"{HANDLE}\"");
@@ -350,7 +351,7 @@ fn precedence_pairs() {
 fn params_are_strict_cells() {
     let with_params = |params: &str| {
         format!(
-            r#"{{"query_handle":"{HANDLE}","requested_deadline":null,"statement":"RETURN $p","params":{params},"mode":"read","framing":"json","format_version":2}}"#
+            r#"{{"query_handle":"{HANDLE}","requested_deadline":null,"statement":"RETURN $p","params":{params},"mode":"read","framing":"json","format_version":3}}"#
         )
     };
     assert_eq!(
@@ -431,7 +432,7 @@ fn request_encodes_held_version_and_consumer_keys() {
     assert_eq!(
         encoded,
         format!(
-            r#"{{"query_handle":"{HANDLE}","requested_deadline":null,"statement":"CREATE (n:Person) RETURN n","params":{{}},"mode":"write","framing":"json","format_version":2}}"#
+            r#"{{"query_handle":"{HANDLE}","requested_deadline":null,"statement":"CREATE (n:Person) RETURN n","params":{{}},"mode":"write","framing":"json","format_version":3}}"#
         )
     );
     assert_eq!(decode_request(encoded.as_bytes()), Ok(request.clone()));

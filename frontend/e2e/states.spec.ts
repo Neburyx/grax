@@ -13,23 +13,23 @@ import {
   encodeCancelRequest,
 } from '@grax/wire';
 import { expect, type Page } from '@playwright/test';
+import { HARNESS } from '../scripts/outputs.ts';
 import { REPOSITORY } from '../scripts/repository.ts';
 import { closing, type Own } from './closing.ts';
 import { forwarder, OCCUPANTS, occupy } from './occupy.ts';
 import { ended, rows, submit } from './page.ts';
 import { loadPage, test } from './served.ts';
-import { buildServer, startServer } from './server.ts';
+import { serverProgram, startServer } from './server.ts';
 import { staticServer } from './static-server.ts';
 import { storedOnce } from './stored.ts';
 
-const DIST = join(REPOSITORY, 'target/frontend/dist');
 const BROKEN = /^request failed: .*\/query net::ERR_INCOMPLETE_CHUNKED_ENCODING$/;
 
 let program: string;
 test.beforeAll(() => {
   // The first build of the server takes minutes.
   test.setTimeout(1_800_000);
-  program = buildServer(REPOSITORY, join(REPOSITORY, 'target/frontend/cargo'));
+  program = serverProgram(REPOSITORY, join(REPOSITORY, 'target/frontend/cargo'));
 });
 
 /** Closes what the case has left open: one that runs out of time may never come to do it itself. */
@@ -72,7 +72,7 @@ async function queued(own: Own, page: Page, mode: 'read' | 'auto', replace?: [st
   own.later(() => database.stop());
   const between = forwarder(database.origin, { replace });
   own.later(async () => between.close());
-  const served = await staticServer(DIST, await own.listen(between.listener));
+  const served = await staticServer(HARNESS, await own.listen(between.listener));
   own.later(() => served.close());
   const front = { ...served, database: database.origin };
   // The browser writes nothing to the console for a 503 or a 504 that a worker is given.
@@ -157,7 +157,7 @@ test('a queued read that Stop cancels is stopped, in the words of the server', a
     expect(answered(rig, 503)).toStrictEqual({
       kind: 'terminal',
       handle: rig.handle(),
-      effectiveDeadline: { timeoutMs: 30_000n, clamped: false },
+      effectiveDeadline: { timeoutMs: 300_000n, clamped: false },
       body: { kind: 'reason', reason: 'cancelled', rowsReturned: 0n },
     });
     expect(await rows(page)).toEqual([]);
@@ -175,7 +175,7 @@ test('a queued read that Stop cancels is stopped, in the words of the server', a
 test('a queued statement past its deadline on the server says so', async ({ page }) => {
   test.setTimeout(120_000);
   await cased(async (own) => {
-    // Sooner than the page can ask: only a run that may write sends a deadline, of 20 s at least.
+    // Sooner than the page can ask: a run that may write sends 20 s at least.
     const rig = await queued(own, page, 'auto', ['"timeout_ms":20000', '"timeout_ms":8000']);
     expect(rig.between.replaced()).toBe(1);
     const end = group(15_000, 'the statement ends', rig.whole);
@@ -192,7 +192,7 @@ test('a queued statement past its deadline on the server says so', async ({ page
     });
     expect(await rows(page)).toEqual([]);
     await over(page, rig, end);
-    // The further run is a read, which sends no deadline.
+    // The further run is a read, whose deadline is another and is not replaced.
     expect(rig.between.replaced()).toBe(1);
     await rig.asked('POST /query 504', 'POST /query');
   });
@@ -202,7 +202,7 @@ test('a write whose answer breaks off is unknown, and was stored', async ({ page
   await cased(async (own) => {
     const between = forwarder(site.database, { breakAt: 20 });
     own.later(async () => between.close());
-    const served = await staticServer(DIST, await own.listen(between.listener));
+    const served = await staticServer(HARNESS, await own.listen(between.listener));
     own.later(() => served.close());
     const asked = await loadPage(page, { ...served, database: site.database }, [BROKEN]);
     const m = `m${randomUUID().replaceAll('-', '')}`;

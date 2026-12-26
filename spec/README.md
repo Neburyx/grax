@@ -1,8 +1,7 @@
 # Grax specifications (`spec/`)
 
-These are the **frozen semantics and contracts** of Grax, written *before* the engine code. The code
-implements and tests against them; they change only via a documented decision (an ADR amendment),
-never silently.
+These are the **contracts** of Grax. The code is tested against them, and they change only by a
+documented decision, never silently.
 
 The storage engine is RocksDB. `main` is a pre-release line: Grax is not yet production-qualified.
 
@@ -10,6 +9,8 @@ The storage engine is RocksDB. `main` is a pre-release line: Grax is not yet pro
 |------|------|-------------|
 | [value-semantics.md](value-semantics.md) | the three `Value` regimes (predicate-eq / total-order / grouping-hash), unified exact numeric model (no `f64` coercion), null/missing/special-float rules, indexable types + collation + `max_index_key_bytes` | `grax-core`, the `OrderKey` codec, the executor |
 | [resultcell-semantics.md](resultcell-semantics.md) | recursive `ResultCell`, entity identity (UUID-led), cross-category total order, cross-lineage, recursive normalization, max nesting depth | `grax-core`, `EvalCell`, the executor, the wire format |
+| [query-language.md](query-language.md) | the accepted syntax, its errors and its limits | the lexer, parser and binder |
+| [wire-format.md](wire-format.md) | value encoding, requests and answers, errors, plan documents, the gRPC form | `grax-wire`, the server, clients |
 | [aggregate-semantics.md](aggregate-semantics.md) | the six aggregates and every edge case (null elimination, empty, promotion, overflow, `NaN`, mixed-type `min`/`max`, `collect`) | the executor |
 | [durability.md](durability.md) | storage model, `Immediate` durability, ACID (declared model), lifecycle (compaction; online backup by checkpoint and its cost; migration as planned, not available), ownership, admission, bounded writes, provisional constants | storage, the index scheduler, the server |
 | [perf-contract.md](perf-contract.md) | hard floors vs aspirational targets, datasets, workloads, the per-`Database` memory budget | benchmarks and perf gates |

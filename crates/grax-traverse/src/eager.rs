@@ -13,12 +13,16 @@ use crate::frame::{Frame, FrameSnapshot};
 use crate::profile::ProfileSink;
 
 /// Buffers every input row under `EagerFrontier` before emitting the first, and drops its input
-/// once drained, so the input's cursors are released before any downstream write runs.
+/// once drained, so the input's cursors are released before any downstream write runs. An emitted
+/// row stays charged until the next pull; the pull that finds no more rows clears the frame's
+/// slots before releasing the last.
 pub struct Eager<'t, P> {
     id: OpId,
     input: Option<Box<dyn Operator<P> + 't>>,
     buffered: VecDeque<(FrameSnapshot, usize)>,
     reservation: Option<Reservation>,
+    /// The bytes still charged for the row in the frame.
+    emitted: usize,
 }
 
 impl<'t, P> Eager<'t, P> {
@@ -28,6 +32,7 @@ impl<'t, P> Eager<'t, P> {
             input: Some(input),
             buffered: VecDeque::new(),
             reservation: None,
+            emitted: 0,
         }
     }
 }
@@ -64,13 +69,17 @@ impl<P: ProfileSink> Operator<P> for Eager<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         self.drain(frame, ctx)?;
         let Some((snapshot, bytes)) = self.buffered.pop_front() else {
-            self.reservation = None;
+            if self.reservation.is_some() {
+                frame.clear_slots();
+                self.reservation = None;
+            }
             return Ok(false);
         };
-        frame.restore(snapshot);
         if let Some(reservation) = self.reservation.as_mut() {
-            reservation.shrink(bytes);
+            reservation.shrink(self.emitted);
         }
+        frame.restore(snapshot);
+        self.emitted = bytes;
         ctx.profile().record_row(self.id);
         Ok(true)
     }
@@ -250,11 +259,16 @@ mod tests {
 
         let mut eager = Eager::new(EAGER, Box::new(Rows::new(SRC, 3)));
         assert!(eager.next(&mut frame, &ctx).expect("emit"));
+        assert_eq!(
+            gov.in_use_by(MemoryOwner::EagerFrontier),
+            m[0] + m[1] + m[2]
+        );
+        assert!(eager.next(&mut frame, &ctx).expect("emit"));
         assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), m[1] + m[2]);
         assert!(eager.next(&mut frame, &ctx).expect("emit"));
         assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), m[2]);
-        assert!(eager.next(&mut frame, &ctx).expect("emit"));
-        assert_eq!(gov.in_use(), 0, "released by the last emit");
+        assert!(!eager.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0, "released by the pull after the last row");
 
         let mut eager = Eager::new(EAGER, Box::new(Rows::new(SRC, 3)));
         assert!(eager.next(&mut frame, &ctx).expect("emit"));
@@ -420,5 +434,34 @@ mod tests {
         assert_eq!(live_cursors(), 0);
         assert_eq!(frame.node_at(0).expect("node"), ids[1]);
         assert!(!eager.next(&mut frame, &ctx).expect("end"));
+    }
+
+    #[test]
+    fn an_emitted_row_stays_charged_until_the_next_pull() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let held = || gov.in_use_by(MemoryOwner::EagerFrontier);
+        let big = |n| EvalCell::List(vec![EvalCell::Value(Value::Int(1)); n]);
+        let (src, _) = scripted(vec![big(1000), big(500)]);
+        let mut eager = Eager::new(EAGER, Box::new(src));
+        let mut frame = Frame::new(1, 0);
+
+        assert!(eager.next(&mut frame, &ctx).expect("first"));
+        let first = frame.measured_bytes().expect("measure");
+        let both = held();
+        assert!(eager.next(&mut frame, &ctx).expect("second"));
+        let second = frame.measured_bytes().expect("measure");
+        assert_eq!(both, first + second, "the emitted row is still charged");
+        assert_eq!(held(), second, "the first row left at this pull");
+
+        assert!(!eager.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0);
+        assert!(matches!(frame.get(0), EvalCell::Empty));
+        frame.set_slot(0, EvalCell::NodeRef(NodeId(7)));
+        for _ in 0..2 {
+            assert!(!eager.next(&mut frame, &ctx).expect("past the end"));
+            assert!(matches!(frame.get(0), EvalCell::NodeRef(NodeId(7))));
+        }
     }
 }

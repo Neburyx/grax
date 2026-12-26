@@ -160,7 +160,7 @@ fn seed(db: &Database, indexed: bool) {
 }
 
 /// The shared shape of an "admitted but awaiting Slice 3" outcome: binds, keeps its generator in
-/// the physical plan under the marker, and refuses at execution with the independent-anchor reason
+/// the physical plan under the marker, and refuses at execution with the missing index
 /// — never a panic, never an empty success.
 fn assert_admitted_but_slice3_deferred(db: &Database, src: &str, also_expect: &[&str]) {
     let names = plan_names(db, src);
@@ -181,10 +181,7 @@ fn assert_admitted_but_slice3_deferred(db: &Database, src: &str, also_expect: &[
 
     let p = rows(vec![Value::Str("a".into()), Value::Str("b".into())]);
     match run(db, src, &p) {
-        Err(ExecError::Unsupported(reason)) => assert!(
-            reason.contains("independently anchored"),
-            "{src}: must refuse with the stable Slice-3 independent-anchor reason, got {reason:?}"
-        ),
+        Err(ExecError::MissingIndex(names)) => assert_eq!(names, ":Person(key)", "{src}"),
         Ok(rs) => panic!(
             "{src}: must not silently succeed -- a spurious empty/partial success is exactly the \
              wrong outcome here, got {} rows",

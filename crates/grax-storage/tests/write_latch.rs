@@ -80,6 +80,7 @@ fn a_store_level_commit_status_refuses_every_later_write_until_reopen() {
         plan.arm_next_commit_failure_with_status(kind, message);
         let first = write_node(db).expect_err("the armed status fails the commit");
         assert!(classified(&first), "{message}: {first:?}");
+        assert_eq!(first.code(), code, "the write that failed: {message}");
 
         let seq = db.commit_seq().unwrap();
         plan.arm_next_commit_failure_with_payload("still armed");
@@ -105,7 +106,7 @@ fn a_store_level_commit_status_refuses_every_later_write_until_reopen() {
         ];
         for (entrance, result) in refusals {
             let error = result.expect_err(entrance);
-            assert_eq!(error.code(), code, "{entrance}");
+            assert_eq!(error.code(), ErrorCode::StorageUnavailable, "{entrance}");
             let cause = refused::<()>(Err(error), entrance);
             assert!(classified(&cause), "{entrance}: {cause:?}");
         }

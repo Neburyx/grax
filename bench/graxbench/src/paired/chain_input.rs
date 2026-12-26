@@ -143,6 +143,7 @@ mod tests {
     use crate::arm;
     use crate::paired::{
         drive::{self, tests::input, Input},
+        gate::Cell,
         second::{expected_state, Payload, Stream, TUNING},
         settings::Requested,
         tests::Scratch,
@@ -234,8 +235,13 @@ mod tests {
         let scratch = Scratch::new("chain-gapless");
         let path = loaded(&scratch);
         // The driver's own reading passes on this store against the stream's state.
-        let expected = drive::expect(&full().into(), &[]).unwrap();
-        drive::verify(&path, &settings(), &expected).unwrap();
+        let cell = Cell {
+            input: full().into(),
+            phases: Vec::new(),
+            ..drive::tests::cell(false)
+        };
+        let expected = drive::tests::expected(&cell);
+        drive::verify(&path, &drive::tests::asked(&cell), &expected).unwrap();
         let database = arm::open(&path, &settings()).unwrap();
         let none = Selection::none(EDGES).unwrap();
         assert_eq!(

@@ -260,13 +260,13 @@ fn a_log_writer_that_panics_writes_nothing_and_fails_the_run() {
             }));
             let fixture = Fixture::new();
             let (run, lines) = run_with_log_flush(&fixture, &[], Box::new(|| panic!("{SECRET}")));
-            assert_eq!(run.exit_class(), ExitClass::ShutdownStepFailed);
+            assert_eq!(run.exit_class(), ExitClass::TaskPanicked);
             assert_eq!(
                 lines[lines.len() - 3..],
                 [
-                    RELEASED.to_owned(),
-                    failed_log("panicked"),
-                    FAILED_RESULT.to_owned()
+                    RELEASED,
+                    "event=failed exit=task_panicked detail=log_close log=panicked health=healthy",
+                    "event=exit exit=task_panicked result=failed_steps release=released",
                 ]
             );
             assert_eq!(EARLIER.load(Ordering::SeqCst), 0);

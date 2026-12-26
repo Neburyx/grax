@@ -7,10 +7,8 @@
 //! mutation engine explores raw byte-level input space far longer, with a persisted corpus, versus
 //! proptest's bounded case count per `cargo test` run.
 //!
-//! **Not verified in the authoring environment** — this repo's Cargo registry mirror only proxies
-//! index metadata for brand-new crates; the actual `.crate` download for `libfuzzer-sys` resolves to
-//! `static.crates.io` directly, which the corporate network blocks (the same constraint
-//! `crates/grax-storage/fuzz/fuzz_targets/orderkey.rs` already documents). `#![forbid(unsafe_code)]`
+//! **Not verified in the authoring environment**, which could not download `libfuzzer-sys` (the same
+//! constraint `crates/grax-storage/fuzz/fuzz_targets/orderkey.rs` documents). `#![forbid(unsafe_code)]`
 //! is intentionally absent here for the identical reason `orderkey.rs` omits it:
 //! `libfuzzer-sys`'s own macro-generated `main` requires `unsafe` at its FFI boundary.
 

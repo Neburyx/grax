@@ -1,6 +1,7 @@
 //! Criterion 3: the admin and enumeration documents (spec :379-537), their strict decoders, and the
 //! U-35 stamping split.
 
+use grax_wire::WIRE_VERSION;
 use grax_wire::{
     decode_error_response, decode_index_ddl_request, decode_index_job, decode_index_list,
     decode_response, decode_schema_response, from_json, to_json, WireError, WireIndexDdlRequest,
@@ -9,23 +10,23 @@ use grax_wire::{
 };
 
 /// spec :384.
-const SPEC_REQUEST: &str = r#"{"label":"Person","property":"name","format_version":2}"#;
+const SPEC_REQUEST: &str = r#"{"label":"Person","property":"name","format_version":3}"#;
 
 /// spec :425.
-const SPEC_JOB: &str = r#"{"format_version":2,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}"#;
+const SPEC_JOB: &str = r#"{"format_version":3,"job_id":0,"kind":"create","index_id":0,"generation":0,"label":"Person","property":"name","state":"online","progress":"3"}"#;
 
 /// spec :486.
-const SPEC_LIST: &str = r#"{"format_version":2,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}"#;
+const SPEC_LIST: &str = r#"{"format_version":3,"indexes":[{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}]}"#;
 
 /// spec :517.
-const SPEC_SCHEMA: &str = r#"{"format_version":2,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}"#;
+const SPEC_SCHEMA: &str = r#"{"format_version":3,"labels":["Person"],"relationship_types":["KNOWS"],"property_keys":["name","age"]}"#;
 
 /// spec :537 (an ordinary error response).
 const SPEC_ERROR: &str =
-    r#"{"format_version":2,"code":"SYNTAX_ERROR","message":"The statement is not valid."}"#;
+    r#"{"format_version":3,"code":"SYNTAX_ERROR","message":"The statement is not valid."}"#;
 
 /// spec :409 (the `Ddl` success envelope the DDL wrappers return).
-const SPEC_DDL_ENVELOPE: &str = r#"{"format_version":2,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":0,"index_id":0,"generation":0,"state":"building"}}"#;
+const SPEC_DDL_ENVELOPE: &str = r#"{"format_version":3,"handle":null,"effective_deadline":null,"body":{"kind":"ddl","job_id":0,"index_id":0,"generation":0,"state":"building"}}"#;
 
 fn spec() -> String {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/wire-format.md");
@@ -330,14 +331,14 @@ fn version_is_checked_before_the_payload() {
         ("job", with_member(SPEC_JOB, "kind", r#""alter""#)),
         (
             "list",
-            r#"{"format_version":2,"indexes":[["Person","name",0,0,"online"]]}"#.to_owned(),
+            r#"{"format_version":3,"indexes":[["Person","name",0,0,"online"]]}"#.to_owned(),
         ),
         ("schema", with_member(SPEC_SCHEMA, "labels", "7")),
     ];
     for (name, text) in &malformed {
         let decode = probe(name);
         assert!(is_codec(&decode(text.as_bytes())), "{name}: {text}");
-        for version in [1, u32::MAX] {
+        for version in [1, WIRE_VERSION.0 - 1, u32::MAX] {
             let text = with_member(text, "format_version", &version.to_string());
             assert_eq!(
                 decode(text.as_bytes()),
@@ -359,7 +360,7 @@ fn version_is_checked_before_the_payload() {
             &b"{ not json"[..],
             b"",
             b"[2]",
-            br#"[{"format_version":2}]"#,
+            br#"[{"format_version":3}]"#,
             b"null",
             b"\xff",
         ] {
@@ -370,12 +371,12 @@ fn version_is_checked_before_the_payload() {
 
 #[test]
 fn descriptor_is_a_strict_unversioned_level() {
-    let wrap = |descriptor: &str| format!(r#"{{"format_version":2,"indexes":[{descriptor}]}}"#);
+    let wrap = |descriptor: &str| format!(r#"{{"format_version":3,"indexes":[{descriptor}]}}"#);
     let good =
         r#"{"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}"#;
     assert!(decode_index_list(wrap(good).as_bytes()).is_ok());
 
-    let versioned = r#"{"format_version":2,"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}"#;
+    let versioned = r#"{"format_version":3,"label":"Person","property":"name","index_id":0,"generation":0,"state":"online"}"#;
     let error = codec_text(decode_index_list(wrap(versioned).as_bytes()));
     assert!(!error.contains("format_version"), "{error}");
 
@@ -429,7 +430,7 @@ fn members_are_strict_at_every_level() {
         );
         // The version probe runs first and reports a repeated `format_version` through serde's
         // derived message, so it is `Codec` rather than `DuplicateKey` (as in W2's decoders).
-        let twice = golden.replacen('{', r#"{"format_version":2,"#, 1);
+        let twice = golden.replacen('{', r#"{"format_version":3,"#, 1);
         assert!(is_codec(&decode(twice.as_bytes())), "{name}");
 
         let top_members: Vec<&str> = match name {
@@ -453,22 +454,22 @@ fn members_are_strict_at_every_level() {
     }
 
     // Members in any order.
-    let reordered_request = r#"{"format_version":2,"property":"name","label":"Person"}"#;
+    let reordered_request = r#"{"format_version":3,"property":"name","label":"Person"}"#;
     assert_eq!(
         decode_index_ddl_request(reordered_request.as_bytes()).unwrap(),
         request()
     );
-    let reordered_job = r#"{"progress":"3","state":"online","property":"name","label":"Person","generation":0,"index_id":0,"kind":"create","job_id":0,"format_version":2}"#;
+    let reordered_job = r#"{"progress":"3","state":"online","property":"name","label":"Person","generation":0,"index_id":0,"kind":"create","job_id":0,"format_version":3}"#;
     assert_eq!(
         decode_index_job(reordered_job.as_bytes()).unwrap(),
         job(None, Some("3"))
     );
-    let reordered_list = r#"{"indexes":[{"state":"online","generation":0,"index_id":0,"property":"name","label":"Person"}],"format_version":2}"#;
+    let reordered_list = r#"{"indexes":[{"state":"online","generation":0,"index_id":0,"property":"name","label":"Person"}],"format_version":3}"#;
     assert_eq!(
         decode_index_list(reordered_list.as_bytes()).unwrap(),
         list(vec![descriptor(WireIndexState::Online)])
     );
-    let reordered_schema = r#"{"property_keys":["name","age"],"relationship_types":["KNOWS"],"labels":["Person"],"format_version":2}"#;
+    let reordered_schema = r#"{"property_keys":["name","age"],"relationship_types":["KNOWS"],"labels":["Person"],"format_version":3}"#;
     assert_eq!(
         decode_schema_response(reordered_schema.as_bytes()).unwrap(),
         schema()
@@ -514,12 +515,12 @@ fn members_are_strict_at_every_level() {
             assert!(is_codec(&decode_schema_response(text.as_bytes())), "{text}");
         }
     }
-    let empty = r#"{"format_version":2,"labels":[],"relationship_types":[],"property_keys":[]}"#;
+    let empty = r#"{"format_version":3,"labels":[],"relationship_types":[],"property_keys":[]}"#;
     assert!(decode_schema_response(empty.as_bytes()).is_ok());
-    let empty = r#"{"format_version":2,"indexes":[]}"#;
+    let empty = r#"{"format_version":3,"indexes":[]}"#;
     assert_eq!(decode_index_list(empty.as_bytes()).unwrap(), list(vec![]));
     for bad in ["null", "{}", r#""x""#] {
-        let text = format!(r#"{{"format_version":2,"indexes":{bad}}}"#);
+        let text = format!(r#"{{"format_version":3,"indexes":{bad}}}"#);
         assert!(is_codec(&decode_index_list(text.as_bytes())), "{text}");
     }
 }
@@ -546,13 +547,13 @@ fn held_versions_encode_per_document_kind() {
     // A request document encodes what it holds, so a client can send an unsupported version
     // (tests/phase5_gate.rs:9672-9679).
     let future = WireIndexDdlRequest {
-        format_version: WireVersion(3),
+        format_version: WireVersion(grax_wire::WIRE_VERSION.0 + 1),
         ..request()
     };
     let json = to_json(&future).unwrap();
     assert_eq!(
         json,
-        r#"{"label":"Person","property":"name","format_version":3}"#
+        r#"{"label":"Person","property":"name","format_version":4}"#
     );
     assert_eq!(
         decode_index_ddl_request(json.as_bytes()),

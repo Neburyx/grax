@@ -411,7 +411,7 @@ async fn an_http_write_answer_stays_charged_until_its_client_is_gone() {
         .await
         .expect("connect");
     let head = format!(
-        "POST /query HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+        "POST /query HTTP/1.1\r\nhost: localhost\r\nContent-Type: application/json\r\n\
          content-length: {}\r\n\r\n",
         body.len()
     );
@@ -514,7 +514,7 @@ fn an_answer_that_is_not_taken_does_not_keep_a_shutdown_from_finishing() {
             .await
             .expect("connect");
         let head = format!(
-            "POST /query HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+            "POST /query HTTP/1.1\r\nhost: localhost\r\nContent-Type: application/json\r\n\
              content-length: {}\r\n\r\n",
             body.len()
         );

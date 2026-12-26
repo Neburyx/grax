@@ -8,11 +8,12 @@ use std::path::Path;
 use std::process::Stdio;
 
 /// The test files, relative to the workspace root. Each is run as a script, so a missing file fails.
-pub const TEST_FILES: [&str; 8] = [
+pub const TEST_FILES: [&str; 9] = [
     "bench/py/test_claim_sweep.py",
     "bench/py/test_run_admit.py",
     "bench/py/test_run_attempts.py",
     "bench/py/test_run_conditions.py",
+    "bench/py/test_run_machine.py",
     "bench/py/test_run_plan.py",
     "bench/py/test_run_sets.py",
     "bench/py/test_run_shapes.py",

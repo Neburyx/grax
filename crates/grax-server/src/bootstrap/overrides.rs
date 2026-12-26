@@ -113,6 +113,7 @@ pub(super) struct DecodedOverrides {
     pub(super) default_deadline_ms: Option<u64>,
     pub(super) max_deadline_ms: Option<u64>,
     pub(super) shutdown_ms: [Option<u64>; SHUTDOWN_KEY_COUNT],
+    pub(super) slow_client_timeout_ms: Option<u64>,
 }
 
 pub(super) fn decode_overrides(
@@ -151,6 +152,10 @@ pub(super) fn decode_overrides(
                     }
                     ExtendedSlot::Shutdown(place) => {
                         decoded.shutdown_ms[place] =
+                            Some(input.value.parse().map_err(|_| invalid())?);
+                    }
+                    ExtendedSlot::SlowClientTimeout => {
+                        decoded.slow_client_timeout_ms =
                             Some(input.value.parse().map_err(|_| invalid())?);
                     }
                     // Set in the file only, so no override name leads here.
@@ -203,7 +208,7 @@ enum OverrideKey {
 
 /// Every name an override may have and the key it sets, at the position `decode_overrides` marks
 /// it as seen.
-const OVERRIDE_KEYS: [(&str, OverrideKey); 12] = {
+const OVERRIDE_KEYS: [(&str, OverrideKey); 13] = {
     use BootstrapConfigKey as Key;
     use BootstrapExtendedKey as Extended;
     use OverrideKey::{Extended as E, Schema as S};
@@ -229,6 +234,10 @@ const OVERRIDE_KEYS: [(&str, OverrideKey); 12] = {
             E(Extended::ShutdownRuntimeTeardownMs),
         ),
         ("shutdown.log_join_ms", E(Extended::ShutdownLogJoinMs)),
+        (
+            "server.slow_client_timeout_ms",
+            E(Extended::ServerSlowClientTimeoutMs),
+        ),
     ]
 };
 

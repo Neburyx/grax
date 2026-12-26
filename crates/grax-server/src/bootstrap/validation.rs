@@ -18,6 +18,8 @@ const MIN_SHUTDOWN_LIMIT: Duration = Duration::from_millis(1);
 const MAX_SHUTDOWN_LIMIT: Duration = Duration::from_secs(3600);
 const MIN_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(1);
 const MAX_CLOSE_TIME_LIMIT: Duration = Duration::from_secs(3600);
+const MIN_SLOW_CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_SLOW_CLIENT_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// A bounded bootstrap listener preflight failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,7 +73,8 @@ pub enum BootstrapValidationError {
     /// The explicit logging policy was invalid.
     Logging(BootstrapLoggingError),
     /// The query deadline policy was zero, unrepresentable or fractional, or a shutdown
-    /// limit was outside 1 ms to 1 h, or the close time limit outside 1 s to 1 h.
+    /// limit was outside 1 ms to 1 h, or the close time limit or the slow-client limit outside
+    /// 1 s to 1 h.
     DeadlinePolicy,
     /// The default query deadline that was set is above the maximum.
     DefaultDeadlineAboveMaximum,
@@ -272,6 +275,9 @@ pub(crate) fn classify_bootstrap(
         return Err(BootstrapValidationError::DeadlinePolicy.into());
     }
     if !(MIN_CLOSE_TIME_LIMIT..=MAX_CLOSE_TIME_LIMIT).contains(&config.close_time_limit) {
+        return Err(BootstrapValidationError::DeadlinePolicy.into());
+    }
+    if !(MIN_SLOW_CLIENT_TIMEOUT..=MAX_SLOW_CLIENT_TIMEOUT).contains(&config.slow_client_timeout) {
         return Err(BootstrapValidationError::DeadlinePolicy.into());
     }
 

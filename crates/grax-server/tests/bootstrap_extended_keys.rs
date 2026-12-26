@@ -69,7 +69,7 @@ impl Drop for Fixture {
 }
 
 /// Every extended key in the order it is reported.
-const ORDER: [BootstrapExtendedKey; 7] = [
+const ORDER: [BootstrapExtendedKey; 8] = [
     EXTENDED,
     BootstrapExtendedKey::ShutdownReaderDrainMs,
     BootstrapExtendedKey::ShutdownTransportJoinMs,
@@ -77,6 +77,7 @@ const ORDER: [BootstrapExtendedKey; 7] = [
     BootstrapExtendedKey::ShutdownLogJoinMs,
     BootstrapExtendedKey::StorageCloseTimeLimitMs,
     BootstrapExtendedKey::StorageBackupRoot,
+    BootstrapExtendedKey::ServerSlowClientTimeoutMs,
 ];
 
 /// The `shutdown` table's key names, their public keys and their default milliseconds.
@@ -214,12 +215,17 @@ fn one_layer_accepts_every_overrideable_key_at_once() {
         ("shutdown.transport_join_ms", "102"),
         ("shutdown.runtime_teardown_ms", "103"),
         ("shutdown.log_join_ms", "104"),
+        ("server.slow_client_timeout_ms", "1005"),
     ]
     .map(|(key, value)| BootstrapOverride::new(key, value));
     for (environment, cli) in [(&inputs[..], &[][..]), (&[][..], &inputs[..])] {
         let plan = fixture.resolve(None, environment, cli).unwrap();
         assert_eq!(plan.grpc_config().bind_addr, address(8002));
         assert_eq!(millis(plan.shutdown_limits()), [101, 102, 103, 104]);
+        assert_eq!(
+            plan.server_config().slow_client_timeout,
+            Duration::from_millis(1_005)
+        );
     }
 }
 
@@ -1034,4 +1040,154 @@ fn a_backup_root_is_reported_redacted_and_changes_the_digest_only_when_set() {
         .find(|entry| entry.key() == BACKUP)
         .unwrap();
     assert_eq!(entry.sensitivity(), BootstrapSensitivity::Redacted);
+}
+
+const SLOW_KEY: &str = "server.slow_client_timeout_ms";
+const SLOW: BootstrapExtendedKey = BootstrapExtendedKey::ServerSlowClientTimeoutMs;
+
+#[test]
+fn each_layer_supplies_the_slow_client_limit_and_the_higher_layer_wins() {
+    let fixture = Fixture::new();
+    let selected = file("slow_client_timeout_ms = 8001");
+    let without_key = file("listen = \"127.0.0.1:7474\"");
+    let environment = [BootstrapOverride::new(SLOW_KEY, "8002")];
+    let cli = [BootstrapOverride::new(SLOW_KEY, "8003")];
+    let cases: [(Option<&str>, &[_], &[_], u64, BootstrapValueSource); 6] = [
+        (
+            None,
+            &[],
+            &[],
+            30_000,
+            BootstrapValueSource::CompiledDefault,
+        ),
+        (
+            Some(&without_key),
+            &[],
+            &[],
+            30_000,
+            BootstrapValueSource::CompiledDefault,
+        ),
+        (
+            Some(&selected),
+            &[],
+            &[],
+            8001,
+            BootstrapValueSource::SelectedFile,
+        ),
+        (
+            Some(&selected),
+            &environment,
+            &[],
+            8002,
+            BootstrapValueSource::Environment,
+        ),
+        (None, &[], &cli, 8003, BootstrapValueSource::Cli),
+        (
+            Some(&selected),
+            &environment,
+            &cli,
+            8003,
+            BootstrapValueSource::Cli,
+        ),
+    ];
+    for (selected, environment, cli, milliseconds, source) in cases {
+        let plan = fixture.resolve(selected, environment, cli).unwrap();
+        assert_eq!(
+            plan.server_config().slow_client_timeout,
+            Duration::from_millis(milliseconds)
+        );
+        assert_eq!(source_of(&plan, SLOW), source);
+    }
+}
+
+#[test]
+fn the_slow_client_limit_is_accepted_at_both_bounds_and_refused_outside() {
+    let fixture = Fixture::new();
+    for (value, accepted) in [
+        (0, false),
+        (999, false),
+        (1_000, true),
+        (3_600_000, true),
+        (3_600_001, false),
+    ] {
+        let selected = file(&format!("slow_client_timeout_ms = {value}"));
+        let text = value.to_string();
+        let supplied = [BootstrapOverride::new(SLOW_KEY, &text)];
+        for plan in [
+            fixture.resolve(Some(&selected), &[], &[]),
+            fixture.resolve(None, &supplied, &[]),
+            fixture.resolve(None, &[], &supplied),
+        ] {
+            match plan {
+                Ok(plan) => {
+                    assert!(accepted, "{value} was accepted");
+                    assert_eq!(
+                        plan.server_config().slow_client_timeout,
+                        Duration::from_millis(value)
+                    );
+                }
+                Err(error) => {
+                    assert!(!accepted, "{value} was refused");
+                    assert_eq!(error, BootstrapValidationError::DeadlinePolicy);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bad_slow_client_limit_names_its_key_and_shows_nothing_supplied() {
+    for (body, kind) in [
+        (
+            "slow_client_timeout_ms = \"secret_value\"",
+            BootstrapConfigErrorKind::InvalidType,
+        ),
+        (
+            "slow_client_timeout_ms = -2718281",
+            BootstrapConfigErrorKind::InvalidValue,
+        ),
+        (
+            "slow_client_timeout_ms = 2718282\nslow_client_timeout_ms = 2718283",
+            BootstrapConfigErrorKind::DuplicateKey,
+        ),
+    ] {
+        let error = parse_bootstrap_file_layer(&file(body)).unwrap_err();
+        assert_eq!(error.kind(), kind, "{body}");
+        assert_eq!(error.key(), BootstrapConfigKey::Server);
+        assert_eq!(error.extended_key(), Some(SLOW));
+        let rendered = format!("{error} {error:?}");
+        assert!(error
+            .to_string()
+            .ends_with("at server.slow_client_timeout_ms"));
+        assert!(!rendered.contains("secret_value"), "{rendered}");
+        assert!(!rendered.contains("271828"), "{rendered}");
+    }
+
+    let fixture = Fixture::new();
+    let supplied = [BootstrapOverride::new(SLOW_KEY, "secret_value")];
+    let Err(BootstrapValidationError::Override(error)) = fixture.resolve(None, &[], &supplied)
+    else {
+        panic!("an override that is not a number was accepted");
+    };
+    assert_eq!(error.kind(), BootstrapOverrideErrorKind::InvalidType);
+    assert_eq!(error.extended_key(), Some(SLOW));
+}
+
+#[test]
+fn a_changed_slow_client_limit_changes_the_digest_and_needs_a_restart() {
+    let fixture = Fixture::new();
+    let effective = |body: &str| {
+        fixture
+            .resolve(Some(&file(body)), &[], &[])
+            .unwrap()
+            .effective_config()
+    };
+    let active = effective("slow_client_timeout_ms = 30000");
+    let candidate = effective("slow_client_timeout_ms = 60000");
+
+    assert_ne!(active.digest(), candidate.digest());
+    let diff = compare_restart_required(&active, &candidate);
+    assert!(diff.is_required());
+    assert_eq!(diff.changed_keys(), &[]);
+    assert_eq!(diff.extended_changes(), &[SLOW]);
 }

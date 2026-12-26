@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::defaults::DEFAULT_SLOW_CLIENT_TIMEOUT;
 use super::parser::{ExtendedSlot, EXTENDED_VALUE_KEYS};
 use super::{
     BootstrapConfigKey, BootstrapExtendedKey, BootstrapLogDestination, BootstrapLogFormat,
@@ -189,6 +190,7 @@ pub(super) struct EffectiveIdentity {
     shutdown: BootstrapShutdownLimits,
     close_time_limit: Duration,
     backup_root: Option<PathBuf>,
+    slow_client_timeout: Duration,
 }
 
 impl EffectiveIdentity {
@@ -222,6 +224,9 @@ impl EffectiveIdentity {
             ExtendedSlot::Shutdown(place) => self.shutdown.0[place] != other.shutdown.0[place],
             ExtendedSlot::CloseTimeLimit => self.close_time_limit != other.close_time_limit,
             ExtendedSlot::BackupRoot => self.backup_root != other.backup_root,
+            ExtendedSlot::SlowClientTimeout => {
+                self.slow_client_timeout != other.slow_client_timeout
+            }
         }
     }
 
@@ -265,8 +270,16 @@ impl EffectiveIdentity {
             }
         }
         for (index, key) in EXTENDED_VALUE_KEYS.into_iter().enumerate() {
-            // Hashed only when set, so a configuration without it keeps the digest it had.
-            if matches!(key.slot(), ExtendedSlot::BackupRoot) && self.backup_root.is_none() {
+            // Hashed only when set, or set away from the default, so a configuration without it
+            // keeps the digest it had.
+            let unset = match key.slot() {
+                ExtendedSlot::BackupRoot => self.backup_root.is_none(),
+                ExtendedSlot::SlowClientTimeout => {
+                    self.slow_client_timeout == DEFAULT_SLOW_CLIENT_TIMEOUT
+                }
+                _ => false,
+            };
+            if unset {
                 continue;
             }
             digest.field(&[(SCHEMA_V1_VALUE_KEYS.len() + index) as u8]);
@@ -274,6 +287,7 @@ impl EffectiveIdentity {
                 ExtendedSlot::GrpcListen => digest.field(self.grpc_listen.to_string().as_bytes()),
                 ExtendedSlot::Shutdown(place) => digest.duration_field(self.shutdown.0[place]),
                 ExtendedSlot::CloseTimeLimit => digest.duration_field(self.close_time_limit),
+                ExtendedSlot::SlowClientTimeout => digest.duration_field(self.slow_client_timeout),
                 ExtendedSlot::BackupRoot => {
                     if let Some(root) = &self.backup_root {
                         digest.os_field(root.as_os_str());
@@ -302,6 +316,7 @@ impl ValidatedBootstrapPlan {
             shutdown: config.shutdown,
             close_time_limit: config.close_time_limit,
             backup_root: config.backup_root.clone(),
+            slow_client_timeout: config.slow_client_timeout,
         };
         let entries = SCHEMA_V1_VALUE_KEYS.map(|key| EffectiveBootstrapEntry {
             key,
@@ -531,6 +546,7 @@ mod tests {
             ),
             close_time_limit: Duration::from_millis(30_000),
             backup_root: None,
+            slow_client_timeout: DEFAULT_SLOW_CLIENT_TIMEOUT,
         };
         assert_eq!(format!("{}", identity.digest()), "d3821a215430d333");
     }

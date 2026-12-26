@@ -37,6 +37,8 @@ use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, Sleep};
+use tokio_stream::wrappers::TcpListenerStream;
+use tokio_stream::{Stream, StreamExt as _};
 
 use crate::listener_control::StopListeners;
 use crate::stall_guard::PIECE;
@@ -325,6 +327,34 @@ pub(crate) struct WriteLimitedListener {
     pub(crate) stopping_limit: Duration,
 }
 
+/// An accepted connection of either listener.
+fn limited(
+    stream: TcpStream,
+    limit: Duration,
+    stopping: Stop,
+    stopping_limit: Duration,
+) -> WriteLimited {
+    WriteLimited::new(stream, limit)
+        .closing_on(stopping, stopping_limit)
+        .counting_calls()
+}
+
+impl WriteLimitedListener {
+    /// The accepted connections as a stream, the form the gRPC server takes them in.
+    pub(crate) fn incoming(self) -> impl Stream<Item = io::Result<WriteLimited>> {
+        let Self {
+            listener,
+            limit,
+            listeners,
+            stopping_limit,
+        } = self;
+        TcpListenerStream::new(listener).map(move |stream| {
+            let stopping = stop(&listeners);
+            stream.map(|stream| limited(stream, limit, stopping, stopping_limit))
+        })
+    }
+}
+
 impl axum::serve::Listener for WriteLimitedListener {
     type Io = WriteLimited;
     type Addr = SocketAddr;
@@ -332,10 +362,11 @@ impl axum::serve::Listener for WriteLimitedListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         // axum's own accept, which waits out the errors that pass.
         let (stream, addr) = axum::serve::Listener::accept(&mut self.listener).await;
-        let stream = WriteLimited::new(stream, self.limit)
-            .closing_on(stop(&self.listeners), self.stopping_limit)
-            .counting_calls();
-        (stream, addr)
+        let stopping = stop(&self.listeners);
+        (
+            limited(stream, self.limit, stopping, self.stopping_limit),
+            addr,
+        )
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
@@ -377,6 +408,9 @@ pub(crate) struct WriteLimited {
 
 impl WriteLimited {
     pub(crate) fn new(stream: TcpStream, limit: Duration) -> Self {
+        // The small last piece of an answer must not wait for the client to acknowledge the one
+        // before it. A socket that refuses the option is served all the same.
+        let _ = stream.set_nodelay(true);
         Self {
             stream,
             limit,
@@ -635,6 +669,35 @@ mod tests {
             .await
             .expect("the quiet connection was kept");
         assert_eq!(failed.expect_err("failed").kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A listener as both servers build it, and a client that has connected to it.
+    async fn accepting() -> (WriteLimitedListener, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let client = TcpStream::connect(address).await.expect("connect");
+        let listener = WriteLimitedListener {
+            listener,
+            limit: Duration::from_secs(30),
+            listeners: StopListeners::new(),
+            stopping_limit: Duration::from_secs(30),
+        };
+        (listener, client)
+    }
+
+    #[tokio::test]
+    async fn the_http_listener_sends_what_it_accepts_without_delay() {
+        let (mut listener, _client) = accepting().await;
+        let (server, _) = axum::serve::Listener::accept(&mut listener).await;
+        assert!(server.stream.nodelay().expect("the option"));
+    }
+
+    #[tokio::test]
+    async fn the_grpc_listener_sends_what_it_accepts_without_delay() {
+        let (listener, _client) = accepting().await;
+        let mut incoming = std::pin::pin!(listener.incoming());
+        let server = incoming.next().await.expect("open").expect("accept");
+        assert!(server.stream.nodelay().expect("the option"));
     }
 
     /// A counting connection over a pair of sockets, and the client's end of them.

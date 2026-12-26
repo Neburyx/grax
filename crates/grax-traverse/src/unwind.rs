@@ -383,6 +383,7 @@ mod tests {
 
     use super::{ApplyUnwind, UnwindExpr, UnwindSource};
     use crate::cell::EvalCell;
+    use crate::eager::Eager;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
@@ -913,6 +914,31 @@ mod tests {
         let unwound = catch_unwind(AssertUnwindSafe(move || op.next(&mut frame, &ctx)));
         assert_panicked_with(unwound, "the sink panics on row 2");
         assert_eq!(gov.in_use(), BASE, "released by the unwind");
+    }
+
+    #[test]
+    fn the_input_row_and_a_computed_list_stay_charged_while_it_expands() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let none = params(&[]);
+        let held = EvalCell::List((0..100).map(|k| EvalCell::NodeRef(NodeId(k))).collect());
+        let (input, _) = Probe::new(vec![vec![held.clone()], vec![held]], Trip::Never);
+        let below = Eager::new(UNWIND, Box::new(input));
+        let source = UnwindExpr::Value(Box::new(|_: &Frame| Ok(EvalCell::Value(ints(&[1, 2, 3])))));
+        let mut op = ApplyUnwind::computed(UNWIND, Some(Box::new(below)), source, &none, SLOT);
+        let mut frame = Frame::new(2, 0);
+        // `Eager` buffers both rows, and releases one only when it is pulled for the next.
+        for rows_left in [2, 1] {
+            for _ in 0..3 {
+                assert!(op.next(&mut frame, &ctx).expect("item"));
+                let row = frame.measured_bytes().expect("measure");
+                assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), rows_left * row);
+                assert_eq!(gov.in_use_by(MemoryOwner::Unwind), model(&ints(&[1, 2, 3])));
+            }
+        }
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0);
     }
 
     /// A written list of `len` strings of `width` bytes, running `before` ahead of each item.

@@ -12,7 +12,7 @@ import json
 from dataclasses import dataclass
 
 import write_attempts as wa
-from write_records import Refused
+from write_records import Refused, load_json
 
 # The causes that excuse each end a decision may exclude.
 CAUSES = {
@@ -52,7 +52,7 @@ DECISION = tuple(Decision.__dataclass_fields__)
 def _list(file: str, text: str) -> list:
     """The entries of the list in the file of this name."""
     try:
-        listed = json.loads(text, object_pairs_hook=wa._unique)
+        listed = load_json(text)
     except (ValueError, RecursionError) as error:
         raise Refused(f"the attempt list is damaged: {file}: {error}") from error
     whole = (

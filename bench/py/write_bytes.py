@@ -30,6 +30,23 @@ class Step:
     process_written_bytes: int | None = None
     device_written_bytes: int | None = None
     failure: str | None = None
+    # What the step's reopen wrote into tables, outside both byte counts: a lower bound.
+    reopen_table_bytes: int | None = None
+
+
+def unavailable(step: Step | None, unfinished: bool) -> str | None:
+    """Why no figure through the compaction step can be had of a run, or `None`: every such figure
+    is held to this."""
+    if unfinished:
+        return "the compaction step began and left no record"
+    if step is None:
+        return "no compaction step"
+    if step.failure is not None:
+        return f"the compaction step failed ({step.failure})"
+    counted = (step.process_written_bytes, step.device_written_bytes)
+    if not all(type(value) is int and value > 0 for value in counted):
+        return "the compaction step states no bytes"
+    return None
 
 
 @dataclass(frozen=True)

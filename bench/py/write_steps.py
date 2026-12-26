@@ -1,0 +1,238 @@
+"""The compaction step of each run, from the driver's records and markers and from what the runner
+states.
+
+A step publishes a marker, `<name>.started`, before it opens the store, and its record when it
+ends, completed or failed. Neither file being there does not show that no step ran: only the
+runner's observation of the attempt does, under `step_started`.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import run_shapes
+import write_bytes
+import write_collect
+import write_conform
+from write_records import Refused, Run, load_json
+
+COMPLETED = "completed"
+FAILED = "failed"
+# What a completed step measures, each given or said to be inapplicable.
+QUIET = tuple(
+    f"quiescence_{name}"
+    for name in (
+        "wait_nanos", "window_nanos", "samples", "running_flushes", "running_compactions",
+        "pending_compaction_bytes", "level0_files", "keyspace_flushes",
+    )
+)
+ENGINE_PARTS = (
+    "engine_flushed_bytes", "engine_recovery_flushed_bytes", "engine_compacted_bytes",
+    "log_and_everything_else_by_subtraction_bytes",
+)
+FIGURES = (
+    "process_read_bytes", "process_written_bytes", "process_cancelled_write_bytes",
+    "device_read_bytes", "device_written_bytes", "process_wchar_bytes",
+    "store_allocated_start_bytes", "store_allocated_end_bytes", "store_grown_bytes",
+    "store_shrunk_bytes", "unsampled_reopen_table_bytes", *ENGINE_PARTS, *QUIET,
+)
+
+
+# What every completed step measures, whatever the engine; redb says why it has none of the rest.
+ALWAYS = (
+    *(name for name in FIGURES if name.startswith(("process_", "device_", "store_"))),
+    "quiescence_wait_nanos",
+)
+# The readings of the driver's rule for a quiet engine: one a second over ten seconds, both ends.
+SAMPLES = 11
+
+
+def _sha256(value) -> bool:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _whole(value) -> bool:
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _said(value) -> bool:
+    return isinstance(value, str) and value != ""
+
+
+def _setting(setting) -> bool:
+    if not isinstance(setting, dict) or set(setting) != {"name", "value"}:
+        return False
+    value = setting["value"]
+    if not isinstance(setting["name"], str) or not isinstance(value, dict) or len(value) != 1:
+        return False
+    ((kind, held),) = value.items()
+    if kind == "inapplicable":
+        return isinstance(held, str)
+    return kind in ("configured", "observed") and _whole(held)
+
+
+def _given(figure, name: str) -> int | None:
+    """The value of a figure as the driver writes one, or `None` where it says why there is none."""
+    if isinstance(figure, dict) and set(figure) == {"state", "value"}:
+        if figure["state"] == "measured" and _whole(figure["value"]):
+            return figure["value"]
+    if isinstance(figure, dict) and set(figure) == {"state", "reason"}:
+        if figure["state"] == "inapplicable" and _said(figure["reason"]):
+            return None
+    raise Refused(f"the figure {name} of a step is not as the driver writes one")
+
+
+def _completed(record: dict, run: Run) -> write_bytes.Step:
+    figures, rocksdb = record["figures"], run.engine == "rocksdb"
+    if record["settings"] != run.settings:
+        raise Refused("a completed step's settings are not the run's")
+    if rocksdb and not _sha256(record["engine_log_sha256"]):
+        raise Refused("a completed step names no log")
+    if set(figures) != set(FIGURES):
+        raise Refused("a completed step has not the figures the driver writes")
+    given = {name: _given(figures[name], name) for name in FIGURES}
+    if any((given[name] is None) == (rocksdb or name in ALWAYS) for name in FIGURES):
+        raise Refused("a completed step's figures are not those of its engine")
+    grown = given["store_allocated_end_bytes"] - given["store_allocated_start_bytes"]
+    stated = given["store_grown_bytes"], given["store_shrunk_bytes"]
+    if stated != (max(grown, 0), max(-grown, 0)):
+        raise Refused("a completed step's store sizes do not agree")
+    if rocksdb:
+        quiet = tuple(
+            given[f"quiescence_{name}"]
+            for name in ("running_flushes", "running_compactions", "samples")
+        )
+        if quiet != (0, 0, SAMPLES):
+            raise Refused("the readings of a quiet engine are not the rule's")
+        if given["quiescence_window_nanos"] > given["quiescence_wait_nanos"]:
+            raise Refused("a quiet window longer than the wait that held it")
+        if sum(given[name] for name in ENGINE_PARTS) != given["process_wchar_bytes"]:
+            raise Refused("the engine's bytes of a step do not add up")
+    return write_bytes.Step(
+        given["process_written_bytes"],
+        given["device_written_bytes"],
+        reopen_table_bytes=given["unsampled_reopen_table_bytes"],
+    )
+
+
+def _step(record: dict, run: Run) -> write_bytes.Step:
+    """One step record, held to every rule of the writer's own check and of what it copies from the
+    run."""
+    if set(record) != set(write_conform.STEP):
+        raise Refused("the record of a step has not the names the driver writes")
+    build, host, end = (record[name] for name in ("build", "host", "end"))
+    figures, settings = record["figures"], record["settings"]
+    if (type(record["version"]), record["version"], record["mode"]) != (int, 1, "measure"):
+        raise Refused("not the record of a measuring step")
+    if not all(isinstance(part, dict) for part in (build, host, end, figures, record["cell"])):
+        raise Refused("the record of a step is not whole")
+    if set(build) != {"engine", "commit", "debug"} or set(host) != {"machine", "boot", "session"}:
+        raise Refused("the record of a step is not whole")
+    if not isinstance(settings, list) or not all(map(_setting, settings)):
+        raise Refused("the settings of a step are not as the driver writes them")
+    if not (_said(record["quiescence"]) and _said(record["byte_window"])):
+        raise Refused("a measuring step states no quiescence or byte window")
+    log = record["engine_log_sha256"]
+    if log is not None and not (run.engine == "rocksdb" and _sha256(log)):
+        raise Refused("no log's hash, or a log of an engine with none")
+    if not run.cell.disk_waits:
+        raise Refused("a step of a run without disk waits, which has none")
+    mark = record["store_mark"]
+    if not _sha256(mark) or mark != run.store_mark:
+        raise Refused("the record of a step is not of the store the run left")
+    if type(record["repetition"]) is not int or build["debug"] is not False:
+        raise Refused("the record of a step is not whole")
+    # Each against the source the driver takes it from: the host is the run record's, and the
+    # session beside it is the run's own spelling, which the base check holds.
+    stated = (
+        build["engine"], build["commit"], host["machine"], host["boot"], host["session"],
+        record["session"], record["scope"], record["repetition"], record["binary_sha256"],
+        record["driver_source_sha256"], json.dumps(record["cell"], sort_keys=True),
+        record["run_record_sha256"],
+    )
+    of_run = (
+        run.engine, run.build_commit, run.machine, run.boot, run.session,
+        run.base_session, run.scope, run.repetition, run.binary_sha256,
+        run.driver_source, run.stated_cell,
+        run.sha256,
+    )
+    if stated != of_run or not all(map(_said, (run.scope, run.binary_sha256))):
+        raise Refused(f"the record of a step is not of its run's: {run.engine} {run.name}")
+    if end.get("state") == FAILED:
+        said = all(_said(end.get(name)) for name in ("stage", "error"))
+        if set(end) != {"state", "stage", "cause", "error"} or not said or figures:
+            raise Refused("a failed step that is not as the driver writes one")
+        if end["cause"] not in write_bytes.FAILURES:
+            raise Refused("an unknown end of a step")
+        return write_bytes.Step(failure=end["cause"])
+    if end != {"state": COMPLETED}:
+        raise Refused("an unknown end of a step")
+    return _completed(record, run)
+
+
+def read(folder: Path, runs, unread) -> tuple[dict, frozenset]:
+    """The steps by their run's record hash, and the runs whose step left no record.
+
+    `unread` are the hashes of records that could not be read: their steps are passed over.
+    """
+    records, markers = write_collect.compactions(folder)
+    given = {run.sha256: run for run in runs}
+    found, unfinished = write_collect.steps_by_run(records, markers, set(given) | set(unread))
+    steps = {}
+    for sha256, of_run in found.items():
+        if sha256 not in given:
+            continue
+        if len(of_run) > 1 or sha256 in unfinished:
+            raise Refused(f"the step evidence of one run contradicts itself: {sha256}")
+        steps[sha256] = _step(of_run[0], given[sha256])
+    return steps, frozenset(unfinished & set(given))
+
+
+# What the runner states of an attempt, and whether the attempt's step started.
+OBSERVATION = {**run_shapes.OBSERVATION, "step_started": run_shapes.flag}
+
+
+def _observation(path: Path) -> dict:
+    try:
+        observed = load_json(path.read_bytes())
+    except ValueError as error:
+        raise Refused(f"an observation that cannot be read: {path.name}: {error}") from error
+    if not isinstance(observed, dict) or not _said(observed.get("attempt")):
+        raise Refused(f"an observation of no attempt: {path.name}")
+    return observed
+
+
+def _against(observed: dict, attempt) -> bool:
+    """What an observation says of a step, once it is whole and agrees with its attempt."""
+    if attempt is None:
+        raise Refused(f"an observation of no attempt: {observed['attempt']}")
+    published, said = observed.get("record_published"), observed["step_started"]
+    contradicts = (
+        attempt.record_sha256 is not None and published is False,
+        # A step starts only after its run's record, and one that left a record has started.
+        said is True and published is False,
+        said is False and observed.get("end_dump_step_sha256") is not None,
+    )
+    if not run_shapes.fits(observed, OBSERVATION, True) or any(contradicts):
+        raise Refused(f"an observation at odds with itself or its attempt: {attempt.id}")
+    return said
+
+
+def started(folder: Path, attempts) -> dict:
+    """`{attempt id: whether its step started}`, as far as the runner's observations say: `None`
+    for a published record with nothing said of its step."""
+    of_id = {attempt.id: attempt for attempt in attempts}
+    observed = {}
+    for path in write_collect.published(folder) if folder.is_dir() else ():
+        found = _observation(path)
+        if observed.setdefault(found["attempt"], found) != found:
+            raise Refused(f"two observations of one attempt disagree: {found['attempt']}")
+    said = {}
+    for key, found in observed.items():
+        if "step_started" in found:
+            said[key] = _against(found, of_id.get(key))
+        elif found.get("record_published") is True:
+            said[key] = None
+    return said

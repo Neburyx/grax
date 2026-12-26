@@ -98,7 +98,7 @@ class Planted:
             machine=MACHINES[machine],
             boot=f"boot-{repetition}-{len(self.attempts) // 2}",
         )
-        record["host"]["session"] = session
+        record["host"]["session"] = record["base_check"]["session"] = session
         record["cell"]["name"] = self.name
         record["repetition"] = repetition
         # Half the bytes are the run's and half the step's.
@@ -537,7 +537,9 @@ class RunCount(unittest.TestCase):
         planted.records.append(wrong)
         planted.attempts[-2] = dataclasses.replace(planted.attempts[-2], record_sha256="f" * 64)
         planted.run(1)
-        judged = planted.judged(excluded=excluded)
+        # No step of the wrong run's records started, which only the runner can say.
+        started = dict.fromkeys(excluded, False)
+        judged = planted.judged(excluded=excluded, started=started)
         self.assertEqual(judged.throughput.verdict, PASS)
 
     def test_a_result_cannot_be_excluded(self):

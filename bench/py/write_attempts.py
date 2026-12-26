@@ -11,7 +11,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from write_records import ENGINES, Refused
+from write_records import ENGINES, Refused, load_json
 
 FINISHED = "finished"
 DISK_FILLED = "disk filled by store"
@@ -62,16 +62,9 @@ class Attempt:
     record_sha256: str | None
 
 
-def _unique(pairs):
-    found = dict(pairs)
-    if len(found) != len(pairs):
-        raise ValueError("a field is stated twice")
-    return found
-
-
 def _decode(row):
     try:
-        return json.loads(row, object_pairs_hook=_unique)
+        return load_json(row)
     except (ValueError, RecursionError) as error:
         raise Refused(f"not a line of an attempts file: {error}") from error
 

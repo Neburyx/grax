@@ -159,23 +159,27 @@ def _flushed(run: Run) -> dict:
 def _ratios(run: Run, written) -> tuple[Fraction, Fraction]:
     """Flushed over written, in entries and in bytes.
 
-    `written` is `{family: (entries, key plus value bytes)}` of the run's writes.
+    `written` is `{family: (puts, their key plus value bytes, the keys each commit wrote, summed)}`
+    of the run's writes, on every write path. A commit keeps one version of a key, so no more
+    entries than the last count can be flushed.
     """
     if not isinstance(written, dict) or set(written) != set(FAMILIES):
         raise Refused("what was written is not stated for each family, and no other")
     for stated in written.values():
-        whole = type(stated) is tuple and len(stated) == 2
+        whole = type(stated) is tuple and len(stated) == 3
         if not (whole and all(type(n) is int and n >= 0 for n in stated)):
-            raise Refused("what was written is not two counts")
-        if (stated[0] == 0) != (stated[1] == 0):
-            raise Refused("written entries without bytes, or bytes without entries")
+            raise Refused("what was written is not three counts")
+        if len({count == 0 for count in stated}) != 1:
+            raise Refused("written entries, bytes and keys of a commit are not zero together")
+        if stated[2] > stated[0]:
+            raise Refused("more keys written by the commits than puts")
     flushed = _flushed(run)
     for family in FAMILIES:
         # Every memtable is flushed by the end, and a flush cannot hold more than was written.
         if (flushed[family][0] == 0) != (written[family][0] == 0):
             raise Refused(f"{family} is in only one of what was written and what was flushed")
-        if flushed[family][0] > written[family][0]:
-            raise Refused(f"{family} has more entries flushed than written")
+        if flushed[family][0] > written[family][2]:
+            raise Refused(f"{family} has more entries flushed than its commits wrote keys")
         if flushed[family][1] > written[family][1]:
             raise Refused(f"{family} has more bytes flushed than written")
     totals = [sum(written[family][at] for family in FAMILIES) for at in (0, 1)]
@@ -224,7 +228,7 @@ def judge(runs, written) -> Hypothesis:
     """The hypothesis over every judged run.
 
     `runs` are all the records that may enter a verdict. `written` is
-    `{a record's hash: {family: (entries, bytes)}}` for the judged runs.
+    `{a record's hash: {family: (puts, bytes, keys of the commits)}}` for the judged runs.
     """
     runs = tuple(runs)
     by_cell = write_flags.checked(runs)

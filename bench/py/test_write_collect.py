@@ -113,20 +113,16 @@ class Folders(unittest.TestCase):
         run = digest(json.dumps(self.made).encode()).encode()
         self.put("compactions", "step.json.started", run)
         self.assertNotIn("no_verdict", self.collect())
-        # A step that was killed leaves its marker alone.
-        # Its log is kept, though no record names it, with a half-written record beside it too.
+        # A step that was killed leaves its marker alone. Its log is kept, though no record names
+        # it. A record that was never published, under its `.part` name, is no record.
         (self.at / "compactions" / "step.json").unlink()
-        for half in (False, True):
-            for path in (self.at / "kept").iterdir():
-                path.unlink()
-            if half:
-                self.put("compactions", "step.json.part", b"{")
-                with self.assertRaisesRegex(Refused, "not JSON"):
-                    self.collect()
-                (self.at / "compactions" / "step.json.part").unlink()
-            else:
-                self.assertRegex(self.collect()["no_verdict"], "left no record")
-            self.assertEqual(self.kept(), sorted([LOG, STEP_LOG]), half)
+        self.put("compactions", "step.json.part", b"{")
+        self.put("compactions", "other.json.started.part", run[:32])
+        self.put("records", "other.json.part", b"{")
+        for path in (self.at / "kept").iterdir():
+            path.unlink()
+        self.assertRegex(self.collect()["no_verdict"], "left no record")
+        self.assertEqual(self.kept(), sorted([LOG, STEP_LOG]))
         self.put("compactions", "step.json.started", b"a" * 64)
         with self.assertRaisesRegex(Refused, "marker is of no record"):
             self.collect()

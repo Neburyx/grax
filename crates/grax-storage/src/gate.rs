@@ -43,6 +43,7 @@ use grax_core::{
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 /// Fixed per-queued-waiter governor charge (`MemoryOwner::WriteWaiter`): bounds the aggregate
@@ -67,6 +68,9 @@ pub(crate) enum GateError {
     /// The governor refused the waiter charge (the ceiling would be exceeded).
     #[error(transparent)]
     Resource(#[from] ResourceLimit),
+    /// The calling thread is barred: see [`WriteGate::bar_current_thread`].
+    #[error("a write from inside a call of the effects sink")]
+    Reentrant,
 }
 
 /// Which admission class a writer belongs to. Foreground writers are bounded by `max_write_waiters`;
@@ -122,6 +126,10 @@ struct Inner {
     active: bool,
     /// When the current permit was granted.
     active_since: Option<Instant>,
+    /// The thread that may not ask for the lane, set around each call the lane's holder makes into
+    /// the effects sink (`consume`, `quiesce`, `resume`). Only the holder bars itself, so there
+    /// is at most one.
+    barred: Option<ThreadId>,
     /// Next ticket id (checked progression; a wrap would panic rather than mint a colliding id).
     next_ticket: u64,
     /// FIFO queue of waiters (front = next to be granted). A waiter's admission class is tracked in
@@ -194,6 +202,7 @@ impl WriteGate {
                 m: Mutex::new(Inner {
                     active: false,
                     active_since: None,
+                    barred: None,
                     next_ticket: 0,
                     queue: VecDeque::new(),
                     foreground_waiters: 0,
@@ -272,6 +281,23 @@ impl WriteGate {
         }
     }
 
+    /// Refuses the calling thread's acquisitions until the guard drops. For the holder of the lane
+    /// while it calls into code it does not control: an acquisition from that call could never be
+    /// granted. Other threads queue as usual.
+    pub(crate) fn bar_current_thread(&self) -> Barred<'_> {
+        lock_inner(&self.shared).barred = Some(std::thread::current().id());
+        Barred(self)
+    }
+
+    /// The refusal a barred thread gets from an acquisition, for a caller that would wait for
+    /// something else before it asks for the lane.
+    pub(crate) fn refuse_barred(&self) -> Result<(), GateError> {
+        if lock_inner(&self.shared).barred == Some(std::thread::current().id()) {
+            return Err(GateError::Reentrant);
+        }
+        Ok(())
+    }
+
     /// Acquire the lane. `token`/`deadline` are `None` for the uncontrolled embedded/maintenance
     /// paths (an inert control context) and `Some` for a controlled write. FIFO once queued.
     pub(crate) fn acquire(
@@ -295,7 +321,11 @@ impl WriteGate {
         let shared = &self.shared;
         let mut inner = lock_inner(shared);
 
-        // Single lock-protected precedence point for the initial attempt.
+        // Single lock-protected precedence point for the initial attempt. A barred thread comes
+        // first: it would wait for a lane that only its own return can free.
+        if inner.barred == Some(std::thread::current().id()) {
+            return Err(GateError::Reentrant);
+        }
         if token.is_some_and(|t| t.is_cancelled()) {
             return Err(GateError::Cancelled);
         }
@@ -543,6 +573,15 @@ impl WriteGate {
         Ok(WritePermit {
             shared: self.shared.clone(),
         })
+    }
+}
+
+/// Lifts a [`WriteGate::bar_current_thread`] on drop, also while unwinding.
+pub(crate) struct Barred<'a>(&'a WriteGate);
+
+impl Drop for Barred<'_> {
+    fn drop(&mut self) {
+        lock_inner(&self.0.shared).barred = None;
     }
 }
 

@@ -450,15 +450,14 @@ fn a_label_test_on_a_deleted_relationship_answers_as_on_a_deleted_node() {
             );
             let on_node = outcome(db, &node);
             assert!(
-                matches!(on_node, Err(ErrorCode::InternalError)),
+                matches!(on_node, Err(ErrorCode::NodeNotFound)),
                 "{node}: {on_node:?}"
             );
             seed_relationships(db);
             let on_relationship = outcome(db, &relationship);
-            assert_eq!(
-                format!("{on_relationship:?}"),
-                format!("{on_node:?}"),
-                "{relationship} against {node}"
+            assert!(
+                matches!(on_relationship, Err(ErrorCode::EdgeNotFound)),
+                "{relationship}: {on_relationship:?}"
             );
         }
     });

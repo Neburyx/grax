@@ -210,8 +210,9 @@ pub fn authorise(
 }
 
 /// Whether the sync filter binds this process. `status` is what reading `/proc/self/status` gave.
-/// A bound filter counts as ours only when the launcher's report says it installed one and the
-/// status counts the filters the report does. Not being able to tell is an error.
+/// A bound filter counts as ours only when the launcher's report says it installed one, the status
+/// counts the filters the report does, and the report's process is this one, so that the report of
+/// another process under as many filters does not serve. Not being able to tell is an error.
 pub fn filter_state(
     launcher: Option<&Launcher>,
     status: io::Result<String>,
@@ -242,16 +243,23 @@ pub fn filter_state(
     }
     let report = read(&launcher.report)
         .map_err(|error| format!("no launcher report: {}: {error}", launcher.report))?;
-    let counts: Option<(u64, u64)> = report
-        .strip_prefix("syncfilter 1 seccomp_filters ")
-        .and_then(|rest| rest.strip_suffix('\n')?.split_once(' '))
-        .and_then(|(before, after)| Some((before.parse().ok()?, after.parse().ok()?)));
-    let installed = counts.filter(|&(before, after)| before.checked_add(1) == Some(after));
-    let Some((_, after)) = installed else {
+    let told: Option<(u64, u64, u32)> = report
+        .strip_prefix("syncfilter 2 seccomp_filters ")
+        .and_then(|rest| {
+            let (counts, pid) = rest.strip_suffix('\n')?.split_once(" pid ")?;
+            let (before, after) = counts.split_once(' ')?;
+            Some((before.parse().ok()?, after.parse().ok()?, pid.parse().ok()?))
+        });
+    let installed = told.filter(|&(before, after, _)| before.checked_add(1) == Some(after));
+    let Some((_, after, pid)) = installed else {
         return Err("the launcher's report does not say it installed the filter".into());
     };
     if mode != "2" || field("Seccomp_filters:") != Some(&after.to_string()) {
         return Err("the launcher's report is not of this process's filter".into());
+    }
+    // The launcher runs the program in its own place, so the two have one process id.
+    if field("Tgid:") != Some(&pid.to_string()) {
+        return Err("the launcher's report is of another process".into());
     }
     Ok(Filter {
         installed: true,
@@ -398,13 +406,14 @@ mod tests {
             sha256: hash.repeat(64),
         };
         let state = |named: Option<&Launcher>, mode: &str, count: &str, report: &str| {
-            let status = Ok(format!("Seccomp:\t{mode}\nSeccomp_filters:\t{count}\n"));
+            let status = format!("Tgid:\t100\nSeccomp:\t{mode}\nSeccomp_filters:\t{count}\n");
+            let status = Ok(status);
             filter_state(named, status, &|path| match path {
                 "report" => Ok(report.into()),
                 _ => Err(io::ErrorKind::NotFound.into()),
             })
         };
-        let good = "syncfilter 1 seccomp_filters 1 2\n";
+        let good = "syncfilter 2 seccomp_filters 1 2 pid 100\n";
         let ours = launcher("1");
         assert_eq!(state(Some(&ours), "2", "2", good), Ok(filter(true)));
         assert_eq!(state(None, "0", "0", ""), Ok(filter(false)));
@@ -413,9 +422,11 @@ mod tests {
             ("0", "0", good),
             ("1", "2", good),
             ("2", "3", good),
-            ("2", "2", "syncfilter 1 seccomp_filters 2 2\n"),
+            ("2", "2", "syncfilter 2 seccomp_filters 2 2 pid 100\n"),
+            ("2", "2", "syncfilter 1 seccomp_filters 1 2\n"),
             ("2", "2", "syncfilter 2 seccomp_filters 1 2\n"),
-            ("2", "2", "syncfilter 1 seccomp_filters 1 2"),
+            ("2", "2", "syncfilter 2 seccomp_filters 1 2 pid 100"),
+            ("2", "2", "syncfilter 2 seccomp_filters 1 2 pid \n"),
             ("2", "2", ""),
         ] {
             assert!(
@@ -423,6 +434,14 @@ mod tests {
                 "{mode} {count} {report:?}"
             );
         }
+        // All as it should be, but for the process.
+        for pid in ["99", "1000"] {
+            let report = format!("syncfilter 2 seccomp_filters 1 2 pid {pid}\n");
+            let refused = state(Some(&ours), "2", "2", &report).unwrap_err();
+            assert!(refused.contains("another process"), "{refused}");
+        }
+        let unnamed = Ok("Seccomp:\t2\nSeccomp_filters:\t2\n".into());
+        assert!(filter_state(Some(&ours), unnamed, &|_| Ok(good.into())).is_err());
         // A filter nobody reported, and a mode that cannot be told.
         for mode in ["1", "2", "9"] {
             assert!(state(None, mode, "1", "").is_err(), "{mode}");

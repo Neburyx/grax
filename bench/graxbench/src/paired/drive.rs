@@ -1438,6 +1438,10 @@ fn driven<'scope, 'a: 'scope>(
     };
 
     let database = arm::open(path, &cell.settings)?;
+    // The run's close left nothing unflushed: this open had nothing to recover.
+    if arm::HAS_ENGINE_LOG {
+        engine_log::recovered_nothing(path)?;
+    }
     let (end, fixture_end) = match &held {
         Held::Stream(stream) => {
             let found = observed(&database, stream.nodes(), own)?;
@@ -2674,6 +2678,42 @@ pub(in crate::paired) mod tests {
             panic!("{:?}", held["engine_flushed_bytes"]);
         };
         assert!(0 < closed && closed < whole, "{closed} of {whole}");
+    }
+
+    #[test]
+    fn a_run_whose_last_flush_left_writes_behind_is_refused() {
+        // redb has no log to replay.
+        if arm::ARM == "redb" {
+            return;
+        }
+        let cell = cell(false);
+        let expected = expected(&cell);
+        let scratch = Scratch::new("left-behind");
+        let path = loaded(&scratch, &cell);
+        let base_check = BaseCheck::of(&asked(&cell), &expected, arm::ARM).unwrap();
+        // After the run's close: another open, which commits and is dropped with nothing flushed.
+        let mut ended = || {
+            let database = arm::open(&path, &cell.settings)?;
+            let write = database.begin_write()?;
+            write.intern_label("Person")?;
+            write.commit()?;
+            Ok(())
+        };
+        let run = asked(&cell);
+        let refused = check_run(&path, &run, &expected, base_check, &mut ended).unwrap_err();
+        assert!(
+            refused.to_string().contains("left writes behind"),
+            "{refused}"
+        );
+
+        // A log that stops before the open was done tells nothing, and neither does none.
+        let log = path.join("LOG");
+        let whole = fs::read_to_string(&log).unwrap();
+        fs::write(&log, whole.split_once("DB pointer").unwrap().0).unwrap();
+        let refused = engine_log::recovered_nothing(&path).unwrap_err();
+        assert!(refused.contains("whole open"), "{refused}");
+        fs::remove_file(&log).unwrap();
+        assert!(engine_log::recovered_nothing(&path).is_err());
     }
 
     #[test]

@@ -404,7 +404,7 @@ fn replace_a_node_deleted_in_the_same_write_is_dangling() {
         );
         assert_eq!(yielded, [a], "the first row is staged and yielded");
         assert!(
-            matches!(end, Err(TraverseError::Dangling("SET target"))),
+            matches!(end, Err(TraverseError::DanglingNode(id)) if id == b),
             "{end:?}"
         );
         assert!(!write.is_poisoned());

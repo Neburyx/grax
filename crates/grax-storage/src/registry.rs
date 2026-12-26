@@ -245,6 +245,12 @@ impl TxnRegistry {
         }
     }
 
+    /// Keeps the registry locked until the guard drops, so that a test can stop a caller there.
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self) -> impl Drop + '_ {
+        self.open.lock().unwrap()
+    }
+
     /// The open reads now, without changing admission.
     pub(crate) fn view(&self) -> ReadView {
         let open = self.open.lock().unwrap();
@@ -587,5 +593,25 @@ mod phase5_tests {
         if let Err(failure) = body.join() {
             std::panic::resume_unwind(failure);
         }
+    }
+
+    /// A sealed database grants no claim again, so no caller can tell the two states apart; the
+    /// seal is still not to hold what it does not have to.
+    #[test]
+    fn a_seal_keeps_closed_reads_and_nothing_else_of_a_claim() {
+        let reg = TxnRegistry::new(1);
+        let hold = reg.begin_maintenance().ok().unwrap();
+        reg.seal();
+        drop(hold);
+        assert_eq!(reg.maintenance.load(Ordering::Relaxed), MAINTENANCE_IDLE);
+
+        let reg = TxnRegistry::new(1);
+        let hold = reg.begin_maintenance().ok().unwrap();
+        assert!(hold.close_reads().is_some());
+        reg.seal();
+        hold.reopen_reads();
+        assert!(reg.reads_held());
+        drop(hold);
+        assert!(reg.reads_held());
     }
 }

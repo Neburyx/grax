@@ -528,8 +528,14 @@ and changes nothing about `close` (§4).
 Once a compaction holds the write lane it calls the effects sink's `quiesce`, before it closes reads,
 and calls `resume` after reads are admitted again and before it releases the lane, on every way out, a
 panic included, so no commit's effects are delivered in between; a run refused before it holds the lane
-calls neither, and a backup calls neither. After a failed step the sink is resumed too; if that
-failure makes the store refuse writes, no later commit reaches it.
+calls neither, and a backup calls neither. The sink must not call into the database from `consume`, `quiesce`
+or `resume`, each of which runs with the write lane held: a write, a compaction or a backup it begins on the
+calling thread is refused without waiting, and a refusal inside `consume` changes nothing about the commit
+that called it; a compaction begun while a compaction runs is refused as already running, and a sealed
+database answers a compaction or a backup as cancelled. What it hands to another thread is not detected and
+waits for the lane, so the sink must not wait for it, and it must not join or drop an index scheduler, whose
+worker may be the calling thread or waiting for the call to return. After a failed step the sink is resumed
+too; if that failure makes the store refuse writes, no later commit reaches it.
 `Database::reads_held_by_maintenance` is true exactly while new reads are refused for maintenance, a
 sealed run's included, and never calls the engine.
 Cache builds and reset remain the design; nothing can publish to the dictionary cache while a run holds

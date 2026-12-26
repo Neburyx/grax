@@ -266,7 +266,10 @@ pub enum StorageError {
     #[error("write too large: {reason}")]
     WriteTooLarge { reason: String },
     /// A request argument that can never be valid, whatever the store holds (for example a zero
-    /// segment size). Refused before anything is read or written.
+    /// segment size). Refused before anything is read or written. Also a write or a backup begun
+    /// from inside a method of the [`EffectsSink`], on the thread that called it, and a compaction
+    /// begun from its `consume`. A compaction begun from `quiesce` or `resume` is refused as
+    /// already running instead.
     #[error("invalid argument: {reason}")]
     InvalidArgument { reason: &'static str },
     /// An `Online` generation must remain exact (ADR-030): a `SET`/create that would make
@@ -482,6 +485,9 @@ impl From<crate::gate::GateError> for StorageError {
             crate::gate::GateError::DeadlineExceeded => StorageError::DeadlineExceeded,
             crate::gate::GateError::Cancelled => StorageError::Cancelled,
             crate::gate::GateError::Resource(r) => StorageError::Resource(r),
+            crate::gate::GateError::Reentrant => StorageError::InvalidArgument {
+                reason: "an effects sink must not write from inside consume, quiesce or resume",
+            },
         }
     }
 }

@@ -1,7 +1,11 @@
 //! Execution limits, operator identity, the execution context and the operator contract.
 
-use grax_core::{CancellationToken, Deadline, MemoryGovernor};
+use std::cell::RefCell;
 
+use grax_core::{CancellationToken, Deadline, MemoryGovernor};
+use grax_storage::StorageError;
+
+use crate::delete::Deleted;
 use crate::error::TraverseError;
 use crate::frame::Frame;
 use crate::profile::ProfileSink;
@@ -63,6 +67,8 @@ pub struct ExecCtx<'a, P> {
     caps: Caps,
     cancel: Option<CancellationToken>,
     deadline: Option<Deadline>,
+    /// What the statement's deletions removed.
+    pub(crate) deleted: RefCell<Deleted>,
 }
 
 impl<'a, P> ExecCtx<'a, P> {
@@ -74,6 +80,7 @@ impl<'a, P> ExecCtx<'a, P> {
             caps,
             cancel: None,
             deadline: None,
+            deleted: RefCell::default(),
         }
     }
 
@@ -124,6 +131,21 @@ impl<'a, P> ExecCtx<'a, P> {
     /// rows.
     pub(crate) fn is_controlled(&self) -> bool {
         self.cancel.is_some() || self.deadline.is_some()
+    }
+
+    /// `error`, or the storage error for a missing entity if it is a dangling reference to one that
+    /// this statement deleted.
+    pub(crate) fn settle(&self, error: TraverseError) -> TraverseError {
+        let deleted = self.deleted.borrow();
+        match error {
+            TraverseError::DanglingNode(id) if deleted.nodes.contains(&id) => {
+                TraverseError::Storage(StorageError::MissingNode(id))
+            }
+            TraverseError::DanglingEdge(id) if deleted.edges.contains(&id) => {
+                TraverseError::Storage(StorageError::MissingEdge(id))
+            }
+            error => error,
+        }
     }
 
     /// The caps this statement runs under.

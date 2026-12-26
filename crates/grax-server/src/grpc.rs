@@ -59,7 +59,7 @@ use tonic::codegen::{http, BoxFuture, Service as TowerService};
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Request, Response, Status};
 
-use grax_core::{CancellationToken, Deadline, ErrorCode};
+use grax_core::{CancellationToken, Deadline, ErrorCode, Reservation};
 use grax_wire::proto;
 use grax_wire::{
     convert_outcome, convert_value, convert_wire_params, EntityNameResolver, WireCancelResponse,
@@ -775,6 +775,7 @@ struct PendingDispatch {
     /// How long a read's message may wait for the transport before the read is released.
     stall_limit: Duration,
     progress: Arc<Progress>,
+    service: Arc<ExecutionService>,
 }
 
 struct PendingDisconnect {
@@ -935,6 +936,27 @@ fn build_write_terminal(
     }
 }
 
+/// Take room for a write's terminal batch, to be held while it is sent. A committed statement whose
+/// detailed result there is no room for is answered `committed`, which takes none.
+fn hold_write_terminal(
+    service: &ExecutionService,
+    batch: proto::RowBatch,
+    committed_fallback: bool,
+    query_handle: &WireQueryHandle,
+) -> Result<(proto::RowBatch, Option<Reservation>), ErrorCode> {
+    let mut committed = committed_row_batch();
+    attach_query_handle(&mut committed, query_handle);
+    if batch == committed {
+        return Ok((batch, None));
+    }
+    // The bytes before a message are a flag and its length.
+    match service.hold_answer(proto::row_batch_encoded_len(&batch) + 5) {
+        Ok(charge) => Ok((batch, Some(charge))),
+        Err(_) if committed_fallback => Ok((committed, None)),
+        Err(_) => Err(ErrorCode::ResourceLimit),
+    }
+}
+
 fn attach_query_handle(batch: &mut proto::RowBatch, query_handle: &WireQueryHandle) {
     let handle = proto::wire_query_handle_to_proto(query_handle);
     if let Some(proto::row_batch::Body::Terminal(terminal)) = batch.body.as_mut() {
@@ -1008,13 +1030,27 @@ impl Stream for RunStream {
                                     continue;
                                 }
                                 Ok(ResolvedQueryOutcome::Write(resolved)) => {
-                                    match build_write_terminal(
+                                    let committed_fallback = crate::http::committed_fallback_for(
+                                        &resolved.outcome,
+                                        Some(lane),
+                                    );
+                                    let terminal = build_write_terminal(
                                         resolved,
                                         lane,
                                         pending.max_response_message_bytes,
                                         &pending.query_handle,
-                                    ) {
-                                        Ok(batch) => {
+                                    )
+                                    .and_then(|batch| {
+                                        hold_write_terminal(
+                                            &pending.dispatch.service,
+                                            batch,
+                                            committed_fallback,
+                                            &pending.query_handle,
+                                        )
+                                    });
+                                    match terminal {
+                                        Ok((batch, charge)) => {
+                                            this.access.progress.keep_answer(charge);
                                             let mut queue = VecDeque::with_capacity(1);
                                             queue.push_back(batch);
                                             this.state = RunState::Buffered(queue);
@@ -1547,6 +1583,7 @@ impl Grax for GrpcAdapter {
                 disconnect: pending_disconnect,
                 stall_limit: self.service.slow_client_timeout(),
                 progress,
+                service: Arc::clone(&self.service),
             },
             request_id.clone(),
             Some(normalized_deadline.deadline),

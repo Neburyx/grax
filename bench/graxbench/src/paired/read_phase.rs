@@ -228,7 +228,7 @@ impl Done {
                 if !self.burst {
                     return Err("no burst to read after");
                 }
-                // The cells that row d is judged by.
+                // The out-adjacency cells, by which the engines are compared: each is the first read after its burst.
                 let gated = matches!(
                     read,
                     Read::Adjacency {

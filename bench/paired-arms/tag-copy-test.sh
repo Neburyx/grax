@@ -47,7 +47,10 @@ sources=("$bench"/graxbench/src/bin/paired-driver.rs
 source_hash=$(digest "${sources[@]}") || exit 1
 
 bash "$script" "$tree" >"$work/out" 2>"$work/err"
-check "a tree that is not there is made" test $? -eq 0 || tail -n 3 "$work/err"
+made=$?
+check "a tree that is not there is made" test "$made" -eq 0
+# The checks after this one say little when it failed; why it did is here.
+[[ $made -eq 0 ]] || { echo "tag-copy.sh ended with $made:" && tail -n 20 "$work/err"; }
 tagged=$(git -C "$arms" for-each-ref --format='%(*objectname)' refs/tags/redb-final)
 check "at the commit the tag names" test "$(git -C "$tree" rev-parse HEAD)" = "$tagged"
 change=$arms/survivor_tag.patch

@@ -36,6 +36,9 @@ Companion vectors: `../testkit/vectors/errors.json` (the named error surface for
 - A successful return from `commit()` means **the write-ahead log has been synced** —
   persisted-when-it-returns.
   Grax calls this `Immediate` durability.
+- **macOS drive cache** — on macOS the engine's sync is the system's `fsync`, which does not flush the
+  drive's own cache. A commit that returned can therefore still be lost if power fails before the drive
+  has written it out.
 - **Failed commit** → a transaction is committed as one engine write batch. A failure ahead of the
   engine's commit leaves **no partial state**, the database stays consistent, and the failure is
   returned as it is: for instance the `StorageError::NoSpace` of the simulated case below. What is

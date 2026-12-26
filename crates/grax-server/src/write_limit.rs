@@ -715,6 +715,67 @@ mod tests {
         (server, client)
     }
 
+    /// Sends with `write` until the socket takes no more, lets the client take all of it, and asks
+    /// for one more send before the runtime has heard that there is room again.
+    async fn sends_directly(
+        write: impl Fn(Pin<&mut WriteLimited>, &mut Context<'_>, &[u8]) -> Poll<io::Result<usize>>,
+    ) {
+        use std::io::Read as _;
+
+        let (mut server, client) = connection(Duration::from_secs(600)).await;
+        let mut client = client.into_std().expect("a blocking client");
+        client.set_nonblocking(false).expect("a blocking client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("a read timeout");
+        server.stream.writable().await.expect("writable");
+        let bytes = vec![0; 64 * 1024];
+
+        // One poll of this task, so the runtime cannot look at the socket in between.
+        tokio::task::unconstrained(std::future::poll_fn(|cx| {
+            let mut sent = 0;
+            while let Poll::Ready(written) = write(Pin::new(&mut server), cx, &bytes) {
+                sent += written.expect("send");
+            }
+            assert!(sent > 0, "the socket took nothing");
+            client
+                .read_exact(&mut vec![0; sent])
+                .expect("what was sent");
+
+            let tried_since = std::time::Instant::now();
+            loop {
+                // The next try is due now rather than after a pause.
+                let due = Instant::now() - Duration::from_secs(1);
+                let (_, next) = server.stalled.as_mut().expect("a blocked write");
+                *next = Box::pin(tokio::time::sleep_until(due));
+                if let Poll::Ready(written) = write(Pin::new(&mut server), cx, &bytes) {
+                    assert!(written.expect("send") > 0);
+                    break;
+                }
+                assert!(
+                    tried_since.elapsed() < Duration::from_secs(10),
+                    "nothing was sent to a socket with room"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Poll::Ready(())
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_blocked_write_is_sent_directly_when_the_socket_has_room() {
+        sends_directly(|server, cx, bytes| server.poll_write(cx, bytes)).await;
+    }
+
+    #[tokio::test]
+    async fn a_blocked_vectored_write_is_sent_directly_when_the_socket_has_room() {
+        sends_directly(|server, cx, bytes| {
+            server.poll_write_vectored(cx, &[io::IoSlice::new(bytes)])
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn an_http2_connection_is_kept_while_its_client_takes_what_is_queued() {
         const LIMIT: Duration = Duration::from_millis(200);

@@ -276,8 +276,8 @@ struct Group {
 /// paths by identity, values with `1 ≡ 1.0`, `NaN ≡ NaN` and `NULL ≡ NULL` (an unbound cell is
 /// `NULL`), and a stored list with an equal runtime list. The whole input is drained on the first
 /// `next` and then dropped; groups are emitted in first-occurrence order, each writing its first-seen
-/// key cells and finalized aggregates into their `out_slot`s and leaving every other slot as the
-/// input left it. With no keys there is exactly one group, even over no rows.
+/// key cells and finalized aggregates into their `out_slot`s; every other slot was cleared when
+/// the input ended. With no keys there is exactly one group, even over no rows.
 ///
 /// The buffered groups are charged to `MemoryOwner::Query` before they grow. The last row's cells
 /// are read from the frame after it is emitted, so the charge is released, and the `out_slot`s
@@ -347,6 +347,9 @@ impl<P: ProfileSink> Aggregate<'_, P> {
                 acc.push_charged(cell, self.db, &mut reservation)?;
             }
         }
+        // An input that ends without pulling its own input again leaves that row's cells here,
+        // charged by an operator that the input's drop releases. Only the out slots are read above.
+        frame.clear_slots();
         self.pending = table.into();
         self.reservation = Some(reservation);
         Ok(())
@@ -441,12 +444,13 @@ mod tests {
     };
     use crate::cell::EvalCell;
     use crate::cursor::live_cursors;
+    use crate::eager::Eager;
     use crate::error::TraverseError;
     use crate::exec::{Caps, ExecCtx, OpId, Operator};
     use crate::frame::Frame;
     use crate::groupkey::{GroupKey, KeyCell};
     use crate::order::tests::{depth_shapes, is_depth_cap};
-    use crate::pipe::ProjectFn;
+    use crate::pipe::{Limit, ProjectFn};
     use crate::profile::{CollectProfile, ProfileSink};
     use crate::scan::AllNodesScan;
     use crate::test_ops::{
@@ -938,8 +942,8 @@ mod tests {
         let (mut op, _) = aggregate(rows, vec![key(0, 2)], vec![agg(Sum, Some(0), 3)]);
         let got = emitted(&mut op, &mut Frame::new(4, 0), &ctx, &[0, 1, 2, 3]);
         let expected = [
-            row(&[int(1), s("m3"), int(1), int(2)]),
-            row(&[int(1), s("m3"), int(2), int(2)]),
+            row(&[empty(), empty(), int(1), int(2)]),
+            row(&[empty(), empty(), int(2), int(2)]),
         ];
         assert_eq!(got, expected);
     }
@@ -1493,5 +1497,31 @@ mod tests {
             drop(op);
             assert_eq!(released(), (0, BASE));
         });
+    }
+
+    #[test]
+    fn the_frame_is_cleared_when_the_drain_ends_the_input() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(3);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let big = list(vec![int(1); 1000]);
+        let (rows, _) = Probe::new(vec![vec![big]], Trip::Never);
+        // `Limit` ends without pulling `Eager` again, so `Eager` never clears the frame itself.
+        let eager = Eager::new(OpId(0), Box::new(rows));
+        let limit = Limit::new(OpId(2), Box::new(eager), 1);
+        let count = AggColumn {
+            kind: CountStar,
+            arg: None,
+            out_slot: 1,
+        };
+        let mut op = Aggregate::new(OpId(1), Box::new(limit), Vec::new(), vec![count], DB);
+        let mut frame = Frame::new(2, 0);
+        assert!(op.next(&mut frame, &ctx).expect("one group"));
+        assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), 0);
+        assert!(
+            matches!(frame.get(0), EvalCell::Empty),
+            "the collected row is not left in the frame uncharged"
+        );
+        assert!(matches!(frame.get(1), EvalCell::Value(Value::Int(1))));
     }
 }

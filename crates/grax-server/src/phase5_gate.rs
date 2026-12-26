@@ -63,6 +63,7 @@ use crate::read_executor::phase5_tests::{
 };
 use crate::read_executor::{AdminFault, CapLatch, ServerReadError, TestHook};
 use crate::service::{ExecutionControl, QueryMode, ServerAdminError};
+use crate::stall_guard::Progress;
 use crate::writer::{Latch, Q19PlainArbitrationEvent, ServerWriteError, WriterHook, WriterLane};
 use crate::{
     http_status_for, router, ExecutionService, Grax, GrpcAdapter, GrpcConfig, ServerConfig,
@@ -471,6 +472,18 @@ fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
     Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
 }
 
+/// [`wait_until`] that lets the runtime run meanwhile, for what one of its own tasks has to do.
+async fn wait_until_running(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cond()
+}
+
 /// A yielding busy-wait with a generous deadlock failsafe. A passing test satisfies `cond` within
 /// milliseconds, so the *condition* is the proof of progress, never elapsed time; the deadline only
 /// prevents a hung test (a regression) from blocking CI forever.
@@ -535,6 +548,96 @@ async fn post_query(app: axum::Router, request: &WireRequest) -> (StatusCode, Ve
         .await
         .expect("collect response body");
     (status, body.to_vec())
+}
+
+/// The finished answer is charged before it is sent. One that does not fit the memory ceiling fails
+/// the read: a terminal object under the status of its code, which is also the recorded outcome.
+#[tokio::test]
+async fn a_buffered_answer_with_no_room_to_be_held_is_refused() {
+    // Many small rows: no batch of them is large, their answer is.
+    const ROWS: u64 = 16_384;
+    // Room for the read and its batches, not for the whole answer beside them.
+    const FREE: usize = 6 << 20;
+    let path = tmp_path("unheld-answer");
+    let _guard = TempPath(path.clone());
+    let db = TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+    seed_people(&db, ROWS);
+    let config = ServerConfig {
+        max_read_concurrency: 1,
+        max_inflight_reads: 1,
+        batch_channel_capacity: 1,
+        min_per_query_budget: 1 << 20,
+        ..ServerConfig::default()
+    };
+    let service = ExecutionService::start(db.clone(), config).expect("start");
+    let governor = db.governor();
+    let rest = governor.cap() - governor.in_use() - FREE;
+    let held = governor
+        .try_reserve(MemoryOwner::Logging, rest)
+        .expect("fill the governor");
+    let before = governor.in_use();
+
+    let statement = format!("MATCH (p:Person) RETURN '{}' AS s", "x".repeat(512));
+    // Streamed, the same rows are read in the same room: only holding them all at once needs more.
+    let streamed = WireRequest {
+        framing: WireFramingPreference::Ndjson,
+        ..wire_request(&statement, BTreeMap::new(), WireExecutionMode::Read)
+    };
+    let (status, body) = post_query(router(service.clone(), 64 << 20), &streamed).await;
+    assert_eq!(status, StatusCode::OK);
+    let last = std::str::from_utf8(&body)
+        .expect("UTF-8")
+        .lines()
+        .last()
+        .expect("a terminal record");
+    assert!(last.contains(r#""kind":"clean""#), "got {last}");
+    assert!(
+        wait_until(|| governor.in_use() == before),
+        "the streamed read is still charged"
+    );
+
+    let request = wire_request(&statement, BTreeMap::new(), WireExecutionMode::Read);
+    let handle = QueryHandle::from_wire(request.query_handle.clone());
+    let (status, body) = post_query(router(service.clone(), 64 << 20), &request).await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let envelope: WireTerminalEnvelope =
+        from_json(std::str::from_utf8(&body).expect("UTF-8")).expect("a terminal object");
+    assert!(
+        matches!(
+            envelope.body,
+            WireTerminalBody::Error {
+                code: WireErrorCode::ResourceLimit,
+                ..
+            }
+        ),
+        "got {:?}",
+        envelope.body
+    );
+    assert_eq!(
+        service.query_terminal_for_test(&handle),
+        Some(QueryTerminalOutcome::Error(ErrorCode::ResourceLimit))
+    );
+    assert!(
+        wait_until(|| governor.in_use() == before),
+        "the refused read is still charged"
+    );
+    let followup = service
+        .execute_read(
+            "MATCH (p:Person) RETURN p LIMIT 1".to_owned(),
+            HashMap::new(),
+        )
+        .await;
+    assert!(followup.is_ok(), "the refused read kept its in-flight slot");
+
+    drop(followup);
+    // A dropped read lets go of the database on its own thread; the path is removed after that.
+    assert!(
+        wait_until(|| service.active_reads() == 0),
+        "a read is still running"
+    );
+    drop(held);
+    drop(service);
 }
 
 /// Locate exactly one definitive writer-outcome event by its raw request id.
@@ -3258,11 +3361,16 @@ async fn grpc_slow_consumer_applies_bounded_backpressure() {
     let baseline_snap = db.storage().open_read_txn_count();
     let adapter = grpc_adapter(&svc);
 
+    let mut request = grpc_run(
+        "MATCH (p:Person) RETURN p.name AS name",
+        proto::ExecutionMode::Read,
+    );
+    // Holds the release of the stalled read until the test has looked at it.
+    let progress = Arc::new(Progress::default());
+    progress.hold(true);
+    request.extensions_mut().insert(Arc::clone(&progress));
     let response = adapter
-        .run(grpc_run(
-            "MATCH (p:Person) RETURN p.name AS name",
-            proto::ExecutionMode::Read,
-        ))
+        .run(request)
         .await
         .expect("the read admits and delivers columns");
     let mut stream = response.into_inner();
@@ -3277,13 +3385,15 @@ async fn grpc_slow_consumer_applies_bounded_backpressure() {
         baseline_snap + 1,
         "exactly one snapshot: bounded backpressure, no unbounded adapter queue"
     );
+    progress.hold(false);
 
-    // With the consumer stalled, the bounded channel stays continuously full; after slow_client_timeout
-    // the producer cancels and reclaims its permit + snapshot WHILE the stream stays alive.
+    // The consumer takes nothing more; after slow_client_timeout the read is released and its permit
+    // and snapshot reclaimed WHILE the stream stays alive.
     assert!(
-        wait_until(
+        wait_until_running(
             || svc.active_reads() == 0 && db.storage().open_read_txn_count() == baseline_snap
-        ),
+        )
+        .await,
         "the slow-consumer timeout reclaims the producer's permit + snapshot"
     );
 
@@ -3308,8 +3418,8 @@ async fn grpc_slow_consumer_applies_bounded_backpressure() {
     assert!(
         matches!(
             envelope.body,
-            WireTerminalBody::Error {
-                code: WireErrorCode::Cancelled,
+            WireTerminalBody::Reason {
+                reason: grax_wire::WireTerminalReason::Cancelled,
                 ..
             }
         ),
@@ -3858,13 +3968,12 @@ async fn grpc_response_batch_reservation_lifetime() {
 
     // An ENTITY read (Person nodes) so the single batch carries a nonzero name reservation on top of
     // the slot; the small cap forces that one batch to split into multiple Rows messages.
-    let response = adapter
-        .run(grpc_run(
-            "MATCH (p:Person) RETURN p",
-            proto::ExecutionMode::Read,
-        ))
-        .await
-        .expect("the entity read admits");
+    let mut request = grpc_run("MATCH (p:Person) RETURN p", proto::ExecutionMode::Read);
+    // The stream is left unread for as long as the test looks at it: it must not be released.
+    let progress = Arc::new(Progress::default());
+    progress.hold(true);
+    request.extensions_mut().insert(progress);
+    let response = adapter.run(request).await.expect("the entity read admits");
     // The producer emits exactly ONE batch (N < 1024), so nothing else can be queued behind it.
     let mut stream = response.into_inner();
     // Header, then the FIRST of several Rows messages for the single retained batch. Because the batch
@@ -8762,7 +8871,7 @@ async fn partial_write_in_a_group(
 async fn write_coalescing_a_half_done_detach_delete_fails_alone() {
     let error = partial_write_in_a_group(PartialFailure::DetachDelete, None).await;
     let error = format!("{error:?}");
-    assert!(error.contains("NodeHasEdges"), "{error}");
+    assert!(error.contains("Corrupt"), "{error}");
 }
 
 #[tokio::test]

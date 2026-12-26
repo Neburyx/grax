@@ -229,7 +229,8 @@ fn a_failed_index_read_after_the_node_is_staged_keeps_its_own_error() {
 }
 
 /// A relationship row that names an edge between other nodes makes the node still look connected
-/// after its relationships are gone.
+/// after its relationships are gone: a detach-delete reports a damaged store. A plain delete cannot
+/// tell that row from a relationship and refuses as it does for any connected node.
 #[test]
 fn a_detach_delete_that_fails_at_the_node_leaves_the_transaction_rollback_only() {
     let owned = owned("partial-write-detach");
@@ -240,9 +241,42 @@ fn a_detach_delete_that_fails_at_the_node_leaves_the_transaction_rollback_only()
     let before = db.store_rows_for_test().unwrap();
 
     let w = db.begin_write().unwrap();
+    let plain = w.delete_node(f.lone).unwrap_err();
+    assert!(matches!(plain, StorageError::NodeHasEdges(_)), "{plain:?}");
+    assert!(!w.is_poisoned(), "nothing was staged");
     let error = w.detach_delete(f.lone).unwrap_err();
-    assert!(matches!(error, StorageError::NodeHasEdges(_)), "{error:?}");
+    assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
     assert_rollback_only(db, w, &format!("{error:?}"), &before);
+
+    let auto_commit = db.detach_delete(f.lone).unwrap_err();
+    assert!(
+        matches!(auto_commit, StorageError::Corrupt(_)),
+        "{auto_commit:?}"
+    );
+    assert_eq!(db.store_rows_for_test().unwrap(), before);
+    owned.close().unwrap();
+}
+
+/// A relationship row that names a relationship with no record is damage too. As the only row, it
+/// is found before anything is staged. A plain relationship delete of that id still finds nothing.
+#[test]
+fn a_detach_delete_that_finds_a_row_with_no_relationship_reports_a_damaged_store() {
+    let owned = owned("partial-write-detach-absent");
+    let db = owned.handle();
+    let f = fixture(db);
+    let absent = EdgeId(u64::MAX - 1);
+    db.plant_stray_adjacency_for_test(f.lone, TY, absent)
+        .unwrap();
+    let before = db.store_rows_for_test().unwrap();
+
+    let w = db.begin_write().unwrap();
+    let plain = w.delete_edge(absent).unwrap_err();
+    assert!(matches!(plain, StorageError::MissingEdge(_)), "{plain:?}");
+    let error = w.detach_delete(f.lone).unwrap_err();
+    assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
+    assert!(!w.is_poisoned(), "nothing was staged");
+    drop(w);
+    assert_eq!(db.store_rows_for_test().unwrap(), before);
     owned.close().unwrap();
 }
 

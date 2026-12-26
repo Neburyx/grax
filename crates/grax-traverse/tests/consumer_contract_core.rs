@@ -92,7 +92,7 @@ const V4_ITEMS: [&str; 7] = [
 
 const V5A_ITEMS: [&str; 2] = ["ApplySeek", "AppliedSeekFn"];
 
-const V5B_ITEMS: [&str; 2] = ["ApplyUnwind", "UnwindSource"];
+const V5B_ITEMS: [&str; 4] = ["ApplyUnwind", "UnwindSource", "UnwindExpr", "ItemFn"];
 
 const V6A_ITEMS: [&str; 3] = ["Create", "CreateEdgeSpec", "CreateNodeSpec"];
 
@@ -1030,7 +1030,7 @@ fn every_root_export_is_mirrored() {
     );
     assert_eq!(
         exports.len(),
-        59,
+        61,
         "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7 and V8 do not overlap"
     );
 }

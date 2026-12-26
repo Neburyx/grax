@@ -45,7 +45,7 @@ use tokio::net::TcpListener;
 
 use crate::grpc::{spawn_grpc_listener, GrpcConfig, GrpcListenerError};
 use crate::http::{router_with_request_limit, DEFAULT_MAX_REQUEST_BYTES};
-use crate::write_limit::WriteLimitedListener;
+use crate::write_limit::{ConnectionHandle, WriteLimitedListener};
 use crate::ExecutionService;
 
 /// The dedicated HTTP-listener configuration (Design Decision D7) — separate from the transport-neutral
@@ -363,6 +363,17 @@ pub async fn bind_listener(cfg: &HttpConfig) -> Result<(TcpListener, SocketAddr)
     Ok((listener, real_addr))
 }
 
+/// The router of a listener opened with `cfg`. It answers the operator's requests only where no
+/// address but a loopback one can be bound.
+fn router_of(service: Arc<ExecutionService>, cfg: &HttpConfig) -> axum::Router {
+    router_with_request_limit(
+        service,
+        cfg.max_response_bytes,
+        cfg.max_request_bytes,
+        !cfg.allow_insecure_remote,
+    )
+}
+
 /// The one graceful `axum::serve` composition shared by [`serve_http`] and [`spawn_http_listener`]
 /// (Phase 5 Slice 20.2-S3j, eager-subscribe fix). This is deliberately a PLAIN (non-`async`) function
 /// that RETURNS the composed future rather than awaiting it: the subscribe to `service`'s S3i
@@ -389,10 +400,15 @@ fn build_http_graceful(
     let listener = WriteLimitedListener {
         listener,
         limit: service.slow_client_timeout(),
+        listeners: service.listener_control().clone(),
+        stopping_limit: service.stopping_limit(),
     };
-    let router = router_with_request_limit(service, cfg.max_response_bytes, cfg.max_request_bytes);
-    let served = axum::serve(listener, router.into_make_service())
-        .with_graceful_shutdown(async move { receiver.wait_for_stop().await }); // async move OWNS receiver (Send+'static)
+    let router = router_of(service, cfg);
+    let served = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<ConnectionHandle>(),
+    )
+    .with_graceful_shutdown(async move { receiver.wait_for_stop().await }); // async move OWNS receiver (Send+'static)
     async move { served.await.map_err(ListenerError::Io) }
 }
 
@@ -433,16 +449,21 @@ fn build_http_graceful_observed(
     let listener = WriteLimitedListener {
         listener,
         limit: service.slow_client_timeout(),
+        listeners: service.listener_control().clone(),
+        stopping_limit: service.stopping_limit(),
     };
-    let router = router_with_request_limit(service, cfg.max_response_bytes, cfg.max_request_bytes);
-    let served =
-        axum::serve(listener, router.into_make_service()).with_graceful_shutdown(async move {
-            // async move OWNS receiver (Send+'static)
-            receiver.wait_for_stop().await;
-            if let Some(tx) = stop_observed {
-                let _ = tx.send(());
-            }
-        });
+    let router = router_of(service, cfg);
+    let served = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<ConnectionHandle>(),
+    )
+    .with_graceful_shutdown(async move {
+        // async move OWNS receiver (Send+'static)
+        receiver.wait_for_stop().await;
+        if let Some(tx) = stop_observed {
+            let _ = tx.send(());
+        }
+    });
     async move { served.await.map_err(ListenerError::Io) }
 }
 

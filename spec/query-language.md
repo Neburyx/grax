@@ -202,6 +202,10 @@ Consequences stated as rules (each follows from the table):
 - **Property access** `expr.key`; chains nest to the left: `a.b.c` is `(a.b).c`. The key is an identifier.
   [oC; keyword keys: Grax decision (§9.5)]
 - **Label test** `expr:L1:L2...` a single node holding the base expression and the list of labels. [oC]
+  On a node it is true when the node has every listed label. On a relationship it is true when its type is
+  each listed name. On `NULL` it is `NULL`. On any other value it is a type error; binding already refuses
+  a literal other than `null`, a list literal and a variable-length relationship's variable. A name never
+  used is carried by nothing.
 - **List literal** `[e1, e2, ...]`, possibly empty; a trailing comma is an error. [oC]
 - **Function call** `name(args)`; any identifier is a syntactically valid name and the argument list may be
   empty; names are not resolved at parse time. A single argument `*` is accepted for **any** function name (only `count(*)` is meaningful; the name is checked later); `*` may not be mixed with other arguments and may not appear elsewhere in an expression. [Grax decision (§9.10)]
@@ -302,13 +306,14 @@ for that same relationship. Naming it twice in one clause is an error, as is nam
 variable again.
 
 A later clause's pattern must also be connected to the others by a node variable, or be the one
-pattern of its part that a value from `UNWIND` or `WITH` anchors (a literal does not count): a shared
+pattern of the statement that a value from `UNWIND` or `WITH` anchors (a literal does not count): a shared
 relationship variable alone does not connect it.
 
 A `MATCH` that looks a node up by a value taken from `UNWIND` or `WITH` (`{key: r.s}`, or the same
 equality in `WHERE`) needs an online index on that label and property. Without one the statement is
-refused when it is run (`UNSUPPORTED_STATEMENT`). Create the index first and wait until it is
-`online`.
+refused when it is run (`UNSUPPORTED_STATEMENT`). The library and the REPL name the label and property
+of the missing index in the error; over HTTP and gRPC the answer is the fixed text of the code. Create
+the index first and wait until it is `online`.
 
 ### 5.3 UNWIND
 
@@ -317,13 +322,22 @@ clause of the query, and immediately after a `WITH` clause (before the next part
 [ADR-082] (`parser.rs:650-657`, `parser.rs:705-707`) At any other position (after a `MATCH` in the same
 part, after a write clause) it is not a reserved position and is rejected by the ordinary structural error
 (6.1), not as an unsupported clause. A malformed `UNWIND` (missing `AS`, missing name, malformed source
-expression) is rejected by the ordinary expression or identifier rule at the offending token. Which source
-expressions are admitted is a later (binding) decision, [ADR-083], not a parse rule.
+expression) is rejected by the ordinary expression or identifier rule at the offending token. That the source
+calls no aggregate is a later (binding) rule, not a parse rule.
 
-The source that runs is a parameter (`UNWIND $list AS x`), or a property of a name from an earlier
-`UNWIND` (`UNWIND r.key AS y`). A list literal or any other expression is refused
-(`UNSUPPORTED_STATEMENT`). An `UNWIND` takes a list of at most 1,000,000 items, each `UNWIND` yields
-at most 1,000,000 rows in all, and a statement with an `UNWIND` returns at most 1,000,000 rows.
+The source is any expression without an aggregate: a literal or a list written in the query
+(`UNWIND [1, 2, 3] AS x`), a parameter, a variable, a property, a function call or an operator. A list
+yields one row per item in order, `NULL` no row, and any other value one row holding it. The list is
+read in full before its first row, so a write in the same statement does not change the items. In a
+statement that writes, a source that cannot be computed is an error ([value semantics](value-semantics.md)).
+An `UNWIND` takes a list of at most 1,000,000 items, each `UNWIND` yields at most 1,000,000 rows in
+all, and a statement with an `UNWIND` returns at most 1,000,000 rows.
+
+Limits of this version:
+
+- A part has one `UNWIND`: two in a row need a `WITH` between them.
+- A pattern cannot start from an unwound node (`UNWIND nodes AS n MATCH (n)-[:R]->(m)` is refused).
+- A `MATCH` on an unwound value needs an index (5.2).
 
 ### 5.4 WITH and RETURN
 

@@ -43,8 +43,9 @@ type Entry = (FrameSnapshot, usize);
 /// The frontier is charged to `MemoryOwner::EagerFrontier` before it grows: each kept pair passes
 /// the `max_rows` cap (`Cap("max_rows")`, the exact cap admitted), is measured, has its bytes and
 /// any buffer growth charged, and only then is allocated and snapshotted. Buffer growth is charged
-/// at twice the added capacity, so allocator rounding is covered. Each row's bytes are released as
-/// it is emitted; the rest when the buffer is exhausted. Any error releases the input, every
+/// at twice the added capacity, so allocator rounding is covered. Each row's bytes are released at
+/// the pull after the one that emits it; the rest at the pull that finds the buffer exhausted, which
+/// clears the frame's slots first. Any error releases the input, every
 /// iterator and the charge, and every later `next` returns `Ok(false)`.
 ///
 /// Cancel and the deadline are checked before every input pull and every candidate pull, not while
@@ -57,6 +58,8 @@ pub struct ApplySeek<'t, P> {
     residual: Option<Predicate<'t>>,
     buffered: VecDeque<Entry>,
     reservation: Option<Reservation>,
+    /// The bytes still charged for the row in the frame.
+    emitted: usize,
 }
 
 impl<'t, P> ApplySeek<'t, P> {
@@ -76,6 +79,7 @@ impl<'t, P> ApplySeek<'t, P> {
             residual,
             buffered: VecDeque::new(),
             reservation: None,
+            emitted: 0,
         }
     }
 }
@@ -167,13 +171,17 @@ impl<P: ProfileSink> Operator<P> for ApplySeek<'_, P> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         self.drain(frame, ctx)?;
         let Some((snapshot, bytes)) = self.buffered.pop_front() else {
-            self.reservation = None;
+            if self.reservation.is_some() {
+                frame.clear_slots();
+                self.reservation = None;
+            }
             return Ok(false);
         };
-        frame.restore(snapshot);
         if let Some(reservation) = self.reservation.as_mut() {
-            reservation.shrink(bytes);
+            reservation.shrink(self.emitted);
         }
+        frame.restore(snapshot);
+        self.emitted = bytes;
         ctx.profile().record_row(self.id);
         Ok(true)
     }
@@ -474,11 +482,11 @@ mod tests {
         assert_eq!(size_of::<Entry>(), 64, "D-5 pins the entry size");
         let capacity = 2 * (4 + 4 + 8) * 64;
         let mut frame = Frame::new(2, 4);
-        let mut held: usize = capacity + (1..9).map(row_bytes).sum::<usize>();
+        let mut held: usize = capacity + (0..9).map(row_bytes).sum::<usize>();
         for r in 0..9 {
             assert!(op.next(&mut frame, &ctx).expect("row"));
             if r > 0 {
-                held -= row_bytes(r);
+                held -= row_bytes(r - 1);
             }
             assert_eq!(
                 gov.in_use_by(MemoryOwner::EagerFrontier),
@@ -492,7 +500,9 @@ mod tests {
         // A lone pair still meets the first growth, 0 -> 4 entries, not 0 -> 1.
         let mut op = apply_over(&[1], &[(1, &[4])], None, &log);
         assert!(op.next(&mut frame, &ctx).expect("row"));
-        assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), 2 * 4 * 64);
+        // The frame keeps the trail of the run above, so the row is measured rather than computed.
+        let lone = frame.measured_bytes().expect("measure");
+        assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), 2 * 4 * 64 + lone);
         assert!(!op.next(&mut frame, &ctx).expect("end"));
         assert_eq!(gov.in_use(), 0);
     }
@@ -650,7 +660,7 @@ mod tests {
             mid,
             "charged as the frontier grows"
         );
-        let mut held = growth(9) + 8 * R;
+        let mut held = growth(9) + 9 * R;
         for r in 2..=9 {
             assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), held);
             assert_eq!(gov.in_use(), BASE + held, "all of it is the frontier's");
@@ -659,7 +669,7 @@ mod tests {
         }
         assert_eq!(
             held,
-            growth(9),
+            growth(9) + R,
             "the capacity is held until the buffer is exhausted"
         );
         assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), held);
@@ -886,7 +896,7 @@ mod tests {
         let (mut op, _, _) = probed(driving(None), Trip::Never, Act::Never, Some(not_six), &gov);
         let mut frame = Frame::new(3, 0);
         assert!(op.next(&mut frame, &ctx).expect("first row"));
-        let fresh = growth(6) + 5 * R;
+        let fresh = growth(6) + 6 * R;
         assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), fresh);
         assert_eq!(count(&mut op, &ctx), 5);
         assert_eq!(gov.in_use(), BASE);
@@ -913,7 +923,7 @@ mod tests {
             all,
             "each pair, the driving row and the candidate bound"
         );
-        let kept = growth(3) + 2 * R;
+        let kept = growth(3) + 3 * R;
         assert_eq!(gov.in_use_by(MemoryOwner::EagerFrontier), kept);
         assert_eq!(count(&mut op, &ctx), 2);
         assert_eq!((profile.rows_for(APPLY), profile.work_for(APPLY)), (3, 9));
@@ -951,5 +961,42 @@ mod tests {
         assert!(gov.in_use() > BASE, "eight rows are still held");
         drop(op);
         assert_eq!(gov.in_use(), BASE, "released on a drop mid-emission");
+    }
+
+    #[test]
+    fn an_emitted_row_stays_charged_until_the_next_pull() {
+        let gov = MemoryGovernor::new(1 << 20);
+        let profile = CollectProfile::new(2);
+        let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+        let held = || gov.in_use_by(MemoryOwner::EagerFrontier);
+        let big = EvalCell::List(vec![EvalCell::Value(Value::Int(1)); 1000]);
+        let (input, _) = Probe::new(vec![vec![big]], Trip::Never);
+        let seek: AppliedSeekFn<'static, CollectProfile> = Box::new(|_, _| {
+            Ok(Box::new([4, 5].into_iter().map(|id| Ok(NodeId(id))))
+                as Box<dyn Iterator<Item = _>>)
+        });
+        let mut op = ApplySeek::new(APPLY, Box::new(input), 1, seek, None);
+        let mut frame = Frame::new(2, 0);
+        // One growth, 0 -> 4 entries, held until the end.
+        let capacity = 2 * 4 * size_of::<Entry>();
+
+        assert!(op.next(&mut frame, &ctx).expect("first"));
+        let row = frame.measured_bytes().expect("measure");
+        assert_eq!(
+            held(),
+            capacity + 2 * row,
+            "the emitted row is still charged"
+        );
+        assert!(op.next(&mut frame, &ctx).expect("second"));
+        assert_eq!(held(), capacity + row, "the first row left at this pull");
+
+        assert!(!op.next(&mut frame, &ctx).expect("end"));
+        assert_eq!(gov.in_use(), 0);
+        assert!((0..2).all(|s| matches!(frame.get(s), EvalCell::Empty)));
+        frame.set_slot(0, EvalCell::NodeRef(NodeId(7)));
+        for _ in 0..2 {
+            assert!(!op.next(&mut frame, &ctx).expect("past the end"));
+            assert!(matches!(frame.get(0), EvalCell::NodeRef(NodeId(7))));
+        }
     }
 }

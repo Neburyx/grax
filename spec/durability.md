@@ -198,13 +198,18 @@ v1 declares **no general user constraints** — a *smaller declared model*, **no
   schema); or a complete store (ended after the initialization commit was durable). `destroy` removes
   a directory only if the engine can read its family inventory and it is exactly the Grax families
   plus the engine's own `default` family (25 plus `default`); it refuses anything else, and `create`
-  never adopts any of them. Only a directory confirmed to be the leftover of an interrupted create
-  (empty, or engine files without the Grax initialization, as described above) that `destroy`
-  refuses is **deleted by hand**; Grax writes no marker file in it. A refusal because the store is
-  held elsewhere (busy), because the directory is not removable (permission), or because an
-  inventory could not be read for lack of permission does not show a leftover: those clear when the
-  holder ends or the permission is fixed, and nothing is deleted by hand on that evidence. A crash leaves no
-  process-held state: the engine's lock goes with the process.
+  never adopts any of them. On Unix `destroy` also refuses, before removing anything, a store it
+  cannot write to, a path ending in `.` or `..`, a store directory that is a mount point, and a store
+  whose parent has the sticky bit when the process owns neither the store nor that parent and cannot
+  override it. These are checks made before removal, not a guarantee: the filesystem can change
+  afterwards. On Linux before 5.8 a bind mount from the same filesystem is not detected. Only a
+  directory confirmed to be the leftover of an interrupted create (empty, or engine files without the
+  Grax initialization, as described above) that `destroy` refuses is **deleted by hand**; Grax writes
+  no marker file in it. A refusal because the store is held elsewhere (busy), because the directory
+  is not removable (permission, mount point, sticky parent), or because an inventory could not be
+  read for lack of permission does not show a leftover: those clear when the holder ends or the
+  permission, mount or ownership is fixed, and nothing is deleted by hand on that evidence. A crash
+  leaves no process-held state: the engine's lock goes with the process.
 
 ### Lifecycle summary
 
@@ -531,7 +536,9 @@ the write lane.
   whole call (another process holding it is `DatabaseBusy`), copies only the engine's own files into a
   private staging directory beside the destination, flushes each file and the directory, publishes by
   a no-replace rename and flushes the parent. The copy of a complete Grax store opens with the source's
-  identity; a copy shares no file with its source. Copying files by hand is not supported.
+  identity; a copy shares no file with its source. Copying files by hand is not supported, with one
+  exception: a finished backup that has not been opened since it was made may be copied as a whole
+  directory with ordinary file tools, while nothing has it or the copy open.
   - *What is copied.* A directory that holds a complete set of column families is copied as it is,
     and Grax does not check its initialization metadata: a complete Grax store copies, opens and
     reports the same identity, while a directory left by an interrupted create copies as one and
@@ -654,10 +661,10 @@ the write lane.
     on-disk footprint is still to be measured.
 - **Reads after many deletes** — after many deletes, a read can be slower until the engine has
   rewritten its files in the background, because it steps over the removed entries. Results stay
-  correct. A maintenance compaction (`Database::maintain` in the storage library; the server and the
-  REPL have no command for it) clears them, once no older read still needs them. Where it only moves
-  a table file to the bottom level, the removed entries in it are cleared in the background after a
-  later read has finished. Deletes not yet committed in your own transaction are stepped over too, so a
+  correct. A maintenance compaction (`Database::maintain` in the storage library,
+  `POST /admin/compaction` on the server; the REPL has no command for it) clears them, once no older
+  read still needs them. Where it only moves a table file to the bottom level, the removed entries in
+  it are cleared in the background after a later read has finished. Deletes not yet committed in your own transaction are stepped over too, so a
   very large job is faster split into several transactions.
 - **Migration** — ordinary `open` returns **`MigrationRequired`** for an old supported Grax schema
   (never an automatic surprise). A migration command is planned and does not exist.

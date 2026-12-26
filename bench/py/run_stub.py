@@ -12,6 +12,7 @@ import sys
 import run_attempts
 import run_conditions
 import run_shapes as shapes
+import write_steps
 
 MACHINE, SESSION = "m1", "s1"
 IDENTITY = "0" * 32
@@ -78,6 +79,9 @@ def fixture_parts(stated, engine):
     return {"base_proof": proof, "fixture_end": end}, {"base": None, "loaded_with": None, "fixture": copy}
 
 
+STORE_MARK = "5" * 64
+
+
 def record(stated, engine, repetition):
     """A record of the cell as the qualified program of the engine would write it, with the fields admission reads."""
     asked = stated["settings"]
@@ -88,7 +92,7 @@ def record(stated, engine, repetition):
     filtered = not stated["disk_waits"]
     made = {
         "version": 1, "mode": "measure", "scope": "stub", "repetition": repetition,
-        "binary_sha256": REDB if engine == "redb" else ROCKS,
+        "binary_sha256": REDB if engine == "redb" else ROCKS, "store_mark": STORE_MARK,
         "build": {"engine": engine, "commit": COMMITS.get(engine), "debug": False}, "commits": dict(COMMITS),
         "driver_source_sha256": DRIVER, "build_flags": "", "cell": json.loads(json.dumps(stated)),
         "host": {"machine": HOST, "boot": "boot", "session": SESSION},
@@ -138,14 +142,23 @@ def readable(found):
 
 def compaction(found, sha256):
     """The record of the compaction step after the run."""
+    redb = found["build"]["engine"] == "redb"
+    figures = {name: ({"state": "inapplicable", "reason": "none"} if redb and name not in write_steps.ALWAYS
+                      else dict(COUNTED)) for name in write_steps.FIGURES}
+    # The sizes of the store, the readings of a quiet engine and the parts of its bytes agree with each other.
+    for name in ("store_grown_bytes", "store_shrunk_bytes"):
+        figures[name] = {"state": "measured", "value": 0}
+    if not redb:
+        stated = {"quiescence_running_flushes": 0, "quiescence_running_compactions": 0,
+                  "quiescence_samples": write_steps.SAMPLES, "process_wchar_bytes": 4 * COUNTED["value"]}
+        figures.update({name: {"state": "measured", "value": value} for name, value in stated.items()})
     return {
-        "mode": "measure", "run_record_sha256": sha256, "session": SESSION, "end": {"state": "completed"},
-        "figures": {name: ({"state": "inapplicable", "reason": "none"}
-                           if found["build"]["engine"] == "redb"
-                           and name in (*run_conditions.ENGINE, "unsampled_reopen_table_bytes")
-                           else dict(COUNTED)) for name in run_conditions.STEP_FIGURES},
+        "version": 1, "mode": "measure", "run_record_sha256": sha256, "session": SESSION,
+        "quiescence": "stub", "byte_window": "stub", "engine_log_sha256": None if redb else "6" * 64,
+        "end": {"state": "completed"}, "figures": figures,
         **{key: found[key] for key in (
-            "scope", "repetition", "cell", "build", "binary_sha256", "driver_source_sha256", "host")},
+            "scope", "repetition", "cell", "build", "binary_sha256", "driver_source_sha256", "host", "settings",
+            "store_mark")},
     }
 
 
@@ -239,7 +252,8 @@ class World:
                     "attempt": identifier, "exit_code": 0, "record_published": True, "resident_bytes": 0,
                     "disturbances": [], "device": {"read_bytes": 1, "written_bytes": 1},
                     "base_dump_sha256": dumps["base"], "end_dump_sha256": dumps["end"],
-                    "end_dump_step_sha256": step_sha256, **made["observed"]})
+                    "end_dump_step_sha256": step_sha256, "step_started": step_sha256 is not None,
+                    **({"close_checked": True} if engine == "redb" else {}), **made["observed"]})
             if made["decision"] is None:
                 pairs.setdefault((name, made["repetition"]), {})[engine] = sha, dumps
         for orphan in self.orphans:
@@ -333,6 +347,12 @@ def filtered(disk_waits, launcher, reason):
         made["record"]["filter"] = {"installed": True, "launcher_sha256": launcher}
 
     return fault, (reason,)
+
+
+def step_of_none(_, made):
+    """A run without disk waits, of which the runner claims that a step started."""
+    filtered(False, LAUNCHER, shapes.NO_STEP_TO_START)[0](None, made)
+    made["observed"]["step_started"] = True
 
 
 def uncovered(_, made):
@@ -472,7 +492,8 @@ FAULTS = {
     "debug": plant("record.build.debug", True, shapes.DEBUG),
     "no-engine": plant("record.build.engine", "other", shapes.NO_ENGINE, shapes.NOT_THE_RUN, shapes.NO_ARTIFACT,
                        shapes.BASE_ARM),
-    "other-engine": (as_redb, (shapes.OTHER_ENGINE, shapes.NOT_THE_RUN, shapes.BINARY_UNAUTHORISED)),
+    "other-engine": (as_redb, (shapes.OTHER_ENGINE, shapes.NOT_THE_RUN, shapes.BINARY_UNAUTHORISED,
+                                  shapes.CLOSE_UNCHECKED)),
     "unqualified": binary(UNQUALIFIED, shapes.NO_ARTIFACT),
     "build-commit": plant("record.build.commit", "c" * 40, shapes.BUILD_COMMIT),
     "commits": plant("record.commits.redb", "c" * 40, shapes.COMMITS_UNLIKE, shapes.LOCKED_COMMITS),
@@ -551,6 +572,9 @@ FAULTS = {
     "unstated-base": plant("record.base_check.expected_sha256", None, shapes.BASE_UNSTATED),
     "unproven": (unproven, (shapes.BASE_PROOF, shapes.BASE_OTHER)),
     "unnamed-step": (unnamed_step, (shapes.STEP_NOT_IN_SET,)),
+    "step-not-started": observed(shapes.STEP_NOT_STARTED, step_started=False),
+    "step-impossible": (step_of_none, (shapes.NO_STEP_TO_START,)),
+    "cap-lifted": plant("record.cap_lifted", True, shapes.CAP_LIFTED),
     "parity-dumps": compared(shapes.PARITY_OTHER_DUMPS, base={"redb": "1" * 64}),
     "apply-end": also(("apply", {"end": "9", "grouping": "0" * 16}), reasons=(shapes.BAD_APPLY_END,)),
     "burst-other": (other_burst, (shapes.BURST_OTHER,)),

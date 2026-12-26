@@ -17,6 +17,7 @@ import run_conditions
 import run_plan
 import run_sets
 import run_shapes as shapes
+import write_collect
 from run_attempts import Refused
 from run_plan import ENGINES
 
@@ -29,13 +30,18 @@ def contents(path):
         raise Refused(f"an input cannot be read: {error}") from None
 
 
-def folder(path):
-    """The bytes of every file in a folder."""
+def by_name(path):
+    """`{name: bytes}` of every file in a folder, but those a writer had not yet given their names."""
     try:
         names = sorted(os.listdir(path))
     except OSError as error:
         raise Refused(f"an input folder cannot be read: {error}") from None
-    return [contents(os.path.join(path, name)) for name in names]
+    return {name: contents(os.path.join(path, name)) for name in names if not name.endswith(write_collect.UNPUBLISHED)}
+
+
+def folder(path):
+    """The bytes of every file in a folder."""
+    return list(by_name(path).values())
 
 
 def load(set_file):
@@ -68,21 +74,42 @@ def load(set_file):
         if stamps.setdefault(stamp["attempt"], stamp) != stamp:
             raise Refused(f"two stamps for one attempt: {stamp['attempt']}")
 
-    def by_key(part, shape, key, what, exact=True):
+    def by_key(datas, shape, key, what, exact=True, same=shapes.digest):
         found = {}
-        for data in folder(at(stated[part])):
+        for data in datas:
             value = shapes.parse(data, shape, f"a {what}", exact)
-            if found.setdefault(value[key], (shapes.digest(data), value))[1] != value:
+            as_given = same(data)
+            if found.setdefault(value[key], (as_given, value))[0] != as_given:
                 raise Refused(f"two {what}s for one {key}: {value[key]}")
         return found
 
-    observed = {key: value for key, (_, value) in
-                by_key("observations", shapes.OBSERVATION, "attempt", "observation").items()}
-    compactions = by_key("compactions", shapes.COMPACTION, "run_record_sha256", "compaction record", exact=False)
+    # Observations are compared by what they state; a step's records by their bytes, since a dump names one by its
+    # digest, so that a copy written otherwise is another record.
+    observed = {key: value for key, (_, value) in by_key(
+        folder(at(stated["observations"])), shapes.OBSERVATION, "attempt", "observation",
+        same=lambda data: shapes.canonical(json.loads(data))).items()}
+    # Beside a step's record lies the driver's marker of its start, `<record's name>.started`, which holds the hash of
+    # the run's record.
+    kept = by_name(at(stated["compactions"]))
+    steps = {name: data for name, data in kept.items() if not name.endswith(".started")}
+    compactions = by_key(steps.values(), shapes.COMPACTION, "run_record_sha256", "compaction record", exact=False)
     records = {shapes.digest(data): shapes.record(data) for data in folder(at(stated["records"]))}
     orphaned = sorted(set(compactions) - set(records))
     if orphaned:
         raise Refused(f"a compaction record is of no record: {orphaned[0]}")
+    unfinished = set()  # the runs whose step began and left no record
+    for name, data in kept.items():
+        if not name.endswith(".started"):
+            continue
+        marked, of = data.decode(errors="replace"), name.removesuffix(".started")
+        if marked not in records:
+            raise Refused(f"a compaction marker is of no record: {name}")
+        if of not in steps:
+            unfinished.add(marked)
+        elif shapes.load(steps[of])["run_record_sha256"] != marked:
+            raise Refused(f"a compaction marker is not of its record's run: {name}")
+    if unfinished & set(compactions):
+        raise Refused(f"the step evidence of one run contradicts itself: {min(unfinished & set(compactions))}")
 
     files = {machine: at(path) for machine, path in stated["attempts"].items()}
     if set(files) != set(plan["machines"]):
@@ -120,6 +147,7 @@ def load(set_file):
         "records": records,
         "observed": observed,
         "compactions": compactions,
+        "unfinished": unfinished,
         "comparisons": [shapes.parse(data, shapes.PARITY, "a parity observation")
                         for data in folder(at(stated["parity"]))],
         "sides": {shapes.digest(data) for data in folder(at(stated["sides"]))},
@@ -349,13 +377,14 @@ def admit(inputs):
             reasons += conditions(record, stamp)
             observed = inputs["observed"].get(key)
             step_sha256, compaction = inputs["compactions"].get(record_sha256, (None, None))
-            step = run_conditions.step(record, attempt, compaction)
+            unfinished = record_sha256 in inputs["unfinished"]
+            step = run_conditions.step(record, attempt, compaction, unfinished)
             reasons += run_conditions.figures(record)
             reasons += run_conditions.observations(record)
             reasons += run_conditions.base(record, attempt)
             reasons += run_conditions.reads(record)
             reasons += run_conditions.writes(record)
-            reasons += run_conditions.runner(record, attempt, observed, inputs["sides"], step_sha256)
+            reasons += run_conditions.runner(record, attempt, observed, inputs["sides"], step_sha256, unfinished)
             if inputs["profile"] == "gated":
                 reasons += locked(inputs, record, stamp)
             if attempt["decision"] is None and inputs["profile"] != "tuning":

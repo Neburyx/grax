@@ -166,22 +166,19 @@ class MachineTest(unittest.TestCase):
         written = {os.path.basename(path): value for path, value in moved if os.path.dirname(path) == group}
         self.assertEqual(written, {"memory.max": "77", "memory.swap.max": "0", "memory.oom.group": "1"})
 
-    def test_a_group_is_killed_and_is_removed_only_once_empty(self):
+    def test_a_group_is_killed_and_is_empty_only_once_nothing_is_in_it(self):
         self.cgroups()
         group = self.path("cgroup", "service", "attempt.a")
         procs = self.put("cgroup/service/attempt.a/cgroup.procs", "5\n")
-        removed = []
-        self.host.delete_group = removed.append
         limit, run_machine.EMPTY_LIMIT = run_machine.EMPTY_LIMIT, 0.01
         self.addCleanup(setattr, run_machine, "EMPTY_LIMIT", limit)
         with self.assertRaisesRegex(run_machine.Stop, "did not end"):
-            self.host.remove_group(group)
-        self.assertEqual(removed, [])
+            self.host.empty_group(group)
         with open(os.path.join(group, "cgroup.kill")) as found:
             self.assertEqual(found.read(), "1")
         self.put("cgroup/service/attempt.a/cgroup.procs", "")
-        self.host.remove_group(group)
-        self.assertEqual((removed, procs), ([group], os.path.join(group, "cgroup.procs")))
+        self.host.empty_group(group)
+        self.assertEqual(procs, os.path.join(group, "cgroup.procs"))
 
     def test_the_drain_waits_for_still_counters_under_the_guard(self):
         counts = iter([1, 2, 2])

@@ -1,18 +1,22 @@
-"""Runs one attempt of a benchmark run with every control of the measurement contract, up to the publication of its
-record, and leaves its evidence.
+"""Runs one attempt of a benchmark run with every control of the measurement contract, and the compaction step after
+it, and leaves its evidence.
 
     python3 run_one.py <job file>
 
 The job names one arm of one cell and repetition. In order: the store is restored, its base check is made, the page
 cache is dropped and checked, the driver is started in a fresh cgroup, and when it says it has ended the device
 counters are read after a drain and it is told to go on, which publishes the record. Nothing copies or writes the
-store between the base check and the run. Whatever refuses before the attempt begins leaves nothing; from then on the
+store between the base check and the run.
+
+A stream's run with disk waits is followed by the compaction step, from the same program, on the store as the run left
+it, in a fresh cgroup with the run's limit. The page cache is synced and drained before it and not dropped: the step
+starts warm, and no time is to be read from it. Its record and the driver's marker of its start go to the job's
+compactions folder, and the end dump is taken after it. Whatever refuses before the attempt begins leaves nothing; from then on the
 attempt ends in a state of `run_attempts`, with a stamp, an observation and, if published, its record. One time limit,
 the go-ahead's, runs from the beginning of the attempt to its end.
 
-The store is left in place. The step after the run, what else happens at the end of the run and the removal of the
-store are not here, and until the dumps are made the command refuses every job. What it asks of the machine is in
-`run_machine`."""
+The store is left in place. What else happens at the end of the run and the removal of the store are not here, and
+until the dumps are made the command refuses every job. What it asks of the machine is in `run_machine`."""
 
 import datetime
 import json
@@ -25,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 import run_attempts
 import run_conditions
@@ -41,9 +46,10 @@ JOB = {
     "attempts": lambda found: isinstance(found, dict) and all(map(shapes.text, found.values())),
     "lists": shapes.text, "environment": shapes.text, "lock": shapes.optional(shapes.text), "work": shapes.text,
     "results": shapes.text, "records": shapes.text, "stamps": shapes.text, "observations": shapes.text,
+    "compactions": shapes.text,
 }
 PATHS = ("driver", "launcher", "run", "go_ahead", "proofs", "identity", "base", "base_proof", "lists",
-         "environment", "lock", "work", "results", "records", "stamps", "observations")
+         "environment", "lock", "work", "results", "records", "stamps", "observations", "compactions")
 ENDED = "ended"
 CONTINUE = "continue\n"
 # Free space at which a run is stopped before the disk is full.
@@ -52,6 +58,7 @@ CHUNK = 16 << 20
 # What the runner tells the driver of the run; the run file's own word on these is not taken.
 OWNED = ("base_check", "record", "series", "engine_log", "base_proof", "restore", "launcher", "compaction_record",
          "compaction_engine_log")
+KILLED = "not reached: the step was killed for memory"
 # The dump step. There is none yet.
 DUMPS = None
 
@@ -102,6 +109,13 @@ def size_of(path):
             except FileNotFoundError:
                 pass  # removed between the listing and the look
     return total
+
+
+def by_its_limit(events):
+    """Whether the memory events of one of the runner's own cgroups, fresh and with none below it, show that its own
+    limit had the kernel kill in it. `oom` counts its own usage reaching that limit; `oom_kill` alone counts whoever
+    killed there, the machine's own shortage too. Both at once by chance is not told apart."""
+    return bool(events.get("oom") and events.get("oom_kill"))
 
 
 class Stranded(Exception):
@@ -197,6 +211,32 @@ def runs_from(folder, data):
     return None
 
 
+def takes_files(folder):
+    """Why a file cannot be made and linked in `folder`, as every file the runner leaves is, or None."""
+    path = os.path.join(folder, uuid.uuid4().hex + ".part")
+    try:
+        write_new(path, b"")
+        os.remove(path)
+    except OSError as error:
+        return f"a file cannot be written in {folder}: {error}"
+    return None
+
+
+def takes_work(folder):
+    """Why the work folder cannot be made in `folder` and written, as the restore does, or None."""
+    path = os.path.join(folder, uuid.uuid4().hex + ".probe")
+    try:
+        os.mkdir(path)
+        try:
+            with open(os.path.join(path, "file"), "xb") as out:
+                out.write(b"x")
+        finally:
+            shutil.rmtree(path)
+    except OSError as error:
+        return f"the work folder cannot be made and written in {folder}: {error}"
+    return None
+
+
 def session_name(found):
     """Whether the driver states the session as it is given: it trims a name and refuses some."""
     return (isinstance(found, str) and found == found.strip() and not set(found) <= set("0-")
@@ -210,7 +250,7 @@ def overlap(one, other):
 
 def tangled(job):
     """What the runner writes must lie apart from itself and from everything it reads."""
-    roots = [job[key] for key in ("work", "results", "records", "stamps", "observations", "lists")]
+    roots = [job[key] for key in ("work", "results", "records", "stamps", "observations", "compactions", "lists")]
     inputs = [job[key] for key in ("driver", "launcher", "run", "go_ahead", "proofs", "identity", "base",
                                    "base_proof", "environment", "lock") if job[key] is not None]
     attempts = list(job["attempts"].values())
@@ -270,7 +310,7 @@ def preflight(job, host):
         proven = wanted in shapes.parse(checked["proofs.json"], shapes.PROOFS, "the filter proofs")
     base_unfit = unfit(job["base"])
     listing = os.path.join(job["lists"], f"{name}.{engine}.json")
-    folders = [job[key] for key in ("results", "records", "stamps", "observations", "lists")]
+    folders = [job[key] for key in ("results", "records", "stamps", "observations", "compactions", "lists")]
     file_name = f"{name}.{engine}.{repetition}.{go_sha256[:12]}"
     refusals = [reason for holds, reason in (
         (covered, "the go-ahead does not cover the run"),
@@ -305,9 +345,17 @@ def preflight(job, host):
     ) if not holds]
     if not refusals and host.free_disk(os.path.dirname(job["work"])) < max(go["disk_bytes"], FREE_DISK_STOP):
         refusals = ["less free disk than the go-ahead states or than a run is stopped at"]
+    if not refusals and run_conditions.has_step(cell) and any(
+            host.same_device(job[key], os.path.dirname(job["work"])) for key in ("results", "compactions")):
+        refusals = ["the step's record, marker and log would lie on the store's device"]
     if not refusals:
         programs = [checked[name] for name in ("driver", "launcher") if name == "driver" or filtered]
-        refusals = [why for why in (runs_from(job["results"], data) for data in programs) if why][:1]
+        # Every folder written once the go-ahead is used. Evidence is published by a link, the attempt's own folder is
+        # made in the results folder, and the work folder, where nothing is linked, is made in its parent.
+        written = ["results", "records", "stamps", "observations"] + ["compactions"] * run_conditions.has_step(cell)
+        tried = [runs_from(job["results"], data) for data in programs]
+        tried += [takes_files(job[key]) for key in written] + [takes_work(os.path.dirname(job["work"]))]
+        refusals = [why for why in tried if why][:1]
     if refusals:
         raise Refused("; ".join(refusals))
     return {"go": go, "go_sha256": go_sha256, "identities": identities, "environment": environment, "lock": lock,
@@ -360,6 +408,8 @@ class Attempt:
         self.damaged = self.sampling = False
         self.resident = self.device = self.base_dump = self.end_dump = self.sha256 = None
         self.free_at_start = self.size_at_start = self.sampled = 0
+        self.record = self.cost = self.step_sha256 = self.end_dump_step = self.step_exit = None
+        self.step_started = False
         self.driver_pid = None
         self.wrong, self.supplied, self.disturbances = [], None, run_machine.Disturbances()
         # What each file of the attempt that the driver reads has to hold.
@@ -385,7 +435,8 @@ class Attempt:
 
     def guard(self):
         """`hold`, and the disk. Asked before each step and all through each one that takes time. Also reads the other
-        processes while the driver runs."""
+        processes while the driver runs. What came while the disk was read is held to last, so that a program started
+        right after this starts on no stop."""
         self.hold()
         if self.sampling and self.host.now() - self.sampled >= run_machine.TICK:
             self.sample()
@@ -398,8 +449,7 @@ class Attempt:
                     grown - self.size_at_start, self.free_at_start, free)
             elif grown > self.plan["go"]["disk_bytes"]:
                 self.stop = "store_size"
-        if self.stop:
-            raise Stop(f"stopped: {self.stop}")
+        self.hold()
 
     def sample(self):
         self.sampled = self.host.now()
@@ -411,13 +461,16 @@ class Attempt:
             return
         self.disturbances.add(self.sampled, self.host.processes(own))
 
+    def launch(self, args, **how):
+        """Starts a program, with nothing between the last look at the guard and its start."""
+        self.guard()
+        return subprocess.Popen(args, **how)
+
     def child(self, args):
         """Runs a program to its end under the guard and returns its exit code, output and errors. Nothing it starts
         outlives it."""
-        self.guard()
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as errors:
-            child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=errors,
-                                     start_new_session=True)
+            child = self.launch(args, stdin=subprocess.DEVNULL, stdout=out, stderr=errors, start_new_session=True)
             try:
                 while child.poll() is None:
                     self.guard()
@@ -486,7 +539,9 @@ class Attempt:
         self.keep_checked()
         os.mkdir(job["work"])
         self.supplied = dict(plan["supplied"], base_check=self.at("base-check"), record=self.at("record.json"),
-                             series=self.at("series"), engine_log=self.at("engine-log"))
+                             series=self.at("series"), engine_log=self.at("engine-log"),
+                             compaction_record=self.at("compaction-record"),
+                             compaction_engine_log=self.at("compaction-engine-log"))
         if plan["fixture"]:
             printed = self.driver("restore", job["base"], self.store)
             try:
@@ -528,11 +583,12 @@ class Attempt:
                 out.write(self.kept["run.json"])
             os.replace(out.name, self.at("run.json"))
 
-    def fence(self):
+    def fence(self, what="attempt."):
+        """Makes a cgroup of the run's limit and no swap, and checks that it is fresh."""
         limit = self.plan["limit"]
         self.guard()
         # Held from here on, so that it is removed whatever fails next.
-        self.group = self.host.make_group("attempt." + self.plan["file_name"])
+        self.group = self.host.make_group(what + self.plan["file_name"])
         self.host.limit_group(self.group, limit)
         found = self.host.group_figures(self.group)
         if (found["memory_max"], found["swap_max"]) != (limit, 0):
@@ -560,9 +616,10 @@ class Attempt:
         self.free_at_start, self.size_at_start = self.host.free_disk(self.data), size_of(self.store)
         self.sample()
         self.sampling = True
+        began = time.process_time(), self.host.now()
         with open(self.at("stderr"), "xb") as errors:
-            child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-                                     preexec_fn=lambda: self.host.enter(self.group))
+            child = self.launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                                preexec_fn=lambda: self.host.enter(self.group))
         self.launched, self.driver_pid = True, child.pid
         try:
             self.watch(child, before)
@@ -578,6 +635,8 @@ class Attempt:
                 child.kill()  # what it started goes with the cgroup
             child.wait()
             self.exit_code = child.returncode
+            # What the runner itself used while the driver ran.
+            self.cost = {"cpu_seconds": time.process_time() - began[0], "wall_seconds": self.host.now() - began[1]}
             for pipe in (child.stdin, child.stdout):
                 try:
                     pipe.close()
@@ -615,20 +674,30 @@ class Attempt:
         except BrokenPipeError:
             pass  # the exit code says what became of it
 
-    def release(self):
-        """What the cgroup saw, and its removal. One failing does not stop the other."""
+    def release(self, kept="cgroup.json"):
+        """Empties the cgroup, reads what it saw once, after its last process is gone, and removes it. Returns its
+        count of memory events, none if it could not be emptied. One failing does not stop the others."""
+        events, empty = {}, False
         if not self.group:
-            return
+            return events
         try:
-            figures = self.host.group_figures(self.group)
-            self.oom = bool(figures["events"].get("oom_kill"))
-            write_new(self.at("cgroup.json"), line_of(figures))
-        except (OSError, ValueError, KeyError, IndexError) as error:
-            self.failure = self.failure or f"the cgroup's figures were not kept: {error}"
-        try:
-            self.host.remove_group(self.group)
+            self.host.empty_group(self.group)
+            empty = True
         except (OSError, ValueError, Stop) as error:
             self.failure = self.failure or f"the cgroup was not removed: {error}"
+        try:
+            figures = self.host.group_figures(self.group)
+            events = figures["events"] if empty else {}
+            write_new(self.at(kept), line_of(figures))
+        except (OSError, ValueError, KeyError, IndexError) as error:
+            self.failure = self.failure or f"the cgroup's figures were not kept: {error}"
+        if empty:
+            try:
+                self.host.delete_group(self.group)
+            except OSError as error:
+                self.failure = self.failure or f"the cgroup was not removed: {error}"
+        self.group = None
+        return events
 
     def keep_record(self):
         """Keeps what the driver published, readable or not, and says what it is."""
@@ -649,18 +718,92 @@ class Attempt:
             self.damaged = True
             return
         self.published = True
+        self.record = found
         self.wrong = differences(found, self.plan, self.job["engine"], self.supplied.get("restore"),
                                  shapes.load(self.kept["base-check"]))
 
+    def step_command(self):
+        return [self.checked("driver"), "compact", self.store, self.checked("run.json"), self.at("record.json"),
+                self.checked("go-ahead.json")]
+
+    def compaction(self):
+        """The compaction step, after a run of a cell that has one and that nothing has stopped. How the driver's step
+        ends does not change how the run ended. Returns whether the end dump is due: the cell has no step, or its step
+        has been run."""
+        if not run_conditions.has_step(self.plan["cell"]):
+            return True
+        if self.state()[0] not in run_attempts.WITH_FIGURES:
+            return False
+        self.guard()
+        self.host.sync()
+        self.host.drain(self.data, self.guard)
+        if file_sha256(self.at("record.json")) != self.sha256:
+            raise Stop("the run's record is no longer what was published")
+        command = self.step_command()
+        try:
+            self.fence("step.")
+            with open(self.at("step-stderr"), "xb") as errors:
+                child = self.launch(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors,
+                                    preexec_fn=lambda: self.host.enter(self.group))
+            self.step_started = True
+            try:
+                while child.poll() is None:
+                    self.guard()
+                    time.sleep(run_machine.TICK)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                self.host.kill_group(self.group)  # whatever it left behind
+                self.step_exit = child.wait()
+        finally:
+            events = self.release("step-cgroup.json")
+            # A kill by the step's own limit stands whatever ended the polling, a stop seen at the same time too: the
+            # counts show it, and the runner's own kill adds nothing to them.
+            self.keep_step(self.step_exit == -signal.SIGKILL and by_its_limit(events))
+        self.guard()
+        return True
+
+    def killed_step(self):
+        """The record of a step the memory limit killed, which the driver could not write: a failed step of the
+        engine, told of the run as its record tells it."""
+        run = self.record
+        copied = ("mode", "store_mark", "scope", "repetition", "cell", "build", "binary_sha256",
+                  "driver_source_sha256", "host", "settings")
+        return {**{key: run[key] for key in copied}, "version": 1, "run_record_sha256": self.sha256,
+                "session": self.plan["session"], "quiescence": KILLED, "byte_window": KILLED,
+                "engine_log_sha256": None, "figures": {},
+                "end": {"state": "failed", "stage": "written by the runner", "cause": "out_of_memory",
+                        "error": "the step's cgroup killed it for memory before it wrote a record"}}
+
+    def keep_step(self, killed):
+        """Puts the step's record and the marker of its start in the compactions folder, named by the hash of the
+        run's record. A marker alone stays one."""
+        if not self.step_started:
+            return
+        write_new(self.at("step.json"), line_of({"exit_code": self.step_exit, "page_cache": "warm, not dropped"}))
+        made = self.at("compaction-record")
+        if killed and not os.path.lexists(made):
+            write_new(made, line_of(self.killed_step()))
+        for found, suffix in ((made + ".started", ".json.started"), (made, ".json")):
+            if os.path.isfile(found):
+                data = contents(found)
+                write_new(os.path.join(self.job["compactions"], self.sha256 + suffix), data)
+                if found == made:
+                    self.step_sha256 = shapes.digest(data)
+
     def conclude(self):
-        self.release()
+        events = self.release()
+        self.oom = by_its_limit(events)
+        if events.get("oom_kill") and not self.oom and not self.stop:
+            self.failure = self.failure or "the kernel killed for memory, and not for the run's own limit"
         try:
             write_new(self.at("disturbances.json"), line_of(self.disturbances.found))
         except OSError as error:
             self.failure = self.failure or f"the other processes' use was not kept: {error}"
         self.keep_record()
-        if self.published and not run_conditions.has_step(self.plan["cell"]):
+        if self.published and self.compaction():
             self.end_dump = self.dumps.end(self.store, self.child)
+            self.end_dump_step = self.step_sha256
             self.guard()
 
     def interference(self):
@@ -680,7 +823,8 @@ class Attempt:
         others = sorted({who for _, who in self.interference()})
         return {"attempt": identifier, "exit_code": self.exit_code, "record_published": self.published,
                 "resident_bytes": self.resident, "disturbances": others, "device": self.device,
-                "base_dump_sha256": self.base_dump, "end_dump_sha256": self.end_dump, "end_dump_step_sha256": None}
+                "base_dump_sha256": self.base_dump, "end_dump_sha256": self.end_dump,
+                "end_dump_step_sha256": self.end_dump_step, "step_started": self.step_started}
 
 
 def stamp(plan, identifier):
@@ -754,6 +898,8 @@ def see_through(attempt, identifier, uncertain):
             unwritten.append(f"{path}: {error}")
 
     keep(os.path.join(job["observations"], attempt.file_name), attempt.observation(identifier))
+    if attempt.cost:
+        keep(attempt.at("runner.json"), attempt.cost)
 
     def judged():
         state, cause = attempt.state()

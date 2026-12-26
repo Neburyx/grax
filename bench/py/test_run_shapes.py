@@ -22,7 +22,8 @@ SHAPES = {
                          "stamps": "s", "observations": "o", "parity": "c", "compactions": "k", "sides": "d"}),
     "observation": (shapes.OBSERVATION, {
         "attempt": "a", "exit_code": 0, "record_published": True, "resident_bytes": 0, "disturbances": [],
-        "device": None, "base_dump_sha256": None, "end_dump_sha256": None, "end_dump_step_sha256": None}),
+        "device": None, "base_dump_sha256": None, "end_dump_sha256": None, "end_dump_step_sha256": None,
+        "step_started": False}),
     "parity": (shapes.PARITY, {"records": {"rocksdb": "a" * 64, "redb": "b" * 64}, "exit_code": 0,
                                "base": {"rocksdb": "c" * 64, "redb": "d" * 64},
                                "end": {"rocksdb": "e" * 64, "redb": "f" * 64}}),

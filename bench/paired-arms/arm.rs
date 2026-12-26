@@ -10,7 +10,8 @@ use grax_storage::{
 
 use crate::paired::{
     memory::Pressure,
-    record::{Figure, Figures},
+    quiesce::EngineWork,
+    record::{Figure, Figures, BACKLOG_FIGURES, UNWAITED},
     settings::{confirm, write_limits, Reading, Requested, Setting},
 };
 
@@ -21,9 +22,31 @@ pub const HAS_ENGINE_LOG: bool = true;
 /// run uses; a close that spends it refuses the run.
 pub const CLOSE_LIMIT: Duration = Duration::from_secs(1800);
 /// What the claim that nothing was left running at a run's end rests on.
-pub const QUIESCENCE: &str = "the engine's close, with a limit of 1800 s: the log synced, every \
-     family flushed, the flush and compaction jobs waited for. It rests on that wait alone: no \
-     running job or pending compaction is read";
+pub fn quiescence(disk_waits: bool) -> String {
+    let log = match disk_waits {
+        true => "the log synced".to_owned(),
+        false => format!("a sync of the log asked for, though {UNWAITED}"),
+    };
+    format!(
+        "readings 1 s apart over 10 s, each with no flush or compaction running and all with the \
+         same pending compaction bytes, flush count, table files by level and table bytes; then \
+         the engine's close, with a limit of 1800 s: {log}, every family flushed, the flush and \
+         compaction jobs waited for"
+    )
+}
+
+/// What makes a commit durable, and so when what the run wrote was.
+pub fn persist(disk_waits: bool) -> String {
+    match disk_waits {
+        true => "every commit is written with a sync of the log, so the last commit's return is \
+                 the persist; no separate call is made"
+            .to_owned(),
+        false => format!(
+            "every commit asks for a sync of the log, but {UNWAITED}, so no commit is known \
+             durable at its return; no separate call is made"
+        ),
+    }
+}
 
 pub fn close(database: Database, limit: Duration) -> Result<(), String> {
     let closed = database.close_with(CloseLimits { time_limit: limit });
@@ -89,6 +112,57 @@ fn held(read: &grax_storage::Figure<u64>) -> Figure {
             reason: error.to_string(),
         },
     }
+}
+
+/// A figure the rule for a quiet engine needs, or why it is not to be had.
+fn known(name: &str, read: &grax_storage::Figure<u64>) -> Result<u64, String> {
+    match read {
+        Ok(Availability::Available(value)) => Ok(*value),
+        Ok(Availability::NotExposed(reason)) => Err(format!("{name}: {reason}")),
+        Err(error) => Err(format!("{name}: {error}")),
+    }
+}
+
+/// The engine's background work now.
+pub fn engine_work(database: &Database) -> Result<Option<EngineWork>, String> {
+    let signals = database.store_signals();
+    let mut level_files = [0; 7];
+    for (files, read) in level_files.iter_mut().zip(&signals.level_files) {
+        *files = known("level_files", read)?;
+    }
+    Ok(Some(EngineWork {
+        running_flushes: known("running_flushes", &signals.running_flushes)?,
+        running_compactions: known("running_compactions", &signals.running_compactions)?,
+        pending_compaction_bytes: known(
+            "pending_compaction_bytes",
+            &signals.pending_compaction_bytes,
+        )?,
+        keyspace_flushes: known("keyspace_flushes", &signals.keyspace_flushes)?,
+        live_table_bytes: known("live_table_bytes", &signals.live_table_bytes)?,
+        level_files,
+    }))
+}
+
+/// The engine's background work and backpressure now, in the order of [`BACKLOG_FIGURES`].
+pub fn backlog(database: &Database) -> Figures {
+    let signals = database.store_signals();
+    let stopped = signals.write_stopped.map(|read| match read {
+        Availability::Available(stopped) => Availability::Available(u64::from(stopped)),
+        Availability::NotExposed(reason) => Availability::NotExposed(reason),
+    });
+    let read = [
+        &signals.running_flushes,
+        &signals.running_compactions,
+        &signals.pending_compaction_bytes,
+        &signals.level_files[0],
+        &stopped,
+        &signals.delayed_write_rate,
+    ];
+    BACKLOG_FIGURES
+        .into_iter()
+        .zip(read)
+        .map(|(name, read)| (name.to_owned(), held(read)))
+        .collect()
 }
 
 /// The engine's memory figures, its accounting rows and its pressure.
@@ -305,7 +379,20 @@ mod tests {
         let refused = close(database, Duration::ZERO);
         fs::remove_dir_all(&store).unwrap();
         assert!(refused.unwrap_err().contains("did not end"));
-        assert!(QUIESCENCE.contains(&format!("limit of {} s", CLOSE_LIMIT.as_secs())));
+        let rule = crate::paired::quiesce::RULE;
+        let (apart, over) = (rule.interval.as_secs(), rule.window.as_secs());
+        for disk_waits in [true, false] {
+            let said = quiescence(disk_waits);
+            assert!(said.contains(&format!("limit of {} s", CLOSE_LIMIT.as_secs())));
+            assert!(said.contains(&format!("readings {apart} s apart over {over} s")));
+        }
+    }
+
+    #[test]
+    fn a_figure_the_engine_does_not_give_is_not_a_quiet_one() {
+        assert_eq!(known("a", &Ok(Availability::Available(0))), Ok(0));
+        assert!(known("a", &Ok(Availability::NotExposed("why"))).is_err());
+        assert!(known("a", &Err(StorageError::Io("why".into()))).is_err());
     }
 
     #[test]

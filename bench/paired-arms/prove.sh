@@ -105,13 +105,16 @@ cat >"$work/run.json" <<END
    "nodes_per_commit":10,"edges_per_commit":20,"loaded":1000},
   "phases":[{"kind":"apply","write_path":"ordinary","edges_per_commit":20,"end":2000}]},
  "supplied":{"record":"$work/record","engine_log":"$work/check-engine-log",
+  "base_check":"$work/base-check",
   "launcher":{"report":"$work/check-report","sha256":"$(sha256sum "$launcher" | cut -d' ' -f1)"}}}
 END
 under_filter=("$launcher" --report "$work/check-report" -- "$driver" check)
 under_filter+=("$work/check-store" "$work/run.json" "$work/expected.json")
 "$driver" load "$work/check-store" "$work/run.json" 2>"$work/check.err" &&
-    "$driver" expect "$work/run.json" >"$work/expected.json" 2>>"$work/check.err"
-check "check: a base and its expectations are made" test $? -eq 0
+    "$driver" expect "$work/run.json" >"$work/expected.json" 2>>"$work/check.err" &&
+    "$driver" verify "$work/check-store" "$work/run.json" "$work/expected.json" \
+        >"$work/base-check" 2>>"$work/check.err"
+check "check: a base and its expectations are made, and the base checked" test $? -eq 0
 cp -R "$work/check-store" "$work/unanswered-store"
 echo continue | timeout -k 10 1800 strace -f -qq -o "$work/check.trace" "${under_filter[@]}" \
     >"$work/check.out" 2>>"$work/check.err"

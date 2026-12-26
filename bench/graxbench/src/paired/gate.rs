@@ -65,6 +65,12 @@ pub struct Supplied {
     /// Where to publish the record; a measuring run needs it. Neither the file nor the one of
     /// the same name ending in `.part` may exist.
     pub record: Option<String>,
+    /// Where what `verify` printed of the base store is; a run needs it.
+    pub base_check: Option<String>,
+    /// Where the compaction step after a run publishes its record, and keeps the engine's log of
+    /// the step. Neither file may exist.
+    pub compaction_record: Option<String>,
+    pub compaction_engine_log: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

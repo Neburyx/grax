@@ -74,6 +74,7 @@ load comparison remain evidence, not a current status authority.
 | `neo4j/neo4j-up.sh`, `neo4j/neo4j-import.sh` | container lifecycle and offline bulk import |
 | `run-in-cgroup.sh` | verified equal-resource-envelope wrapper for every Grax process |
 | `run-all.sh` | **the single entry point** — build, load (both engines, both parity levels), verify parity, sweep reads/writes, emit the report |
+| `readback-rocks/` | writes every row of a closed RocksDB store to a file, for row-by-row comparison; a workspace of its own, checked by `readback-rocks/test.sh` only |
 | `run-reads.sh`, `run-cold.sh`, `run-writes.sh` | standalone sweep scripts `run-all.sh` supersedes; kept for targeted re-runs |
 
 All paths inside every script are computed relative to the script's own location (`git worktree

@@ -8,25 +8,42 @@ use grax_storage::Database;
 
 use crate::arm;
 
+mod compaction;
+mod denominators;
 mod disk;
 mod drive;
 mod engine_log;
+mod engine_records;
 mod gate;
 mod identity;
 mod latency;
 mod lookup;
 pub mod memory;
 mod observe;
+mod parity;
+// The shared replay source, the same the storage tests replay, used here for the remapped prefix.
+#[path = "../../../frozen-replay/mapping.rs"]
+#[allow(dead_code, reason = "the driver uses a part of the shared replay")]
+mod mapping;
+mod prefix;
+#[path = "../../../frozen-replay/projection.rs"]
+#[allow(dead_code, reason = "the driver uses a part of the shared replay")]
+mod projection;
+pub mod quiesce;
 pub mod record;
 mod second;
 pub mod settings;
 
+pub use compaction::{compact, conclude, Process};
+pub use denominators::denominators;
 pub use drive::{drive, exchange, expect, load, verify, Context, Expected};
+pub use engine_log::reopened_clean;
 #[cfg(test)]
 use gate::Cell;
 pub use gate::{authorise, covered, filter_state, Mode, Run};
 pub use identity::{identify, pair};
 pub use observe::Sources;
+pub use parity::{parity, Files};
 pub use record::publish;
 #[cfg(test)]
 pub use record::{Reached, Record};

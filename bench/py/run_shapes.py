@@ -31,6 +31,10 @@ def number(found):
     return type(found) is int and found >= 0
 
 
+def integer(found):
+    return type(found) is int
+
+
 def flag(found):
     return type(found) is bool
 
@@ -123,10 +127,28 @@ PROOFS = [{"arm": engine_name, "binary_sha256": sha256, "launcher_sha256": sha25
 IDENTITY_RECORD = {"go_ahead_sha256": sha256,
                    "identities": lambda found: isinstance(found, dict) and all(
                        isinstance(value, str) and IDENTITY.fullmatch(value) for value in found.values())}
+# What the runner saw of one attempt. `resident_bytes` is what stayed cached after eviction, null if not checked;
+# `end_dump_step_sha256` is the hash of the compaction record that was there when the end dump was taken.
+OBSERVATION = {
+    "attempt": text, "exit_code": optional(integer), "record_published": flag, "resident_bytes": optional(number),
+    "disturbances": [said], "device": optional({"read_bytes": integer, "written_bytes": integer}),
+    "base_dump_sha256": optional(sha256), "end_dump_sha256": optional(sha256),
+    "end_dump_step_sha256": optional(sha256),
+}
+# One run of the row comparison, over the two arms' records and dumps.
+ARMS_SHA256 = {engine: sha256 for engine in ENGINES}
+PARITY = {"records": ARMS_SHA256, "base": ARMS_SHA256, "end": ARMS_SHA256, "exit_code": integer}
+# What admission reads of a compaction record.
+COMPACTION = {
+    "mode": text, "run_record_sha256": sha256, "scope": str, "repetition": number, "session": str, "cell": dict,
+    "build": {"engine": anything}, "binary_sha256": str, "driver_source_sha256": optional(str),
+    "host": optional(dict), "end": {"state": str}, "figures": dict,
+}
 # Paths are relative to the set file's folder.
 SET = {"plan": text, "attempts": lambda found: isinstance(found, dict) and all(map(text, found.values())),
        "lists": text, "go_aheads": [text], "identities": [text], "artifacts": [text], "environments": [text],
-       "filter_proofs": [text], "lock": optional(text), "records": text, "stamps": text}
+       "filter_proofs": [text], "lock": optional(text), "records": text, "stamps": text, "observations": text,
+       "parity": text, "compactions": text, "sides": text}
 # What admission reads of a record. A null is missing provenance, which is a reason and not damage.
 RECORD = {
     "version": number, "mode": text, "scope": str, "repetition": number, "binary_sha256": str,
@@ -139,7 +161,8 @@ RECORD = {
     "filter": optional({"installed": flag, "launcher_sha256": optional(str)}),
     "agreed": optional(dict), "settings": [{"name": str, "value": dict}],
     "warm_up": optional({"seed": number, "count": number}), "persist": optional(str),
-    "phases": [{"kind": str, "details": anything}],
+    "phases": [{"kind": str, "details": anything, "figures": dict}],
+    "figures": dict, "quiescence": optional(str), "base_commits": number, "base_check": optional(dict),
 }
 
 # Every reason a disposition can give. An exclusion's reason ends with the decision's cause.
@@ -184,13 +207,48 @@ SWAP = "swap allowed"
 WARM_UP_UNLIKE = "warm-up unlike the driver's"
 LOOKUP_UNLIKE = "lookup seed or count unlike the cell's"
 PAIR = {key: f"the arms differ in {key}" for key in (
-    "driver source", "commits", "cell", "disk waits", "filter state", "total ceiling", "memory limit")}
+    "driver source", "commits", "cell", "disk waits", "filter state", "total ceiling", "memory limit",
+    "expected state")}
 NO_LOCK = "no lock"
 OTHER_LOCK = "not run under the committed lock"
 BEFORE_LOCK = "started before the lock"
 LOCKED_SETTINGS = "settings unlike the lock's"
 LOCKED_COMMITS = "commits unlike the lock's"
 LOCKED_ENVIRONMENT = "environment not named by the lock"
+BAD_FIGURE = "a figure failed or is not one"
+NO_COUNTER = "a byte counter is absent"
+RECOVERED = "bytes of an earlier run were flushed at the open"
+NOT_QUIET = "the engine was not shown quiet where the run says"
+NO_BURST_READINGS = "a read after a burst lacks its gap or backlog readings"
+NO_BASE_CHECK = "no base check"
+BASE_ARM = "base check of another arm"
+BASE_INPUT = "base check of another input"
+BASE_OTHER = "base check of another base"
+BASE_RUN = "base check made for another run"
+NO_SIDE_FILE = "the record's side file is not in the set"
+NOT_COMPLETE = "the run did not complete"
+NOT_OBSERVED = "no observation of the run"
+EXIT = "exit not 0"
+UNPUBLISHED = "no final record name"
+RESIDENT = "residency not verified"
+DISTURBED = "disturbed session"
+NO_BASE_DUMP = "no base dump"
+NO_END_DUMP = "no end dump"
+DUMP_BEFORE_STEP = "end dump taken before the compaction step"
+NO_DEVICE = "no device readings from the runner"
+NEGATIVE_DEVICE = "a negative device reading"
+NO_PARITY = "no parity observation"
+PARITY_FAILED = "parity failed"
+PARITY_OTHER_RUNS = "parity observation is not of this pair"
+PARITY_OTHER_DUMPS = "parity observation is not of the pair's dumps"
+PHASES_UNLIKE = "phases unlike the cell's"
+UNKNOWN_OBSERVATION = "an observation the phase cannot be taken at"
+NOT_BASE = "a compacted base read after a write or maintain"
+GATED_NOT_FIRST = "an out-adjacency read is not the first after its burst"
+BASE_UNSTATED = "base check states no expected state"
+BASE_PROOF = "base check is not of the record's proof"
+NO_SIDE_NAMED = "no side file named where one is due"
+STEP_NOT_IN_SET = "the end dump names a compaction record that is not in the set"
 
 REASONS = tuple(sorted(
     [value for key, value in list(globals().items()) if key.isupper() and isinstance(value, str) and key != "EXCLUDED"]
@@ -222,13 +280,13 @@ def load(data):
     return found
 
 
-def parse(data, shape, what):
+def parse(data, shape, what, exact=True):
     """The value in `data`, or `Refused` if it is not of the shape."""
     try:
         found = load(data)
     except (ValueError, RecursionError) as error:
         raise Refused(f"{what} is damaged: {error}") from None
-    if not fits(found, shape):
+    if not fits(found, shape, exact):
         raise Refused(f"{what} has a missing, unknown or wrong field")
     return found
 

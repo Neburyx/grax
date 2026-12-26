@@ -19,7 +19,13 @@ SHAPES = {
     "proof": (shapes.PROOFS[0], WORLD.proofs[0]),
     "set": (shapes.SET, {"plan": "p", "attempts": {"m1": "a"}, "lists": "l", "go_aheads": [], "identities": [],
                          "artifacts": [], "environments": [], "filter_proofs": [], "lock": None, "records": "r",
-                         "stamps": "s"}),
+                         "stamps": "s", "observations": "o", "parity": "c", "compactions": "k", "sides": "d"}),
+    "observation": (shapes.OBSERVATION, {
+        "attempt": "a", "exit_code": 0, "record_published": True, "resident_bytes": 0, "disturbances": [],
+        "device": None, "base_dump_sha256": None, "end_dump_sha256": None, "end_dump_step_sha256": None}),
+    "parity": (shapes.PARITY, {"records": {"rocksdb": "a" * 64, "redb": "b" * 64}, "exit_code": 0,
+                               "base": {"rocksdb": "c" * 64, "redb": "d" * 64},
+                               "end": {"rocksdb": "e" * 64, "redb": "f" * 64}}),
 }
 # Fields that may hold anything.
 OPEN = ("toolchain", "native", "tests")

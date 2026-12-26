@@ -42,7 +42,7 @@ class Faults(Case):
     def test_a_record_no_attempt_names_is_listed(self):
         world = run_stub.World()
         run_stub.plant_in(world, "orphan")
-        entries = self.admit(world)
+        entries = [entry for entry in self.admit(world) if entry["engine"] == "rocksdb"]
         self.assertEqual([(entry["id"] is None, entry["reasons"]) for entry in entries],
                          [(True, [shapes.NO_ATTEMPT]), (False, [])])
 
@@ -71,7 +71,8 @@ class Faults(Case):
         world.run("c")
         world.run("c", "redb", stated=run_stub.cell("c", total_ceiling_bytes=1 << 31)).update(
             end_state="killed", decision={"cause": "harness fault", "evidence": "e", "figures_seen": "none"})
-        self.assertEqual(self.reasons(world, "c"), [])
+        # Not held to the excluded run's settings, and left without a run to compare its rows with.
+        self.assertEqual(self.reasons(world, "c"), [shapes.NO_PARITY])
 
     def test_the_lock_refuses_gated_runs_only(self):
         for profile in ("tuning", "holdout", "gated"):

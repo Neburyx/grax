@@ -8,7 +8,15 @@ use std::path::Path;
 use std::process::Stdio;
 
 /// The test files, relative to the workspace root. Each is run as a script, so a missing file fails.
-pub const TEST_FILES: [&str; 2] = ["bench/py/test_claim_sweep.py", "scripts/test_grax_load.py"];
+pub const TEST_FILES: [&str; 7] = [
+    "bench/py/test_claim_sweep.py",
+    "bench/py/test_run_admit.py",
+    "bench/py/test_run_attempts.py",
+    "bench/py/test_run_conditions.py",
+    "bench/py/test_run_plan.py",
+    "bench/py/test_run_shapes.py",
+    "scripts/test_grax_load.py",
+];
 
 /// The oldest Python the tests have passed on.
 pub const MIN_VERSION: (u32, u32) = (3, 9);

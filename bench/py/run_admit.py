@@ -2,7 +2,8 @@
 
     python3 run_admit.py <set file> <result file>
 
-A valid disposition means that the identity and the authority of the run hold, and nothing about how the run went.
+A valid disposition means that the identity, the authority and the conditions of the run hold, and nothing about
+whether its set is complete.
 The result is written whole and never over a file. A damaged or inconsistent input stops the command and writes
 nothing."""
 
@@ -12,6 +13,7 @@ import sys
 import tempfile
 
 import run_attempts
+import run_conditions
 import run_plan
 import run_shapes as shapes
 from run_attempts import Refused
@@ -65,6 +67,22 @@ def load(set_file):
         if stamps.setdefault(stamp["attempt"], stamp) != stamp:
             raise Refused(f"two stamps for one attempt: {stamp['attempt']}")
 
+    def by_key(part, shape, key, what, exact=True):
+        found = {}
+        for data in folder(at(stated[part])):
+            value = shapes.parse(data, shape, f"a {what}", exact)
+            if found.setdefault(value[key], (shapes.digest(data), value))[1] != value:
+                raise Refused(f"two {what}s for one {key}: {value[key]}")
+        return found
+
+    observed = {key: value for key, (_, value) in
+                by_key("observations", shapes.OBSERVATION, "attempt", "observation").items()}
+    compactions = by_key("compactions", shapes.COMPACTION, "run_record_sha256", "compaction record", exact=False)
+    records = {shapes.digest(data): shapes.record(data) for data in folder(at(stated["records"]))}
+    orphaned = sorted(set(compactions) - set(records))
+    if orphaned:
+        raise Refused(f"a compaction record is of no record: {orphaned[0]}")
+
     files = {machine: at(path) for machine, path in stated["attempts"].items()}
     if set(files) != set(plan["machines"]):
         raise Refused("the attempts files are not of exactly the run plan's machines")
@@ -86,14 +104,20 @@ def load(set_file):
     cases.update((cell, engine) for cell, _, engine in listed)
     attempts = [line for cell, engine in sorted(cases)
                 for line in run_attempts.case(files, lists, cell, engine, identities)]
-    unknown = sorted(set(stamps) - {line["id"] for line in attempts})
-    if unknown:
-        raise Refused(f"a stamp is of no attempt: {unknown[0]}")
+    for what, found in (("stamp", stamps), ("observation", observed)):
+        unknown = sorted(set(found) - {line["id"] for line in attempts})
+        if unknown:
+            raise Refused(f"a {what} is of no attempt: {unknown[0]}")
     return {
         "profile": plan["profile"],
         "plan_sha256": shapes.digest(plan_bytes),
         "attempts": attempts,
-        "records": {shapes.digest(data): shapes.record(data) for data in folder(at(stated["records"]))},
+        "records": records,
+        "observed": observed,
+        "compactions": compactions,
+        "comparisons": [shapes.parse(data, shapes.PARITY, "a parity observation")
+                        for data in folder(at(stated["parity"]))],
+        "sides": {shapes.digest(data) for data in folder(at(stated["sides"]))},
         "go_aheads": go_aheads,
         "artifacts": artifacts,
         "environments": environments,
@@ -280,7 +304,8 @@ def pairs(found):
                     "disk waits": record["cell"]["disk_waits"],
                     "filter state": filtered and filtered["installed"],
                     "total ceiling": record["cell"]["settings"]["total_ceiling_bytes"],
-                    "memory limit": stamp and stamp["memory_max_bytes"]}
+                    "memory limit": stamp and stamp["memory_max_bytes"],
+                    "expected state": record["base_check"] and record["base_check"].get("expected_sha256")}
         arms.setdefault(key, {}).setdefault(attempt["engine"], []).append((compared, reasons))
     for by_engine in arms.values():
         for first, first_reasons in by_engine.get(ENGINES[0], []):
@@ -292,13 +317,13 @@ def pairs(found):
 
 def admit(inputs):
     """The result: one entry for every attempt, and one for every record that no attempt names."""
-    entries, compared = [], []
+    entries, compared, paired = [], [], []
     named = [line["record_sha256"] for line in inputs["attempts"]]
     for attempt in inputs["attempts"]:
         key, record_sha256 = attempt["id"], attempt["record_sha256"]
         stamp = inputs["stamps"].get(key)
         record = inputs["records"].get(record_sha256)
-        reasons = []
+        reasons, step = [], None
         if attempt["decision"] is not None:
             reasons.append(shapes.EXCLUDED + attempt["decision"]["cause"])
         if record_sha256 not in inputs["records"]:
@@ -314,21 +339,31 @@ def admit(inputs):
             reasons += identity(inputs, record, attempt, stamp)
             reasons += authority(inputs, record, attempt)
             reasons += conditions(record, stamp)
+            observed = inputs["observed"].get(key)
+            step_sha256, compaction = inputs["compactions"].get(record_sha256, (None, None))
+            step = run_conditions.step(record, attempt, compaction)
+            reasons += run_conditions.figures(record)
+            reasons += run_conditions.observations(record)
+            reasons += run_conditions.base(record, attempt)
+            reasons += run_conditions.runner(record, attempt, observed, inputs["sides"], step_sha256)
             if inputs["profile"] == "gated":
                 reasons += locked(inputs, record, stamp)
             if attempt["decision"] is None and inputs["profile"] != "tuning":
                 compared.append((attempt, record, stamp, reasons))
+                paired.append((attempt, record_sha256, reasons))
         entry = {field: attempt[field] for field in ("id", "cell", "engine", "machine", "session", "end_state",
                                                      "record_sha256")}
         entries.append({**entry, "environment": stamp and stamp["environment"], "lock": stamp and stamp["lock"],
-                        "reasons": reasons})
+                        "step": step, "reasons": reasons})
     pairs(compared)
+    run_conditions.parity(paired, inputs["comparisons"], inputs["observed"])
 
     for record_sha256, record in inputs["records"].items():
         if record_sha256 in named:
             continue
         reasons = [shapes.NO_ATTEMPT]
-        entry = dict.fromkeys(("id", "cell", "engine", "machine", "session", "end_state", "environment", "lock"))
+        entry = dict.fromkeys(
+            ("id", "cell", "engine", "machine", "session", "end_state", "environment", "lock", "step"))
         if record is None:
             reasons.append(shapes.UNREADABLE)
         else:

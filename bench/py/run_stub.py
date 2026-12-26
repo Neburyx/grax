@@ -10,6 +10,7 @@ import os
 import sys
 
 import run_attempts
+import run_conditions
 import run_shapes as shapes
 
 MACHINE, SESSION = "m1", "s1"
@@ -19,7 +20,9 @@ COMMITS = {"redb": "1" * 40, "rocksdb": "2" * 40}
 DRIVER, LAUNCHER, HOST = "d" * 64, "e" * 64, "f" * 64
 SETTINGS = {"store_cache_bytes": 1 << 25, "total_ceiling_bytes": 1 << 30, "write_buffer_percent": 25,
             "log_flush_trigger_bytes": 1 << 29}
-LOOKUP = {"observation": "settled", "seed": 7, "count": 100}
+LOOKUP = {"observation": "naturally_quiescent", "seed": 7, "count": 100}
+EXPECTED = "5" * 64
+COUNTED = {"state": "measured", "value": 1}
 TERMS = {"repetitions": 3, "expected_minutes": 5, "disk_bytes": 1000, "stop_conditions": ["disk full"]}
 
 
@@ -44,7 +47,7 @@ def environment(**changes):
 
 def cell(name, disk_waits=True, **settings):
     return {"name": name, "warm": True, "disk_waits": disk_waits, "settings": {**SETTINGS, **settings},
-            "input": {"edges": 300}, "phases": [{"kind": "lookup", **LOOKUP}]}
+            "input": {"edges": 300}, "phases": [{"kind": "quiesce"}, {"kind": "lookup", **LOOKUP}]}
 
 
 def record(stated, engine, repetition):
@@ -65,7 +68,49 @@ def record(stated, engine, repetition):
         "filter": {"installed": filtered, "launcher_sha256": LAUNCHER if filtered else None},
         "agreed": dict(TERMS), "settings": settings,
         "warm_up": {**shapes.WARM_UP, "distribution": "stub"}, "persist": "stub",
-        "phases": [{"kind": "lookup", "details": dict(LOOKUP)}],
+        "phases": [{"kind": "quiesce", "details": {}, "figures": {}},
+                   {"kind": "lookup", "details": dict(LOOKUP), "figures": {}}],
+        "figures": {**{name: dict(COUNTED) for name in (*run_conditions.PROCESS, *run_conditions.DEVICE)},
+                    "engine_recovery_flushed_bytes": (
+                        {"state": "inapplicable", "reason": "none"} if engine == "redb"
+                        else {"state": "measured", "value": 0})},
+        "quiescence": "stub", "base_commits": 0,
+        "base_check": {"arm": engine, "session": SESSION, "repetition": repetition, "expected_sha256": EXPECTED,
+                       "base": {"commits": 0},
+                       "loaded_with": {"input": stated.get("input"), "settings": dict(stated["settings"])}},
+    }
+
+
+def partner(made):
+    """The other arm's run beside `made`, alike in whatever the two arms are compared in."""
+    engine = "redb" if made["engine"] == "rocksdb" else "rocksdb"
+    other = json.loads(json.dumps({key: made[key] for key in ("record", "stamp")}))
+    found = other["record"]
+    found["partner"] = True
+    found["binary_sha256"] = REDB if engine == "redb" else ROCKS
+    found["build"].update(engine=engine, commit=COMMITS[engine])
+    own = record(found["cell"], engine, made["repetition"])
+    found["settings"] = own["settings"]
+    found["figures"]["engine_recovery_flushed_bytes"] = own["figures"]["engine_recovery_flushed_bytes"]
+    if found["base_check"] is not None:
+        found["base_check"]["arm"] = engine
+    return {**made, **other, "engine": engine, "end_state": "finished", "observed": {}, "compaction": {}}
+
+
+def readable(found):
+    return isinstance(found, dict) and shapes.record(json.dumps(found).encode()) is not None
+
+
+def compaction(found, sha256):
+    """The record of the compaction step after the run."""
+    return {
+        "mode": "measure", "run_record_sha256": sha256, "session": SESSION, "end": {"state": "completed"},
+        "figures": {name: ({"state": "inapplicable", "reason": "none"}
+                           if found["build"]["engine"] == "redb"
+                           and name in (*run_conditions.ENGINE, "unsampled_reopen_table_bytes")
+                           else dict(COUNTED)) for name in run_conditions.STEP_FIGURES},
+        **{key: found[key] for key in (
+            "scope", "repetition", "cell", "build", "binary_sha256", "driver_source_sha256", "host")},
     }
 
 
@@ -85,6 +130,9 @@ class World:
                      "environments": [shapes.environment_id(self.environments[0])],
                      "settings": dict(SETTINGS), "commits": dict(COMMITS)}
         self.go_aheads, self.runs, self.orphans = {}, [], []
+        # By `(cell, repetition)`: what to change in the pair's row comparison, or None to leave it out. And the
+        # side files the set holds.
+        self.compare, self.sides = {}, []
 
     def run(self, name, engine="rocksdb", repetition=0, stated=None):
         """A finished run that admission accepts. Both arms of a cell share its go-ahead."""
@@ -98,13 +146,13 @@ class World:
                  "memory_max_bytes": stated["settings"]["total_ceiling_bytes"], "swap_max_bytes": 0}
         made = {"cell": name, "engine": engine, "repetition": repetition, "go": go,
                 "record": record(stated, engine, repetition), "stamp": stamp, "end_state": "finished",
-                "decision": None}
+                "decision": None, "observed": {}, "compaction": {}}
         self.runs.append(made)
         return made
 
     def write(self, folder):
         """Writes the set and returns the path of its set file."""
-        for part in ("lists", "records", "stamps", "inputs"):
+        for part in ("lists", "records", "stamps", "inputs", "observations", "parity", "compactions", "sides"):
             os.makedirs(os.path.join(folder, part))
 
         def put(name, value):
@@ -121,7 +169,14 @@ class World:
             return shapes.digest(data)
 
         go_aheads, lines, lists = {}, [{"identity": IDENTITY, "machine": MACHINE}], {}
-        for made in self.runs:
+        runs, pairs = list(self.runs), {}
+        arms = {(made["cell"], made["repetition"], made["engine"]) for made in runs}
+        if self.profile != "tuning":
+            runs += [partner(made) for made in self.runs
+                     if readable(made["record"]) and made["decision"] is None
+                     and len({engine for cell, repetition, engine in arms
+                              if (cell, repetition) == (made["cell"], made["repetition"])}) == 1]
+        for made in runs:
             name, engine = made["cell"], made["engine"]
             go_ahead_sha256 = "7" * 64
             if made["go"] is not None:
@@ -136,15 +191,42 @@ class World:
                 {"id": identifier, "end_state": made["end_state"], "decision": made["decision"]})
             if made["stamp"] is not None:
                 put(f"stamps/{len(lines)}.json", {"attempt": identifier, **made["stamp"]})
+            if not readable(made["record"]):
+                continue
+            step_sha256 = None
+            if run_conditions.has_step(made["record"]["cell"]) and made["compaction"] is not None:
+                data = json.dumps({**compaction(made["record"], sha), **made["compaction"]}).encode()
+                step_sha256 = shapes.digest(data)
+                put(f"compactions/{sha}.json", data)
+            dumps = {point: shapes.digest(f"{identifier}:{point}".encode()) for point in ("base", "end")}
+            if made["observed"] is not None:
+                put(f"observations/{len(lines)}.json", {
+                    "attempt": identifier, "exit_code": 0, "record_published": True, "resident_bytes": 0,
+                    "disturbances": [], "device": {"read_bytes": 1, "written_bytes": 1},
+                    "base_dump_sha256": dumps["base"], "end_dump_sha256": dumps["end"],
+                    "end_dump_step_sha256": step_sha256, **made["observed"]})
+            if made["decision"] is None:
+                pairs.setdefault((name, made["repetition"]), {})[engine] = sha, dumps
         for orphan in self.orphans:
             stored(orphan)
+        for number, (key, found) in enumerate(pairs.items()):
+            change = self.compare.get(key, {})
+            if len(found) == 2 and change is not None:
+                seen = {"records": {engine: sha for engine, (sha, _) in found.items()}, "exit_code": 0,
+                        **{point: {engine: dumps[point] for engine, (_, dumps) in found.items()}
+                           for point in ("base", "end")}}
+                put(f"parity/{number}.json", {**seen, **{
+                    key: {**seen[key], **value} if isinstance(value, dict) else value
+                    for key, value in change.items()}})
+        for number, data in enumerate(self.sides):
+            put(f"sides/{number}", data)
         for (name, engine), attempts in lists.items():
             put(f"lists/{name}.{engine}.json", {"cell": name, "engine": engine, "attempts": attempts})
         plan = {"profile": self.profile, "cells": list(dict.fromkeys(made["cell"] for made in self.runs)),
                 "machines": {MACHINE: {"first_arm": self.runs[0]["engine"]}},
                 "runs": [{"machine": MACHINE, "cell": name, "engine": engine, "repetition": repetition}
                          for name, engine, repetition in
-                         dict.fromkeys((made["cell"], made["engine"], made["repetition"]) for made in self.runs)]}
+                         dict.fromkeys((made["cell"], made["engine"], made["repetition"]) for made in runs)]}
         identity_records = [{"go_ahead_sha256": sha, "identities": {MACHINE: IDENTITY}}
                             for sha in go_aheads or ["7" * 64]]
         return os.path.join(folder, put("set.json", {
@@ -158,6 +240,7 @@ class World:
             "environments": numbered("environment", self.environments),
             "filter_proofs": numbered("proofs", [self.proofs]),
             "lock": None if self.lock is None else put("lock.json", self.lock),
+            "observations": "observations", "parity": "parity", "compactions": "compactions", "sides": "sides",
         }))
 
 
@@ -218,7 +301,7 @@ def filtered(disk_waits, launcher, reason):
 
 
 def uncovered(_, made):
-    made["repetition"] = made["record"]["repetition"] = 1
+    made["repetition"] = made["record"]["repetition"] = made["record"]["base_check"]["repetition"] = 1
     made["go"]["repetitions"] = made["record"]["agreed"]["repetitions"] = 1
 
 
@@ -265,6 +348,51 @@ def orphan(world, made):
     world.orphans.append(other)
 
 
+def observed(*reasons, **changes):
+    """A fault in what the runner saw."""
+    return (lambda world, made: made["observed"].update(changes)), reasons
+
+
+def compared(*reasons, **changes):
+    """A fault in the row comparison of the pair."""
+    return (lambda world, made: world.compare.update({(made["cell"], 0): changes})), reasons
+
+
+def uncompared(world, made):
+    world.compare[made["cell"], 0] = None
+
+
+def unobserved(_, made):
+    made["observed"] = None
+
+
+def uncounted(_, made):
+    del made["record"]["figures"]["process_read_bytes"]
+
+
+def also(*phases, reasons):
+    """A fault of phases the record has beside the cell's."""
+    def fault(_, made):
+        made["record"]["phases"] += [{"kind": kind, "details": details, "figures": {}} for kind, details in phases]
+
+    return fault, (shapes.PHASES_UNLIKE, *reasons)
+
+
+def unnamed_step(_, made):
+    made["compaction"] = None
+    made["observed"]["end_dump_step_sha256"] = "1" * 64
+
+
+def unproven(_, made):
+    stated = made["go"]["cells"][0]
+    stated["input"] = {"fixture": "tiny", "base": "complete", "loaded": 1, "edges_per_commit": 1}
+    made["record"] = record(stated, made["engine"], made["repetition"])
+
+
+def other_expected(world, made):
+    other_arm(world, made)["record"]["base_check"]["expected_sha256"] = "6" * 64
+
+
 # By cell name: how the run is made wrong, and every reason its first attempt then gives.
 FAULTS = {
     "good": (lambda world, made: None, ()),
@@ -275,7 +403,8 @@ FAULTS = {
         ("driver hash", "driver_source_sha256"), ("build flags", "build_flags"), ("agreed terms", "agreed"),
         ("filter state", "filter"), ("kernel", "environment.kernel"))},
     "debug": plant("record.build.debug", True, shapes.DEBUG),
-    "no-engine": plant("record.build.engine", "other", shapes.NO_ENGINE, shapes.NOT_THE_RUN, shapes.NO_ARTIFACT),
+    "no-engine": plant("record.build.engine", "other", shapes.NO_ENGINE, shapes.NOT_THE_RUN, shapes.NO_ARTIFACT,
+                       shapes.BASE_ARM),
     "other-engine": (as_redb, (shapes.OTHER_ENGINE, shapes.NOT_THE_RUN, shapes.BINARY_UNAUTHORISED)),
     "unqualified": binary(UNQUALIFIED, shapes.NO_ARTIFACT),
     "build-commit": plant("record.build.commit", "c" * 40, shapes.BUILD_COMMIT),
@@ -292,7 +421,7 @@ FAULTS = {
     "session": plant("record.host.session", "s9", shapes.OTHER_SESSION),
     "no-go-ahead": plant("go", None, shapes.NO_GO_AHEAD),
     "scope": plant("record.scope", "other", shapes.SCOPE),
-    "cell": plant("record.cell.input", {"edges": 1}, shapes.CELL_UNLISTED),
+    "cell": plant("record.cell.input", {"edges": 1}, shapes.CELL_UNLISTED, shapes.BASE_INPUT),
     "repetition": (uncovered, (shapes.REPETITION,)),
     "go-ahead-binary": other_go_ahead("binary_sha256", "rocksdb", ROCKS_2, shapes.BINARY_UNAUTHORISED),
     "terms": plant("record.agreed.disk_bytes", 1, shapes.TERMS),
@@ -304,7 +433,7 @@ FAULTS = {
     "memory": plant("stamp.memory_max_bytes", 1 << 31, shapes.MEMORY_LIMIT),
     "swap": plant("stamp.swap_max_bytes", 1, shapes.SWAP),
     "warm-up": plant("record.warm_up.seed", 1, shapes.WARM_UP_UNLIKE),
-    "lookup": plant("record.phases.0.details.seed", 8, shapes.LOOKUP_UNLIKE),
+    "lookup": plant("record.phases.1.details.seed", 8, shapes.LOOKUP_UNLIKE),
     "pair-driver": (other_driver, (shapes.PAIR["driver source"],)),
     "pair-commits": (other_commits, (shapes.PAIR["commits"],)),
     "pair-input": (other_input, (shapes.PAIR["cell"],)),
@@ -317,8 +446,45 @@ FAULTS = {
     "excluded": (excluded, (shapes.EXCLUDED + "harness fault", shapes.NO_RECORD)),
     "no-record": (lambda world, made: made.update(end_state="crashed", record=None), (shapes.NO_RECORD,)),
     "unreadable": plant("record", b"{", shapes.UNREADABLE),
-    "claimed-twice": (claimed_twice, (shapes.CLAIMED_TWICE,)),
+    "claimed-twice": (claimed_twice, (shapes.CLAIMED_TWICE, shapes.PARITY_OTHER_RUNS)),
     "orphan": (orphan, ()),
+    "bad-figure": plant("record.figures.process_read_bytes", {"state": "failed", "reason": "x"}, shapes.BAD_FIGURE,
+                        shapes.NO_COUNTER),
+    "no-counter": (uncounted, (shapes.NO_COUNTER,)),
+    "recovered": plant("record.figures.engine_recovery_flushed_bytes", dict(COUNTED), shapes.RECOVERED),
+    "not-quiet": plant("record.quiescence", None, shapes.NOT_QUIET),
+    "no-gap": plant("record.phases.1.details.observation", "post_burst", shapes.NO_BURST_READINGS),
+    "no-base-check": plant("record.base_check", None, shapes.NO_BASE_CHECK),
+    "base-arm": plant("record.base_check.arm", "redb", shapes.BASE_ARM),
+    "base-input": plant("record.base_check.loaded_with.input", {"edges": 2}, shapes.BASE_INPUT),
+    "base-other": plant("record.base_check.base.commits", 1, shapes.BASE_OTHER),
+    "base-run": plant("record.base_check.session", "s9", shapes.BASE_RUN),
+    "pair-expected": (other_expected, (shapes.PAIR["expected state"],)),
+    "side-file": also(("memory", {"report": {"side_sha256": "9" * 64}}), reasons=(shapes.NO_SIDE_FILE,)),
+    "not-complete": (lambda world, made: made.update(end_state="check failed"), (shapes.NOT_COMPLETE,)),
+    "unobserved": (unobserved, (shapes.NOT_OBSERVED, shapes.PARITY_OTHER_DUMPS)),
+    "exit": observed(shapes.EXIT, exit_code=1),
+    "unpublished": observed(shapes.UNPUBLISHED, record_published=False),
+    "residency": observed(shapes.RESIDENT, resident_bytes=4096),
+    "disturbed": observed(shapes.DISTURBED, disturbances=["another process"]),
+    "no-base-dump": observed(shapes.NO_BASE_DUMP, shapes.PARITY_OTHER_DUMPS, base_dump_sha256=None),
+    "no-end-dump": observed(shapes.NO_END_DUMP, shapes.PARITY_OTHER_DUMPS, end_dump_sha256=None),
+    "early-dump": observed(shapes.DUMP_BEFORE_STEP, end_dump_step_sha256=None),
+    "no-device": observed(shapes.NO_DEVICE, device=None),
+    "negative-device": observed(shapes.NEGATIVE_DEVICE, device={"read_bytes": -1, "written_bytes": 1}),
+    "no-parity": (uncompared, (shapes.NO_PARITY,)),
+    "parity-failed": compared(shapes.PARITY_FAILED, exit_code=1),
+    "parity-runs": compared(shapes.PARITY_OTHER_RUNS, records={"redb": "1" * 64}),
+    "phases": also(("maintain", {}), reasons=()),
+    "observation-name": plant("record.phases.1.details.observation", "settled", shapes.UNKNOWN_OBSERVATION),
+    "not-base": also(("apply", {}), ("read", {"observation": "compacted_base"}), reasons=(shapes.NOT_BASE,)),
+    "gated-read": also(("read", {"observation": "post_burst", "cell": "in-1", "skipped": "stub"}),
+                       ("read", {"observation": "post_burst", "cell": "out-1", "skipped": "stub"}),
+                       reasons=(shapes.GATED_NOT_FIRST, shapes.NO_SIDE_NAMED)),
+    "unstated-base": plant("record.base_check.expected_sha256", None, shapes.BASE_UNSTATED),
+    "unproven": (unproven, (shapes.BASE_PROOF, shapes.BASE_OTHER)),
+    "unnamed-step": (unnamed_step, (shapes.STEP_NOT_IN_SET,)),
+    "parity-dumps": compared(shapes.PARITY_OTHER_DUMPS, base={"redb": "1" * 64}),
 }
 
 

@@ -259,7 +259,8 @@ mod tests {
 
     /// A small repository: a main workspace, the read-back program, a virtual workspace, and the
     /// manifests of `more`, each with its text after the package name; those of `untracked` are on
-    /// disk only. Returns what is refused.
+    /// disk only. The read-back program is publishable if its dependencies begin with `#publishable`.
+    /// Returns what is refused.
     fn refused(
         readback: (&str, &str),
         main_dependencies: &str,
@@ -298,10 +299,15 @@ mod tests {
             &format!("[dependencies]\n{main_dependencies}\n"),
         );
         let (name, dependencies) = readback;
+        let publish = if dependencies.starts_with("#publishable") {
+            ""
+        } else {
+            "publish = false\n"
+        };
         package(
             "bench/readback-rocks",
             name,
-            &format!("publish = false\n[workspace]\n{dependencies}\n"),
+            &format!("{publish}[workspace]\n{dependencies}\n"),
         );
         for (folder, rest) in more {
             let name = folder.rsplit('/').next().expect("a name");
@@ -372,6 +378,30 @@ mod tests {
         let edge = format!("[target.'cfg(unix)'.dependencies]\n{STORAGE_EDGE}");
         let found = refused((READBACK_PACKAGE, &edge), "", &[], &[]);
         assert!(found.contains("must ask for exactly"), "{found}");
+    }
+
+    #[test]
+    fn a_publishable_read_back_program_is_rejected() {
+        let publishable = format!("#publishable\n{}", pinned());
+        let found = refused((READBACK_PACKAGE, &publishable), "", &[], &[]);
+        assert_eq!(found, format!("{READBACK} must be `publish = false`"));
+    }
+
+    #[test]
+    fn a_second_feature_on_the_pinned_edge_is_rejected() {
+        let edge = pinned().replace("\"fault-injection\"", "\"fault-injection\", \"other\"");
+        let found = refused((READBACK_PACKAGE, &edge), "", &[], &[]);
+        assert!(found.contains("must ask for exactly"), "{found}");
+    }
+
+    #[test]
+    fn a_read_back_program_that_is_not_read_as_excluded_is_rejected() {
+        let folder = READBACK.trim_end_matches("/Cargo.toml");
+        let found = refused((READBACK_PACKAGE, &pinned()), "", &[], &[folder]);
+        assert_eq!(
+            found,
+            format!("{READBACK} is pinned but is not outside the main workspace")
+        );
     }
 
     #[test]

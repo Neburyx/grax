@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use grax_core::{CancellationToken, Deadline};
 
 use crate::{
-    gate::{GateError, LaneSeen, WritePermit, WriterClass},
+    gate::{GateError, LaneSeen, WriteGate, WritePermit, WriterClass},
     kv::{
         lifecycle::MaintenanceOutcome,
         owner::{DatabaseOwner, RunEnd, RunStage, SelectedDatabaseOwner},
@@ -57,19 +57,25 @@ impl Drop for SchedulerPause<'_> {
     }
 }
 
-/// The effects sink quiesced, resumed on drop.
-struct SinkQuiesced<'a>(&'a dyn EffectsSink);
+/// The effects sink quiesced, resumed on drop. The calling thread may not write from inside
+/// either call: the run holds the lane it would wait for.
+struct SinkQuiesced<'a> {
+    sink: &'a dyn EffectsSink,
+    gate: &'a WriteGate,
+}
 
 impl<'a> SinkQuiesced<'a> {
-    fn new(sink: &'a dyn EffectsSink) -> Self {
+    fn new(sink: &'a dyn EffectsSink, gate: &'a WriteGate) -> Self {
+        let _barred = gate.bar_current_thread();
         sink.quiesce();
-        Self(sink)
+        Self { sink, gate }
     }
 }
 
 impl Drop for SinkQuiesced<'_> {
     fn drop(&mut self) {
-        self.0.resume();
+        let _barred = self.gate.bar_current_thread();
+        self.sink.resume();
     }
 }
 
@@ -264,6 +270,12 @@ impl Database {
                 ),
             })?;
         let deadline = started.checked_add(limits.drain_timeout);
+        // Ahead of the pause: inside a scheduler's own commit, the tick it waits for is the
+        // caller's. After the claim, so that a run's own sink still hears of the run.
+        self.core
+            .gate
+            .refuse_barred()
+            .map_err(|error| MaintenanceError::Storage(error.into()))?;
         // Before the lane, which a tick's segment may be queued for. Dropped before the claim.
         let pause = SchedulerPause::take(&self.core);
         pause.wait(deadline, stop).map_err(|wait| match wait {
@@ -298,7 +310,7 @@ impl Database {
         })?;
         // Before `Admitted` is built: if the call panics, the lane, the pause and the claim are
         // still let go.
-        let sink = SinkQuiesced::new(self.core.effects_sink.as_ref());
+        let sink = SinkQuiesced::new(self.core.effects_sink.as_ref(), &self.core.gate);
         let admitted = Admitted {
             sink: Some(sink),
             permit: Some(permit),
@@ -387,4 +399,48 @@ fn refused(
         writer_age,
         oldest_read_age: Observed::from(oldest_read_age),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Database;
+    use grax_testkit::{
+        OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    /// The gate is marked before the registry. The other way round, a run ending between the two
+    /// marks would let a tick start against reads it left closed.
+    #[test]
+    fn a_shutdown_seals_the_scheduler_before_the_reads() {
+        let authority =
+            TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("seal-order").unwrap());
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+        let db = owned.handle();
+        let gate = &db.core.scheduler_gate;
+        let turned_away = || {
+            matches!(
+                gate.enter(1, &AtomicBool::new(false)),
+                crate::scheduler::gate::Entry::Paused
+            )
+        };
+        std::thread::scope(|scope| {
+            let registry = db.core.txn_registry.lock_for_test();
+            let seal = scope.spawn(|| db.seal_for_shutdown());
+            let watchdog = Instant::now() + Duration::from_secs(10);
+            let mut sealed = turned_away();
+            while !sealed && Instant::now() < watchdog {
+                std::thread::yield_now();
+                sealed = turned_away();
+            }
+            drop(registry);
+            seal.join().unwrap();
+            assert!(
+                sealed,
+                "the scheduler was not sealed while the reads could not be"
+            );
+        });
+    }
 }

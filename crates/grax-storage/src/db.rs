@@ -349,21 +349,31 @@ pub struct CommitEffects {
 
 /// Consumes post-commit effects (`grax-storage` calls this once per successful `commit()`, while
 /// the `WriteGate` permit is still held).
+///
+/// No method may call into the database: the lane is held around each. A write, a compaction or a
+/// backup begun on the calling thread is refused, without waiting; a compaction begun while a
+/// compaction runs is refused as already running, and a sealed database answers a compaction or a
+/// backup as cancelled. What a method hands to another thread is not detected and waits for the
+/// lane, so the method must not wait for it. Nor may a method join or drop an index scheduler:
+/// the worker may be the calling thread, or waiting for the call to return.
 pub trait EffectsSink: Send + Sync {
+    /// Called after the commit is durable, on the committing thread. A write it begins is refused
+    /// with [`StorageError::InvalidArgument`] and changes nothing about that commit.
     fn consume(&self, effects: CommitEffects);
 
     /// Called by a compaction run on its own thread once it holds the write lane, so no
     /// [`consume`](Self::consume) runs until [`resume`](Self::resume). It must not fail, panic or
-    /// call into the database: a write would wait for the lane the run holds. No bound of the run
-    /// and no token of its caller covers it, so a sink with a worker of its own bounds its own
-    /// wait. The default does nothing.
+    /// call into the database (see the trait). No bound of the run and no token of its caller
+    /// covers this call, so a sink with a worker of its own bounds its own wait.
+    /// The default does nothing.
     fn quiesce(&self) {}
 
     /// Ends a [`quiesce`](Self::quiesce), on every way out of the run, a panic included. The run
-    /// still holds the write lane, so this must not call into the database either. It must not
-    /// fail or panic. If `quiesce` panics, no `resume` follows. A panic from `resume` reaches the
-    /// run's caller, with the lane, the scheduler pause and the claim still let go, unless the run
-    /// was already panicking, which aborts the process. The default does nothing.
+    /// still holds the write lane, so this must not call into the database either (see the
+    /// trait). It must not fail or panic. If `quiesce` panics, no `resume` follows. A panic from
+    /// `resume` reaches the run's caller, with the lane, the scheduler pause and the claim still
+    /// let go, unless the run was already panicking, which aborts the process. The default does
+    /// nothing.
     fn resume(&self) {}
 }
 
@@ -5668,11 +5678,16 @@ impl<'db> WriteTxn<'db> {
             self.dict.publish(*kind, name, id);
         }
         let accum = self.effects.borrow();
-        self.effects_sink.consume(CommitEffects {
-            commit_seq: seq,
-            topology_keys: accum.topology_keys.clone(),
-            label_ids: accum.label_ids.clone(),
-        });
+        {
+            // The permit is still held, so a write from the sink on this thread would never be
+            // granted.
+            let _barred = self.core.gate.bar_current_thread();
+            self.effects_sink.consume(CommitEffects {
+                commit_seq: seq,
+                topology_keys: accum.topology_keys.clone(),
+                label_ids: accum.label_ids.clone(),
+            });
+        }
         // Strictly after a successful commit (Slice 02): if this txn created index-scheduler work
         // (a CREATE/DROP INDEX registration or a Building->Failed transition), publish a post-commit
         // wake. This is the one authoritative DDL/mutation commit boundary, so every write path —

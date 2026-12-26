@@ -58,6 +58,8 @@ elif what == "compact":
     if mode == "step killed":
         os.kill(os.getpid(), signal.SIGKILL)
     if mode == "step hangs":
+        with open(os.environ["STUB_LOG"], "a") as log:
+            log.write("step marked\\n")  # what a test acts on once the marker is there
         time.sleep(60)
     if mode != "step unrecorded":
         failed = mode == "step failed"
@@ -1191,7 +1193,7 @@ class OneTest(unittest.TestCase):
 
     def test_a_step_the_runner_stopped_is_not_written_as_killed_by_its_limit(self):
         self.count_in_the_step(oom=1)
-        self.machine.planted = {"stop in compact"}
+        self.machine.planted = {"stop in step marked"}
         os.environ["STUB_MODE"] = "step hangs"
         self.assertEqual(self.attempt()["end_state"], "operator stop")
         self.assertEqual(len(self.compactions()), 1)
@@ -1215,7 +1217,7 @@ class OneTest(unittest.TestCase):
     def test_a_kill_by_the_limit_stands_beside_a_stop_seen_first(self):
         # The step still runs when the stop is seen; the counts show that its limit killed before the runner did.
         self.count_in_the_step(oom=1, oom_kill=1)
-        self.machine.planted = {"stop in compact"}
+        self.machine.planted = {"stop in step marked"}
         os.environ["STUB_MODE"] = "step hangs"
         self.assertEqual(self.attempt()["end_state"], "operator stop")
         self.assertEqual(json.loads(self.stepped())["end"]["cause"], "out_of_memory")
@@ -1346,7 +1348,7 @@ class OneTest(unittest.TestCase):
         self.assertEqual(json.loads(self.stepped())["end"]["cause"], "out_of_memory")
 
     def test_a_stop_or_the_time_limit_during_the_step_ends_the_attempt(self):
-        for planted, state in (("stop in compact", "operator stop"), ("late in compact", "timed out")):
+        for planted, state in (("stop in step marked", "operator stop"), ("late in step marked", "timed out")):
             with self.subTest(planted=planted):
                 self.check(state, "step hangs", [planted])
                 observed = self.stated()

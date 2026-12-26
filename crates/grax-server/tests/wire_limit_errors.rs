@@ -17,13 +17,14 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use grax::{Database, WriteLimits};
-use grax_core::{PropMap, Value};
+use grax_core::{IndexJobState, MemoryOwner, PropMap, Value};
 use grax_server::{router, ExecutionService, GrpcAdapter, GrpcConfig, ServerConfig};
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 use grax_wire::{
-    decode_error_response, decode_terminal_envelope, from_json, proto, to_json, WireErrorCode,
-    WireErrorResponse, WireExecutionMode, WireFramingPreference, WireNdjsonRecord, WireQueryHandle,
-    WireRequest, WireTerminalBody, MAX_NESTING_DEPTH, WIRE_VERSION,
+    consume_proto_run, decode_error_response, decode_terminal_envelope, from_json, proto, to_json,
+    ReadOutcome, WireErrorCode, WireErrorResponse, WireExecutionMode, WireFramingPreference,
+    WireNdjsonRecord, WireQueryHandle, WireRequest, WireTerminalBody, MAX_NESTING_DEPTH,
+    WIRE_VERSION,
 };
 use http_body_util::BodyExt as _;
 use prost::Message as _;
@@ -499,6 +500,95 @@ async fn a_write_beyond_the_full_queue_is_busy_and_writes_nothing() {
     first.await.expect("the first write commits");
     second.await.expect("the second write commits");
     assert_eq!(served.nodes(), before + 2, "no refused write was applied");
+    served.assert_still_serves().await;
+}
+
+/// Gives `served` an online index on `Item.v`.
+fn index_v(served: &Served) {
+    let database = served.database.as_ref().unwrap().handle();
+    let storage = database.storage();
+    let job = storage.create_index_named("Item", "v").unwrap().job_id;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        database.wake();
+        let read = database.index_job(job.0).unwrap();
+        if read.value().as_ref().map(|job| job.state) == Some(IndexJobState::Online) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the index does not come online");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A read whose first cursor is refused has sent only its columns: the stream is a header and an
+/// error terminal, the same for an index seek as for a label scan.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stream_refused_at_its_first_cursor_is_a_header_and_an_error_over_both_transports() {
+    let config = ServerConfig {
+        min_per_query_budget: 1,
+        batch_channel_capacity: 1,
+        ..ServerConfig::default()
+    };
+    let served = Served::start("limit-cursor", WriteLimits::default(), config, 3, None);
+    index_v(&served);
+    let database = served.database.as_ref().unwrap().handle();
+    let scan = "MATCH (i:Item) RETURN i.v";
+    let seek = "MATCH (i:Item) WHERE i.v >= 0 RETURN i.v";
+    let outcome = served.grpc(&format!("EXPLAIN {seek}")).await;
+    let shown = format!("{:?}", outcome.decode_one::<proto::RowBatch>());
+    assert!(shown.contains("IndexSeekScan"), "{shown}");
+
+    // Leaves room to admit a read and too little for any cursor.
+    let governor = database.governor();
+    let taken = governor.cap() - governor.in_use() - 3 * 1024;
+    let held = governor.try_reserve(MemoryOwner::Query, taken).unwrap();
+
+    for statement in [scan, seek] {
+        let (status, body, handle, cut) = served.stream(statement).await;
+        assert_eq!((status, cut), (RESOURCE_LIMIT.http, false), "{body}");
+        served.assert_redacted(statement, body.as_bytes());
+        let records = stream_records(statement, &body);
+        let [_, WireNdjsonRecord::Terminal(terminal)] = records.as_slice() else {
+            panic!("{statement}: not a header and a terminal: {body}");
+        };
+        assert_eq!(terminal.handle, Some(handle), "{statement}");
+        assert_eq!(
+            terminal.body,
+            WireTerminalBody::Error {
+                code: RESOURCE_LIMIT.code,
+                message: RESOURCE_LIMIT.message.to_owned(),
+            },
+            "{statement}"
+        );
+
+        let outcome = served.grpc(statement).await;
+        assert_eq!(outcome.status, tonic::Code::Ok, "{statement}");
+        let messages: Vec<proto::RowBatch> = outcome.decode_all();
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [
+                    proto::RowBatch {
+                        body: Some(proto::row_batch::Body::Header(_)),
+                        ..
+                    },
+                    proto::RowBatch {
+                        body: Some(proto::row_batch::Body::Terminal(_)),
+                        ..
+                    },
+                ]
+            ),
+            "{statement}: {messages:?}"
+        );
+        let failed = consume_proto_run(&messages).expect("a whole stream");
+        let ReadOutcome::Failure { failure, .. } = failed else {
+            panic!("{statement}: {failed:?}");
+        };
+        assert_eq!(failure.code, RESOURCE_LIMIT.code, "{statement}");
+        assert_eq!(failure.message, RESOURCE_LIMIT.message, "{statement}");
+    }
+
+    drop(held);
     served.assert_still_serves().await;
 }
 

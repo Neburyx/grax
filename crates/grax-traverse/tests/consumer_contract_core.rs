@@ -108,6 +108,8 @@ const V7_ITEMS: [&str; 2] = ["Plan", "PlanTopology"];
 
 const V8_ITEMS: [&str; 2] = ["AfterWrites", "WriteClause"];
 
+const V9_ITEMS: [&str; 3] = ["IndexSeek", "SeekCandidates", "SeekOpenFn"];
+
 /// The root's test-only names, each under `CONTROL_GATE`.
 const GATED_ITEMS: [&str; 2] = ["control_test", "cursor_liveness"];
 
@@ -686,8 +688,9 @@ impl<'t, P: ProfileSink + 't> Compiler<'t, P> {
         }
     }
 
-    /// `execute.rs:3386-3391`: seek work is recorded through the compiler's `&'t P`.
-    fn record_seek(&mut self, ids: &[NodeId]) -> OpId {
+    /// `build_set`: it reads while compiling, so it records its candidates through the compiler's
+    /// `&'t P`.
+    fn record_build_set(&mut self, ids: &[NodeId]) -> OpId {
         let id = self.fresh_id();
         self.profile.record_work(id, ids.len() as u64);
         id
@@ -761,7 +764,7 @@ fn a_compiled_chain_drives_and_profiles() -> Result<(), ExecError> {
     let base = compiler.compile_unit();
     compiler.incoming = Some(base);
     let mut root = compiler.compile_unit();
-    let seek = compiler.record_seek(&[NodeId(1), NodeId(2)]);
+    let built = compiler.record_build_set(&[NodeId(1), NodeId(2)]);
     let caps = Caps::default();
     let mut frame = Frame::new(1, caps.max_path_len);
     let token = CancellationToken::new();
@@ -780,7 +783,7 @@ fn a_compiled_chain_drives_and_profiles() -> Result<(), ExecError> {
     assert_eq!(compiler.seek_fn()(&frame, &ctx).ok(), Some(1 << 20));
     assert_eq!(ctx.caps(), Caps::default());
 
-    let groups = vec![vec![OpId(0)], vec![OpId(1)], vec![seek]];
+    let groups = vec![vec![OpId(0)], vec![OpId(1)], vec![built]];
     assert_eq!(annotate_node(0, &groups, &collect).0, 1);
     assert_eq!(annotate_node(1, &groups, &collect).0, 1);
     assert_eq!(annotate_node(2, &groups, &collect).2, 2);
@@ -1022,16 +1025,17 @@ fn every_root_export_is_mirrored() {
         .chain(V6B_ITEMS.iter())
         .chain(V7_ITEMS.iter())
         .chain(V8_ITEMS.iter())
+        .chain(V9_ITEMS.iter())
         .map(|s| s.to_string())
         .collect();
     assert_eq!(
         exports, expected,
-        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7 and V8 names"
+        "the crate root is exactly the §1a surface plus the V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8 and V9 names"
     );
     assert_eq!(
         exports.len(),
-        61,
-        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7 and V8 do not overlap"
+        64,
+        "V1, V2, V3, V3b, V4, V5a, V5b, V6a, V6b, V7, V8 and V9 do not overlap"
     );
 }
 

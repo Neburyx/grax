@@ -12,8 +12,8 @@
 //! lets its shutdown see the connection end. An HTTP/2 connection also stays open until its client
 //! answers, and keeps a call whose client makes no room for it; an HTTP/1 connection with part of a
 //! request, or none, stays open too. Both listeners count calls, and fail a connection with no call
-//! that the server is still working on, on which nothing moves. An HTTP/2 connection on the HTTP
-//! listener is failed at any time when it has calls, all of them wait for its client, and none of
+//! that the server is still working on, on which nothing moves. An HTTP/2 connection, on either
+//! listener, is failed at any time when it has calls, all of them wait for its client, and none of
 //! them is taken from for the limit: it holds their answers, and the socket has nothing to write.
 
 use std::future::Future;
@@ -39,6 +39,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, Sleep};
 
 use crate::listener_control::StopListeners;
+use crate::stall_guard::PIECE;
 
 /// How often within the limit a connection that is doing nothing is looked at.
 pub(crate) const TRIES_PER_LIMIT: u32 = 4;
@@ -58,8 +59,8 @@ struct Connection {
     calls: AtomicUsize,
     /// Calls the server is working on, rather than waiting for the client to take.
     serving: AtomicUsize,
-    /// Set for an HTTP/2 connection on the HTTP listener, where a connection whose every call waits
-    /// for its client is failed whether or not the listener is stopping.
+    /// Set for an HTTP/2 connection, where a connection whose every call waits for its client is
+    /// failed whether or not the listener is stopping.
     multiplexed: AtomicBool,
     last_served: Mutex<Option<Instant>>,
     last_write: Mutex<Option<Instant>>,
@@ -100,6 +101,12 @@ impl ConnectionHandle {
     /// Note the task to wake when the last call leaves the server's turn.
     fn watch(&self, cx: &Context<'_>) {
         *lock(&self.0.task) = Some(cx.waker().clone());
+    }
+
+    /// The connection carries many calls, so one whose every call waits for its client is failed
+    /// when none of them is taken from, whether or not the listener is stopping.
+    pub(crate) fn multiplexed(&self) {
+        self.0.multiplexed.store(true, Ordering::SeqCst);
     }
 }
 
@@ -175,59 +182,6 @@ impl Drop for Call {
     }
 }
 
-/// A response body that keeps its call counted for as long as it lives, and says whose turn it is:
-/// the server's while the body is working on a frame, the client's once one is there to be taken.
-pub(crate) struct InCall {
-    body: tonic::body::Body,
-    call: Option<Call>,
-}
-
-impl InCall {
-    pub(crate) fn new(body: tonic::body::Body, call: Option<Call>) -> Self {
-        // The response is now the client's to take: the body is polled once it makes room.
-        if let Some(call) = &call {
-            call.turn().set_serving(false);
-        }
-        Self { body, call }
-    }
-
-    fn set_serving(&self, serving: bool) {
-        if let Some(call) = &self.call {
-            call.turn().set_serving(serving);
-        }
-    }
-}
-
-impl http_body::Body for InCall {
-    type Data = Bytes;
-    type Error = tonic::Status;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let this = self.get_mut();
-        this.set_serving(true);
-        let polled = Pin::new(&mut this.body).poll_frame(cx);
-        if polled.is_ready() {
-            this.set_serving(false);
-        }
-        polled
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
-    }
-}
-
-/// The most of an HTTP/2 answer handed over at once: the next piece is asked for only once the
-/// client has made room, which is how one that is taking the answer is seen to.
-const PIECE: usize = 16 * 1024;
-
 /// Counts a request as a call on its connection from its head until the response has been sent or
 /// dropped, the arrival of its body included.
 pub(crate) async fn count_call(mut request: Request, next: Next) -> Response {
@@ -240,7 +194,7 @@ pub(crate) async fn count_call(mut request: Request, next: Next) -> Response {
         return next.run(request).await;
     };
     if multiplexed {
-        connection.0.multiplexed.store(true, Ordering::SeqCst);
+        connection.multiplexed();
     }
     let call = Arc::new(connection.call());
     if multiplexed {
@@ -264,6 +218,14 @@ struct Answer {
 struct Piece {
     bytes: Bytes,
     call: Arc<Call>,
+}
+
+/// `bytes` as a piece of `call`'s answer, which stamps the call once the transport lets it go.
+pub(crate) fn piece_of(call: &Arc<Call>, bytes: Bytes) -> Bytes {
+    Bytes::from_owner(Piece {
+        bytes,
+        call: Arc::clone(call),
+    })
 }
 
 /// The transport may hold many pieces at once, and lets one go once it has sent it.
@@ -327,10 +289,7 @@ impl http_body::Body for Answer {
         }
         let bytes = this.rest.split_to(this.rest.len().min(this.piece));
         this.call.turn().set_serving(false);
-        Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(Piece {
-            bytes,
-            call: Arc::clone(&this.call),
-        })))))
+        Poll::Ready(Some(Ok(Frame::data(piece_of(&this.call, bytes)))))
     }
 
     fn is_end_stream(&self) -> bool {

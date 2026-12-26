@@ -190,6 +190,22 @@ fn preface() -> Vec<u8> {
     bytes
 }
 
+const GRPC_HEADERS: [(&str, &str); 2] = [("content-type", "application/grpc"), ("te", "trailers")];
+
+/// The one message of a `Run` call.
+pub fn run_message(statement: &str) -> Vec<u8> {
+    let request = proto::RunRequest {
+        format_version: WIRE_VERSION.0,
+        statement: statement.to_owned(),
+        mode: proto::ExecutionMode::Read as i32,
+        query_handle: Some(proto::wire_query_handle_to_proto(&handle())),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let length = u32::try_from(request.len()).unwrap().to_be_bytes();
+    [&[0][..], &length, &request].concat()
+}
+
 /// A `Run` call on the protocol's initial flow-control windows.
 pub fn send_grpc(address: SocketAddr) -> TcpStream {
     send_grpc_with_window(address, None)
@@ -197,24 +213,12 @@ pub fn send_grpc(address: SocketAddr) -> TcpStream {
 
 /// As [`send_grpc`], with another initial window for the call.
 fn send_grpc_with_window(address: SocketAddr, window: Option<u32>) -> TcpStream {
-    let request = proto::RunRequest {
-        format_version: WIRE_VERSION.0,
-        statement: SCAN.to_owned(),
-        mode: proto::ExecutionMode::Read as i32,
-        query_handle: Some(proto::wire_query_handle_to_proto(&handle())),
-        ..Default::default()
-    }
-    .encode_to_vec();
-    let length = u32::try_from(request.len()).unwrap().to_be_bytes();
-    let message = [&[0][..], &length, &request].concat();
-
     let mut bytes = preface();
     if let Some(window) = window {
         bytes.extend(frame(SETTINGS, 0, 0, &initial_window(window)));
     }
-    let grpc = [("content-type", "application/grpc"), ("te", "trailers")];
-    bytes.extend(request_head(1, "/grax.v1.Grax/Run", &grpc));
-    bytes.extend(frame(DATA, END_STREAM, 1, &message));
+    bytes.extend(request_head(1, "/grax.v1.Grax/Run", &GRPC_HEADERS));
+    bytes.extend(frame(DATA, END_STREAM, 1, &run_message(SCAN)));
     let mut stream = connect(address);
     stream.write_all(&bytes).unwrap();
     stream
@@ -364,6 +368,10 @@ pub fn read_grpc(stream: &mut TcpStream, pace: Pace) -> Option<WireTerminalBody>
     let mut rest = data.as_slice();
     while let [_, a, b, c, d, after @ ..] = rest {
         let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+        // A message cut short: the stream ended with a status instead of a result.
+        if after.len() < length {
+            return None;
+        }
         let (message, after) = after.split_at(length);
         last = Some(message);
         rest = after;
@@ -385,6 +393,13 @@ pub fn read_grpc_rows(stream: &mut TcpStream, pace: Pace) -> Option<u64> {
         Some(WireTerminalBody::Clean { stats }) => Some(stats.rows_returned),
         _ => None,
     }
+}
+
+/// Wait, up to `bound`, for the server to have closed the connection, without reading from it: a
+/// write to it then fails.
+pub async fn wait_for_close(stream: &mut TcpStream, bound: Duration) -> bool {
+    let ping = frame(PING, 0, 0, &[0; 8]);
+    wait_until(bound, || stream.write_all(&ping).is_err()).await
 }
 
 /// A `Run` call that grants the server no window at all, read up to the response headers.

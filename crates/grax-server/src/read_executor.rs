@@ -385,9 +385,9 @@ impl ServerReadBatch {
 /// response-encoding error once the complete response is (or cannot be) built, so the registry winner
 /// and the delivered response agree. Error terminals keep the producer claim under both policies.
 ///
-/// `TransportProducer` is `Producer` for a response the HTTP transport streams as it is produced,
-/// which releases a client that stops taking it, so the producer does not also cancel the read for
-/// leaving its row channel full. A gRPC read keeps the producer's timeout.
+/// `TransportProducer` is `Producer` for a response an HTTP or gRPC transport sends as it is
+/// produced. The transport releases a client that stops taking it, so the producer does not also
+/// cancel the read for leaving its row channel full.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ReadTerminalAuthority {
     #[default]

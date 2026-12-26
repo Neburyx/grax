@@ -109,18 +109,6 @@ impl Server {
         }
     }
 
-    /// A server with one batch in the row channel, so that a read is still running when its client
-    /// stops, and is held until its response is dropped with the connection.
-    async fn start_stallable(transport: Transport) -> (Self, usize) {
-        let config = ServerConfig {
-            batch_channel_capacity: 1,
-            ..ServerConfig::default()
-        };
-        let server = Self::start_with(transport, ROWS, LIMIT, config).await;
-        let idle = server.service.reserved_bytes();
-        (server, idle)
-    }
-
     async fn next_read_is_admitted(&self) -> bool {
         let next = self
             .service
@@ -136,13 +124,6 @@ impl Server {
         assert!(
             wait_until(BOUND, || self.service.reserved_bytes() == idle).await,
             "the answer is still held"
-        );
-    }
-
-    async fn wait_for_the_connection_to_end(&self, idle: usize) {
-        assert!(
-            wait_until(BOUND, || self.service.reserved_bytes() == idle).await,
-            "the connection was kept"
         );
     }
 
@@ -230,7 +211,7 @@ async fn an_unread_buffered_answer_is_given_up_with_its_connection() {
 
 #[tokio::test]
 async fn a_grpc_client_that_takes_nothing_is_disconnected() {
-    let (server, idle) = Server::start_stallable(Transport::Grpc).await;
+    let server = Server::start(Transport::Grpc, ROWS, LIMIT).await;
     let mut client = send_grpc(server.listener.bound_addr());
     widen(&mut client, WIDE_WINDOW);
     let mut client = tokio::task::spawn_blocking(move || {
@@ -240,7 +221,10 @@ async fn a_grpc_client_that_takes_nothing_is_disconnected() {
     .await
     .expect("the client");
 
-    server.wait_for_the_connection_to_end(idle).await;
+    assert!(
+        wait_for_close(&mut client, BOUND).await,
+        "the connection was kept"
+    );
     tokio::task::spawn_blocking(move || {
         let rest = read_to_close(&mut client, None);
         assert!(
@@ -536,6 +520,33 @@ async fn a_slow_h2_client_gets_the_whole_buffered_answer() {
         "the slow client was cut: {length:?}"
     );
     server.stop().await;
+}
+
+/// The stream limit in the settings the server sends a client that says hello.
+async fn announced_streams(transport: Transport) -> Option<u32> {
+    let server = Server::start(transport, 1, LIMIT).await;
+    let address = server.listener.bound_addr();
+    let settings = tokio::task::spawn_blocking(move || {
+        let (kind, _, _, settings) =
+            read_frame(&mut send_grpc_preface(address)).expect("the settings");
+        assert_eq!(kind, SETTINGS);
+        settings
+    })
+    .await
+    .expect("the client");
+    server.stop().await;
+    settings
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .find(|setting| setting[..2] == [0, 3])
+        .map(|setting| u32::from_be_bytes(setting[2..].try_into().unwrap()))
+}
+
+#[tokio::test]
+async fn both_listeners_announce_a_stream_limit() {
+    assert_eq!(announced_streams(Transport::Grpc).await, Some(200));
+    assert_eq!(announced_streams(Transport::Http).await, Some(200));
 }
 
 #[tokio::test]

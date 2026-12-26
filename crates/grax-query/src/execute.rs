@@ -271,7 +271,7 @@ fn correlated_value<R: QueryReadProduct>(
                 BoundPropKey::Known(property) => {
                     let snapshot = view
                         .node(*node, db)?
-                        .ok_or(TraverseError::Dangling("node"))?;
+                        .ok_or(TraverseError::DanglingNode(*node))?;
                     snapshot.props.get(property).cloned()
                 }
                 BoundPropKey::Unknown(name) => match property_of(cell, name, view, db, writing)? {
@@ -2071,6 +2071,7 @@ where
         next_scope: None,
         sorted_items: Vec::new(),
         terminal: false,
+        ends_in_delete: false,
         outputs: Vec::new(),
         columns: Vec::new(),
         timed,
@@ -2084,6 +2085,7 @@ where
         cx.cur_scope = &scopes[i];
         cx.next_scope = scopes.get(i + 1);
         cx.terminal = i + 1 == n;
+        cx.ends_in_delete = cx.terminal && matches!(seg, PhysicalPlan::Delete { .. });
         prev = Some(cx.compile_plan(seg)?);
     }
     let mut root = prev.expect("a query has at least one segment");
@@ -2741,6 +2743,9 @@ where
     /// The sort keys of the projection being compiled that sort by the item written as they are.
     sorted_items: Vec<Expr>,
     terminal: bool,
+    /// The statement ends in a `DELETE` whose node is still to be compiled, so nothing reads after
+    /// it and it records nothing.
+    ends_in_delete: bool,
     /// Set while compiling the terminal `RETURN` projection: the fresh output slots
     /// `MaterializeResults` hydrates, and their column names.
     outputs: Vec<usize>,
@@ -2900,8 +2905,10 @@ where
             }
             PhysicalPlan::Delete { input, clause, .. } => {
                 let group = self.begin_node();
+                // Taken before the input is compiled: a `DELETE` under this one is not the last.
+                let last = std::mem::take(&mut self.ends_in_delete);
                 let child = self.compile_plan(input)?;
-                let op = self.compile_delete(group, child, clause)?;
+                let op = self.compile_delete(group, child, clause, last)?;
                 Ok(self.write_clause(op))
             }
         }
@@ -3780,12 +3787,12 @@ where
                     Check::Never => false,
                     Check::Label { slot, label } => {
                         let id = frame.node_at(*slot)?;
-                        let snap = view.node(id, db)?.ok_or(TraverseError::Dangling("node"))?;
+                        let snap = view.node(id, db)?.ok_or(TraverseError::DanglingNode(id))?;
                         snap.labels.contains(label)
                     }
                     Check::NodeProp { slot, prop, value } => {
                         let id = frame.node_at(*slot)?;
-                        let snap = view.node(id, db)?.ok_or(TraverseError::Dangling("node"))?;
+                        let snap = view.node(id, db)?.ok_or(TraverseError::DanglingNode(id))?;
                         let actual = snap.props.get(prop).cloned().unwrap_or(Value::Null);
                         prop_matches(&actual, value, frame, &ectx)?
                     }
@@ -3794,7 +3801,9 @@ where
                             .get(*slot)
                             .as_edge()
                             .ok_or(TraverseError::SlotNotNode(*slot))?;
-                        let snap = view.edge(eid, db)?.ok_or(TraverseError::Dangling("edge"))?;
+                        let snap = view
+                            .edge(eid, db)?
+                            .ok_or(TraverseError::DanglingEdge(eid))?;
                         let actual = snap.props.get(prop).cloned().unwrap_or(Value::Null);
                         prop_matches(&actual, value, frame, &ectx)?
                     }
@@ -4408,6 +4417,7 @@ where
         group: usize,
         child: BoxedOp<'t, P>,
         clause: &BoundDeleteClause,
+        last: bool,
     ) -> Result<BoxedOp<'t, P>, ExecError> {
         let write = self.write_txn()?;
         let _local_read = self.local_read()?;
@@ -4418,10 +4428,11 @@ where
             .collect();
 
         let id = self.fresh_id_for(group);
-        Ok(self.maybe_timed(
-            id,
-            Box::new(Delete::new(id, child, clause.detach, items, write)),
-        ))
+        let mut delete = Delete::new(id, child, clause.detach, items, write);
+        if !last {
+            delete = delete.recording(self.view, self.db);
+        }
+        Ok(self.maybe_timed(id, Box::new(delete)))
     }
 
     /// Compile an `ORDER BY` into a [`grax_traverse::Sort`] breaker.

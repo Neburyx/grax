@@ -2,7 +2,7 @@
 //! `Resource` are real `source()` hops, never transparent, and each
 //! adds its own prefix: callers tell a nested cancellation from the direct `Cancelled` by text alone.
 
-use grax_core::{ErrorCode, NodeId, ResourceLimit};
+use grax_core::{EdgeId, ErrorCode, NodeId, ResourceLimit};
 use grax_storage::StorageError;
 use grax_topology::TopologyError;
 
@@ -29,6 +29,13 @@ pub enum TraverseError {
     /// An id that must resolve did not: an engine invariant broke, so it classifies as internal.
     #[error("dangling reference: {0}")]
     Dangling(&'static str),
+    /// A node a row names has no record. Internal, unless this statement deleted it: then
+    /// [`MaterializeResults`](crate::MaterializeResults) reports it as missing.
+    #[error("dangling reference: node")]
+    DanglingNode(NodeId),
+    /// As [`TraverseError::DanglingNode`], for a relationship.
+    #[error("dangling reference: edge")]
+    DanglingEdge(EdgeId),
     #[error("node {0} still has relationships; use DETACH DELETE")]
     NodeHasEdges(NodeId),
     #[error("slot {0} is not bound to a node")]
@@ -62,7 +69,9 @@ impl TraverseError {
             TraverseError::Storage(e) => e.code(),
             TraverseError::Topology(e) => e.code(),
             TraverseError::WriteTooLarge(_) => ErrorCode::WriteTooLarge,
-            TraverseError::Dangling(_) => ErrorCode::InternalError,
+            TraverseError::Dangling(_)
+            | TraverseError::DanglingNode(_)
+            | TraverseError::DanglingEdge(_) => ErrorCode::InternalError,
             TraverseError::NodeHasEdges(_) => ErrorCode::NodeHasEdges,
             TraverseError::SlotNotNode(_)
             | TraverseError::SlotNotEntity(_)

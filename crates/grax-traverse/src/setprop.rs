@@ -45,8 +45,8 @@ pub enum SetItemSpec<'t> {
 /// that is not a node `SlotNotNode`; a merge with no entries checks nothing. A replace reads the
 /// entity's current properties through `local_read`, the write's local read view, so a key staged
 /// earlier in the same transaction is seen and cleared; an entity that view no longer holds is
-/// `Dangling`. Storage errors go through [`map_write_error`]. After an error whatever the row
-/// already staged stays staged, and the caller must not commit.
+/// `DanglingNode` or `DanglingEdge`. Storage errors go through [`map_write_error`]. After an error
+/// whatever the row already staged stays staged, and the caller must not commit.
 ///
 /// Each row passes one control checkpoint after it is pulled and before its first item is staged.
 /// Under `test` or the `control-test` feature, the live-cursor count is sampled before each staged
@@ -121,7 +121,10 @@ impl<P, LR: LocalTraversalReadProduct> SetProp<'_, P, LR> {
             Target::Node(id) => self.local_read.node(id, self.db)?.map(|n| n.props),
             Target::Edge(id) => self.local_read.edge(id, self.db)?.map(|e| e.props),
         };
-        let props = props.ok_or(TraverseError::Dangling("SET target"))?;
+        let props = props.ok_or(match target {
+            Target::Node(id) => TraverseError::DanglingNode(id),
+            Target::Edge(id) => TraverseError::DanglingEdge(id),
+        })?;
         Ok(props.into_keys().collect())
     }
 

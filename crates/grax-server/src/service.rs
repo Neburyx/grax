@@ -25,11 +25,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use grax::log::{BoundedLogController, BoundedLogJoinError, BoundedLogStartError, LogConfig};
 use grax::Database;
 use grax_core::{
-    CancellationToken, Deadline, ErrorCode, IndexJobState, MemoryGovernor, ResourceLimit,
-    StatementFailure, StatementOutcome, Value,
+    CancellationToken, Deadline, ErrorCode, IndexJobState, MemoryGovernor, MemoryOwner,
+    Reservation, ResourceLimit, StatementFailure, StatementOutcome, Value,
 };
 #[cfg(test)]
-use grax_core::{MemoryOwner, PropMap, PublicPlanArg, PublicPlanNode, ResultCell};
+use grax_core::{PropMap, PublicPlanArg, PublicPlanNode, ResultCell};
 use grax_query::{parse_statement, ParseError, StatementClass};
 use grax_storage::{IndexState, JobKind, StorageError};
 use tokio::sync::oneshot;
@@ -596,6 +596,12 @@ pub struct ExecutionService {
     listener_control: StopListeners,
     /// Set for a hosted service; read through [`ExecutionService::hosted_options`].
     hosted: Option<HostedOptions>,
+    /// Makes [`ExecutionService::hold_answer`] find the memory ceiling full.
+    #[cfg(test)]
+    pub(crate) no_room_for_answers: std::sync::atomic::AtomicBool,
+    /// How many answers [`ExecutionService::hold_answer`] has taken room for.
+    #[cfg(test)]
+    pub(crate) answers_held: std::sync::atomic::AtomicUsize,
 }
 
 /// The **process-global** monotonic request-id counter (Phase 5 Slice 16a). Deliberately a single
@@ -1132,6 +1138,10 @@ impl ExecutionService {
             lifecycle,
             listener_control,
             hosted,
+            #[cfg(test)]
+            no_room_for_answers: Default::default(),
+            #[cfg(test)]
+            answers_held: Default::default(),
         });
         // The process-global hook chains the one installed before it, and redacts a panic on a
         // thread named `grax-` something. `Once` makes later installations no-ops.
@@ -1903,6 +1913,25 @@ impl ExecutionService {
     /// (`self.governor().is_same(db.governor())` is true), never a second budget.
     pub fn governor(&self) -> &MemoryGovernor {
         &self.governor
+    }
+
+    /// Room for `bytes` of an encoded answer, to be held for as long as the answer is.
+    pub(crate) fn hold_answer(&self, bytes: usize) -> Result<Reservation, ResourceLimit> {
+        #[cfg(test)]
+        let _filler = self
+            .no_room_for_answers
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| {
+                let free = self.governor.cap() - self.governor.in_use();
+                self.governor.try_reserve(MemoryOwner::OutputChannel, free)
+            });
+        let room = self.governor.try_reserve(MemoryOwner::OutputChannel, bytes);
+        #[cfg(test)]
+        if room.is_ok() {
+            self.answers_held
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        room
     }
 
     /// The identity of the database's single shared index scheduler (stable across `grax::Database`

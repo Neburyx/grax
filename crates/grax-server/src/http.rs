@@ -1238,70 +1238,58 @@ async fn handle_query_inner(
         //    max_batch_bytes).
         ResolvedQueryOutcome::Write(resolved) => {
             let committed_fallback = committed_fallback_for(&resolved.outcome, *lane_out);
-            match framing {
-                WireFramingPreference::Json => {
-                    let conversion = match resolved.names {
-                        Ok(names) => convert_outcome(resolved.outcome, &names),
-                        Err(error) => Err(WireError::Codec(error.to_string())),
-                    }
-                    .map(|mut wire| {
-                        wire.handle = Some(query_handle.clone());
-                        wire.effective_deadline = effective_deadline;
-                        wire
-                    });
-                    let encoded = conversion.and_then(|wire| {
-                        wire.validate_response_sizes(state.service.max_batch_bytes())?;
-                        encode_buffered_json(&wire, state.max_response_bytes)
-                    });
-                    let bytes = match encoded {
-                        Ok(bytes) => bytes,
-                        Err(_) if committed_fallback => {
-                            let committed = WireResponse {
-                                handle: Some(query_handle.clone()),
-                                effective_deadline,
-                                format_version: WIRE_VERSION,
-                                body: WireResponseBody::Committed,
-                            };
-                            encode_buffered_json(&committed, state.max_response_bytes).expect(
-                            "Committed envelope always fits above MIN_RESPONSE_BYTES floor enforced by router()",
-                        )
-                        }
-                        Err(error) => return Err(HttpAdapterError::Encode(error)),
-                    };
-                    Ok(json_response(StatusCode::OK, bytes))
-                }
-                WireFramingPreference::Ndjson => {
-                    let conversion = match resolved.names {
-                        Ok(names) => convert_outcome(resolved.outcome, &names),
-                        Err(error) => Err(WireError::Codec(error.to_string())),
-                    }
-                    .map(|mut wire| {
-                        wire.handle = Some(query_handle.clone());
-                        wire.effective_deadline = effective_deadline;
-                        wire
-                    });
-                    let encoded = conversion.and_then(|wire| {
-                        wire.validate_response_sizes(state.service.max_batch_bytes())?;
-                        encode_ndjson_record_capped(&wire, state.max_response_bytes)
-                    });
-                    let line = match encoded {
-                        Ok(line) => line,
-                        Err(_) if committed_fallback => {
-                            let committed = WireResponse {
-                                handle: Some(query_handle.clone()),
-                                effective_deadline,
-                                format_version: WIRE_VERSION,
-                                body: WireResponseBody::Committed,
-                            };
-                            encode_ndjson_record_capped(&committed, state.max_response_bytes).expect(
-                            "newline-inclusive Committed envelope fits above MIN_RESPONSE_BYTES floor enforced by router()",
-                        )
-                        }
-                        Err(error) => return Err(HttpAdapterError::Encode(error)),
-                    };
-                    Ok(ndjson_response(line.into_bytes()))
-                }
+            let conversion = match resolved.names {
+                Ok(names) => convert_outcome(resolved.outcome, &names),
+                Err(error) => Err(WireError::Codec(error.to_string())),
             }
+            .map(|mut wire| {
+                wire.handle = Some(query_handle.clone());
+                wire.effective_deadline = effective_deadline;
+                wire
+            });
+            let (content_type, encode): (_, fn(&WireResponse, usize) -> Result<_, _>) =
+                match framing {
+                    WireFramingPreference::Json => ("application/json", encode_buffered_json),
+                    WireFramingPreference::Ndjson => ("application/x-ndjson", |wire, cap| {
+                        encode_ndjson_record_capped(wire, cap).map(String::into_bytes)
+                    }),
+                };
+            let encoded = conversion
+                .and_then(|wire| {
+                    wire.validate_response_sizes(state.service.max_batch_bytes())?;
+                    encode(&wire, state.max_response_bytes)
+                })
+                .map_err(HttpAdapterError::Encode);
+            // The answer is memory held until the client has taken it.
+            let held = encoded.and_then(|bytes| {
+                let charge = state
+                    .service
+                    .hold_answer(bytes.capacity())
+                    .map_err(|limit| {
+                        HttpAdapterError::Query(ServerQueryError::Read(ServerReadError::Resource(
+                            limit,
+                        )))
+                    })?;
+                Ok((bytes, Some(charge)))
+            });
+            let (bytes, charge) = match held {
+                Ok(held) => held,
+                Err(_) if committed_fallback => {
+                    let committed = WireResponse {
+                        handle: Some(query_handle.clone()),
+                        effective_deadline,
+                        format_version: WIRE_VERSION,
+                        body: WireResponseBody::Committed,
+                    };
+                    let bytes = encode(&committed, state.max_response_bytes).expect(
+                        "Committed envelope, newline included, always fits above the \
+                         MIN_RESPONSE_BYTES floor enforced by router()",
+                    );
+                    (bytes, None)
+                }
+                Err(error) => return Err(error),
+            };
+            Ok(held_response(content_type, bytes, None, charge))
         }
         // 6. Read: JSON retains the existing incremental buffered path unchanged. NDJSON primes the
         //    header plus first row (or, for an empty result, the terminal record) before constructing
@@ -1389,7 +1377,12 @@ async fn handle_query_inner(
                             let bytes = finished.map_err(HttpAdapterError::Encode)?;
                             let charge = charged
                                 .map_err(|e| HttpAdapterError::Query(ServerQueryError::Read(e)))?;
-                            return Ok(held_json_response(bytes, handle.take_lease(), charge));
+                            return Ok(held_response(
+                                "application/json",
+                                bytes,
+                                handle.take_lease(),
+                                charge,
+                            ));
                         }
                         Err(e) => {
                             // An admitted read that failed always owes a truthful terminal, even on
@@ -1738,9 +1731,10 @@ pub(crate) fn json_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
-/// A buffered read's answer, which keeps the read's admission and the charge for its own bytes until
-/// the transport has sent it or dropped it: until then it is memory the read still holds.
-fn held_json_response(
+/// A buffered answer, which keeps the charge for its own bytes, and a read's admission, until the
+/// transport has sent it or dropped it: until then it is memory still held.
+fn held_response(
+    content_type: &'static str,
     bytes: Vec<u8>,
     lease: Option<AdmissionLease>,
     charge: Option<Reservation>,
@@ -1760,15 +1754,10 @@ fn held_json_response(
         _lease: lease,
         _charge: charge,
     });
-    ([(header::CONTENT_TYPE, "application/json")], held).into_response()
+    ([(header::CONTENT_TYPE, content_type)], held).into_response()
 }
 
-/// One already-capped NDJSON response record (the non-read outcome path).
-fn ndjson_response(bytes: Vec<u8>) -> Response {
-    ndjson_response_with_status(StatusCode::OK, bytes)
-}
-
-/// S3a-c Story 15: the status-parameterized counterpart of [`ndjson_response`] for a one-shot
+/// The status-parameterized one-shot NDJSON response for an
 /// admitted-failure NDJSON record whose status is still free to be set (nothing has streamed yet).
 fn ndjson_response_with_status(status: StatusCode, bytes: Vec<u8>) -> Response {
     (

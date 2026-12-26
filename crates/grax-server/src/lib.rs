@@ -6,6 +6,8 @@
 
 mod admin;
 mod admission;
+#[cfg(test)]
+mod answer_memory_tests;
 mod backup;
 mod bootstrap;
 mod capabilities;

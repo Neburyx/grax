@@ -275,7 +275,8 @@ A request turned away before the statement is admitted (a bad body, a syntax err
 `read` mode refuses) is answered with an error response (see "Error responses"). A statement is
 admitted as soon as it has been parsed and accepted, before names are resolved and before it runs.
 From then on a failure of the statement is answered with a terminal object, under the HTTP status of
-its code (only a failure to build or encode the answer itself is still an error response):
+its code (only a failure to build or encode the answer itself, or to find room for a plan, is still
+an error response):
 
 ```json
 {"format_version":3,"handle":"ABEiM0RVZneImaq7zN3u_w","effective_deadline":{"timeout_ms":5000,"clamped":false},"body":{"kind":"error","code":"INTERNAL_ERROR","message":"An internal error occurred."}}
@@ -619,9 +620,10 @@ A profiled plan example is:
 
 If delivery of a plan fails, commit truth is determined by the execution lane. A writer-lane plan
 from an already-committed PROFILE mutation may fall back to
-`{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}`. A read-lane EXPLAIN or read-PROFILE has no
-mutation to acknowledge, so the same conversion or encoding failure is returned as its typed error,
-never as `committed`.
+`{"format_version":3,"handle":"AAAAAAAAAAAAAAAAAAAAAA","effective_deadline":null,"body":{"kind":"committed"}}`.
+A read-lane EXPLAIN or read-PROFILE has no mutation to acknowledge, so the same conversion or
+encoding failure, or a plan there is no memory to hold, is returned as its typed error, never as
+`committed`.
 
 ## Admin index endpoints
 
@@ -1197,14 +1199,15 @@ treating them as complete.
 
 A non-read result is exactly one terminal `RowBatch` carrying the echoed query handle plus
 `write_result`, `ddl_result`, `plan`, or `committed`, bounded by
-`GrpcConfig.max_response_message_bytes`. A committed mutation (Write/DDL, or a
-write-lane PROFILE) whose detailed result cannot be converted or encoded returns `committed` (ADR-037
-commit-truthfulness), never an error implying rollback. A tabular cell outside the protobuf carrier
-depth budget (see "Versioning and limits (protobuf)") is one such conversion failure. An
-**uncommitted** EXPLAIN / read-lane PROFILE whose plan cannot be converted or encoded is a Status
-(it did not commit). Likewise, a terminal tabular result that committed nothing, so no `committed`
-fallback applies, is the `InvalidArgument` Status when one of its cells is outside that budget. Any
-error is a `tonic::Status` (see below) — never a clean EOF or a partially populated success message.
+`GrpcConfig.max_response_message_bytes`. A committed mutation (Write/DDL, or a write-lane PROFILE)
+whose detailed result cannot be converted, encoded or held in the memory the server has returns
+`committed` (ADR-037 commit-truthfulness), never an error implying rollback. A tabular cell outside
+the protobuf carrier depth budget (see "Versioning and limits (protobuf)") is one such conversion
+failure. An **uncommitted** EXPLAIN / read-lane PROFILE whose plan cannot be converted, encoded or
+held is a Status (it did not commit). Likewise, a terminal tabular result that committed nothing, so
+no `committed` fallback applies, is the `InvalidArgument` Status when one of its cells is outside
+that budget. Any error is a `tonic::Status` (see below) — never a clean EOF or a partially populated
+success message.
 
 ### Errors
 

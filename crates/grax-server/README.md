@@ -515,7 +515,11 @@ had been sent whole. Only a streamed read is released: the single answer of a gR
 call that is not taken, beside a call that is still served, stays held, up to the response size cap,
 until the connection closes. Each connection, on either port, has at most 200 streams open, which
 bounds that. A further call waits in the client until one ends, a `Cancel` among them: a program
-with that many results open cancels from a second connection, or drops the streams.
+with that many results open cancels from a second connection, or drops the streams. The answer of a
+write, a plan included, is counted against the memory ceiling for as long as it is held, over either
+transport, so one that is not taken can make other requests be refused with `RESOURCE_LIMIT`. Where
+there is no room for it, a committed write is answered `committed`, and an `EXPLAIN` or a `PROFILE`
+of a read is refused with `RESOURCE_LIMIT`.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the

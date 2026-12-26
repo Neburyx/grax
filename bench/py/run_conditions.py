@@ -22,11 +22,41 @@ BACKLOG = ("backlog_running_flushes", "backlog_running_compactions", "backlog_pe
 # The points of a run each kind of reading can be taken at.
 OBSERVED = {"lookup": ("post_burst", "naturally_quiescent", "after_compaction"),
             "read": ("post_burst", "compacted_base")}
+# Each prepared input the driver can make: its nodes, the edges of its complete base, those of them only that base
+# and the burst hold, and the edges of its burst.
+FIXTURES = {"five_million": (1_700_000, 5_000_000, 68_100, 1_000_000),
+            "ten_million": (3_400_000, 10_000_000, 110_000, 1_000_000),
+            "tiny": (60, 90, 27, 40), "tiny_flush": (1_000, 90, 27, 20_000)}
+# How a measuring run writes a fixture's burst.
+BURST = {"write_path": "ingest", "edges_per_commit": 10_000}
+# What a cell asks of an `apply` phase and of each memory scenario, which the record states back.
+ASKED = {"apply": ("write_path", "edges_per_commit", "end"), "held_burst": ("scenario", "edges_per_commit"),
+         "release_compaction": ("scenario", "edges_per_commit"), "largest_reads": ("scenario", "seed", "count")}
+# What a read phase asks, and what one that was made says it returned, each in the driver's form.
+REQUESTED = ("cell", "observation", "seed", "count")
+def hex16(found):
+    """How the driver writes a digest of 64 bits."""
+    return isinstance(found, str) and re.fullmatch(r"[0-9a-f]{16}", found) is not None
+
+
+RESULT = {"starts": shapes.sha256, "rows": shapes.number, "digest": hex16}
+# What else one that was made may say.
+ALSO_SAID = ("warm_up", "window")
+
+
+def input_of(cell):
+    """The cell's input, or nothing if it is not an object."""
+    found = cell.get("input")
+    return found if isinstance(found, dict) else {}
+
+
+def details_of(phase):
+    return phase["details"] if isinstance(phase["details"], dict) else {}
 
 
 def has_step(cell):
     """Whether a run of the cell is followed by a compaction step: a stream's run with disk waits."""
-    return cell["disk_waits"] and "fixture" not in cell.get("input", {})
+    return cell["disk_waits"] and "fixture" not in input_of(cell)
 
 
 def sound(name, figure):
@@ -82,14 +112,18 @@ def observations(record):
     read does not."""
     reasons = [] if shapes.said(record["quiescence"]) else [shapes.NOT_QUIET]
     burst, compacted, quiet, backlog, written, read_since = False, False, False, False, False, False
-    held = record["cell"].get("input", {}).get("loaded", 0)
+    held = input_of(record["cell"]).get("loaded", 0)
+    held = held if shapes.number(held) else 0
     for phase in record["phases"]:
-        kind, details = phase["kind"], phase["details"] if isinstance(phase["details"], dict) else {}
+        kind, details = phase["kind"], details_of(phase)
         if kind == "apply":
             end = details.get("end")
-            wrote = end is None or end > held
-            held = held if end is None else end
-            burst, compacted, quiet = wrote, False, False
+            if not shapes.number(end):
+                reasons.append(shapes.BAD_APPLY_END)
+                end = held
+            wrote, held = end > held, end
+            # One that writes nothing leaves the store as quiet and as compacted as it was.
+            burst, compacted, quiet = wrote, compacted and not wrote, quiet and not wrote
             written, read_since = written or wrote, read_since and not wrote
             backlog = all(name in phase["figures"] and sound(name, phase["figures"][name]) for name in BACKLOG)
         elif kind == "maintain":
@@ -122,8 +156,8 @@ def copy_of_proof(record):
     cell, proof, copy = record["cell"], record.get("base_proof"), record["base_check"].get("fixture")
     if not isinstance(proof, dict) or not isinstance(copy, dict):
         return False
-    base = cell["input"]
-    kind = {"complete": "compacted", "burst": "loaded"}.get(base.get("base"))
+    base = input_of(cell)
+    kind = {"complete": "compacted", "burst": "loaded"}.get(str(base.get("base")))
     # The driver hashes the proof as it writes it: compact, its fields in their order.
     text = json.dumps(proof, separators=(",", ":"), ensure_ascii=False).encode()
     return (copy.get("proof_sha256") == shapes.digest(text) and bool(copy.get("files"))
@@ -144,7 +178,9 @@ def base(record, attempt):
         reasons.append(shapes.BASE_ARM)
     if not shapes.sha256(check.get("expected_sha256")):
         reasons.append(shapes.BASE_UNSTATED)
-    if "fixture" in cell.get("input", {}):
+    if not isinstance(cell.get("input"), dict) or not shapes.number(cell["input"].get("loaded", 0)):
+        reasons.append(shapes.BAD_INPUT)
+    if "fixture" in input_of(cell):
         found = check.get("fixture")
         if not copy_of_proof(record):
             reasons.append(shapes.BASE_PROOF)
@@ -169,7 +205,84 @@ def side_files(record):
         and phase["details"].get("observation") == "post_burst" for phase in record["phases"]) else []
     owed += [isinstance(phase["details"], dict) and phase["details"].get("report")
              for phase in record["phases"] if phase["kind"] == "memory"]
-    return [found.get("side_sha256") if isinstance(found, dict) else None for found in owed]
+    named = [found.get("side_sha256") if isinstance(found, dict) else None for found in owed]
+    return [found if shapes.sha256(found) else None for found in named]
+
+
+def writes(record):
+    """Why an `apply` or a memory phase does not state what its cell asks of it, and why an `apply` does not state
+    its grouping. Only the driver can make a grouping again."""
+    reasons = []
+    if not all(hex16(details_of(phase).get("grouping")) for phase in record["phases"] if phase["kind"] == "apply"):
+        reasons.append(shapes.BAD_GROUPING)
+    for phase, asked in zip(record["phases"], record["cell"]["phases"]):
+        if phase["kind"] not in ("apply", "memory"):
+            continue
+        said = details_of(phase)
+        # As the driver reads a record, every field the cell has; and every field its kind of phase has, so that
+        # one the cell lacks is not stated either.
+        owed = ASKED["apply"] if phase["kind"] == "apply" else ASKED.get(str(asked.get("scenario")), ())
+        for key in {*owed, *asked} - {"kind"}:
+            if (key in said, shapes.canonical(said.get(key))) != (key in asked, shapes.canonical(asked.get(key))):
+                return reasons + [shapes.BURST_OTHER]
+    return reasons
+
+
+def ended(record):
+    """Whether a fixture's run ended as its base and bursts make it, compared by counts as a measuring run does."""
+    base, proof, end = input_of(record["cell"]), record.get("base_proof"), record.get("fixture_end")
+    shape = FIXTURES.get(str(base.get("fixture")))
+    if not (shape and isinstance(proof, dict) and isinstance(end, dict)):
+        return False
+    nodes, complete, completing, burst = shape
+    loaded = {"complete": complete, "burst": complete - completing}.get(str(base.get("base")))
+    edges, commits = proof.get("edges"), proof.get("commits")
+    if not (loaded == base.get("loaded") == edges and shapes.number(edges) and shapes.number(commits)
+            and commits == record["base_commits"]):
+        return False
+    bursts = []
+    for phase in record["phases"]:
+        found = details_of(phase)
+        if phase["kind"] == "apply":
+            said = {key: found.get(key) for key in BURST}
+            bursts.append((found.get("end"), said, {"commits": found.get("commits")}))
+        elif phase["kind"] == "memory" and "edges_per_commit" in found:
+            bursts.append((loaded + burst, {**BURST, "edges_per_commit": found["edges_per_commit"]}, {}))
+    # A measuring run writes the whole burst of the burst base, at once, and nothing on the other.
+    if [last for last, _, _ in bursts] != ([loaded + burst] if base.get("base") == "burst" else []):
+        return False
+    for last, how, stated in bursts:
+        if how != BURST:
+            return False
+        commits, edges = commits - (edges - last) // how["edges_per_commit"], last
+        if stated and shapes.canonical(stated) != shapes.canonical({"commits": commits}):
+            return False
+    said = [end.get(key) for key in ("edges", "nodes", "commits", "checked")]
+    return shapes.canonical(said) == shapes.canonical([edges, nodes, commits, "counts"])
+
+
+def reads(record):
+    """Why a read phase of a fixture's run is not the one its cell asks, or does not say what came of it."""
+    if "fixture" not in input_of(record["cell"]):
+        return []
+    reasons = []
+    for phase, asked in zip(record["phases"], record["cell"]["phases"]):
+        if phase["kind"] != "read":
+            continue
+        said = details_of(phase)
+        if any(key not in asked or shapes.canonical(said.get(key)) != shapes.canonical(asked[key])
+               for key in REQUESTED):
+            reasons.append(shapes.READ_OTHER)
+        if "not_expressible" in said:
+            # Nothing was read, so there is no result and nothing was measured.
+            stated = (shapes.said(said["not_expressible"]) and not phase["figures"]
+                      and set(said) <= {*REQUESTED, "not_expressible"})
+        else:
+            stated = (all(holds(said.get(key)) for key, holds in RESULT.items())
+                      and set(said) <= {*REQUESTED, *RESULT, *ALSO_SAID})
+        if not stated:
+            reasons.append(shapes.READ_UNSTATED)
+    return reasons
 
 
 def runner(record, attempt, observed, sides, step_sha256):
@@ -183,6 +296,8 @@ def runner(record, attempt, observed, sides, step_sha256):
         reasons.append(shapes.NO_SIDE_FILE)
     if attempt["end_state"] not in run_attempts.WITH_FIGURES:
         reasons.append(shapes.NOT_COMPLETE)
+    if "fixture" in input_of(record["cell"]) and not ended(record):
+        reasons.append(shapes.NO_FIXTURE_END)
     if observed is None:
         return reasons + [shapes.NOT_OBSERVED]
     if observed["exit_code"] != 0:

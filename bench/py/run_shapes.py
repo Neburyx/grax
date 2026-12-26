@@ -27,12 +27,13 @@ def text(found):
     return isinstance(found, str) and found != ""
 
 
+# The driver counts in 64 bits.
 def number(found):
-    return type(found) is int and found >= 0
+    return type(found) is int and 0 <= found < 1 << 64
 
 
 def integer(found):
-    return type(found) is int
+    return type(found) is int and -(1 << 64) < found < 1 << 64
 
 
 def flag(found):
@@ -205,10 +206,10 @@ NO_PERSIST = "durability not stated"
 MEMORY_LIMIT = "memory limit unlike the cell's total ceiling"
 SWAP = "swap allowed"
 WARM_UP_UNLIKE = "warm-up unlike the driver's"
-LOOKUP_UNLIKE = "lookup seed or count unlike the cell's"
+LOOKUP_UNLIKE = "lookup observation, seed or count unlike the cell's"
 PAIR = {key: f"the arms differ in {key}" for key in (
     "driver source", "commits", "cell", "disk waits", "filter state", "total ceiling", "memory limit",
-    "expected state")}
+    "expected state", "machine, boot or session")}
 NO_LOCK = "no lock"
 OTHER_LOCK = "not run under the committed lock"
 BEFORE_LOCK = "started before the lock"
@@ -249,6 +250,25 @@ BASE_UNSTATED = "base check states no expected state"
 BASE_PROOF = "base check is not of the record's proof"
 NO_SIDE_NAMED = "no side file named where one is due"
 STEP_NOT_IN_SET = "the end dump names a compaction record that is not in the set"
+BAD_APPLY_END = "an apply phase does not state its end"
+BAD_INPUT = "the cell's input is not an object of numbers"
+NO_FIXTURE_END = "a fixture's run did not end as its base and bursts say"
+NO_OTHER_ARM = "no run of the other arm to compare with"
+ONE_ARM_EXPRESSED = "a phase one arm cannot express and the other can"
+READ_UNSTATED = "a read phase does not state what it returned, or why nothing"
+READ_OTHER = "a read phase is not the one the cell asks"
+BURST_OTHER = "an apply or a memory phase is not the one the cell asks"
+BAD_GROUPING = "an apply phase's grouping is not 16 hex digits"
+READS_UNLIKE = "the arms' read phases returned different things"
+# How the result of the set differs from its plan. Each is given with the run, pair or machine it is of.
+PLAN = {
+    "missing": "a planned run is missing", "unplanned": "a run the plan does not have",
+    "twice": "a planned run made twice", "stopped": "a case stopped after two excluded runs",
+    "machine": "a run on another machine than planned", "split": "a pair split across sessions or machines",
+    "arm order": "the arms of a pair ran out of the planned order", "order": "runs out of the planned order",
+    "third": "a third run made before the runs that call for it",
+    "stamps": "the stamps' times run against the attempt log",
+}
 
 REASONS = tuple(sorted(
     [value for key, value in list(globals().items()) if key.isupper() and isinstance(value, str) and key != "EXCLUDED"]

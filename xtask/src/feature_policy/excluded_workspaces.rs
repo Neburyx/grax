@@ -346,7 +346,8 @@ mod tests {
     #[test]
     fn a_folder_that_git_cannot_list_is_refused() {
         let folder = Scratch::new();
-        let error = tracked_manifests(&folder.0).expect_err("not a repository");
+        // A folder that is not there fails wherever temporary files are kept.
+        let error = tracked_manifests(&folder.0.join("absent")).expect_err("no such folder");
         assert!(
             error.0.contains("tracked manifests with `git`"),
             "{error:?}"

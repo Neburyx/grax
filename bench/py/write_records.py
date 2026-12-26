@@ -66,10 +66,10 @@ def measured(figures, name) -> int:
     return value
 
 
-def read_run(text: str, frozen_profile: str) -> Run:
-    """A run of one of the cells, from a record's text.
+def read_record(text: str, mode: str = "measure", release: bool = True) -> dict:
+    """What every record must state, whichever its cell: a record's text, checked.
 
-    `frozen_profile` is the name the driver gives the input the cells are written from.
+    Returns the record and, under `"read"`, what was read of it on the way.
     """
     try:
         record = json.loads(text)
@@ -77,22 +77,20 @@ def read_run(text: str, frozen_profile: str) -> Run:
         raise Refused(f"not JSON: {error}") from error
     if _get(record, "version", int) != VERSION:
         raise Refused("another record version")
-    if _get(record, "mode", str) != "measure":
-        raise Refused("not a measuring run")
+    if _get(record, "mode", str) != mode:
+        raise Refused("not a measuring run" if mode == "measure" else f"not a {mode} record")
     build = _get(record, "build", dict)
-    if _get(build, "debug", bool, "statement of the build's kind"):
+    if _get(build, "debug", bool, "statement of the build's kind") and release:
         raise Refused("a debug build")
     engine = _get(build, "engine", str)
     if engine not in ENGINES:
         raise Refused(f"an unknown engine: {engine}")
-    host = _get(record, "host", dict, "host identity")
-    commits = _get(record, "commits", dict)
+    # A check-mode run need not be told the two commits.
+    told = release or record.get("commits", 0) is not None
+    commits = _get(record, "commits", dict) if told else None
     stated = _get(record, "cell", dict)
     warm = _get(stated, "warm", bool)
     disk_waits = _get(stated, "disk_waits", bool)
-    filtered = _get(_get(record, "filter", dict), "installed", bool, "filter state")
-    if filtered == disk_waits:
-        raise Refused("the sync filter's state is not the cell's")
 
     phases = _get(record, "phases", list)
     asked = _get(stated, "phases", list)
@@ -104,25 +102,54 @@ def read_run(text: str, frozen_profile: str) -> Run:
     for phase, kind in zip(phases, kinds):
         if (kind, _get(phase, "version", int)) not in PHASES:
             raise Refused(f"a {kind} phase this reader does not know")
+    record["read"] = {
+        "engine": engine,
+        "build": build,
+        "commits": told and (_get(commits, "redb", str), _get(commits, "rocksdb", str)),
+        "cell": stated,
+        "warm": warm,
+        "disk_waits": disk_waits,
+    }
+    return record
 
-    cell = _cell(stated, asked, frozen_profile, disk_waits)
+
+def host_of(record) -> tuple[str, str, str]:
+    """The machine, boot and session of a measuring record, whose filter state is its cell's."""
+    host = _get(record, "host", dict, "host identity")
+    filtered = _get(_get(record, "filter", dict), "installed", bool, "filter state")
+    if filtered == record["read"]["disk_waits"]:
+        raise Refused("the sync filter's state is not the cell's")
+    return tuple(_get(host, name, str) for name in ("machine", "boot", "session"))
+
+
+def read_run(text: str, frozen_profile: str) -> Run:
+    """A run of one of the cells, from a record's text.
+
+    `frozen_profile` is the name the driver gives the input the cells are written from.
+    """
+    record = read_record(text)
+    read = record["read"]
+    stated, warm, build = read["cell"], read["warm"], read["build"]
+    machine, boot, session = host_of(record)
+    phases = record["phases"]
+    cell = _cell(stated, stated["phases"], frozen_profile, read["disk_waits"])
     if warm not in cell.warm_states:
         raise Refused("a warmed run of a cell that is only run unwarmed")
     figures = _get(record, "figures", dict)
     if measured(figures, "applied_edges") != cell.edges:
         raise Refused("applied_edges is not the cell's interval")
     return Run(
-        engine=engine,
+        engine=read["engine"],
         cell=cell,
         warm=warm,
         stated_cell=json.dumps(stated, sort_keys=True),
         name=_get(stated, "name", str, "cell name"),
         repetition=_get(record, "repetition", int),
         sha256=hashlib.sha256(text.encode()).hexdigest(),
-        machine=_get(host, "machine", str),
-        boot=_get(host, "boot", str),
-        session=_get(host, "session", str),
-        commits=(_get(commits, "redb", str), _get(commits, "rocksdb", str)),
+        machine=machine,
+        boot=boot,
+        session=session,
+        commits=read["commits"],
         build_commit=_get(build, "commit", str, "build commit"),
         driver_source=_get(record, "driver_source_sha256", str),
         figures=figures,

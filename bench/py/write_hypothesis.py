@@ -79,10 +79,9 @@ def _count(holder, name, least=0) -> int:
     return value
 
 
-def _flushed(run: Run) -> dict:
-    """Entries and bytes flushed during the writes, by judged family."""
-    records = run.engine_records
-    log = run.engine_log_sha256
+def stated_flushes(records, log) -> tuple[list, list, dict]:
+    """The family names, flush rows and jobs by cause of a record's engine records, checked as
+    far as they can be without judging the run."""
     if not isinstance(records, dict) or not isinstance(log, str):
         raise Refused("no records of the engine")
     if not re.fullmatch("[0-9a-f]{64}", log):
@@ -94,21 +93,17 @@ def _flushed(run: Run) -> dict:
     names = [family.get("name") if isinstance(family, dict) else None for family in families]
     if any(type(name) is not str for name in names) or len(set(names)) != len(names):
         raise Refused("the families are not each named once")
-    missing = [name for name in FAMILIES if name not in names]
-    if missing:
-        raise Refused(f"the engine's records have no family {', '.join(missing)}")
     for cause in jobs:
         if cause not in REASONS:
             raise Refused(f"a flush cause that is not known: {cause}")
         _count(jobs, cause, 1)
-    if jobs.get("engine", 0) < ENGINE_FLUSHES:
-        raise Refused(f"under {ENGINE_FLUSHES} flushes started by the engine")
-    if jobs.get("close") != 1:
-        raise Refused("not one flush by the close")
-    if jobs.get("requested", 0) > 1:
-        raise Refused("more than one flush that was asked for")
+    return names, rows, jobs
 
-    found = {name: [0, 0] for name in FAMILIES}
+
+def summed_flushes(names, rows, jobs) -> tuple[dict, Counter]:
+    """`{family: [entries, key plus value bytes]}` of the flushes during the writes, for every
+    family named, and the tables of each family and cause."""
+    found = {name: [0, 0] for name in names}
     seen, causes, tables = set(), set(), Counter()
     for row in rows:
         if not isinstance(row, dict):
@@ -129,7 +124,7 @@ def _flushed(run: Run) -> dict:
             raise Refused("a flush that was asked for, and is not of the one record of an open")
         key = _count(row, "raw_key_bytes", entries * ENGINE_KEY_BYTES)
         value = _count(row, "raw_value_bytes")
-        if family in found and cause in COUNTED:
+        if cause in COUNTED:
             found[family][0] += entries
             found[family][1] += key - entries * ENGINE_KEY_BYTES + value
     if causes != set(jobs):
@@ -137,11 +132,28 @@ def _flushed(run: Run) -> dict:
     for (family, cause), of_family in tables.items():
         if of_family > jobs[cause]:
             raise Refused(f"{family} has more {cause} tables than there were jobs")
+    return found, tables
+
+
+def _flushed(run: Run) -> dict:
+    """Entries and bytes flushed during the writes, by judged family."""
+    names, rows, jobs = stated_flushes(run.engine_records, run.engine_log_sha256)
+    missing = [name for name in FAMILIES if name not in names]
+    if missing:
+        raise Refused(f"the engine's records have no family {', '.join(missing)}")
+    if jobs.get("engine", 0) < ENGINE_FLUSHES:
+        raise Refused(f"under {ENGINE_FLUSHES} flushes started by the engine")
+    if jobs.get("close") != 1:
+        raise Refused("not one flush by the close")
+    if jobs.get("requested", 0) > 1:
+        raise Refused("more than one flush that was asked for")
+
+    found, tables = summed_flushes(names, rows, jobs)
     for family in ALWAYS:
         # A flush that is not told of would lower what was flushed.
         if any(tables[family, cause] != jobs[cause] for cause in COUNTED):
             raise Refused(f"{family} has not one table from each flush job")
-    return found
+    return {name: found[name] for name in FAMILIES}
 
 
 def _ratios(run: Run, written) -> tuple[Fraction, Fraction]:

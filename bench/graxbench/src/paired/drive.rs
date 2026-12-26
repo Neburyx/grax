@@ -7,6 +7,7 @@ use std::{
     fs,
     io::{self, BufRead, Write},
     ops::Range,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -40,7 +41,8 @@ use super::{
     record::{
         measured_identity, require_figures, ApplyDetails, BaseCheck, Build, CheckedCopy,
         Environment, Figure, Figures, Filter, MaintainDetails, PhaseRecord, QuiesceDetails, Record,
-        RunMode, SkippedLookup, TakenLookup, BASE_CHECKED, GAP_FIGURE, LOOKUP_FIGURE, RUN_FIGURES,
+        RunMode, SkippedLookup, StoreSeen, TakenLookup, BASE_CHECKED, GAP_FIGURE, LOOKUP_FIGURE,
+        RUN_FIGURES,
     },
     scenario::{self, Scenario, Witness},
     second::{
@@ -773,8 +775,35 @@ impl BaseCheck {
             base,
             loaded_with,
             fixture,
+            store: None,
             when: BASE_CHECKED.into(),
         })
+    }
+}
+
+const NOT_THE_STORE: &str = "the store is not the one the base check was made of: another store, \
+                             or a copy made after the check";
+const STORE_USED: &str = "the store was used or changed since its base check";
+
+impl StoreSeen {
+    /// Of a closed store. Nothing is opened.
+    pub(super) fn of(store: &Path) -> io::Result<Self> {
+        Ok(StoreSeen {
+            root: fs::symlink_metadata(store)?.ino(),
+            mark: compaction::store_mark(store)?,
+        })
+    }
+
+    /// Refuses a store that is not the one seen, as it was seen.
+    fn holds(&self, store: &Path) -> Outcome<()> {
+        let now = StoreSeen::of(store)?;
+        if now.root != self.root {
+            return Err(NOT_THE_STORE.into());
+        }
+        if now.mark != self.mark {
+            return Err(STORE_USED.into());
+        }
+        Ok(())
     }
 }
 
@@ -791,13 +820,18 @@ pub fn verify(path: &Path, run: &Run, expected: &Expected) -> Outcome<BaseCheck>
     };
     // Before the store is opened, which changes its files.
     hold_loaded_with(path, run)?;
+    // Refuses a link before the whole store is read.
+    StoreSeen::of(path)?;
     let nodes = input.stream()?.nodes();
     let database = arm::open(path, &run.cell.settings)?;
     let own = input.own_commits();
     expected.base()?.check(observed(&database, nodes, own)?)?;
     // The store is closed, or the check has failed, before the check is handed out.
     arm::close(database, arm::CLOSE_LIMIT)?;
-    BaseCheck::of(run, expected, arm::ARM)
+    let mut check = BaseCheck::of(run, expected, arm::ARM)?;
+    // After the check's own open has closed the store.
+    check.store = Some(StoreSeen::of(path)?);
+    Ok(check)
 }
 
 /// What the process that runs knows of itself, beside its run file.
@@ -949,7 +983,12 @@ fn driven<'scope, 'a: 'scope>(
     let base_check = base_check.ok_or("no base check: a base is verified before a run")?;
     // A fixture's is held to its proof, once that is read, and to the store's files.
     if let Source::Stream(_) = &cell.input {
-        if base_check != BaseCheck::of(run, expected, arm::ARM)? {
+        // The store's own mark is held to it below, before it is opened.
+        let wanted = BaseCheck {
+            store: base_check.store.clone(),
+            ..BaseCheck::of(run, expected, arm::ARM)?
+        };
+        if base_check != wanted {
             return Err(OTHER_CHECK.into());
         }
     }
@@ -989,7 +1028,10 @@ fn driven<'scope, 'a: 'scope>(
         Source::Stream(_) if run.supplied.cap_lifted => {
             return Err("only a fixture run has the memory cap lifted".into())
         }
-        Source::Stream(input) => Held::Stream(input.stream()?),
+        Source::Stream(input) => {
+            base_check.store.as_ref().ok_or(OTHER_CHECK)?.holds(path)?;
+            Held::Stream(input.stream()?)
+        }
         Source::Fixture(input) => {
             let admitted = fixture_run::admit(path, run, input, mode)?;
             admitted.checked(path, run, expected, &base_check)?;
@@ -1872,10 +1914,7 @@ pub(in crate::paired) mod tests {
             input: cell.input.of_stream().unwrap().clone(),
         };
         assert_eq!(made.loaded_with, Some(loaded_with));
-        assert_eq!(
-            made,
-            BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()
-        );
+        assert_eq!(made, seen(&path, &cell, &expected));
 
         let mut other = cell.clone();
         other.input.stream_mut().loaded -= 1;
@@ -1925,14 +1964,24 @@ pub(in crate::paired) mod tests {
             assert!(refused.contains(told), "{refused}");
             assert!(!fs::exists(&absent).unwrap());
         }
-        let record = check(&path, &cell, &expected).unwrap();
+        // The store was verified again since `made`, so it is checked once more for this run.
+        let made = verify(&path, &self::asked(&cell), &expected).unwrap();
+        let run = self::asked(&cell);
+        let record = check_run(&path, &run, &expected, made.clone(), &mut || Ok(())).unwrap();
         assert_eq!(record.base_check, Some(made));
     }
 
+    /// What `verify` states of the closed store at `path` for `cell`, without reading its rows.
+    pub(in crate::paired) fn seen(path: &Path, cell: &Cell, expected: &Expected) -> BaseCheck {
+        let mut check = BaseCheck::of(&asked(cell), expected, arm::ARM).unwrap();
+        check.store = Some(StoreSeen::of(path).unwrap());
+        check
+    }
+
     /// What a run is given that was started on a verified base.
-    fn checked(cell: &Cell, expected: &Expected) -> Context<'static> {
+    fn checked(path: &Path, cell: &Cell, expected: &Expected) -> Context<'static> {
         Context {
-            base_check: Some(BaseCheck::of(&self::asked(cell), expected, arm::ARM).unwrap()),
+            base_check: Some(seen(path, cell, expected)),
             ..Context::default()
         }
     }
@@ -1942,7 +1991,7 @@ pub(in crate::paired) mod tests {
         cell: &Cell,
         expected: &Expected,
     ) -> Outcome<Record> {
-        let base_check = BaseCheck::of(&asked(cell), expected, arm::ARM)?;
+        let base_check = seen(path, cell, expected);
         check_run(path, &asked(cell), expected, base_check, &mut || Ok(()))
     }
 
@@ -2007,7 +2056,7 @@ pub(in crate::paired) mod tests {
         wall: &mut dyn FnMut() -> SystemTime,
     ) -> Outcome<Record> {
         let run = asked_at(path, cell);
-        let base_check = BaseCheck::of(&asked(cell), expected, arm::ARM)?;
+        let base_check = seen(path, cell, expected);
         let ended = &mut || Ok(());
         measure_run(path, &run, expected, base_check, clock, &proc, wall, ended)
     }
@@ -2613,7 +2662,7 @@ pub(in crate::paired) mod tests {
             &asked,
             &expected(&cell),
             &Mode::Check,
-            checked(&cell, &expected(&cell)),
+            checked(&path, &cell, &expected(&cell)),
             sources,
             &mut || {
                 drop(arm::open(&path, &cell.settings)?);
@@ -2681,6 +2730,128 @@ pub(in crate::paired) mod tests {
     }
 
     #[test]
+    fn a_run_takes_only_the_store_its_base_check_was_made_of_and_only_unused() {
+        let mut cell = cell(false);
+        cell.phases = vec![Phase::Quiesce {}];
+        let expected = expected(&cell);
+        let scratch = Scratch::new("seen");
+        let path = loaded(&scratch, &cell);
+        let run = asked(&cell);
+        let made = verify(&path, &run, &expected).unwrap();
+        let refused = |check: &BaseCheck| {
+            let before = compaction::store_mark(&path).unwrap();
+            let said = check_run(&path, &run, &expected, check.clone(), &mut || Ok(()));
+            // Refused before the store is opened, which would change its files.
+            assert_eq!(compaction::store_mark(&path).unwrap(), before);
+            said.unwrap_err().to_string()
+        };
+        // Put at `path`, in place of the store there, which stays where it was put aside.
+        let put = |other: &Path, aside: &str| {
+            fs::rename(&path, scratch.0.join(aside)).unwrap();
+            fs::rename(other, &path).unwrap();
+        };
+
+        // A copy of the verified store, made while it is there, so that it has a root of its own.
+        let copy = scratch.0.join("copy");
+        super::super::prepared::copy(&path, &copy).unwrap();
+        put(&copy, "verified");
+        assert_eq!(refused(&made), NOT_THE_STORE);
+        fs::rename(&path, &copy).unwrap();
+        fs::rename(scratch.0.join("verified"), &path).unwrap();
+
+        // The normal order: the run takes the store the check was made of.
+        let record = check_run(&path, &run, &expected, made.clone(), &mut || Ok(())).unwrap();
+        assert_eq!(record.base_check, Some(made.clone()));
+        // That run applied nothing, and the store is used all the same.
+        assert_eq!(refused(&made), STORE_USED);
+
+        // Another store of the same input, verified where it was made.
+        let other = scratch.0.join("other");
+        load(&other, &cell.settings, &cell.input).unwrap();
+        let of_other = verify(&other, &run, &expected).unwrap();
+        assert_eq!(refused(&of_other), NOT_THE_STORE);
+        put(&other, "used");
+        assert_eq!(refused(&made), NOT_THE_STORE);
+    }
+
+    #[test]
+    fn a_link_is_no_store_to_check_or_run() {
+        let mut cell = cell(false);
+        cell.phases = vec![Phase::Quiesce {}];
+        let expected = expected(&cell);
+        let scratch = Scratch::new("linked");
+        let path = loaded(&scratch, &cell);
+        let run = asked(&cell);
+        let made = verify(&path, &run, &expected).unwrap();
+        // Refused without an open, which would change the files of the store behind.
+        let refused = |behind: &Path| {
+            let before = compaction::store_mark(behind).unwrap();
+            let checked = verify(&path, &run, &expected).unwrap_err();
+            let ran = check_run(&path, &run, &expected, made.clone(), &mut || Ok(()));
+            for said in [checked, ran.unwrap_err()] {
+                assert!(said.to_string().contains("a link"), "{said}");
+            }
+            assert_eq!(compaction::store_mark(behind).unwrap(), before);
+        };
+
+        // The verified store itself, behind a link where it was.
+        let behind = scratch.0.join("behind");
+        fs::rename(&path, &behind).unwrap();
+        std::os::unix::fs::symlink(&behind, &path).unwrap();
+        refused(&behind);
+        // Another store behind a link at the same place.
+        let other = scratch.0.join("other");
+        load(&other, &cell.settings, &cell.input).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        refused(&other);
+
+        // And a link among the files of a store that is a folder.
+        fs::remove_file(&path).unwrap();
+        fs::rename(&behind, &path).unwrap();
+        if path.is_dir() {
+            std::os::unix::fs::symlink(&other, path.join("linked")).unwrap();
+            assert!(StoreSeen::of(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn a_measured_run_too_takes_only_the_verified_store_unused() {
+        measured_takes_only_unused(cell(false), "measured-seen");
+        // And one that applies nothing.
+        let mut still = cell(false);
+        still.phases = vec![Phase::Quiesce {}];
+        measured_takes_only_unused(still, "measured-seen-still");
+    }
+
+    fn measured_takes_only_unused(cell: Cell, name: &str) {
+        let expected = expected(&cell);
+        let scratch = Scratch::new(name);
+        let path = loaded(&scratch, &cell);
+        let made = verify(&path, &asked(&cell), &expected).unwrap();
+        let measured = |run: &str| {
+            let mut asked = asked(&cell);
+            keep_beside(&mut asked, &scratch.0.join(run));
+            let wall = &mut steady();
+            let clock = &mut || Duration::ZERO;
+            measure_run(
+                &path,
+                &asked,
+                &expected,
+                made.clone(),
+                clock,
+                &proc,
+                wall,
+                &mut || Ok(()),
+            )
+        };
+        measured("first").unwrap();
+        let before = compaction::store_mark(&path).unwrap();
+        assert_eq!(measured("second").unwrap_err().to_string(), STORE_USED);
+        assert_eq!(compaction::store_mark(&path).unwrap(), before);
+    }
+
+    #[test]
     fn a_run_whose_last_flush_left_writes_behind_is_refused() {
         // redb has no log to replay.
         if arm::ARM == "redb" {
@@ -2690,7 +2861,7 @@ pub(in crate::paired) mod tests {
         let expected = expected(&cell);
         let scratch = Scratch::new("left-behind");
         let path = loaded(&scratch, &cell);
-        let base_check = BaseCheck::of(&asked(&cell), &expected, arm::ARM).unwrap();
+        let base_check = seen(&path, &cell, &expected);
         // After the run's close: another open, which commits and is dropped with nothing flushed.
         let mut ended = || {
             let database = arm::open(&path, &cell.settings)?;
@@ -2751,7 +2922,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
-            base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
+            base_check: Some(seen(&path, &cell, &expected)),
         };
         let asked = asked_at(&path, &cell);
         let mut told = 0;
@@ -2812,7 +2983,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
-            base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
+            base_check: Some(seen(&path, &cell, &expected)),
         };
         let asked = asked_at(&path, &cell);
         let (mode, ended) = (measuring(&cell), &mut || Ok(()));
@@ -2897,7 +3068,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
-            base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
+            base_check: Some(seen(&path, &cell, &expected)),
         };
         let mut asked = asked_at(&path, &cell);
         asked.runs = 3;
@@ -2988,7 +3159,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
-            base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
+            base_check: Some(seen(&path, &cell, &expected)),
         };
         let mode = measuring(&cell);
         let asked = asked_at(&path, &cell);
@@ -3058,7 +3229,7 @@ pub(in crate::paired) mod tests {
             };
             let context = Context {
                 commit: Some(commit),
-                base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
+                base_check: Some(seen(&path, &cell, &expected)),
                 ..Context::default()
             };
             let mode = measuring(&cell);
@@ -3115,7 +3286,7 @@ pub(in crate::paired) mod tests {
             };
             let context = Context {
                 commit: Some(&ours),
-                base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
+                base_check: Some(seen(&path, &cell, &expected)),
                 ..Context::default()
             };
             let mode = measuring(&cell);
@@ -3167,7 +3338,7 @@ pub(in crate::paired) mod tests {
                 session: "s".into(),
             }),
             filter: None,
-            base_check: Some(BaseCheck::of(&self::asked(&cell), &expected, arm::ARM).unwrap()),
+            base_check: Some(seen(&path, &cell, &expected)),
         };
         let mode = measuring(&cell);
         let asked = asked_at(&path, &cell);

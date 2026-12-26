@@ -12,7 +12,9 @@
 # build.sh made and that holds LAUNCHER. Linux only; needs strace. Its output holds no timing, and
 # the stores, traces and engine logs it makes are removed. The traced runs are `check` runs, so what
 # only `measure` does (the sampler beside a post-burst read, the disk and memory readings) is not
-# traced; the filter binds it all the same, since the threads of a filtered process inherit it.
+# traced; the filter binds it all the same, since the threads of a filtered process inherit it. The
+# generated stream's run is one unwarmed apply by the ordinary path: of a stream it traces no
+# ingest, warm-up, maintain, quiesce, lookup or compaction step.
 #
 # When every check has passed, and only then, it writes WORK_FOLDER/filter-proof-ARM.json: the proof
 # that `measure` asks of a filtered run, for this driver, this launcher and this machine. That file
@@ -159,6 +161,7 @@ under_filter+=("$work/check-store" "$work/run.json" "$work/expected.json")
         >"$work/base-check" 2>>"$work/check.err"
 check "check: a base and its expectations are made, and the base checked" test $? -eq 0
 cp -R "$work/check-store" "$work/unanswered-store"
+cp "$work/check-store.loaded" "$work/unanswered-store.loaded"
 echo continue | timeout -k 10 1800 strace -f -qq -o "$work/check.trace" "${under_filter[@]}" \
     >"$work/check.out" 2>>"$work/check.err"
 status=$?
@@ -181,6 +184,10 @@ check "check: for the process, with no store made" \
 check "check: and opens nothing" test ! -e "$work/no-store"
 # The launcher and the driver each refuse to write over a file of the run before.
 rm -f "$work/record" "$work/check-report" "$work/check-engine-log"
+# A run takes only the store its base check was made of, so the copy is checked for itself.
+"$driver" verify "$work/unanswered-store" "$work/run.json" "$work/expected.json" \
+    >"$work/base-check" 2>>"$work/check.err"
+check "check: a copy of the base is checked for itself" test $? -eq 0
 under_filter[6]=$work/unanswered-store
 timeout -k 10 1800 "${under_filter[@]}" </dev/null >"$work/check.out" 2>"$work/check.err"
 check "check: a run that is not told to go on fails" test $? -ne 0

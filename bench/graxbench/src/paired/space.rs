@@ -9,7 +9,10 @@ use std::{
     path::Path,
 };
 
-use super::record::{Figure, Figures};
+use super::{
+    prepared::Listed,
+    record::{Figure, Figures},
+};
 use crate::arm;
 
 pub const TOTAL: &str = "space_total_bytes";
@@ -57,18 +60,40 @@ fn sole(path: &Path, metadata: &Metadata) -> Result<(), String> {
 }
 
 /// Anything but a file or a directory is refused: a link could hold its bytes outside the store.
-fn add(path: &Path, look: Look, sizes: &mut [u64; 6]) -> Result<(), String> {
+/// Each file is listed under `name` from the same look that counts its blocks.
+fn add(
+    path: &Path,
+    name: &str,
+    look: Look,
+    sizes: &mut [u64; 6],
+    files: &mut Vec<Listed>,
+) -> Result<(), String> {
     let failed = |error: io::Error| format!("{}: {error}", path.display());
     let metadata = look(path).map_err(failed)?;
     if metadata.is_dir() {
         sizes[DIRECTORY] += held(&metadata);
         for entry in fs::read_dir(path).map_err(failed)? {
-            add(&entry.map_err(failed)?.path(), look, sizes)?;
+            let entry = entry.map_err(failed)?;
+            let below = entry.file_name();
+            let below = below
+                .to_str()
+                .ok_or_else(|| format!("{}: a file name that is no text", path.display()))?;
+            add(
+                &entry.path(),
+                &format!("{name}/{below}"),
+                look,
+                sizes,
+                files,
+            )?;
         }
     } else if metadata.is_file() {
         sole(path, &metadata)?;
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        sizes[class(&name)] += held(&metadata);
+        let own = path.file_name().unwrap_or_default().to_string_lossy();
+        sizes[class(&own)] += held(&metadata);
+        files.push(Listed {
+            name: name.to_owned(),
+            bytes: metadata.len(),
+        });
     } else {
         return Err(format!(
             "{}: neither a file nor a directory",
@@ -114,8 +139,10 @@ fn needed_are_there(store: &Path, look: Look) -> Result<(), String> {
     Ok(())
 }
 
-/// The classes a store has, with what each holds.
-fn taken(store: &Path, engine: &str, look: Look) -> Result<Vec<(&'static str, u64)>, String> {
+type Classes = Vec<(&'static str, u64)>;
+
+/// The classes a store has, with what each holds, and its files.
+fn taken(store: &Path, engine: &str, look: Look) -> Result<(Classes, Vec<Listed>), String> {
     let failed = |error: io::Error| format!("{}: {error}", store.display());
     let store = &fs::canonicalize(store).map_err(failed)?;
     let metadata = look(store).map_err(failed)?;
@@ -127,21 +154,30 @@ fn taken(store: &Path, engine: &str, look: Look) -> Result<Vec<(&'static str, u6
             ));
         }
         sole(store, &metadata)?;
-        return Ok(vec![(DATABASE_FILE, held(&metadata))]);
+        let file = Listed {
+            name: String::new(),
+            bytes: metadata.len(),
+        };
+        return Ok((vec![(DATABASE_FILE, held(&metadata))], vec![file]));
     }
     if !metadata.is_dir() {
         return Err(format!("{}: not a store directory", store.display()));
     }
     let mut sizes = [0; 6];
-    add(store, look, &mut sizes)?;
+    let mut files = Vec::new();
+    add(store, "", look, &mut sizes, &mut files)?;
     needed_are_there(store, look)?;
-    Ok(OF_A_DIRECTORY.into_iter().zip(sizes).collect())
+    files.sort();
+    Ok((OF_A_DIRECTORY.into_iter().zip(sizes).collect(), files))
 }
 
-fn figures_by(store: &Path, engine: &str, look: Look) -> Figures {
+fn figures_by(store: &Path, engine: &str, look: Look) -> (Figures, Vec<Listed>) {
     let names = OF_A_DIRECTORY.into_iter().chain([DATABASE_FILE, TOTAL]);
-    let taken = taken(store, engine, look);
-    names
+    let (taken, files) = match taken(store, engine, look) {
+        Ok((classes, files)) => (Ok(classes), files),
+        Err(reason) => (Err(reason), Vec::new()),
+    };
+    let figures = names
         .map(|name| {
             let figure = match &taken {
                 Err(reason) => Figure::Failed {
@@ -159,12 +195,19 @@ fn figures_by(store: &Path, engine: &str, look: Look) -> Figures {
             };
             (name.to_owned(), figure)
         })
-        .collect()
+        .collect();
+    (figures, files)
 }
 
 /// The size figures of a closed store. If anything in it cannot be accounted for, every one of
 /// them is failed.
 pub fn figures(store: &Path) -> Figures {
+    figures_and_files(store).0
+}
+
+/// The size figures, and by name and length every file they count. No file is listed where the
+/// figures are failed.
+pub fn figures_and_files(store: &Path) -> (Figures, Vec<Listed>) {
     figures_by(store, arm::ARM, &|path| fs::symlink_metadata(path))
 }
 
@@ -213,7 +256,7 @@ mod tests {
 
     /// The figures of a store as the build of each engine takes them.
     fn of(engine: &str, store: &Path) -> Figures {
-        figures_by(store, engine, &|path| fs::symlink_metadata(path))
+        figures_by(store, engine, &|path| fs::symlink_metadata(path)).0
     }
 
     fn assert_unavailable(figures: &Figures, about: &str) {
@@ -251,6 +294,36 @@ mod tests {
             Figure::Inapplicable { .. }
         ));
         assert_eq!(figures.len(), 8);
+    }
+
+    /// A file that goes away once it has been looked at is in the total, and so it is listed.
+    #[test]
+    fn what_is_listed_is_what_was_counted() {
+        let scratch = Scratch::new("space-one-walk");
+        let store = plant(&scratch);
+        let total = of("rocksdb", &store)[TOTAL].clone();
+        let look = |path: &Path| {
+            let metadata = fs::symlink_metadata(path)?;
+            if path.ends_with("LOG.old.17") {
+                fs::remove_file(path)?;
+            }
+            Ok(metadata)
+        };
+        let (figures, files) = figures_by(&store, "rocksdb", &look);
+        assert!(!store.join("LOG.old.17").exists());
+        assert_eq!(figures[TOTAL], total);
+        let mut expected: Vec<_> = PLANTED
+            .iter()
+            .map(|&(name, _, units)| Listed {
+                name: format!("/{name}"),
+                bytes: match name {
+                    "CURRENT" => 16,
+                    _ => units as u64 * 4096,
+                },
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(files, expected);
     }
 
     #[test]
@@ -383,7 +456,7 @@ mod tests {
                     true => Err(io::Error::from(kind)),
                     false => fs::symlink_metadata(path),
                 };
-                assert_unavailable(&figures_by(&store, "rocksdb", &look), unseen);
+                assert_unavailable(&figures_by(&store, "rocksdb", &look).0, unseen);
             }
         }
     }

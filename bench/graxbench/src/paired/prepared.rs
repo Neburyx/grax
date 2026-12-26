@@ -134,7 +134,7 @@ fn prepare_with(
 }
 
 /// Calls `maintain` until it reports a fixed point.
-fn maintain(database: &mut Database) -> Outcome<Vec<Maintained>> {
+pub(super) fn maintain(database: &mut Database) -> Outcome<Vec<Maintained>> {
     until_fixed(&mut || {
         Ok(match database.maintain()? {
             MaintenanceOutcome::WorkPerformed => Maintained::WorkPerformed,

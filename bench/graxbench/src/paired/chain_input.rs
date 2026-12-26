@@ -21,9 +21,7 @@ impl Selection {
     /// leaves exactly that many, so every set of this size is about equally likely.
     #[cfg_attr(not(test), allow(dead_code))] // The driver itself deletes nothing.
     pub(super) fn half(seed: u64, end: u64) -> Outcome<Self> {
-        if end > MAX_EDGES {
-            return Err("a selection longer than the longest stream".into());
-        }
+        Self::within(end)?;
         let mut wanted = end / 2;
         let deleted = (0..end)
             .map(|position| {
@@ -40,9 +38,17 @@ impl Selection {
 
     /// Nothing deleted from the positions `0..end`.
     pub(super) fn none(end: u64) -> Outcome<Self> {
+        Self::within(end)?;
         Ok(Selection {
             deleted: vec![false; usize::try_from(end)?],
         })
+    }
+
+    fn within(end: u64) -> Outcome<()> {
+        match end <= MAX_EDGES {
+            true => Ok(()),
+            false => Err("a selection longer than the longest stream".into()),
+        }
     }
 
     pub(super) fn end(&self) -> u64 {
@@ -210,6 +216,7 @@ mod tests {
             );
         }
         assert!(Selection::half(SEED, MAX_EDGES + 1).is_err());
+        assert!(Selection::none(MAX_EDGES + 1).is_err());
     }
 
     /// The values come from a separate implementation of the written definition.

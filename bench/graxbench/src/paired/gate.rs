@@ -25,6 +25,19 @@ pub struct Cell {
     pub settings: Requested,
     pub input: Source,
     pub phases: Vec<Phase>,
+    /// Set for the run that takes a chain's sizes, which has no phases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<ChainCell>,
+}
+
+/// What a chain takes beyond the input, whose `loaded` is the edges after the interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainCell {
+    /// The edges of the base.
+    pub base: u64,
+    /// Of the selection of the edges to delete.
+    pub seed: u64,
 }
 
 /// What is asked to run.
@@ -80,6 +93,8 @@ pub struct Supplied {
     /// the step. Neither file may exist.
     pub compaction_record: Option<String>,
     pub compaction_engine_log: Option<String>,
+    /// The hash `tag-copy.sh` printed of its change to the tag's sources, for a chain's record.
+    pub tag_patch_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -103,6 +118,8 @@ pub struct GoAhead {
     expected_minutes: u64,
     disk_bytes: u64,
     stop_conditions: Vec<String>,
+    #[serde(default)]
+    tag_patch_sha256: Option<String>,
 }
 
 /// A program on which the sync filter has been proven.
@@ -123,6 +140,8 @@ pub struct Authorised {
     pub(super) expected_minutes: u64,
     pub(super) disk_bytes: u64,
     pub(super) stop_conditions: Vec<String>,
+    /// The change to the tag's sources that was agreed, for a chain on the old arm.
+    pub(super) tag_patch_sha256: Option<String>,
     /// Installed for a run without disk waits.
     pub(super) filter: Filter,
 }
@@ -132,6 +151,26 @@ pub enum Mode {
     /// Takes no figure.
     Check,
     Measure(Authorised),
+}
+
+/// Why the terms of an agreement do not cover `repetition`, if they do not.
+pub fn terms_lack(
+    repetition: u32,
+    repetitions: u32,
+    expected_minutes: u64,
+    disk_bytes: u64,
+    stop_conditions: &[String],
+) -> Option<&'static str> {
+    let stops =
+        !stop_conditions.is_empty() && stop_conditions.iter().all(|text| !text.trim().is_empty());
+    [
+        (repetition < repetitions, "the repetition is not covered"),
+        (expected_minutes > 0, "no expected time"),
+        (disk_bytes > 0, "no disk"),
+        (stops, "no stop conditions"),
+    ]
+    .into_iter()
+    .find_map(|(holds, reason)| (!holds).then_some(reason))
 }
 
 /// The go-ahead, if it covers the run. It needs nothing of the host, so it can be asked first.
@@ -149,25 +188,23 @@ pub fn covered(go_ahead: &str, run: &Run, arm: &str) -> Result<GoAhead, String> 
             "no listed cell is equal to the run's",
         ),
         (
-            run.repetition < go.repetitions,
-            "the repetition is not covered",
-        ),
-        (
             hash.is_some_and(|hash| is_sha256(hash) && *hash == run.binary_sha256),
             "the binary is not the one listed",
         ),
-        (go.expected_minutes > 0, "no expected time"),
-        (go.disk_bytes > 0, "no disk"),
-        (
-            !go.stop_conditions.is_empty()
-                && go
-                    .stop_conditions
-                    .iter()
-                    .all(|text| !text.trim().is_empty()),
-            "no stop conditions",
-        ),
     ];
-    if let Some((_, reason)) = rules.iter().find(|(holds, _)| !holds) {
+    let lacking = rules
+        .iter()
+        .find_map(|&(holds, reason)| (!holds).then_some(reason));
+    let lacking = lacking.or_else(|| {
+        terms_lack(
+            run.repetition,
+            go.repetitions,
+            go.expected_minutes,
+            go.disk_bytes,
+            &go.stop_conditions,
+        )
+    });
+    if let Some(reason) = lacking {
         return Err(format!("the go-ahead does not cover the run: {reason}"));
     }
     Ok(go)
@@ -205,6 +242,7 @@ pub fn authorise(
         expected_minutes: go.expected_minutes,
         disk_bytes: go.disk_bytes,
         stop_conditions: go.stop_conditions,
+        tag_patch_sha256: go.tag_patch_sha256,
         filter: filter.clone(),
     })
 }
@@ -283,6 +321,7 @@ mod tests {
                 settings: Requested::defaults(1 << 25),
                 input: crate::paired::drive::tests::input().into(),
                 phases: Vec::new(),
+                chain: None,
             },
             repetition: 1,
             runs: 1,

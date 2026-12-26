@@ -6,27 +6,30 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    disk,
+    chain, disk,
     drive::{Input, WritePath},
     engine_log,
     engine_records::EngineRecords,
     fixture_run::{self, FixtureEnd, NotExpressible, ReadDetails, Restore},
+    gate::{terms_lack, Cell},
     identity::{is_sha256, sha256_hex, Host},
     latency::COMMIT_FIGURES,
     lookup::{Observation, Since},
     memory::{self, Pressure, ENGINE_FIGURES},
-    prepared::{Listed, Proof},
-    quiesce,
+    parity,
+    prepared::{Listed, Maintained, Proof, CALLS},
+    quiesce::{self, EngineWork},
     scenario::{self, Sampled},
     second::Base,
     settings::{Requested, SettingRecord},
-    Outcome,
+    space, Outcome,
 };
 
 const VERSION: u32 = 1;
@@ -319,6 +322,12 @@ pub struct BaseCheck {
     pub store: Option<StoreSeen>,
     /// When it was checked, and what that does not claim.
     pub when: String,
+    /// How a chain's base was written. The check of a loaded store does not tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_path: Option<WritePath>,
+    /// Of a chain's check: the hash of the scope and the whole cell it was made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_sha256: Option<String>,
 }
 
 /// What tells one store from every other and from itself once used: the file system's number for
@@ -491,6 +500,7 @@ pub fn measured_identity(
     build_flags: Option<&str>,
     commits: Option<&Commits>,
 ) -> Result<(), String> {
+    named(&build.engine)?;
     let commit = commits.map(|commits| {
         if build.engine == "redb" {
             &commits.redb
@@ -527,6 +537,7 @@ fn read_whole(pressure: &Option<Pressure>) -> bool {
 /// The figures of a wait for a quiet engine. An engine with background work has every one, and
 /// those of its accepted window: nothing running, and the rule's readings.
 pub(super) fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), String> {
+    named(engine)?;
     require_figures(figures, &quiesce::FIGURES)?;
     let measured = |name| matches!(figures.get(name), Some(Figure::Measured { .. }));
     rules(&[(
@@ -544,6 +555,7 @@ pub(super) fn require_quiescence(figures: &Figures, engine: &str) -> Result<(), 
 }
 
 pub(super) fn require_backlog(figures: &Figures, engine: &str) -> Result<(), String> {
+    named(engine)?;
     require_figures(figures, &BACKLOG_FIGURES)?;
     let measured = |name| matches!(figures.get(name), Some(Figure::Measured { .. }));
     rules(&[(
@@ -564,6 +576,14 @@ pub fn require_figures(figures: &Figures, names: &[&str]) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Refuses an engine's name that is neither arm's, which no reader may take for one of them.
+pub(super) fn named(engine: &str) -> Result<(), String> {
+    match parity::ARMS.contains(&engine) {
+        true => Ok(()),
+        false => Err("no engine of that name".into()),
+    }
 }
 
 fn rules(rules: &[(bool, &str)]) -> Result<(), String> {
@@ -591,6 +611,13 @@ pub(super) fn part(to: &Path) -> PathBuf {
 /// Refuses, before a run, a place its record could not be published at.
 pub fn publishable(store: &Path, to: &Path) -> Result<(), String> {
     engine_log::outside(store, to, "the file for the record")?;
+    let usable = to.file_name().is_some_and(|name| {
+        let asked = to.as_os_str().as_encoded_bytes();
+        asked.ends_with(name.as_encoded_bytes())
+    });
+    if !usable {
+        return Err(format!("{}: no name for a file", to.display()));
+    }
     for name in [to, &part(to)] {
         match name.symlink_metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -598,7 +625,11 @@ pub fn publishable(store: &Path, to: &Path) -> Result<(), String> {
             Ok(_) => return Err(format!("{}: exists", name.display())),
         }
     }
-    Ok(())
+    // A file can be made there, as publishing will.
+    let part = part(to);
+    File::create_new(&part)
+        .and_then(|_| fs::remove_file(&part))
+        .map_err(|error| format!("the file for the record: {error}"))
 }
 
 /// Puts `text` at `to`, whole or not at all, and never over what is there: it is written under
@@ -617,6 +648,276 @@ pub fn publish(text: &str, to: &Path, reached: &mut dyn FnMut(Reached)) -> io::R
     reached(Reached::Named);
     fs::remove_file(&part)?;
     File::open(engine_log::folder(to))?.sync_all()
+}
+
+/// What the one open of a step's store wrote to table files, by the engine's log and by the
+/// names of the files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rewritten {
+    pub flushed_bytes: u64,
+    pub recovered_bytes: u64,
+    pub compacted_bytes: u64,
+    /// Table files there before the open and after the close, which nothing rewrote.
+    pub tables_kept: Vec<String>,
+    pub tables_new: Vec<String>,
+}
+
+/// One step of a chain. A run that is only a check keeps no size of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainStep {
+    pub name: String,
+    /// Of the store that was sized, read before it was closed.
+    pub uuid: String,
+    pub maintained: Vec<Maintained>,
+    /// None of an engine that reports no background work.
+    pub quiescence: Option<Waited>,
+    pub sizes: Figures,
+    pub files: Vec<Listed>,
+    /// Of an engine with a log of what it writes.
+    pub rewritten: Option<Rewritten>,
+    /// What the step's own loop wrote.
+    pub wrote: Wrote,
+    /// What a full copy of the sized store read back as.
+    pub read_back: Base,
+}
+
+/// The commits a step made and the edges it made, or deleted if it is the delete.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wrote {
+    pub commits: u64,
+    pub edges: u64,
+}
+
+/// The accepted window of a step's wait for a quiet engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Waited {
+    pub samples: u64,
+    pub window: Duration,
+    /// The last reading, which holds sizes: only a measuring run keeps it.
+    pub last: Option<EngineWork>,
+}
+
+/// The record of a chain's run. Its sizes are of stores whose copies read back as the stream
+/// says; nothing here says two stores hold the same rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainRecord {
+    pub version: u32,
+    pub mode: RunMode,
+    pub scope: String,
+    pub repetition: u32,
+    pub session: String,
+    pub cell: Value,
+    pub build: Build,
+    pub binary_sha256: String,
+    pub driver_source_sha256: Option<String>,
+    pub tag_patch_sha256: Option<String>,
+    pub commits: Option<Commits>,
+    pub build_flags: Option<String>,
+    pub host: Option<Host>,
+    pub agreed: Option<Agreed>,
+    /// How the first step's store was made from the prepared base.
+    pub restore: String,
+    pub base_check: BaseCheck,
+    pub steps: Vec<ChainStep>,
+}
+
+/// The steps of a chain in order, the last of which needs the call that skips edge ids.
+pub const CHAIN_STEPS: [&str; 4] = ["base", "interval", "delete", "control"];
+/// The one way a chain's first store is made from its prepared base.
+pub const CHAIN_RESTORE: &str = "a full copy of the prepared base, with no link";
+/// When a chain's restored base is checked.
+pub const CHAIN_CHECKED: &str =
+    "when the restored copy of the base was read back, before the first step";
+
+/// What binds the check of a chain's restored base to all that was asked of the run.
+pub fn chain_sha256(scope: &str, cell: &Value) -> String {
+    sha256_hex(serde_json::json!([scope, cell]).to_string().as_bytes())
+}
+
+impl ChainRecord {
+    pub fn check(&self) -> Result<(), String> {
+        let rules = |holds: bool, reason: &str| match holds {
+            true => Ok(()),
+            false => Err(format!("not a chain record: {reason}")),
+        };
+        let measured = self.mode == RunMode::Measure;
+        let rocksdb = self.build.engine == "rocksdb";
+        rules(self.version == 1, "another schema version")?;
+        named(&self.build.engine)?;
+        let per_commit = |key: &str| self.cell["input"][key] == chain::PER_COMMIT;
+        rules(
+            !measured || per_commit("nodes_per_commit") && per_commit("edges_per_commit"),
+            "a measured chain of another commit size",
+        )?;
+        let names: Vec<_> = self.steps.iter().map(|step| step.name.as_str()).collect();
+        rules(
+            names == CHAIN_STEPS || !measured && names == CHAIN_STEPS[..3],
+            "steps are missing or out of order",
+        )?;
+        rules(self.restore == CHAIN_RESTORE, "another way of restoring")?;
+        rules(
+            self.checked_base(),
+            "the check of the restored base is not of this run",
+        )?;
+        let cell = serde_json::from_value::<Cell>(self.cell.clone()).ok();
+        let shown = cell.and_then(|cell| chain::steps_of(&cell).ok());
+        rules(
+            shown.is_some_and(|shown| {
+                let mut steps = self.steps.iter().zip(shown);
+                steps.all(|(step, (wrote, read))| step.wrote == wrote && step.read_back == read)
+            }),
+            "a step does not show what it wrote and read back",
+        )?;
+        let mut before: Vec<&Listed> = Vec::new();
+        for (at, step) in self.steps.iter().enumerate() {
+            let calls = step.maintained.split_last();
+            rules(
+                step.maintained.len() <= CALLS
+                    && calls.is_some_and(|(last, before)| {
+                        *last == Maintained::AlreadyAtFixedPoint
+                            && before.iter().all(|call| *call == Maintained::WorkPerformed)
+                    }),
+                "a step's calls are not those to the first fixed point",
+            )?;
+            let quiet = |waited: &Waited| {
+                waited.samples == quiesce::RULE.samples()
+                    && waited.window >= quiesce::RULE.window
+                    && waited.last.is_some() == measured
+                    && waited.last.is_none_or(|last| {
+                        last.running_flushes == 0 && last.running_compactions == 0
+                    })
+            };
+            rules(
+                match &step.quiescence {
+                    Some(waited) => rocksdb && quiet(waited),
+                    None => !rocksdb,
+                },
+                "a step's wait is not this engine's and this mode's",
+            )?;
+            // The control is a store of its own, and the others are one store.
+            let hex = step
+                .uuid
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+            rules(
+                hex && step.uuid.len() == 32 && (step.uuid == self.steps[0].uuid) == (at < 3),
+                "the steps are not of one store and its control",
+            )?;
+            rules(
+                match measured {
+                    true => space::accounted(&step.sizes, &step.files, &self.build.engine),
+                    false => step.sizes.is_empty() && step.files.is_empty(),
+                },
+                "the sizes and files are not all of the run's mode",
+            )?;
+            rules(
+                step.rewritten.is_some() == (measured && rocksdb),
+                "no evidence of what was rewritten",
+            )?;
+            let tables: Vec<_> = step
+                .files
+                .iter()
+                .filter(|file| space::is_table(&file.name))
+                .collect();
+            if let Some(told) = &step.rewritten {
+                let mut both: Vec<_> = told.tables_kept.iter().chain(&told.tables_new).collect();
+                both.sort();
+                // The interval and the delete open the store the step before them sized.
+                // A table is never written again, so a kept one is as it was listed.
+                let had = |name: &String| before.iter().find(|file| file.name == *name);
+                let as_before = !(1..3).contains(&at)
+                    || tables.iter().all(|file| {
+                        had(&file.name).map_or_else(
+                            || !told.tables_kept.contains(&file.name),
+                            |was| was.bytes == file.bytes && !told.tables_new.contains(&file.name),
+                        )
+                    });
+                rules(
+                    both.iter()
+                        .copied()
+                        .eq(tables.iter().map(|file| &file.name))
+                        && as_before,
+                    "the kept and new tables are not those listed",
+                )?;
+                let written = u128::from(told.flushed_bytes)
+                    + u128::from(told.recovered_bytes)
+                    + u128::from(told.compacted_bytes);
+                let new: u128 = tables
+                    .iter()
+                    .filter(|file| told.tables_new.contains(&file.name))
+                    .map(|file| u128::from(file.bytes))
+                    .sum();
+                rules(new <= written, "new tables that were not all written")?;
+                // The interval and the delete change edges, which no earlier table holds.
+                rules(
+                    !(1..3).contains(&at) || new > 0,
+                    "a change with no new table",
+                )?;
+            }
+            before = tables;
+        }
+        rules(
+            match &self.host {
+                Some(host) => measured && host.session == self.session.trim(),
+                None => !measured,
+            } && self.agreed.is_some() == measured,
+            "the machine and agreement are not those of the run's mode",
+        )?;
+        if measured {
+            measured_identity(
+                &self.build,
+                &self.binary_sha256,
+                self.driver_source_sha256.as_deref(),
+                self.build_flags.as_deref(),
+                self.commits.as_ref(),
+            )?;
+        }
+        if let Some(agreed) = &self.agreed {
+            let lacking = terms_lack(
+                self.repetition,
+                agreed.repetitions,
+                agreed.expected_minutes,
+                agreed.disk_bytes,
+                &agreed.stop_conditions,
+            );
+            let named = |held: &Value| held.as_str().is_some_and(|name| !name.is_empty());
+            rules(
+                lacking.is_none() && !self.scope.is_empty() && named(&self.cell["name"]),
+                "no agreement would cover this run",
+            )?;
+        }
+        rules(
+            !measured || rocksdb || self.tag_patch_sha256.as_deref().is_some_and(is_sha256),
+            "no hash of the change to the tag's sources",
+        )
+    }
+
+    /// Whether the check of the restored base is what restoring this record's cell writes.
+    fn checked_base(&self) -> bool {
+        let check = &self.base_check;
+        let Ok(cell) = serde_json::from_value::<Cell>(self.cell.clone()) else {
+            return false;
+        };
+        let Some(store) = check.store.clone().filter(|seen| is_sha256(&seen.mark)) else {
+            return false;
+        };
+        let written = chain::check_for(&self.scope, &self.session, self.repetition, &cell, store);
+        // The check names the arm of the build that made it, which may not be this one.
+        written.is_ok_and(|mut written| {
+            written.arm = self.build.engine.clone();
+            written == *check
+        })
+    }
+
+    pub fn write(&self) -> Outcome<String> {
+        self.check()?;
+        Ok(serde_json::to_string(self)? + "\n")
+    }
 }
 
 impl Record {

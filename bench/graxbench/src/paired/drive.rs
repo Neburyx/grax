@@ -106,7 +106,7 @@ impl From<Input> for Source {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
-    /// `tuning`, `holdout` or `remapped-prefix-300`.
+    /// `tuning`, `holdout`, `remapped-prefix-300` or `frozen`.
     pub profile: String,
     pub payload: Payload,
     /// The length of the stream.
@@ -135,6 +135,9 @@ impl Input {
     pub(super) fn stream(&self) -> Outcome<Stream> {
         if self.is_prefix() {
             return prefix::stream(self);
+        }
+        if self.profile == prefix::FROZEN {
+            return prefix::frozen(self);
         }
         let profile = [TUNING, HOLDOUT]
             .into_iter()
@@ -729,6 +732,8 @@ impl BaseCheck {
             fixture,
             store: None,
             when: BASE_CHECKED.into(),
+            write_path: None,
+            chain_sha256: None,
         })
     }
 }
@@ -747,7 +752,7 @@ impl StoreSeen {
     }
 
     /// Refuses a store that is not the one seen, as it was seen.
-    fn holds(&self, store: &Path) -> Outcome<()> {
+    pub(super) fn holds(&self, store: &Path) -> Outcome<()> {
         let now = StoreSeen::of(store)?;
         if now.root != self.root {
             return Err(NOT_THE_STORE.into());
@@ -1579,6 +1584,7 @@ pub(in crate::paired) mod tests {
                 apply(WritePath::Ordinary, 4, 23),
                 apply(WritePath::Ingest, 6, 40),
             ],
+            chain: None,
         }
     }
 

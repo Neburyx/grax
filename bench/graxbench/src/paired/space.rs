@@ -11,7 +11,7 @@ use std::{
 
 use super::{
     prepared::Listed,
-    record::{Figure, Figures},
+    record::{named, Figure, Figures},
 };
 use crate::arm;
 
@@ -143,6 +143,7 @@ type Classes = Vec<(&'static str, u64)>;
 
 /// The classes a store has, with what each holds, and its files.
 fn taken(store: &Path, engine: &str, look: Look) -> Result<(Classes, Vec<Listed>), String> {
+    named(engine)?;
     let failed = |error: io::Error| format!("{}: {error}", store.display());
     let store = &fs::canonicalize(store).map_err(failed)?;
     let metadata = look(store).map_err(failed)?;
@@ -199,8 +200,45 @@ fn figures_by(store: &Path, engine: &str, look: Look) -> (Figures, Vec<Listed>) 
     (figures, files)
 }
 
+/// Whether a listed file is a table of a directory store.
+pub fn is_table(name: &str) -> bool {
+    class(name) == TABLE
+}
+
+/// Whether `sizes` and `files` are what sizing a store of `engine` gives: every figure and no
+/// other, the classes adding up to the total, and the files that such a store cannot be without.
+pub fn accounted(sizes: &Figures, files: &[Listed], engine: &str) -> bool {
+    let value = |name: &str| match sizes.get(name) {
+        Some(&Figure::Measured { value }) => Some(value),
+        _ => None,
+    };
+    let left = |name: &str| matches!(sizes.get(name), Some(Figure::Inapplicable { .. }));
+    let total = value(TOTAL).filter(|total| *total > 0);
+    if named(engine).is_err() || total.is_none() || sizes.len() != OF_A_DIRECTORY.len() + 2 {
+        return false;
+    }
+    if engine == "redb" {
+        return value(DATABASE_FILE) == total
+            && OF_A_DIRECTORY.into_iter().all(left)
+            && matches!(files, [file] if file.name.is_empty());
+    }
+    let sum = OF_A_DIRECTORY.into_iter().try_fold(0u64, |sum, name| {
+        value(name).and_then(|held| sum.checked_add(held))
+    });
+    let has = |start: &str| files.iter().any(|file| file.name.starts_with(start));
+    let named = |name: &str| files.iter().any(|file| file.name == name);
+    sum == total
+        && left(DATABASE_FILE)
+        && files.windows(2).all(|pair| pair[0].name < pair[1].name)
+        && ["/CURRENT", "/LOG", "/IDENTITY"].into_iter().all(named)
+        && has("/MANIFEST-")
+        && has("/OPTIONS-")
+        && files.iter().any(|file| is_table(&file.name))
+}
+
 /// The size figures of a closed store. If anything in it cannot be accounted for, every one of
 /// them is failed.
+#[cfg(test)]
 pub fn figures(store: &Path) -> Figures {
     figures_and_files(store).0
 }
@@ -335,6 +373,7 @@ mod tests {
         std::os::unix::fs::symlink(&store, &link).unwrap();
         let value = blocks(&store);
         assert!(value >= 3 * 4096);
+        assert_unavailable(&of("other", &store), "no engine of that name");
         for path in [&store, &link] {
             let figures = of("redb", path);
             assert_eq!(figures[DATABASE_FILE], Figure::Measured { value });

@@ -16,8 +16,8 @@ use super::{
     observe::{cgroup, field, Sources},
     quiesce::{self, RULE},
     record::{
-        publish, publishable, require_figures, require_quiescence, Build, Figure, Figures, Record,
-        RunMode,
+        named, publish, publishable, require_figures, require_quiescence, Build, Figure, Figures,
+        Record, RunMode,
     },
     settings::SettingRecord,
     Outcome,
@@ -136,6 +136,7 @@ impl CompactionRecord {
             "not tied to a run",
         )?;
         rules(self.cell["disk_waits"] == true, "a run without disk waits")?;
+        named(&self.build.engine)?;
         let measured = self.mode == RunMode::Measure && self.end == End::Completed;
         if let End::Failed { stage, error, .. } = &self.end {
             rules(!stage.is_empty() && !error.is_empty(), "no error")?;
@@ -639,6 +640,9 @@ mod tests {
         assert_eq!(Some(&made.store_mark), record.store_mark.as_ref());
         assert!(made.figures.is_empty() && !made.settings.is_empty());
         assert_eq!(read(&made.write().unwrap()), made);
+        let mut unnamed = made.clone();
+        unnamed.build.engine = "other".into();
+        assert_eq!(unnamed.check().unwrap_err(), "no engine of that name");
         let mut started = ran.run.supplied.compaction_record.clone().unwrap();
         started.push_str(".started");
         assert_eq!(fs::read_to_string(started).unwrap(), made.run_record_sha256);

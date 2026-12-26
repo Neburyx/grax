@@ -275,6 +275,7 @@ mod tests {
                 settings: Requested::defaults(32 << 20),
                 input: crate::paired::drive::tests::input().into(),
                 phases: Vec::new(),
+                chain: None,
             },
             repetition: 0,
             runs: 1,

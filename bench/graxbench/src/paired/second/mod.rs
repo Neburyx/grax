@@ -117,6 +117,8 @@ enum Source {
     Drawn(Profile, Payload),
     /// Edges made elsewhere, each at the place of its id.
     Held(&'static [Edge]),
+    /// Edges made elsewhere when asked for.
+    Made(fn(u64, Payload) -> Option<Edge>, Payload),
 }
 
 impl Stream {
@@ -143,6 +145,20 @@ impl Stream {
         }
     }
 
+    /// A stream of the edges `0..edges` that `made` gives, over the nodes `0..nodes`.
+    pub fn made(
+        nodes: u64,
+        edges: u64,
+        payload: Payload,
+        made: fn(u64, Payload) -> Option<Edge>,
+    ) -> Self {
+        Stream {
+            source: Source::Made(made, payload),
+            edges,
+            nodes,
+        }
+    }
+
     pub fn nodes(&self) -> u64 {
         self.nodes
     }
@@ -159,6 +175,7 @@ impl Stream {
         let (profile, payload) = match self.source {
             Source::Drawn(profile, payload) => (profile, payload),
             Source::Held(edges) => return edges.get(usize::try_from(id).ok()?).cloned(),
+            Source::Made(made, payload) => return made(id, payload),
         };
         let draw = |domain| mix(mix(profile.seed ^ domain).wrapping_add(id));
         let drawn = draw(DESTINATION);

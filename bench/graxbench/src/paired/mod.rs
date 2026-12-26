@@ -8,7 +8,6 @@ use grax_storage::Database;
 
 use crate::arm;
 
-#[cfg(test)]
 mod chain;
 mod chain_input;
 mod compaction;
@@ -44,12 +43,12 @@ pub mod record;
 mod scenario;
 mod second;
 pub mod settings;
-#[cfg(test)]
 mod space;
 #[cfg(all(test, feature = "edge-id-skip"))]
 #[path = "../../../paired-arms/survivor_arm.rs"]
 mod survivor_arm;
 
+pub use chain::{chain_prepare, chain_restore, chain_run, Program};
 pub use compaction::{compact, conclude, Process};
 pub use denominators::denominators;
 #[cfg(test)]
@@ -60,7 +59,7 @@ pub use fixture_run::{expect_cell, prepare, restore};
 #[cfg(test)]
 use gate::Cell;
 pub use gate::{authorise, covered, filter_state, Mode, Run};
-pub use identity::{identify, pair};
+pub use identity::{identify, pair, Host};
 pub use observe::Sources;
 pub use parity::{parity, Files};
 pub use read_phase::PLANTED;

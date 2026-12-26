@@ -3,9 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use super::Stream;
-use super::{mix, Edge, Invalid, Property, RELATION_TYPES};
+use super::{mix, Edge, Invalid, Property, Stream, RELATION_TYPES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -237,7 +235,6 @@ impl Accumulator {
     }
 }
 
-#[cfg(test)]
 impl State {
     /// The state after the nodes and the first `end` edges of `stream`, less those that `deleted`
     /// names. The others keep their ids.

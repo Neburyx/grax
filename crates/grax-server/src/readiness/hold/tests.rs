@@ -504,3 +504,23 @@ fn maintenance_is_taken_as_current_beside_a_stale_poll() {
         );
     }
 }
+
+#[test]
+fn a_hold_that_runs_out_while_maintenance_holds_reads_closed_leaves_maintenance_alone() {
+    for (reason, shown) in held_conditions() {
+        let maintained = Observation {
+            maintenance: true,
+            ..healthy()
+        };
+        let mut node = Node::default();
+        node.see(&shown, 0);
+
+        let during = node.see_each_second(&maintained, 1, 10);
+        assert_eq!(reasons(&during), [Reason::Maintenance, reason]);
+
+        let after = node.see(&maintained, 11);
+        assert_eq!(reasons(&after), [Reason::Maintenance]);
+        assert_eq!(after.held, []);
+        assert_eq!(readiness(&after), Readiness::NotReady);
+    }
+}

@@ -327,7 +327,7 @@ pub(crate) enum DurableOp {
     Close,
     /// In a late close, before its wait for readers.
     LateDrain,
-    /// In a late close, before it closes the logs.
+    /// In a late close, before it closes the log.
     LateLogs,
     /// In a late close, before it releases the database.
     LateRelease,
@@ -1010,11 +1010,11 @@ impl ShutdownReport {
         self.operation_at_shutdown.as_deref().copied()
     }
 
-    /// What became of each log, as of when the report was made: a log that timed out is still being
-    /// closed. `None` for a service started with
+    /// What became of the host's log, as of when the report was made: a log that timed out is still
+    /// being closed. `None` for a service started with
     /// [`ExecutionService::start`](crate::ExecutionService::start), and if the log step did not
-    /// close them: for example because the durable work was unfinished, when the service still
-    /// holds both, or because the step never ran or unwound first.
+    /// close it: for example because the durable work was unfinished, when the service still
+    /// holds it, or because the step never ran or unwound first.
     pub fn log_outcomes(&self) -> Option<LogOutcomes> {
         self.log_outcomes
     }
@@ -1311,7 +1311,7 @@ impl ShutdownCoordinator {
         lock_run(&self.inner).release = Some(release);
     }
 
-    /// Track the logs of a hosted service.
+    /// Track the log of a hosted service.
     pub(crate) fn track_logs(&self, logs: Arc<HostedLogs>) {
         lock_run(&self.inner).logs = Some(logs);
     }
@@ -2141,7 +2141,6 @@ mod phase5_tests {
     use super::*;
     use crate::writer::WriterHook;
     use crate::{ExecutionService, ServerConfig};
-    use grax::log::{BoundedLogController, LogConfig};
     use grax::Database;
     use grax_testkit::{
         OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget,
@@ -3669,24 +3668,6 @@ mod phase5_tests {
         });
     }
 
-    /// A log writer that reports when its worker thread lets go of it.
-    struct SignalOnDrop(Sender<()>);
-    impl std::io::Write for SignalOnDrop {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl Drop for SignalOnDrop {
-        fn drop(&mut self) {
-            // Slow, so that a shutdown not waiting for this thread returns before the signal.
-            thread::sleep(Duration::from_millis(200));
-            let _ = self.0.send(());
-        }
-    }
-
     #[test]
     fn coordinator_unwind_still_stops_listeners_and_joins_threads() {
         bounded(|| {
@@ -3702,14 +3683,7 @@ mod phase5_tests {
                     .expect("create db");
                 let db = owned.handle().clone();
                 let (writer_exited_tx, writer_exited) = mpsc::channel();
-                let (log_closed_tx, log_closed) = mpsc::channel();
-                let controller = BoundedLogController::with_writer(
-                    &db.governor().clone(),
-                    LogConfig::default(),
-                    SignalOnDrop(log_closed_tx),
-                )
-                .expect("log controller");
-                let service = ExecutionService::start_with_test_hooks_and_controller(
+                let service = ExecutionService::start_with_test_hooks_and_lifecycle(
                     db.clone(),
                     ServerConfig::default(),
                     crate::read_executor::TestHook::default(),
@@ -3718,11 +3692,9 @@ mod phase5_tests {
                         ..WriterHook::default()
                     },
                     Lifecycle::new(),
-                    controller,
                 )
                 .expect("service starts");
                 assert_eq!(writer_exited.try_recv(), Err(mpsc::TryRecvError::Empty));
-                assert_eq!(log_closed.try_recv(), Err(mpsc::TryRecvError::Empty));
                 let loopback = "127.0.0.1:0".parse().expect("address");
                 let http = crate::listener::spawn_http_listener(
                     Arc::clone(&service),
@@ -3770,9 +3742,8 @@ mod phase5_tests {
                 let report = coord.project_shutdown_report();
                 assert_eq!(report.step_outcomes(), all_completed());
                 assert_eq!(db.scheduler_state(), grax::SchedulerState::Stopped);
-                // Without waiting: both threads had finished when shutdown returned.
+                // Without waiting: the writer thread had finished when shutdown returned.
                 assert_eq!(writer_exited.try_recv(), Ok(()));
-                assert_eq!(log_closed.try_recv(), Ok(()));
                 assert!(!db.is_serving(), "the serving claim is released");
                 drop((service, db));
                 owned.close().expect("close temporary database");

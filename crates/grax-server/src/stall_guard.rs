@@ -182,6 +182,12 @@ impl Progress {
         *lock(&self.failure) = Some(ending);
     }
 
+    /// The code of the failure recorded as still to be sent.
+    #[cfg(test)]
+    pub(crate) fn recorded_failure(&self) -> Option<ErrorCode> {
+        lock(&self.failure).as_ref().and_then(|ending| ending.code)
+    }
+
     /// Give up what a gRPC response has still to send; `released` says how its read ended, or is
     /// `None` where the response had let go of the read itself.
     fn give_up(&self, released: Option<Ending>) {
@@ -584,7 +590,8 @@ mod tests {
     /// A response given up once its first piece has been taken.
     struct Cut {
         paced: Paced,
-        ending: Option<Ending>,
+        /// As [`Progress::give_up`] takes it, until it has been given.
+        released: Option<Option<Ending>>,
     }
 
     impl http_body::Body for Cut {
@@ -596,8 +603,8 @@ mod tests {
             cx: &mut Context<'_>,
         ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
             let polled = Pin::new(&mut self.paced).poll_frame(cx);
-            if let Some(ending) = self.ending.take() {
-                self.paced.progress.give_up(Some(ending));
+            if let Some(released) = self.released.take() {
+                self.paced.progress.give_up(released);
             }
             polled
         }
@@ -606,6 +613,14 @@ mod tests {
     /// Messages of `lengths` bytes, prefixes included, given up after one piece: how many a client
     /// reads before the status it is then given.
     async fn read_of_a_cut_response(lengths: &[usize], ending: Ending) -> (usize, tonic::Status) {
+        read_of(Progress::grpc(None), lengths, Some(ending)).await
+    }
+
+    async fn read_of(
+        progress: Arc<Progress>,
+        lengths: &[usize],
+        released: Option<Ending>,
+    ) -> (usize, tonic::Status) {
         let mut data = Vec::new();
         for length in lengths {
             let end = data.len() + length;
@@ -622,13 +637,13 @@ mod tests {
             data.resize(end, 0);
         }
         let body = tonic::body::Body::new(Whole(Some(data.into())));
-        let paced = Paced::new(body, Progress::grpc(None), None);
+        let paced = Paced::new(body, progress, None);
         let decoder =
             tonic_prost::ProstCodec::<proto::RowBatch, proto::RowBatch>::default().decoder();
-        let ending = Some(ending);
+        let released = Some(released);
         let mut client = Streaming::new_response(
             decoder,
-            Cut { paced, ending },
+            Cut { paced, released },
             axum::http::StatusCode::OK,
             None,
             None,
@@ -665,6 +680,36 @@ mod tests {
             assert_eq!(status.message(), expected.message());
             assert_eq!(status.details(), expected.details());
         }
+    }
+
+    #[tokio::test]
+    async fn a_failure_still_to_be_sent_is_the_status_of_a_response_cut_after_its_read_is_gone() {
+        let [_, _, failure] = endings();
+        let expected = failure.status.clone();
+        let progress = Progress::grpc(None);
+        progress.failed(failure);
+
+        let (_, status) = read_of(progress, &[3 * PIECE], None).await;
+
+        assert_eq!(status.code(), expected.code());
+        assert_eq!(status.details(), expected.details());
+    }
+
+    #[tokio::test]
+    async fn an_access_line_handed_over_after_the_response_is_written_at_once() {
+        let progress = Progress::grpc(None);
+        let body = tonic::body::Body::new(Whole(None));
+        let paced = Paced::new(body, Arc::clone(&progress), None);
+        let sent: Sent = (Code::Cancelled, Some(ErrorCode::Cancelled));
+        *lock(&progress.sent) = Some(sent);
+        // The body may be dropped, and its line handed over, by another thread after this.
+        drop(paced);
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&written);
+        progress.log(Box::new(move |sent| lock(&record).push(sent)));
+
+        assert_eq!(*lock(&written), [Some(sent)]);
     }
 
     #[tokio::test]

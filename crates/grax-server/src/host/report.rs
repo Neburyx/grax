@@ -17,7 +17,7 @@ const ID_LIMIT: usize = 128;
 /// A bound listener's protocol and how it ended, or `None` if the run lost track of it.
 pub(super) type Ended = (&'static str, Option<ListenerOutcome>);
 
-/// What became of each log: the late close's word where it ran.
+/// What became of the log: the late close's word where it ran.
 pub(super) fn log_outcomes(
     report: &ShutdownReport,
     late: Option<&LateClose>,
@@ -60,14 +60,8 @@ pub(super) fn lines(
         lines.push(format!("event=late_close reader_drain={drain}"));
     }
     let logs = log_outcomes(report, late);
-    for (log, outcome) in [
-        ("service", logs.map(|logs| logs.service)),
-        ("host", logs.map(|logs| logs.host)),
-    ] {
-        let outcome =
-            outcome.map_or_else(|| "unknown".to_owned(), |outcome| open::variant(&outcome));
-        lines.push(format!("event=log_close log={log} outcome={outcome}"));
-    }
+    let outcome = logs.map_or_else(|| "unknown".to_owned(), |logs| open::variant(&logs.host));
+    lines.push(format!("event=log_close log=host outcome={outcome}"));
     let writes = match late {
         Some(late) => late.writes(),
         None => report.writes_at_shutdown(),
@@ -144,11 +138,8 @@ pub(super) fn result(
     late: Option<&LateClose>,
     listeners: &[Ended],
 ) -> &'static str {
-    let logs_closed = log_outcomes(report, late).is_some_and(|logs| {
-        [logs.service, logs.host]
-            .into_iter()
-            .all(|log| log == LogOutcome::Completed)
-    });
+    let logs_closed =
+        log_outcomes(report, late).is_some_and(|logs| logs.host == LogOutcome::Completed);
     let listeners_stopped = listeners
         .iter()
         .all(|&(_, ended)| ended == Some(ListenerOutcome::Stopped));

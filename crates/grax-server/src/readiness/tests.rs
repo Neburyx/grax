@@ -405,3 +405,11 @@ fn the_identifiers_are_fixed() {
         ]
     );
 }
+
+/// The `readiness` of the `event=readiness` lines, which operators match on.
+#[test]
+fn the_lines_name_each_answer_with_one_word() {
+    assert_eq!(Readiness::Ready.as_str(), "ready");
+    assert_eq!(Readiness::Degraded.as_str(), "degraded");
+    assert_eq!(Readiness::NotReady.as_str(), "not_ready");
+}

@@ -24,16 +24,25 @@ use super::{
 };
 use crate::arm;
 
-/// The RocksDB tables that the run's last open made, which lie outside both byte windows.
+/// The RocksDB tables that the run's last open made, which lie outside both byte windows. A lower
+/// bound: where the close of that open cancelled a compaction, what it wrote of an output it did
+/// not finish has no size in the log.
 const UNSAMPLED: &str = "unsampled_reopen_table_bytes";
 const BYTE_WINDOW: &str = "from before the store is opened to after it is closed, with a full \
      maintenance and a wait for a quiet engine between; writeback is not waited for, so the \
-     device's counters can lack the last writes and hold some of the run's";
+     device's counters can lack the last writes and hold some of the run's; \
+     unsampled_reopen_table_bytes is a lower bound, which can omit the bytes of an output that a \
+     compaction left unfinished when that open was closed";
 
 /// Every file under the store by name, inode, length and modification time. No content is read.
+/// A link is refused, at the root and below it: what it leads to could change under one mark.
 pub fn store_mark(store: &Path) -> io::Result<String> {
     fn walk(root: &Path, path: &Path, lines: &mut Vec<String>) -> io::Result<()> {
         let held = fs::symlink_metadata(path)?;
+        if held.is_symlink() {
+            let link = format!("{}: a link, which no mark can be made of", path.display());
+            return Err(io::Error::other(link));
+        }
         if held.is_dir() {
             for entry in fs::read_dir(path)? {
                 walk(root, &entry?.path(), lines)?;
@@ -489,6 +498,50 @@ mod tests {
         },
         *,
     };
+
+    #[test]
+    fn the_mark_holds_each_files_name_number_length_and_time() {
+        let scratch = Scratch::new("mark");
+        let store = scratch.0.join("store");
+        let deep = store.join("a").join("b");
+        fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("file");
+        fs::write(&file, b"four").unwrap();
+        let time = fs::metadata(&file).unwrap().modified().unwrap();
+        let mark = || store_mark(&store).unwrap();
+        let set = |path: &std::path::Path, time| {
+            let held = fs::File::options().write(true).open(path).unwrap();
+            held.set_modified(time).unwrap();
+        };
+        let first = mark();
+
+        // The length alone: the same file under its name, with its time put back.
+        fs::write(&file, b"four and more").unwrap();
+        set(&file, time);
+        assert_ne!(mark(), first);
+        fs::write(&file, b"four").unwrap();
+        set(&file, time);
+        assert_eq!(mark(), first);
+
+        set(&file, time + Duration::from_nanos(1_000));
+        assert_ne!(mark(), first);
+        set(&file, time);
+
+        fs::rename(&file, deep.join("named")).unwrap();
+        assert_ne!(mark(), first);
+        fs::rename(deep.join("named"), &file).unwrap();
+
+        // The number alone: another file of the same name, length and time.
+        let kept = scratch.0.join("kept");
+        fs::rename(&file, &kept).unwrap();
+        fs::write(&file, b"four").unwrap();
+        set(&file, time);
+        assert_ne!(mark(), first);
+
+        // A link far below the root.
+        std::os::unix::fs::symlink(&kept, deep.join("link")).unwrap();
+        assert!(store_mark(&store).is_err());
+    }
 
     struct Ran {
         _scratch: Scratch,

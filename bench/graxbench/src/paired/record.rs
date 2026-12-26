@@ -314,8 +314,21 @@ pub struct BaseCheck {
     /// And what was found of a fixture's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixture: Option<CheckedCopy>,
+    /// A stream's store itself, as `verify` left it closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreSeen>,
     /// When it was checked, and what that does not claim.
     pub when: String,
+}
+
+/// What tells one store from every other and from itself once used: the file system's number for
+/// its root, and the mark of its files' names, numbers, lengths and times. A copy has another root.
+/// It reads no content and is no proof against a deliberate change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreSeen {
+    pub root: u64,
+    pub mark: String,
 }
 
 /// A copy of a prepared store, which `verify` compared with its proof before it opened it and held
@@ -657,12 +670,15 @@ impl Record {
                         && match &check.base {
                             Some(base) => {
                                 check.fixture.is_none()
+                                    && check.store.as_ref().is_some_and(|s| is_sha256(&s.mark))
                                     && self.cell["input"].get("fixture").is_none()
                                     && base.commits == self.base_commits
                             }
                             // Held to the proof with the rest of a fixture's record.
                             None => {
-                                check.fixture.is_some() && self.cell["input"].get("fixture").is_some()
+                                check.fixture.is_some()
+                                    && check.store.is_none()
+                                    && self.cell["input"].get("fixture").is_some()
                             }
                         }
                         && check.repetition == self.repetition
@@ -1065,7 +1081,7 @@ pub(in crate::paired) mod tests {
 
     #[test]
     fn a_record_that_breaks_a_rule_is_neither_written_nor_read() {
-        let breaks: [Break; 63] = [
+        let breaks: [Break; 66] = [
             |r| r.version = 2,
             |r| r.build.engine = "other".into(),
             |r| r.host = None,
@@ -1144,6 +1160,15 @@ pub(in crate::paired) mod tests {
             |r| r.base_check.as_mut().unwrap().repetition += 1,
             |r| r.base_check.as_mut().unwrap().session = "another".into(),
             |r| r.base_check.as_mut().unwrap().loaded_with = None,
+            |r| r.base_check.as_mut().unwrap().store = None,
+            |r| {
+                let check = r.base_check.as_mut().unwrap();
+                check.store.as_mut().unwrap().mark.clear();
+            },
+            |r| {
+                let check = r.base_check.as_mut().unwrap();
+                check.store.as_mut().unwrap().mark = "g".repeat(64);
+            },
             |r| {
                 let check = r.base_check.as_mut().unwrap();
                 let loaded = check.loaded_with.as_mut().unwrap();

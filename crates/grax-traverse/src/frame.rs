@@ -149,6 +149,12 @@ pub(crate) struct FrameSnapshot {
     scope_base: usize,
 }
 
+impl FrameSnapshot {
+    pub(crate) fn slots(&self) -> &[EvalCell] {
+        &self.slots
+    }
+}
+
 pub(crate) fn cell_bytes(cell: &EvalCell, depth: usize) -> Result<usize, TraverseError> {
     Ok(match cell {
         EvalCell::Empty | EvalCell::NodeRef(_) | EvalCell::EdgeRef(_) => 0,

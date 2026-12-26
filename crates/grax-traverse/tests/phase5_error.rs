@@ -167,6 +167,8 @@ fn traverse_variant(e: &TraverseError) -> &'static str {
         TraverseError::Topology(_) => "Topology",
         TraverseError::WriteTooLarge(_) => "WriteTooLarge",
         TraverseError::Dangling(_) => "Dangling",
+        TraverseError::DanglingNode(_) => "DanglingNode",
+        TraverseError::DanglingEdge(_) => "DanglingEdge",
         TraverseError::NodeHasEdges(_) => "NodeHasEdges",
         TraverseError::SlotNotNode(_) => "SlotNotNode",
         TraverseError::SlotNotEntity(_) => "SlotNotEntity",

@@ -180,7 +180,7 @@ fn profile_rows_and_work() {
     owned1.close().unwrap();
 
     // Case 2: a-b-c(-a) two-hop `Both` walk that must skip reusing the first hop's own edge
-    // (ADR-040 whole-pattern uniqueness) — that skip is counted as work without producing a row.
+    // (ADR-040: a clause uses a relationship once) — that skip is counted as work without producing a row.
     let authority2 = TemporaryCleanupAuthority::new(
         TemporaryDatabaseTarget::reserve("rows-and-work-2").unwrap(),
     );

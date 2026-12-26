@@ -3,9 +3,9 @@
 
 mod support;
 
-use grax_core::{Direction, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId};
-use grax_storage::{SnapshotRead, TopologyReadProduct};
-use grax_topology::{Neighbors, StoreProductTopology, Topology, TopologyImpl};
+use grax_core::{Direction, EdgeId, MemoryGovernor, MemoryOwner, NodeId, PropMap, RelTypeId};
+use grax_storage::{SnapshotRead, StorageError, TopologyReadProduct};
+use grax_topology::{Neighbors, StoreProductTopology, Topology, TopologyError, TopologyImpl};
 use support::TempDb;
 
 const CURSOR_BYTES: usize = 4096;
@@ -128,5 +128,132 @@ fn local_stream_is_not_send() {
         assert_eq!((n_both, n_out), (4, 2));
         assert_eq!(raw.map(Result::unwrap).count(), 2);
     }
+    write.rollback();
+}
+
+/// Three relationships A->B (types 0, 0, 1), two B->A and a self-loop on A, with their ids in that
+/// creation order.
+fn build_pair(tmp: &TempDb) -> (NodeId, NodeId, Vec<EdgeId>) {
+    let db = tmp.db();
+    let node = || db.create_node(vec![], PropMap::new()).unwrap();
+    let (a, b) = (node(), node());
+    let edges = [
+        (a, b, 1),
+        (a, b, 0),
+        (a, b, 0),
+        (b, a, 0),
+        (b, a, 0),
+        (a, a, 0),
+    ]
+    .into_iter()
+    .map(|(src, dst, ty)| {
+        db.create_edge(src, dst, RelTypeId(ty), PropMap::new())
+            .unwrap()
+    })
+    .collect();
+    (a, b, edges)
+}
+
+fn assert_pair_streams<R: TopologyReadProduct>(read: R, a: NodeId, b: NodeId) {
+    let governor = MemoryGovernor::new(1 << 20);
+    let charged = || governor.in_use_by(MemoryOwner::Query);
+    let topo = StoreProductTopology::with_governor(read, governor.clone());
+    for (d, cursors) in [
+        (Direction::Outgoing, 1),
+        (Direction::Incoming, 1),
+        (Direction::Both, 2),
+    ] {
+        let mut stream = topo.edges_between(a, b, d, None).unwrap();
+        assert!(matches!(stream, Neighbors::Store(_)), "{d:?}");
+        assert_eq!(charged(), cursors * CURSOR_BYTES, "{d:?}");
+        stream.next().unwrap().unwrap();
+        assert_eq!(charged(), cursors * CURSOR_BYTES, "{d:?}");
+        for item in stream.by_ref() {
+            item.unwrap();
+        }
+        assert_eq!(charged(), 0, "{d:?}: released at the end, before drop");
+    }
+}
+
+#[test]
+fn a_pair_lookup_streams_and_is_charged() {
+    let tmp = TempDb::new("streaming-pair");
+    let (a, b, _) = build_pair(&tmp);
+    assert_pair_streams(tmp.db().snapshot_read().unwrap(), a, b);
+    let write = tmp.db().begin_write().unwrap();
+    assert_pair_streams(write.local_read(), a, b);
+    write.rollback();
+}
+
+fn assert_pair_refused<R: TopologyReadProduct>(read: R, a: NodeId, b: NodeId) {
+    let governor = MemoryGovernor::new(CURSOR_BYTES - 1);
+    let topo = StoreProductTopology::with_governor(read, governor.clone());
+    for d in [Direction::Outgoing, Direction::Incoming, Direction::Both] {
+        match topo.edges_between(a, b, d, None).map(drop) {
+            Err(TopologyError::Storage(StorageError::Resource(limit))) => {
+                assert_eq!(limit.owner, MemoryOwner::Query);
+                assert_eq!(limit.requested, CURSOR_BYTES);
+            }
+            other => panic!("expected a governor refusal for {d:?}, got {other:?}"),
+        }
+        assert_eq!(governor.in_use(), 0);
+    }
+}
+
+#[test]
+fn a_pair_lookup_is_refused_without_room_for_a_cursor() {
+    let tmp = TempDb::new("streaming-pair-refused");
+    let (a, b, _) = build_pair(&tmp);
+    assert_pair_refused(tmp.db().snapshot_read().unwrap(), a, b);
+    let write = tmp.db().begin_write().unwrap();
+    assert_pair_refused(write.local_read(), a, b);
+    write.rollback();
+}
+
+/// Every item, in stream order: outgoing before incoming, each by type and then relationship.
+fn assert_pair_items<R: TopologyReadProduct>(read: R, a: NodeId, b: NodeId, e: &[EdgeId]) {
+    use Direction::{Both, Incoming as In, Outgoing as Out};
+    let topo = StoreProductTopology::new(read);
+    let items = |from, into: NodeId, d, ty: Option<u32>| {
+        topo.edges_between(from, into, d, ty.map(RelTypeId))
+            .unwrap()
+            .map(|item| {
+                let item = item.unwrap();
+                assert_eq!(item.other, into);
+                (item.edge, item.ty.0, matches!(item.dir, Out))
+            })
+            .collect::<Vec<_>>()
+    };
+    let out = vec![(e[1], 0, true), (e[2], 0, true), (e[0], 1, true)];
+    let inc = vec![(e[3], 0, false), (e[4], 0, false)];
+    assert_eq!(items(a, b, Out, None), out);
+    assert_eq!(items(a, b, In, None), inc);
+    assert_eq!(items(a, b, Both, None), [out.clone(), inc.clone()].concat());
+    assert_eq!(items(a, b, Out, Some(1)), vec![(e[0], 1, true)]);
+    assert_eq!(items(a, b, Both, Some(0)), [&out[..2], &inc[..]].concat());
+    assert_eq!(items(a, a, Both, None), vec![(e[5], 0, true)]);
+    assert_eq!(items(a, a, Out, None), vec![(e[5], 0, true)]);
+    assert_eq!(items(a, a, In, None), vec![(e[5], 0, false)]);
+}
+
+#[test]
+fn a_pair_lookup_yields_each_direction_in_key_order() {
+    let tmp = TempDb::new("streaming-pair-items");
+    let (a, b, e) = build_pair(&tmp);
+    assert_pair_items(tmp.db().snapshot_read().unwrap(), a, b, &e);
+    let write = tmp.db().begin_write().unwrap();
+    assert_pair_items(write.local_read(), a, b, &e);
+    // A write's own relationship is in its local read.
+    let added = write
+        .create_edge(b, a, RelTypeId(1), PropMap::new())
+        .unwrap();
+    let topo = StoreProductTopology::new(write.local_read());
+    let got: Vec<_> = topo
+        .edges_between(a, b, Direction::Incoming, Some(RelTypeId(1)))
+        .unwrap()
+        .map(|item| item.unwrap().edge)
+        .collect();
+    assert_eq!(got, [added]);
+    drop(topo);
     write.rollback();
 }

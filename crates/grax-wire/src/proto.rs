@@ -14,13 +14,13 @@ use crate::codec::{check_health_identity, check_readiness, check_storage_health}
 use crate::plan::{canonical_time_coarse, NON_CANONICAL_TIME_COARSE};
 use crate::{
     WireCancelRequest, WireCancelResponse, WireCapabilityAdvertisement, WireCapabilityEntry,
-    WireCapabilityId, WireCapabilityMetadata, WireCell, WireControlMetadata, WireEdge,
-    WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireHealthResponse,
-    WireIndexJobState, WireMemoryPressure, WireNode, WirePath, WirePlanArg, WirePlanDocument,
-    WirePlanNode, WirePlanProfile, WireQueryHandle, WireReadiness, WireReadinessReason,
-    WireResponseBody, WireSchemaResponse, WireServiceState, WireStorageHealth,
-    WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope, WireTerminalReason,
-    WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_VALUE_BYTES,
+    WireCapabilityId, WireCapabilityMetadata, WireCell, WireConditionObserved, WireControlMetadata,
+    WireEdge, WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode,
+    WireHealthResponse, WireIndexJobState, WireMemoryPressure, WireNode, WirePath, WirePlanArg,
+    WirePlanDocument, WirePlanNode, WirePlanProfile, WireQueryHandle, WireReadiness,
+    WireReadinessHold, WireReadinessReason, WireResponseBody, WireSchemaResponse, WireServiceState,
+    WireStorageHealth, WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope,
+    WireTerminalReason, WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_VALUE_BYTES,
 };
 
 /// A statement-execution request (server-streaming `Run`).
@@ -520,6 +520,28 @@ pub struct HealthResponse {
     pub reasons: Vec<i32>,
     #[prost(uint64, tag = "17")]
     pub generation: u64,
+    #[prost(message, repeated, tag = "18")]
+    pub holds: Vec<ReadinessHold>,
+}
+
+/// A held condition, in [`HealthResponse`].
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReadinessHold {
+    #[prost(enumeration = "ReadinessReason", tag = "1")]
+    pub reason: i32,
+    #[prost(enumeration = "ConditionObserved", tag = "2")]
+    pub condition_observed: i32,
+    #[prost(uint64, tag = "3")]
+    pub remaining_ms: u64,
+}
+
+/// What was last observed of a held condition; `Unspecified` (0) is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum ConditionObserved {
+    Unspecified = 0,
+    Absent = 1,
+    Unknown = 2,
 }
 
 /// Whether the server should be given work; `Unspecified` (0) is rejected.
@@ -660,6 +682,7 @@ pub enum ErrorCode {
     SchedulerStopped = 39,
     StorageUnavailable = 40,
     NotPermitted = 41,
+    OutcomeUnknown = 42,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -710,6 +733,7 @@ pub fn wire_error_code_to_proto(code: WireErrorCode) -> ErrorCode {
         WireErrorCode::SchedulerStopped => ErrorCode::SchedulerStopped,
         WireErrorCode::StorageUnavailable => ErrorCode::StorageUnavailable,
         WireErrorCode::NotPermitted => ErrorCode::NotPermitted,
+        WireErrorCode::OutcomeUnknown => ErrorCode::OutcomeUnknown,
     }
 }
 
@@ -758,6 +782,7 @@ pub fn proto_error_code_to_wire(code: ErrorCode) -> Result<WireErrorCode, WireEr
         ErrorCode::SchedulerStopped => WireErrorCode::SchedulerStopped,
         ErrorCode::StorageUnavailable => WireErrorCode::StorageUnavailable,
         ErrorCode::NotPermitted => WireErrorCode::NotPermitted,
+        ErrorCode::OutcomeUnknown => WireErrorCode::OutcomeUnknown,
     })
 }
 
@@ -1030,7 +1055,34 @@ pub fn wire_health_to_proto(health: &WireHealthResponse) -> HealthResponse {
             .map(|&reason| wire_reason_to_proto(reason) as i32)
             .collect(),
         generation: health.generation,
+        holds: health.holds.iter().map(wire_hold_to_proto).collect(),
     }
+}
+
+fn wire_hold_to_proto(hold: &WireReadinessHold) -> ReadinessHold {
+    let observed = match hold.condition_observed {
+        WireConditionObserved::Absent => ConditionObserved::Absent,
+        WireConditionObserved::Unknown => ConditionObserved::Unknown,
+    };
+    ReadinessHold {
+        reason: wire_reason_to_proto(hold.reason) as i32,
+        condition_observed: observed as i32,
+        remaining_ms: hold.remaining_ms,
+    }
+}
+
+fn proto_hold_to_wire(hold: &ReadinessHold) -> Result<WireReadinessHold, WireError> {
+    let observed =
+        ConditionObserved::try_from(hold.condition_observed).map_err(|_| WireError::UnknownEnum)?;
+    Ok(WireReadinessHold {
+        reason: proto_reason_to_wire(hold.reason)?,
+        condition_observed: match observed {
+            ConditionObserved::Unspecified => return Err(WireError::UnknownEnum),
+            ConditionObserved::Absent => WireConditionObserved::Absent,
+            ConditionObserved::Unknown => WireConditionObserved::Unknown,
+        },
+        remaining_ms: hold.remaining_ms,
+    })
 }
 
 fn wire_readiness_to_proto(readiness: WireReadiness) -> Readiness {
@@ -1190,9 +1242,14 @@ pub fn proto_health_to_wire(health: &HealthResponse) -> Result<WireHealthRespons
             .map(|&reason| proto_reason_to_wire(reason))
             .collect::<Result<_, _>>()?,
         generation: health.generation,
+        holds: health
+            .holds
+            .iter()
+            .map(proto_hold_to_wire)
+            .collect::<Result<_, _>>()?,
     };
     check_health_identity(&health)?;
-    check_readiness(&health)?;
+    check_readiness(health.readiness, &health.reasons, &health.holds)?;
     Ok(health)
 }
 

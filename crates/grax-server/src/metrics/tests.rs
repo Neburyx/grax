@@ -3,18 +3,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use grax::{Database, ErrorCode, FailureSubject, SchedulerFailure, SchedulerFailures};
+use grax_storage::{IndexJobId, MemoryClassName};
+use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
+
 use super::catalogue::{Group, Kind, Signal, Unit, METRICS};
+use super::operator::{self, OperatorMetrics, RequestOutcome};
 use super::registry::{header, sample, Reading, Reason, Registry};
+use super::scheduler::{self, SchedulerReport};
+use crate::readiness::{HeldCondition, ObservedCondition, Reason as Served};
+use crate::{ExecutionService, OperationKind, ServerConfig};
 
 /// One parsed sample: name, labels unescaped, value.
 #[derive(Debug, Clone)]
-struct Sample {
+pub(super) struct Sample {
     name: String,
-    labels: BTreeMap<String, String>,
-    value: f64,
+    pub(super) labels: BTreeMap<String, String>,
+    pub(super) value: f64,
 }
 
-struct Exposition {
+pub(super) struct Exposition {
     types: BTreeMap<String, String>,
     helps: BTreeMap<String, String>,
     samples: Vec<Sample>,
@@ -73,7 +81,7 @@ fn parse_sample(line: &str) -> Sample {
 
 /// Parses `text`, holding it to the format: each metric's HELP and TYPE once and before its
 /// samples, its samples together, and no series twice.
-fn parse(text: &str) -> Exposition {
+pub(super) fn parse(text: &str) -> Exposition {
     assert!(text.ends_with('\n'));
     let mut found = Exposition {
         types: BTreeMap::new(),
@@ -110,7 +118,7 @@ fn parse(text: &str) -> Exposition {
 }
 
 impl Exposition {
-    fn named(&self, name: &str) -> Vec<&Sample> {
+    pub(super) fn named(&self, name: &str) -> Vec<&Sample> {
         self.samples
             .iter()
             .filter(|sample| sample.name == name)
@@ -155,6 +163,63 @@ fn distinct(signal: Signal) -> u64 {
         Signal::PhysicalBytes => 119,
         Signal::LiveTableFiles => 120,
         Signal::DiskFreeBytes => u64::MAX,
+        Signal::IndexGenerations(state) => 300 + state as u64,
+        Signal::IndexJobs(kind, status) => 310 + 10 * kind as u64 + status as u64,
+        Signal::BacklogGenerations => 330,
+        Signal::BacklogEntries => 331,
+        Signal::UnreadableCatalogRows => 332,
+        Signal::UnreadableJobRows => 333,
+        Signal::UnreadableCountRows => 334,
+        Signal::ClassInfo(class) => 400 + place(class),
+        Signal::ClassBound(class) => 410 + place(class),
+        Signal::ClassUsed(class) => 420 + place(class),
+        Signal::ClassSampledHighWater(class) => 430 + place(class),
+        Signal::ForegroundPeak => 440,
+        Signal::GovernorCeiling => 441,
+        Signal::GovernorInUse => 442,
+        Signal::GovernorPeak => 443,
+        Signal::QueryReserved => 444,
+        Signal::QueryReservedPeak => 445,
+        Signal::MemtableActive => 446,
+        Signal::MemtableUnflushed => 447,
+        Signal::MemtableRetained => 448,
+        Signal::ResidentBytes => 500,
+        Signal::PeakResidentBytes => 501,
+        Signal::OpenReads => 502,
+        Signal::OpenReadsMax => 503,
+        Signal::OldestReadAge => 504,
+        Signal::OldestSnapshotAge => 505,
+        Signal::RecoveryOpenTime => 506,
+        Signal::RecoveryLogBytes => 507,
+        Signal::HealthState(state) => 510 + state as u64,
+        Signal::BackgroundErrors => 508,
+        Signal::ReadinessIs(readiness) => 600 + readiness as u64,
+        Signal::ReasonHolds(reason) => 610 + reason as u64,
+        Signal::ReadinessGeneration => 630,
+        Signal::ServiceStateIs(state) => 640 + state as u64,
+        Signal::PressureIs(None) => 650,
+        Signal::PressureIs(Some(pressure)) => 651 + pressure as u64,
+        Signal::ObservedHealth(state) => 660 + state as u64,
+        Signal::HoldObserved(reason, observed) => {
+            670 + 2 * u64::from(reason == Served::MemoryPressure) + observed as u64
+        }
+        Signal::HoldRemaining(reason) => 680 + u64::from(reason == Served::MemoryPressure),
+        Signal::ResidentOverCeiling => 690,
+        Signal::PressureRaised(kind) => 520 + kind as u64,
+        Signal::DroppedLogRecords => 509,
+    }
+}
+
+fn place(class: MemoryClassName) -> u64 {
+    match class {
+        MemoryClassName::SharedCache => 0,
+        MemoryClassName::WriteBuffers => 1,
+        MemoryClassName::ForegroundWriteBatches => 2,
+        MemoryClassName::PinnedCachePressure => 3,
+        MemoryClassName::GovernedReadReservations => 4,
+        MemoryClassName::CompactionWork => 5,
+        MemoryClassName::NativeOverhead => 6,
+        other => panic!("a new class: {other:?}"),
     }
 }
 
@@ -194,6 +259,7 @@ fn a_fresh_registry_gives_no_value_and_says_every_series_is_not_sampled() {
         "exact_engine_memory_peak",
         "replayed_log_volume",
         "recovery_flush_count",
+        #[cfg(not(target_os = "linux"))]
         "process_resident_memory",
     ];
     assert_eq!(gaps, wanted);
@@ -251,6 +317,115 @@ fn every_series_shows_the_value_published_for_it() {
         "store_physical_bytes 119",
         "store_sst_count 120",
         "store_disk_free_bytes 18446744073709551615",
+        "store_index_generations{state=\"building\"} 300",
+        "store_index_generations{state=\"online\"} 301",
+        "store_index_generations{state=\"failed\"} 302",
+        "store_index_generations{state=\"dropping\"} 303",
+        "store_index_jobs{kind=\"create\",status=\"building\"} 310",
+        "store_index_jobs{kind=\"create\",status=\"online\"} 311",
+        "store_index_jobs{kind=\"create\",status=\"failed\"} 312",
+        "store_index_jobs{kind=\"create\",status=\"cancelled\"} 313",
+        "store_index_jobs{kind=\"create\",status=\"dropping\"} 314",
+        "store_index_jobs{kind=\"create\",status=\"removed\"} 315",
+        "store_index_jobs{kind=\"drop\",status=\"building\"} 320",
+        "store_index_jobs{kind=\"drop\",status=\"online\"} 321",
+        "store_index_jobs{kind=\"drop\",status=\"failed\"} 322",
+        "store_index_jobs{kind=\"drop\",status=\"cancelled\"} 323",
+        "store_index_jobs{kind=\"drop\",status=\"dropping\"} 324",
+        "store_index_jobs{kind=\"drop\",status=\"removed\"} 325",
+        "store_index_cleanup_backlog_generations 330",
+        "store_index_cleanup_backlog_entries 331",
+        "store_index_unreadable_rows{rows=\"catalog\"} 332",
+        "store_index_unreadable_rows{rows=\"count\"} 334",
+        "store_index_unreadable_rows{rows=\"job\"} 333",
+        "store_memory_class_info{class=\"shared_cache\",kind=\"capacity\"} 400",
+        "store_memory_class_info{class=\"write_buffers\",kind=\"soft_threshold\"} 401",
+        "store_memory_class_info{class=\"foreground_write_batches\",kind=\"configured_limit\"} 402",
+        "store_memory_class_info{class=\"pinned_cache_pressure\",kind=\"soft_capacity\"} 403",
+        "store_memory_class_info{class=\"governed_read_reservations\",kind=\"count_limit\"} 404",
+        "store_memory_class_info{class=\"compaction_work\",kind=\"none\"} 405",
+        "store_memory_class_info{class=\"native_overhead\",kind=\"none\"} 406",
+        "store_memory_bound_bytes{class=\"shared_cache\"} 410",
+        "store_memory_bound_bytes{class=\"write_buffers\"} 411",
+        "store_memory_bound_bytes{class=\"foreground_write_batches\"} 412",
+        "store_memory_bound_bytes{class=\"pinned_cache_pressure\"} 413",
+        "store_memory_bound_reads{class=\"governed_read_reservations\"} 414",
+        "store_memory_used_bytes{class=\"shared_cache\"} 420",
+        "store_memory_used_bytes{class=\"write_buffers\"} 421",
+        "store_memory_used_bytes{class=\"foreground_write_batches\"} 422",
+        "store_memory_used_bytes{class=\"pinned_cache_pressure\"} 423",
+        "store_memory_used_bytes{class=\"native_overhead\"} 426",
+        "store_memory_sampled_high_water_bytes{class=\"shared_cache\"} 430",
+        "store_memory_sampled_high_water_bytes{class=\"write_buffers\"} 431",
+        "store_memory_sampled_high_water_bytes{class=\"pinned_cache_pressure\"} 433",
+        "store_memory_sampled_high_water_bytes{class=\"native_overhead\"} 436",
+        "store_memory_peak_bytes{class=\"foreground_write_batches\"} 440",
+        "store_memory_ceiling_bytes 441",
+        "store_memory_governed_bytes 442",
+        "store_memory_governed_peak_bytes 443",
+        "store_query_reserved_bytes 444",
+        "store_query_reserved_peak_bytes 445",
+        "store_memtable_active_bytes 446",
+        "store_memtable_unflushed_bytes 447",
+        "store_memtable_retained_bytes 448",
+        "store_process_resident_bytes 500",
+        "store_process_resident_peak_bytes 501",
+        "store_open_reads 502",
+        "store_open_reads_max 503",
+        "store_oldest_read_age_seconds 504",
+        "store_oldest_snapshot_age_seconds 505",
+        "store_recovery_open_seconds 506",
+        "store_recovery_log_bytes_before_open 507",
+        "store_health_state{state=\"healthy\"} 510",
+        "store_health_state{state=\"stalled\"} 511",
+        "store_health_state{state=\"unknown\"} 512",
+        "store_health_state{state=\"write_unavailable\"} 513",
+        "store_health_state{state=\"failed\"} 514",
+        "store_background_errors 508",
+        "store_readiness{state=\"ready\"} 600",
+        "store_readiness{state=\"degraded\"} 601",
+        "store_readiness{state=\"not_ready\"} 602",
+        "store_readiness_reason{reason=\"lifecycle_failed\"} 610",
+        "store_readiness_reason{reason=\"stopped\"} 611",
+        "store_readiness_reason{reason=\"stopping\"} 612",
+        "store_readiness_reason{reason=\"draining\"} 613",
+        "store_readiness_reason{reason=\"storage_failed\"} 614",
+        "store_readiness_reason{reason=\"write_unavailable\"} 615",
+        "store_readiness_reason{reason=\"write_check_failing\"} 616",
+        "store_readiness_reason{reason=\"read_check_failing\"} 617",
+        "store_readiness_reason{reason=\"storage_unknown\"} 618",
+        "store_readiness_reason{reason=\"maintenance\"} 619",
+        "store_readiness_reason{reason=\"writer_stopped\"} 620",
+        "store_readiness_reason{reason=\"scheduler_stopped\"} 621",
+        "store_readiness_reason{reason=\"stalled\"} 622",
+        "store_readiness_reason{reason=\"memory_pressure\"} 623",
+        "store_readiness_reason{reason=\"scheduler_failing\"} 624",
+        "store_readiness_generation 630",
+        "store_service_state{state=\"running\"} 640",
+        "store_service_state{state=\"draining\"} 641",
+        "store_service_state{state=\"stopping\"} 642",
+        "store_service_state{state=\"stopped\"} 643",
+        "store_service_state{state=\"failed\"} 644",
+        "store_memory_pressure{state=\"clear\"} 651",
+        "store_memory_pressure{state=\"pressured\"} 652",
+        "store_memory_pressure{state=\"unknown\"} 650",
+        "store_observed_storage_health{state=\"healthy\"} 660",
+        "store_observed_storage_health{state=\"stalled\"} 661",
+        "store_observed_storage_health{state=\"unknown\"} 662",
+        "store_observed_storage_health{state=\"write_unavailable\"} 663",
+        "store_observed_storage_health{state=\"failed\"} 664",
+        "store_readiness_hold_condition_observed{condition=\"stalled\",observed=\"absent\"} 670",
+        "store_readiness_hold_condition_observed{condition=\"stalled\",observed=\"unknown\"} 671",
+        "store_readiness_hold_condition_observed{condition=\"memory_pressure\",observed=\"absent\"} 672",
+        "store_readiness_hold_condition_observed{condition=\"memory_pressure\",observed=\"unknown\"} 673",
+        "store_readiness_hold_remaining_seconds{condition=\"stalled\"} 680",
+        "store_readiness_hold_remaining_seconds{condition=\"memory_pressure\"} 681",
+        "store_resident_over_memory_ceiling 690",
+        "store_memory_pressure_raised{bound=\"governed\"} 520",
+        "store_memory_pressure_raised{bound=\"write_buffers\"} 521",
+        "store_memory_pressure_raised{bound=\"cache\"} 522",
+        "store_memory_pressure_raised{bound=\"pinned\"} 523",
+        "store_log_records_dropped_total 509",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -354,11 +529,83 @@ fn names_say_their_type_and_unit_and_no_engine() {
     }
     let filled = registry.render(start);
     for text in [filled, Registry::new().render(start)] {
-        let rest = text.replace("engine=\"rocksdb\"", "").to_lowercase();
-        // Whole words, as ordinary words can hold a brand's letters.
-        for word in rest.split(|c: char| !c.is_ascii_alphanumeric()) {
-            let brands = ["rocksdb", "redb", "leveldb", "sled", "lmdb"];
-            assert!(!brands.contains(&word), "{word}");
-        }
+        names_no_engine(&text);
     }
+
+    let operations = OperatorMetrics::default();
+    for kind in [OperationKind::Compaction, OperationKind::Backup] {
+        operations.started(kind);
+        operations.ended(kind, RequestOutcome::Succeeded, Duration::from_millis(1500));
+    }
+    let mut text = String::new();
+    operations.write(&mut text);
+    names_no_engine(&text);
+    let found = parse(&text);
+    assert_eq!(found.types.len(), operator::NAMES.len());
+    for (name, kind) in &found.types {
+        assert!(operator::NAMES.contains(&name.as_str()), "{name}");
+        assert!(name.starts_with("store_"), "{name}");
+        assert_eq!(name.ends_with("_total"), kind == "counter", "{name}");
+    }
+    let durations = found.named("store_operator_last_duration_seconds");
+    assert_eq!(durations.len(), 2);
+    assert_eq!(durations[0].value, 1.5);
+}
+
+/// The one place an engine may be named is the label of `store_engine_info`.
+fn names_no_engine(text: &str) {
+    let rest = text.replace("engine=\"rocksdb\"", "").to_lowercase();
+    // Whole words, as ordinary words can hold a brand's letters.
+    for word in rest.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let brands = ["rocksdb", "redb", "leveldb", "sled", "lmdb"];
+        assert!(!brands.contains(&word), "{word}");
+    }
+}
+
+/// The body as the route writes it: what the registry renders, then the scheduler's families.
+#[tokio::test]
+async fn the_whole_answer_of_the_route_parses_and_names_no_engine() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("metrics-body").unwrap());
+    let database =
+        OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let service =
+        ExecutionService::start(database.handle().clone(), ServerConfig::default()).unwrap();
+    service.first_observation().await;
+    let mut snapshot = service.readiness();
+    snapshot.evaluation.held = [Served::Stalled, Served::MemoryPressure]
+        .map(|reason| HeldCondition {
+            reason,
+            observed: ObservedCondition::Absent,
+            remaining: Duration::from_secs(1),
+        })
+        .to_vec();
+    let report = SchedulerReport {
+        failures: SchedulerFailures {
+            entries: vec![SchedulerFailure {
+                subject: FailureSubject::Job(IndexJobId(1)),
+                code: ErrorCode::WriteTooLarge,
+                consecutive: 1,
+            }],
+            truncated: false,
+            ended_by: Some(ErrorCode::IoError),
+        },
+        segments_started: 1,
+        idle_waits: 1,
+    };
+
+    let registry = Registry::new();
+    let start = Instant::now();
+    for group in Group::ALL {
+        registry.publish(group, start, |_| Reading::Partial(1));
+    }
+    let mut body = registry.render_with(start, Some(&snapshot));
+    scheduler::write(&mut body, snapshot.scheduler, Some(&report));
+    let found = parse(&body);
+    assert!(found.types.keys().all(|name| name.starts_with("store_")));
+    assert_eq!(found.named("store_scheduler_failing_subjects").len(), 1);
+    assert!(!found.named("store_readiness").is_empty());
+    assert!(!found.named("store_scheduler_state").is_empty());
+    names_no_engine(&body);
+    crate::shutdown(service).await.unwrap();
 }

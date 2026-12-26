@@ -26,12 +26,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{BinaryOp, Expr, ExprKind};
+use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
 use crate::bind::{
     BoundCreateClause, BoundCreateIndexStatement, BoundDeleteClause, BoundDropIndexStatement,
     BoundLabel, BoundNode, BoundParsedStatement, BoundPatternGraph, BoundProjection, BoundPropKey,
     BoundQuery, BoundRelType, BoundRemoveClause, BoundSegment, BoundSetClause, BoundStatement,
-    BoundValueAnchor, BoundValueAnchorSource, BoundWriteClause, NodeBinding, Slot,
+    BoundValueAnchor, BoundValueAnchorSource, BoundWriteClause, IndependentAnchorAdmission,
+    NodeBinding, Slot,
 };
 use crate::optimize::{
     match_pushed_equality, match_pushed_prefix, match_pushed_range, referenced_slots,
@@ -78,6 +79,8 @@ pub struct LogicalRelationship {
     pub from: Slot,
     pub to: Slot,
     pub span: Span,
+    /// The `MATCH` clause that wrote it, see [`crate::BoundEdge::clause`].
+    pub clause: u32,
 }
 
 /// What kind of seed a [`PlanStep::Seed`] is. Orthogonal to
@@ -196,6 +199,9 @@ impl PatternGraphPlan {
     /// so continuing to search would be wasted work at best and silently wrong — an unrestricted
     /// scan, not an empty one — at worst if a caller forgot to check labels specifically). Physical
     /// lowering (`crate::physical`) is that later slice.
+    ///
+    /// A relationship whose range starts at zero is not counted: it matches its start node with no
+    /// relationship, whatever it names.
     pub fn has_unknown_name(&self) -> bool {
         self.scans.iter().any(|s| {
             s.labels.iter().any(|l| matches!(l, BoundLabel::Unknown(_)))
@@ -203,10 +209,12 @@ impl PatternGraphPlan {
                     .iter()
                     .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
         }) || self.relationships.iter().any(|e| {
-            matches!(e.rel_type, BoundRelType::Unknown(_))
-                || e.prop_filters
-                    .iter()
-                    .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
+            // A range that starts at zero matches its start node with no relationship at all.
+            !e.var_length.as_ref().is_some_and(|v| v.min == Some(0))
+                && (matches!(e.rel_type, BoundRelType::Unknown(_))
+                    || e.prop_filters
+                        .iter()
+                        .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_))))
         })
     }
 }
@@ -254,9 +262,8 @@ pub const INDEPENDENT_ANCHOR_UNSUPPORTED: &str = "this independently anchored sh
 ///
 /// Core-P6B sub-slice 4b Pass 6 changed the Passes 1-5 outcome into an internal-inconsistency guard.
 /// The generator now executes, so the only
-/// way to reach this is a source shape arriving at `compile_op` that
-/// [`crate::bind`]'s own `bind_unwind_source` should already have rejected, or a base variable
-/// missing from its own segment scope. Both are impossible by construction; this refuses rather
+/// way to reach this is a source variable missing from its own segment scope, which binding makes
+/// impossible; this refuses rather
 /// than panicking, matching `Compiler::write_txn`'s own deflect-don't-panic discipline for a state
 /// the binder is supposed to make unreachable.
 pub const APPLY_UNWIND_SOURCE_UNRESOLVED: &str =
@@ -274,6 +281,8 @@ pub enum LogicalPlan {
     /// for an ordinary pattern).
     Unsupported {
         reason: &'static str,
+        /// As [`crate::PhysicalOp::Unsupported`]'s own field.
+        unindexed: Vec<(BoundLabel, BoundPropKey)>,
         driving: Option<Box<LogicalPlan>>,
         span: Span,
     },
@@ -465,6 +474,7 @@ fn lower_pattern_graph(graph: &BoundPatternGraph) -> PatternGraphPlan {
                 from: e.from,
                 to: e.to,
                 span: e.span,
+                clause: e.clause,
             })
             .collect(),
         order: Vec::new(),
@@ -1041,23 +1051,13 @@ fn pattern_components(nodes: impl Iterator<Item = Slot>, edges: &[(Slot, Slot)])
 /// the naive, pre-pushdown shape; `crate::optimize::push_down_filters` is what splits this back
 /// apart and relocates what it can.
 fn combine_match_where(seg: &BoundSegment) -> Option<Expr> {
-    seg.matches
+    let wheres: Vec<_> = seg
+        .matches
         .iter()
         .filter_map(|m| m.where_clause.clone())
-        .reduce(|acc, e| {
-            let span = Span::new(
-                acc.span.start.min(e.span.start),
-                acc.span.end.max(e.span.end),
-            );
-            Expr {
-                kind: ExprKind::Binary {
-                    op: BinaryOp::And,
-                    lhs: Box::new(acc),
-                    rhs: Box::new(e),
-                },
-                span,
-            }
-        })
+        .map(|e| (e, 1))
+        .collect();
+    (!wheres.is_empty()).then(|| balanced_chain(BinaryOp::And, wheres).0)
 }
 
 fn wrap_write(input: LogicalPlan, write: &BoundWriteClause) -> LogicalPlan {
@@ -1177,11 +1177,53 @@ fn wrap_projection_tail(mut base: LogicalPlan, proj: &BoundProjection) -> Logica
 }
 
 fn value_anchor_source_slot(anchor: &BoundValueAnchor) -> Slot {
-    match &anchor.source {
+    source_slot(&anchor.source)
+}
+
+fn source_slot(source: &BoundValueAnchorSource) -> Slot {
+    match source {
         BoundValueAnchorSource::OtherSlot(slot)
         | BoundValueAnchorSource::OtherField { slot, .. }
         | BoundValueAnchorSource::NodeProperty { slot, .. } => *slot,
     }
+}
+
+/// The pairs for the first node anchored on a property name that no node has yet, which therefore
+/// no index covers. Empty when an index would not serve the statement either: a segment's own
+/// `UNWIND` drives a seek only by values from its own slot.
+fn unknown_anchor_properties(
+    pattern: &BoundPatternGraph,
+    admission: &IndependentAnchorAdmission,
+    unwound: Option<Slot>,
+) -> Vec<(BoundLabel, BoundPropKey)> {
+    let elsewhere = admission
+        .unknown_properties
+        .iter()
+        .any(|(_, _, source)| unwound.is_some_and(|slot| source_slot(source) != slot));
+    if !admission.value_anchors.is_empty() || elsewhere {
+        return Vec::new();
+    }
+    let pairs_of = |slot: Slot| -> Vec<_> {
+        admission
+            .unknown_properties
+            .iter()
+            .filter(|(target, _, _)| *target == slot)
+            .flat_map(|(_, name, _)| {
+                pattern
+                    .nodes
+                    .iter()
+                    .filter(move |node| node.slot == slot)
+                    .flat_map(|node| node.labels.iter())
+                    .map(move |label| (label.clone(), BoundPropKey::Unknown(name.clone())))
+            })
+            .collect()
+    };
+    admission
+        .unknown_properties
+        .iter()
+        .map(|(slot, _, _)| pairs_of(*slot))
+        .find(|pairs| !pairs.is_empty())
+        .unwrap_or_default()
 }
 
 fn lower_segment(segments: &[BoundSegment], idx: usize) -> LogicalPlan {
@@ -1272,6 +1314,11 @@ fn lower_segment(segments: &[BoundSegment], idx: usize) -> LogicalPlan {
                 } else {
                     LogicalPlan::Unsupported {
                         reason: INDEPENDENT_ANCHOR_UNSUPPORTED,
+                        unindexed: unknown_anchor_properties(
+                            &seg.pattern,
+                            admission,
+                            seg.unwind.as_ref().map(|unwind| unwind.slot),
+                        ),
                         driving,
                         span: admission.span,
                     }
@@ -1442,6 +1489,7 @@ mod applyseek_classifier_tests {
             span: Span::new(0, 0),
             bridge: None,
             value_anchors: Vec::new(),
+            unknown_properties: Vec::new(),
         }
     }
 

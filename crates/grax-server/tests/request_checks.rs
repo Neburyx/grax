@@ -18,14 +18,17 @@ use grax_wire::{
 mod support;
 
 /// Every route: its pattern as the router has it, and a path that matches it.
-const ROUTES: [(&str, &str); 7] = [
+const ROUTES: [(&str, &str); 10] = [
     ("/query", "/query"),
     ("/query/cancel", "/query/cancel"),
     ("/health", "/health"),
+    ("/ready", "/ready"),
     ("/metrics", "/metrics"),
     ("/indexes", "/indexes"),
     ("/index-jobs/{id}", "/index-jobs/1"),
     ("/schema", "/schema"),
+    ("/admin/compaction", "/admin/compaction"),
+    ("/admin/backup", "/admin/backup"),
 ];
 const UNROUTED: &str = "/nothing";
 
@@ -108,7 +111,11 @@ fn send(address: SocketAddr, method: &str, path: &str, headers: &[&str], body: &
     }
     request.push_str("\r\n");
     request.push_str(body);
+    exchange(address, &request)
+}
 
+/// Send the whole of `request`, which asks to close, and read the answer.
+fn exchange(address: SocketAddr, request: &str) -> Answer {
     let mut stream = connect(address);
     stream.write_all(request.as_bytes()).expect("write");
     let mut answer = String::new();
@@ -187,20 +194,31 @@ fn a_write_needs_the_json_content_type() {
 #[test]
 fn a_refusal_does_not_wait_for_the_body() {
     against_a_listener("checks-unread", |address| {
-        let mut stream = connect(address);
-        stream
-            .write_all(
-                b"POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n\
-                  Content-Length: 10\r\n\r\n",
-            )
-            .expect("write the head only");
-        // No byte of the body is sent and the connection stays open: a server that read the body
-        // first would not answer within the timeout.
-        let mut status = String::new();
-        BufReader::new(&stream)
-            .read_line(&mut status)
-            .expect("an answer");
-        assert!(status.starts_with("HTTP/1.1 415"), "{status}");
+        for (lines, expected) in [
+            ("Host: localhost\r\nContent-Type: text/plain", "415"),
+            (
+                "Host: evil.example\r\nContent-Type: application/json",
+                "403",
+            ),
+            (
+                "Host: localhost\r\nOrigin: null\r\nContent-Type: application/json",
+                "403",
+            ),
+        ] {
+            let mut stream = connect(address);
+            let head = format!("POST /query HTTP/1.1\r\n{lines}\r\nContent-Length: 10\r\n\r\n");
+            stream.write_all(head.as_bytes()).expect("write the head");
+            // No byte of the body is sent and the connection stays open: a server that read the
+            // body first would not answer within the timeout.
+            let mut status = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut status)
+                .expect("an answer");
+            assert!(
+                status.starts_with(&format!("HTTP/1.1 {expected}")),
+                "{status}"
+            );
+        }
     });
 }
 
@@ -283,6 +301,184 @@ fn a_refusal_writes_the_access_line_of_any_request() {
     });
 }
 
+/// One exchange with exactly the header lines given: neither `Host` nor a type is added.
+fn send_bare(address: SocketAddr, method: &str, target: &str, lines: &[&str]) -> Answer {
+    let mut request =
+        format!("{method} {target} HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n");
+    for line in lines {
+        request.push_str(line);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    exchange(address, &request)
+}
+
+/// Assert that `lines` are refused as not permitted, on every route and for reads and writes.
+fn assert_not_permitted(address: SocketAddr, lines: &[&str]) {
+    let paths = ROUTES.iter().map(|(_, path)| *path).chain([UNROUTED]);
+    for path in paths {
+        for method in ["GET", "POST", "DELETE", "OPTIONS"] {
+            let lines: Vec<_> = lines.iter().copied().chain([JSON]).collect();
+            let answer = send_bare(address, method, path, &lines);
+            assert_eq!(answer.status, 403, "{method} {path} {lines:?}");
+            assert!(
+                answer.body.contains("\"code\":\"NOT_PERMITTED\""),
+                "{}",
+                answer.body
+            );
+            answer.assert_protected("a refusal");
+        }
+    }
+}
+
+#[test]
+fn a_host_that_is_an_address_or_localhost_is_accepted() {
+    against_a_listener("checks-host-accepted", |address| {
+        for host in [
+            "localhost",
+            "LocalHost.",
+            "localhost:7474",
+            "127.0.0.1",
+            "127.0.0.1:1",
+            "10.1.2.3:7474",
+            "[::1]",
+            "[::1]:7474",
+        ] {
+            let line = format!("Host: {host}");
+            let answer = send_bare(address, "GET", "/health", &[&line]);
+            assert_eq!(answer.status, 200, "{host}");
+        }
+    });
+}
+
+#[test]
+fn any_other_host_is_refused_on_every_route() {
+    against_a_listener("checks-host-refused", |address| {
+        let refused: [&[&str]; 12] = [
+            &[],
+            &["Host: localhost", "Host: localhost"],
+            &["Host: localhost", "Host: evil.example"],
+            &["Host:"],
+            &["Host: evil.example:7474"],
+            &["Host: localhost.evil.example"],
+            &["Host: 127.0.0.1.evil.example"],
+            &["Host: localhost@evil.example"],
+            &["Host: evil.example@127.0.0.1"],
+            &["Host: localhost:port"],
+            &["Host: 127.1"],
+            &["Host: ::1"],
+        ];
+        for lines in refused {
+            assert_not_permitted(address, lines);
+        }
+        // A target that names a server must name the one `Host` does.
+        for (target, status) in [
+            ("http://evil.example/health", 403),
+            ("http://127.0.0.1/health", 403),
+            ("http://localhost/health", 200),
+        ] {
+            let answer = send_bare(address, "GET", target, &["Host: localhost"]);
+            assert_eq!(answer.status, status, "{target}");
+        }
+    });
+}
+
+/// `POST /query` that creates one node, with the header lines given and no others.
+fn create_with(address: SocketAddr, lines: &[&str]) -> Answer {
+    let body = query("CREATE (:Written)", WireFramingPreference::Json);
+    let mut request = format!(
+        "POST /query HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for line in lines {
+        request.push_str(line);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    request.push_str(&body);
+    exchange(address, &request)
+}
+
+#[test]
+fn a_request_with_an_origin_is_refused_on_every_route() {
+    against_a_listener("checks-origin", |address| {
+        for origins in [
+            &["Origin: null"][..],
+            &["Origin:"],
+            &["Origin: http://evil.example"],
+            // The one the request is addressed to is refused like any other.
+            &["Origin: http://localhost:7474"],
+            &["Origin: https://localhost:7474"],
+            &["Origin: http://localhost:7475"],
+            &["Origin: http://localhost"],
+            &["Origin: http://127.0.0.1:7474"],
+            &["Origin: localhost:7474"],
+            &["Origin: http://localhost:7474/"],
+            &["Origin: http://localhost:7474/console"],
+            &["Origin: http://localhost:7474, http://localhost:7474"],
+            &[
+                "Origin: http://localhost:7474",
+                "Origin: http://localhost:7474",
+            ],
+            &["Origin: http://localhost:7474", "Origin: null"],
+        ] {
+            let lines: Vec<_> = ["Host: localhost:7474"]
+                .into_iter()
+                .chain(origins.iter().copied())
+                .collect();
+            assert_not_permitted(address, &lines);
+            for content_type in [JSON, "Content-Type: text/plain"] {
+                let lines: Vec<_> = lines.iter().copied().chain([content_type]).collect();
+                let answer = create_with(address, &lines);
+                assert_eq!(answer.status, 403, "{lines:?}");
+                answer.assert_protected("an origin");
+            }
+        }
+        assert_written(address, 0);
+    });
+}
+
+#[test]
+fn the_server_name_is_required_over_http2_too() {
+    against_a_listener("checks-h2-name", |address| {
+        for (names, permitted) in [
+            (&[(":authority", "localhost")][..], true),
+            (&[(":authority", "[::1]:7474")], true),
+            (&[("host", "127.0.0.1")], true),
+            (&[(":authority", "localhost"), ("host", "localhost")], true),
+            (&[(":authority", "evil.example")], false),
+            (
+                &[(":authority", "localhost"), ("host", "evil.example")],
+                false,
+            ),
+            (
+                &[(":authority", "evil.example"), ("host", "localhost")],
+                false,
+            ),
+            (&[("host", "localhost"), ("host", "localhost")], false),
+            (&[], false),
+            (
+                &[
+                    (":authority", "localhost:7474"),
+                    ("origin", "http://localhost:7474"),
+                ],
+                false,
+            ),
+        ] {
+            let body = query("RETURN 1 AS n", WireFramingPreference::Json);
+            let mut headers = names.to_vec();
+            headers.push(("content-type", "application/json"));
+            let (_, answer) = send_h2_with(address, &headers, &body);
+            let expected = if permitted {
+                "\"rows\":[[1]]"
+            } else {
+                "\"code\":\"NOT_PERMITTED\""
+            };
+            assert!(answer.contains(expected), "{names:?}: {answer}");
+        }
+    });
+}
+
 /// `text` as HPACK writes a string in an answer (RFC 7541, appendix B), for the letters used here.
 fn huffman(text: &str) -> Vec<u8> {
     let (mut bytes, mut held, mut length) = (Vec::new(), 0_u32, 0);
@@ -309,6 +505,12 @@ fn huffman(text: &str) -> Vec<u8> {
 /// One `POST /query` over HTTP/2 without TLS, written by hand: the header block and the data of
 /// the answer.
 fn send_h2(address: SocketAddr, content_type: &str, body: &str) -> (Vec<u8>, String) {
+    let headers = [(":authority", "localhost"), ("content-type", content_type)];
+    send_h2_with(address, &headers, body)
+}
+
+/// [`send_h2`] with the headers that follow the method, scheme and path given.
+fn send_h2_with(address: SocketAddr, headers: &[(&str, &str)], body: &str) -> (Vec<u8>, String) {
     const DATA: u8 = 0;
     const HEADERS: u8 = 1;
     const SETTINGS: u8 = 4;
@@ -324,13 +526,12 @@ fn send_h2(address: SocketAddr, content_type: &str, body: &str) -> (Vec<u8>, Str
     }
 
     let mut block = Vec::new();
-    for (name, value) in [
+    let first = [
         (":method", "POST"),
         (":scheme", "http"),
         (":path", "/query"),
-        (":authority", "localhost"),
-        ("content-type", content_type),
-    ] {
+    ];
+    for (name, value) in first.iter().chain(headers).copied() {
         // A literal header, with neither a table nor compression.
         block.push(0);
         for text in [name, value] {

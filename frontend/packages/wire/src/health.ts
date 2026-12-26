@@ -44,6 +44,7 @@ export const READINESS_REASONS = [
   'memory_pressure',
   'scheduler_failing',
 ] as const;
+export const CONDITIONS_OBSERVED = ['absent', 'unknown'] as const;
 
 const LIMITS = {
   entries: 64,
@@ -68,6 +69,15 @@ export type StorageHealth = {
 
 export type ReadinessReason = (typeof READINESS_REASONS)[number];
 
+/** A condition that is no longer seen but has not yet been clear for long enough. */
+export type ReadinessHold = {
+  reason: ReadinessReason;
+  conditionObserved: (typeof CONDITIONS_OBSERVED)[number];
+  remainingMs: bigint;
+};
+
+export type Readiness = Pick<Health, 'readiness' | 'reasons' | 'holds' | 'generation'>;
+
 export type Health = {
   state: (typeof SERVICE_STATES)[number];
   activeReads: bigint;
@@ -86,6 +96,8 @@ export type Health = {
   reasons: ReadinessReason[];
   /** Within one run of the server, answers of one generation say the same; a restart starts again. */
   generation: bigint;
+  /** In the order of `reasons`; a reason without an entry is active or could not be read. */
+  holds: ReadinessHold[];
 };
 
 const refuse = () => new WireError('invalid-metadata');
@@ -178,6 +190,32 @@ function verdictOf(text: string, answer: Node, list: Node) {
   return { readiness, reasons };
 }
 
+/** Each of a listed reason that can be held, in the order of the reasons, with time left. */
+function holdsOf(text: string, node: Node, listed: ReadinessReason[]): ReadinessHold[] {
+  let after = -1;
+  return itemsOf(node).map((each) => {
+    const members = only(objectOf(text, each), 'reason', 'condition_observed', 'remaining_ms');
+    const reason = known(text, member(members, 'reason'), READINESS_REASONS);
+    const observed = member(members, 'condition_observed');
+    const conditionObserved = known(text, observed, CONDITIONS_OBSERVED);
+    const remainingMs = unsigned(text, member(members, 'remaining_ms'), U64_MAX);
+    const at = listed.indexOf(reason);
+    const held = reason === 'stalled' || reason === 'memory_pressure';
+    if (!held || at <= after || remainingMs === 0n) throw refuse();
+    after = at;
+    return { reason, conditionObserved, remainingMs };
+  });
+}
+
+/** The `GET /ready` document: the readiness members of `Health`, each required. */
+export function decodeReadiness(text: string): Readiness {
+  const members = versioned(text, 'readiness', 'reasons', 'holds', 'generation');
+  const verdict = verdictOf(text, member(members, 'readiness'), member(members, 'reasons'));
+  const generation = unsigned(text, member(members, 'generation'), U64_MAX);
+  const holds = holdsOf(text, member(members, 'holds'), verdict.reasons);
+  return { ...verdict, holds, generation };
+}
+
 export function decodeHealth(text: string): Health {
   const members = versioned(
     text,
@@ -197,6 +235,7 @@ export function decodeHealth(text: string): Health {
     'readiness',
     'reasons',
     'generation',
+    'holds',
   );
   const u64 = (name: string) => unsigned(text, member(members, name), U64_MAX);
   // Before the health fields, so that a newer advertisement is reported as such whatever they hold.
@@ -214,7 +253,7 @@ export function decodeHealth(text: string): Health {
     if (value === 0n) throw refuse();
     return value;
   };
-  return {
+  const answered = {
     state: known(text, member(members, 'state'), SERVICE_STATES),
     activeReads: u64('active_reads'),
     activeWrites: u64('active_writes'),
@@ -231,4 +270,5 @@ export function decodeHealth(text: string): Health {
     ...verdictOf(text, member(members, 'readiness'), member(members, 'reasons')),
     generation: u64('generation'),
   };
+  return { ...answered, holds: holdsOf(text, member(members, 'holds'), answered.reasons) };
 }

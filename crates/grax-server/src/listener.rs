@@ -45,6 +45,7 @@ use tokio::net::TcpListener;
 
 use crate::grpc::{spawn_grpc_listener, GrpcConfig, GrpcListenerError};
 use crate::http::{router_with_request_limit, DEFAULT_MAX_REQUEST_BYTES};
+use crate::write_limit::{ConnectionHandle, WriteLimitedListener};
 use crate::ExecutionService;
 
 /// The dedicated HTTP-listener configuration (Design Decision D7) — separate from the transport-neutral
@@ -362,6 +363,17 @@ pub async fn bind_listener(cfg: &HttpConfig) -> Result<(TcpListener, SocketAddr)
     Ok((listener, real_addr))
 }
 
+/// The router of a listener opened with `cfg`. It answers the operator's requests only where no
+/// address but a loopback one can be bound.
+fn router_of(service: Arc<ExecutionService>, cfg: &HttpConfig) -> axum::Router {
+    router_with_request_limit(
+        service,
+        cfg.max_response_bytes,
+        cfg.max_request_bytes,
+        !cfg.allow_insecure_remote,
+    )
+}
+
 /// The one graceful `axum::serve` composition shared by [`serve_http`] and [`spawn_http_listener`]
 /// (Phase 5 Slice 20.2-S3j, eager-subscribe fix). This is deliberately a PLAIN (non-`async`) function
 /// that RETURNS the composed future rather than awaiting it: the subscribe to `service`'s S3i
@@ -385,9 +397,18 @@ fn build_http_graceful(
     cfg: &HttpConfig,
 ) -> impl std::future::Future<Output = Result<(), ListenerError>> + Send + 'static {
     let mut receiver = service.listener_control().subscribe(); // EAGER: runs when this fn is called, before router build, before the caller can spawn/return
-    let router = router_with_request_limit(service, cfg.max_response_bytes, cfg.max_request_bytes);
-    let served = axum::serve(listener, router.into_make_service())
-        .with_graceful_shutdown(async move { receiver.wait_for_stop().await }); // async move OWNS receiver (Send+'static)
+    let listener = WriteLimitedListener {
+        listener,
+        limit: service.slow_client_timeout(),
+        listeners: service.listener_control().clone(),
+        stopping_limit: service.stopping_limit(),
+    };
+    let router = router_of(service, cfg);
+    let served = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<ConnectionHandle>(),
+    )
+    .with_graceful_shutdown(async move { receiver.wait_for_stop().await }); // async move OWNS receiver (Send+'static)
     async move { served.await.map_err(ListenerError::Io) }
 }
 
@@ -425,15 +446,24 @@ fn build_http_graceful_observed(
     stop_observed: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> impl std::future::Future<Output = Result<(), ListenerError>> + Send + 'static {
     let mut receiver = service.listener_control().subscribe(); // EAGER: runs when this fn is called, before router build, before the caller can spawn/return
-    let router = router_with_request_limit(service, cfg.max_response_bytes, cfg.max_request_bytes);
-    let served =
-        axum::serve(listener, router.into_make_service()).with_graceful_shutdown(async move {
-            // async move OWNS receiver (Send+'static)
-            receiver.wait_for_stop().await;
-            if let Some(tx) = stop_observed {
-                let _ = tx.send(());
-            }
-        });
+    let listener = WriteLimitedListener {
+        listener,
+        limit: service.slow_client_timeout(),
+        listeners: service.listener_control().clone(),
+        stopping_limit: service.stopping_limit(),
+    };
+    let router = router_of(service, cfg);
+    let served = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<ConnectionHandle>(),
+    )
+    .with_graceful_shutdown(async move {
+        // async move OWNS receiver (Send+'static)
+        receiver.wait_for_stop().await;
+        if let Some(tx) = stop_observed {
+            let _ = tx.send(());
+        }
+    });
     async move { served.await.map_err(ListenerError::Io) }
 }
 
@@ -463,6 +493,47 @@ pub async fn serve_http(
     build_http_graceful(listener, service, &cfg).await
 }
 
+#[cfg(feature = "host-selectors")]
+use crate::host::seam_texts;
+
+/// A failure a test of the built server asks of the HTTP listener.
+#[cfg(feature = "host-selectors")]
+#[derive(Clone, Copy)]
+pub(crate) enum ListenerFault {
+    /// Its task panics while the server serves.
+    Panic,
+    /// It serves, and when it has been stopped its task ends in an error.
+    FailAtJoin,
+}
+
+#[cfg(feature = "host-selectors")]
+thread_local! {
+    static FAULT: std::cell::Cell<Option<ListenerFault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Have the next HTTP listener this thread binds fail so.
+#[cfg(feature = "host-selectors")]
+pub(crate) fn arm_fault(fault: ListenerFault) {
+    FAULT.set(Some(fault));
+}
+
+#[cfg(feature = "host-selectors")]
+async fn with_fault(
+    fault: Option<ListenerFault>,
+    serving: impl std::future::Future<Output = Result<(), ListenerError>>,
+) -> Result<(), ListenerError> {
+    if matches!(fault, Some(ListenerFault::Panic)) {
+        panic!("{}", seam_texts::LISTENER_PANIC);
+    }
+    serving.await?;
+    match fault {
+        Some(_) => Err(ListenerError::Io(std::io::Error::other(
+            seam_texts::LISTENER_JOIN_FAILURE,
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Bind (via [`bind_listener`], synchronously with respect to this async caller — this does not
 /// return until the bind has succeeded) and spawn the same graceful serve composition [`serve_http`]
 /// uses, returning immediately with a separate [`HttpListenerJoin`] (Phase 5 Slice 20.2-S3j). Uses
@@ -487,6 +558,8 @@ pub(crate) async fn spawn_http_listener(
 ) -> Result<HttpListenerJoin, ListenerError> {
     let (listener, addr) = bind_listener(&cfg).await?;
     let graceful = build_http_graceful(listener, service, &cfg); // subscribe + router build run HERE, synchronously
+    #[cfg(feature = "host-selectors")]
+    let graceful = with_fault(FAULT.take(), graceful);
     #[cfg(test)]
     let graceful = async move {
         assert!(

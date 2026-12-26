@@ -89,7 +89,9 @@ impl Store {
     }
 
     /// Fails one commit for want of space, after which the store refuses every write. The write
-    /// that failed was not refused: it may have been stored, and keeps its own code.
+    /// that failed was not refused. The fault stands for a failure ahead of the engine's commit, so
+    /// it keeps its own code; a failure of that commit itself would be answered
+    /// `OUTCOME_UNKNOWN`.
     async fn stop_taking_writes(&self) {
         self.plan.arm_next_commit_failure_with_status(
             FaultStatusKind::Io,
@@ -102,6 +104,7 @@ impl Store {
 
     async fn send(&self, method: &str, uri: &str, body: String) -> (StatusCode, String) {
         let request = Request::builder()
+            .header("host", "localhost")
             .method(method)
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")

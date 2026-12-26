@@ -10,13 +10,24 @@ import {
   decodeIndexJob,
   decodeIndexList,
   decodeQueryHandle,
+  decodeReadiness,
   decodeRequestedDeadline,
   decodeSchema,
   ERROR_CODES,
   WireError,
   type WireErrorKind,
 } from '../src/index.ts';
-import { type Change, FLAT, HEALTH, JOB, OVER_U64, object, SCHEMA, U64 } from './text.ts';
+import {
+  type Change,
+  FLAT,
+  HEALTH,
+  JOB,
+  OVER_U64,
+  object,
+  READINESS,
+  SCHEMA,
+  U64,
+} from './text.ts';
 
 const versioned = (members: Change, change: Change = {}) =>
   object({ format_version: '3', ...members, ...change });
@@ -47,7 +58,7 @@ describe('flat error', () => {
       refuses(decodeErrorResponse, flat({ message }), 'non-canonical-message');
     }
     refuses(decodeErrorResponse, flat({ message: 'null' }), 'invalid-member');
-    expect(ERROR_CODES).toHaveLength(41);
+    expect(ERROR_CODES).toHaveLength(42);
   });
 
   it('has none of the members of a terminal error', () => {
@@ -67,6 +78,30 @@ describe('flat error', () => {
     let deep = operator('');
     for (let level = 0; level < 65; level++) deep = operator('', deep);
     refuses(decodeErrorResponse, flat({ partial_plan: plan(deep) }), 'nesting-too-deep');
+  });
+});
+
+describe('readiness', () => {
+  const readiness = (change: Change) => versioned(READINESS, change);
+
+  it('needs every member, and reads a generation above 2^53 exactly', () => {
+    without(READINESS, decodeReadiness);
+    refuses(decodeReadiness, readiness({ state: '"running"' }), 'unknown-member');
+    expect(decodeReadiness(readiness({ generation: U64 })).generation).toBe(BigInt(U64));
+    for (const value of [OVER_U64, '-1', '1.0', '"1"', 'null']) {
+      refuses(decodeReadiness, readiness({ generation: value }), 'invalid-member');
+    }
+  });
+
+  it('refuses what health refuses of the reasons and the holds', () => {
+    const stalled = '{"reason":"stalled","condition_observed":"absent","remaining_ms":1}';
+    const held = (holds: string) =>
+      readiness({ readiness: '"not_ready"', reasons: '["stalled"]', holds });
+    expect(decodeReadiness(held(`[${stalled}]`)).holds).toHaveLength(1);
+    refuses(decodeReadiness, held(`[${stalled.replace('1}', '0}')}]`), 'invalid-metadata');
+    refuses(decodeReadiness, readiness({ holds: `[${stalled}]` }), 'invalid-metadata');
+    refuses(decodeReadiness, readiness({ readiness: '"not_ready"' }), 'invalid-metadata');
+    refuses(decodeReadiness, readiness({ reasons: '["compacting"]' }), 'invalid-member');
   });
 });
 
@@ -193,6 +228,48 @@ describe('health', () => {
       refuses(decodeHealth, health({ readiness, reasons }), kind);
     }
     refuses(decodeHealth, health({ generation: '-1' }), 'invalid-member');
+  });
+
+  const held = (reason: string, rest = '"condition_observed":"absent","remaining_ms":1') =>
+    `{"reason":${reason},${rest}}`;
+  const stalled = held('"stalled"');
+  const pressured = held(
+    '"memory_pressure"',
+    `"condition_observed":"unknown","remaining_ms":${U64}`,
+  );
+  const withHolds = (holds: string) =>
+    health({
+      readiness: '"not_ready"',
+      reasons: '["draining","stalled","memory_pressure"]',
+      holds,
+    });
+
+  it('reads the held conditions in the order of the reasons', () => {
+    expect(decodeHealth(withHolds(`[${stalled},${pressured}]`)).holds).toEqual([
+      { reason: 'stalled', conditionObserved: 'absent', remainingMs: 1n },
+      { reason: 'memory_pressure', conditionObserved: 'unknown', remainingMs: BigInt(U64) },
+    ]);
+  });
+
+  it('refuses a hold that does not fit the reasons or is not one', () => {
+    const rest = (observed: string, left: string) =>
+      held('"stalled"', `"condition_observed":${observed},"remaining_ms":${left}`);
+    const cases: [string, WireErrorKind][] = [
+      [`[${pressured},${stalled}]`, 'invalid-metadata'],
+      [`[${stalled},${stalled}]`, 'invalid-metadata'],
+      [`[${held('"draining"')}]`, 'invalid-metadata'],
+      [`[${rest('"absent"', '0')}]`, 'invalid-metadata'],
+      [`[${held('"compacting"')}]`, 'invalid-member'],
+      [`[${held('{"stalled":null}')}]`, 'invalid-member'],
+      [`[${rest('"present"', '1')}]`, 'invalid-member'],
+      [`[${rest('{"absent":null}', '1')}]`, 'invalid-member'],
+      [`[${rest('"absent"', '-1')}]`, 'invalid-member'],
+      [`[${held('"stalled"', '"condition_observed":"absent"')}]`, 'missing-member'],
+      ['[null]', 'invalid-member'],
+      ['null', 'invalid-member'],
+    ];
+    for (const [holds, kind] of cases) refuses(decodeHealth, withHolds(holds), kind);
+    refuses(decodeHealth, health({ holds: `[${stalled}]` }), 'invalid-metadata');
   });
 
   it('judges the advertisement by its own version', () => {

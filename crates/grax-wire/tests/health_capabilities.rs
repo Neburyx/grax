@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 
 use grax_wire::{
     decode_cancel_request, decode_error_response, decode_health_response, decode_index_ddl_request,
-    decode_index_job, decode_index_list, decode_request, decode_response, decode_schema_response,
-    decode_terminal_envelope, from_json, to_json, WireCapabilityAdvertisement, WireCapabilityEntry,
-    WireCapabilityId, WireCapabilityMetadata, WireError, WireHealthResponse, WireMemoryPressure,
-    WireReadiness, WireReadinessReason, WireServiceState, WireStorageHealth,
+    decode_index_job, decode_index_list, decode_readiness_response, decode_request,
+    decode_response, decode_schema_response, decode_terminal_envelope, from_json, to_json,
+    WireCapabilityAdvertisement, WireCapabilityEntry, WireCapabilityId, WireCapabilityMetadata,
+    WireConditionObserved, WireError, WireHealthResponse, WireMemoryPressure, WireReadiness,
+    WireReadinessHold, WireReadinessReason, WireServiceState, WireStorageHealth,
     WireStorageHealthState, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES,
     MAX_CAPABILITY_METADATA_ENTRIES, MAX_CAPABILITY_METADATA_KEY_BYTES,
     MAX_CAPABILITY_METADATA_VALUE_BYTES,
@@ -58,7 +59,7 @@ const BASELINE_JSON: &str = concat!(
 );
 
 /// Tier-3 fixture `crates/grax-wire/fixtures/v3/health/capability_populated.json`.
-const HEALTH_FIXTURE: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown","observed_state":"stalled","observed_age_ms":9007199254740993,"background_errors":9007199254740993},"memory_pressure":"pressured","readiness":"not_ready","reasons":["storage_unknown","maintenance","stalled","memory_pressure"],"generation":9007199254740993}"#;
+const HEALTH_FIXTURE: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown","observed_state":"healthy","observed_age_ms":9007199254740993,"background_errors":9007199254740993},"memory_pressure":"pressured","readiness":"not_ready","reasons":["storage_unknown","maintenance","stalled","memory_pressure"],"generation":9007199254740993,"holds":[{"reason":"stalled","condition_observed":"unknown","remaining_ms":9007199254740993}]}"#;
 
 const EMPTY_ADVERTISEMENT: &str = r#"{"format_version":3,"entries":[]}"#;
 
@@ -106,7 +107,7 @@ fn advertisement_json(entries: &[String]) -> String {
 /// (`None` omits it).
 fn health_json(version: u32, capabilities: Option<&str>) -> String {
     let mut text = format!(
-        r#"{{"format_version":{version},"state":"running","active_reads":0,"active_writes":0,"read_queue_depth":0,"reserved_bytes":0,"scheduler_id":0,"config_fingerprint":0,"storage_engine":"e","schema_version":1,"build_version":"v","storage_health":{{"state":"healthy"}},"memory_pressure":"clear","readiness":"ready","reasons":[],"generation":1"#
+        r#"{{"format_version":{version},"state":"running","active_reads":0,"active_writes":0,"read_queue_depth":0,"reserved_bytes":0,"scheduler_id":0,"config_fingerprint":0,"storage_engine":"e","schema_version":1,"build_version":"v","storage_health":{{"state":"healthy"}},"memory_pressure":"clear","readiness":"ready","reasons":[],"generation":1,"holds":[]"#
     );
     if let Some(capabilities) = capabilities {
         text.push_str(&format!(r#","capabilities":{capabilities}"#));
@@ -142,6 +143,7 @@ fn health(
         readiness: WireReadiness::Ready,
         reasons: Vec::new(),
         generation: 1,
+        holds: Vec::new(),
     }
 }
 
@@ -582,7 +584,7 @@ fn health_fixture_and_states() {
         build_version: "0.1.0".to_owned(),
         storage_health: WireStorageHealth {
             state: WireStorageHealthState::Unknown,
-            observed_state: Some(WireStorageHealthState::Stalled),
+            observed_state: Some(WireStorageHealthState::Healthy),
             observed_age_ms: Some(9_007_199_254_740_993),
             background_errors: Some(9_007_199_254_740_993),
         },
@@ -595,6 +597,11 @@ fn health_fixture_and_states() {
             WireReadinessReason::MemoryPressure,
         ],
         generation: 9_007_199_254_740_993,
+        holds: vec![WireReadinessHold {
+            reason: WireReadinessReason::Stalled,
+            condition_observed: WireConditionObserved::Unknown,
+            remaining_ms: 9_007_199_254_740_993,
+        }],
     };
     assert_eq!(to_json(&fixture).expect("encode"), HEALTH_FIXTURE);
     assert!(HEALTH_FIXTURE.contains(r#""state":"running""#));
@@ -721,6 +728,7 @@ fn decode_health_response_checks_versions() {
         "readiness",
         "reasons",
         "generation",
+        "holds",
     ] {
         let value: Value = serde_json::from_str(&full).expect("json");
         let mut object = value.as_object().expect("object").clone();
@@ -754,7 +762,7 @@ fn decode_health_response_checks_versions() {
         );
     }
     let members_reversed = format!(
-        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":3,"build_version":"v","schema_version":1,"storage_engine":"e","storage_health":{{"state":"healthy"}},"memory_pressure":"clear","readiness":"ready","reasons":[],"generation":1}}"#
+        r#"{{"capabilities":{EMPTY_ADVERTISEMENT},"config_fingerprint":0,"scheduler_id":0,"reserved_bytes":0,"read_queue_depth":0,"active_writes":0,"active_reads":0,"state":"running","format_version":3,"build_version":"v","schema_version":1,"storage_engine":"e","storage_health":{{"state":"healthy"}},"memory_pressure":"clear","readiness":"ready","reasons":[],"generation":1,"holds":[]}}"#
     );
     assert_eq!(decode(&members_reversed), Ok(absent));
 }
@@ -878,6 +886,133 @@ fn health_readiness_members_are_strict() {
     for bad in ["null", "-1", r#""1""#, "1.5"] {
         let changed = decode(r#""generation":1"#, format!(r#""generation":{bad}"#));
         assert!(matches!(changed, Err(WireError::Codec(_))), "{bad}");
+    }
+}
+
+/// `holds`, one fault at a time.
+#[test]
+fn health_holds_are_strict() {
+    let full = health_json(WIRE_VERSION.0, None).replacen(
+        r#""readiness":"ready","reasons":[]"#,
+        r#""readiness":"not_ready","reasons":["draining","stalled","memory_pressure"]"#,
+        1,
+    );
+    let with = |holds: &str| {
+        let body = full.replacen(r#""holds":[]"#, &format!(r#""holds":{holds}"#), 1);
+        decode_health_response(body.as_bytes())
+    };
+    let entry = |reason: &str| {
+        format!(r#"{{"reason":"{reason}","condition_observed":"absent","remaining_ms":1}}"#)
+    };
+    let (stalled, pressured) = (
+        entry("stalled"),
+        entry("memory_pressure").replace("absent", "unknown"),
+    );
+
+    for holds in [
+        "[]".to_owned(),
+        format!("[{stalled}]"),
+        format!("[{pressured}]"),
+        format!("[{stalled},{pressured}]"),
+    ] {
+        assert!(with(&holds).is_ok(), "{holds}");
+    }
+    // Out of order, repeated, or a reason that cannot be held.
+    for holds in [
+        format!("[{pressured},{stalled}]"),
+        format!("[{stalled},{stalled}]"),
+        format!("[{}]", entry("draining")),
+        format!(
+            "[{}]",
+            stalled.replace(r#""remaining_ms":1"#, r#""remaining_ms":0"#)
+        ),
+    ] {
+        assert_eq!(with(&holds), Err(WireError::InvalidMetadata), "{holds}");
+    }
+    // A reason the answer does not list.
+    let unlisted = health_json(WIRE_VERSION.0, None).replacen(
+        r#""holds":[]"#,
+        &format!(r#""holds":[{stalled}]"#),
+        1,
+    );
+    assert_eq!(
+        decode_health_response(unlisted.as_bytes()),
+        Err(WireError::InvalidMetadata)
+    );
+    for holds in [
+        "null".to_owned(),
+        "[null]".to_owned(),
+        r#"[["stalled","absent",1]]"#.to_owned(),
+        stalled.replace(r#""absent""#, r#""present""#),
+        stalled.replace(r#""stalled""#, r#"{"stalled":null}"#),
+        stalled.replace(r#""stalled""#, r#""compacting""#),
+        stalled.replace(r#""absent""#, r#"{"absent":null}"#),
+        stalled.replace(r#","remaining_ms":1"#, ""),
+        stalled.replace(r#""remaining_ms":1"#, r#""remaining_ms":-1"#),
+        stalled.replace(r#""remaining_ms":1"#, r#""remaining_ms":1,"since":1"#),
+    ] {
+        let holds = if holds.starts_with('{') {
+            format!("[{holds}]")
+        } else {
+            holds
+        };
+        assert!(matches!(with(&holds), Err(WireError::Codec(_))), "{holds}");
+    }
+}
+
+/// `GET /ready`: every member is required, and it refuses what the health decoder refuses of the
+/// same members.
+#[test]
+fn readiness_documents_are_strict() {
+    let full = concat!(
+        r#"{"format_version":3,"readiness":"not_ready","reasons":["stalled"],"#,
+        r#""holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":1}],"#,
+        r#""generation":18446744073709551615}"#
+    );
+    let decode = |old: &str, new: &str| {
+        assert!(full.contains(old), "{old}");
+        decode_readiness_response(full.replacen(old, new, 1).as_bytes())
+    };
+    let document = decode_readiness_response(full.as_bytes()).unwrap();
+    assert_eq!(document.generation, u64::MAX);
+    assert_eq!(to_json(&document).unwrap(), full);
+
+    assert!(matches!(
+        decode(r#""format_version":3"#, r#""format_version":2"#),
+        Err(WireError::UnsupportedVersion)
+    ));
+    // An answer the reasons do not give, a hold of nothing listed, and a hold with no time left.
+    for (old, new) in [
+        (r#""not_ready""#, r#""ready""#),
+        (r#"["stalled"]"#, r#"["memory_pressure"]"#),
+        (r#"["stalled"]"#, r#"["stalled","stalled"]"#),
+        (r#""remaining_ms":1"#, r#""remaining_ms":0"#),
+    ] {
+        assert_eq!(decode(old, new), Err(WireError::InvalidMetadata), "{new}");
+    }
+    for (old, new) in [
+        (r#""readiness":"not_ready","#, ""),
+        (r#""reasons":["stalled"],"#, ""),
+        (r#""generation":18446744073709551615"#, r#""since":1"#),
+        (
+            r#""generation":18446744073709551615"#,
+            r#""generation":1,"state":"running""#,
+        ),
+        (
+            r#""generation":18446744073709551615"#,
+            r#""generation":18446744073709551616"#,
+        ),
+        (
+            r#""holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":1}],"#,
+            "",
+        ),
+        (r#"["stalled"]"#, r#"["compacting"]"#),
+        (r#""remaining_ms":1"#, r#""remaining_ms":1,"since":1"#),
+    ] {
+        assert!(
+            matches!(decode(old, new), Err(WireError::Codec(_))),
+            "{new}"
+        );
     }
 }
 

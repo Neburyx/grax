@@ -110,6 +110,9 @@ pub(super) fn serve(
         let started = start(plan, holder, probes)?;
         let started = service.insert(started);
         let open = holder.open_report.take();
+        if let Some(open) = &open {
+            started.record_recovery(open.elapsed, open.log_bytes_before_open);
+        }
         holder.let_go();
         #[cfg(any(test, feature = "host-selectors"))]
         if let Some(probe) = probes.before_handover.take() {

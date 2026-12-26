@@ -43,6 +43,11 @@ pub enum TraverseError {
     /// The payload names the operation, for example `"sum"`.
     #[error("arithmetic overflow in {0}")]
     Arithmetic(&'static str),
+    #[error("division by zero")]
+    DivisionByZero,
+    /// An operator or function was given a value of a type it does not take; the payload names it.
+    #[error("a value of the wrong type for {0}")]
+    OperandType(&'static str),
 }
 
 impl TraverseError {
@@ -62,8 +67,11 @@ impl TraverseError {
             TraverseError::SlotNotNode(_)
             | TraverseError::SlotNotEntity(_)
             | TraverseError::NotAnEntity(_)
-            | TraverseError::NotAPropertyValue(_) => ErrorCode::TypeError,
-            TraverseError::Arithmetic(_) => ErrorCode::ArithmeticOverflow,
+            | TraverseError::NotAPropertyValue(_)
+            | TraverseError::OperandType(_) => ErrorCode::TypeError,
+            TraverseError::Arithmetic(_) | TraverseError::DivisionByZero => {
+                ErrorCode::ArithmeticOverflow
+            }
         }
     }
 }
@@ -106,6 +114,7 @@ pub fn map_write_error(e: StorageError) -> TraverseError {
         | StorageError::BackgroundFailure(_)
         | StorageError::WriteStopped
         | StorageError::CommitSequenceExhausted
-        | StorageError::WriteRefused { .. }) => TraverseError::Storage(e),
+        | StorageError::WriteRefused { .. }
+        | StorageError::CommitUnknown { .. }) => TraverseError::Storage(e),
     }
 }

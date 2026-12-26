@@ -36,17 +36,17 @@ use grax_core::StatementOutcome;
 use grax_query::validate_identifier;
 use grax_wire::{
     convert_outcome, decode_index_ddl_request, encode_buffered_json, encode_buffered_json_value,
-    WireError, WireIndexDescriptor, WireIndexJob, WireIndexJobState, WireIndexList, WireIndexState,
-    WireJobKind, WireMemoryPressure, WireReadiness, WireReadinessReason, WireResponse,
-    WireResponseBody, WireSchemaResponse, WireServiceState, WireStorageHealth,
-    WireStorageHealthState, WIRE_VERSION,
+    WireConditionObserved, WireError, WireIndexDescriptor, WireIndexJob, WireIndexJobState,
+    WireIndexList, WireIndexState, WireJobKind, WireMemoryPressure, WireReadiness,
+    WireReadinessHold, WireReadinessReason, WireReadinessResponse, WireResponse, WireResponseBody,
+    WireSchemaResponse, WireServiceState, WireStorageHealth, WireStorageHealthState, WIRE_VERSION,
 };
 
 use crate::http::{
     collect_request_body, committed_fallback_for, finalize_with_correlation, json_response,
     AppState, HttpAdapterError,
 };
-use crate::readiness::{Readiness, ReadinessSnapshot, Reason};
+use crate::readiness::{HeldCondition, ObservedCondition, Readiness, ReadinessSnapshot, Reason};
 use crate::service::{IndexDescriptorView, IndexJobView, ResolvedQueryOutcome, ServiceState};
 use crate::QueryMode;
 
@@ -88,6 +88,37 @@ pub(crate) fn health_readiness_to_wire(
             .map(reason_to_wire)
             .collect(),
     )
+}
+
+/// The `GET /ready` document: the readiness members of a health answer, mapped by the same
+/// functions.
+pub(crate) fn readiness_document(snapshot: &ReadinessSnapshot) -> WireReadinessResponse {
+    let (_, readiness, reasons) = health_readiness_to_wire(snapshot);
+    WireReadinessResponse {
+        format_version: WIRE_VERSION,
+        readiness,
+        reasons,
+        holds: health_holds_to_wire(snapshot),
+        generation: snapshot.generation,
+    }
+}
+
+/// The held conditions of a health answer, from the same snapshot as its reasons.
+pub(crate) fn health_holds_to_wire(snapshot: &ReadinessSnapshot) -> Vec<WireReadinessHold> {
+    snapshot.evaluation.held.iter().map(hold_to_wire).collect()
+}
+
+fn hold_to_wire(held: &HeldCondition) -> WireReadinessHold {
+    WireReadinessHold {
+        reason: reason_to_wire(held.reason),
+        condition_observed: match held.observed {
+            ObservedCondition::Absent => WireConditionObserved::Absent,
+            ObservedCondition::Unknown => WireConditionObserved::Unknown,
+        },
+        // Up, so that what is still held never reads as no time left.
+        remaining_ms: u64::try_from(held.remaining.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(u64::MAX),
+    }
 }
 
 fn readiness_to_wire(readiness: Readiness) -> WireReadiness {
@@ -447,7 +478,24 @@ mod phase5_tests {
 
 #[cfg(test)]
 mod readiness_wire_tests {
-    use super::{readiness_to_wire, reason_to_wire, Readiness, Reason};
+    use std::time::Duration;
+
+    use super::{
+        hold_to_wire, readiness_to_wire, reason_to_wire, HeldCondition, ObservedCondition,
+        Readiness, Reason,
+    };
+
+    #[test]
+    fn the_time_left_of_a_hold_is_rounded_up() {
+        for (nanos, millis) in [(1, 1), (1_000_000, 1), (1_000_001, 2)] {
+            let held = HeldCondition {
+                reason: Reason::Stalled,
+                observed: ObservedCondition::Absent,
+                remaining: Duration::from_nanos(nanos),
+            };
+            assert_eq!(hold_to_wire(&held).remaining_ms, millis, "{nanos} ns");
+        }
+    }
 
     fn json(value: impl serde::Serialize) -> String {
         serde_json::to_string(&value).unwrap()

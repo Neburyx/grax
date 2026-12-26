@@ -10,10 +10,9 @@
 //! internal `WriteTxn`. So DDL categorically cannot run through the existing entrypoints; it needs
 //! the `&Database` handle directly, which is what this function takes.
 
-use grax_core::{LabelId, PropKeyId};
-use grax_storage::{Database, IndexJobId, IndexReadProduct, JobRecord, StorageError};
+use grax_storage::{Database, IndexJobId, IndexStatement, JobRecord};
 
-use crate::bind::{BoundCreateIndexStatement, BoundDropIndexStatement, BoundLabel, BoundPropKey};
+use crate::bind::{BoundCreateIndexStatement, BoundDropIndexStatement};
 use crate::execute::ExecError;
 use crate::physical::{PhysicalParsedStatement, PhysicalStatement};
 
@@ -24,48 +23,6 @@ use crate::physical::{PhysicalParsedStatement, PhysicalStatement};
 pub struct DdlOutcome {
     pub job_id: IndexJobId,
     pub job: JobRecord,
-}
-
-/// Resolve `label`/`prop` for a `DROP INDEX` without durably interning either name when no index
-/// actually exists for it. A `DROP INDEX` naming a never-interned label/prop is *guaranteed* to
-/// fail (an index can't exist over names nothing has interned); interning first would durably burn a
-/// fresh, never-reusable dictionary entry (ADR: ids are monotonic, no reuse) on a statement that was
-/// always going to error. Interns provisionally inside one `WriteTxn`, checks `index_definition`
-/// against that *same* uncommitted view, and only commits if an index is actually there to drop —
-/// otherwise rolls back (no durable side effect at all) and reports [`StorageError::IndexNotFound`]
-/// with the resolved-but-never-persisted ids. When the index does exist, the names were necessarily
-/// already interned by whatever created it, so `intern_label`/`intern_propkey` here are
-/// cache-fast-path reads, not new allocations — the commit in that branch is a no-op over the
-/// dictionary tables. Short-circuits when both names are already `Known` — no interning risk to guard
-/// against, so there's nothing to gain from the extra `WriteTxn`; `execute_drop_index`'s own
-/// `drop_index` call reports `IndexNotFound` correctly either way.
-///
-/// This is the DROP counterpart to CREATE's atomic name-aware storage registration (Slice 04d): DROP
-/// keeps this query-side resolve+check because storage has no accepted typed, name-aware DROP
-/// registration primitive; do not broaden Slice 04 to add one.
-fn resolve_names_for_drop(
-    db: &Database,
-    label: &BoundLabel,
-    prop: &BoundPropKey,
-) -> Result<(LabelId, PropKeyId), StorageError> {
-    if let (BoundLabel::Known(l), BoundPropKey::Known(p)) = (label, prop) {
-        return Ok((*l, *p));
-    }
-    let w = db.begin_write()?;
-    let l = match label {
-        BoundLabel::Known(id) => *id,
-        BoundLabel::Unknown(name) => w.intern_label(name)?,
-    };
-    let p = match prop {
-        BoundPropKey::Known(id) => *id,
-        BoundPropKey::Unknown(name) => w.intern_propkey(name)?,
-    };
-    if w.local_read().index_definition(l.get(), p.get())?.is_none() {
-        w.rollback();
-        return Err(StorageError::IndexNotFound { label: l, prop: p });
-    }
-    w.commit()?;
-    Ok((l, p))
 }
 
 /// Execute a `CREATE INDEX` statement through the accepted storage-owned, name-aware registration
@@ -92,27 +49,15 @@ pub fn execute_create_index(
     })
 }
 
-/// Execute a `DROP INDEX` statement through the storage-owned, record-returning registration (Phase 5
-/// Slice 14c): [`resolve_names_for_drop`] resolves the target label/prop (interning only when an index
-/// actually exists to drop, never durably burning a dictionary entry on a doomed statement), then
-/// [`Database::drop_index_registered`] withdraws the current definition, cancels an in-flight create
-/// job, and captures the spawned cleanup job's record — all in **one** registering transaction —
-/// returning the typed [`grax_storage::IndexRegistration`] only after that commit succeeds. The
-/// [`DdlOutcome`] is built directly from that owned result.
-///
-/// This replaces the old `drop_index -> fetch_job` sequence, whose `fetch_job` was a **separate,
-/// fallible** post-commit read: if it failed (or the job became terminal and was pruned between commit
-/// and fetch), a durably-committed drop was reported as an error even though the mutation had already
-/// landed. There is now no post-commit `read_view`/`index_job` lookup at all — the cleanup job is
-/// visible only because storage returned it after `WriteTxn::commit` succeeded (ADR-041/048/060) —
-/// making `execute_drop_index` structurally parallel to [`execute_create_index`] and closing the
-/// commit-then-fail gap by construction (Principle 4 / ADR-037).
+/// Execute a `DROP INDEX` statement through [`Database::drop_index_named`], which resolves both
+/// names, withdraws the current definition, cancels an in-flight create job and captures the
+/// cleanup job's record in **one** transaction. A drop that fails therefore stores nothing, and a
+/// drop that committed cannot be reported as failed by a later read (ADR-037/041/048/060).
 pub fn execute_drop_index(
     db: &Database,
     stmt: &BoundDropIndexStatement,
 ) -> Result<DdlOutcome, ExecError> {
-    let (label, prop) = resolve_names_for_drop(db, &stmt.label, &stmt.prop)?;
-    let registration = db.drop_index_registered(label, prop)?;
+    let registration = db.drop_index_named(&stmt.source_label, &stmt.source_prop)?;
     Ok(DdlOutcome {
         job_id: registration.job_id,
         job: registration.record,
@@ -128,6 +73,26 @@ pub fn execute_drop_index(
 /// pruned by `Database::prune_index_job_history`) — not a corruption signal.
 pub fn ddl_job_status(db: &Database, job_id: IndexJobId) -> Result<Option<JobRecord>, ExecError> {
     Ok(db.snapshot_read()?.index_job(job_id.get())?)
+}
+
+/// [`execute_ddl`] in the transaction `statement` already holds, which it commits.
+pub(crate) fn execute_ddl_in(
+    physical: &PhysicalParsedStatement,
+    statement: IndexStatement<'_>,
+) -> Result<DdlOutcome, ExecError> {
+    let registration = match &physical.statement {
+        PhysicalStatement::CreateIndex(c) => statement.create(&c.source_label, &c.source_prop)?,
+        PhysicalStatement::DropIndex(d) => statement.drop_index(&d.source_label, &d.source_prop)?,
+        PhysicalStatement::Query(_) => {
+            return Err(ExecError::Unsupported(
+                "execute_ddl called with a non-DDL statement",
+            ))
+        }
+    };
+    Ok(DdlOutcome {
+        job_id: registration.job_id,
+        job: registration.record,
+    })
 }
 
 /// Execute a DDL statement (`CREATE INDEX`/`DROP INDEX`) in auto-commit mode — the **only** way to

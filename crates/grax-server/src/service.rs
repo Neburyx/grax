@@ -47,7 +47,8 @@ use crate::lifecycle::{
     ShutdownCoordinator, ShutdownResult, WorkClass, WorkHandoff, WorkKind, WorkRegistration,
 };
 use crate::listener_control::{SignalStopOutcome, StopListeners};
-use crate::metrics::Sampler;
+use crate::metrics::operator::RequestOutcome;
+use crate::metrics::{Sampler, SchedulerReport};
 use crate::operator::{Compacted, CompactionError, OperationKind, Operator, Unstarted};
 use crate::panic_hook::install_sanitizing_panic_hook;
 use crate::query_registry::{
@@ -175,11 +176,11 @@ impl ExecutionControl {
     /// query registration (the HTTP/gRPC transport paths). Plain streaming reads and plain writes observe
     /// their existing cooperative controls
     /// (token into the read producer / `begin_write_controlled` gate wait + drive). A `DispatchWrite`
-    /// job (index DDL or a `PROFILE`-of-a-write) carries the token/deadline in its writer envelope, but
-    /// only Q17's queue-control token callback can cancel it while Q16a still says `Queued`. Winning
-    /// `Dequeued` transfers ownership to the writer thread; its one remaining boundary is S3a-c Story
-    /// 9's terminal-control closure immediately before engine entry, and once the engine IS entered it
-    /// exposes no controlled precommit boundary and drains unconditionally (Phase 5 Slice 20.3-Q18).
+    /// job (index DDL or a `PROFILE`-of-a-write) is cancelled by Q17's queue control while Q16a
+    /// still says `Queued`. Winning `Dequeued` transfers ownership to the writer thread, and S3a-c
+    /// Story 9's terminal-control closure is the last point at which a query control can win. After
+    /// it, the token and deadline still refuse index DDL until it commits; a write-`PROFILE`
+    /// drains.
     #[cfg(test)]
     pub(crate) fn new(cancel: CancellationToken, deadline: Option<Deadline>) -> Self {
         ExecutionControl {
@@ -211,6 +212,13 @@ impl ExecutionControl {
     /// Other statement classes ignore it.
     pub(crate) fn with_buffered_consumer_terminal(mut self) -> Self {
         self.read_terminal_authority = ReadTerminalAuthority::BufferedConsumer;
+        self
+    }
+
+    /// For a transport that sends the read as it is produced and itself releases it when its client
+    /// stops taking it. A buffered answer's terminal keeps its own policy.
+    pub(crate) fn sent_by_transport(mut self) -> Self {
+        self.read_terminal_authority = ReadTerminalAuthority::TransportProducer;
         self
     }
 
@@ -389,7 +397,7 @@ pub(crate) enum ServerAdminError {
     /// (→ `Busy`/429). A counted snapshot that fails to open is reported via the `Storage` variant
     /// (`StorageError::Busy` → `Busy`/429), not here.
     Admission,
-    /// A governor reservation was refused at admission (→ `ResourceLimit`/503).
+    /// A governor reservation was refused before the read ran (→ `ResourceLimit`/503).
     Resource(ResourceLimit),
     /// The shared read-admission's checked channel-slot multiplication overflowed (→
     /// `ArithmeticOverflow`/500).
@@ -530,7 +538,7 @@ pub struct ExecutionService {
     query_registry: QueryRegistry,
     /// The semaphore-bounded `spawn_blocking` read executor (Slice 10a) with its bounded FIFO admission
     /// gate (Slice 10b). Owns a clone of `db`, bounds total in-flight reads at
-    /// `config.max_inflight_reads` and reserves per-read memory at admission, gates concurrent execution
+    /// `config.max_inflight_reads` and reserves each executing read's query budget, gates concurrent execution
     /// at `config.max_read_concurrency`, and drives each read through the one canonical
     /// `grax::drive_chunked_read` recipe. Reads enter only via [`ExecutionService::execute_read`].
     read_executor: ServerReadExecutor,
@@ -1608,7 +1616,21 @@ impl ExecutionService {
         &self.sampler
     }
 
-    #[cfg(test)]
+    /// What the index scheduler says of its work, `None` once the database is released. It does
+    /// not wait for the engine.
+    pub(crate) fn scheduler_report(&self) -> Option<SchedulerReport> {
+        self.read_executor.db_cell().peek(SchedulerReport::read)
+    }
+
+    /// Takes in what the open of the store reported, for `GET /metrics`.
+    pub(crate) fn record_recovery(
+        &self,
+        elapsed: std::time::Duration,
+        log_bytes: grax_storage::MeasurementAvailability<u64>,
+    ) {
+        self.sampler.record_recovery(elapsed, log_bytes);
+    }
+
     pub(crate) fn operator(&self) -> &Operator {
         &self.operator
     }
@@ -1634,6 +1656,11 @@ impl ExecutionService {
     /// database itself whether reads are refused for maintenance, which calls no engine either.
     pub fn readiness(&self) -> ReadinessSnapshot {
         self.poller.snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshots_asked(&self) -> u64 {
+        self.poller.snapshots_asked()
     }
 
     /// The service's one shutdown coordinator (Phase 5 Slice 20.2-S3a). Tests use it directly to
@@ -1691,7 +1718,12 @@ impl ExecutionService {
     /// or if it was started with [`ExecutionService::start`], whose shutdown closes no host log.
     pub fn adopt_host_log(&self, log: HostLog) -> Result<(), HostLog> {
         match &self.hosted_logs {
-            Some(logs) => logs.adopt(log, || self.shutdown_coordinator.has_begun()),
+            Some(logs) => {
+                let dropped = log.dropped_events();
+                logs.adopt(log, || self.shutdown_coordinator.has_begun())?;
+                self.sampler.watch_log(dropped);
+                Ok(())
+            }
             None => Err(log),
         }
     }
@@ -1716,7 +1748,9 @@ impl ExecutionService {
     ///
     /// See [`CompactionError`].
     pub async fn compact(&self) -> Result<grax::MaintenanceReport, CompactionError> {
-        let result = self.start_compaction()?;
+        let result = self.start_compaction().inspect_err(|_| {
+            self.operator.metrics.refused(OperationKind::Compaction);
+        })?;
         // The thread always sends before it ends.
         match result.await.ok().flatten() {
             Some(ran) => ran.map_err(CompactionError::Refused),
@@ -1775,7 +1809,9 @@ impl ExecutionService {
     ///
     /// See [`BackupError`].
     pub async fn backup(&self, label: &str) -> Result<grax::BackupReport, BackupError> {
-        let result = self.start_backup(label)?;
+        let result = self.start_backup(label).inspect_err(|_| {
+            self.operator.metrics.refused(OperationKind::Backup);
+        })?;
         // The thread always sends before it ends.
         result
             .await
@@ -1799,7 +1835,12 @@ impl ExecutionService {
                 &self.db,
                 &self._guard,
                 registration,
-                move |database, stop| backup::run(database, &destination, stop),
+                move |database, stop| {
+                    let (backed, outcome) = backup::run(database, &destination, stop);
+                    let counted = RequestOutcome::of_backup(&backed);
+                    let code = backup::code(&backed);
+                    (backed, outcome, counted, code)
+                },
             )
         });
         Ok(started?)
@@ -1892,6 +1933,22 @@ impl ExecutionService {
         self.governor.in_use()
     }
 
+    /// How long a connection may take nothing of what the server has for it.
+    pub(crate) fn slow_client_timeout(&self) -> std::time::Duration {
+        self.config.slow_client_timeout
+    }
+
+    /// What a stopping listener gives a client that takes nothing: well inside the time its
+    /// shutdown waits for it.
+    pub(crate) fn stopping_limit(&self) -> std::time::Duration {
+        let join = self
+            .hosted_options()
+            .unwrap_or_default()
+            .deadlines
+            .transport_join;
+        self.config.slow_client_timeout.min(join / 4)
+    }
+
     /// The inclusive per-NDJSON-record byte cap used by the HTTP streaming body (Slice 15a).
     pub fn max_batch_bytes(&self) -> usize {
         self.config.max_batch_bytes
@@ -1955,9 +2012,9 @@ impl ExecutionService {
     /// The statement is parsed and classified BEFORE admission (a write/DDL statement or an
     /// `EXPLAIN`/`PROFILE` modifier returns up front — this surface serves reads only), then
     /// ADMITTED through the bounded FIFO admission gate (Slice 10b): it takes a total-inflight slot
-    /// (`max_inflight_reads`) and reserves per-read memory (the `min_per_query_budget` `Query` floor +
-    /// the channel-slot bytes) BEFORE acquiring the `max_read_concurrency` execution permit, then
-    /// executes on a `spawn_blocking` task that opens its snapshot AFTER the permit. Uses the CALLER's
+    /// (`max_inflight_reads`) and reserves the channel-slot bytes BEFORE acquiring the
+    /// `max_read_concurrency` execution permit, reserves the `min_per_query_budget` `Query` floor once
+    /// it holds the permit, then executes on a `spawn_blocking` task that opens its snapshot AFTER the permit. Uses the CALLER's
     /// tokio runtime.
     ///
     /// The caller supplies no token: this method is the sole production mint for the real per-request
@@ -2205,10 +2262,10 @@ impl ExecutionService {
     /// - a plain write passes the supplied token AND deadline into the writer lane's
     ///   `begin_write_controlled` gate wait + cooperative pre-commit drive; a write-`PROFILE`/index-DDL
     ///   dispatch job carries the same controls only for Q17's queue-stage arbitration; after winning
-    ///   `Dequeued` its one remaining boundary is S3a-c Story 9's terminal-control closure immediately
-    ///   before engine entry (a cause that already won refuses the drain), and once the opaque
-    ///   dispatch engine IS entered it drains to its real result unconditionally (Phase 5 Slice
-    ///   20.3-Q18);
+    ///   `Dequeued` the last boundary for a query control is S3a-c Story 9's terminal-control
+    ///   closure immediately before engine entry (a cause that already won refuses the drain). Once
+    ///   the engine IS entered, index DDL is still refused by its token or deadline until its
+    ///   commit begins, and a write-`PROFILE` drains to its real result (Phase 5 Slice 20.3-Q18);
     /// - a Read-class `EXPLAIN`/`PROFILE` dispatch passes the supplied registered token to its queued
     ///   execution-permit wait, but stays truthfully uncancellable after it moves into `spawn_blocking`
     ///   (the dispatch engine observes neither token nor deadline); a timed-out caller gets a Status
@@ -2424,10 +2481,9 @@ impl ExecutionService {
             // accounting as a plain write. `execute_dispatched_statement` itself applies ADR-064's
             // `profile_on_ddl_is_failed` rule for a `PROFILE`-wrapped DDL (a `StatementFailure` →
             // `UnsupportedStatement`), so no special-casing is needed here. The supplied control follows
-            // the same dispatch rule as write-`PROFILE`: queued token cancellation may win Q17; a
-            // dequeued DDL closes terminal control before engine entry (S3a-c Story 9) and otherwise
-            // drains to its actual `Ddl`/error result, with no fabricated precommit boundary (Phase 5
-            // Slice 20.3-Q18).
+            // the same dispatch rule as write-`PROFILE`: queued token cancellation may win Q17, and
+            // a dequeued job closes terminal control before engine entry (S3a-c Story 9). A
+            // dequeued DDL is still refused by its token or deadline until it commits.
             (StatementClass::Ddl, _) => self
                 .writer
                 .execute_dispatch_parsed_resolved_registered(
@@ -2623,8 +2679,8 @@ impl ExecutionService {
             .map_err(ServerAdminError::from)
     }
 
-    /// The current admission read-queue depth (Slice 10b): reads admitted+reserved (holding an inflight
-    /// slot + memory) but NOT yet holding an execution permit, INCLUDING the FIFO front waiting on the
+    /// The current admission read-queue depth (Slice 10b): reads admitted (holding an inflight
+    /// slot) but NOT yet holding an execution permit, INCLUDING the FIFO front waiting on the
     /// permit. Excludes both active reads and finished-but-undrained handles. Wired to the read
     /// executor's `QueuedGuard` RAII counter (was a literal `0` in Slice 10a).
     pub fn read_queue_depth(&self) -> usize {
@@ -9578,16 +9634,16 @@ mod phase5_tests {
         }
     }
 
-    // ---- 20.3-Q18: dispatch cancellation is queued-only; dequeued dispatch drains through edge 5 --
+    // ---- 20.3-Q18: dispatch cancellation while queued and after dequeue -------------------------
 
     /// For both real
     /// `DispatchWrite` families — write-`PROFILE` and index DDL — a Q17 token cancellation while
-    /// `Queued` returns exactly `ServerWriteError::Cancelled` without touching storage; after the
-    /// writer wins `Dequeued`, a cancelled token plus an already-expired deadline cannot synthesize
-    /// a not-applied terminal — the opaque engine drains to its real typed result and Q16a edge 5
-    /// closes before the existing publication tail.
+    /// `Queued` returns exactly `ServerWriteError::Cancelled` without touching storage. After the
+    /// writer wins `Dequeued`, a cancelled write-`PROFILE` still drains to its real typed result,
+    /// while index DDL, which waits for the write lane under its token, is refused and stores
+    /// nothing. Q16a edge 5 closes both before the publication tail.
     #[tokio::test(flavor = "current_thread")]
-    async fn dispatch_writer_cancels_only_while_queued_and_drains_after_dequeue() {
+    async fn dispatch_writer_after_dequeue_drains_a_profile_and_refuses_index_ddl() {
         struct LatchRelease(Arc<Latch>);
         impl Drop for LatchRelease {
             fn drop(&mut self) {
@@ -9813,7 +9869,7 @@ mod phase5_tests {
                     );
                 }
 
-                // ---- Dequeued row: late controls cannot replace the real engine result ----------
+                // ---- Dequeued row: a late cancellation reaches index DDL only -------------------
                 ExecutionPoint::Dequeued => {
                     // 1. Submit the target; one poll enqueues it and the writer thread starts it.
                     let mut lane_out: Option<&'static str> = None;
@@ -9865,20 +9921,10 @@ mod phase5_tests {
                         "[{route:?} Dequeued] no completion before latch opens"
                     );
 
-                    // 3. Open the latch: despite a directly cancelled token whose Q17 callback lost,
-                    //    the engine must drain to its real typed result. Production owner cancellation
-                    //    is different: Story 11 claims its reason before signalling and may therefore
-                    //    refuse at the still-open pre-engine terminal-control boundary.
+                    // 3. Open the latch. The engine is entered either way: a profiled write drains to
+                    //    its real result, and index DDL is refused at the write lane by its token.
                     entry_latch.open();
-                    let outcome = match target_fut.await {
-                        Ok(ResolvedQueryOutcome::Write(resolved)) => resolved.outcome,
-                        Ok(ResolvedQueryOutcome::Read(_)) => {
-                            panic!("[{route:?} Dequeued] dispatch must not resolve to a read")
-                        }
-                        Err(e) => panic!(
-                            "[{route:?} Dequeued] expected real engine result, got error: {e:?}"
-                        ),
-                    };
+                    let result = target_fut.await;
                     completed_rx
                         .recv_timeout(S3H_FAILSAFE)
                         .expect("target completion after existing tail");
@@ -9895,9 +9941,18 @@ mod phase5_tests {
                         "[{route:?} Dequeued] active_writes zero before route check"
                     );
 
-                    // 4. Verify the route-specific natural typed result and durable effect.
+                    // 4. Verify the route-specific result and durable effect.
                     match route {
                         DispatchRoute::WriteProfile => {
+                            let outcome = match result {
+                                Ok(ResolvedQueryOutcome::Write(resolved)) => resolved.outcome,
+                                Ok(ResolvedQueryOutcome::Read(_)) => {
+                                    panic!("[WriteProfile Dequeued] must not resolve to a read")
+                                }
+                                Err(e) => panic!(
+                                    "[WriteProfile Dequeued] expected the engine result, got {e:?}"
+                                ),
+                            };
                             assert!(
                                 matches!(outcome, StatementOutcome::Plan { .. }),
                                 "[WriteProfile Dequeued] expected StatementOutcome::Plan, got {outcome:?}"
@@ -9907,52 +9962,33 @@ mod phase5_tests {
                                 1,
                                 "[WriteProfile Dequeued] PROFILE CREATE must commit one node"
                             );
-                            let indexes = service
-                                .list_indexes()
-                                .await
-                                .expect("list_indexes must succeed");
-                            assert!(
-                                indexes.value().is_empty(),
-                                "[WriteProfile Dequeued] no index should exist"
-                            );
-                            // Drop before shutdown: holds a Reader registration.
-                            drop(indexes);
                         }
                         DispatchRoute::Ddl => {
                             assert!(
                                 matches!(
-                                    outcome,
-                                    StatementOutcome::Ddl {
-                                        state: IndexJobState::Building,
-                                        ..
-                                    }
+                                    &result,
+                                    Err(ServerQueryError::Write(error))
+                                        if error.code() == ErrorCode::Cancelled
                                 ),
-                                "[Ddl Dequeued] expected StatementOutcome::Ddl {{ state: Building }}, got {outcome:?}"
+                                "[Ddl Dequeued] expected Cancelled"
                             );
                             assert_eq!(
                                 db.storage().node_count().expect("node count"),
                                 0,
                                 "[Ddl Dequeued] CREATE INDEX must not create nodes"
                             );
-                            let indexes = service
-                                .list_indexes()
-                                .await
-                                .expect("list_indexes must succeed");
-                            assert!(
-                                !indexes.value().is_empty(),
-                                "[Ddl Dequeued] at least one index descriptor must exist"
-                            );
-                            assert!(
-                                indexes
-                                    .value()
-                                    .iter()
-                                    .any(|d| d.label == "Q18Indexed" && d.property == "name"),
-                                "[Ddl Dequeued] expected Q18Indexed/name index descriptor"
-                            );
-                            // Drop before shutdown: holds a Reader registration.
-                            drop(indexes);
                         }
                     }
+                    let indexes = service
+                        .list_indexes()
+                        .await
+                        .expect("list_indexes must succeed");
+                    assert!(
+                        indexes.value().is_empty(),
+                        "[{route:?} Dequeued] no index should exist"
+                    );
+                    // Drop before shutdown: holds a Reader registration.
+                    drop(indexes);
 
                     // 5. Shutdown/join — no duplicate completion or result.
                     let shutdown_service = Arc::clone(&service);

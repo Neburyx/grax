@@ -63,7 +63,7 @@ impl<P: ProfileSink> Operator<P> for Rows {
         std::thread::sleep(self.sleep);
         frame.set_slot(0, EvalCell::NodeRef(NodeId(k)));
         for e in 0..=k {
-            frame.push_edge(EdgeId(k * 10 + e));
+            frame.push_edge(EdgeId(k * 10 + e), 0);
         }
         ctx.profile().record_row(self.id);
         Ok(true)

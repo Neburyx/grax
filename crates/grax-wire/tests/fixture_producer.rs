@@ -14,14 +14,16 @@ use grax_wire::{
     consume_json_failure, consume_json_ndjson_read, consume_json_response, consume_proto_failure,
     consume_proto_run, consume_proto_terminal, decode_cancel_request, decode_error_response,
     decode_health_response, decode_index_ddl_request, decode_index_job, decode_index_list,
-    decode_request, decode_response, decode_schema_response, decode_terminal_envelope,
-    fold_terminal_envelope, from_json, to_json, ConsumerFailure, ConsumerOutcome, ConsumerTerminal,
-    ReadOutcome, TerminalFoldOutcome, WireCancelResponse, WireCapabilityAdvertisement, WireCell,
-    WireEffectiveDeadline, WireError, WireErrorCode, WireExecutionMode, WireFramingPreference,
-    WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow, WireQueryHandle, WireRequestedDeadline,
-    WireResponseBody, WireStats, WireTerminalBody, WireTerminalReason, WireValue, WireVersion,
-    MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
+    decode_readiness_response, decode_request, decode_response, decode_schema_response,
+    decode_terminal_envelope, fold_terminal_envelope, from_json, to_json, ConsumerFailure,
+    ConsumerOutcome, ConsumerTerminal, ReadOutcome, TerminalFoldOutcome, WireCancelResponse,
+    WireCapabilityAdvertisement, WireCell, WireEffectiveDeadline, WireError, WireErrorCode,
+    WireExecutionMode, WireFramingPreference, WireNdjsonHeader, WireNdjsonRecord, WireNdjsonRow,
+    WireQueryHandle, WireRequestedDeadline, WireResponseBody, WireStats, WireTerminalBody,
+    WireTerminalReason, WireValue, WireVersion, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, WIRE_VERSION,
 };
+use grax_wire::{decode_backup_report, decode_backup_request};
+use grax_wire::{decode_compaction_report, decode_compaction_request, decode_operation_refusal};
 use prost::Message;
 
 // ---- the naming rule ---------------------------------------------------------------------------
@@ -587,10 +589,11 @@ fn error_name(code: WireErrorCode) -> &'static str {
         SchedulerStopped => "scheduler_stopped",
         StorageUnavailable => "storage_unavailable",
         NotPermitted => "not_permitted",
+        OutcomeUnknown => "outcome_unknown",
     }
 }
 
-/// Enumerated apart from the producer: protobuf codes 1..=41 mirror the codes in order
+/// Enumerated apart from the producer: protobuf codes 1..=42 mirror the codes in order
 /// (`grax.proto:384-386`).
 fn every_error_code() -> Vec<WireErrorCode> {
     (1..)
@@ -615,9 +618,14 @@ fn public_failure(code: WireErrorCode) -> ConsumerFailure {
 #[test]
 fn every_error_code_has_a_json_case_and_a_twin() {
     let codes = every_error_code();
-    assert_eq!(codes.len(), 41);
+    assert_eq!(codes.len(), 42);
     let cases = all_cases();
-    let expected = expected_ids("error", codes.iter().map(|code| (error_name(*code), true)));
+    let mut names: Vec<String> = codes
+        .iter()
+        .map(|code| error_name(*code).to_owned())
+        .collect();
+    names.push("deadline_exceeded_with_partial_plan".to_owned());
+    let expected = expected_ids("error", names.iter().map(|name| (name.as_str(), true)));
     assert_eq!(
         family_ids(&cases, FixtureFamily::Error),
         expected.iter().map(String::as_str).collect(),
@@ -806,7 +814,7 @@ type BodyKind = fn(&row_batch::Body) -> bool;
 fn response_and_ndjson_cases_decode_with_their_twins() {
     let cases = all_cases();
     // (name, the twin's body kind; `None` for `rows`, which is never unary)
-    let twins: [(&str, Option<BodyKind>); 5] = [
+    let twins: [(&str, Option<BodyKind>); 6] = [
         (
             "committed",
             Some(|b| matches!(b, row_batch::Body::Committed(_))),
@@ -817,6 +825,10 @@ fn response_and_ndjson_cases_decode_with_their_twins() {
         (
             "write",
             Some(|b| matches!(b, row_batch::Body::WriteResult(_))),
+        ),
+        (
+            "plan_with_args",
+            Some(|b| matches!(b, row_batch::Body::Plan(_))),
         ),
     ];
     let expected = expected_ids(
@@ -877,7 +889,7 @@ fn response_and_ndjson_cases_decode_with_their_twins() {
 
 /// Tier-3 `health/capability_populated.json`, the whole file; copied from `HEALTH_FIXTURE` in
 /// `tests/health_capabilities.rs`.
-const HEALTH_POPULATED: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown","observed_state":"stalled","observed_age_ms":9007199254740993,"background_errors":9007199254740993},"memory_pressure":"pressured","readiness":"not_ready","reasons":["storage_unknown","maintenance","stalled","memory_pressure"],"generation":9007199254740993}"#;
+const HEALTH_POPULATED: &str = r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[{"id":"cap.fixture.example","metadata":{"reserved":{"example":"fixture"}}}]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown","observed_state":"healthy","observed_age_ms":9007199254740993,"background_errors":9007199254740993},"memory_pressure":"pressured","readiness":"not_ready","reasons":["storage_unknown","maintenance","stalled","memory_pressure"],"generation":9007199254740993,"holds":[{"reason":"stalled","condition_observed":"unknown","remaining_ms":9007199254740993}]}"#;
 
 type Decodes = fn(&[u8]) -> bool;
 
@@ -885,15 +897,39 @@ type Decodes = fn(&[u8]) -> bool;
 fn health_and_admin_cases_decode_with_their_twins() {
     let cases = all_cases();
     let health = [("capability_default", 0), ("capability_populated", 1)];
-    let expected = expected_ids("health", health.iter().map(|(name, _)| (*name, true)));
+    let expected = expected_ids(
+        "health",
+        health
+            .iter()
+            .map(|(name, _)| (*name, true))
+            .chain([("readiness_populated", false)]),
+    );
     assert_eq!(
         family_ids(&cases, FixtureFamily::Health),
         expected.iter().map(String::as_str).collect()
     );
     // (name, decoder); only the schema has a `grax.v1` message, so only it has a twin.
-    let admin: [(&str, Decodes); 4] = [
+    let admin: [(&str, Decodes); 12] = [
+        ("backup_request", |b| decode_backup_request(b).is_ok()),
+        ("backup_report", |b| decode_backup_report(b).is_ok()),
+        ("compaction_request", |b| {
+            decode_compaction_request(b).is_ok()
+        }),
+        ("compaction_report_completed", |b| {
+            decode_compaction_report(b).is_ok()
+        }),
+        ("compaction_report_stopped", |b| {
+            decode_compaction_report(b).is_ok()
+        }),
+        ("operation_refusal_busy_reads", |b| {
+            decode_operation_refusal(b).is_ok()
+        }),
+        ("operation_refusal_failed", |b| {
+            decode_operation_refusal(b).is_ok()
+        }),
         ("index_ddl_request", |b| decode_index_ddl_request(b).is_ok()),
         ("index_job", |b| decode_index_job(b).is_ok()),
+        ("index_job_failed", |b| decode_index_job(b).is_ok()),
         ("index_list", |b| decode_index_list(b).is_ok()),
         ("schema", |b| decode_schema_response(b).is_ok()),
     ];
@@ -910,9 +946,38 @@ fn health_and_admin_cases_decode_with_their_twins() {
     let literals = [
         (
             "health.capability_default",
-            r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown"},"memory_pressure":"unknown","readiness":"not_ready","reasons":["storage_unknown","memory_pressure"],"generation":1}"#,
+            r#"{"format_version":3,"state":"running","active_reads":1,"active_writes":0,"read_queue_depth":2,"reserved_bytes":4096,"scheduler_id":7,"config_fingerprint":3735928559,"capabilities":{"format_version":3,"entries":[]},"storage_engine":"rocksdb","schema_version":5,"build_version":"0.1.0","storage_health":{"state":"unknown"},"memory_pressure":"unknown","readiness":"not_ready","reasons":["storage_unknown","memory_pressure"],"generation":1,"holds":[]}"#,
         ),
         ("health.capability_populated", HEALTH_POPULATED),
+        (
+            "admin.backup_request",
+            r#"{"format_version":3,"label":"nightly-1"}"#,
+        ),
+        (
+            "admin.backup_report",
+            r#"{"format_version":3,"database_id":"00000000000000000000000000001234","commit_seq":9007199254740993,"schema_version":5,"size_bytes":1048576,"method":"online","shares_files":true,"files_linked":7,"files_copied":2,"new_table_file_observed":false,"elapsed_ms":40,"lane_held_ms":3}"#,
+        ),
+        ("admin.compaction_request", r#"{"format_version":3}"#),
+        (
+            "admin.compaction_report_completed",
+            r#"{"format_version":3,"end":"completed","work":"performed","waited_ms":12,"duration_ms":9007199254740993,"reclaimable_estimate_bytes":{"status":"available","bytes":4096},"pending_compaction_bytes":{"status":"unavailable"},"disk_headroom_bytes":{"status":"failed"},"cancellation":"before_each_step"}"#,
+        ),
+        (
+            "admin.compaction_report_stopped",
+            r#"{"format_version":3,"end":"stopped","files_changed":"unknown","waited_ms":12,"duration_ms":9007199254740993,"reclaimable_estimate_bytes":{"status":"available","bytes":4096},"pending_compaction_bytes":{"status":"unavailable"},"disk_headroom_bytes":{"status":"failed"},"cancellation":"before_each_step"}"#,
+        ),
+        (
+            "health.readiness_populated",
+            r#"{"format_version":3,"readiness":"not_ready","reasons":["maintenance","stalled","memory_pressure"],"holds":[{"reason":"stalled","condition_observed":"absent","remaining_ms":9007199254740993},{"reason":"memory_pressure","condition_observed":"unknown","remaining_ms":4000}],"generation":9007199254740993}"#,
+        ),
+        (
+            "admin.operation_refusal_busy_reads",
+            r#"{"format_version":3,"refusal":"busy_reads","writer_age":{"status":"absent"},"oldest_read_age":{"status":"present","age_ms":9007199254740993}}"#,
+        ),
+        (
+            "admin.operation_refusal_failed",
+            r#"{"format_version":3,"refusal":"failed","code":"IO_ERROR"}"#,
+        ),
         (
             "admin.index_ddl_request",
             r#"{"label":"Person","property":"name","format_version":3}"#,
@@ -970,7 +1035,7 @@ fn health_and_admin_cases_decode_with_their_twins() {
 
 #[test]
 fn health_capability_populated_is_the_tier_three_file() {
-    assert_eq!(HEALTH_POPULATED.len(), 650, "the whole file");
+    assert_eq!(HEALTH_POPULATED.len(), 744, "the whole file");
     let cases = all_cases();
     assert_eq!(
         case(&cases, "health.capability_populated").bytes,
@@ -1266,7 +1331,7 @@ type Refuses = fn(&[u8]) -> Result<(), String>;
 
 /// `(class, the valid case it rewrites, the class's strict decoder)`: every in-crate decoder that
 /// refuses a version other than `CURRENT`.
-const JSON_VERSIONED: [(&str, &str, Refuses); 13] = [
+const JSON_VERSIONED: [(&str, &str, Refuses); 19] = [
     ("request", "request.mode_read", |b| {
         refusal(decode_request(b))
     }),
@@ -1290,6 +1355,9 @@ const JSON_VERSIONED: [(&str, &str, Refuses); 13] = [
     ("health_response", "health.capability_populated", |b| {
         refusal(decode_health_response(b))
     }),
+    ("readiness_response", "health.readiness_populated", |b| {
+        refusal(decode_readiness_response(b))
+    }),
     ("index_ddl_request", "admin.index_ddl_request", |b| {
         refusal(decode_index_ddl_request(b))
     }),
@@ -1307,6 +1375,25 @@ const JSON_VERSIONED: [(&str, &str, Refuses); 13] = [
     }),
     ("ndjson_terminal", "ndjson.terminal_clean", |b| {
         refusal(from_json::<WireNdjsonRecord>(text(b)))
+    }),
+    (
+        "operation_refusal",
+        "admin.operation_refusal_busy_reads",
+        |b| refusal(decode_operation_refusal(b)),
+    ),
+    ("compaction_request", "admin.compaction_request", |b| {
+        refusal(decode_compaction_request(b))
+    }),
+    (
+        "compaction_report",
+        "admin.compaction_report_completed",
+        |b| refusal(decode_compaction_report(b)),
+    ),
+    ("backup_request", "admin.backup_request", |b| {
+        refusal(decode_backup_request(b))
+    }),
+    ("backup_report", "admin.backup_report", |b| {
+        refusal(decode_backup_report(b))
     }),
 ];
 
@@ -1642,8 +1729,17 @@ fn producer_covers_every_family_twin_and_pinned_id() {
     // Twinned rows only: the boundary and version cases are outside the twin rule, and so are the
     // Value refusals and the `.ndjson` streams. The query handle is twinned.
     let twinless = [
+        "admin.backup_request",
+        "admin.backup_report",
+        "health.readiness_populated",
+        "admin.compaction_request",
+        "admin.compaction_report_completed",
+        "admin.compaction_report_stopped",
+        "admin.operation_refusal_busy_reads",
+        "admin.operation_refusal_failed",
         "admin.index_ddl_request",
         "admin.index_job",
+        "admin.index_job_failed",
         "admin.index_list",
         "control.deadline_requested",
         "response.rows",

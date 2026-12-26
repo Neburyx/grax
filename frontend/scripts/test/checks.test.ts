@@ -113,15 +113,15 @@ it('runs both stream cases, or all but exactly the full one', () => {
 });
 
 const CELLS_TEST = '/w/packages/wire/test/fixtures/cells.test.ts';
-const ids = Array.from({ length: 136 }, (_, at) => `cell.c${at}`);
+const ids = Array.from({ length: 154 }, (_, at) => `cell.c${at}`);
 const decoded = ids.map((id, at) => ({
-  name: `${CELLS_TEST}: fixture cells > ${at % 2 ? `refuses ${id} as syntax` : `decodes ${id}`}`,
+  name: `${CELLS_TEST}: fixture cells > ${[`decodes ${id}`, `refuses ${id} as syntax`, `leaves ${id} unread`][at % 3]}`,
   status: 'passed',
 }));
 
-it('asks for every case of the corpus to be decoded or refused once, and for 136', () => {
+it('asks for every case of the corpus to be decoded, refused or left once, and for 154', () => {
   expect(corpusProblems(ids, decoded)).toEqual([]);
-  const missed = ['not decoded or refused once: cell.c0'];
+  const missed = ['not decoded, refused or left once: cell.c0'];
   const [first = { name: '', status: '' }, ...rest] = decoded;
   for (const results of [
     rest,
@@ -132,7 +132,7 @@ it('asks for every case of the corpus to be decoded or refused once, and for 136
   ]) {
     expect(corpusProblems(ids, results)).toEqual(missed);
   }
-  expect(corpusProblems(ids.slice(1), decoded)).toEqual(['the corpus has 135 JSON cases, not 136']);
+  expect(corpusProblems(ids.slice(1), decoded)).toEqual(['the corpus has 153 JSON cases, not 154']);
 });
 
 const fixtures = [
@@ -262,19 +262,30 @@ it('asks for every spec file to be listed, and for those that must be there', ()
   const names = [
     'admission',
     'app',
+    'clear',
+    'completion',
     'console',
     'deadline',
+    'download',
     'editor',
     'frame',
     'health',
+    'history',
     'highlight',
     'hostile',
+    'hostile-2b',
     'keyboard',
+    'keyboard-2b',
     'limits',
     'load',
+    'params',
+    'pin',
     'resend',
     'run',
+    'saved',
+    'schema',
     'shapes',
+    'shell',
     'states',
     'states-app',
     'stop',

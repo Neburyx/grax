@@ -33,6 +33,7 @@ pub struct ResolvedBootstrapCandidate {
     shutdown_sources: [BootstrapValueSource; SHUTDOWN_KEY_COUNT],
     close_time_limit_source: BootstrapValueSource,
     backup_root_source: BootstrapValueSource,
+    slow_client_timeout_source: BootstrapValueSource,
 }
 
 impl ResolvedBootstrapCandidate {
@@ -47,6 +48,7 @@ impl ResolvedBootstrapCandidate {
             ExtendedSlot::Shutdown(place) => self.shutdown_sources[place],
             ExtendedSlot::CloseTimeLimit => self.close_time_limit_source,
             ExtendedSlot::BackupRoot => self.backup_root_source,
+            ExtendedSlot::SlowClientTimeout => self.slow_client_timeout_source,
         }
     }
 
@@ -69,6 +71,10 @@ impl fmt::Debug for ResolvedBootstrapCandidate {
             .field("shutdown_sources", &self.shutdown_sources)
             .field("close_time_limit_source", &self.close_time_limit_source)
             .field("backup_root_source", &self.backup_root_source)
+            .field(
+                "slow_client_timeout_source",
+                &self.slow_client_timeout_source,
+            )
             .finish()
     }
 }
@@ -108,6 +114,8 @@ struct Working {
     close_time_limit_source: BootstrapValueSource,
     backup_root: Option<PathBuf>,
     backup_root_source: BootstrapValueSource,
+    slow_client_timeout: Duration,
+    slow_client_timeout_source: BootstrapValueSource,
 }
 
 impl Working {
@@ -131,6 +139,8 @@ impl Working {
             close_time_limit_source: BootstrapValueSource::CompiledDefault,
             backup_root: None,
             backup_root_source: BootstrapValueSource::CompiledDefault,
+            slow_client_timeout: defaults.slow_client_timeout,
+            slow_client_timeout_source: BootstrapValueSource::CompiledDefault,
         }
     }
 
@@ -144,6 +154,10 @@ impl Working {
         if let Some(value) = file.server().grpc_listen() {
             self.grpc_listen = value;
             self.grpc_listen_source = BootstrapValueSource::SelectedFile;
+        }
+        if let Some(value) = file.server().slow_client_timeout_ms() {
+            self.slow_client_timeout = Duration::from_millis(value);
+            self.slow_client_timeout_source = BootstrapValueSource::SelectedFile;
         }
         if let Some(value) = file.database().path() {
             self.database_path = value.to_path_buf();
@@ -207,6 +221,10 @@ impl Working {
             self.grpc_listen = value;
             self.grpc_listen_source = source;
         }
+        if let Some(value) = layer.slow_client_timeout_ms {
+            self.slow_client_timeout = Duration::from_millis(value);
+            self.slow_client_timeout_source = source;
+        }
         apply!(layer.database_path, database_path, 2);
         apply!(layer.log_filter, log_filter, 3);
         apply!(layer.log_format, log_format, 4);
@@ -222,7 +240,12 @@ impl Working {
         self.apply_shutdown(layer.shutdown_ms, source);
     }
 
-    fn finish(self) -> ResolvedBootstrapCandidate {
+    fn finish(mut self) -> ResolvedBootstrapCandidate {
+        // A maximum set below the built-in default lowers that default with it. A default that was
+        // set is left as written, and validation refuses it if it exceeds the maximum.
+        if self.sources[6] == BootstrapValueSource::CompiledDefault {
+            self.default_deadline = self.default_deadline.min(self.max_deadline);
+        }
         let mut config = BootstrapConfig::new(
             self.version,
             self.database_path,
@@ -235,6 +258,7 @@ impl Working {
         config.shutdown = super::BootstrapShutdownLimits(self.shutdown);
         config.close_time_limit = self.close_time_limit;
         config.backup_root = self.backup_root;
+        config.slow_client_timeout = self.slow_client_timeout;
         ResolvedBootstrapCandidate {
             config,
             sources: self.sources,
@@ -242,6 +266,7 @@ impl Working {
             shutdown_sources: self.shutdown_sources,
             close_time_limit_source: self.close_time_limit_source,
             backup_root_source: self.backup_root_source,
+            slow_client_timeout_source: self.slow_client_timeout_source,
         }
     }
 }
@@ -320,6 +345,37 @@ mod tests {
             ),
             BootstrapQueryLayer::new(Some(11), Some(22)),
         )
+    }
+
+    #[test]
+    fn a_lower_maximum_deadline_lowers_an_unset_default_with_it() {
+        let max_only = [BootstrapOverride::new("query.max_deadline_ms", "20000")];
+        let config = resolve_bootstrap_layers(None, &[], &max_only).unwrap();
+        let server = config.config().server_config();
+        assert_eq!(server.default_query_deadline, Duration::from_secs(20));
+        assert_eq!(server.max_query_deadline, Duration::from_secs(20));
+        server.validate_query_deadline_policy().unwrap();
+
+        // A higher maximum leaves the built-in default alone, and a default that was set is kept
+        // as written, so that a contradiction is still refused.
+        let higher = [BootstrapOverride::new("query.max_deadline_ms", "400000")];
+        let config = resolve_bootstrap_layers(None, &[], &higher).unwrap();
+        assert_eq!(
+            config.config().default_query_deadline(),
+            Duration::from_secs(30)
+        );
+        let inverted = [
+            BootstrapOverride::new("query.default_deadline_ms", "30000"),
+            BootstrapOverride::new("query.max_deadline_ms", "20000"),
+        ];
+        for (environment, cli) in [(&inverted[..], &[][..]), (&inverted[..1], &inverted[1..])] {
+            let config = resolve_bootstrap_layers(None, environment, cli).unwrap();
+            config
+                .config()
+                .server_config()
+                .validate_query_deadline_policy()
+                .unwrap_err();
+        }
     }
 
     #[test]

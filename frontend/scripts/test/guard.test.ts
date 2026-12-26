@@ -209,3 +209,31 @@ describe('the cancel route', () => {
     expect(verdict('POST', '//query/cancel', post)).toBe(405);
   });
 });
+
+describe('the schema route', () => {
+  it('forwards the GET of the page of this server', () => {
+    expect(verdict('GET', '/schema', page)).toBe('forward');
+    expect(verdict('GET', '/schema', [...page, ['Origin', ORIGIN]])).toBe('forward');
+  });
+
+  it.each(['POST', 'HEAD', 'PUT', 'DELETE', 'OPTIONS'])('refuses %s', (method) => {
+    expect(verdict(method, '/schema', post)).toBe(405);
+  });
+
+  it.each<[string, Headers]>([
+    ['another site', set(page, 'Sec-Fetch-Site', 'cross-site')],
+    ['no fetch site', without(page, 'Sec-Fetch-Site')],
+    ['another origin', set(page, 'Origin', 'http://evil.example')],
+    ['another host', set(page, 'Host', 'localhost:5173')],
+  ])('refuses a GET from %s', (_, headers) => {
+    expect(verdict('GET', '/schema', headers)).toBe(403);
+  });
+
+  it.each(['/schema?x', '/schema/', '//schema', '/%73chema', '/Schema', '/./schema'])(
+    'never forwards %s',
+    (target) => {
+      expect(verdict('GET', target, page)).toBe('local');
+      expect(verdict('POST', target, post)).toBe(405);
+    },
+  );
+});

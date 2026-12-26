@@ -74,6 +74,7 @@ load comparison remain evidence, not a current status authority.
 | `neo4j/neo4j-up.sh`, `neo4j/neo4j-import.sh` | container lifecycle and offline bulk import |
 | `run-in-cgroup.sh` | verified equal-resource-envelope wrapper for every Grax process |
 | `run-all.sh` | **the single entry point** — build, load (both engines, both parity levels), verify parity, sweep reads/writes, emit the report |
+| `readback-rocks/` | writes every row of a closed RocksDB store to a file, for row-by-row comparison; a workspace of its own, checked by `readback-rocks/test.sh` only |
 | `run-reads.sh`, `run-cold.sh`, `run-writes.sh` | standalone sweep scripts `run-all.sh` supersedes; kept for targeted re-runs |
 
 All paths inside every script are computed relative to the script's own location (`git worktree
@@ -82,9 +83,7 @@ the main repository, as it currently is (`bench/`).
 
 ## Running it
 
-Cargo must be invoked with the working directory set to a checkout whose `.cargo/config.toml` does
-not point at an internal package mirror — this repository's own working tree has none (see the root
-`CLAUDE.md`), so building from the repository root works without extra setup.
+Building from the repository root works without extra Cargo setup.
 
 ```sh
 # the whole pipeline, one command — build, load, verify, sweep reads/writes, report
@@ -133,8 +132,5 @@ fresh real run instead:
 PHASE6B_DIFF_RECORD=1 bash bench/run-phase6b-diff.sh
 ```
 
-**One-time local setup, this environment only:** this network blocks unauthenticated Docker Hub
-pulls of the official `neo4j:5.26-community` image (`403 Forbidden`), the same restriction
-`CLAUDE.md` documents for the Cargo registry. Pull it through the existing internal mirror and
-retag it locally under the plain name `bench/neo4j/neo4j-up.sh` expects — a one-time step, not a
-script change:
+If your network cannot pull `neo4j:5.26-community`, load the image another way and tag it with that
+name.

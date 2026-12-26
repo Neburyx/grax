@@ -23,7 +23,7 @@ const DIRECTORY: &str = "GRAX_TEST_EXIT_DIRECTORY";
 
 /// The keys in the order they are reported, each with a valid value. `config_version` has none: only
 /// a file sets it.
-const KEYS: [(&str, Option<&str>); 15] = [
+const KEYS: [(&str, Option<&str>); 16] = [
     ("config_version", None),
     // Needs IPv6 loopback. Not the value the other runs take, so its digest differs.
     ("server.listen", Some("[::1]:0")),
@@ -41,6 +41,7 @@ const KEYS: [(&str, Option<&str>); 15] = [
     ("shutdown.log_join_ms", Some("104")),
     ("storage.close_time_limit_ms", None),
     ("storage.backup_root", None),
+    ("server.slow_client_timeout_ms", Some("1005")),
 ];
 
 struct Fixture {
@@ -428,7 +429,7 @@ fn a_default_run_creates_the_default_database_and_reports_every_key_and_the_dige
 
 #[test]
 fn each_environment_name_sets_its_own_key() {
-    let Some((fixture, mut cases)) = in_children("each_environment_name_sets_its_own_key", 12)
+    let Some((fixture, mut cases)) = in_children("each_environment_name_sets_its_own_key", 13)
     else {
         return;
     };
@@ -647,6 +648,11 @@ fn a_bad_file_or_resolved_value_is_refused_by_name() {
         (
             "[logging]\nfilter = \"debug\"\n[query]\ndefault_deadline_ms = 0",
             "detail=deadline_policy error=DeadlinePolicy",
+        ),
+        (
+            "[query]\ndefault_deadline_ms = 30\nmax_deadline_ms = 20",
+            "detail=deadline_policy error=DefaultDeadlineAboveMaximum \
+             key=query.default_deadline_ms maximum_key=query.max_deadline_ms",
         ),
     ] {
         std::fs::write(

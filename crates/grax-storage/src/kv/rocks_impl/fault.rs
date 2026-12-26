@@ -76,6 +76,13 @@ impl RocksDatabaseOwner {
         }
     }
 
+    /// Parks the calling backup if its plan armed a hold.
+    pub(crate) fn pause_backup_for_test(&self) {
+        if let Some(plan) = &self.faults {
+            plan.pause_backup();
+        }
+    }
+
     /// Runs the limit out right after a step of this kind passed its check, if the plan armed it.
     pub(super) fn expire_after_admission(&self, control: &mut RunControl, stage: RunStage) {
         let step = match stage {
@@ -282,8 +289,16 @@ fn engine_kind(kind: FaultStatusKind) -> ErrorKind {
 
 #[cfg(any(test, feature = "fault-injection"))]
 impl RocksDatabaseOwner {
-    /// The one fault past the engine's commit: it has applied, and the caller is told it failed.
+    /// The faults past the engine's commit: it has applied, and the caller is told it failed, or
+    /// gets no result at all.
     pub(super) fn after_commit(&self) -> Result<(), StorageError> {
+        if self
+            .faults
+            .as_ref()
+            .is_some_and(FaultPlan::take_after_commit_panic)
+        {
+            panic!("injected panic after the commit applied (neutral fault plan)");
+        }
         let armed = self
             .faults
             .as_ref()

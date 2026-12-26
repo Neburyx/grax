@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { type IncomingMessage, request } from 'node:http';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { decodeSchema } from '@grax/wire';
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { filesUnder, staticServer } from '../../e2e/static-server.ts';
 import { loadedSize, loadProblems, settling, sizeProblems } from '../load.ts';
@@ -17,11 +18,13 @@ const files = new Map([
 ]);
 const served = (path: string, status = 200) => ({ method: 'GET', path, status });
 const asked = (url: string, method = 'GET') => ({ method, url });
+const read = asked(`${origin}/schema`);
+const answered = { ...served('/schema'), stub: true as const };
 const good = {
-  requests: [asked(`${origin}/`), asked(`${origin}/assets/a.js`)],
+  requests: [asked(`${origin}/`), asked(`${origin}/assets/a.js`), read],
   errors: [],
 };
-const log = [served('/'), served('/assets/a.js')];
+const log = [served('/'), served('/assets/a.js'), answered];
 
 describe('request log', () => {
   it('accepts a load of built files', () => {
@@ -37,13 +40,30 @@ describe('request log', () => {
     ['a path outside the build', asked(`${origin}/query`)],
     ['another method', asked(`${origin}/assets/a.js`, 'POST')],
     ['a socket', asked('ws://127.0.0.1:4000/', 'WEBSOCKET')],
+    ['a second read of the schema', read],
+    ['a read of the schema with a query', asked(`${origin}/schema?x`)],
+    ['a read of the schema with an empty query', asked(`${origin}/schema?`)],
+    ['the schema by another method', asked(`${origin}/schema`, 'POST')],
+    ['a path under the schema', asked(`${origin}/schema/`)],
+    ['the schema of another origin', asked('http://127.0.0.1:4001/schema')],
   ])('refuses %s', (_, extra) => {
     const load = { ...good, requests: [...good.requests, extra] };
     expect(loadProblems({ origin, files, log, violations: [] }, load)).not.toEqual([]);
   });
 
+  it.each([
+    ['with a query', asked(`${origin}/schema?x`)],
+    ['with an empty query', asked(`${origin}/schema?`)],
+    ['by another method', asked(`${origin}/schema`, 'POST')],
+  ])('does not take a read of the schema %s for the read', (_, other) => {
+    const load = { ...good, requests: [...good.requests.slice(0, 2), other] };
+    expect(loadProblems({ origin, files, log, violations: [] }, load)).toContain(
+      `request not allowed: ${other.method} ${other.url}`,
+    );
+  });
+
   it('refuses an answer that was cut, whatever its status', () => {
-    const cut = [served('/'), { ...served('/assets/a.js'), cut: true as const }];
+    const cut = [served('/'), { ...served('/assets/a.js'), cut: true as const }, answered];
     expect(loadProblems({ origin, files, log: cut, violations: [] }, good)).toEqual([
       'failed load: /assets/a.js was cut',
     ]);
@@ -52,12 +72,39 @@ describe('request log', () => {
   it.each([
     ['a missing file', [...log, served('/gone.js', 404)], good],
     ['a request only the server saw', [...log, served('/index.html')], good],
-    ['a request the server never saw', [served('/')], good],
+    ['a request the server never saw', [served('/'), answered], good],
     ['an error of the page', log, { ...good, errors: ['refused to connect'] }],
     ['no load at all', [], { requests: [], errors: [] }],
+    ['no read of the schema', log.slice(0, 2), { ...good, requests: good.requests.slice(0, 2) }],
+    ['a read that the server never saw', log.slice(0, 2), good],
+    ['a read that the stub did not answer', [...log.slice(0, 2), served('/schema')], good],
+    ['a second read that only the server saw', [...log, answered], good],
+    ['a read that failed', [...log.slice(0, 2), { ...answered, status: 502 }], good],
+    ['a read that was cut', [...log.slice(0, 2), { ...answered, cut: true as const }], good],
   ])('refuses %s', (_, seen, load) => {
     expect(loadProblems({ origin, files, log: seen, violations: [] }, load)).not.toEqual([]);
   });
+});
+
+it('takes one read of the schema for each load of the page', () => {
+  const twice = { requests: [...good.requests, ...good.requests], errors: [] };
+  const seen = [...log, ...log];
+  expect(loadProblems({ origin, files, log: seen, violations: [] }, twice)).toEqual([]);
+  const short = { requests: [...good.requests, ...good.requests.slice(0, 2)], errors: [] };
+  const once = [...log, ...log.slice(0, 2)];
+  expect(loadProblems({ origin, files, log: once, violations: [] }, short)).toEqual([
+    'the schema was asked for 1 times in 2 loads of the page',
+  ]);
+});
+
+it('refuses a second read in one load, though a later load asks none', () => {
+  const [document, script] = good.requests;
+  if (!document || !script) throw new Error('no requests');
+  const requests = [document, script, read, read, document, script];
+  const seen = [...log, answered, ...log.slice(0, 2)];
+  expect(
+    loadProblems({ origin, files, log: seen, violations: [] }, { requests, errors: [] }),
+  ).toEqual(['the schema was asked for 2 times in 1 loads of the page']);
 });
 
 it('refuses a load with a policy report', () => {
@@ -108,6 +155,11 @@ describe('size', () => {
     const paths = ['/', '/index.html', '/assets/a.js', '/assets/a.js'];
     const bytes = gzipSync('page').length + gzipSync('code').length;
     expect(loadedSize(files, paths)).toEqual({ files: 2, bytes });
+  });
+
+  it('does not count the schema', () => {
+    const bytes = gzipSync('page').length;
+    expect(loadedSize(files, ['/', '/schema'])).toEqual({ files: 1, bytes });
   });
 
   it('cannot measure an unknown path', () => {
@@ -233,6 +285,30 @@ describe('static server', () => {
     expect(sent.status).toBe(204);
     expect(sent.headers.get('cache-control')).toBe('no-store');
     expect(server.violations).toEqual(['policy violation: eval']);
+  });
+
+  it('answers a read of the schema with one of no name, and says that it did', async () => {
+    const signal = AbortSignal.timeout(10_000);
+    const answer = await fetch(`${server.origin}/schema`, { signal });
+    expect([answer.status, answer.headers.get('content-type')]).toEqual([200, 'application/json']);
+    expect(answer.headers.get('cache-control')).toBe('no-store');
+    // By the page's own decoder, so that another wire version shows here.
+    expect(decodeSchema(await answer.text())).toEqual({
+      labels: [],
+      relationshipTypes: [],
+      propertyKeys: [],
+    });
+    expect(server.log.at(-1)).toEqual({ method: 'GET', path: '/schema', status: 200, stub: true });
+  });
+
+  it.each([
+    ['HEAD', '/schema'],
+    ['POST', '/schema'],
+    ['GET', '/schema?x'],
+    ['GET', '/schema/'],
+  ])('has no schema for %s %s', async (method, path) => {
+    expect((await get(path, method)).status).toBe(404);
+    expect(server.log.at(-1)).not.toHaveProperty('stub');
   });
 
   it('answers GET and HEAD only, and logs what it was asked', async () => {

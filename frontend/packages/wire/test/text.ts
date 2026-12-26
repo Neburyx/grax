@@ -54,6 +54,13 @@ export const HEALTH: Change = {
   readiness: '"ready"',
   reasons: '[]',
   generation: '1',
+  holds: '[]',
+};
+export const READINESS: Change = {
+  readiness: '"ready"',
+  reasons: '[]',
+  holds: '[]',
+  generation: '1',
 };
 export const JOB: Change = {
   job_id: '0',

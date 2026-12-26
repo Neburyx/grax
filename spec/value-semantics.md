@@ -106,9 +106,23 @@ no-coercion rule):
 | `Int(9223372036854775807)` (`i64::MAX`) vs `Float(9223372036854775808.0)` (`2^63`) | predicate **false**; order `Lt` — the `Float` exceeds the `i64` range and is one larger in real value |
 
 **Overflow / precision:** comparison and index encoding never do arithmetic, so they never overflow.
-Arithmetic overflow only arises in `sum`/`avg` and is specified in `aggregate-semantics.md` (decision:
-all-`Int` inputs accumulate in checked `i64` and **error on overflow**; any `Float` input accumulates
-in `f64`). The alternative — **type-strict `=`** (where `1 ≠ 1.0`) — is **rejected**: it diverges from
+Integer `+ - * / %` and negation can overflow, and integer division or remainder can be by zero. In a
+statement that writes, such a value in a write clause, a `WITH` item or an `UNWIND` source fails the
+statement, which then changes nothing; so does an operator or function given a value of the wrong type. The exceptions: `sum`
+and `avg` skip values that are not numbers; `IN`, `=` and `<>` do not fail; and `<`, `<=`,
+`>`, `>=`, `STARTS WITH`, `ENDS WITH` and `CONTAINS` give `NULL` for other types in a write too
+(`SET n.p = 1 < 'a'` removes `n.p`, as `SET n.p = null` does). A sort key of a `WITH`
+in a writing statement, and an item such a key is written as, fail in the same way, since the order decides which
+rows are carried on. Elsewhere (a `WHERE`, a `RETURN`, a statement that only reads) it is `NULL`.
+
+Taking a property from a value that is not a node, relationship, map or `NULL` is stricter: it fails in a sort
+key of any statement, and anywhere in a statement that writes, `WHERE`, `RETURN` and `UNWIND` included.
+A label test on a value that is not a node, relationship or `NULL` is a type error in every statement. On a
+literal other than `null`, a list literal or a variable-length relationship's variable, binding refuses it.
+
+`sum` over integers accumulates in checked `i64`
+and **errors on overflow** (`aggregate-semantics.md`); any `Float` input accumulates in `f64`, and `avg`
+does not overflow. The alternative — **type-strict `=`** (where `1 ≠ 1.0`) — is **rejected**: it diverges from
 Cypher for no benefit.
 
 ---
@@ -149,7 +163,10 @@ v1 property indexes cover **scalar** types only: `Int`, `Float` (unified numeric
   unencodable. Because DDL population is asynchronous (ADR-060), an unencodable value is handled by the
   **catalog-state rule** (ADR-030): existing unencodable data makes the build job `FAILED`; a later
   write against a `BUILDING` generation fails the job but permits the write, while against an `ONLINE`
-  generation it aborts the user transaction (`IndexEncodingError`).
+  generation it is refused (`IndexEncodingError`) before it stages anything. A storage
+  transaction can go on and commit what it had staged before. An explicit `grax::WriteTxn` becomes
+  rollback-only, as for any failed statement. In the server the statement fails alone unless it
+  had already stored something.
 
 The total-order regime (§5 of `resultcell-semantics.md`, and the tag order below) is still defined for
 *non-indexable* values so that `ORDER BY`/`min`/`max` over `Bytes`/`List`/`Map` columns are
@@ -159,8 +176,9 @@ well-defined — "not indexable" restricts *index keys*, not *ordering*.
 
 ## 5. The cross-type total order (for `Value`)
 
-`ORDER BY`, `min`/`max`, and comparisons need a total order over **all** `Value` kinds, not just
-within one type. The **fixed variant-tag order** is (`Null` is the **maximum**):
+`ORDER BY` and `min`/`max` need a total order over **all** `Value` kinds, not just within one type.
+`<`, `<=`, `>`, `>=` do not use it: they give `NULL` unless both sides are numbers or both are
+strings, in a writing statement too. The **fixed variant-tag order** is (`Null` is the **maximum**):
 
 ```
 Bool  <  Number  <  String  <  Bytes  <  List  <  Map  <  Null

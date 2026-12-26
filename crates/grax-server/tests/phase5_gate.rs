@@ -64,8 +64,9 @@ mod phase5_gate {
         WireIndexJobState, WireIndexList, WireIndexState, WireJobKind, WireNdjsonHeader,
         WireNdjsonRecord, WireNdjsonRow, WirePlanArg, WirePlanDocument, WirePlanNode,
         WirePlanProfile, WireReadinessReason, WireRequest, WireResponse, WireResponseBody,
-        WireSchemaResponse, WireServiceState, WireTerminalBody, WireTerminalEnvelope, WireVersion,
-        MAX_NESTING_DEPTH, MAX_VALUE_BYTES, MIN_RESPONSE_BYTES, WIRE_VERSION,
+        WireSchemaResponse, WireServiceState, WireTerminalBody, WireTerminalEnvelope,
+        WireTerminalReason, WireVersion, MAX_NESTING_DEPTH, MAX_VALUE_BYTES, MIN_RESPONSE_BYTES,
+        WIRE_VERSION,
     };
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Level, Metadata, Subscriber};
@@ -314,10 +315,14 @@ mod phase5_gate {
     /// `GET` `app`'s `/health` route in-process via `tower::ServiceExt::oneshot` (no socket bind) and
     /// return the response's status and raw body bytes (Phase 5 Slice 14e).
     async fn get_health(app: axum::Router) -> (StatusCode, Vec<u8>) {
+        get_bare(app, "/health").await
+    }
+
+    async fn get_bare(app: axum::Router, path: &str) -> (StatusCode, Vec<u8>) {
         let request = HttpRequest::builder()
             .header("host", "localhost")
             .method("GET")
-            .uri("/health")
+            .uri(path)
             .body(Body::empty())
             .expect("build request");
         let response = app.oneshot(request).await.expect("router responds");
@@ -373,6 +378,13 @@ mod phase5_gate {
                 .filter(|first| *first <= WireReadinessReason::Draining)
         };
         assert_eq!(listed(&health.reasons), lifecycle_reason, "HTTP reasons");
+
+        if lifecycle_reason.is_some() {
+            let (status, bytes) = get_bare(app.clone(), "/ready").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "HTTP /ready");
+            let ready = grax_wire::decode_readiness_response(&bytes).expect("decode readiness");
+            assert_eq!(listed(&ready.reasons), lifecycle_reason, "/ready reasons");
+        }
 
         let out = support::grpc::call_message(
             grpc_adapter.clone(),
@@ -1652,6 +1664,18 @@ mod phase5_gate {
         // Unconstrained: with the task's cooperative budget used up, a budgeted wait can report
         // pending without completing, and the no-op waker never polls it again.
         Pin::new(&mut tokio::task::coop::unconstrained(fut)).poll(&mut cx)
+    }
+
+    /// [`wait_until`] that lets the runtime run meanwhile, for what one of its own tasks has to do.
+    async fn wait_until_running(mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cond()
     }
 
     /// A yielding busy-wait with a deadlock failsafe (the condition is the proof of progress; the deadline
@@ -4105,8 +4129,8 @@ mod phase5_gate {
     #[tokio::test]
     async fn slow_client_reclaim() {
         // Four engine batches with a capacity-1 channel: response priming owns batch 1, batch 2 remains
-        // queued, and the producer times out while trying to publish batch 3. Because batch 3 is not the
-        // exhausted final batch, the drive's next cancellation check also observes the timeout.
+        // queued, and the producer waits to publish batch 3. Nobody takes the body, so the response
+        // releases its read.
         const ROW_COUNT: u64 = 3073;
         const SLOW_CLIENT_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -4134,6 +4158,7 @@ mod phase5_gate {
         let baseline_queue_depth = svc.read_queue_depth();
         let baseline_query_mem = svc.governor().in_use_by(MemoryOwner::Query);
         let baseline_output_mem = svc.governor().in_use_by(MemoryOwner::OutputChannel);
+        let baseline_total_mem = svc.governor().in_use();
         let baseline_snapshots = db.storage().open_read_txn_count();
 
         let request = WireRequest {
@@ -4147,95 +4172,113 @@ mod phase5_gate {
         let response = post_query_response(app, &request).await;
         assert_eq!(response.status(), StatusCode::OK);
 
-        // PHASE 1: keep the response alive without draining even its primed frame. The producer must
-        // reclaim its execution permit and snapshot after the continuous-full timeout, while the live
-        // body continues to own the inflight lease, Query floor, channel-slot share, and queued batches.
+        // The response stays alive and undrained: the producer's permit and snapshot, the inflight
+        // slot and every charge come back.
         assert!(
-        wait_until(|| {
-            svc.active_reads() == baseline_active
-                && db.storage().open_read_txn_count() == baseline_snapshots
-        }),
-        "the slow-client timeout must reclaim the execution permit and snapshot while the response is alive"
-    );
+            wait_until_running(|| {
+                svc.active_reads() == baseline_active
+                    && db.storage().open_read_txn_count() == baseline_snapshots
+                    && svc.governor().in_use() == baseline_total_mem
+            })
+            .await,
+            "the stalled response still holds its read"
+        );
+        assert_eq!(svc.read_queue_depth(), baseline_queue_depth);
         assert_eq!(
-            svc.read_queue_depth(),
-            baseline_queue_depth,
-            "the stalled live response is finished execution, not queued"
-        );
-        assert!(
-        svc.governor().in_use_by(MemoryOwner::Query) > baseline_query_mem,
-        "the live response must retain its Query admission reservation after producer cancellation"
-    );
-        assert!(
-            svc.governor().in_use_by(MemoryOwner::OutputChannel) > baseline_output_mem,
-            "the live response must retain its channel-slot and queued-batch OutputChannel charges"
-        );
-
-        // With max_inflight_reads=1, the live handle deliberately prevents a second read from reaching
-        // the execution semaphore. The exact public proof of the reclaimed execution permit is therefore
-        // `active_reads == baseline` above; this AdmissionFull result simultaneously proves that only the
-        // handle-owned inflight lease remains charged.
-        let inflight_err = svc
-            .execute_read(
-                "MATCH (p:Person) RETURN p.name LIMIT 1".into(),
-                HashMap::new(),
-            )
-            .await
-            .err()
-            .expect("the live stalled response retains the only inflight admission slot");
-        assert!(
-            matches!(inflight_err, ServerReadError::AdmissionFull),
-            "got {inflight_err:?}"
+            svc.governor().in_use_by(MemoryOwner::Query),
+            baseline_query_mem
         );
         assert_eq!(
-            svc.active_reads(),
-            baseline_active,
-            "the admission rejection must not reacquire the reclaimed execution permit"
+            svc.governor().in_use_by(MemoryOwner::OutputChannel),
+            baseline_output_mem
         );
-
-        // PHASE 2: only dropping the stalled response releases the handle-owned inflight/Query/output
-        // lease and its receiver-owned batches.
-        drop(response);
-        assert!(
-            wait_until(|| svc.governor().in_use_by(MemoryOwner::Query) == baseline_query_mem),
-            "dropping the response must release the Query admission reservation"
-        );
-        assert!(
-        wait_until(|| {
-            svc.governor().in_use_by(MemoryOwner::OutputChannel) == baseline_output_mem
-        }),
-        "dropping the response must release channel-slot and queued-batch OutputChannel charges"
-    );
-        assert_eq!(svc.active_reads(), baseline_active);
-        assert_eq!(db.storage().open_read_txn_count(), baseline_snapshots);
-
         let mut followup = svc
             .execute_read(
                 "MATCH (p:Person) RETURN p.name LIMIT 1".into(),
                 HashMap::new(),
             )
             .await
-            .expect("dropping the response returns the inflight admission slot");
+            .expect("the released response returns the inflight admission slot");
         assert_eq!(drain(&mut followup).await, 1);
 
+        // What is left of the response says that it was cut.
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the released response still ends with a terminal record");
+        let text = std::str::from_utf8(&bytes).expect("NDJSON is UTF-8");
+        let last = text.lines().last().expect("a terminal record");
+        assert!(
+            matches!(
+                from_json::<WireNdjsonRecord>(last).expect("decode the final record"),
+                WireNdjsonRecord::Terminal(envelope) if matches!(
+                    envelope.body,
+                    WireTerminalBody::Reason { reason: WireTerminalReason::Cancelled, .. }
+                )
+            ),
+            "a stalled read ends cancelled, got {last}"
+        );
+
         drop(svc);
+    }
+
+    /// A read handle nobody else watches is cancelled by its producer once its row channel has stayed
+    /// full for the client limit, and never ends as complete.
+    async fn direct_consumer_gets_no_clean_end(rows: u64, batches_taken: usize) {
+        let path = tmp_path("direct-slow-consumer");
+        let _guard = TempPath(path.clone());
+        let db =
+            TemporaryDatabase::create(&path, |path| Database::create(path)).expect("create db");
+        db.begin_shutdown();
+        db.join().unwrap();
+        seed_many(&db, rows);
+        let config = ServerConfig {
+            batch_channel_capacity: 1,
+            slow_client_timeout: Duration::from_secs(1),
+            ..ServerConfig::default()
+        };
+        let svc = ExecutionService::start(db.clone(), config).expect("start service");
+        let baseline_snapshots = db.storage().open_read_txn_count();
+        let mut handle = svc
+            .execute_read("MATCH (p:Person) RETURN p.name".into(), HashMap::new())
+            .await
+            .expect("the read starts");
+        for _ in 0..batches_taken {
+            assert!(handle.next_batch().await.expect("a batch").is_some());
+        }
+
+        assert!(
+            wait_until(|| {
+                svc.active_reads() == 0 && db.storage().open_read_txn_count() == baseline_snapshots
+            }),
+            "the producer must give up on its own"
+        );
+        let error = loop {
+            match handle.next_batch().await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("a read that was cut ended as complete"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.code(), ErrorCode::Cancelled, "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_direct_consumer_that_stops_midway_gets_no_clean_end() {
+        direct_consumer_gets_no_clean_end(3073, 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_direct_consumer_that_stops_before_the_final_batch_gets_no_clean_end() {
+        direct_consumer_gets_no_clean_end(2049, 1).await;
     }
 
     #[tokio::test]
     async fn slow_client_on_final_batch_aborts_not_clean_eof() {
         // Exactly three engine batches with a capacity-1 channel: priming owns batch 1, batch 2 fills the
-        // channel, and the exhausted final batch 3 times out while being sent. The canonical drive then
-        // returns `Ok(())`, so only run_server_read's post-drive cancellation check can prevent `Done`.
-        //
-        // S3a-c Story 16 supersedes this scenario's OBSERVATION, never its guard: the timed-out transfer
-        // previously ended as a bare transport abort, which was the only honest signal available while a
-        // truncated NDJSON stream carried no terminal record. It now ends with ONE bounded `Error`
-        // terminal record instead — strictly more truthful, and exactly the sub-slice's
-        // "mid-stream errors become bounded terminal records instead of silently truncating into a
-        // success-looking stream" contract. The production guard under proof is unchanged and still
-        // load-bearing: without run_server_read's post-drive cancellation check the winner would be
-        // `Clean`, and this stream would then close with a FALSE success terminal — precisely the
-        // "never a clean EOF" regression this test's name pins.
+        // channel, and the exhausted final batch 3 waits to be sent. Nobody takes the body, so the
+        // response releases its read and ends with a `cancelled` terminal, never a clean one. The same
+        // for a producer that gives up by itself on a handle consumed directly is
+        // `a_direct_consumer_that_stops_before_the_final_batch_gets_no_clean_end`.
         const ROW_COUNT: u64 = 2049;
         const SLOW_CLIENT_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -4281,12 +4324,13 @@ mod phase5_gate {
             panic!("{status}: {}", String::from_utf8_lossy(&body));
         }
 
-        // Do not poll the body until the final send has timed out and the producer has exited.
+        // Do not poll the body until the response has released its read and the producer has exited.
         assert!(
-            wait_until(|| {
+            wait_until_running(|| {
                 svc.active_reads() == baseline_active
                     && db.storage().open_read_txn_count() == baseline_snapshots
-            }),
+            })
+            .await,
             "the final-batch timeout must reclaim the producer before body collection resumes"
         );
 
@@ -4297,10 +4341,10 @@ mod phase5_gate {
         let last = text.lines().last().expect("at least a terminal record");
         match from_json::<WireNdjsonRecord>(last).expect("decode the final record") {
             WireNdjsonRecord::Terminal(envelope) => match envelope.body {
-                WireTerminalBody::Error { code, .. } => assert_eq!(
-                    code,
-                    WireErrorCode::Cancelled,
-                    "the timed-out final batch projects its true Cancelled winner"
+                WireTerminalBody::Reason { reason, .. } => assert_eq!(
+                    reason,
+                    WireTerminalReason::Cancelled,
+                    "the released read says it was cancelled"
                 ),
                 other => panic!(
                     "a timed-out final batch must never yield clean stats/EOF, got {other:?}"
@@ -4310,14 +4354,18 @@ mod phase5_gate {
         }
 
         assert!(
-            wait_until(|| svc.governor().in_use_by(MemoryOwner::Query) == baseline_query_mem),
-            "the error-terminated body must release the Query admission reservation"
+            wait_until_running(
+                || svc.governor().in_use_by(MemoryOwner::Query) == baseline_query_mem
+            )
+            .await,
+            "the ended body must release the Query admission reservation"
         );
         assert!(
-            wait_until(|| {
+            wait_until_running(|| {
                 svc.governor().in_use_by(MemoryOwner::OutputChannel) == baseline_output_mem
-            }),
-            "the error-terminated body must release channel-slot and owned-batch OutputChannel \
+            })
+            .await,
+            "the ended body must release channel-slot and owned-batch OutputChannel \
              charges"
         );
         assert_eq!(svc.active_reads(), baseline_active);
@@ -4329,10 +4377,9 @@ mod phase5_gate {
     #[tokio::test]
     async fn rowbatch_reservation_lifetime() {
         // Four engine batches with a capacity-1 channel: priming owns batch 1, batch 2 fills the
-        // channel, and the producer times out while trying to publish batch 3. Pulling only the joined
-        // header+first-row frame leaves batch 1 current in the body and batch 2 queued in the channel.
+        // channel, and the producer waits to publish batch 3. Pulling only the joined header+first-row
+        // frame leaves batch 1 current in the body and batch 2 queued in the channel.
         const ROW_COUNT: u64 = 3073;
-        const SLOW_CLIENT_TIMEOUT: Duration = Duration::from_millis(250);
 
         let path = tmp_path("rowbatch-reservation-lifetime");
         let _guard = TempPath(path.clone());
@@ -4348,7 +4395,6 @@ mod phase5_gate {
             max_read_concurrency: 1,
             max_inflight_reads: 1,
             batch_channel_capacity: 1,
-            slow_client_timeout: SLOW_CLIENT_TIMEOUT,
             ..ServerConfig::default()
         };
         let svc = ExecutionService::start(db.clone(), config).expect("start service");
@@ -4433,18 +4479,16 @@ mod phase5_gate {
             "the single primed frame contains exactly the header and first row"
         );
 
-        // PHASE 1: after the full-channel timeout reclaims the producer, the response remains alive.
-        // Its OutputChannel delta must be strictly greater than the independently-observed slot-only
-        // delta: the difference is retained owned-RowBatch payload (current and/or queued).
+        // PHASE 1: the response is alive, well within its client limit. Its OutputChannel delta must be
+        // strictly greater than the independently-observed slot-only delta: the difference is retained
+        // owned-RowBatch payload (current and/or queued).
         assert!(
-        wait_until(|| {
-            svc.active_reads() == baseline_active
-                && db.storage().open_read_txn_count() == baseline_snapshots
-                && svc.governor().in_use_by(MemoryOwner::OutputChannel)
+            wait_until(|| {
+                svc.governor().in_use_by(MemoryOwner::OutputChannel)
                     > baseline_output_mem + channel_slot_only
-        }),
-        "post-timeout live response must retain payload bytes above the channel-slot-only charge"
-    );
+            }),
+            "the live response must retain payload bytes above the channel-slot-only charge"
+        );
         let retained_output_delta = svc
             .governor()
             .in_use_by(MemoryOwner::OutputChannel)
@@ -4465,8 +4509,13 @@ mod phase5_gate {
         }),
         "dropping the response must release every batch payload and the channel-slot reservation"
     );
-        assert_eq!(svc.active_reads(), baseline_active);
-        assert_eq!(db.storage().open_read_txn_count(), baseline_snapshots);
+        assert!(
+            wait_until(|| {
+                svc.active_reads() == baseline_active
+                    && db.storage().open_read_txn_count() == baseline_snapshots
+            }),
+            "dropping the response ends the producer"
+        );
 
         drop(svc);
     }
@@ -4821,17 +4870,17 @@ mod phase5_gate {
     //    Committed commit-truthfulness fallback, and the router() response-cap floor.
     // -------------------------------------------------------------------------------------------------
 
-    /// The exact `ErrorCode` -> HTTP status table (Design Decision D2), proven exhaustively over all 41
-    /// variants via a literal `[(ErrorCode, StatusCode); 41]` array (the same convention as
+    /// The exact `ErrorCode` -> HTTP status table (Design Decision D2), proven exhaustively over all 42
+    /// variants via a literal `[(ErrorCode, StatusCode); 42]` array (the same convention as
     /// `grax-query`'s `error_code_variants_are_exhaustive_and_stable`), PLUS the "different semantics
     /// must not collapse" property: codes with genuinely different meanings land on distinct statuses,
     /// so a parity test can never silently accept two equally-wrong mappings. The array order mirrors
     /// the `ErrorCode` enum declaration order.
-    /// The INDEPENDENT HTTP expectation helper (Slice 14a). Its `[(ErrorCode, StatusCode); 41]` table is
+    /// The INDEPENDENT HTTP expectation helper (Slice 14a). Its `[(ErrorCode, StatusCode); 42]` table is
     /// authored here directly and is NEVER derived from `grpc_code_for` (nor vice versa). The standalone
     /// `#[test]` wrapper below and the canonical `error_mapping` alias both invoke it.
     fn assert_http_error_mapping_independent() {
-        let table: [(ErrorCode, StatusCode); 41] = [
+        let table: [(ErrorCode, StatusCode); 42] = [
             (ErrorCode::SyntaxError, StatusCode::BAD_REQUEST),
             (ErrorCode::UnsupportedStatement, StatusCode::BAD_REQUEST),
             (ErrorCode::UnsupportedVersion, StatusCode::BAD_REQUEST),
@@ -4894,8 +4943,9 @@ mod phase5_gate {
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
             (ErrorCode::NotPermitted, StatusCode::FORBIDDEN),
+            (ErrorCode::OutcomeUnknown, StatusCode::INTERNAL_SERVER_ERROR),
         ];
-        assert_eq!(table.len(), 41, "the mapping must cover exactly 41 codes");
+        assert_eq!(table.len(), 42, "the mapping must cover exactly 42 codes");
 
         for (code, expected) in table {
             assert_eq!(
@@ -4995,6 +5045,7 @@ mod phase5_gate {
             ErrorCode::SchedulerStopped => Code::FailedPrecondition,
             ErrorCode::StorageUnavailable => Code::Unavailable,
             ErrorCode::NotPermitted => Code::PermissionDenied,
+            ErrorCode::OutcomeUnknown => Code::Unknown,
         }
     }
 
@@ -5008,7 +5059,7 @@ mod phase5_gate {
         // The independently enumerated set of every variant (declaration order). Completeness is
         // enforced by `expected_grpc_code`'s wildcard-free match: a new variant that is missing here
         // would also fail to compile that match, so this list can never silently under-cover.
-        let all: [ErrorCode; 41] = [
+        let all: [ErrorCode; 42] = [
             ErrorCode::SyntaxError,
             ErrorCode::UnsupportedStatement,
             ErrorCode::UnsupportedVersion,
@@ -5050,11 +5101,12 @@ mod phase5_gate {
             ErrorCode::SchedulerStopped,
             ErrorCode::StorageUnavailable,
             ErrorCode::NotPermitted,
+            ErrorCode::OutcomeUnknown,
         ];
         assert_eq!(
             all.len(),
-            41,
-            "the enumerated set must cover exactly 41 codes"
+            42,
+            "the enumerated set must cover exactly 42 codes"
         );
 
         for code in all {
@@ -5108,7 +5160,7 @@ mod phase5_gate {
         );
     }
 
-    /// All 41 core `ErrorCode` variants have the settled independent gRPC mapping, with the
+    /// All 42 core `ErrorCode` variants have the settled independent gRPC mapping, with the
     /// semantic distinctions preserved.
     #[test]
     fn grpc_error_mapping_is_exhaustive_and_distinguishes_semantics() {
@@ -5267,6 +5319,7 @@ mod phase5_gate {
                 "SchemaResponse",
                 "HealthResponse",
                 "StorageHealth",
+                "ReadinessHold",
                 "ErrorDetail",
                 "QueryHandle",
                 "ControlMetadata",
@@ -5584,9 +5637,20 @@ mod phase5_gate {
                 ("readiness", 15, Type::Enum, None),
                 ("reasons", 16, Type::Enum, None),
                 ("generation", 17, Type::Uint64, None),
+                ("holds", 18, Type::Message, None),
             ],
         );
         assert_field_type_name("HealthResponse", "storage_health", ".grax.v1.StorageHealth");
+        assert_field_type_name("HealthResponse", "holds", ".grax.v1.ReadinessHold");
+        assert_message(
+            "ReadinessHold",
+            &[],
+            &[
+                ("reason", 1, Type::Enum, None),
+                ("condition_observed", 2, Type::Enum, None),
+                ("remaining_ms", 3, Type::Uint64, None),
+            ],
+        );
         // Each `optional` member has the one-member oneof protobuf gives it.
         assert_message(
             "StorageHealth",
@@ -5640,6 +5704,7 @@ mod phase5_gate {
                 "MemoryPressure",
                 "Readiness",
                 "ReadinessReason",
+                "ConditionObserved",
                 "ErrorCode",
                 "TerminalReason"
             ]),
@@ -5728,6 +5793,14 @@ mod phase5_gate {
             ],
         );
         assert_enum(
+            "ConditionObserved",
+            &[
+                ("CONDITION_OBSERVED_UNSPECIFIED", 0),
+                ("CONDITION_OBSERVED_ABSENT", 1),
+                ("CONDITION_OBSERVED_UNKNOWN", 2),
+            ],
+        );
+        assert_enum(
             "ServiceState",
             &[
                 ("SERVICE_STATE_UNSPECIFIED", 0),
@@ -5783,6 +5856,7 @@ mod phase5_gate {
                 ("ERROR_CODE_SCHEDULER_STOPPED", 39),
                 ("ERROR_CODE_STORAGE_UNAVAILABLE", 40),
                 ("ERROR_CODE_NOT_PERMITTED", 41),
+                ("ERROR_CODE_OUTCOME_UNKNOWN", 42),
             ],
         );
     }
@@ -8765,10 +8839,15 @@ mod phase5_gate {
             ("listener.rs", include_str!("../src/listener.rs")),
             ("grpc.rs", include_str!("../src/grpc.rs")),
         ] {
-            assert!(
-                !src.contains("ExecutionService::start("),
-                "{name} must not call ExecutionService::start — a listener takes an existing Arc"
-            );
+            for start in [
+                "ExecutionService::start(",
+                "ExecutionService::start_hosted(",
+            ] {
+                assert!(
+                    !src.contains(start),
+                    "{name} must not call {start}..) — a listener takes an existing Arc"
+                );
+            }
         }
     }
 
@@ -12568,11 +12647,14 @@ mod phase5_gate {
         let failing = "PROFILE MATCH (a:Person) WITH a UNWIND $private_rows AS item CREATE (x:Ghost {ok: item})-[:KNOWS]->(y:Ghost {bad: a})";
         let (http_status, http_bytes) = post_query(http.clone(), &http_request(failing)).await;
         assert_ne!(http_status, StatusCode::OK);
-        assert_eq!(
-            decode_terminal_error_code(&http_bytes),
-            WireErrorCode::TypeError,
-            "the existing admitted HTTP terminal remains the stable no-plan error carrier"
-        );
+        let http_error = decode_error(&http_bytes);
+        assert_eq!(http_error.code, WireErrorCode::TypeError);
+        let mut http_partial = http_error
+            .partial_plan
+            .expect("HTTP failure retains partial PROFILE");
+        normalize_plan_timing(&mut http_partial);
+        assert!(!format!("{http_partial:?}").contains("private_value"));
+        observed_args.push(unwind_args(&http_partial));
 
         let grpc_out =
             support::grpc::call_message(grpc.clone(), "Run", &grpc_request(failing)).await;

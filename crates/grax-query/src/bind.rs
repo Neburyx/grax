@@ -34,7 +34,8 @@ use grax_storage::{Catalog, StorageError};
 
 use crate::ast::{BinaryOp, Expr, ExprKind};
 use crate::logical::first_aggregate;
-use crate::pattern::{Direction, NodePattern, PatternPath, VarLength};
+use crate::optimize::collect_variable_names;
+use crate::pattern::{Direction, NodePattern, PatternPath, RelPattern, VarLength};
 use crate::span::Span;
 use crate::statement::{
     CreateClause, CreateIndexStatement, DeleteClause, DropIndexStatement, MatchClause, OrderItem,
@@ -115,6 +116,9 @@ pub struct IndependentAnchorAdmission {
     pub span: Span,
     pub bridge: Option<(Slot, Slot)>,
     pub value_anchors: Vec<BoundValueAnchor>,
+    /// Anchored properties whose name the catalog does not have: the node each is on, the name and
+    /// the value's source.
+    pub unknown_properties: Vec<(Slot, String, BoundValueAnchorSource)>,
 }
 
 /// A bind-time failure. Like [`crate::ParseError`], always span-tracked. Does not derive
@@ -167,14 +171,10 @@ pub enum BindError {
     /// actually happens.
     #[error("variable-length relationships cannot be created at {span}")]
     VarLengthNotAllowedInCreate { span: Span },
-    /// Core-P6B ADR-083: `UNWIND`'s source-expression shapes are a bare statement parameter or a
-    /// `PropertyAccess` whose base is a bare `UNWIND`-origin `Variable`, as identified by
-    /// `cap.a4.unwind.subset` and `cap.a4.plan_shape.unwind_generator`.
-    /// The structural check covers every other shape -- including a bare variable alone, a deeper
-    /// property chain, a list literal, or a computed alias that lost its origin -- without letting
-    /// one hide inside a permitted sub-expression.
-    #[error("unsupported UNWIND source expression at {span}")]
-    UnsupportedUnwindSource { span: Span },
+    /// A label test on a literal, a list or a variable-length relationship's variable, none of
+    /// which can be a node or a relationship. Any other value is checked when the statement runs.
+    #[error("a label test takes a node or a relationship, at {span}")]
+    LabelTestOnNonEntity { span: Span },
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -193,7 +193,7 @@ impl BindError {
             BindError::WithItemNeedsAlias { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::VariableAlreadyBound { .. } => grax_core::ErrorCode::InvalidQuery,
             BindError::VarLengthNotAllowedInCreate { .. } => grax_core::ErrorCode::InvalidQuery,
-            BindError::UnsupportedUnwindSource { .. } => grax_core::ErrorCode::UnsupportedStatement,
+            BindError::LabelTestOnNonEntity { .. } => grax_core::ErrorCode::TypeError,
             BindError::Storage(source) => source.code(),
         }
     }
@@ -225,6 +225,9 @@ pub struct BoundEdge {
     pub from: Slot,
     pub to: Slot,
     pub span: Span,
+    /// Which `MATCH` clause of its part wrote this relationship, from 0. A clause uses a
+    /// relationship once (ADR-040); another clause may use it again.
+    pub clause: u32,
 }
 
 /// A query part's whole `MATCH`-derived pattern graph — every `MATCH` clause in the part unioned
@@ -270,6 +273,9 @@ impl BoundPatternGraph {
     /// that scan (there is no logical plan yet); it only needs to make the fact
     /// machine-checkable, which a plain `Option`-typed resolution already does — this method
     /// just names the derived condition.
+    ///
+    /// A relationship whose range starts at zero is not counted: it matches its start node with no
+    /// relationship, whatever it names.
     pub fn has_unknown_name(&self) -> bool {
         self.nodes.iter().any(|n| {
             n.labels.iter().any(|l| matches!(l, BoundLabel::Unknown(_)))
@@ -277,10 +283,12 @@ impl BoundPatternGraph {
                     .iter()
                     .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
         }) || self.edges.iter().any(|e| {
-            matches!(e.rel_type, BoundRelType::Unknown(_))
-                || e.props
-                    .iter()
-                    .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_)))
+            // A range that starts at zero matches its start node with no relationship at all.
+            !e.var_length.as_ref().is_some_and(|v| v.min == Some(0))
+                && (matches!(e.rel_type, BoundRelType::Unknown(_))
+                    || e.props
+                        .iter()
+                        .any(|(k, _)| matches!(k, BoundPropKey::Unknown(_))))
         })
     }
 }
@@ -431,10 +439,8 @@ pub struct BoundMatchClause {
     pub span: Span,
 }
 
-/// A bound `UNWIND source AS name` — ADR-083's admitted-source-shape proof already ran (Core-P6B
-/// sub-slice 4a Story 2); `source` is retained, not evaluated or cloned into a value, for Story 3's
-/// parameter walk and 4b's by-reference evaluation. No row generation happens here — Story 3 owns
-/// the plan shape, 4b owns execution.
+/// A bound `UNWIND source AS name`. `source` calls no aggregate; it is evaluated when the
+/// statement runs.
 #[derive(Clone, Debug)]
 pub struct BoundApplyUnwind {
     pub source: Expr,
@@ -508,6 +514,10 @@ pub struct BoundCreateIndexStatement {
 pub struct BoundDropIndexStatement {
     pub label: BoundLabel,
     pub prop: BoundPropKey,
+    /// The source spellings, kept as on [`BoundCreateIndexStatement`] so that the drop resolves
+    /// its names inside its own transaction.
+    pub source_label: String,
+    pub source_prop: String,
     pub span: Span,
 }
 
@@ -555,6 +565,8 @@ pub fn bind_statement<C: Catalog>(
 enum ScopeKind {
     Node,
     Edge,
+    /// The variable of a variable-length relationship: a list of relationships.
+    EdgeList,
     /// A `WITH`/`RETURN`-projected scalar/computed value with no graph-entity backing.
     Other,
 }
@@ -566,6 +578,29 @@ enum ScopeKind {
 #[derive(Clone, Default)]
 struct Scope {
     by_name: HashMap<String, (Slot, ScopeKind)>,
+}
+
+/// The relationship variables of the `MATCH` clause being bound.
+struct ClauseRels {
+    clause: u32,
+    names: HashSet<String>,
+    /// The conditions for names bound before this clause.
+    same: Vec<Expr>,
+}
+
+fn binary(op: BinaryOp, lhs: Expr, rhs: Expr) -> Expr {
+    let span = Span::new(
+        lhs.span.start.min(rhs.span.start),
+        lhs.span.end.max(rhs.span.end),
+    );
+    Expr {
+        kind: ExprKind::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+        span,
+    }
 }
 
 /// [`Binder::bind_matches`]'s return shape: bound `MATCH` clauses, the part's pattern graph, the
@@ -646,14 +681,6 @@ struct Binder<'c, C: Catalog> {
     /// separate dedup step is needed either — both properties hold by construction, not by extra
     /// code.
     diagnostics: Vec<Diagnostic>,
-    /// Core-P6B ADR-083's own, new, orthogonal provenance marker — explicitly not
-    /// `node_provenance` above, which is node-slot-only and serves a different, pre-existing
-    /// purpose. Set exactly once, when `bind_unwind_clause` mints the fresh output slot. Preserved
-    /// across a bare-variable `WITH` re-projection "for free": `bind_with_clause`'s bare-variable/
-    /// rename branch reuses the identical `Slot` value, so this set's membership test needs no
-    /// separate propagation logic; a computed projection mints a fresh `Slot` never inserted here,
-    /// so provenance is lost exactly where ADR-083 requires it to be.
-    unwind_origin_slots: HashSet<Slot>,
 }
 
 impl<'c, C: Catalog> Binder<'c, C> {
@@ -666,7 +693,6 @@ impl<'c, C: Catalog> Binder<'c, C> {
             whole_query_match_edges: Vec::new(),
             other_slot_sources: HashMap::new(),
             diagnostics: Vec::new(),
-            unwind_origin_slots: HashSet::new(),
         }
     }
 
@@ -775,7 +801,21 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 }
             }
             ExprKind::PropertyAccess(base, _) => Self::validate_expr(base, scope),
-            ExprKind::LabelTest(base, _) => Self::validate_expr(base, scope),
+            ExprKind::LabelTest(base, _) => {
+                Self::validate_expr(base, scope)?;
+                let no_entity = match &base.kind {
+                    ExprKind::Literal(value) => !matches!(value, grax_core::Value::Null),
+                    ExprKind::ListLiteral(_) => true,
+                    ExprKind::Variable(name) => {
+                        matches!(scope.by_name.get(name), Some((_, ScopeKind::EdgeList)))
+                    }
+                    _ => false,
+                };
+                if no_entity {
+                    return Err(BindError::LabelTestOnNonEntity { span: expr.span });
+                }
+                Ok(())
+            }
             ExprKind::ListLiteral(items) => {
                 items.iter().try_for_each(|i| Self::validate_expr(i, scope))
             }
@@ -842,7 +882,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         let Some(u) = unwind else {
             return Ok((None, scope.clone()));
         };
-        self.bind_unwind_source(&u.source, scope)?;
+        Self::validate_non_aggregating(&u.source, scope, "UNWIND")?;
         if scope.by_name.contains_key(&u.name) {
             return Err(BindError::VariableAlreadyBound {
                 name: u.name.clone(),
@@ -850,7 +890,9 @@ impl<'c, C: Catalog> Binder<'c, C> {
             });
         }
         let slot = self.fresh_slot();
-        self.unwind_origin_slots.insert(slot);
+        // A value computed from a node is derived from it, as a computed `WITH` item is.
+        let sources = expr_free_reference_node_slots(&u.source, scope, &self.other_slot_sources);
+        self.other_slot_sources.insert(slot, sources);
         let mut next = scope.clone();
         next.by_name
             .insert(u.name.clone(), (slot, ScopeKind::Other));
@@ -863,28 +905,6 @@ impl<'c, C: Catalog> Binder<'c, C> {
             }),
             next,
         ))
-    }
-
-    /// ADR-083's exact admitted-shape contract, checked structurally — not merely by top-level
-    /// `ExprKind` tag, so a rejected variant cannot hide inside an admitted one's own
-    /// sub-expression: this never recurses into a rejected shape looking for a different error
-    /// underneath. Ordinary parameter existence is deliberately **not** checked here (this
-    /// module's own top doc: bind time has no parameter map at all) — that is Story 3's
-    /// `collect_params_op`/`ExecError::UnknownParameter` contract, at execution time.
-    fn bind_unwind_source(&self, expr: &Expr, scope: &Scope) -> Result<(), BindError> {
-        match &expr.kind {
-            ExprKind::Parameter(_) => Ok(()),
-            ExprKind::PropertyAccess(base, _) => {
-                if let ExprKind::Variable(name) = &base.kind {
-                    let slot = self.lookup_bound_variable(name, scope, base.span)?;
-                    if self.unwind_origin_slots.contains(&slot) {
-                        return Ok(());
-                    }
-                }
-                Err(BindError::UnsupportedUnwindSource { span: expr.span })
-            }
-            _ => Err(BindError::UnsupportedUnwindSource { span: expr.span }),
-        }
     }
 
     // ============================================================================================
@@ -912,10 +932,15 @@ impl<'c, C: Catalog> Binder<'c, C> {
         // its own clause's patterns bound (captured before/after that clause's own
         // `bind_pattern_path` calls) is what makes that ownership checkable downstream.
         let mut owned_where_clauses: Vec<(Expr, Vec<Slot>)> = Vec::new();
-        for m in matches {
+        for (clause, m) in (0u32..).zip(matches) {
             let nodes_before = graph.nodes.len();
+            let mut named = ClauseRels {
+                clause,
+                names: HashSet::new(),
+                same: Vec::new(),
+            };
             for path in &m.patterns {
-                self.bind_pattern_path(path, &mut working, &mut graph)?;
+                self.bind_pattern_path(path, &mut named, &mut working, &mut graph)?;
             }
             let own_slots: Vec<Slot> = graph.nodes[nodes_before..].iter().map(|n| n.slot).collect();
             // Each clause's own WHERE only sees what's bound *up through this clause* (carried
@@ -929,13 +954,111 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 }
                 None => None,
             };
+            // A relationship variable named again means the same relationship.
+            let where_clause = named.same.into_iter().fold(where_clause, |acc, same| {
+                Some(match acc {
+                    Some(lhs) => binary(BinaryOp::And, lhs, same),
+                    None => same,
+                })
+            });
             bound_matches.push(BoundMatchClause {
                 where_clause,
                 span: m.span,
             });
         }
 
+        for predicate in self.defer_cross_references(&mut graph, &mut working, scope)? {
+            bound_matches.push(BoundMatchClause {
+                span: predicate.span,
+                where_clause: Some(predicate),
+            });
+        }
+
         Ok((bound_matches, graph, working, owned_where_clauses))
+    }
+
+    /// An inline property entry is checked where its node or relationship is first produced. One
+    /// that reads another variable this part's pattern binds may run before that variable is
+    /// bound, so it is taken out of `graph` and returned as a `WHERE` predicate, which runs after
+    /// the whole pattern. An unnamed element gets a name no statement can write. A
+    /// variable-length relationship's map is left alone (it is refused later).
+    fn defer_cross_references(
+        &mut self,
+        graph: &mut BoundPatternGraph,
+        working: &mut Scope,
+        incoming: &Scope,
+    ) -> Result<Vec<Expr>, BindError> {
+        let carried: HashSet<Slot> = incoming.by_name.values().map(|&(slot, _)| slot).collect();
+        let local: HashSet<Slot> = graph
+            .nodes
+            .iter()
+            .map(|n| n.slot)
+            .chain(graph.edges.iter().filter_map(|e| e.slot))
+            .filter(|slot| !carried.contains(slot))
+            .collect();
+        let mut predicates = Vec::new();
+        let mut node_slots: Vec<Option<Slot>> = graph.nodes.iter().map(|n| Some(n.slot)).collect();
+        let elements = graph
+            .nodes
+            .iter_mut()
+            .zip(&mut node_slots)
+            .map(|(n, slot)| (slot, ScopeKind::Node, &mut n.props))
+            .chain(
+                graph
+                    .edges
+                    .iter_mut()
+                    .filter(|e| e.var_length.is_none())
+                    .map(|e| (&mut e.slot, ScopeKind::Edge, &mut e.props)),
+            );
+        for (slot, kind, props) in elements {
+            let mut kept = Vec::with_capacity(props.len());
+            for (key, value) in std::mem::take(props) {
+                let mut names = std::collections::HashSet::new();
+                collect_variable_names(&value, &mut names);
+                let reads_another = names.iter().any(|name| {
+                    working
+                        .by_name
+                        .get(name)
+                        .is_some_and(|&(read, _)| local.contains(&read) && Some(read) != *slot)
+                });
+                if !reads_another {
+                    kept.push((key, value));
+                    continue;
+                }
+                let owner = *slot.get_or_insert_with(|| self.fresh_slot());
+                let named = working
+                    .by_name
+                    .iter()
+                    .filter(|(_, &(s, _))| s == owner)
+                    .map(|(name, _)| name)
+                    .min()
+                    .cloned();
+                let name = match named {
+                    Some(name) => name,
+                    None => {
+                        let name = format!(" {}", owner.0);
+                        working.by_name.insert(name.clone(), (owner, kind));
+                        name
+                    }
+                };
+                let key = match key {
+                    BoundPropKey::Known(id) => self.catalog.propkey_name(id)?.unwrap_or_default(),
+                    BoundPropKey::Unknown(name) => name,
+                };
+                let span = value.span;
+                let expr = |kind| Expr { kind, span };
+                predicates.push(expr(ExprKind::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: Box::new(expr(ExprKind::PropertyAccess(
+                        Box::new(expr(ExprKind::Variable(name))),
+                        key,
+                    ))),
+                    rhs: Box::new(value),
+                }));
+            }
+            *props = kept;
+        }
+        Ok(predicates)
     }
 
     /// Core-P6B ADR-082 clause 3: folds this part's own `MATCH`-origin node/edge identities into the
@@ -961,12 +1084,13 @@ impl<'c, C: Catalog> Binder<'c, C> {
     fn bind_pattern_path(
         &mut self,
         path: &PatternPath,
+        named: &mut ClauseRels,
         scope: &mut Scope,
         graph: &mut BoundPatternGraph,
     ) -> Result<(), BindError> {
         let mut prev_slot = self.bind_pattern_node(&path.start, scope, graph)?;
         for (rel, node) in &path.steps {
-            let rel_slot = self.bind_rel_variable(rel.variable.as_deref(), rel.span, scope)?;
+            let rel_slot = self.bind_match_rel(rel, named, scope)?;
             let rel_type = self.resolve_reltype_opt(rel.rel_type.as_deref())?;
             let props = self.resolve_props(&rel.props, scope)?;
             let next_slot = self.bind_pattern_node(node, scope, graph)?;
@@ -979,18 +1103,63 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 from: prev_slot,
                 to: next_slot,
                 span: rel.span,
+                clause: named.clause,
             });
             prev_slot = next_slot;
         }
         Ok(())
     }
 
-    /// A relationship variable is never "reused" the way a node variable can be (there's no
-    /// meaningful "the same edge appears twice" reading in one pattern) — any name collision here
-    /// is [`BindError::VariableAlreadyBound`], whatever kind the existing binding is.
+    /// The slot of a `MATCH` relationship's variable. A name that an earlier clause, or an earlier
+    /// part, bound to one relationship gets a slot of its own under a name no statement can write,
+    /// and the clause gains the condition that both hold the same relationship.
+    fn bind_match_rel(
+        &mut self,
+        rel: &RelPattern,
+        named: &mut ClauseRels,
+        scope: &mut Scope,
+    ) -> Result<Option<Slot>, BindError> {
+        let Some(name) = rel.variable.as_deref() else {
+            return Ok(None);
+        };
+        let first_here = named.names.insert(name.to_string());
+        let earlier = match scope.by_name.get(name) {
+            // A variable-length one holds a list, so naming it again is refused.
+            Some(&(slot, ScopeKind::Edge)) if first_here && rel.var_length.is_none() => slot,
+            _ => {
+                let kind = match rel.var_length {
+                    Some(_) => ScopeKind::EdgeList,
+                    None => ScopeKind::Edge,
+                };
+                return self.bind_rel_variable(Some(name), kind, rel.span, scope);
+            }
+        };
+        let again = self.fresh_slot();
+        let hidden = format!("{name}#{}", again.0);
+        debug_assert_ne!(again, earlier);
+        scope
+            .by_name
+            .insert(hidden.clone(), (again, ScopeKind::Edge));
+        let variable = |name: String| Expr {
+            kind: ExprKind::Variable(name),
+            span: rel.span,
+        };
+        named.same.push(binary(
+            BinaryOp::Eq,
+            variable(hidden),
+            variable(name.to_string()),
+        ));
+        Ok(Some(again))
+    }
+
+    /// A new slot for a relationship variable that may not already be bound: one named twice in a
+    /// `MATCH` clause, one in `CREATE`, or a variable-length one. Any name collision here is
+    /// [`BindError::VariableAlreadyBound`], whatever kind the existing binding is. A later clause
+    /// naming one relationship again is handled by `bind_match_rel`.
     fn bind_rel_variable(
         &mut self,
         variable: Option<&str>,
+        kind: ScopeKind,
         span: Span,
         scope: &mut Scope,
     ) -> Result<Option<Slot>, BindError> {
@@ -1004,9 +1173,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             });
         }
         let slot = self.fresh_slot();
-        scope
-            .by_name
-            .insert(name.to_string(), (slot, ScopeKind::Edge));
+        scope.by_name.insert(name.to_string(), (slot, kind));
         Ok(Some(slot))
     }
 
@@ -1019,7 +1186,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
         let slot = match &node.variable {
             Some(name) => match scope.by_name.get(name) {
                 Some((slot, ScopeKind::Node)) => *slot,
-                Some((_, ScopeKind::Edge | ScopeKind::Other)) => {
+                Some((_, ScopeKind::Edge | ScopeKind::EdgeList | ScopeKind::Other)) => {
                     return Err(BindError::VariableAlreadyBound {
                         name: name.clone(),
                         span: node.span,
@@ -1087,10 +1254,13 @@ impl<'c, C: Catalog> Binder<'c, C> {
         c: &CreateClause,
         scope: &mut Scope,
     ) -> Result<BoundCreateClause, BindError> {
+        // A property map reads only what was bound before the clause: the entities the clause
+        // creates do not exist when their maps are evaluated.
+        let before = scope.clone();
         let patterns = c
             .patterns
             .iter()
-            .map(|p| self.bind_create_path(p, scope))
+            .map(|p| self.bind_create_path(p, &before, scope))
             .collect::<Result<_, _>>()?;
         Ok(BoundCreateClause {
             patterns,
@@ -1101,17 +1271,19 @@ impl<'c, C: Catalog> Binder<'c, C> {
     fn bind_create_path(
         &mut self,
         path: &PatternPath,
+        before: &Scope,
         scope: &mut Scope,
     ) -> Result<BoundCreatePath, BindError> {
-        let start = self.bind_create_node(&path.start, scope)?;
+        let start = self.bind_create_node(&path.start, before, scope)?;
         let mut steps = Vec::with_capacity(path.steps.len());
         for (rel, node) in &path.steps {
             if rel.var_length.is_some() {
                 return Err(BindError::VarLengthNotAllowedInCreate { span: rel.span });
             }
-            let slot = self.bind_rel_variable(rel.variable.as_deref(), rel.span, scope)?;
+            let slot =
+                self.bind_rel_variable(rel.variable.as_deref(), ScopeKind::Edge, rel.span, scope)?;
             let rel_type = self.resolve_reltype_opt(rel.rel_type.as_deref())?;
-            let props = self.resolve_props(&rel.props, scope)?;
+            let props = self.resolve_props(&rel.props, before)?;
             let bound_edge = BoundCreateEdge {
                 slot,
                 rel_type,
@@ -1119,7 +1291,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
                 props,
                 span: rel.span,
             };
-            let bound_node = self.bind_create_node(node, scope)?;
+            let bound_node = self.bind_create_node(node, before, scope)?;
             steps.push((bound_edge, bound_node));
         }
         Ok(BoundCreatePath {
@@ -1132,6 +1304,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
     fn bind_create_node(
         &mut self,
         node: &NodePattern,
+        before: &Scope,
         scope: &mut Scope,
     ) -> Result<BoundCreateNode, BindError> {
         let has_shape = !node.labels.is_empty() || !node.props.is_empty();
@@ -1146,7 +1319,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
                     }
                     NodeBinding::Reused(*slot)
                 }
-                Some((_, ScopeKind::Edge | ScopeKind::Other)) => {
+                Some((_, ScopeKind::Edge | ScopeKind::EdgeList | ScopeKind::Other)) => {
                     return Err(BindError::VariableAlreadyBound {
                         name: name.clone(),
                         span: node.span,
@@ -1176,7 +1349,7 @@ impl<'c, C: Catalog> Binder<'c, C> {
             .iter()
             .map(|l| self.resolve_label(l))
             .collect::<Result<_, _>>()?;
-        let props = self.resolve_props(&node.props, scope)?;
+        let props = self.resolve_props(&node.props, before)?;
         Ok(BoundCreateNode {
             binding,
             labels,
@@ -1692,6 +1865,8 @@ impl<'c, C: Catalog> Binder<'c, C> {
         Ok(BoundDropIndexStatement {
             label: self.resolve_label(&d.label)?,
             prop: self.resolve_propkey(&d.prop)?,
+            source_label: d.label.clone(),
+            source_prop: d.prop.clone(),
             span: d.span,
         })
     }
@@ -1762,7 +1937,7 @@ fn collect_free_reference_node_slots(
                     out.extend(sources.iter().copied());
                 }
             }
-            Some((_, ScopeKind::Edge)) | None => {}
+            Some((_, ScopeKind::Edge | ScopeKind::EdgeList)) | None => {}
         },
         ExprKind::PropertyAccess(base, _) | ExprKind::LabelTest(base, _) => {
             collect_free_reference_node_slots(base, scope, other_slot_sources, out);
@@ -1885,6 +2060,7 @@ fn where_clause_anchor_source<'e>(
 struct ComponentValueAnchors {
     span: Span,
     facts: Vec<BoundValueAnchor>,
+    unknown: Vec<(Slot, String, BoundValueAnchorSource)>,
 }
 
 fn component_value_anchors(
@@ -1897,6 +2073,7 @@ fn component_value_anchors(
 ) -> Result<Option<ComponentValueAnchors>, StorageError> {
     let mut first_span = None;
     let mut facts = Vec::new();
+    let mut unknown = Vec::new();
     for n in &graph.nodes {
         if !members.contains(&n.slot) {
             continue;
@@ -1906,13 +2083,14 @@ fn component_value_anchors(
                 continue;
             };
             first_span.get_or_insert(n.span);
-            if let BoundPropKey::Known(target_property) = target {
-                facts.push(BoundValueAnchor {
+            match target {
+                BoundPropKey::Known(target_property) => facts.push(BoundValueAnchor {
                     target_slot: n.slot,
                     target_property: *target_property,
                     source,
                     span: n.span,
-                });
+                }),
+                BoundPropKey::Unknown(name) => unknown.push((n.slot, name.clone(), source)),
             }
         }
         for (where_expr, own_slots) in owned_where_clauses {
@@ -1936,10 +2114,16 @@ fn component_value_anchors(
                     source,
                     span: n.span,
                 });
+            } else {
+                unknown.push((n.slot, target_name.to_string(), source));
             }
         }
     }
-    Ok(first_span.map(|span| ComponentValueAnchors { span, facts }))
+    Ok(first_span.map(|span| ComponentValueAnchors {
+        span,
+        facts,
+        unknown,
+    }))
 }
 
 /// Core-P6B ADR-082 clause 4, both the **direct** case (Story 4) and the **recursive**, `WITH`-derived
@@ -2411,6 +2595,7 @@ fn resolve_connectivity(
             // `writes` is already scoped to the one part that lexically contains this qualifying
             // CreateClause, so no further part-locality check is needed.
             let mut value_anchors = Vec::new();
+            let mut unknown_properties = Vec::new();
             for members in &this_part_components {
                 if members.iter().any(|slot| carried.contains(slot)) {
                     continue;
@@ -2424,12 +2609,14 @@ fn resolve_connectivity(
                     catalog,
                 )? {
                     value_anchors.extend(component.facts);
+                    unknown_properties.extend(component.unknown);
                 }
             }
             return Ok(Some(IndependentAnchorAdmission {
                 span,
                 bridge: Some(endpoints),
                 value_anchors,
+                unknown_properties,
             }));
         }
     }
@@ -2489,6 +2676,7 @@ fn resolve_connectivity(
             span: found.span,
             bridge: None,
             value_anchors: found.facts,
+            unknown_properties: found.unknown,
         }));
     }
     Ok(None)

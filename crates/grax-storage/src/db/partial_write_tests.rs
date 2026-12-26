@@ -229,7 +229,8 @@ fn a_failed_index_read_after_the_node_is_staged_keeps_its_own_error() {
 }
 
 /// A relationship row that names an edge between other nodes makes the node still look connected
-/// after its relationships are gone.
+/// after its relationships are gone: a detach-delete reports a damaged store. A plain delete cannot
+/// tell that row from a relationship and refuses as it does for any connected node.
 #[test]
 fn a_detach_delete_that_fails_at_the_node_leaves_the_transaction_rollback_only() {
     let owned = owned("partial-write-detach");
@@ -240,9 +241,42 @@ fn a_detach_delete_that_fails_at_the_node_leaves_the_transaction_rollback_only()
     let before = db.store_rows_for_test().unwrap();
 
     let w = db.begin_write().unwrap();
+    let plain = w.delete_node(f.lone).unwrap_err();
+    assert!(matches!(plain, StorageError::NodeHasEdges(_)), "{plain:?}");
+    assert!(!w.is_poisoned(), "nothing was staged");
     let error = w.detach_delete(f.lone).unwrap_err();
-    assert!(matches!(error, StorageError::NodeHasEdges(_)), "{error:?}");
+    assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
     assert_rollback_only(db, w, &format!("{error:?}"), &before);
+
+    let auto_commit = db.detach_delete(f.lone).unwrap_err();
+    assert!(
+        matches!(auto_commit, StorageError::Corrupt(_)),
+        "{auto_commit:?}"
+    );
+    assert_eq!(db.store_rows_for_test().unwrap(), before);
+    owned.close().unwrap();
+}
+
+/// A relationship row that names a relationship with no record is damage too. As the only row, it
+/// is found before anything is staged. A plain relationship delete of that id still finds nothing.
+#[test]
+fn a_detach_delete_that_finds_a_row_with_no_relationship_reports_a_damaged_store() {
+    let owned = owned("partial-write-detach-absent");
+    let db = owned.handle();
+    let f = fixture(db);
+    let absent = EdgeId(u64::MAX - 1);
+    db.plant_stray_adjacency_for_test(f.lone, TY, absent)
+        .unwrap();
+    let before = db.store_rows_for_test().unwrap();
+
+    let w = db.begin_write().unwrap();
+    let plain = w.delete_edge(absent).unwrap_err();
+    assert!(matches!(plain, StorageError::MissingEdge(_)), "{plain:?}");
+    let error = w.detach_delete(f.lone).unwrap_err();
+    assert!(matches!(error, StorageError::Corrupt(_)), "{error:?}");
+    assert!(!w.is_poisoned(), "nothing was staged");
+    drop(w);
+    assert_eq!(db.store_rows_for_test().unwrap(), before);
     owned.close().unwrap();
 }
 
@@ -344,4 +378,67 @@ fn a_refusal_before_anything_is_staged_can_be_retried() {
     assert!(db.node(kept).unwrap().is_some());
     assert!(db.node(f.hub).unwrap().is_some());
     owned.close().unwrap();
+}
+
+/// A value an `Online` index cannot hold is refused before the write stages anything, so only that
+/// write fails and the transaction goes on.
+#[test]
+fn an_unencodable_value_is_refused_with_nothing_staged() {
+    fn unindexable() -> PropMap {
+        [(PROP, Value::List(vec![]))].into_iter().collect()
+    }
+    struct Targets {
+        lone: NodeId,
+        other: NodeId,
+    }
+    type Refused = fn(&WriteTxn<'_>, &Targets) -> Result<(), StorageError>;
+    let writes: [(&str, Refused); 4] = [
+        ("create_node", |w, _| {
+            w.create_node(vec![LABEL], unindexable()).map(drop)
+        }),
+        ("bulk create_node", |w, _| {
+            bulk(w, |b| b.create_node(vec![LABEL], unindexable()).map(drop))
+        }),
+        ("add_label", |w, f| w.add_label(f.other, LABEL)),
+        ("set_node_prop", |w, f| {
+            w.set_node_prop(f.lone, PROP, Value::List(vec![]))
+        }),
+    ];
+    for (name, write) in writes {
+        let owned = owned("unencodable-write");
+        let db = owned.handle();
+        let job = db.create_index(LABEL, PROP).unwrap();
+        while db.run_index_job_segment(job, 16).unwrap() == SegmentOutcome::Progressed {}
+        let lone = db.create_node(vec![LABEL], node_props()).unwrap();
+        // No label yet, and a value the index will refuse once it has the label.
+        let other = db.create_node(vec![], unindexable()).unwrap();
+        let f = Targets { lone, other };
+        let w = db.begin_write().unwrap();
+        let earlier = w.create_node(vec![], PropMap::new()).unwrap();
+        let progress = w.mutation_progress();
+        let staged = w.session().staged_rows().count();
+
+        let err = write(&w, &f).unwrap_err();
+
+        assert!(
+            matches!(err, StorageError::IndexEncodingError { label: LABEL, .. }),
+            "{name}: {err:?}"
+        );
+        if let StorageError::IndexEncodingError { node, .. } = err {
+            let expected = match name {
+                "add_label" => f.other,
+                "set_node_prop" => f.lone,
+                _ => NodeId(earlier.0 + 1),
+            };
+            assert_eq!(node, expected, "{name}");
+        }
+        assert_eq!(w.mutation_progress(), progress, "{name}");
+        assert_eq!(w.session().staged_rows().count(), staged, "{name}");
+        assert!(!w.is_poisoned(), "{name}");
+        let later = w.create_node(vec![], PropMap::new()).unwrap();
+        assert_eq!(later, NodeId(earlier.0 + 1), "{name}: no id was spent");
+        w.commit().unwrap();
+        assert!(db.node(later).unwrap().is_some(), "{name}");
+        owned.close().unwrap();
+    }
 }

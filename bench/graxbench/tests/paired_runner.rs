@@ -15,5 +15,8 @@ fn the_runner_and_the_driver_agree_on_a_tiny_stream() {
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{said}");
     // A skipped or missing test passes too.
-    assert!(said.contains("Ran 1 test") && !said.contains("skipped"), "{said}");
+    assert!(
+        said.contains("Ran 1 test") && !said.contains("skipped"),
+        "{said}"
+    );
 }

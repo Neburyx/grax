@@ -360,7 +360,7 @@ fn startup_and_close(outcome: &Outcome) -> Vec<&str> {
     ];
     let all = lines.len();
     lines.retain(|line| !serving.iter().any(|said| line.starts_with(said)));
-    assert_eq!(all - lines.len(), 18, "{}", outcome.error);
+    assert_eq!(all - lines.len(), 17, "{}", outcome.error);
     lines
 }
 

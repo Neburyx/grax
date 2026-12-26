@@ -366,7 +366,7 @@ impl HostRun {
 /// opened, what the open measured. A second request changes nothing, and the shutdown of a service
 /// says so once. For a run that started a service, after the shutdown and the late close where one
 /// ran, the error stream gets each step, each listener's end, the operation the shutdown found
-/// running if there was one, each log's end, each write the shutdown waited for with the id of its
+/// running if there was one, the log's end, each write the shutdown waited for with the id of its
 /// request, what became of the database, `event=failed` where the shutdown or a panic is what
 /// failed the run or the signal thread panicked (a failure of the start or of serving is said
 /// before the shutdown; every such line ends with the store's health as last observed, `unknown`
@@ -401,7 +401,7 @@ impl HostRun {
 /// panic in the shutdown's coordinator or its steps keeps the run a failed shutdown step, and every
 /// other class is kept whatever panicked.
 ///
-/// If the shutdown coordinator panics twice, the logs and the database can be left unclosed though
+/// If the shutdown coordinator panics twice, the log and the database can be left unclosed though
 /// the work is finished: the run then ends as a failed shutdown step and keeps the service, and
 /// log lines still queued can be lost.
 ///

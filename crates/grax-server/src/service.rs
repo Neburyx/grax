@@ -20,9 +20,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-use grax::log::{BoundedLogController, BoundedLogJoinError, BoundedLogStartError, LogConfig};
 use grax::Database;
 use grax_core::{
     CancellationToken, Deadline, ErrorCode, IndexJobState, MemoryGovernor, MemoryOwner,
@@ -553,14 +552,7 @@ pub struct ExecutionService {
     /// last-inner safety net for a path that never runs that production action (e.g. an
     /// injected-coordinator test service) — never the production ordering/failure-reporting proof.
     writer: WriterLane,
-    /// The service's one explicitly owned bounded log controller (Phase 5 Slice 20.3-Q23). D7 slot
-    /// 8 (`JoinLog`) seals the controller's submission handoff, drains the channel, flushes, and
-    /// joins the worker thread as the production ordering mechanism. This field retains the sealed,
-    /// result-caching controller after shutdown so repeated introspection cannot recreate a channel
-    /// or worker; the slot-8 action is the production authority, never the field's own `Drop`.
-    /// Held for ownership, not read directly (hence the leading underscore).
-    _log_controller: Arc<Mutex<BoundedLogController>>,
-    /// For a hosted service, what closes that controller and the host's log at shutdown.
+    /// For a hosted service, what closes the host's log at shutdown.
     hosted_logs: Option<Arc<HostedLogs>>,
     /// Watches the store and keeps the answer to whether this service is ready. The shutdown steps
     /// share it, to stop and join it.
@@ -686,12 +678,10 @@ impl ExecutionService {
     /// retains only the last-inner cleanup safety net for an unreached-shutdown path — never the
     /// production ordering/failure-reporting proof, which is this explicit action (D6).
     ///
-    /// Slot 8 (`JoinLog`, Phase 5 Slice 20.3-Q23) seals the service-owned bounded log controller's
-    /// submission handoff and completes its flush/join. It runs after slot 7 has closed and joined
-    /// the real writer OS thread (and Q22's definitive writer-outcome events have been enqueued),
-    /// and before slot 9 releases backend/claim ownership. A `BoundedLogJoinError` is mapped to a
-    /// `ShutdownActionError` the same way the writer join slot adapts its error. Panic recovery
-    /// remains the S2 coordinator's responsibility (Q24); this closure does not catch panics locally.
+    /// Slot 8 (`JoinLog`) closes the log a hosted service's host gave it. It runs after slot 7 has
+    /// joined the writer thread, and before slot 9 releases the database. The writer emits its final
+    /// `write_outcome` events before the log closes. A service that is not hosted has no log to
+    /// close.
     ///
     /// Slot 9 (`ReleaseBackend`, Phase 5 Slice 20.2-S3r) is the final, fifth live action: it owns
     /// `service_guard`/`read_guard`, dedicated [`ActiveServiceGuardCell`] handles to the two long-lived
@@ -727,7 +717,6 @@ impl ExecutionService {
         listener_control: StopListeners,
         scheduler_db: Database,
         writer_lane: WriterLane,
-        log_controller: Arc<Mutex<BoundedLogController>>,
         read_db_cell: DatabaseCell,
         service_db_cell: DatabaseCell,
         service_guard: ActiveServiceGuardCell,
@@ -861,12 +850,7 @@ impl ExecutionService {
                     .close()
                     .map_err(|error| ShutdownActionError::new(error.to_string())),
             }), // JoinWriter
-            // JoinLog (Phase 5 Slice 20.3-Q23): seal the service-owned bounded log controller's
-            // submission handoff, drain the channel, flush, and join the worker thread. Runs after slot
-            // 7 has joined the writer (and Q22's definitive writer-outcome events are enqueued), and
-            // before slot 9 releases backend/claim ownership. A poisoned cell lock or a
-            // `BoundedLogJoinError` becomes a `ShutdownActionError` at this adapter boundary, mirroring
-            // slot 7's writer adapter. Panic recovery remains the S2 coordinator's responsibility (Q24).
+            // JoinLog: after slot 7 has joined the writer and before slot 9 releases the database.
             Box::new(move || {
                 if let Some(durable) = &log {
                     let _ = durable.join_writer();
@@ -875,19 +859,8 @@ impl ExecutionService {
                         return Err(ShutdownActionError::new("durable work is unfinished"));
                     }
                 }
-                // A hosted service's logs are closed on threads of their own, within a limit.
-                if let Some(logs) = &close_logs {
-                    return logs.close_step();
-                }
-                let mut guard = log_controller
-                    .lock()
-                    .map_err(|_| ShutdownActionError::new("log controller mutex poisoned"))?;
-                guard.seal();
-                guard
-                    .flush_and_join()
-                    .map_err(|error: BoundedLogJoinError| {
-                        ShutdownActionError::new(error.to_string())
-                    })
+                // Closed on a thread of its own, within a limit.
+                close_logs.as_ref().map_or(Ok(()), |logs| logs.close_step())
             }), // JoinLog
             // ReleaseBackend (Q27): release both db clones first, then both guard shares. That order
             // is required: `DatabaseCell::acquire` takes a guard share while it holds a database
@@ -968,17 +941,12 @@ impl ExecutionService {
         Ok(())
     }
 
-    /// Resolve or create one service-owned [`BoundedLogController`], wrap it in the private shared
-    /// cell, build the real `default_shutdown_coordinator` around a clone, and assemble the service
-    /// via `finish_start` (Phase 5 Slice 20.3-Q23). Called by every entry point that uses the default
-    /// nine-slot coordinator: production `start` and `start_with_test_hooks_and_lifecycle` pass
-    /// `None` (controller is constructed from the service's own governor), while the test-only
-    /// `start_with_test_hooks_and_controller` passes `Some(controller)` (caller-supplied for
-    /// deterministic test observation). `start_with_test_hooks_and_shutdown_coordinator` does NOT
-    /// call `start_impl` (its injected coordinator replaces the full D7 table).
+    /// Build the real `default_shutdown_coordinator` and assemble the service via `finish_start`.
+    /// Called by every entry point that uses the default nine-slot coordinator:
+    /// `start_with_test_hooks_and_shutdown_coordinator` does not, as its injected coordinator
+    /// replaces the full table.
     #[allow(clippy::too_many_arguments)]
     fn start_impl(
-        controller: Option<BoundedLogController>,
         db: Database,
         governor: MemoryGovernor,
         service_guard: ActiveServiceGuardCell,
@@ -990,28 +958,8 @@ impl ExecutionService {
         listener_control: StopListeners,
         hosted: Option<HostedOptions>,
     ) -> grax::Result<Arc<ExecutionService>> {
-        // Resolve injected or construct a default controller from the service's own governor.
-        // Map Q21 construction errors to the existing grax error variants.
-        let controller = match controller {
-            Some(c) => c,
-            None => {
-                BoundedLogController::new(&governor, LogConfig::default()).map_err(|e| match e {
-                    BoundedLogStartError::ResourceLimit(e) => grax::Error::Resource(e),
-                    BoundedLogStartError::Spawn(e) => {
-                        grax::Error::Storage(grax_storage::StorageError::Io(e.to_string()))
-                    }
-                })?
-            }
-        };
-        // Wrap in Arc<Mutex<>> for shared ownership between the service field and the slot-8 closure.
-        let log_controller = Arc::new(Mutex::new(controller));
-        // Its closing thread is started now: a shutdown must not depend on starting one.
-        let hosted_logs = hosted
-            .map(|options| {
-                HostedLogs::start(log_controller.clone(), options.deadlines.log_join).map(Arc::new)
-            })
-            .transpose()
-            .map_err(|e| grax::Error::Storage(grax_storage::StorageError::Io(e.to_string())))?;
+        let hosted_logs =
+            hosted.map(|options| Arc::new(HostedLogs::new(options.deadlines.log_join)));
         let read_guard = read_executor.guard_cell();
         let read_db_cell = read_executor.db_cell();
         // Consume bare db into a DatabaseCell; extract scheduler_db for slot 5 first (Q27).
@@ -1031,7 +979,6 @@ impl ExecutionService {
             listener_control.clone(),
             scheduler_db,
             writer.clone(),
-            log_controller.clone(),
             read_db_cell,
             service_db_for_slot9,
             service_guard.clone(),
@@ -1060,7 +1007,6 @@ impl ExecutionService {
             capability_snapshot_state,
             read_executor,
             writer,
-            log_controller,
             shutdown_coordinator,
             listener_control,
             hosted,
@@ -1102,7 +1048,6 @@ impl ExecutionService {
         capability_snapshot_state: Arc<CapabilitySnapshotState>,
         read_executor: ServerReadExecutor,
         writer: WriterLane,
-        log_controller: Arc<Mutex<BoundedLogController>>,
         shutdown_coordinator: ShutdownCoordinator,
         listener_control: StopListeners,
         hosted: Option<HostedOptions>,
@@ -1128,7 +1073,6 @@ impl ExecutionService {
             query_registry,
             read_executor,
             writer,
-            _log_controller: log_controller,
             hosted_logs,
             poller,
             sampler,
@@ -1271,12 +1215,9 @@ impl ExecutionService {
         //    releasable cell (Phase 5 Slice 20.2-S3r): `read_executor`/`writer` already hold their OWN
         //    clones (taken above, before this move), so this is the service's own share.
         let service_guard = ActiveServiceGuardCell::new(guard);
-        // 9. Build listener control, resolve/create the bounded log controller (Q23), build the default
-        //    coordinator, and assemble the service. `start_impl(None, ...)` creates a default controller
-        //    from this service's governor and wires it into slot 8 of the real default coordinator.
+        // 9. Build listener control and the default coordinator, and assemble the service.
         let listener_control = StopListeners::new();
         Self::start_impl(
-            None,
             db,
             governor,
             service_guard,
@@ -1339,7 +1280,7 @@ impl ExecutionService {
         writer_hook: WriterHook,
         lifecycle: Lifecycle,
     ) -> grax::Result<Arc<ExecutionService>> {
-        Self::start_hooked(db, config, read_hook, writer_hook, lifecycle, None, None)
+        Self::start_hooked(db, config, read_hook, writer_hook, lifecycle, None)
     }
 
     /// A hosted service with a writer hook and the production action table.
@@ -1356,7 +1297,6 @@ impl ExecutionService {
             writer_hook,
             Lifecycle::new(),
             Some(HostedOptions::default()),
-            None,
         )
     }
 
@@ -1368,7 +1308,6 @@ impl ExecutionService {
         writer_hook: WriterHook,
         lifecycle: Lifecycle,
         hosted: Option<HostedOptions>,
-        controller: Option<BoundedLogController>,
     ) -> grax::Result<Arc<ExecutionService>> {
         let fingerprint = config.fingerprint();
         let guard = db.try_claim_service(fingerprint)?;
@@ -1380,13 +1319,11 @@ impl ExecutionService {
             ServerReadExecutor::new_with_hook(db.clone(), &config, Arc::clone(&guard), read_hook);
         let writer =
             WriterLane::new_with_hook(db.clone(), &config, Arc::clone(&guard), writer_hook)?;
-        // Delegate to `start_impl(None, ...)` to resolve/create the default bounded log controller
-        // (Q23) and wire it into the real default nine-slot coordinator. This is the same path as
-        // production `start`, differing only in the hook-aware executor/lane and the supplied lifecycle.
+        // The same path as production `start`, differing only in the hook-aware executor and lane
+        // and the supplied lifecycle.
         let service_guard = ActiveServiceGuardCell::new(guard);
         let listener_control = StopListeners::new();
         Self::start_impl(
-            controller,
             db,
             governor,
             service_guard,
@@ -1397,48 +1334,6 @@ impl ExecutionService {
             lifecycle,
             listener_control,
             hosted,
-        )
-    }
-
-    /// [`ExecutionService::start_with_test_hooks_and_lifecycle`] with a caller-supplied Q21
-    /// [`BoundedLogController`] in place of the default stderr controller (Phase 5 Slice 20.3-Q23).
-    /// The injected controller is passed to `start_impl(Some(controller), ...)` so slot 8 of the
-    /// real default coordinator seals, flushes, and joins the caller's controller rather than one
-    /// backed by stderr. Provides Q23 test evidence: the controller writer can record exactly which
-    /// signals are live at flush time and whether the database claim is still active.
-    #[cfg(test)]
-    pub(crate) fn start_with_test_hooks_and_controller(
-        db: Database,
-        config: ServerConfig,
-        read_hook: TestHook,
-        writer_hook: WriterHook,
-        lifecycle: Lifecycle,
-        controller: BoundedLogController,
-    ) -> grax::Result<Arc<ExecutionService>> {
-        let fingerprint = config.fingerprint();
-        let guard = db.try_claim_service(fingerprint)?;
-        Self::check_scheduler_live(&db)?;
-        config.validate(&db.memory_capacity())?;
-        let governor = db.governor().clone();
-        let guard = Arc::new(guard);
-        let read_executor =
-            ServerReadExecutor::new_with_hook(db.clone(), &config, Arc::clone(&guard), read_hook);
-        let writer =
-            WriterLane::new_with_hook(db.clone(), &config, Arc::clone(&guard), writer_hook)?;
-        let service_guard = ActiveServiceGuardCell::new(guard);
-        let listener_control = StopListeners::new();
-        Self::start_impl(
-            Some(controller),
-            db,
-            governor,
-            service_guard,
-            config,
-            production_capability_snapshot_state(),
-            read_executor,
-            writer,
-            lifecycle,
-            listener_control,
-            None,
         )
     }
 
@@ -1478,18 +1373,6 @@ impl ExecutionService {
         // handed to any action: the supplied coordinator's slot 9 is intentionally caller-owned no-op
         // test instrumentation, so this cell (like the read executor's own) releases only via its
         // normal last-clone `Drop` fallback if this test path never runs the production release.
-        // Q23: Construct one default controller for the service field. Its cell is NOT cloned into the
-        // caller-supplied coordinator — that coordinator has no real slot-8 action. The controller
-        // is sealed/joined (if at all) only through the injected coordinator's actual action, which is
-        // a no-op in all current callers.
-        let log_controller = Arc::new(Mutex::new(
-            BoundedLogController::new(&governor, LogConfig::default()).map_err(|e| match e {
-                BoundedLogStartError::ResourceLimit(e) => grax::Error::Resource(e),
-                BoundedLogStartError::Spawn(e) => {
-                    grax::Error::Storage(grax_storage::StorageError::Io(e.to_string()))
-                }
-            })?,
-        ));
         let listener_control = StopListeners::new();
         let service_guard = ActiveServiceGuardCell::new(guard);
         // Q27: finish_start now accepts DatabaseCell; wrap db (no cell clone into coordinator here).
@@ -1506,7 +1389,6 @@ impl ExecutionService {
             production_capability_snapshot_state(),
             read_executor,
             writer,
-            log_controller,
             shutdown_coordinator,
             listener_control,
             None,
@@ -1717,9 +1599,9 @@ impl ExecutionService {
         self.shutdown_coordinator.take_retained()
     }
 
-    /// Give a hosted service its host's log. The log step of shutdown closes it beside the
-    /// service's own, each within [`ShutdownDeadlines::log_join`](crate::ShutdownDeadlines), and
-    /// [`ShutdownReport::log_outcomes`](crate::ShutdownReport::log_outcomes) reports both.
+    /// Give a hosted service its host's log. The log step of shutdown closes it, within
+    /// [`ShutdownDeadlines::log_join`](crate::ShutdownDeadlines), and
+    /// [`ShutdownReport::log_outcomes`](crate::ShutdownReport::log_outcomes) reports how.
     ///
     /// Where the durable work is unfinished at shutdown, the log stays open until
     /// [`ExecutionService::close_after_settlement`] closes it.
@@ -1839,6 +1721,7 @@ impl ExecutionService {
             return Err(BackupError::InvalidLabel);
         }
         let destination = root.join(label);
+        let limits = self.backup_limits();
         let started = self.submit_operation(WorkKind::Backup, |registration| {
             self.operator.start(
                 OperationKind::Backup,
@@ -1846,7 +1729,7 @@ impl ExecutionService {
                 &self._guard,
                 registration,
                 move |database, stop| {
-                    let (backed, outcome) = backup::run(database, &destination, stop);
+                    let (backed, outcome) = backup::run(database, &destination, limits, stop);
                     let counted = RequestOutcome::of_backup(&backed);
                     let code = backup::code(&backed);
                     (backed, outcome, counted, code)
@@ -1854,6 +1737,17 @@ impl ExecutionService {
             )
         });
         Ok(started?)
+    }
+
+    /// Storage's own limits, which a test may shorten.
+    fn backup_limits(&self) -> grax::BackupLimits {
+        #[allow(unused_mut)]
+        let mut limits = grax::BackupLimits::default();
+        #[cfg(test)]
+        if let Some(shorter) = *self.operator.backup_time_limit.lock().unwrap() {
+            limits.time_limit = shorter;
+        }
+        limits
     }
 
     /// Give a hosted service the directory its backups go under. The service takes the path as
@@ -1888,7 +1782,7 @@ impl ExecutionService {
     /// Close what a hosted shutdown left open because its durable work was unfinished. It first
     /// finishes that work, as [`ExecutionService::finish_durable_work`] does; until all of it is
     /// done nothing is closed. It then waits for readers, if the shutdown never began to, closes
-    /// the logs and last the database. This happens once: every later caller gets the same record,
+    /// the log and last the database. This happens once: every later caller gets the same record,
     /// and the shutdown report does not change.
     ///
     /// It blocks, without a bound while accepted writes, the scheduler or the writer are

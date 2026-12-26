@@ -327,7 +327,6 @@ fn late_writes() {
     );
     for line in [
         "event=late_close reader_drain=Completed",
-        "event=log_close log=service outcome=Completed",
         "event=log_close log=host outcome=Completed",
     ] {
         assert!(lines.contains(&line.to_owned()), "{line}: {lines:?}");

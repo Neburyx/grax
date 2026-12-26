@@ -40,7 +40,6 @@ fn service(
         WriterHook::default(),
         Lifecycle::new(),
         hosted.then(HostedOptions::default),
-        None,
     )
     .unwrap();
     in_poll.recv_timeout(Duration::from_secs(10)).unwrap();

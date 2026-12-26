@@ -427,7 +427,9 @@ pub fn denominators(run: &Run, record: &str, base: &str, end: &str) -> Outcome<S
 #[cfg(test)]
 mod tests {
     use std::{
-        io,
+        fs, io,
+        path::Path,
+        process::Command,
         time::{Duration, SystemTime},
     };
 
@@ -690,6 +692,100 @@ mod tests {
         out + &format!("complete {}\n", families.len())
     }
 
+    /// A run of `cell`, the record it left, and the dumps of the derived rows at its base and end.
+    fn ran(name: &str, input: &Input, cell: &Cell) -> (Run, String, String, String) {
+        let scratch = Scratch::new(name);
+        let path = loaded(&scratch, cell);
+        let run = asked_at(&path, cell);
+        let expected = expect(&cell.input, &cell.phases).unwrap();
+        let base_check = verify(&path, &run, &expected).unwrap();
+        let sources = Sources {
+            clock: &mut || Duration::ZERO,
+            wall: &mut SystemTime::now,
+            pause: &mut pause,
+            read: &|_| Err(io::ErrorKind::NotFound.into()),
+        };
+        let context = Context {
+            base_check: Some(base_check),
+            ..Context::default()
+        };
+        let ended = &mut || Ok(());
+        let record = drive(
+            &path,
+            &run,
+            &expected,
+            &Mode::Check,
+            context,
+            sources,
+            ended,
+        );
+        let record = record.unwrap().write().unwrap();
+
+        let stream = input.stream().unwrap();
+        let named = interns_names(input);
+        let own = input.own_commits();
+        let dump = |edges, commits: u64| {
+            let common = derived(&stream, edges, commits + own, named).unwrap();
+            render(&for_arm(&common, arm::ARM, edges), arm::ARM)
+        };
+        let base = dump(input.loaded, expected.base().unwrap().commits);
+        let end = dump(input.edges, expected.after[0].at.commits);
+        (run, record, base, end)
+    }
+
+    /// The report reads what `denominators` prints with constants of its own: widths, keys and
+    /// counts that it cannot take from here. It is given this build's report of tiny runs, of the
+    /// generated inputs it knows and without the `maintain` phase that it refuses.
+    #[test]
+    fn the_benchmark_report_reads_what_the_denominators_print() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../py/check_write_derived.py");
+        if !script.exists() {
+            // The copy of the harness in the redb tree carries no script of the report.
+            assert_eq!(arm::ARM, "redb", "{} is missing", script.display());
+            eprintln!("skipped: the report's scripts are not in this tree");
+            return;
+        }
+        let input = |profile: &str, payload| Input {
+            profile: profile.into(),
+            payload,
+            // Divides into another number of nodes under each profile's mean degree, or one near it.
+            edges: 420,
+            nodes_per_commit: 10,
+            edges_per_commit: 20,
+            loaded: 133,
+        };
+        let tuning = input("tuning", Payload::OneProperty);
+        let holdout = input("holdout", Payload::ThreeProperty);
+        for (name, input, write_path, per_commit) in [
+            ("read-ordinary", &tuning, WritePath::Ordinary, 7),
+            ("read-ingest", &tuning, WritePath::Ingest, 30),
+            ("read-single", &holdout, WritePath::Ordinary, 1),
+            ("read-bulk", &holdout, WritePath::Ingest, 100),
+        ] {
+            let cell = Cell {
+                input: input.clone().into(),
+                phases: vec![apply(write_path, per_commit, input.edges)],
+                ..cell(false)
+            };
+            let (run, record, base, end) = ran(name, input, &cell);
+            let report = denominators(&run, &record, &base, &end).unwrap();
+            let scratch = Scratch::new(&format!("{name}-report"));
+            let [record_file, report_file] =
+                ["record.json", "report.txt"].map(|file| scratch.0.join(file));
+            fs::write(&record_file, record).unwrap();
+            fs::write(&report_file, report).unwrap();
+            let read = Command::new("python3")
+                .arg("-B")
+                .args([&script, &record_file, &report_file])
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&read.stderr);
+            // The script's own line, printed once the reader has returned.
+            let reached = read.stdout.starts_with(b"read\n");
+            assert!(read.status.success() && reached, "{name}: {said}");
+        }
+    }
+
     /// A run of each write path on each input, by this build's arm: the flushes its record tells
     /// of, on the arm that has them, are those of the rows the input has the run write. The dumps
     /// are of the derived rows.
@@ -726,42 +822,7 @@ mod tests {
                 phases,
                 ..cell(false)
             };
-            let scratch = Scratch::new(name);
-            let path = loaded(&scratch, &cell);
-            let run = asked_at(&path, &cell);
-            let expected = expect(&cell.input, &cell.phases).unwrap();
-            let base_check = verify(&path, &run, &expected).unwrap();
-            let sources = Sources {
-                clock: &mut || Duration::ZERO,
-                wall: &mut SystemTime::now,
-                pause: &mut pause,
-                read: &|_| Err(io::ErrorKind::NotFound.into()),
-            };
-            let context = Context {
-                base_check: Some(base_check),
-                ..Context::default()
-            };
-            let ended = &mut || Ok(());
-            let record = drive(
-                &path,
-                &run,
-                &expected,
-                &Mode::Check,
-                context,
-                sources,
-                ended,
-            );
-            let record = record.unwrap().write().unwrap();
-
-            let stream = input.stream().unwrap();
-            let named = interns_names(input);
-            let own = input.own_commits();
-            let dump = |edges, commits: u64| {
-                let common = derived(&stream, edges, commits + own, named).unwrap();
-                render(&for_arm(&common, arm::ARM, edges), arm::ARM)
-            };
-            let base = dump(input.loaded, expected.base().unwrap().commits);
-            let end = dump(input.edges, expected.after[0].at.commits);
+            let (run, record, base, end) = ran(name, input, &cell);
             let report = denominators(&run, &record, &base, &end).unwrap();
 
             let observed: Vec<_> = report

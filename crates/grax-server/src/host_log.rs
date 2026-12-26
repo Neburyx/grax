@@ -1,12 +1,12 @@
-//! Closing logs on threads of their own, so that no caller waits for a log without limit: a host's
-//! sink once it is attached to such a thread, and the logs of a hosted service at shutdown.
+//! Closing a log on a thread of its own, so that no caller waits for it without limit: a host's
+//! sink once it is attached to such a thread, which a hosted service also does at shutdown.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use grax::log::{BoundedLogController, BoundedLogJoinError, DroppedEvents, LogSink};
+use grax::log::{DroppedEvents, LogSink};
 
 use crate::lifecycle::ShutdownActionError;
 
@@ -259,13 +259,11 @@ impl HostLog {
     }
 }
 
-/// What became of each log of a hosted service, at the log step of its shutdown or in the
-/// [`LateClose`](crate::LateClose) that closed them.
+/// What became of the log of a hosted service, at the log step of its shutdown or in the
+/// [`LateClose`](crate::LateClose) that closed it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct LogOutcomes {
-    /// The service's own log.
-    pub service: LogOutcome,
     /// The log given to [`ExecutionService::adopt_host_log`](crate::ExecutionService::adopt_host_log).
     pub host: LogOutcome,
 }
@@ -273,73 +271,45 @@ pub struct LogOutcomes {
 impl LogOutcomes {
     /// How the log step ends.
     pub(crate) fn step_result(self) -> Result<(), ShutdownActionError> {
-        let both = [self.service, self.host];
-        if both.contains(&LogOutcome::TimedOut) {
-            Err(ShutdownActionError::timed_out())
-        } else if both.contains(&LogOutcome::Failed) || both.contains(&LogOutcome::Panicked) {
-            Err(ShutdownActionError::new("a log did not close cleanly"))
-        } else {
-            Ok(())
+        match self.host {
+            LogOutcome::TimedOut => Err(ShutdownActionError::timed_out()),
+            LogOutcome::Failed | LogOutcome::Panicked => {
+                Err(ShutdownActionError::new("a log did not close cleanly"))
+            }
+            LogOutcome::Completed | LogOutcome::Absent => Ok(()),
         }
     }
 }
 
-fn close_controller(controller: Arc<Mutex<BoundedLogController>>) -> LogOutcome {
-    // Poisoned only by a panic of whoever held it.
-    let Ok(mut controller) = controller.lock() else {
-        return LogOutcome::Panicked;
-    };
-    match controller.flush_and_join() {
-        Ok(()) => LogOutcome::Completed,
-        Err(BoundedLogJoinError::Panicked) => LogOutcome::Panicked,
-        Err(_) => LogOutcome::Failed,
-    }
-}
-
-/// The logs of a hosted service: its own controller, and the one its host may give it.
+/// The log a hosted service's host may give it, to be closed at its shutdown.
 pub(crate) struct HostedLogs {
     limit: Duration,
     state: Mutex<HostedState>,
 }
 
 enum HostedState {
-    Open {
-        controller: Closing<LogOutcome>,
-        host: Option<HostLog>,
-    },
+    Open(Option<HostLog>),
     Closing,
     Closed(LogOutcomes),
 }
 
 impl HostedLogs {
-    /// Start the thread that will close `controller`, and give it that controller.
-    pub(crate) fn start(
-        controller: Arc<Mutex<BoundedLogController>>,
-        limit: Duration,
-    ) -> io::Result<Self> {
-        let controller = Closer::start(close_controller)?
-            .hand(controller)
-            .map_err(|_| io::Error::other("the log closing thread is gone"))?;
-        Ok(Self {
+    pub(crate) fn new(limit: Duration) -> Self {
+        Self {
             limit,
-            state: Mutex::new(HostedState::Open {
-                controller,
-                host: None,
-            }),
-        })
+            state: Mutex::new(HostedState::Open(None)),
+        }
     }
 
-    /// Keep `log` to be closed with the service's own, unless there is one already, the logs have
-    /// been taken to be closed, or `too_late` says so.
+    /// Keep `log` to be closed at shutdown, unless there is one already, the log has been taken to
+    /// be closed, or `too_late` says so.
     pub(crate) fn adopt(
         &self,
         log: HostLog,
         too_late: impl FnOnce() -> bool,
     ) -> Result<(), HostLog> {
         match &mut *self.lock() {
-            HostedState::Open {
-                host: slot @ None, ..
-            } if !too_late() => {
+            HostedState::Open(slot @ None) if !too_late() => {
                 *slot = Some(log);
                 Ok(())
             }
@@ -347,12 +317,12 @@ impl HostedLogs {
         }
     }
 
-    /// Close both logs, waiting at most the limit for each. Does the work once; `None` only while
-    /// another call is doing it.
+    /// Close the log, waiting at most the limit. Does the work once; `None` only while another call
+    /// is doing it.
     pub(crate) fn close(&self) -> Option<LogOutcomes> {
         let mut state = self.lock();
-        let (mut controller, host) = match std::mem::replace(&mut *state, HostedState::Closing) {
-            HostedState::Open { controller, host } => (controller, host),
+        let host = match std::mem::replace(&mut *state, HostedState::Closing) {
+            HostedState::Open(host) => host,
             other => {
                 // Put back under the same lock: another call's work is not to be touched.
                 let outcomes = match other {
@@ -365,18 +335,13 @@ impl HostedLogs {
         };
         drop(state);
         // No lock is held while waiting.
-        let service = match controller.wait(self.limit) {
-            Ok(outcome) => outcome,
-            Err(mpsc::RecvTimeoutError::Timeout) => LogOutcome::TimedOut,
-            Err(mpsc::RecvTimeoutError::Disconnected) => LogOutcome::Panicked,
-        };
         let host = host.map_or(LogOutcome::Absent, |mut log| log.close(self.limit));
-        let outcomes = LogOutcomes { service, host };
+        let outcomes = LogOutcomes { host };
         *self.lock() = HostedState::Closed(outcomes);
         Some(outcomes)
     }
 
-    /// Close both logs and say how the log step ends. A close still under way is not a success.
+    /// Close the log and say how the log step ends. A close still under way is not a success.
     pub(crate) fn close_step(&self) -> Result<(), ShutdownActionError> {
         self.close().map_or_else(
             || Err(ShutdownActionError::new("the logs are still being closed")),
@@ -407,12 +372,10 @@ mod tests {
     use grax_core::{MemoryGovernor, MemoryOwner};
     use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
-    use crate::lifecycle::{
-        DurableOp, Lifecycle, ShutdownReport, ShutdownStep, StepOutcome, TestGate,
-    };
+    use crate::lifecycle::{DurableOp, Lifecycle, ShutdownReport, TestGate};
     use crate::read_executor::TestHook;
     use crate::writer::WriterHook;
-    use crate::{ExecutionService, FailureCause, HostedOptions, ServerConfig};
+    use crate::{ExecutionService, HostedOptions, ServerConfig};
 
     const BOUND: Duration = Duration::from_secs(60);
 
@@ -500,8 +463,6 @@ mod tests {
     enum Misbehaviour {
         /// Wait in that call until the [`Latch`] is dropped.
         Park(At),
-        FailFlush,
-        PanicInWrite,
     }
 
     struct Controlled {
@@ -533,7 +494,8 @@ mod tests {
 
     impl Controlled {
         fn at(&self, at: At) {
-            if matches!(self.does, Misbehaviour::Park(parked) if parked == at) {
+            let Misbehaviour::Park(parked) = self.does;
+            if parked == at {
                 let _ = self.entered.send(());
                 let _ = self.release.recv();
             }
@@ -542,17 +504,11 @@ mod tests {
 
     impl Write for Controlled {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if matches!(self.does, Misbehaviour::PanicInWrite) {
-                panic!("scripted write panic");
-            }
             self.at(At::Write);
             Ok(buf.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            if matches!(self.does, Misbehaviour::FailFlush) {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
             self.at(At::Flush);
             Ok(())
         }
@@ -570,25 +526,18 @@ mod tests {
         }
     }
 
-    /// A hosted service whose own log writes to `out`, with one event queued.
+    /// A hosted service.
     struct Run {
         service: Arc<ExecutionService>,
-        governor: MemoryGovernor,
         _scratch: Scratch,
     }
 
-    fn run(tag: &str, out: Controlled, log_join: Duration) -> Run {
+    fn run(tag: &str, log_join: Duration) -> Run {
         let cleanup = TemporaryCleanupAuthority::new(
             TemporaryDatabaseTarget::reserve(&format!("host-log-{tag}"))
                 .expect("reserve temporary database"),
         );
         let db = Database::create(cleanup.path().expect("reserved path")).expect("create database");
-        let governor = db.governor().clone();
-        let controller = BoundedLogController::with_writer(&governor, LogConfig::default(), out)
-            .expect("log controller");
-        let mut event = controller.producer().expect("producer");
-        event.write_all(b"event\n").expect("enqueue");
-        drop(event);
         let mut options = HostedOptions::default();
         options.deadlines.log_join = log_join;
         let service = ExecutionService::start_hooked(
@@ -598,12 +547,10 @@ mod tests {
             WriterHook::default(),
             Lifecycle::new(),
             Some(options),
-            Some(controller),
         )
         .expect("hosted start");
         Run {
             service,
-            governor,
             _scratch: Scratch(cleanup),
         }
     }
@@ -638,19 +585,6 @@ mod tests {
         done
     }
 
-    fn log_step(report: &ShutdownReport) -> StepOutcome {
-        report
-            .step_outcomes()
-            .iter()
-            .find(|(step, _)| *step == ShutdownStep::JoinLog)
-            .expect("the log step")
-            .1
-    }
-
-    fn assert_logs(report: &ShutdownReport, service: LogOutcome, host: LogOutcome) {
-        assert_eq!(report.log_outcomes(), Some(LogOutcomes { service, host }));
-    }
-
     fn wait_until_released(governor: &MemoryGovernor) {
         let deadline = Instant::now() + BOUND;
         while governor.in_use_by(MemoryOwner::Logging) > 0 {
@@ -660,37 +594,8 @@ mod tests {
     }
 
     #[test]
-    fn two_blocked_logs_both_time_out() {
-        let (own, own_latch) = controlled(Misbehaviour::Park(At::Write));
-        let (host, host_latch) = controlled(Misbehaviour::Park(At::Write));
-        let run = run("both-blocked", own, LOG_JOIN);
-        let sinks = MemoryGovernor::new(256 << 20);
-        run.service
-            .adopt_host_log(host_log(&sinks, host))
-            .expect("adopted");
-        own_latch.entered.recv_timeout(BOUND).expect("writing");
-        host_latch.entered.recv_timeout(BOUND).expect("writing");
-
-        let started = Instant::now();
-        let report = shut_down(&run.service)
-            .recv_timeout(BOUND)
-            .expect("shutdown returns");
-
-        assert!(started.elapsed() >= LOG_JOIN * 2, "each has its own wait");
-        assert_eq!(log_step(&report), StepOutcome::TimedOut);
-        assert_logs(&report, LogOutcome::TimedOut, LogOutcome::TimedOut);
-        assert!(run.governor.in_use_by(MemoryOwner::Logging) > 0);
-        assert!(sinks.in_use_by(MemoryOwner::Logging) > 0);
-
-        drop((own_latch, host_latch));
-        wait_until_released(&run.governor);
-        wait_until_released(&sinks);
-    }
-
-    #[test]
-    fn a_blocked_controller_times_out_and_no_log_is_adopted_during_shutdown() {
-        let (own, latch) = controlled(Misbehaviour::Park(At::Flush));
-        let run = run("own-blocked", own, LOG_JOIN);
+    fn a_log_offered_during_a_shutdown_is_given_back() {
+        let run = run("offered-late", LOG_JOIN);
         let sinks = MemoryGovernor::new(256 << 20);
         let lifecycle = run.service.shutdown_coordinator().lifecycle();
         let commits = TestGate::new();
@@ -704,86 +609,20 @@ mod tests {
         assert!(early.is_err());
         commits.open();
 
-        latch.entered.recv_timeout(BOUND).expect("closing");
-        assert!(run
-            .service
-            .adopt_host_log(host_log(&sinks, quiet()))
-            .is_err());
         let report = report.recv_timeout(BOUND).expect("shutdown returns");
-        assert_eq!(log_step(&report), StepOutcome::TimedOut);
-        assert_logs(&report, LogOutcome::TimedOut, LogOutcome::Absent);
-
-        drop(latch);
-        wait_until_released(&run.governor);
-    }
-
-    #[test]
-    fn an_adopted_log_closes_beside_a_blocked_controller() {
-        let (own, latch) = controlled(Misbehaviour::Park(At::Write));
-        let run = run("host-beside", own, LOG_JOIN);
-        let sinks = MemoryGovernor::new(256 << 20);
-        run.service
-            .adopt_host_log(host_log(&sinks, quiet()))
-            .expect("adopted");
-        latch.entered.recv_timeout(BOUND).expect("writing");
-
-        let report = shut_down(&run.service)
-            .recv_timeout(BOUND)
-            .expect("shutdown returns");
-
-        assert_eq!(log_step(&report), StepOutcome::TimedOut);
-        assert_logs(&report, LogOutcome::TimedOut, LogOutcome::Completed);
-        assert_eq!(sinks.in_use_by(MemoryOwner::Logging), 0);
-        drop(latch);
-        wait_until_released(&run.governor);
-    }
-
-    #[test]
-    fn a_controller_failure_and_a_host_timeout_are_both_reported() {
-        let (own, _own_latch) = controlled(Misbehaviour::FailFlush);
-        let (host, host_latch) = controlled(Misbehaviour::Park(At::Write));
-        let run = run("failed-and-blocked", own, LOG_JOIN);
-        let sinks = MemoryGovernor::new(256 << 20);
-        run.service
-            .adopt_host_log(host_log(&sinks, host))
-            .expect("adopted");
-        host_latch.entered.recv_timeout(BOUND).expect("writing");
-
-        let report = shut_down(&run.service)
-            .recv_timeout(BOUND)
-            .expect("shutdown returns");
-
-        assert_eq!(log_step(&report), StepOutcome::TimedOut);
-        assert_logs(&report, LogOutcome::Failed, LogOutcome::TimedOut);
-        drop(host_latch);
-        wait_until_released(&sinks);
-    }
-
-    #[test]
-    fn a_controller_panic_is_reported() {
-        let (own, _latch) = controlled(Misbehaviour::PanicInWrite);
-        let run = run("own-panic", own, BOUND / 2);
-
-        let report = shut_down(&run.service)
-            .recv_timeout(BOUND)
-            .expect("shutdown returns");
-
-        assert_eq!(
-            log_step(&report),
-            StepOutcome::Failed(FailureCause::LogFailed)
-        );
-        assert_logs(&report, LogOutcome::Panicked, LogOutcome::Absent);
+        let absent = LogOutcomes {
+            host: LogOutcome::Absent,
+        };
+        assert_eq!(report.log_outcomes(), Some(absent));
     }
 
     #[test]
     fn a_second_close_leaves_the_first_to_finish() {
-        let (own, latch) = controlled(Misbehaviour::Park(At::Flush));
+        let (host, latch) = controlled(Misbehaviour::Park(At::Flush));
         let governor = MemoryGovernor::new(256 << 20);
-        let controller = BoundedLogController::with_writer(&governor, LogConfig::default(), own)
-            .expect("log controller");
-        let logs = Arc::new(
-            HostedLogs::start(Arc::new(Mutex::new(controller)), BOUND / 2).expect("closer"),
-        );
+        let logs = Arc::new(HostedLogs::new(BOUND / 2));
+        logs.adopt(host_log(&governor, host), || false)
+            .expect("adopted");
 
         let first = Arc::clone(&logs);
         let (done_tx, done) = mpsc::channel();
@@ -793,8 +632,7 @@ mod tests {
         assert_eq!(logs.close(), None);
         assert!(logs.close_step().is_err(), "not a success while under way");
         let expected = Some(LogOutcomes {
-            service: LogOutcome::Completed,
-            host: LogOutcome::Absent,
+            host: LogOutcome::Completed,
         });
         drop(latch);
         assert_eq!(done.recv_timeout(BOUND).expect("returns"), expected);

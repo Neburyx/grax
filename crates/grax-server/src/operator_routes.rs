@@ -607,6 +607,96 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_backup_past_its_time_limit_is_answered_limit_reached_and_leaves_nothing() {
+        bounded(|| {
+            let (_scratch, service) = hosted("route-backup-limit", FaultPlan::new());
+            let root = Root::adopted("route-backup-limit-root", &service);
+            *service.operator().backup_time_limit.lock().unwrap() = Some(Duration::ZERO);
+            let router = router_with_request_limit(Arc::clone(&service), 1 << 20, 64, true);
+            let runtime = runtime();
+
+            let (status, body) = runtime.block_on(ask_at(
+                &router,
+                "/admin/backup",
+                "POST",
+                &[LOCAL, JSON],
+                BACKUP,
+            ));
+            service.operator().join();
+
+            assert_eq!(status, 504, "{body}");
+            let refusal = decode_operation_refusal(body.as_bytes()).expect("a refusal");
+            assert_eq!(refusal, WireOperationRefusal::LimitReached);
+            assert_eq!(std::fs::read_dir(&root.0).expect("root").count(), 0);
+            assert_eq!(
+                runtime.block_on(requests_counted(&router)),
+                [r#"store_operator_requests_total{operation="backup",outcome="failed"} 1"#]
+            );
+            service.shutdown();
+        });
+    }
+
+    #[test]
+    fn a_compaction_goes_on_once_its_client_has_closed_the_connection() {
+        bounded(|| {
+            use std::io::{Read, Write};
+
+            let plan = FaultPlan::new();
+            let (_scratch, service) = hosted("route-closed", plan.clone());
+            let pause = plan.arm_maintenance_pause(MaintenancePoint::InRun);
+            let router = router_with_request_limit(Arc::clone(&service), 1 << 20, 64, true);
+            let runtime = runtime();
+            let listener = runtime
+                .block_on(Listener::bind_http(
+                    Arc::clone(&service),
+                    HttpConfig::default(),
+                ))
+                .expect("HTTP binds");
+            let mut client = std::net::TcpStream::connect(listener.bound_addr()).expect("connect");
+            client.set_read_timeout(Some(BOUND)).expect("timeout");
+            write!(
+                client,
+                "POST /admin/compaction HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{REQUEST}",
+                REQUEST.len()
+            )
+            .expect("send");
+            // The listener is served by the runtime, which has to run for the request to arrive.
+            let pause = runtime.block_on(async {
+                tokio::task::spawn_blocking(move || {
+                    assert!(pause.wait_until_paused(BOUND), "the run did not arrive");
+                    pause
+                })
+                .await
+                .expect("the pause")
+            });
+
+            client.shutdown(std::net::Shutdown::Write).expect("close");
+            // The server lets the connection go, unanswered, while the run is still held.
+            let answered = runtime.block_on(async {
+                tokio::task::spawn_blocking(move || {
+                    let mut answered = Vec::new();
+                    client.read_to_end(&mut answered).map(|_| answered)
+                })
+                .await
+                .expect("the client")
+            });
+            assert_eq!(answered.expect("closed"), b"");
+            pause.release();
+            service.operator().join();
+
+            assert_eq!(
+                runtime.block_on(requests_counted(&router)),
+                [r#"store_operator_requests_total{operation="compaction",outcome="succeeded"} 1"#]
+            );
+            let (status, body) = runtime.block_on(ask(&router, "POST", &[LOCAL, JSON], REQUEST));
+            assert_eq!(status, 200, "{body}");
+            drop(listener);
+            service.shutdown();
+        });
+    }
+
     /// Samples of the request counter as one scrape of `router` gives them.
     async fn requests_counted(router: &Router) -> Vec<String> {
         let (status, text) = ask_at(router, "/metrics", "GET", &[LOCAL], "").await;

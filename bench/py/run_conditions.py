@@ -34,6 +34,8 @@ ASKED = {"apply": ("write_path", "edges_per_commit", "end"), "held_burst": ("sce
          "release_compaction": ("scenario", "edges_per_commit"), "largest_reads": ("scenario", "seed", "count")}
 # What a read phase asks, and what one that was made says it returned, each in the driver's form.
 REQUESTED = ("cell", "observation", "seed", "count")
+
+
 def hex16(found):
     """How the driver writes a digest of 64 bits."""
     return isinstance(found, str) and re.fullmatch(r"[0-9a-f]{16}", found) is not None

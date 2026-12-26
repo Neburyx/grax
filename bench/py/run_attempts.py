@@ -63,6 +63,14 @@ class Refused(Exception):
     pass
 
 
+class Uncertain(Exception):
+    """The start line of an attempt may stand: `written` is True if the file holds it, None if that cannot be told."""
+
+    def __init__(self, identifier, written, error):
+        super().__init__(f"attempt {identifier}: the start line could not be made sure of: {error}")
+        self.identifier, self.written = identifier, written
+
+
 def own_growth(store_bytes, free_at_start, free_at_stop):
     """For a disk stop: true if the store holds half or more of the space that went, or if any size is unknown."""
     sizes = store_bytes, free_at_start, free_at_stop
@@ -314,16 +322,34 @@ def held(path):
         yield out
 
 
+def encoded(line):
+    return (json.dumps({key: line[key] for key in FIELDS}) + "\n").encode()
+
+
 def append(out, line):
-    out.seek(0, os.SEEK_END)
-    out.write(json.dumps({key: line[key] for key in FIELDS}) + "\n")
-    out.flush()
-    os.fsync(out.fileno())
+    # Unbuffered, so that what the file holds after a failure is what there will ever be of the line.
+    data, handle = encoded(line), out.fileno()
+    os.lseek(handle, 0, os.SEEK_END)
+    while data:
+        data = data[os.write(handle, data):]
+    os.fsync(handle)
+
+
+def written(path, line):
+    """True if the file holds the line, False if it holds nothing of it, None if that cannot be told."""
+    try:
+        with open(path, "rb") as found:
+            data = found.read()
+    except OSError:
+        return None
+    if not data.endswith(b"\n"):
+        return None
+    return encoded(line) in data.splitlines(keepends=True)
 
 
 def begin(files, lists, identities, *, cell, engine, repetition, go_ahead_sha256, machine, session):
     """Uses up the go-ahead for one run on `machine` and returns the attempt's identifier, or refuses and writes
-    nothing. `files` is `{machine: path}`, this machine's file and copies of the others', and `identities` what the
+    nothing; `Uncertain` if the line may stand and could not be made sure of. `files` is `{machine: path}`, this machine's file and copies of the others', and `identities` what the
     go-ahead or the record bound to it states for them. Every other check of the run comes before this one."""
     if not isinstance(identities, dict) or machine not in identities:
         raise Refused(f"no identities of the attempts files are stated for this machine: {machine}")
@@ -337,7 +363,13 @@ def begin(files, lists, identities, *, cell, engine, repetition, go_ahead_sha256
         found = refusals(files, lists, identities, cell, engine, repetition, identifier)
         if found:
             raise Refused("; ".join(found))
-        append(out, line)
+        try:
+            append(out, line)
+        except OSError as error:
+            stands = written(files[machine], line)  # while the file is still held
+            if stands is False:
+                raise Refused(f"the start line was not written: {error}") from None
+            raise Uncertain(identifier, stands, error) from None
     return identifier
 
 

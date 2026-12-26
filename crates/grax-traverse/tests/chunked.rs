@@ -302,7 +302,10 @@ fn an_error_mid_chunk_releases_only_that_chunk() {
         let input = vec![ids[0], ids[1], ids[2], NodeId(9_999), ids[3]];
         let (result, batches) = collect(mat(&view, db, input).0, &ctx);
         let err = result.expect_err("missing node");
-        assert!(matches!(err, TraverseError::Dangling("node")), "{err:?}");
+        assert!(
+            matches!(err, TraverseError::DanglingNode(NodeId(9_999))),
+            "{err:?}"
+        );
         assert_eq!(sizes(&batches), [2]);
         assert_eq!(gov.in_use(), charged(&batches));
         assert_eq!(profile.work_for(MAT), 3, "rows 1-3 hydrated");

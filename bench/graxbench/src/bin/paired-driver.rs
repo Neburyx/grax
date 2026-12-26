@@ -7,13 +7,32 @@
 //!
 //! - `paired-driver load <new-store> <run.json>` makes the base store.
 //! - `paired-driver expect <run.json>` prints what the store must hold, and opens none.
-//! - `paired-driver verify <store> <run.json> <expected.json>` checks a base store row by row.
+//! - `paired-driver verify <store> <run.json> <expected.json>` checks a base store row by row. A
+//!   fixture run's copy is compared with its proof before it is opened, and the run then compares it
+//!   with the files the check left. The page cache is dropped after the check.
+//! - `paired-driver prepare <new-store> <run.json> <proof.json>` makes the prepared store that a
+//!   fixture run reads or writes copies of, and its proof.
+//! - `paired-driver restore <prepared> <copy>` copies it and prints the bytes and the time.
 //! - `paired-driver check <store> <run.json> <expected.json>` or
 //!   `paired-driver measure <store> <run.json> <expected.json> <go-ahead.json> [<filter-proofs.json>]`
 //!   opens the base with the run's settings, warms it up if the run says so, runs its phases and
 //!   checks what a reopen finds.
 //! - `paired-driver pair <report> <report>` refuses halves of a pair from another machine, boot or
 //!   session.
+//! - `paired-driver reopened-clean <store> <old-logs>` refuses a store that does not keep that many
+//!   logs of earlier opens, or whose last open flushed its write-ahead log, by the engine's log of
+//!   that open. It opens nothing, and only an engine with such a log has it.
+//! - `paired-driver parity <run.json> <redb-base> <rocksdb-base> <redb-end> <rocksdb-end>
+//!   <redb-record> <rocksdb-record>` holds the rows read back from both arms' closed stores, and
+//!   both records, to what the run's input must leave.
+//! - `paired-driver denominators <run.json> <record> <base> <end>` holds one arm's rows, and the
+//!   flushes its record tells of where its engine records them, to what the input writes, and
+//!   prints each figure by family, marked derived or observed.
+//! - `paired-driver compact-check <store> <run.json> <record>` and
+//!   `paired-driver compact <store> <run.json> <record> <go-ahead.json>` are the compaction step
+//!   after a run, in its own process: `<record>` is the run's published record and the store is as
+//!   that run left it. They maintain the store, wait for a quiet engine, close it and publish a
+//!   second record at `supplied.compaction_record`; `compact` records the bytes of that.
 //!
 //! `check` and `measure` close the store, print the line `ended` and wait for the line `continue` on
 //! standard input before they reopen it; then they publish the run's record, whole or not at all, at
@@ -50,27 +69,72 @@ fn run(arguments: &[OsString]) -> Result<(), Box<dyn Error>> {
     match (command.to_str(), rest) {
         (Some("expect"), []) => {
             let run: paired::Run = read_json(first)?;
-            let expected = paired::expect(&run.cell.input, &run.cell.phases)?;
+            let expected = paired::expect_cell(&run)?;
             print(&(serde_json::to_string(&expected)? + "\n"))
         }
         (Some("pair"), [second]) => Ok(paired::pair(
             &fs::read_to_string(first)?,
             &fs::read_to_string(second)?,
         )?),
+        (Some("reopened-clean"), [old_logs]) => {
+            let old_logs = old_logs.to_str().ok_or("usage")?.parse()?;
+            Ok(paired::reopened_clean(store, old_logs)?)
+        }
         (Some("load"), [run]) => {
             let run: paired::Run = read_json(run)?;
             paired::load(store, &run.cell.settings, &run.cell.input)
         }
+        (Some("prepare"), [run, proof]) => {
+            let run: paired::Run = read_json(run)?;
+            let start = Instant::now();
+            paired::prepare(
+                store,
+                &run,
+                Path::new(proof),
+                &mut || start.elapsed(),
+                &mut std::thread::sleep,
+            )
+        }
+        (Some("restore"), [copy]) => {
+            let start = Instant::now();
+            print(&paired::restore(store, Path::new(copy), &mut || {
+                start.elapsed()
+            })?)
+        }
         (Some("verify"), [run, expected]) => {
             let run: paired::Run = read_json(run)?;
-            paired::verify(store, &run.cell.settings, &read_json(expected)?)
+            let check = paired::verify(store, &run, &read_json(expected)?)?;
+            print(&(serde_json::to_string(&check)? + "\n"))
         }
+        (Some("compact-check"), [run, record]) => compact(store, run, record, None),
+        (Some("compact"), [run, record, go_ahead]) => compact(store, run, record, Some(go_ahead)),
         (Some("check"), [run, expected]) => drive(store, run, expected, None),
         (Some("measure"), [run, expected, go_ahead]) => {
             drive(store, run, expected, Some((go_ahead, None)))
         }
         (Some("measure"), [run, expected, go_ahead, proofs]) => {
             drive(store, run, expected, Some((go_ahead, Some(proofs))))
+        }
+        (
+            Some("parity"),
+            [redb_base, rocks_base, redb_end, rocks_end, redb_record, rocks_record],
+        ) => {
+            let run: paired::Run = read_json(first)?;
+            let text = |path: &OsString| fs::read_to_string(path);
+            let dumps = [redb_base, rocks_base, redb_end, rocks_end];
+            let [redb_base, rocks_base, redb_end, rocks_end] = dumps.map(text);
+            let files = paired::Files {
+                base: [&redb_base?, &rocks_base?],
+                end: [&redb_end?, &rocks_end?],
+                records: [&text(redb_record)?, &text(rocks_record)?],
+            };
+            print(&paired::parity(&run, &files)?)
+        }
+        (Some("denominators"), [record, base, end]) => {
+            let run: paired::Run = read_json(first)?;
+            let text = |path: &OsString| fs::read_to_string(path);
+            let report = paired::denominators(&run, &text(record)?, &text(base)?, &text(end)?)?;
+            print(&report)
         }
         (Some("exercise"), numbers) => exercise(store, numbers),
         _ => Err("usage".into()),
@@ -100,6 +164,9 @@ fn drive(
         commit: option_env!("PAIRED_BUILD_COMMIT"),
         ..paired::Context::default()
     };
+    if let Some(path) = &run.supplied.base_check {
+        context.base_check = Some(read_json(&OsString::from(path))?);
+    }
     let mode = match permission {
         None => {
             // A check needs no filter state, and not every system has a process status.
@@ -129,7 +196,9 @@ fn drive(
     let start = Instant::now();
     let sources = paired::Sources {
         clock: &mut || start.elapsed(),
+        wall: &mut std::time::SystemTime::now,
         read: &|path| fs::read_to_string(path),
+        pause: &mut std::thread::sleep,
     };
     let ended =
         &mut || paired::exchange(&mut std::io::stdout().lock(), &mut std::io::stdin().lock());
@@ -142,6 +211,54 @@ fn drive(
         }
         None => print(&record.write()?),
     }
+}
+
+/// The compaction step after the run whose record is at `record`. A step that started and did not
+/// complete publishes its record too, and fails.
+fn compact(
+    store: &Path,
+    run: &OsString,
+    record: &OsString,
+    go_ahead: Option<&OsString>,
+) -> Result<(), Box<dyn Error>> {
+    let run: paired::Run = read_json(run)?;
+    let record = fs::read_to_string(record)?;
+    let mut process = paired::Process {
+        commit: option_env!("PAIRED_BUILD_COMMIT"),
+        host: None,
+    };
+    let mode = match go_ahead {
+        None => paired::Mode::Check,
+        Some(go_ahead) => {
+            let go_ahead = fs::read_to_string(go_ahead)?;
+            paired::covered(&go_ahead, &run, arm::ARM)?;
+            let host = paired::identify(&|path| fs::read_to_string(path), &run.session)?;
+            let filter = paired::filter_state(
+                run.supplied.launcher.as_ref(),
+                fs::read_to_string("/proc/self/status"),
+                &|path| fs::read_to_string(path),
+            )?;
+            let authorised =
+                paired::authorise(&go_ahead, &run, arm::ARM, &filter, &host.machine, None)?;
+            process.host = Some(host);
+            paired::Mode::Measure(authorised)
+        }
+    };
+    let start = Instant::now();
+    let sources = paired::Sources {
+        clock: &mut || start.elapsed(),
+        wall: &mut std::time::SystemTime::now,
+        read: &|path| fs::read_to_string(path),
+        pause: &mut std::thread::sleep,
+    };
+    let made = paired::compact(store, &run, &record, &mode, process, sources)?;
+    let to = run.supplied.compaction_record.as_deref();
+    let to = to.ok_or("nowhere to publish the compaction record")?;
+    paired::conclude(&made, Path::new(to), &mut |line| {
+        eprintln!("paired-driver: {line}")
+    })?;
+    eprintln!("arm {}", arm::ARM);
+    Ok(())
 }
 
 fn exercise(store: &Path, numbers: &[OsString]) -> Result<(), Box<dyn Error>> {
@@ -284,11 +401,20 @@ mod tests {
             },
             "supplied": {"record": record}
         });
+        let mut asked = asked;
+        let base_check = file("base-check");
+        asked["supplied"]["base_check"] = base_check.clone().into();
         fs::write(&run_file, asked.to_string()).unwrap();
         let asked: paired::Run = serde_json::from_value(asked).unwrap();
         let made = paired::expect(&asked.cell.input, &asked.cell.phases).unwrap();
         fs::write(&expected, serde_json::to_string(&made).unwrap()).unwrap();
-        let load = || paired::load(Path::new(&store), &asked.cell.settings, &asked.cell.input);
+        let load = || {
+            let store = Path::new(&store);
+            paired::load(store, &asked.cell.settings, &asked.cell.input)?;
+            let made = paired::verify(store, &asked, &made)?;
+            fs::write(&base_check, serde_json::to_string(&made)?)?;
+            Ok::<_, Box<dyn Error>>(())
+        };
         let check = ["check", &store, &run_file, &expected];
         let (published, unfinished) = (Path::new(&record), folder.join("record.part"));
 
@@ -301,6 +427,8 @@ mod tests {
         fs::remove_dir_all(&store)
             .or_else(|_| fs::remove_file(&store))
             .unwrap();
+        // The record of the load that made it goes with it.
+        fs::remove_file(format!("{store}.loaded")).unwrap();
         load().unwrap();
         child(&check, "ended", false);
         let whole = fs::read_to_string(published).unwrap();

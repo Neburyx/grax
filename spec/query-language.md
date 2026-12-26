@@ -378,6 +378,12 @@ item   := expr [AS ident]        order := expr [ASC | DESC]
   `SET n = $props`), [Grax decision (§9.11)]. The target is a bare variable, not a property chain. [Grax decision (§9.11)]
 - `REMOVE item (',' item)*`: at least one item; each is `var.key` or `var:L1:L2...`. [oC, subset Grax decision (§9.11)]
 - `[DETACH] DELETE expr (',' expr)*`: at least one expression; `DETACH` must be followed by `DELETE`. [oC]
+- A node or relationship that the statement has deleted, `DETACH DELETE`'s relationships included, is not
+  found by what reads it later in the statement (returning it, a property, label or type, or a later `MATCH`
+  that tests a label or property of it): the statement fails with `NodeNotFound` or `EdgeNotFound` and writes
+  nothing. `id()`, `count()` and, of a node, a property name that the store has never held read nothing and
+  still answer. A `CREATE` of a relationship from or to a deleted node fails with `MissingEndpoint`.
+  [Grax decision]
 - A `SET` or `REMOVE` target not followed by one of its allowed suffixes (`.`, `:`, and for `SET` also `=`
   and `+=`) is rejected at the offending token (6.1).
 

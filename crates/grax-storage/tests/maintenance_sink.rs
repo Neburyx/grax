@@ -4,6 +4,8 @@
 #![cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::Scope;
 use std::time::{Duration, Instant};
@@ -11,9 +13,9 @@ use std::time::{Duration, Instant};
 use grax_core::{CancellationToken, LabelId, PropKeyId, PropMap, Value};
 use grax_storage::{
     BackupLimits, BackupProbe, BackupStep, CommitEffects, Database, EffectsSink, FaultPlan,
-    FaultStatusKind, IndexScheduler, MaintenanceCause, MaintenanceEnd, MaintenanceError,
-    MaintenanceLimits, MaintenancePause, MaintenancePoint, MaintenanceReport, MaintenanceStep,
-    SchedulerConfig, StepHook, StorageError,
+    FaultStatusKind, IndexReadProduct, IndexScheduler, IndexState, MaintenanceCause,
+    MaintenanceEnd, MaintenanceError, MaintenanceLimits, MaintenancePause, MaintenancePoint,
+    MaintenanceReport, MaintenanceStep, SchedulerConfig, StepHook, StorageError,
 };
 use grax_testkit::{OwnedTemporaryDatabase, TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
@@ -44,12 +46,22 @@ struct Call {
     lane_held: bool,
 }
 
+/// A write tried inside one of the sink's calls, and what it was answered.
+type Tried = (Told, Result<(), StorageError>);
+
 /// Records each call. It holds a handle of the database only to look at it, which a sink in
 /// product code would not do, and gives it up before the database is closed.
 #[derive(Clone, Default)]
 struct Sink {
     calls: Arc<Mutex<Vec<Call>>>,
     database: Arc<Mutex<Option<Database>>>,
+    /// Makes `quiesce` and `resume` each try a write on their own thread.
+    writes: Arc<AtomicBool>,
+    refused: Arc<Mutex<Vec<Tried>>>,
+    /// Makes the next call of this kind panic.
+    panics: Arc<Mutex<Option<Told>>>,
+    /// Makes each call try every kind of call that asks for the lane, backing up to here.
+    backup_to: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Sink {
@@ -65,6 +77,53 @@ impl Sink {
             lane_held: database.write_lane_held(),
         };
         self.calls.lock().unwrap().push(call);
+    }
+
+    fn try_write(&self, told: Told) {
+        if !self.writes.load(Ordering::Relaxed) {
+            return;
+        }
+        let database = self.database.lock().unwrap().clone().unwrap();
+        let written = database.begin_write().map(drop);
+        self.refused.lock().unwrap().push((told, written));
+    }
+
+    fn try_everything(&self, told: Told) {
+        let Some(destination) = self.backup_to.lock().unwrap().clone() else {
+            return;
+        };
+        let database = self.database.lock().unwrap().clone().unwrap();
+        let no_wait = match database.maintain_with(within(Duration::ZERO)) {
+            Err(MaintenanceError::Storage(error)) => Err(error),
+            Err(MaintenanceError::Busy(busy)) => Err(StorageError::Busy {
+                reason: format!("{:?}", busy.cause),
+            }),
+            other => panic!("maintenance with no wait: {other:?}"),
+        };
+        let tried = [
+            database.begin_write().map(drop),
+            database.create_index(LabelId(1), PropKeyId(1)).map(drop),
+            database.create_index_named("a", "b").map(drop),
+            database.maintain().map(drop),
+            no_wait,
+            database.backup(destination).map(drop),
+            match database.maintain_with(within(Duration::MAX)) {
+                Err(MaintenanceError::Storage(error)) => Err(error),
+                Err(MaintenanceError::Busy(busy)) => Err(StorageError::Busy {
+                    reason: format!("{:?}", busy.cause),
+                }),
+                other => panic!("maintenance with no bound: {other:?}"),
+            },
+        ];
+        self.refused
+            .lock()
+            .unwrap()
+            .extend(tried.map(|answer| (told, answer)));
+    }
+
+    fn panic_if_planted(&self, told: Told) {
+        let planted = self.panics.lock().unwrap().take_if(|at| *at == told);
+        assert!(planted.is_none(), "planted in {told:?}");
     }
 
     fn calls(&self) -> Vec<Call> {
@@ -83,14 +142,21 @@ impl Sink {
 impl EffectsSink for Sink {
     fn consume(&self, _effects: CommitEffects) {
         self.record(Told::Consume);
+        self.panic_if_planted(Told::Consume);
+        self.try_everything(Told::Consume);
     }
 
     fn quiesce(&self) {
         self.record(Told::Quiesce);
+        self.panic_if_planted(Told::Quiesce);
+        self.try_write(Told::Quiesce);
+        self.try_everything(Told::Quiesce);
     }
 
     fn resume(&self) {
         self.record(Told::Resume);
+        self.try_write(Told::Resume);
+        self.try_everything(Told::Resume);
     }
 }
 
@@ -111,20 +177,37 @@ struct Fixture {
     store: OwnedTemporaryDatabase<Database>,
     plan: FaultPlan,
     sink: Sink,
+    path: PathBuf,
+    /// Declared last: it removes the directory the database is in.
+    _authority: TemporaryCleanupAuthority,
 }
 
 /// Runs `body` on a fresh database, with an index scheduler attached, under a watchdog that takes
 /// none of the database's locks, then closes the database.
 fn case(tag: &'static str, body: impl FnOnce(&Database, &FaultPlan, &Sink) + Send + 'static) {
-    let (finished, finished_rx) = mpsc::channel();
-    let thread = std::thread::spawn(move || {
+    watched(move || {
         let mut fixture = create(tag);
         body(fixture.store.handle_mut(), &fixture.plan, &fixture.sink);
-        fixture.scheduler.begin_shutdown();
-        fixture.scheduler.join().unwrap();
-        drop(fixture.scheduler);
-        fixture.sink.database.lock().unwrap().take();
-        fixture.store.close().unwrap();
+        close(fixture);
+    });
+}
+
+fn stop(scheduler: IndexScheduler) {
+    scheduler.begin_shutdown();
+    scheduler.join().unwrap();
+}
+
+fn close(fixture: Fixture) {
+    stop(fixture.scheduler);
+    fixture.sink.database.lock().unwrap().take();
+    fixture.store.close().unwrap();
+}
+
+/// Runs `body` under the watchdog.
+fn watched(body: impl FnOnce() + Send + 'static) {
+    let (finished, finished_rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        body();
         let _ = finished.send(());
     });
     if finished_rx.recv_timeout(WATCHDOG) == Err(mpsc::RecvTimeoutError::Timeout) {
@@ -139,9 +222,11 @@ fn create(tag: &str) -> Fixture {
     let plan = FaultPlan::new();
     let sink = Sink::default();
     let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(tag).unwrap());
-    let mut store = OwnedTemporaryDatabase::create(&authority, |path| {
+    let mut path = PathBuf::new();
+    let mut store = OwnedTemporaryDatabase::create(&authority, |at| {
+        path = at.to_path_buf();
         let sink = Box::new(sink.clone());
-        Database::create_with_fault_plan_and_sink_for_test(path, plan.clone(), sink)
+        Database::create_with_fault_plan_and_sink_for_test(at, plan.clone(), sink)
     })
     .unwrap();
     write(store.handle_mut());
@@ -152,6 +237,8 @@ fn create(tag: &str) -> Fixture {
         store,
         plan,
         sink,
+        path,
+        _authority: authority,
     }
 }
 
@@ -393,8 +480,16 @@ fn after_a_failed_step_the_sink_is_resumed_and_no_later_commit_reaches_it() {
 
 #[test]
 fn a_run_that_panics_resumes_the_sink() {
-    case("sink-panic", |db, _, sink| {
+    case("sink-panic", |db, plan, sink| {
         db.on_next_read_drain_for_test(|| panic!("planted after the drain"));
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| db.maintain_with(within(LONG)));
+            assert!(run.join().is_err());
+        });
+        assert_eq!(sink.take(), QUIET);
+        assert_runs_again(db, sink);
+
+        plan.arm_maintenance_step_panic(MaintenanceStep::Flush);
         std::thread::scope(|scope| {
             let run = scope.spawn(|| db.maintain_with(within(LONG)));
             assert!(run.join().is_err());
@@ -511,5 +606,182 @@ fn a_backup_neither_quiesces_nor_resumes_and_its_commits_are_delivered() {
         });
         assert_eq!(sink.take(), [Told::Consume]);
         std::fs::remove_dir_all(&root).unwrap();
+    });
+}
+
+#[test]
+fn a_write_from_quiesce_or_resume_is_refused_and_the_run_completes() {
+    case("sink-reentry", |db, _, sink| {
+        let before = db.commit_seq().unwrap();
+        sink.writes.store(true, Ordering::Relaxed);
+        db.maintain().unwrap();
+        sink.writes.store(false, Ordering::Relaxed);
+        let refused = std::mem::take(&mut *sink.refused.lock().unwrap());
+        assert!(
+            matches!(
+                refused.as_slice(),
+                [
+                    (Told::Quiesce, Err(StorageError::InvalidArgument { .. })),
+                    (Told::Resume, Err(StorageError::InvalidArgument { .. })),
+                ]
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(db.commit_seq().unwrap(), before);
+        assert_eq!(sink.take(), QUIET);
+        // The bar ends with the call, on the thread that ran it.
+        write(db);
+        assert_eq!(sink.take(), [Told::Consume]);
+    });
+}
+
+#[test]
+fn a_panic_in_quiesce_leaves_its_thread_free_to_write() {
+    case("sink-reentry-panic", |db, _, sink| {
+        *sink.panics.lock().unwrap() = Some(Told::Quiesce);
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.maintain()));
+        assert!(run.is_err());
+        assert_eq!(sink.take(), [Told::Quiesce]);
+        write(db);
+        assert_eq!(sink.take(), [Told::Consume]);
+    });
+}
+
+#[test]
+fn a_call_from_consume_is_refused_and_the_commit_that_called_it_stands() {
+    watched(|| {
+        let mut fixture = create("sink-reentry-consume");
+        let db = fixture.store.handle_mut().clone();
+        let destination = fixture.path.with_file_name("sink-reentry-backup");
+        let wakes = db.post_commit_wake_count();
+        let before = db.commit_seq().unwrap();
+
+        *fixture.sink.backup_to.lock().unwrap() = Some(destination.clone());
+        let write_txn = db.begin_write().unwrap();
+        let node = write_txn
+            .create_node(vec![LabelId(2)], PropMap::new())
+            .unwrap();
+        let seq = write_txn.commit().unwrap();
+        fixture.sink.backup_to.lock().unwrap().take();
+
+        let refused = std::mem::take(&mut *fixture.sink.refused.lock().unwrap());
+        assert_eq!(refused.len(), 7);
+        for (_, answer) in &refused {
+            assert!(
+                matches!(answer, Err(StorageError::InvalidArgument { .. })),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(seq, before + 1);
+        assert_eq!(db.commit_seq().unwrap(), seq);
+        assert_eq!(db.post_commit_wake_count(), wakes);
+        assert!(!destination.exists());
+        assert!(!db.scheduler_paused());
+        assert!(!db.reads_held_by_maintenance());
+        // No compaction began, so the sink was told of this commit and nothing else.
+        assert_eq!(fixture.sink.take(), [Told::Consume]);
+        write(&db);
+        assert_eq!(fixture.sink.take(), [Told::Consume]);
+        db.maintain().unwrap();
+        assert_eq!(fixture.sink.take(), QUIET);
+
+        let path = fixture.path.clone();
+        let last = db.commit_seq().unwrap();
+        drop(db);
+        let Fixture {
+            scheduler,
+            store,
+            sink,
+            _authority,
+            ..
+        } = fixture;
+        stop(scheduler);
+        sink.database.lock().unwrap().take();
+        // Dropped, not closed through the fixture, which would remove the directory.
+        drop(store);
+        let reopened = Database::open(&path).unwrap();
+        assert_eq!(reopened.commit_seq().unwrap(), last);
+        assert!(reopened.node(node).unwrap().is_some());
+    });
+}
+
+#[test]
+fn a_panic_in_consume_leaves_its_thread_free_to_write() {
+    case("sink-reentry-consume-panic", |db, _, sink| {
+        let before = db.commit_seq().unwrap();
+        *sink.panics.lock().unwrap() = Some(Told::Consume);
+        let commit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(db)));
+        assert!(commit.is_err());
+        write(db);
+        assert_eq!(db.commit_seq().unwrap(), before + 2);
+        assert_eq!(sink.take(), [Told::Consume, Told::Consume]);
+    });
+}
+
+#[test]
+fn from_quiesce_and_resume_a_compaction_is_refused_as_already_running() {
+    case("sink-reentry-run", |db, _, sink| {
+        let temporary = std::env::temp_dir().canonicalize().unwrap();
+        let destination = temporary.join("grax-sink-reentry-never-made");
+        *sink.backup_to.lock().unwrap() = Some(destination.clone());
+        db.maintain().unwrap();
+        sink.backup_to.lock().unwrap().take();
+        let refused = std::mem::take(&mut *sink.refused.lock().unwrap());
+        assert_eq!(refused.len(), 14);
+        for told in refused.chunks(7) {
+            // In the order they are tried: the compactions are the fourth, fifth and seventh.
+            for (at, (_, answer)) in told.iter().enumerate() {
+                let as_expected = match at {
+                    3 | 4 | 6 => matches!(answer, Err(StorageError::Busy { .. })),
+                    _ => matches!(answer, Err(StorageError::InvalidArgument { .. })),
+                };
+                assert!(as_expected, "{at}: {told:?}");
+            }
+        }
+        assert_eq!(sink.take(), QUIET);
+    });
+}
+
+fn online(db: &Database, label: LabelId) -> bool {
+    let read = db.snapshot_read().unwrap();
+    let Some((index, generation)) = read.index_definition(label.0, PropKeyId(1).0).unwrap() else {
+        return false;
+    };
+    read.index_catalog(index.get(), generation.get())
+        .unwrap()
+        .is_some_and(|row| row.state == IndexState::Online)
+}
+
+/// The scheduler commits from inside its own tick, which a compaction and a backup wait out before
+/// they ask for the lane: asked from there, they would wait for their own caller.
+#[test]
+fn during_a_schedulers_own_commit_a_compaction_and_a_backup_are_refused_at_once() {
+    case("sink-reentry-segment", |db, _, sink| {
+        let temporary = std::env::temp_dir().canonicalize().unwrap();
+        let destination = temporary.join("grax-sink-reentry-segment-never-made");
+        db.arm_segment_gate_for_test();
+        let open_gate = OpenGate(db);
+        db.create_index(LabelId(1), PropKeyId(1)).unwrap();
+        wait_until("no segment reached the gate", || {
+            db.segment_gate_arrivals_for_test() > 0
+        });
+        // Set with the segment held, so that the next commit told of is the scheduler's.
+        *sink.backup_to.lock().unwrap() = Some(destination.clone());
+        drop(open_gate);
+        wait_until(
+            "the calls from the scheduler's commit never returned",
+            || sink.refused.lock().unwrap().len() >= 7,
+        );
+        wait_until("the index never came online", || online(db, LabelId(1)));
+        sink.backup_to.lock().unwrap().take();
+        let refused = std::mem::take(&mut *sink.refused.lock().unwrap());
+        for (_, answer) in &refused {
+            assert!(
+                matches!(answer, Err(StorageError::InvalidArgument { .. })),
+                "{refused:?}"
+            );
+        }
+        assert!(!destination.exists());
+        assert!(!db.scheduler_paused());
     });
 }

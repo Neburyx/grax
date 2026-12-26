@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "bench/graxbench", "xtask"]
-# Isolated workspaces: throwaway spikes and cargo-fuzz targets carry their own `[workspace]`/lockfile.
-exclude = ["spikes", "crates/grax-query/fuzz", "crates/grax-storage/fuzz"]
+# Isolated workspaces: throwaway spikes, cargo-fuzz targets and the store read-back program carry
+# their own `[workspace]`/lockfile.
+exclude = ["spikes", "crates/grax-query/fuzz", "crates/grax-storage/fuzz", "bench/readback-rocks"]
 
 [workspace.package]
 version = "0.1.0"

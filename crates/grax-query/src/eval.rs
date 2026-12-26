@@ -21,9 +21,9 @@
 //! `+Inf`, `1.0 % 0.0` is `NaN` — still total, and both propagate as a definite non-match in
 //! comparisons). The other `Err` this module surfaces is a genuine [`grax_storage`] read failure
 //! while hydrating a referenced entity (never conflated with not-found: a missing node ref is a
-//! dangling-reference bug, surfaced as such). Parameters are pre-validated by the executor before
-//! any row is pulled, so a `$name` miss here is treated as `NULL` defensively, not as a
-//! user-visible error.
+//! dangling reference, which the materializer reports as missing if the statement deleted it).
+//! Parameters are pre-validated by the executor before any row is pulled, so a `$name` miss here is
+//! treated as `NULL` defensively, not as a user-visible error.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -220,7 +220,7 @@ fn read_node_prop<R: QueryReadProduct>(
     let snap = ctx
         .view
         .node(id, ctx.db)?
-        .ok_or(TraverseError::Dangling("node"))?;
+        .ok_or(TraverseError::DanglingNode(id))?;
     Ok(snap.props.get(&prop).cloned().unwrap_or(Value::Null))
 }
 
@@ -278,7 +278,7 @@ fn read_property<R: QueryReadProduct>(
             let snap = ctx
                 .view
                 .edge(*e, ctx.db)?
-                .ok_or(TraverseError::Dangling("edge"))?;
+                .ok_or(TraverseError::DanglingEdge(*e))?;
             Ok(EvalCell::Value(
                 prop.and_then(|pk| snap.props.get(&pk).cloned())
                     .unwrap_or(Value::Null),
@@ -343,7 +343,7 @@ fn eval_label_test<R: QueryReadProduct>(
             let snap = ctx
                 .view
                 .node(*id, ctx.db)?
-                .ok_or(TraverseError::Dangling("node"))?;
+                .ok_or(TraverseError::DanglingNode(*id))?;
             for name in labels {
                 // An un-interned label name cannot be carried by anything → the conjunction fails.
                 match ctx.catalog.label_id(name)? {
@@ -357,7 +357,7 @@ fn eval_label_test<R: QueryReadProduct>(
             let snap = ctx
                 .view
                 .edge(*id, ctx.db)?
-                .ok_or(TraverseError::Dangling("edge"))?;
+                .ok_or(TraverseError::DanglingEdge(*id))?;
             for name in labels {
                 if ctx.catalog.reltype_id(name)? != Some(snap.ty) {
                     return Ok(bool_cell(false));
@@ -394,7 +394,7 @@ fn eval_function<R: QueryReadProduct>(
                     let snap = ctx
                         .view
                         .node(n, ctx.db)?
-                        .ok_or(TraverseError::Dangling("node"))?;
+                        .ok_or(TraverseError::DanglingNode(n))?;
                     let mut out = Vec::with_capacity(snap.labels.len());
                     for l in &snap.labels {
                         if let Some(name) = ctx.catalog.label_name(*l)? {
@@ -413,7 +413,7 @@ fn eval_function<R: QueryReadProduct>(
                     let snap = ctx
                         .view
                         .edge(e, ctx.db)?
-                        .ok_or(TraverseError::Dangling("edge"))?;
+                        .ok_or(TraverseError::DanglingEdge(e))?;
                     Ok(match ctx.catalog.reltype_name(snap.ty)? {
                         Some(name) => EvalCell::Value(Value::Str(name)),
                         None => null(),
@@ -428,7 +428,7 @@ fn eval_function<R: QueryReadProduct>(
                 Some(EvalCell::NodeRef(n)) => ctx
                     .view
                     .node(*n, ctx.db)?
-                    .ok_or(TraverseError::Dangling("node"))?
+                    .ok_or(TraverseError::DanglingNode(*n))?
                     .props
                     .keys()
                     .copied()
@@ -436,7 +436,7 @@ fn eval_function<R: QueryReadProduct>(
                 Some(EvalCell::EdgeRef(e)) => ctx
                     .view
                     .edge(*e, ctx.db)?
-                    .ok_or(TraverseError::Dangling("edge"))?
+                    .ok_or(TraverseError::DanglingEdge(*e))?
                     .props
                     .keys()
                     .copied()
@@ -457,13 +457,13 @@ fn eval_function<R: QueryReadProduct>(
                 Some(EvalCell::NodeRef(n)) => {
                     ctx.view
                         .node(*n, ctx.db)?
-                        .ok_or(TraverseError::Dangling("node"))?
+                        .ok_or(TraverseError::DanglingNode(*n))?
                         .props
                 }
                 Some(EvalCell::EdgeRef(e)) => {
                     ctx.view
                         .edge(*e, ctx.db)?
-                        .ok_or(TraverseError::Dangling("edge"))?
+                        .ok_or(TraverseError::DanglingEdge(*e))?
                         .props
                 }
                 Some(EvalCell::Value(Value::Map(m))) => {

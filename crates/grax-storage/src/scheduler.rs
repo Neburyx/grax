@@ -2702,6 +2702,31 @@ mod phase5_tests {
         assert_eq!(position, Some(row_of(db, job)));
     }
 
+    /// A stop cancels the same wait, and then it is the tick's error: nothing turns a shutdown
+    /// into a tick that ended well.
+    #[test]
+    fn a_wait_cancelled_by_a_stop_stays_cancelled() {
+        let owned = open_store("sweep-stopped-wait");
+        let db = owned.handle();
+        pending(db, 1, 1);
+        let held = db.begin_write().unwrap();
+        let shared = SchedulerShared::new();
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_tick(db, &shared, 4, &mut None));
+            let queued = wait_until(|| db.write_gate_waiters().maintenance);
+            shared.stop.store(true, Ordering::Release);
+            shared.token().cancel();
+            let ended = wait_until(|| worker.is_finished());
+            // Frees a worker the cancellation did not, so that the failure is an assertion.
+            held.rollback();
+            let result = worker.join().unwrap();
+            assert!(queued, "the segment never queued for the lane");
+            assert!(ended, "the cancelled wait never ended");
+            result
+        });
+        assert!(matches!(result, Err(StorageError::Cancelled)));
+    }
+
     /// An error at the second job of a batch of several, after the first finished, leaves the
     /// position just after the second; the next sweep runs the third, comes round to the second, and
     /// does not run the first again.

@@ -61,7 +61,7 @@ const TARGETS: [(&str, &str); 42] = [
 ];
 
 /// Every normal dependency, by name.
-const NORMAL_DEPENDENCIES: [&str; 10] = [
+const NORMAL_DEPENDENCIES: [&str; 11] = [
     "grax",
     "grax-core",
     "grax-index",
@@ -69,6 +69,7 @@ const NORMAL_DEPENDENCIES: [&str; 10] = [
     "grax-server",
     "grax-storage",
     "grax-traverse",
+    "rocksdb-spike-workload",
     "serde",
     "serde_json",
     "tokio",
@@ -244,7 +245,7 @@ mod tests {
             expected_shape()
         );
         let expected = expected_shape();
-        assert_eq!(expected.lines().count(), 42 + 10 + 1);
+        assert_eq!(expected.lines().count(), 42 + 11 + 1);
         assert!(!expected.contains(" requires "), "{expected}");
     }
 

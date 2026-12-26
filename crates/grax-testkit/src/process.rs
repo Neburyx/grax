@@ -723,7 +723,7 @@ mod tests {
     fn wait_timeout_returns_timed_out_with_a_usable_running_state() {
         let authority = authority("process-timeout-exceeds-bound");
         let running = RunningTemporaryProcess::spawn(&authority, |_path| {
-            Command::new("sh").arg("-c").arg("sleep 30").spawn()
+            Command::new("sh").arg("-c").arg("exec sleep 30").spawn()
         })
         .unwrap();
         let pid = running.child.id();
@@ -849,7 +849,7 @@ mod tests {
     fn dropping_a_process_recovered_from_a_timeout_still_reaps_the_child() {
         let authority = authority("process-timeout-then-drop-reaps");
         let running = RunningTemporaryProcess::spawn(&authority, |_path| {
-            Command::new("sh").arg("-c").arg("sleep 30").spawn()
+            Command::new("sh").arg("-c").arg("exec sleep 30").spawn()
         })
         .unwrap();
         let outcome = running.wait_timeout(Duration::from_millis(50));

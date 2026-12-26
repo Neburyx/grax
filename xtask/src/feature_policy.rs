@@ -12,6 +12,7 @@
 
 pub mod backend_map;
 pub mod engine_ownership;
+pub mod excluded_workspaces;
 pub mod graxbench_shape;
 pub mod resolved_graph;
 pub mod support_forwarding;
@@ -1271,6 +1272,7 @@ fn evaluate() -> Vec<Violation> {
     violations.extend(engine_ownership::engine_ownership_violations());
     violations.extend(graxbench_shape::graxbench_shape_violations());
     violations.extend(backend_map::backend_map_violations());
+    violations.extend(excluded_workspaces::excluded_workspace_violations());
     violations
 }
 

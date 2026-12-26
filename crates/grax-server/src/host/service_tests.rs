@@ -135,13 +135,11 @@ fn clean_run() {
         LogOutcome::Completed,
         "the host's log was adopted"
     );
-    assert_eq!(logs.service, LogOutcome::Completed);
     assert!(released(run.close_status()));
     assert!(run.late_close().is_none());
     ends_with(
         &lines,
         &[
-            "event=log_close log=service outcome=Completed",
             "event=log_close log=host outcome=Completed",
             "event=writes recorded=0 unpublished=0",
             "event=database_close status=released",
@@ -515,10 +513,8 @@ fn twice_panicked() {
     assert_eq!(report.log_outcomes(), None);
     assert!(run.late_close().is_none());
     assert_eq!(run.close_status(), Some(ReleaseStatus::NotCompleted));
-    for log in ["service", "host"] {
-        let unknown = format!("event=log_close log={log} outcome=unknown");
-        assert!(lines.contains(&unknown), "{lines:?}");
-    }
+    let unknown = "event=log_close log=host outcome=unknown".to_owned();
+    assert!(lines.contains(&unknown), "{lines:?}");
     ends_with(
         &lines,
         &[

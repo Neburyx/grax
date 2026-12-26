@@ -28,8 +28,8 @@ const SECRET: &str = "SECRET_STREAM_PAYLOAD";
 const ALWAYS: u32 = u32::MAX;
 /// The lines of a clean run of an empty command line: the start, the identity, the database,
 /// sixteen settings, the digest, the readiness, two addresses, nine shutdown steps, two listeners,
-/// two logs, the writes, the release, the result and the startup report.
-const CLEAN_LINES: usize = 40;
+/// the log, the writes, the release, the result and the startup report.
+const CLEAN_LINES: usize = 39;
 /// What stands for the id of a run in the lines kept here: one run's differs from another's.
 const ID: &str = "00000000000000000000000000000000";
 /// The lines before anything is served. The readiness and address lines, which end the start too,

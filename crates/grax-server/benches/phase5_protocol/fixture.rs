@@ -45,12 +45,10 @@
 //! so it is outside both baselines' detection scope; this fixture does not claim to catch that case.
 //!
 //! **Why the baseline is recorded AFTER `ExecutionService::start`, not before it:** starting the service
-//! reserves several of its own resources up front — e.g. the bounded log's `MemoryOwner::Logging`
-//! reservation (`crates/grax/src/log.rs`). These ARE released during graceful shutdown
-//! (`BoundedLogController::flush_and_join` explicitly drops that reservation as part of the D7
-//! sequence) — a pre-service-start baseline is not "never reclaimable," it is simply STILL HELD at the
-//! point `teardown` checks it, which runs BEFORE `grax_server::shutdown` executes. Recording the
-//! baseline right after the service starts, and checking it before shutdown runs, instead proves no
+//! may reserve resources of its own up front. A reservation that graceful shutdown releases is not
+//! "never reclaimable" at a pre-service-start baseline: it is simply STILL HELD at the point
+//! `teardown` checks it, which runs BEFORE `grax_server::shutdown` executes. Recording the baseline
+//! right after the service starts, and checking it before shutdown runs, instead proves no
 //! EXTRA (e.g. elastic per-query) reservation accumulates during the fixture's own idle lifetime between
 //! construction and `teardown` — a property of THIS fixture's own usage, deliberately independent of
 //! whether `grax-server`'s own shutdown sequence correctly releases what it itself reserved (that is

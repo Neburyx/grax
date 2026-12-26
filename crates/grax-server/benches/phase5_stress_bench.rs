@@ -131,9 +131,12 @@ fn current_thread_runtime() -> tokio::runtime::Runtime {
 }
 
 fn writer_cfg(max_write_queue_depth: usize) -> ServerConfig {
+    let defaults = ServerConfig::default();
     ServerConfig {
         max_write_queue_depth,
-        ..ServerConfig::default()
+        // A batch larger than the queue is refused.
+        max_write_batch_size: defaults.max_write_batch_size.min(max_write_queue_depth),
+        ..defaults
     }
 }
 

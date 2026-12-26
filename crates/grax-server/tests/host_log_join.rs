@@ -401,9 +401,8 @@ fn log_step(report: &ShutdownReport) -> StepOutcome {
         .1
 }
 
-fn logs(report: &ShutdownReport) -> (LogOutcome, LogOutcome) {
-    let outcomes = report.log_outcomes().expect("the logs were closed");
-    (outcomes.service, outcomes.host)
+fn logs(report: &ShutdownReport) -> LogOutcome {
+    report.log_outcomes().expect("the log step ran").host
 }
 
 #[test]
@@ -419,10 +418,7 @@ fn shutdown_closes_the_adopted_log() {
         let report = shut_down(&service);
 
         assert_eq!(log_step(&report), StepOutcome::Completed);
-        assert_eq!(
-            logs(&report),
-            (LogOutcome::Completed, LogOutcome::Completed)
-        );
+        assert_eq!(logs(&report), LogOutcome::Completed);
         assert_eq!(buffer.text(), "one\n");
         assert_eq!(reserved(&governor), 0);
     });
@@ -434,7 +430,7 @@ fn a_service_with_no_host_log_reports_it_absent() {
         let report = shut_down(&hosted(db, PATIENT));
 
         assert_eq!(log_step(&report), StepOutcome::Completed);
-        assert_eq!(logs(&report), (LogOutcome::Completed, LogOutcome::Absent));
+        assert_eq!(logs(&report), LogOutcome::Absent);
     });
 }
 
@@ -488,7 +484,7 @@ fn a_blocked_host_log_times_out_the_log_step() {
         let report = shut_down(&service);
 
         assert_eq!(log_step(&report), StepOutcome::TimedOut);
-        assert_eq!(logs(&report), (LogOutcome::Completed, LogOutcome::TimedOut));
+        assert_eq!(logs(&report), LogOutcome::TimedOut);
         assert!(matches!(
             report.release_status(),
             Some(ReleaseStatus::Released { .. })
@@ -531,7 +527,7 @@ fn a_failing_host_log_fails_the_log_step() {
                 log_step(&report),
                 StepOutcome::Failed(FailureCause::LogFailed)
             );
-            assert_eq!(logs(&report), (LogOutcome::Completed, expected));
+            assert_eq!(logs(&report), expected);
         });
     }
 }

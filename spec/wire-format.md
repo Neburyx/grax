@@ -1332,9 +1332,9 @@ refuse does not reach it, and gets its own `x-request-id` and access event there
 reaches it, `GrpcService` does the following. Steps 1 and 2 run BEFORE any protobuf
 decode; steps 3 and 4 act on the codec's response:
 
-1. mints one server-owned `x-request-id` (from the shared `ExecutionService`) and injects it into the
-   request metadata, REPLACING any client-supplied value, so the handler and the query/writer-outcome
-   logs all join on the id the server controls;
+1. mints one server-owned `x-request-id` (from the shared `ExecutionService`) and hands it to the
+   handler, which takes no id from the request metadata, leading or trailing, so the handler and the
+   query/writer-outcome logs all join on the id the server controls;
 2. runs the **5-byte unary-envelope preflight** as a TRUE streaming peek: it polls only enough leading
    (possibly fragmented) frames to read the standard uncompressed gRPC message envelope (a 1-byte
    compression flag + a 4-byte big-endian length), and STOPS the instant those 5 bytes are in hand — it
@@ -1365,7 +1365,9 @@ decode; steps 3 and 4 act on the codec's response:
    and emits exactly one sanitized `grax_server::access` event for a malformed request that never
    reached a handler (no statement or parameter values, ADR-038). A request that DOES reach a handler is
    logged by the adapter (or, for a streaming `Run`, by its RAII stream guard on drop), so exactly one
-   access event fires per request across every path.
+   access event fires per request across every path. A call or a stream that is given up unfinished,
+   with no terminal or replacement status recorded for it, logs `Cancelled`, or `Unknown` where the
+   server unwinds, both without a Grax `code`.
 
 A malformed request (truncated envelope, a declared length over the available bytes, an invalid
 protobuf body, a missing value oneof, an unknown/unspecified execution mode, duplicate parameters, or an

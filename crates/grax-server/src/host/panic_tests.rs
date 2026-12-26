@@ -9,14 +9,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use grax::log::{BoundedLogController, LogConfig};
+use grax::log::{LogConfig, LogSink};
 use grax::Database;
 use grax_core::MemoryGovernor;
 use grax_testkit::{TemporaryCleanupAuthority, TemporaryDatabaseTarget};
 
 use super::open_tests::in_module_child;
 use super::serve;
-use crate::host_log::LogOutcome;
+use crate::host_log::{HostLog, HostLogWriter, LogCloser, LogOutcome};
 use crate::lifecycle::{Lifecycle, ShutdownActionError};
 use crate::read_executor::TestHook;
 use crate::writer::WriterHook;
@@ -40,7 +40,7 @@ impl Hosted {
         label: &str,
         read_hook: TestHook,
         writer_hook: WriterHook,
-        log: impl FnOnce(&MemoryGovernor) -> Option<BoundedLogController>,
+        log: impl FnOnce(&MemoryGovernor) -> Option<HostLog>,
     ) -> Self {
         // Every event of the child, from any thread, goes to its standard error, unbuffered.
         tracing_subscriber::fmt()
@@ -52,7 +52,7 @@ impl Hosted {
             TemporaryDatabaseTarget::reserve(&format!("host-panic-{label}")).unwrap(),
         );
         let db = Database::create(cleanup.path().unwrap()).unwrap();
-        let controller = log(db.governor());
+        let log = log(db.governor());
         let service = ExecutionService::start_hooked(
             db,
             ServerConfig::default(),
@@ -60,9 +60,11 @@ impl Hosted {
             writer_hook,
             Lifecycle::new(),
             Some(HostedOptions::default()),
-            controller,
         )
         .unwrap();
+        if let Some(log) = log {
+            service.adopt_host_log(log).expect("adopted");
+        }
         Self { service, cleanup }
     }
 
@@ -111,37 +113,38 @@ impl Write for Panics {
 }
 
 #[test]
-fn a_panic_in_the_bounded_log_writer_shows_no_message() {
+fn a_panic_in_the_host_log_writer_shows_no_message() {
     if let Some(shown) = in_module_child(
         "panic_tests",
-        "a_panic_in_the_bounded_log_writer_shows_no_message",
-        bounded_log_writer,
+        "a_panic_in_the_host_log_writer_shows_no_message",
+        host_log_writer,
     ) {
-        assert_one_line(&shown, "grax-bounded-log-writer", "panic_tests.rs");
+        assert_one_line(&shown, "grax-log-writer", "panic_tests.rs");
     }
 }
 
-fn bounded_log_writer() {
-    let mut producer = None;
+fn host_log_writer() {
+    let mut queue = None;
     let hosted = Hosted::start(
         "log-writer",
         TestHook::default(),
         WriterHook::default(),
         |governor| {
-            let controller =
-                BoundedLogController::with_writer(governor, LogConfig::default(), Panics).unwrap();
-            producer = controller.producer();
-            Some(controller)
+            let closer = LogCloser::start().unwrap();
+            let (writer, monitor) = HostLogWriter::new(Panics);
+            let sink = LogSink::with_writer(governor, LogConfig::default(), writer).unwrap();
+            queue = Some(sink.writer());
+            Some(closer.attach(sink, monitor).expect("attach"))
         },
     );
-    // Sent once the service, and with it the hook, is there. The log step waits for the producer
-    // to be gone.
-    let mut producer = producer.expect("a producer");
-    producer.write_all(b"one event").unwrap();
-    drop(producer);
+    // Sent once the service, and with it the hook, is there. The log step waits for the queue to
+    // be gone.
+    let mut queue = queue.expect("a queue");
+    queue.write_all(b"one event").unwrap();
+    drop(queue);
     let report = hosted.stop_after(async {});
     let outcomes = report.log_outcomes().expect("the log step ran");
-    assert_eq!(outcomes.service, LogOutcome::Panicked);
+    assert_eq!(outcomes.host, LogOutcome::Panicked);
     hosted.remove();
 }
 

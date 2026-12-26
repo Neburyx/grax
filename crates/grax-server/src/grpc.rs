@@ -80,9 +80,9 @@ use crate::stall_guard::{Abandoned, Ending, Guarded, Paced, Progress, StreamedRe
 use crate::write_limit::{Call, ConnectionHandle, WriteLimitedListener};
 use crate::{ExecutionService, QueryMode, ServerQueryError, ServerReadHandle};
 
-/// The metadata key carrying the server-owned correlation id on every adapter-built [`Status`], and —
-/// as of 19.3 — the request/response HTTP header the [`GrpcService`] correlation wrapper reads and
-/// writes.
+/// The metadata key carrying the server-owned correlation id on every adapter-built [`Status`] and
+/// in the response head. It is never read from a request: the [`GrpcService`] wrapper hands the id to
+/// the handler in a private request extension.
 pub const REQUEST_ID_METADATA_KEY: &str = "x-request-id";
 
 /// The `x-request-id` header used by the [`GrpcService`] correlation wrapper (D12), the const-form of
@@ -400,19 +400,19 @@ impl GrpcAdapter {
         }
     }
 
-    /// Resolve the server-owned correlation id for one request (Phase 5 Slice 19.3, decision D12): the
-    /// [`GrpcService`] wrapper injects `x-request-id` into the request metadata BEFORE decode, so the
-    /// handler reads THAT id (and the query/writer-outcome logs join it). A direct-drive caller (the
-    /// in-crate hook tests) that supplies no `x-request-id` falls back to a fresh `next_request_id`, so
-    /// the 19.2 direct-adapter behavior is unchanged.
-    fn resolve_request_id(&self, metadata: &MetadataMap) -> String {
-        metadata
-            .get(REQUEST_ID_METADATA_KEY)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.service.next_request_id())
+    /// The id [`GrpcService`] made for this call. It is never read from the metadata: tonic merges a
+    /// client's trailing metadata into it. An adapter driven without that wrapper makes its own.
+    fn resolve_request_id<T>(&self, request: &Request<T>) -> String {
+        request
+            .extensions()
+            .get::<ServerRequestId>()
+            .map_or_else(|| self.service.next_request_id(), |id| id.0.clone())
     }
 }
+
+/// The request id of a call, as [`GrpcService`] hands it to the handlers.
+#[derive(Clone)]
+struct ServerRequestId(String);
 
 /// Map a protobuf `RunRequest.mode` raw `i32` onto the grax-server-native [`QueryMode`] (Phase 5 Slice
 /// 19.2). Reuses the strict [`proto::proto_execution_mode`] (the `Unspecified`/unknown discriminant is
@@ -684,6 +684,16 @@ fn emit_access_event(
     );
 }
 
+/// The status of a call given up without one: `Unknown` where the server unwinds, and otherwise
+/// `Cancelled`, the client having abandoned it.
+fn unfinished_code() -> Code {
+    if std::thread::panicking() {
+        Code::Unknown
+    } else {
+        Code::Cancelled
+    }
+}
+
 /// An RAII access-log guard for a streaming `Run` (Phase 5 Slice 19.2, decision D12). It defers the one
 /// `grax_server::access` event to STREAM DROP, so returning the initial `Response` never prematurely
 /// logs success: a clean completion logs `Ok`/no code, a mid-stream error logs that gRPC code AND the
@@ -707,8 +717,9 @@ impl Drop for AccessLog {
         let code = if self.reached_terminal || self.status != Code::Ok {
             self.status
         } else {
-            // Dropped before any terminal with no error observed → the client abandoned the stream.
-            Code::Cancelled
+            // The fallback for a stream with no terminal and no error recorded. A replacement
+            // status, taken below, still goes first.
+            unfinished_code()
         };
         let request_id = std::mem::take(&mut self.request_id);
         let (rpc, lane, grax_code, start) = (self.rpc, self.lane, self.grax_code, self.start);
@@ -1460,7 +1471,7 @@ impl Grax for GrpcAdapter {
         &self,
         request: Request<proto::RunRequest>,
     ) -> Result<Response<Self::RunStream>, Status> {
-        let request_id = self.resolve_request_id(request.metadata());
+        let request_id = self.resolve_request_id(&request);
         let start = Instant::now();
 
         // Parse the optional grpc-timeout duration before consuming the request (needs metadata).
@@ -1604,7 +1615,7 @@ impl Grax for GrpcAdapter {
         &self,
         request: Request<proto::AdminRequest>,
     ) -> Result<Response<proto::SchemaResponse>, Status> {
-        let request_id = self.resolve_request_id(request.metadata());
+        let request_id = self.resolve_request_id(&request);
         let start = Instant::now();
         let deadline = parse_deadline(request.metadata());
         let req = request.into_inner();
@@ -1627,7 +1638,7 @@ impl Grax for GrpcAdapter {
             "{}",
             crate::listener::MARKER
         );
-        let request_id = self.resolve_request_id(request.metadata());
+        let request_id = self.resolve_request_id(&request);
         let start = Instant::now();
         let deadline = parse_deadline(request.metadata());
         let req = request.into_inner();
@@ -1641,7 +1652,7 @@ impl Grax for GrpcAdapter {
         &self,
         request: Request<proto::CancelRequest>,
     ) -> Result<Response<proto::CancelResponse>, Status> {
-        let request_id = self.resolve_request_id(request.metadata());
+        let request_id = self.resolve_request_id(&request);
         let start = Instant::now();
         let deadline = parse_deadline(request.metadata());
         let req = request.into_inner();
@@ -1879,11 +1890,11 @@ where
 /// unrecognized path is `"unknown"` (a codec-level failure on a bad route still logs one sanitized
 /// event).
 fn rpc_name_from_path(path: &str) -> &'static str {
-    match path.rsplit('/').next() {
-        Some("Run") => "Run",
-        Some("Schema") => "Schema",
-        Some("Health") => "Health",
-        Some("Cancel") => "Cancel",
+    match path {
+        "/grax.v1.Grax/Run" => "Run",
+        "/grax.v1.Grax/Schema" => "Schema",
+        "/grax.v1.Grax/Health" => "Health",
+        "/grax.v1.Grax/Cancel" => "Cancel",
         _ => "unknown",
     }
 }
@@ -1908,7 +1919,7 @@ fn is_request_depth_rejection(rpc: &str, response: &http::Response<tonic::body::
 }
 
 /// Correlate the inner server's response (Phase 5 Slice 19.3, D12). If the response head already carries
-/// `x-request-id`, the request REACHED a handler — the adapter owns correlation and emitted the single
+/// this call's `x-request-id`, the request REACHED a handler — the adapter owns correlation and emitted the single
 /// access event, so this is a no-op. Otherwise a codec-level/malformed request never reached a handler:
 /// inject the server-owned id into the response head AND emit exactly one sanitized `grax_server::access`
 /// event (the gRPC status read from the trailers-only error head; no statement/parameter values, ADR-038).
@@ -1919,7 +1930,12 @@ fn correlate_response(
     rpc: &'static str,
     start: Instant,
 ) -> http::Response<tonic::body::Body> {
-    if response.headers().contains_key(&REQUEST_ID_HEADER) {
+    // Only this call's id counts: an error of the request body brings metadata of its own.
+    let handled = response
+        .headers()
+        .get(&REQUEST_ID_HEADER)
+        .is_some_and(|value| value.as_bytes() == request_id.as_bytes());
+    if handled {
         return response;
     }
     if let Ok(value) = http::HeaderValue::from_str(request_id) {
@@ -1930,6 +1946,31 @@ fn correlate_response(
         .unwrap_or(Code::Unknown);
     emit_access_event(request_id, rpc, "none", code, None, start);
     response
+}
+
+/// The access line of a call that is dropped before anything else has taken it on: the client gave
+/// it up while its first message was still arriving or while its handler waited, or it unwound.
+struct Unanswered {
+    request_id: String,
+    rpc: &'static str,
+    start: Instant,
+    armed: bool,
+}
+
+impl Unanswered {
+    /// The call has its answer, which writes the line.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        if self.armed {
+            let code = unfinished_code();
+            emit_access_event(&self.request_id, self.rpc, "none", code, None, self.start);
+        }
+    }
 }
 
 /// The answer to a call the request checks refuse: trailers only, with the access event of any call.
@@ -1954,8 +1995,8 @@ pub(crate) fn not_permitted_response(
 /// The outer correlation + request-size-preflight Tower service wrapping the generated
 /// `GraxServer<GrpcAdapter>` (Phase 5 Slice 19.3, decisions D9/D12). It is the single service both the
 /// in-process harness and [`serve_grpc`] drive. Per request it: (1) mints ONE server-owned
-/// `x-request-id` BEFORE any protobuf decode and injects it into the request metadata (replacing any
-/// client value) so the handler + query/writer logs share it; (2) runs a TRUE streaming 5-byte
+/// `x-request-id` BEFORE any protobuf decode and hands it to the handler, so that the handler and the
+/// query/writer logs share it and no client value is used; (2) runs a TRUE streaming 5-byte
 /// unary-envelope preflight — it peeks ONLY the leading bytes needed for the envelope (never fully
 /// collecting the body) and, the instant a declared message length over `max_request_bytes` is read,
 /// returns a rich `RequestTooLarge` Status WITHOUT polling any further frame, so an over-cap body is
@@ -1996,12 +2037,18 @@ where
         let mut inner = self.inner.clone();
         let service = Arc::clone(&self.service);
         let max_request_bytes = self.max_request_bytes;
+        // (1) One server-owned correlation id, minted BEFORE any decode (D12), and the guard of its
+        // access line, so that a future dropped before its first poll writes it too.
+        let unanswered = Unanswered {
+            request_id: service.next_request_id(),
+            rpc: rpc_name_from_path(req.uri().path()),
+            start: Instant::now(),
+            armed: true,
+        };
         Box::pin(async move {
-            // (1) One server-owned correlation id, minted BEFORE any decode (D12).
-            let request_id = service.next_request_id();
-            let start = Instant::now();
+            let request_id = unanswered.request_id.clone();
+            let (rpc, start) = (unanswered.rpc, unanswered.start);
             let (mut parts, body) = req.into_parts();
-            let rpc = rpc_name_from_path(parts.uri.path());
             let call = parts
                 .extensions
                 .get::<ConnectionHandle>()
@@ -2010,88 +2057,93 @@ where
                     connection.call()
                 });
 
-            // Replace any client-supplied `x-request-id` with the server-owned value, so the handler and
-            // its query/writer-outcome logs all join on the id the server controls.
-            if let Ok(value) = http::HeaderValue::from_str(&request_id) {
-                parts.headers.insert(REQUEST_ID_HEADER, value);
-            }
+            // Whatever returns from this block has written the call's line or passed it on with the
+            // response. Nothing here waits between that and the end of the block.
+            let answered = async move {
+                // The handler, and with it the query and writer-outcome logs, takes the server's id.
+                parts.extensions.insert(ServerRequestId(request_id.clone()));
 
-            // (2) TRUE streaming 5-byte envelope preflight (D9): peek ONLY the leading bytes; reject an
-            // over-cap declared length IMMEDIATELY, before polling any further frame or materializing the
-            // body. `peek_envelope` leaves the peeked bytes to be replayed via `PrefixedBody`.
-            let mut body = Box::pin(body);
-            let reconstructed = match peek_envelope(&mut body).await {
-                EnvelopePeek::Envelope {
-                    prefix,
-                    declared_len,
-                } => {
-                    if declared_len > max_request_bytes as u64 {
-                        // Decided from the 5-byte envelope alone — no further frame is ever polled, so a
-                        // later `Pending`/error frame cannot flip this to an `IoError` (precedence).
-                        let status = status_for(ErrorCode::RequestTooLarge, &request_id, None);
+                // (2) TRUE streaming 5-byte envelope preflight (D9): peek ONLY the leading bytes; reject an
+                // over-cap declared length IMMEDIATELY, before polling any further frame or materializing the
+                // body. `peek_envelope` leaves the peeked bytes to be replayed via `PrefixedBody`.
+                let mut body = Box::pin(body);
+                let reconstructed = match peek_envelope(&mut body).await {
+                    EnvelopePeek::Envelope {
+                        prefix,
+                        declared_len,
+                    } => {
+                        if declared_len > max_request_bytes as u64 {
+                            // Decided from the 5-byte envelope alone — no further frame is ever polled, so a
+                            // later `Pending`/error frame cannot flip this to an `IoError` (precedence).
+                            let status = status_for(ErrorCode::RequestTooLarge, &request_id, None);
+                            emit_access_event(
+                                &request_id,
+                                rpc,
+                                "none",
+                                status.code(),
+                                Some(ErrorCode::RequestTooLarge),
+                                start,
+                            );
+                            return Ok(status.into_http());
+                        }
+                        PrefixedBody {
+                            prefix,
+                            inner: body,
+                        }
+                    }
+                    // Truncated framing: hand the short prefix to the codec, which rejects it as incomplete.
+                    EnvelopePeek::Truncated { prefix } => PrefixedBody {
+                        prefix,
+                        inner: body,
+                    },
+                    // A transport failure before a full envelope was available (no declared length yet).
+                    EnvelopePeek::ReadError => {
+                        let status = status_for(ErrorCode::IoError, &request_id, None);
                         emit_access_event(
                             &request_id,
                             rpc,
                             "none",
                             status.code(),
-                            Some(ErrorCode::RequestTooLarge),
+                            Some(ErrorCode::IoError),
                             start,
                         );
                         return Ok(status.into_http());
                     }
-                    PrefixedBody {
-                        prefix,
-                        inner: body,
-                    }
-                }
-                // Truncated framing: hand the short prefix to the codec, which rejects it as incomplete.
-                EnvelopePeek::Truncated { prefix } => PrefixedBody {
-                    prefix,
-                    inner: body,
-                },
-                // A transport failure before a full envelope was available (no declared length yet).
-                EnvelopePeek::ReadError => {
-                    let status = status_for(ErrorCode::IoError, &request_id, None);
+                };
+
+                // Reconstruct the request by replaying the peeked prefix ahead of the streamed remainder, and
+                // delegate to the generated server. Its own max-decoding-message-size is the actual-size
+                // defense in depth beneath this preflight.
+                let progress = Progress::grpc(call.as_ref().map(Call::turn));
+                parts.extensions.insert(Arc::clone(&progress));
+                let inner_req =
+                    http::Request::from_parts(parts, tonic::body::Body::new(reconstructed));
+                let response = match inner.call(inner_req).await {
+                    Ok(response) => response,
+                    Err(never) => match never {},
+                };
+
+                // (3) A Run parameter past the request decode budget (H2): typed, correlated, logged once.
+                if is_request_depth_rejection(rpc, &response) {
+                    let status = status_for(ErrorCode::InvalidArgument, &request_id, None);
                     emit_access_event(
                         &request_id,
                         rpc,
                         "none",
                         status.code(),
-                        Some(ErrorCode::IoError),
+                        Some(ErrorCode::InvalidArgument),
                         start,
                     );
                     return Ok(status.into_http());
                 }
-            };
 
-            // Reconstruct the request by replaying the peeked prefix ahead of the streamed remainder, and
-            // delegate to the generated server. Its own max-decoding-message-size is the actual-size
-            // defense in depth beneath this preflight.
-            let progress = Progress::grpc(call.as_ref().map(Call::turn));
-            parts.extensions.insert(Arc::clone(&progress));
-            let inner_req = http::Request::from_parts(parts, tonic::body::Body::new(reconstructed));
-            let response = match inner.call(inner_req).await {
-                Ok(response) => response,
-                Err(never) => match never {},
-            };
-
-            // (3) A Run parameter past the request decode budget (H2): typed, correlated, logged once.
-            if is_request_depth_rejection(rpc, &response) {
-                let status = status_for(ErrorCode::InvalidArgument, &request_id, None);
-                emit_access_event(
-                    &request_id,
-                    rpc,
-                    "none",
-                    status.code(),
-                    Some(ErrorCode::InvalidArgument),
-                    start,
-                );
-                return Ok(status.into_http());
+                // (4) Correlate the response; a handler-reached request already logged its own event.
+                let response = correlate_response(response, &request_id, rpc, start);
+                Ok(response.map(|body| tonic::body::Body::new(Paced::new(body, progress, call))))
             }
-
-            // (4) Correlate the response; a handler-reached request already logged its own event.
-            let response = correlate_response(response, &request_id, rpc, start);
-            Ok(response.map(|body| tonic::body::Body::new(Paced::new(body, progress, call))))
+            .await;
+            unanswered.disarm();
+            answered
         })
     }
 }
@@ -2370,6 +2422,7 @@ mod phase5_tests {
     /// that takes nothing for longer than a failed read is allowed.
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_grpc_read_keeps_its_code_when_the_response_is_cut() {
+        use crate::lifecycle::WorkClass;
         use crate::querylog_capture::{begin_session, TARGET_ACCESS, TARGET_KEY};
 
         const ROWS: usize = 4_000;
@@ -2427,14 +2480,33 @@ mod phase5_tests {
         sent.send_data(message.into(), true).expect("the request");
         let mut body = response.await.expect("a response").into_body();
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // A part of a message, whose capacity is not given back yet: the rest waits to be sent.
+        let bound = Duration::from_secs(60);
+        let first = tokio::time::timeout(bound, body.data())
+            .await
+            .expect("a piece in time")
+            .expect("a piece")
+            .expect("the stream was reset");
+        let lifecycle = service.shutdown_coordinator().lifecycle();
+        assert_eq!(lifecycle.registered_work_count(WorkClass::Reader), 1);
         let failed = crate::query_registry::QueryTerminalOutcome::Error(ErrorCode::IoError);
         service
             .claim_query_cause_for_test(&QueryHandle::from_wire(handle), failed)
             .expect("the read is still live");
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        // The watcher releases the read as it cuts the response, in one step of this one-threaded
+        // runtime.
+        tokio::time::timeout(bound, async {
+            while lifecycle.registered_work_count(WorkClass::Reader) != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the response is cut");
 
-        let mut data = Vec::new();
+        body.flow_control()
+            .release_capacity(first.len())
+            .expect("capacity");
+        let mut data = first.to_vec();
         while let Some(piece) = body.data().await {
             let piece = piece.expect("the stream was reset");
             body.flow_control()
@@ -2495,6 +2567,417 @@ mod phase5_tests {
             .join_until(std::time::Instant::now() + Duration::from_secs(30))
             .await;
         drop(service);
+    }
+
+    /// What a [`Partial`] body does after its bytes.
+    #[derive(Clone, Copy)]
+    enum Then {
+        Wait,
+        Panic,
+        End,
+        /// Trailing metadata that names a request id, and then the end.
+        Forge,
+        /// An error that brings metadata naming a request id.
+        Fail,
+    }
+
+    /// A request body that gives `bytes` once.
+    struct Partial {
+        bytes: Option<Bytes>,
+        then: Then,
+    }
+
+    impl http_body::Body for Partial {
+        type Data = Bytes;
+        type Error = Status;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+            match (self.bytes.take(), self.then) {
+                (Some(bytes), _) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+                (None, Then::Wait) => Poll::Pending,
+                (None, Then::Panic) => panic!("the body panics"),
+                (None, Then::End) => Poll::Ready(None),
+                (None, Then::Forge) => {
+                    self.then = Then::End;
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert(REQUEST_ID_HEADER, http::HeaderValue::from_static("forged"));
+                    Poll::Ready(Some(Ok(Frame::trailers(trailers))))
+                }
+                (None, Then::Fail) => {
+                    let mut status = Status::internal("the body failed");
+                    status.metadata_mut().insert(
+                        REQUEST_ID_METADATA_KEY,
+                        MetadataValue::from_static("forged"),
+                    );
+                    Poll::Ready(Some(Err(status)))
+                }
+            }
+        }
+    }
+
+    fn call_of(method: &str, bytes: &[u8], then: Then) -> http::Request<Partial> {
+        http::Request::post(format!("http://localhost/grax.v1.Grax/{method}"))
+            .header("content-type", "application/grpc")
+            .body(Partial {
+                bytes: Some(Bytes::copy_from_slice(bytes)),
+                then,
+            })
+            .expect("a request")
+    }
+
+    fn message_of(message: &impl prost::Message) -> Vec<u8> {
+        let encoded = message.encode_to_vec();
+        let mut framed = vec![0];
+        framed.extend(u32::try_from(encoded.len()).unwrap().to_be_bytes());
+        framed.extend(encoded);
+        framed
+    }
+
+    /// Every call writes one access line, also one that is dropped before it is answered.
+    #[test]
+    fn a_grpc_call_dropped_before_its_answer_writes_one_access_line() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        use crate::querylog_capture::{begin_session, TARGET_ACCESS, TARGET_KEY};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let _entered = runtime.enter();
+        let db = TemporaryDatabase::create("dropped-call");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let mut grpc = GrpcAdapter::new(Arc::clone(&service), GrpcConfig::default()).into_service();
+        let capture = begin_session();
+        let mut seen = 0;
+        // The lines written since the last look: the call and its status, none with a Grax code.
+        let mut lines = move || {
+            let all: Vec<_> = capture
+                .events()
+                .into_iter()
+                .filter(|event| event.get(TARGET_KEY).map(String::as_str) == Some(TARGET_ACCESS))
+                .map(|event| {
+                    assert_eq!(event["code"], "None", "{event:?}");
+                    (event["rpc"].clone(), event["status"].clone())
+                })
+                .collect();
+            let new = all[seen..].to_vec();
+            seen = all.len();
+            new
+        };
+        let line = |rpc: &str, code: Code| (rpc.to_owned(), (code as i32).to_string());
+        let mut context = Context::from_waker(std::task::Waker::noop());
+
+        // Part of the first message's envelope.
+        let mut arriving = grpc.call(call_of("Cancel", &[0, 0], Then::Wait));
+        assert!(arriving.as_mut().poll(&mut context).is_pending());
+        assert_eq!(lines(), []);
+        drop(arriving);
+        assert_eq!(lines(), [line("Cancel", Code::Cancelled)]);
+
+        // The envelope, and not the message it declares.
+        let mut declared = grpc.call(call_of("Health", &[0, 0, 0, 0, 2], Then::Wait));
+        assert!(declared.as_mut().poll(&mut context).is_pending());
+        drop(declared);
+        assert_eq!(lines(), [line("Health", Code::Cancelled)]);
+
+        // A read waiting for the only blocking thread, which is taken.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let holder = runtime.spawn_blocking(move || held.recv());
+        let admin = proto::AdminRequest {
+            format_version: WIRE_VERSION.0,
+        };
+        let mut waiting = grpc.call(call_of("Schema", &message_of(&admin), Then::End));
+        assert!(waiting.as_mut().poll(&mut context).is_pending());
+        assert_eq!(lines(), []);
+        drop(waiting);
+        assert_eq!(lines(), [line("Schema", Code::Cancelled)]);
+        release.send(()).expect("held");
+        runtime.block_on(holder).expect("joined").expect("released");
+
+        // A call that unwinds.
+        let mut unwinding = grpc.call(call_of("Run", &[0, 0], Then::Panic));
+        let polled = catch_unwind(AssertUnwindSafe(|| {
+            unwinding.as_mut().poll(&mut context).is_pending()
+        }));
+        assert!(polled.is_err(), "the body did not panic");
+        assert_eq!(lines(), [line("Run", Code::Unknown)]);
+        drop(unwinding);
+        assert_eq!(lines(), []);
+
+        // A future that is never polled.
+        drop(grpc.call(call_of("Cancel", &[0, 0], Then::Wait)));
+        assert_eq!(lines(), [line("Cancel", Code::Cancelled)]);
+
+        // Another service's method of the same name is none of these.
+        let mut foreign = call_of("Run", &[], Then::Wait);
+        *foreign.uri_mut() = "http://localhost/other.Service/Run".parse().expect("a uri");
+        drop(grpc.call(foreign));
+        assert_eq!(lines(), [line("unknown", Code::Cancelled)]);
+
+        // One that is answered writes its handler's line and no other.
+        let answered =
+            runtime.block_on(grpc.call(call_of("Health", &message_of(&admin), Then::End)));
+        drop(answered);
+        assert_eq!(lines(), [line("Health", Code::Ok)]);
+
+        runtime
+            .block_on(crate::shutdown(Arc::clone(&service)))
+            .expect("shutdown");
+    }
+
+    /// Every handler logs and answers with the id the wrapper made, whatever the trailing metadata
+    /// says.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_id_in_the_trailers_of_a_grpc_call_is_not_used() {
+        use crate::querylog_capture::{begin_session, TARGET_ACCESS, TARGET_KEY, TARGET_QUERYLOG};
+
+        // Before the service: its hooks carry the capture to the threads that run a query.
+        let capture = begin_session();
+        let db = TemporaryDatabase::create("forged-id");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let mut grpc = GrpcAdapter::new(Arc::clone(&service), GrpcConfig::default()).into_service();
+        let admin = message_of(&proto::AdminRequest {
+            format_version: WIRE_VERSION.0,
+        });
+        let run = message_of(&proto::RunRequest {
+            format_version: WIRE_VERSION.0,
+            statement: "RETURN 1".to_owned(),
+            mode: proto::ExecutionMode::Read as i32,
+            query_handle: Some(proto::wire_query_handle_to_proto(
+                &WireQueryHandle::from_bytes([73; 16]),
+            )),
+            ..Default::default()
+        });
+        let ids = |target: &str| -> Vec<String> {
+            capture
+                .events()
+                .into_iter()
+                .filter(|event| event.get(TARGET_KEY).map(String::as_str) == Some(target))
+                .map(|event| event["request_id"].clone())
+                .collect()
+        };
+
+        for (seen, method) in ["Run", "Schema", "Health", "Cancel"]
+            .into_iter()
+            .enumerate()
+        {
+            let message = if method == "Run" { &run } else { &admin };
+            // The wrapper takes its id in `call`, so it lies between these two, and one a handler
+            // made for itself would not.
+            let before = service.next_request_id();
+            let call = grpc.call(call_of(method, message, Then::Forge));
+            let after = service.next_request_id();
+            let mut response = call.await.expect("a response");
+            let answered = response.headers()[REQUEST_ID_HEADER]
+                .to_str()
+                .expect("text")
+                .to_owned();
+            assert!(
+                before < answered && answered < after,
+                "{method}: {before} {answered} {after}"
+            );
+            let body = response.body_mut();
+            while let Some(frame) = std::future::poll_fn(|cx| {
+                http_body::Body::poll_frame(std::pin::Pin::new(&mut *body), cx)
+            })
+            .await
+            {
+                frame.expect("a frame");
+            }
+            drop(response);
+            assert_eq!(ids(TARGET_ACCESS)[seen..], [answered.as_str()], "{method}");
+            if method == "Run" {
+                assert_eq!(ids(TARGET_QUERYLOG), [answered]);
+            }
+        }
+
+        crate::shutdown(Arc::clone(&service))
+            .await
+            .expect("shutdown");
+    }
+
+    /// An adapter used alone makes its own id for each call.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bare_grpc_adapter_takes_no_request_id_from_the_metadata() {
+        use crate::querylog_capture::{begin_session, TARGET_ACCESS, TARGET_KEY};
+
+        let capture = begin_session();
+        let db = TemporaryDatabase::create("bare-adapter-id");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let adapter = GrpcAdapter::new(Arc::clone(&service), GrpcConfig::default());
+
+        let mut answered = Vec::new();
+        for _ in 0..2 {
+            let mut request = Request::new(proto::AdminRequest {
+                format_version: WIRE_VERSION.0,
+            });
+            request.metadata_mut().insert(
+                REQUEST_ID_METADATA_KEY,
+                MetadataValue::from_static("forged"),
+            );
+            let response = adapter.health(request).await.expect("healthy");
+            let id = response.metadata().get(REQUEST_ID_METADATA_KEY);
+            answered.push(id.expect("an id").to_str().expect("text").to_owned());
+        }
+        assert_ne!(answered[0], answered[1]);
+        assert!(!answered.iter().any(|id| id == "forged"));
+        let logged: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.get(TARGET_KEY).map(String::as_str) == Some(TARGET_ACCESS))
+            .map(|event| event["request_id"].clone())
+            .collect();
+        assert_eq!(logged, answered);
+
+        crate::shutdown(Arc::clone(&service))
+            .await
+            .expect("shutdown");
+    }
+
+    /// The id in the metadata of a body's error is not the call's, and no handler has logged it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_grpc_body_error_that_names_a_request_id_gets_one_access_line() {
+        use crate::querylog_capture::{begin_session, TARGET_ACCESS, TARGET_KEY};
+
+        let capture = begin_session();
+        let db = TemporaryDatabase::create("forged-error-id");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let mut grpc = GrpcAdapter::new(Arc::clone(&service), GrpcConfig::default()).into_service();
+
+        // The envelope of a two-byte message, and then the error.
+        let response = grpc
+            .call(call_of("Health", &[0, 0, 0, 0, 2], Then::Fail))
+            .await
+            .expect("a response");
+        let answered: Vec<_> = response
+            .headers()
+            .get_all(REQUEST_ID_HEADER)
+            .iter()
+            .map(|value| value.to_str().expect("text").to_owned())
+            .collect();
+        drop(response);
+        let logged: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.get(TARGET_KEY).map(String::as_str) == Some(TARGET_ACCESS))
+            .map(|event| event["request_id"].clone())
+            .collect();
+        assert_eq!(answered.len(), 1);
+        assert_ne!(answered[0], "forged");
+        assert_eq!(logged, answered);
+
+        crate::shutdown(Arc::clone(&service))
+            .await
+            .expect("shutdown");
+    }
+
+    /// A `Run` response dropped unfinished says who gave it up: the server, where it unwinds.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_grpc_response_dropped_while_unwinding_is_not_logged_as_cancelled() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        use crate::querylog_capture::{begin_session, TARGET_ACCESS, TARGET_KEY};
+
+        let capture = begin_session();
+        let db = TemporaryDatabase::create("unwound-response");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let mut grpc = GrpcAdapter::new(Arc::clone(&service), GrpcConfig::default()).into_service();
+        let lines = || -> Vec<(String, String)> {
+            capture
+                .events()
+                .into_iter()
+                .filter(|event| event.get(TARGET_KEY).map(String::as_str) == Some(TARGET_ACCESS))
+                .map(|event| (event["status"].clone(), event["code"].clone()))
+                .collect()
+        };
+
+        let mut expected = Vec::new();
+        // Two hundred kilobytes of rows.
+        let long = format!(
+            "UNWIND [{}1] AS n RETURN '{}' AS text",
+            "1, ".repeat(99),
+            "x".repeat(2_000)
+        );
+        // Nothing read, and one frame of a result too long for one.
+        for (byte, read_one, unwinds) in [(71, false, true), (72, false, false), (73, true, true)] {
+            let run = proto::RunRequest {
+                format_version: WIRE_VERSION.0,
+                statement: long.clone(),
+                mode: proto::ExecutionMode::Read as i32,
+                query_handle: Some(proto::wire_query_handle_to_proto(
+                    &WireQueryHandle::from_bytes([byte; 16]),
+                )),
+                ..Default::default()
+            };
+            let mut response = grpc
+                .call(call_of("Run", &message_of(&run), Then::End))
+                .await
+                .expect("a response");
+            if read_one {
+                let body = response.body_mut();
+                let frame = std::future::poll_fn(|cx| {
+                    http_body::Body::poll_frame(std::pin::Pin::new(&mut *body), cx)
+                })
+                .await
+                .expect("a frame")
+                .expect("a part of the result");
+                assert!(frame.data_ref().is_some_and(|data| !data.is_empty()));
+            }
+            assert_eq!(lines(), expected, "no line while the response lives");
+
+            let code = if unwinds {
+                let unwound = catch_unwind(AssertUnwindSafe(move || {
+                    let _response = response;
+                    panic!("unwinds with the response");
+                }));
+                assert!(unwound.is_err());
+                Code::Unknown
+            } else {
+                drop(response);
+                Code::Cancelled
+            };
+            expected.push(((code as i32).to_string(), "None".to_owned()));
+            assert_eq!(lines(), expected);
+        }
+
+        crate::shutdown(Arc::clone(&service))
+            .await
+            .expect("shutdown");
     }
 
     #[test]
@@ -2888,6 +3371,61 @@ mod phase5_tests {
         assert_eq!(
             dispatch_error_code(&registration, &error),
             ErrorCode::DeadlineExceeded
+        );
+    }
+
+    /// A read that ends in a status, not a last message, records it for a response cut while
+    /// earlier messages still wait.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_read_that_ends_in_a_status_records_it_for_its_response() {
+        use std::pin::Pin;
+
+        let db = TemporaryDatabase::create("status-recorded");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let write = db.storage().begin_write().expect("begin seed write");
+        let v = write.intern_propkey("v").expect("intern propkey");
+        let mut properties = grax_core::PropMap::new();
+        properties.insert(v, grax_core::Value::Str("x".repeat(8 * 1024)));
+        write
+            .create_node(Vec::new(), properties)
+            .expect("create node");
+        write.commit().expect("commit seed");
+        let config = GrpcConfig {
+            max_response_message_bytes: 4 * 1024,
+            ..GrpcConfig::default()
+        };
+        let mut stream = GrpcAdapter::new(Arc::clone(&service), config)
+            .run(Request::new(proto::RunRequest {
+                format_version: WIRE_VERSION.0,
+                statement: "MATCH (n) RETURN n.v AS v".to_owned(),
+                mode: proto::ExecutionMode::Read as i32,
+                query_handle: Some(proto::wire_query_handle_to_proto(
+                    &WireQueryHandle::from_bytes([63; 16]),
+                )),
+                ..Default::default()
+            }))
+            .await
+            .expect("a deferred stream")
+            .into_inner();
+
+        let status = loop {
+            let next = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await;
+            match next.expect("the read ends in a status") {
+                Ok(_) => {}
+                Err(status) => break status,
+            }
+        };
+
+        assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+        assert_eq!(
+            stream.access.progress.recorded_failure(),
+            Some(ErrorCode::ResponseBufferOverflow)
         );
     }
 
@@ -5056,7 +5594,6 @@ mod phase5_tests {
                         WriterHook::default(),
                         Lifecycle::new(),
                         Some(options),
-                        None,
                     )
                     .expect("hosted start");
                     let held = one_request_held_on_each(&service, arrived).await;

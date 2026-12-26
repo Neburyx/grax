@@ -81,7 +81,6 @@ fn shut_down_blocked(hosted: bool, both: bool) {
         WriterHook::default(),
         Lifecycle::new(),
         hosted.then(HostedOptions::default),
-        None,
     )
     .unwrap();
     for read in &held {
@@ -161,7 +160,6 @@ fn a_shutdown_waits_for_a_slow_read_and_the_path_opens_at_once() {
             WriterHook::default(),
             Lifecycle::new(),
             hosted.then(HostedOptions::default),
-            None,
         )
         .unwrap();
         entered.recv_timeout(WAIT).unwrap();

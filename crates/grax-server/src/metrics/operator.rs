@@ -7,7 +7,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use grax::{BackupReport, MaintenanceEnd, MaintenanceError, MaintenanceReport};
+use grax::{BackupReport, MaintenanceCause, MaintenanceEnd, MaintenanceError, MaintenanceReport};
 use grax_storage::StorageError;
 
 use super::registry::{header, sample};
@@ -58,6 +58,10 @@ impl RequestOutcome {
                 MaintenanceEnd::Completed(_) => Self::Succeeded,
                 _ => Self::Cancelled,
             },
+            // Answered `already_running`, as a request the server turns away itself is.
+            Err(MaintenanceError::Busy(busy)) if busy.cause == MaintenanceCause::AlreadyRunning => {
+                Self::Refused
+            }
             Err(
                 MaintenanceError::Busy(_) | MaintenanceError::Storage(StorageError::Busy { .. }),
             ) => Self::Busy,

@@ -242,7 +242,11 @@ class Written(unittest.TestCase):
         self.assertEqual(planted.judged().written.verdict, UNSURE)
 
     def test_a_step_that_is_not_given_judges_nothing(self):
-        judged = two(step=False).judged()
+        planted = two(step=False)
+        with self.assertRaisesRegex(wr.Refused, "a step is due and none is there"):
+            planted.judged()
+        without = (a.id for a in planted.attempts if a.record_sha256 not in planted.steps)
+        judged = planted.judged(started=dict.fromkeys(without, False))
         self.assertEqual((judged.throughput.verdict, judged.written.verdict), (None, None))
         self.assertIn("step is not given", judged.written.reasons[0])
 

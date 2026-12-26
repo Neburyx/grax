@@ -1,31 +1,28 @@
 //! The manifests outside the main workspace.
 //!
-//! The other rules read the main workspace only, so a package excluded from it could ask for a
-//! test-only feature unseen. No excluded manifest may, apart from the one pinned here: the store
-//! read-back program, which stays unpublished, excluded and unused by the main workspace.
+//! The other rules read the main workspace only, so a package excluded from it could ask for one of
+//! Grax's test-only features unseen. Every tracked `Cargo.toml` outside it is read here. None may ask
+//! for such a feature of the Grax package that declares it, apart from the one pinned here: the store
+//! read-back program, which stays unpublished, excluded and unused. A path dependency of one of these
+//! manifests must lead to another that is read, so that no support crate is left out.
+//!
+//! The scope is those features. Features of other packages, `tokio`'s `test-util` among them, are
+//! not looked at here, and neither is a `[patch]` table.
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
 
 use serde_json::Value;
 
-use super::{cargo_stdout, workspace_root, Violation, STORAGE};
+use super::support_forwarding::CONSUMERS;
+use super::{workspace_root, Violation, STORAGE};
 
-const TEST_FEATURES: [&str; 4] = [
-    "control-test",
-    "fault-injection",
-    "host-selectors",
-    "occupier-hold",
-];
-
-/// The pinned manifest, relative to the root, and what it asks of `grax-storage`: one normal
-/// dependency, without defaults, with these features.
+/// The pinned manifest and its package, and what it asks of `grax-storage`: one unconditional
+/// normal dependency on the crate in this tree, without defaults, with these features.
 const READBACK: &str = "bench/readback-rocks/Cargo.toml";
 const READBACK_PACKAGE: &str = "rocks-readback";
 const READBACK_FEATURES: [&str; 1] = ["fault-injection"];
-
-/// An excluded manifest, relative to the root, and its package from `cargo metadata --no-deps`.
-pub type Excluded = (String, Value);
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
@@ -35,226 +32,403 @@ fn list<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     value[key].as_array().into_iter().flatten()
 }
 
+/// Whether `package` is a Grax package that declares the test-only `feature`.
+fn test_only(package: &str, feature: &str) -> bool {
+    (package == STORAGE && feature == "fault-injection")
+        || CONSUMERS
+            .iter()
+            .any(|one| one.name == package && one.features.contains(&feature))
+}
+
 /// Every way `package` asks for a test-only feature, by dependency or by feature table.
 fn requests(package: &Value) -> Vec<String> {
-    let test_only = |feature: &str| TEST_FEATURES.contains(&feature);
     let mut found = Vec::new();
+    // What the feature table calls each dependency, and the package it is.
+    let mut called = BTreeMap::new();
     for dependency in list(package, "dependencies") {
-        let mut asked = list(dependency, "features").filter_map(Value::as_str);
-        if let Some(feature) = asked.find(|feature| test_only(feature)) {
-            found.push(format!("{} with {feature}", text(dependency, "name")));
+        let name = text(dependency, "name");
+        called.insert(dependency["rename"].as_str().unwrap_or(name), name);
+        for feature in list(dependency, "features").filter_map(Value::as_str) {
+            if test_only(name, feature) {
+                found.push(format!("{name} with {feature}"));
+            }
         }
     }
     for (table, members) in package["features"].as_object().into_iter().flatten() {
-        let mut members = members.as_array().into_iter().flatten();
-        if let Some(member) = members.find_map(|member| {
-            let member = member.as_str()?;
-            test_only(member.split_once('/')?.1).then_some(member)
-        }) {
-            found.push(format!("feature {table} turns on {member}"));
+        for member in members.as_array().into_iter().flatten() {
+            let Some((key, feature)) = member.as_str().and_then(|m| m.split_once('/')) else {
+                continue;
+            };
+            let key = key.trim_end_matches('?');
+            if called.get(key).is_some_and(|name| test_only(name, feature)) {
+                found.push(format!("feature {table} turns on {key}/{feature}"));
+            }
         }
     }
     found
 }
 
-/// The rule over the `excluded` manifests and the main workspace's `cargo metadata --no-deps`.
-pub fn check_excluded(excluded: &[Excluded], main: &Value) -> Vec<Violation> {
+/// `path` under `root`, with `/` separators; a path outside `root` stays whole.
+fn relative(root: &Path, path: &str) -> String {
+    let path = Path::new(path);
+    let path = path.strip_prefix(root).unwrap_or(path);
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// The manifests each path dependency of `package` leads to.
+fn path_dependencies<'a>(root: &'a Path, package: &'a Value) -> impl Iterator<Item = String> + 'a {
+    list(package, "dependencies")
+        .filter_map(|dependency| dependency["path"].as_str())
+        .map(move |path| format!("{}/Cargo.toml", relative(root, path)))
+}
+
+fn metadata(root: &Path, manifest: &str) -> Result<Value, Violation> {
+    let fail = |why: String| Violation(format!("cannot read {manifest}: {why}"));
+    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ])
+        .args(["--manifest-path", manifest])
+        .current_dir(root)
+        .output()
+        .map_err(|error| fail(error.to_string()))?;
+    if !output.status.success() {
+        return Err(fail(String::from_utf8_lossy(&output.stderr).into_owned()));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|error| fail(error.to_string()))
+}
+
+/// Every tracked `Cargo.toml` of the repository at `root`, wherever it lies.
+fn tracked_manifests(root: &Path) -> Result<Vec<String>, Violation> {
+    let fail = |why: String| {
+        Violation(format!(
+            "cannot list the tracked manifests with `git`: {why}"
+        ))
+    };
+    let output = Command::new("git")
+        .args(["ls-files", "-z", "--", ":(glob)**/Cargo.toml"])
+        .current_dir(root)
+        // A hook sets these, and they would make `git` list another tree than `root`.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .map_err(|error| fail(error.to_string()))?;
+    if !output.status.success() {
+        return Err(fail(String::from_utf8_lossy(&output.stderr).into_owned()));
+    }
+    let names = String::from_utf8(output.stdout).map_err(|error| fail(error.to_string()))?;
+    Ok(names.split_terminator('\0').map(str::to_owned).collect())
+}
+
+/// The rule over the repository at `root`, whose tracked manifests are `manifests`.
+fn check(root: &Path, manifests: &[String]) -> Result<Vec<Violation>, Violation> {
+    let root = root
+        .canonicalize()
+        .map_err(|error| Violation(format!("cannot read {}: {error}", root.display())))?;
+    let root = root.as_path();
+    let main = metadata(root, "Cargo.toml")?;
+    let manifest_of = |package: &Value| relative(root, text(package, "manifest_path"));
+    let members: Vec<String> = list(&main, "packages").map(manifest_of).collect();
+    let readback_folder = READBACK.trim_end_matches("/Cargo.toml");
+    let storage_manifest = format!("crates/{STORAGE}/Cargo.toml");
     let mut violations = Vec::new();
     let mut refuse = |what: String| violations.push(Violation(what));
+    let mut readback_seen = false;
 
-    for (manifest, package) in excluded.iter().filter(|(manifest, _)| manifest != READBACK) {
-        for request in requests(package) {
-            refuse(format!(
-                "{manifest} asks for a test-only feature and is not pinned: {request}"
-            ));
+    let mut packages: Vec<(String, Value)> = Vec::new();
+    for manifest in manifests {
+        if manifest == "Cargo.toml" || members.contains(manifest) {
+            continue;
+        }
+        let document = metadata(root, manifest)?;
+        let package = list(&document, "packages")
+            .find(|package| manifest_of(package) == *manifest)
+            .cloned();
+        match package {
+            Some(package) => packages.push((manifest.clone(), package)),
+            None => {
+                let folder = relative(root, text(&document, "workspace_root"));
+                if format!("{folder}/Cargo.toml") != *manifest {
+                    refuse(format!("{manifest} has no package and is not a workspace"));
+                }
+            }
         }
     }
 
-    // A package that joins the main workspace is not among the excluded ones.
-    match excluded.iter().find(|(manifest, _)| manifest == READBACK) {
-        None => refuse(format!(
-            "{READBACK} is pinned but is not outside the main workspace"
-        )),
-        Some((_, package)) => {
-            if !package["publish"].as_array().is_some_and(Vec::is_empty) {
-                refuse(format!("{READBACK} must be `publish = false`"));
-            }
-            let storage: Vec<&Value> = list(package, "dependencies")
-                .filter(|dependency| text(dependency, "name") == STORAGE)
-                .collect();
-            let pinned = matches!(storage.as_slice(), [only]
-                if only["kind"].is_null()
-                    && only["uses_default_features"] == false
-                    && list(only, "features").filter_map(Value::as_str).eq(READBACK_FEATURES));
-            if !pinned || requests(package).len() != 1 {
+    for (manifest, package) in &packages {
+        for led_to in path_dependencies(root, package) {
+            if !manifests.contains(&led_to) && !members.contains(&led_to) {
                 refuse(format!(
-                    "{READBACK} must ask for exactly {READBACK_FEATURES:?}, from one normal \
-                     dependency on {STORAGE} without defaults"
+                    "{manifest} depends on {led_to}, which is not tracked"
                 ));
             }
         }
-    }
-
-    for package in list(main, "packages") {
-        if list(package, "dependencies")
-            .any(|dependency| text(dependency, "name") == READBACK_PACKAGE)
-        {
+        if manifest != READBACK {
+            for request in requests(package) {
+                refuse(format!(
+                    "{manifest} asks for a test-only feature and is not pinned: {request}"
+                ));
+            }
+            continue;
+        }
+        readback_seen = true;
+        if text(package, "name") != READBACK_PACKAGE {
+            refuse(format!("{READBACK} must hold {READBACK_PACKAGE}"));
+        }
+        if !package["publish"].as_array().is_some_and(Vec::is_empty) {
+            refuse(format!("{READBACK} must be `publish = false`"));
+        }
+        let storage: Vec<&Value> = list(package, "dependencies")
+            .filter(|dependency| text(dependency, "name") == STORAGE)
+            .collect();
+        let pinned = matches!(storage.as_slice(), [only]
+            if only["kind"].is_null()
+                && only["target"].is_null()
+                && only["optional"] == false
+                && only["uses_default_features"] == false
+                && only["path"].as_str().is_some_and(|path| {
+                    format!("{}/Cargo.toml", relative(root, path)) == storage_manifest
+                })
+                && list(only, "features").filter_map(Value::as_str).eq(READBACK_FEATURES));
+        if !pinned || requests(package).len() != 1 {
             refuse(format!(
-                "{} depends on {READBACK_PACKAGE}",
-                text(package, "name")
+                "{READBACK} must ask for exactly {READBACK_FEATURES:?}, from one unconditional \
+                 normal dependency on {storage_manifest} without defaults"
             ));
         }
     }
-    violations
-}
+    if !readback_seen {
+        refuse(format!(
+            "{READBACK} is pinned but is not outside the main workspace"
+        ));
+    }
 
-/// Every `Cargo.toml` under `folder`, links, hidden folders and build folders left out.
-fn manifests(folder: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(folder)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let kind = entry.file_type()?;
-        if kind.is_dir() && !name.starts_with('.') && name != "target" && name != "node_modules" {
-            manifests(&entry.path(), found)?;
-        } else if kind.is_file() && name == "Cargo.toml" {
-            found.push(entry.path());
+    let in_main = list(&main, "packages").map(|package| (manifest_of(package), package));
+    let outside = packages
+        .iter()
+        .map(|(manifest, package)| (manifest.clone(), package));
+    for (manifest, package) in in_main.chain(outside) {
+        if path_dependencies(root, package).any(|led_to| led_to == READBACK) {
+            refuse(format!("{manifest} depends on {readback_folder}"));
         }
     }
-    Ok(())
-}
-
-fn metadata(manifest: &str) -> Result<Value, Violation> {
-    let json = cargo_stdout(&[
-        "metadata",
-        "--no-deps",
-        "--format-version",
-        "1",
-        "--manifest-path",
-        manifest,
-    ])?;
-    serde_json::from_str(&json)
-        .map_err(|error| Violation(format!("malformed cargo metadata for {manifest}: {error}")))
-}
-
-/// The excluded packages of the tree at `root`, and the main workspace's metadata.
-fn read(root: &Path) -> Result<(Vec<Excluded>, Value), Violation> {
-    let relative = |path: &Path| {
-        let path = path.strip_prefix(root).unwrap_or(path);
-        path.to_string_lossy().replace('\\', "/")
-    };
-    let relative_of = |package: &Value| relative(Path::new(text(package, "manifest_path")));
-    let main = metadata("Cargo.toml")?;
-    let members: BTreeSet<String> = list(&main, "packages").map(relative_of).collect();
-    let mut found = Vec::new();
-    manifests(root, &mut found)
-        .map_err(|error| Violation(format!("cannot walk the tree: {error}")))?;
-    let mut excluded = Vec::new();
-    for manifest in found.iter().map(|path| relative(path)) {
-        if manifest == "Cargo.toml" || members.contains(&manifest) {
-            continue;
-        }
-        // A virtual manifest has no package of its own; the walk finds its members.
-        let document = metadata(&manifest)?;
-        let package = list(&document, "packages").find(|package| relative_of(package) == manifest);
-        excluded.extend(package.map(|package| (manifest.clone(), package.clone())));
-    }
-    Ok((excluded, main))
+    Ok(violations)
 }
 
 /// The rule over the live tree.
 pub fn excluded_workspace_violations() -> Vec<Violation> {
-    match read(&workspace_root()) {
-        Ok((excluded, main)) => check_excluded(&excluded, &main),
-        Err(violation) => vec![violation],
-    }
+    let root = workspace_root();
+    tracked_manifests(&root)
+        .and_then(|manifests| check(&root, &manifests))
+        .unwrap_or_else(|violation| vec![violation])
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
-    use serde_json::json;
 
-    fn dependency(name: &str, features: &[&str]) -> Value {
-        json!({ "name": name, "kind": null, "uses_default_features": false, "features": features })
+    /// A temporary folder, removed with what it holds.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static MADE: AtomicUsize = AtomicUsize::new(0);
+            let number = MADE.fetch_add(1, Ordering::Relaxed);
+            let name = format!("xtask-excluded-{}-{number}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&path).expect("a folder");
+            Self(path)
+        }
     }
 
-    fn excluded(manifest: &str, dependencies: Value) -> Excluded {
-        let package = json!({ "publish": [], "features": {}, "dependencies": dependencies });
-        (manifest.to_owned(), package)
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
-    fn readback() -> Excluded {
-        excluded(READBACK, json!([dependency(STORAGE, &["fault-injection"])]))
-    }
+    const STORAGE_EDGE: &str = "grax-storage = { path = \"../../crates/grax-storage\", \
+        default-features = false, features = [\"fault-injection\"] }";
 
-    fn main_with(dependencies: Value) -> Value {
-        json!({ "packages": [{ "name": "graxbench", "dependencies": dependencies }] })
-    }
-
-    fn assert_refused(excluded: &[Excluded], main: &Value, expected: &str) {
-        let found = check_excluded(excluded, main);
-        assert!(
-            found.iter().any(|violation| violation.0.contains(expected)),
-            "no `{expected}` in {found:?}"
+    /// A small repository: a main workspace, the read-back program, a virtual workspace, and the
+    /// manifests of `more`, each with its text after the package name; those of `untracked` are on
+    /// disk only. Returns what is refused.
+    fn refused(
+        readback: (&str, &str),
+        main_dependencies: &str,
+        more: &[(&str, &str)],
+        untracked: &[&str],
+    ) -> String {
+        let root = Scratch::new();
+        let write = |file: &str, text: &str| {
+            let path = root.0.join(file);
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("folders");
+            std::fs::write(path, text).expect("a file");
+        };
+        let mut manifests = vec!["Cargo.toml".to_owned(), "spikes/Cargo.toml".to_owned()];
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"bench\", \"spikes\"]\n",
         );
-    }
-
-    #[test]
-    fn the_tree_passes_and_its_excluded_manifests_are_found() {
-        let (found, main) = read(&workspace_root()).expect("the tree is read");
-        let manifests: Vec<&str> = found
+        write("spikes/Cargo.toml", "[workspace]\n");
+        let mut package = |folder: &str, name: &str, rest: &str| {
+            let manifest = format!("{folder}/Cargo.toml");
+            write(
+                &manifest,
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\n{rest}"),
+            );
+            write(&format!("{folder}/src/lib.rs"), "");
+            manifests.push(manifest);
+        };
+        package(
+            "crates/grax-storage",
+            STORAGE,
+            "[features]\nfault-injection = []\n",
+        );
+        package(
+            "crates/grax",
+            "grax",
+            &format!("[dependencies]\n{main_dependencies}\n"),
+        );
+        let (name, dependencies) = readback;
+        package(
+            "bench/readback-rocks",
+            name,
+            &format!("publish = false\n[workspace]\n{dependencies}\n"),
+        );
+        for (folder, rest) in more {
+            let name = folder.rsplit('/').next().expect("a name");
+            package(folder, name, &format!("[workspace]\n{rest}\n"));
+        }
+        manifests.retain(|one| {
+            !untracked
+                .iter()
+                .any(|folder| one.starts_with(&format!("{folder}/")))
+        });
+        let found = check(&root.0, &manifests).expect("the manifests are read");
+        found
             .iter()
-            .map(|(manifest, _)| manifest.as_str())
-            .collect();
+            .map(|violation| violation.0.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn pinned() -> String {
+        format!("[dependencies]\n{STORAGE_EDGE}")
+    }
+
+    fn refused_with(more: &[(&str, &str)]) -> String {
+        refused((READBACK_PACKAGE, &pinned()), "", more, &[])
+    }
+
+    #[test]
+    fn the_tree_passes_and_git_lists_its_excluded_manifests() {
+        let manifests = tracked_manifests(&workspace_root()).expect("git");
         for expected in [READBACK, "crates/grax-storage/fuzz/Cargo.toml"] {
-            assert!(manifests.contains(&expected), "{manifests:?}");
+            assert!(manifests.iter().any(|one| one == expected), "{manifests:?}");
         }
-        assert_eq!(check_excluded(&found, &main), []);
+        assert_eq!(excluded_workspace_violations(), []);
     }
 
     #[test]
-    fn another_request_by_the_read_back_program_is_rejected() {
-        for more in [
-            json!([dependency(STORAGE, &["fault-injection", "control-test"])]),
-            json!([
-                dependency(STORAGE, &["fault-injection"]),
-                dependency("grax-server", &["host-selectors"]),
-            ]),
-        ] {
-            let changed = excluded(READBACK, more);
-            assert_refused(&[changed], &main_with(json!([])), "must ask for exactly");
-        }
-    }
-
-    #[test]
-    fn a_publishable_read_back_program_is_rejected() {
-        let mut published = readback();
-        published.1["publish"] = Value::Null;
-        assert_refused(&[published], &main_with(json!([])), "publish = false");
-    }
-
-    #[test]
-    fn a_read_back_program_that_joins_the_main_workspace_is_rejected() {
-        assert_refused(&[], &main_with(json!([])), "not outside the main workspace");
-    }
-
-    #[test]
-    fn a_main_workspace_dependency_on_the_read_back_program_is_rejected() {
-        let main = main_with(json!([dependency(READBACK_PACKAGE, &[])]));
-        assert_refused(&[readback()], &main, "graxbench depends on");
-    }
-
-    #[test]
-    fn another_excluded_manifest_with_a_test_feature_is_rejected() {
-        let other = excluded(
-            "bench/other/Cargo.toml",
-            json!([dependency(STORAGE, &["fault-injection"])]),
+    fn a_folder_that_git_cannot_list_is_refused() {
+        let folder = Scratch::new();
+        let error = tracked_manifests(&folder.0).expect_err("not a repository");
+        assert!(
+            error.0.contains("tracked manifests with `git`"),
+            "{error:?}"
         );
-        let main = main_with(json!([]));
-        assert_refused(&[readback(), other], &main, "is not pinned");
-        let mut forwarding = excluded("spikes/x/Cargo.toml", json!([]));
-        forwarding.1["features"] = json!({ "default": ["grax-server?/occupier-hold"] });
-        assert_refused(&[readback(), forwarding], &main, "turns on");
+    }
+
+    #[test]
+    fn the_pinned_read_back_program_passes() {
+        assert_eq!(refused_with(&[]), "");
+    }
+
+    #[test]
+    fn a_renamed_read_back_program_that_the_main_workspace_uses_is_rejected() {
+        let found = refused(
+            ("other-name", &pinned()),
+            "other-name = { path = \"../../bench/readback-rocks\" }",
+            &[],
+            &[],
+        );
+        assert!(found.contains("must hold rocks-readback"), "{found}");
+        assert!(
+            found.contains("crates/grax/Cargo.toml depends on bench/readback-rocks"),
+            "{found}"
+        );
+    }
+
+    #[test]
+    fn a_target_specific_request_by_the_read_back_program_is_rejected() {
+        let edge = format!("[target.'cfg(unix)'.dependencies]\n{STORAGE_EDGE}");
+        let found = refused((READBACK_PACKAGE, &edge), "", &[], &[]);
+        assert!(found.contains("must ask for exactly"), "{found}");
+    }
+
+    #[test]
+    fn weak_forwarding_is_rejected() {
+        let found = refused_with(&[(
+            "bench/tool",
+            "[dependencies]\nstore = { package = \"grax-storage\", path = \
+             \"../../crates/grax-storage\", optional = true }\n\
+             [features]\nextra = [\"store?/fault-injection\"]",
+        )]);
+        assert!(found.contains("turns on store/fault-injection"), "{found}");
+    }
+
+    #[test]
+    fn a_hidden_support_crate_is_read_or_refused() {
+        let tool = (
+            "bench/tool",
+            "[dependencies]\nsupport = { path = \"../.support/support\" }",
+        );
+        let support = (
+            "bench/.support/support",
+            "[dependencies]\ngrax-storage = { path = \"../../../crates/grax-storage\", \
+             features = [\"fault-injection\"] }",
+        );
+        let found = refused_with(&[tool, support]);
+        assert!(
+            found.contains("bench/.support/support/Cargo.toml asks"),
+            "{found}"
+        );
+        let found = refused(
+            (READBACK_PACKAGE, &pinned()),
+            "",
+            &[tool, support],
+            &[support.0],
+        );
+        assert!(found.contains("which is not tracked"), "{found}");
+    }
+
+    #[test]
+    fn a_feature_of_the_same_name_in_another_package_is_accepted() {
+        let tool = (
+            "bench/tool",
+            "[dependencies]\nother = { path = \"../other\", features = [\"fault-injection\"] }",
+        );
+        let other = ("bench/other", "[features]\nfault-injection = []");
+        assert_eq!(refused_with(&[tool, other]), "");
+    }
+
+    #[test]
+    fn a_second_tool_that_uses_the_read_back_program_is_rejected() {
+        let found = refused_with(&[(
+            "bench/tool",
+            "[dependencies]\nrocks-readback = { path = \"../readback-rocks\" }",
+        )]);
+        assert_eq!(
+            found,
+            "bench/tool/Cargo.toml depends on bench/readback-rocks"
+        );
     }
 }

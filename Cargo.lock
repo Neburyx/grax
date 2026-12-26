@@ -804,6 +804,7 @@ dependencies = [
  "grax-storage",
  "grax-testkit",
  "grax-wire",
+ "h2",
  "http-body",
  "http-body-util",
  "prost",

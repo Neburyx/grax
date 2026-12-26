@@ -29,6 +29,7 @@ ouroboros = "=0.18.5"
 # Runtime / networking (features are opted into per crate)
 tokio = { version = "1", default-features = false }
 socket2 = "0.6.5"
+h2 = "0.4"
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
 axum = { version = "0.8.9", default-features = false }
 tower = { version = "0.5", features = ["util"] }

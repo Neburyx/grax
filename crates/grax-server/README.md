@@ -261,7 +261,7 @@ fingerprint):
 | `max_write_queue_depth` | `usize` | `256` | The bound on queued writes on the single writer lane. |
 | `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
 | `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. Must not be zero. |
-| `slow_client_timeout` | `Duration` | `30s` | How long an HTTP response, or a connection, may wait for its client to take more before the read is released or the connection closed. For a gRPC read and a read handle consumed directly, how long the row channel may stay full before the read is cancelled. Must not be zero. |
+| `slow_client_timeout` | `Duration` | `30s` | How long a response may wait for its client to take more of it before the read is released and, where nothing more is taken, the connection closed. For a read handle consumed directly, how long it may leave its row channel full. Must not be zero. |
 | `max_write_batch_size` | `usize` | `32` | The most queued plain writes committed as one; `1` turns this off. |
 | `max_retained_queries` | `usize` | `100,000` | The most finished queries remembered, so that a retry with the same handle is not run again. |
 | `default_query_deadline` | `Duration` | `30s` | The deadline of a query that asks for none. |
@@ -357,7 +357,7 @@ they refuse gets its request id and access line there:
 
 | RPC | Shape | Purpose |
 |---|---|---|
-| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch. A read cut off by its deadline or by cancel once it is streaming still ends with status OK: read the terminal before treating the rows as complete. Cut off before its first columns, it ends with `DEADLINE_EXCEEDED` or `CANCELLED` |
+| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch. A read cut off by its deadline or by cancel once it is streaming still ends with status OK (unless the client had stopped taking it): read the terminal before treating the rows as complete. Cut off before its first columns, it ends with `DEADLINE_EXCEEDED` or `CANCELLED` |
 | `Schema` | unary | Enumerate the database schema |
 | `Health` | unary | Service health/introspection |
 | `Cancel` | unary | Cancel a query |
@@ -472,15 +472,18 @@ A buffered answer that is waiting to be sent is in neither count: of these, only
 shows it.
 
 A client that stops reading or disconnects does not hold a read indefinitely, though reclamation
-timing differs by where in the lifecycle the read is. A streamed HTTP result whose next piece the
-client has not taken for `slow_client_timeout` (over HTTP/1, a quarter as long again after the
-socket last took bytes) gives up its execution slot, inflight slot, memory and snapshot; one past
-its deadline or cancelled does so within about a second. A gRPC read, or a read handle consumed
-directly, is cancelled when its consumer leaves the row channel full for `slow_client_timeout`. A
-read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes, until it is
-sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`. Over gRPC
-there is one exception: a call whose client takes none of its response keeps its inflight slot and
-the batches queued for it, with their memory, for as long as its connection lasts.
+timing differs by where in the lifecycle the read is. A streamed result whose next piece the client
+has not taken for `slow_client_timeout` (over HTTP/1, a quarter as long again after the socket last
+took bytes) gives up its execution slot, inflight slot, memory and snapshot; one past its deadline,
+cancelled or failed does so within about a second. A released gRPC stream drops what it had still to
+send. Once the client makes room, it ends with its terminal message where all the server had handed
+over for sending had been sent, and otherwise with no terminal message and a gRPC status saying what
+ended the read: a failed read's own code and message, `DEADLINE_EXCEEDED` for a deadline,
+`CANCELLED` for a cancel or for a client that only stopped taking it. It is never a complete result.
+A read handle consumed directly is cancelled when its consumer leaves the row channel full for
+`slow_client_timeout`; the HTTP and gRPC transports do not apply that limit to the reads they
+stream. A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes,
+until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`.
 
 A read cancelled **while still queued** (not yet holding an execution permit) releases its inflight
 permit and channel-slot reservation immediately, and the next FIFO waiter proceeds right away; a
@@ -489,12 +492,20 @@ is not force-abortable — it keeps its execution permit and snapshot until it o
 at its next checkpoint and unwinds, so that release is **eventual**, not instantaneous. Either way, no
 lock and no manual ticket table are involved.
 
-Over HTTP/2 the HTTP listener also closes a connection on which every call waits for its client and
-the client takes nothing of any of them for `slow_client_timeout`, so that an answer it holds is
-given back. A connection with no call stays open, and one with a call the server is still working on,
-or whose request body is still arriving, is not closed for this. The client must return flow-control
+Over HTTP/2, on both ports, a connection on which every call waits for its client and the client
+takes nothing of any of them for `slow_client_timeout` is closed, so that what it holds is given
+back. A connection with no call stays open, and one with a call the server is still working on, or
+whose request body is still arriving, is not closed for this. The client must return flow-control
 credit within the limit: with a 2 MiB window, returned in halves, that is about 35 KiB/s at the
 default.
+
+Until its connection closes, a released stream still holds a task, its stream state and at most two
+16 KiB pieces of its response, with the encoder's buffer of up to one message where its last message
+had been sent whole. Only a streamed read is released: the single answer of a gRPC write or unary
+call that is not taken, beside a call that is still served, stays held, up to the response size cap,
+until the connection closes. Each connection, on either port, has at most 200 streams open, which
+bounds that. A further call waits in the client until one ends, a `Cancel` among them: a program
+with that many results open cancels from a second connection, or drops the streams.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the
@@ -507,18 +518,15 @@ the floor is taken for one that has stopped: its connection is closed part-way t
 so it gets a body cut short (over HTTP) or a failed connection (over gRPC) instead of a complete
 result, and retrying at the same rate ends the same way. A longer `slow_client_timeout` lowers the
 floor, for a program that builds its own `ServerConfig`; the server binary has no setting for it and
-runs with 30 s. A gRPC
-read has the row channel's limit too: it is cancelled although its connection is kept, so a client
-that takes longer than `slow_client_timeout` over one batch of large rows loses the read (at
-256 KiB/s, a batch of 8 MiB at the default 30 s).
+runs with 30 s.
 
 Once a listener is stopping, the limit on a blocked write becomes `slow_client_timeout` or a quarter
 of the transport join deadline, whichever is less, and each listener gains a second bound: a
 connection with no call the server is still working on, on which nothing moves for that long, is
-failed (over HTTP/2 on the HTTP port, while it has calls, only what is taken of their answers
-counts: pings and window updates do not). A request is a call from its head on, so one whose body is
-still arriving counts; a call whose client makes no room for its response does not. The row
-channel's limit does not change.
+failed (over HTTP/2, while it has calls, only what is taken of their answers counts: pings and
+window updates do not). A request is a call from its head on, so one whose body is still arriving
+counts; a call whose client makes no room for its response does not. The limits on releasing a read
+do not change.
 
 So the slowest client that is not cut is faster while stopping. At the defaults the bound is 7.5 s
 instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and 220

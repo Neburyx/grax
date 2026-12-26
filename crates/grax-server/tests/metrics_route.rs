@@ -293,3 +293,34 @@ async fn every_published_value_is_the_one_its_source_gives() {
     }
     grax_server::shutdown(service).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_held_write_and_a_held_read_do_not_stop_the_route() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("metrics-held").unwrap());
+    let owned =
+        OwnedTemporaryDatabase::create(&authority, |path| StorageDatabase::create(path)).unwrap();
+    let storage = owned.handle();
+    let database = Database::from_storage(storage.clone(), SchedulerConfig::default()).unwrap();
+    let write = storage.begin_write().unwrap();
+    write.create_node(Vec::new(), Default::default()).unwrap();
+    let read = storage.begin_read().unwrap();
+    let service = ExecutionService::start(database, ServerConfig::default()).unwrap();
+    let app = router(service.clone(), grax_wire::MIN_RESPONSE_BYTES);
+
+    let ages = ["engine", "files", "index", "process"]
+        .map(|group| format!("store_sample_age_seconds{{group=\"{group}\"}}"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (parts, text) = scrape(app.clone()).await;
+        assert_eq!(parts.status(), StatusCode::OK);
+        if ages.iter().all(|age| text.contains(age.as_str())) {
+            assert!(text.contains("\nstore_wal_bytes "), "{text}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop((write, read));
+    grax_server::shutdown(service).await.unwrap();
+}

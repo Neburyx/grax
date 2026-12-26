@@ -41,6 +41,11 @@ class Evidence:
     machines: dict
     # `{record's sha256: write_bytes.Step}`.
     steps: dict = field(default_factory=dict)
+    # The records' sha256 of the runs whose step began and left no record.
+    unfinished: frozenset = frozenset()
+    # `{attempt id: whether its step started}`, as the runner states it; `None` where it says only
+    # that the attempt published a record.
+    started: dict = field(default_factory=dict)
     # The attempts that a written decision excludes, by id.
     excluded: frozenset = frozenset()
 
@@ -166,14 +171,30 @@ def checked(evidence: Evidence):
         if evidence.names[run.name] != (run.cell, run.warm):
             raise Refused(f"a record unlike its cell's name: {run.name}")
         runs[attempt.record_sha256] = run
-    if set(evidence.steps) - set(given):
+    if (set(evidence.steps) | evidence.unfinished) - set(given):
         raise Refused("a step of a record that is not given")
     if any(step.failure not in (None, *write_bytes.FAILURES) for step in evidence.steps.values()):
         raise Refused("an unknown end of a step")
+    for attempt in evidence.attempts:
+        sha256 = attempt.record_sha256
+        kept = sha256 in evidence.steps or sha256 in evidence.unfinished
+        if kept and evidence.started.get(attempt.id) is False:
+            raise Refused(f"the runner says no step started, and one is kept: {attempt.id}")
     # A store that filled the disk or ran out of memory in its step did so itself, however the
-    # attempt ended.
+    # attempt ended. A step that began and left no record may be such a one, and files can be
+    # lost: without a step's record, only the runner's own statement shows that none ran.
     for key in sorted(evidence.excluded):
-        step = evidence.steps.get(by_id[key].record_sha256)
+        if by_id[key].record_sha256 in evidence.unfinished:
+            raise Refused(f"the step began and left no record, so no decision can exclude {key}")
+        sha256 = by_id[key].record_sha256
+        step = evidence.steps.get(sha256)
+        # Only a run with a published record, on a cell with disk waits, can have had a step. An
+        # attempt can lose its record's hash, so the runner's word of a record counts too.
+        published = sha256 is not None or key in evidence.started
+        may = published and evidence.names[by_id[key].cell][0].disk_waits
+        said = evidence.started.get(key)
+        if step is None and (said is True or (may and said is not False)):
+            raise Refused(f"the runner does not say that no step started, so {key} stays")
         if step is not None and step.failure in write_bytes.STORE_FAILURES:
             raise Refused(f"the step failed {step.failure}, so no decision can exclude {key}")
     for judged in (lambda run: run.commits, lambda run: run.driver_source):
@@ -219,6 +240,8 @@ def _figures(evidence, runs, redb, rocksdb, result: CellRuns, index: int) -> _Re
         {name: clock.factor for name, clock in pair.clocks.items()},
     )
     steps = [evidence.steps.get(run.sha256) for run in pair_runs]
+    if any(run.sha256 in evidence.unfinished for run in pair_runs):
+        raise _NoVerdict(f"run {index}: a compaction step began and left no record")
     if None in steps:
         raise _NoVerdict(f"run {index}: a compaction step is not given")
     if any(step.failure is not None for step in steps):

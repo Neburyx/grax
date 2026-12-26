@@ -12,7 +12,7 @@ import write_cells as wc
 import write_records as wr
 import write_rows as rows
 
-FROZEN = "planted-input"
+FROZEN = "holdout"
 MILLION = 1_000_000
 SECOND = 1_000_000_000
 BULK_CELL = wc.Cell(5 * MILLION, "three_property", "ingest", 1_000, True)
@@ -42,7 +42,9 @@ def planted(engine, cell=BULK_CELL, warm=False, clocks=None, machine="one", boot
         "warm": warm,
         "disk_waits": cell.disk_waits,
         "settings": {},
-        "input": {"profile": FROZEN, "payload": cell.payload, "loaded": cell.base},
+        "input": {
+            "profile": FROZEN, "payload": cell.payload, "edges": cell.end, "loaded": cell.base,
+        },
         "phases": [apply],
     }
     commits = {"redb": "a" * 40, "rocksdb": "b" * 40}
@@ -54,6 +56,11 @@ def planted(engine, cell=BULK_CELL, warm=False, clocks=None, machine="one", boot
         "build": {"engine": engine, "debug": False, "commit": commits[engine]},
         "commits": commits,
         "driver_source_sha256": "d" * 64,
+        "binary_sha256": "b" * 64,
+        "scope": "planted",
+        "settings": [{"name": "store_cache_bytes", "value": {"configured": 1}}],
+        "store_mark": "e" * 64,
+        "base_check": {"session": "s"},
         "cell": stated,
         "host": {"machine": machine, "boot": boot, "session": "s"},
         "filter": {"installed": not cell.disk_waits},
@@ -293,7 +300,9 @@ class Verdict(unittest.TestCase):
     def test_a_pair_that_does_not_match_gives_no_verdict(self):
         changes = {
             "machines or boots": lambda r: r["host"].update(boot="second"),
-            "different sessions": lambda r: r["host"].update(session="t"),
+            "different sessions": lambda r: (
+                r["host"].update(session="t"), r["base_check"].update(session="t")
+            ),
             "different cells": lambda r: r["cell"].update(name="other"),
             "different commits": lambda r: r["commits"].update(rocksdb="c" * 40),
             "different driver sources": lambda r: r.update(driver_source_sha256="e" * 64),

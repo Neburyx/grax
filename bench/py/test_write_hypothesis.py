@@ -14,7 +14,7 @@ from test_write_rows import BULK_CELL, measured, planted, read
 
 SINGLE = wc.Cell(0, "one_property", "ordinary", 1, True)
 # Per family, so each measure has a total of 4,000 written entries and 40,000 written bytes.
-WRITTEN = {family: (1_000, 10_000) for family in hyp.FAMILIES}
+WRITTEN = {family: (1_000, 10_000, 1_000) for family in hyp.FAMILIES}
 UNDER = (100, 1_000)
 OVER = (900, 9_000)
 
@@ -127,7 +127,7 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(found.runs[0].entries, Fraction(1, 10))
 
     def test_a_family_that_is_not_written_is_not_flushed(self):
-        written = dict(WRITTEN, self_loop_degree=(0, 0))
+        written = dict(WRITTEN, self_loop_degree=(0, 0, 0))
         records = every_run()
         for made in records:
             rows = made["engine_records"]["flushed"]
@@ -233,10 +233,11 @@ class Missing(unittest.TestCase):
             (None, "for each family"),
             ({f: WRITTEN[f] for f in hyp.FAMILIES[1:]}, "for each family"),
             (dict(WRITTEN, edges=(1, 1)), "for each family"),
-            (dict(WRITTEN, meta=(1_000,)), "not two counts"),
-            (dict(WRITTEN, meta=(1_000, -1)), "not two counts"),
-            (dict(WRITTEN, meta=(1_000, 0)), "without bytes"),
-            (dict(WRITTEN, meta=(0, 0)), "only one of"),
+            (dict(WRITTEN, meta=(1_000,)), "not three counts"),
+            (dict(WRITTEN, meta=(1_000, -1, 1)), "not three counts"),
+            (dict(WRITTEN, meta=(1_000, 0, 1_000)), "not zero together"),
+            (dict(WRITTEN, meta=(1_000, 10_000, 1_001)), "than puts"),
+            (dict(WRITTEN, meta=(0, 0, 0)), "only one of"),
         ):
             self.not_decided(every_run(), why, change=state(value))
         self.not_decided(every_run(), "no statement", change=lambda s: s.pop(next(iter(s))))

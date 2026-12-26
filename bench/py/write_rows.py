@@ -34,6 +34,8 @@ class Pair:
     # The end-to-end factor with the waits' quiet windows taken out: shown, and judged by nothing.
     without_windows: Fraction | None
     without_windows_absent: str | None
+    # redb's and RocksDB's quiet windows, as `window_note` words them.
+    windows: tuple
 
     @property
     def passed(self) -> bool:
@@ -63,14 +65,31 @@ def _window(run: Run, figures: dict) -> int:
     return measured(figures, WINDOW)
 
 
-def _end_to_end_without_windows(run: Run) -> int:
-    nanos = _positive(run, "end_to_end_nanos") - _window(run, run.figures)
+def windows(run: Run) -> list[int]:
+    """The quiet windows that are inside a run's end-to-end clock, one for each wait."""
+    found = [_window(run, run.figures)]
     # A wait before the first commit is outside the clock.
     written = False
     for phase in run.phases:
         written = written or phase["kind"] == "apply"
         if written and phase["kind"] == "quiesce":
-            nanos -= _window(run, phase["figures"])
+            found.append(_window(run, phase["figures"]))
+    return [length for length in found if length]
+
+
+def window_note(run: Run) -> str:
+    """The length of each quiet window inside a run's end-to-end clock."""
+    try:
+        found = windows(run)
+    except Refused as refused:
+        return f"quiet windows unknown: {refused}"
+    if not found:
+        return "no quiet window"
+    return f"quiet windows {' + '.join(map(str, found))} ns"
+
+
+def _end_to_end_without_windows(run: Run) -> int:
+    nanos = _positive(run, "end_to_end_nanos") - sum(windows(run))
     if nanos <= 0:
         raise Refused("the quiet windows are no shorter than the clock")
     return nanos
@@ -119,7 +138,8 @@ def pair(redb: Run, rocksdb: Run) -> Pair:
         without, absent = _factor(redb, rocksdb, _end_to_end_without_windows), None
     except Refused as refused:
         without, absent = None, str(refused)
-    return Pair(redb.cell, redb.warm, clocks, without, absent)
+    notes = window_note(redb), window_note(rocksdb)
+    return Pair(redb.cell, redb.warm, clocks, without, absent, notes)
 
 
 def row(runs, machine: str) -> Row:

@@ -6,7 +6,8 @@
 The driver reads the engine's log when a run ends and puts each flush, and the log's hash, into
 the record. No log is parsed again here: the file with that hash is found, whatever its name, and
 the record's figures are summed by family. Every file of the logs folder is copied into the keep
-folder, named by a record or not, whatever becomes of the verdict. A run with a log that is missing or changed, or that another run or step names too, gets no verdict.
+folder, named by a record or not, whatever becomes of the verdict. A run with a log that is missing
+or changed, or that another run or step names too, gets no verdict.
 
 Collect one admission set in one call: a log used again is only seen among what one call is given.
 The compactions folder is the driver's: its step records and the marker, `<name>.started`, that it
@@ -22,16 +23,26 @@ import sys
 from pathlib import Path
 
 import write_hypothesis as hyp
-from write_records import Refused
+from write_records import Refused, load_json
+
+
+# A record or marker is written under this ending and then linked to its own name: a file that
+# still has it was never published.
+UNPUBLISHED = ".part"
+
+
+def published(folder: Path) -> list[Path]:
+    found = sorted(folder.iterdir())
+    return [path for path in found if path.is_file() and not path.name.endswith(UNPUBLISHED)]
 
 
 def _files(folder: Path) -> list[bytes]:
-    return [path.read_bytes() for path in sorted(folder.iterdir()) if path.is_file()]
+    return [path.read_bytes() for path in published(folder)]
 
 
 def _object(data: bytes) -> dict:
     try:
-        found = json.loads(data)
+        found = load_json(data)
     except ValueError as error:
         raise Refused(f"not JSON: {error}") from error
     if not isinstance(found, dict):
@@ -91,12 +102,10 @@ def _never_made(step: dict) -> bool:
     return stage != "engine log" and "the engine's log was not kept" not in error
 
 
-def _compactions(folder: Path) -> tuple[dict, dict]:
+def compactions(folder: Path) -> tuple[dict, dict]:
     """The step records by file name, and each marker's content by its record's name."""
     records, markers = {}, {}
-    for path in sorted(folder.iterdir()):
-        if not path.is_file():
-            continue
+    for path in published(folder):
         if path.name.endswith(".started"):
             markers[path.name.removesuffix(".started")] = path.read_bytes()
         else:
@@ -104,7 +113,7 @@ def _compactions(folder: Path) -> tuple[dict, dict]:
     return records, markers
 
 
-def _steps(records: dict, markers: dict, runs: set) -> tuple[dict, set]:
+def steps_by_run(records: dict, markers: dict, runs: set) -> tuple[dict, set]:
     """The steps of each run, and the runs whose step began and left no record."""
     parsed = {name: _object(data) for name, data in records.items()}
     steps: dict = {}
@@ -156,23 +165,24 @@ def _run(data: bytes, logs: dict, steps: list, shared: set, unkept: dict) -> dic
     }
 
 
-def collect(records: Path, logs: Path, keep: Path, compactions: Path | None = None) -> dict:
+def collect(records: Path, logs: Path, keep: Path, of_steps: Path | None = None) -> dict:
     """`{record's sha256: what was flushed, or why there is no verdict}`."""
-    held = {_digest(data): data for data in _files(logs)}
+    held = [path.read_bytes() for path in sorted(logs.iterdir()) if path.is_file()]
+    held = {_digest(data): data for data in held}
     texts = _files(records)
-    records_of_steps, markers = _compactions(compactions) if compactions else ({}, {})
+    records_of_steps, markers = compactions(of_steps) if of_steps else ({}, {})
     shared, unkept = _keep(keep, texts + list(records_of_steps.values()), held)
     if not texts:
         raise Refused("no record")
     runs = {_digest(data) for data in texts}
-    steps, unfinished = _steps(records_of_steps, markers, runs)
+    steps, unfinished = steps_by_run(records_of_steps, markers, runs)
     found = {}
     for data in texts:
         try:
             if _digest(data) in unfinished:
                 raise Refused("a compaction step began and left no record")
             of_run = _run(data, held, steps.get(_digest(data), []), shared, unkept)
-        except Refused as refused:
+        except (Refused, ValueError, TypeError, KeyError, AttributeError) as refused:
             of_run = {"no_verdict": str(refused)}
         found[_digest(data)] = of_run
     return found

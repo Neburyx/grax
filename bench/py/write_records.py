@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 
 import write_cells
@@ -44,6 +45,51 @@ class Run:
     # As the record holds them, not checked here: `None` when it holds none.
     engine_records: object
     engine_log_sha256: object
+    binary_sha256: object = None
+    store_mark: object = None
+    scope: object = None
+    settings: object = None
+    # The session as the base check states it: the runner's own spelling, which a step copies.
+    base_session: object = None
+
+
+def unique(pairs):
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("a field is stated twice")
+    return found
+
+
+def _integer(text: str) -> int:
+    # The writers' whole numbers are of 64 bits.
+    if len(text) > 20 or not -(2**63) <= int(text) < 2**64:
+        raise ValueError("a whole number beyond 64 bits")
+    return int(text)
+
+
+def _finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("a number that is not finite")
+    return value
+
+
+def load_json(data):
+    """The value in a JSON text, or a `ValueError`: every JSON file read for a verdict goes
+    through this. A field stated twice, a number out of range and text that is not Unicode are
+    refused."""
+    try:
+        found = json.loads(
+            data,
+            object_pairs_hook=unique,
+            parse_int=_integer,
+            parse_float=_finite,
+            parse_constant=_finite,
+        )
+        json.dumps(found, ensure_ascii=False).encode()
+    except RecursionError as error:
+        raise ValueError("nested too deep") from error
+    return found
 
 
 def _get(holder, name, kind, what=None):
@@ -72,7 +118,7 @@ def read_record(text: str, mode: str = "measure", release: bool = True) -> dict:
     Returns the record and, under `"read"`, what was read of it on the way.
     """
     try:
-        record = json.loads(text)
+        record = load_json(text)
     except ValueError as error:
         raise Refused(f"not JSON: {error}") from error
     if _get(record, "version", int) != VERSION:
@@ -135,6 +181,9 @@ def read_run(text: str, frozen_profile: str) -> Run:
     cell = _cell(stated, stated["phases"], frozen_profile, read["disk_waits"])
     if warm not in cell.warm_states:
         raise Refused("a warmed run of a cell that is only run unwarmed")
+    base_session = _get(_get(record, "base_check", dict), "session", str, "base session")
+    if base_session.strip() != session:
+        raise Refused("the base check is of another session")
     figures = _get(record, "figures", dict)
     if measured(figures, "applied_edges") != cell.edges:
         raise Refused("applied_edges is not the cell's interval")
@@ -156,6 +205,11 @@ def read_run(text: str, frozen_profile: str) -> Run:
         phases=phases,
         engine_records=record.get("engine_records"),
         engine_log_sha256=record.get("engine_log_sha256"),
+        binary_sha256=record.get("binary_sha256"),
+        store_mark=record.get("store_mark"),
+        scope=record.get("scope"),
+        settings=record.get("settings"),
+        base_session=base_session,
     )
 
 

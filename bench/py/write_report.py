@@ -6,8 +6,12 @@ text, from one admitted set of records: those of counted attempts that finished.
 missing, refused or not yet settled is shown as a pass, as "not raised" or as a hypothesis outcome.
 The same input gives the same bytes. Each figure is of one run; nothing is averaged.
 
-The command takes a folder with `plan.json`, `records/`, `attempts/` and `lists/` and prints the
-report. An attempt is excluded only by a written decision in its case's list (`write_lists`).
+The command takes a folder with `plan.json`, `records/`, `attempts/`, `lists/`, `compactions/`
+(the driver's step records and markers), `denominators/` (the driver's report of each run, named
+by its record's sha256) and `observations/` (the runner's, of which `step_started` is read) and
+prints the report. An attempt is excluded only by a written decision in its case's list
+(`write_lists`). The hypothesis has no outcome unless the plan states, under
+`put_mapping_read`, the two commits at which the product's puts were read, and they are the runs'.
 """
 
 from __future__ import annotations
@@ -24,12 +28,15 @@ from pathlib import Path
 import write_attempts as wa
 import write_bytes
 import write_cells
+import write_collect
+import write_derived
 import write_flags
 import write_hypothesis as hyp
 import write_lists
 import write_records
 import write_rows
 import write_runs
+import write_steps
 from write_records import ENGINES, Refused
 
 SECOND = 1_000_000_000
@@ -49,6 +56,21 @@ BACKLOG = tuple(
 # The remainder is never called the bytes of the log.
 NAMED = {hyp.OTHER_BYTES: "log and everything else, by subtraction"}
 TENTHS = 10
+WINDOWS_NOTE = (
+    "end to end: the clock that is judged holds the quiet windows; only RocksDB has them, of 10 s "
+    "or more each"
+)
+# What a reader must not take the figures to show.
+LIMITS = (
+    "`unsampled_reopen_table_bytes` is a lower bound: a compaction that the close of the reopen "
+    "cancelled is not counted. redb's reopen writes are not measured.",
+    "A measured run carries no evidence of its write path. The path is the one its cell asks for, "
+    "which only tests show the driver takes; none of it was observed.",
+    "A flush of which every line of the engine's log is lost goes unnoticed.",
+    "After a hard background error the engine can read as quiet with work queued. The close should "
+    "then fail, which no test has shown.",
+    "That redb does no background work is believed and has not been verified.",
+)
 NO_VERDICT = "no verdict"
 NOT_YET = "not yet available"
 
@@ -58,14 +80,16 @@ class Inputs:
     evidence: write_runs.Evidence
     # `{machine identity: bool}`.
     filter_proof: dict
-    # `{record's sha256: {family: (entries, bytes)}}`.
+    # `{record's sha256: write_derived.Written}`.
     written: dict = field(default_factory=dict)
-    # `{record's sha256: the rate of each tenth of its apply phase}`.
-    tenths: dict = field(default_factory=dict)
+    # The redb and RocksDB commits at which the product's puts were read, or `None`.
+    put_mapping: tuple | None = None
     # Records that could not be read, as `(file name, sha256, why)`.
     unread: tuple = ()
     # Machines of the plan with no attempts file.
     no_file: tuple = ()
+    # `denominators` reports that are not used, as `(file name, why)`.
+    rejected: tuple = ()
     # `{file name: text}` of the cases' lists. Their decisions are the only exclusions: whatever
     # `evidence.excluded` holds is replaced.
     lists: dict = field(default_factory=dict)
@@ -179,9 +203,15 @@ def _held_flag(found, evidence, counted, third, stopped):
     return replace(found, states=states, reasons=(*found.reasons, *reasons))
 
 
-def _hypothesis(evidence, admitted, written, cells, counted, stopped):
-    found = hyp.judge(admitted, written)
+def _hypothesis(evidence, admitted, written, mapping, cells, counted, stopped):
+    judged = {s: {f: of.families[f] for f in hyp.FAMILIES} for s, of in written.items()}
+    found = hyp.judge(admitted, judged)
     withheld = []
+    if any(run.commits != mapping for run in admitted):
+        withheld.append(
+            "the product's puts were not read at the runs' commits, so what was written must be "
+            "read again before it is judged"
+        )
     for cell in cells:
         at = f"{cell.cell} warm={cell.warm}"
         if _third_due(cell):
@@ -240,8 +270,6 @@ def assess(inputs: Inputs) -> Assessment:
         decisions = write_lists.decisions(evidence.attempts, inputs.lists)
         evidence = replace(evidence, excluded=frozenset(decisions))
         _records_kept(evidence, inputs.unread)
-        if set(inputs.tenths) - {run.sha256 for run in evidence.runs}:
-            raise Refused("rates of the tenths for a record that is not given")
         given, counted = write_runs.checked(evidence)
         finished = {a.record_sha256 for a in counted if a.state == wa.FINISHED}
         admitted = tuple(run for sha256, run in sorted(given.items()) if sha256 in finished)
@@ -266,7 +294,7 @@ def assess(inputs: Inputs) -> Assessment:
         third = _third_open(cells)
         flags = tuple(_held_flag(f, evidence, counted, third, stopped) for f in flags)
         outcome, reasons, judged = _hypothesis(
-            evidence, admitted, written, cells, counted, stopped
+            evidence, admitted, written, inputs.put_mapping, cells, counted, stopped
         )
     except Refused as refused:
         return _refused(evidence, inputs.filter_proof, str(refused))
@@ -315,6 +343,21 @@ def _rate(run, name) -> str:
     return f"{float(Fraction(run.cell.edges * SECOND, nanos)):.1f}"
 
 
+def _tenths(apply) -> str:
+    """The mark over the rates of a run's tenths, from its apply phase's figures."""
+    rates = []
+    try:
+        for tenth in range(1, TENTHS + 1):
+            edges, nanos = (
+                write_records.measured(apply, f"tenth_{tenth:02}_{of}")
+                for of in ("edges", "nanos")
+            )
+            rates.append(Fraction(edges * SECOND, nanos) if nanos else 0)
+    except Refused as refused:
+        return f"{NOT_YET}: {refused}"
+    return stability(rates)
+
+
 def stability(rates) -> str:
     """Whether the last tenth of a run's writes is over a tenth away from the median tenth."""
     if rates is None:
@@ -322,7 +365,7 @@ def stability(rates) -> str:
     if not (
         isinstance(rates, (list, tuple))
         and len(rates) == TENTHS
-        and all(type(rate) in (int, float) and 0 < rate < float("inf") for rate in rates)
+        and all(type(r) in (int, float, Fraction) and 0 < r < float("inf") for r in rates)
     ):
         return "unknown: not ten rates"
     exact = [Fraction(rate) for rate in rates]
@@ -342,6 +385,7 @@ def _rows(found: Assessment):
 
 
 def _marked_cells(found: Assessment):
+    yield WINDOWS_NOTE
     for cell in found.cells:
         yield f"### {_label(cell.cell, cell.warm)}"
         yield f"pairs of runs listed: {len(cell.pairs)}; third run due: {_third_due(cell)}"
@@ -360,6 +404,7 @@ def _marked_cells(found: Assessment):
                 else _number(pair.without_windows)
             )
             yield f"- run {index}{note}: {clocks}; end to end without quiet windows {without}"
+            yield f"  - redb {pair.windows[0]}; rocksdb {pair.windows[1]}"
             written = cell.bytes.get(index)
             if written is None:
                 yield "  - bytes: not available"
@@ -396,8 +441,13 @@ def _flags(found: Assessment, plan):
             )
 
 
-def _hypothesis_lines(found: Assessment, plan):
+def _hypothesis_lines(found: Assessment, plan, mapping):
     yield f"outcome: {found.hypothesis or 'not shown'}; runs read: {len(found.hypothesis_runs)}"
+    read = f"redb {mapping[0]}, rocksdb {mapping[1]}" if mapping else "no stated commit"
+    yield (
+        "written: derived from the input, as puts on every write path; flushed: observed in the "
+        f"engine's records; the product's puts read at: {read}"
+    )
     yield from (f"- {reason}" for reason in found.hypothesis_reasons)
     if found.hypothesis is None:
         return
@@ -454,6 +504,7 @@ def _ordered(runs, plan):
 
 def _by_base(found: Assessment, plan):
     """Edges per second of every run, for one kind of write over the base sizes."""
+    yield WINDOWS_NOTE
     groups = {}
     for cell in write_cells.cells():
         for warm in cell.warm_states:
@@ -468,21 +519,32 @@ def _by_base(found: Assessment, plan):
                     yield (
                         f"  - {plan.get(run.machine)}, run {run.repetition}, {run.engine}: "
                         f"foreground {_rate(run, 'foreground_nanos')}, "
-                        f"end to end {_rate(run, 'end_to_end_nanos')}"
+                        f"end to end {_rate(run, 'end_to_end_nanos')}, "
+                        f"{write_rows.window_note(run)}"
                     )
+
+
+def _per_input(run, more, size) -> str:
+    """The bytes written over the derived encoded put bytes, without and with the step's `more`."""
+    try:
+        written = write_records.measured(run.figures, "process_written_bytes")
+    except Refused as refused:
+        return str(refused)
+    through = "not available" if more is None else _number(Fraction(written + more, size))
+    return (
+        f"{_number(Fraction(written, size))}, through full compaction {through} "
+        f"({size} derived encoded put bytes; writes observed)"
+    )
 
 
 def _run_figures(run, inputs, plan, note):
     apply = next(phase for phase in run.phases if phase["kind"] == "apply")["figures"]
     step = inputs.evidence.steps.get(run.sha256)
-    if step is None:
-        through = f"{NOT_YET}: no compaction step"
-    elif step.failure is not None:
-        through = f"not available: the compaction step failed ({step.failure})"
-    elif type(step.process_written_bytes) is not int or step.process_written_bytes <= 0:
-        through = "not available: the compaction step states no bytes"
-    else:
+    absent = write_bytes.unavailable(step, run.sha256 in inputs.evidence.unfinished)
+    if absent is None:
         through = _per_edge(run, "process_written_bytes", step.process_written_bytes)
+    else:
+        through = f"{NOT_YET if step is None else 'not available'}: {absent}"
     yield f"- {plan.get(run.machine)}, run {run.repetition}, {run.engine}{note}"
     for title, figures, names in (
         ("commit latency", apply, LATENCY),
@@ -496,10 +558,20 @@ def _run_figures(run, inputs, plan, note):
         )
         yield f"  - {title}: {shown}"
     yield f"  - bytes written per edge: {_per_edge(run, 'process_written_bytes')}"
-    yield f"  - bytes written per byte of input: {NOT_YET}"
+    of_input = inputs.written.get(run.sha256)
+    per_input = NOT_YET
+    if of_input is not None and of_input.bytes:
+        more = None if absent else step.process_written_bytes
+        per_input = _per_input(run, more, of_input.bytes)
+    yield f"  - bytes written per derived encoded put byte: {per_input}"
     yield f"  - growth per edge: {_per_edge(run, 'store_grown_bytes')}"
     yield f"  - bytes written per edge through full compaction: {through}"
-    yield f"  - rate over the tenths: {stability(inputs.tenths.get(run.sha256))}"
+    if step is not None and step.reopen_table_bytes is not None:
+        yield (
+            "  - tables the step's reopen made, counted in neither of the above: "
+            f"unsampled_reopen_table_bytes {step.reopen_table_bytes}"
+        )
+    yield f"  - rate over the tenths: {_tenths(apply)}"
 
 
 def _per_cell(found: Assessment, inputs, plan):
@@ -527,7 +599,7 @@ def _claimed(lists) -> set:
     claimed = set()
     for text in lists.values():
         try:
-            entries = json.loads(text)["attempts"]
+            entries = write_records.load_json(text)["attempts"]
             claimed |= {entry["id"] for entry in entries if entry["decision"] is not None}
         except (ValueError, TypeError, KeyError, RecursionError):
             continue
@@ -575,6 +647,7 @@ def _evidence(found: Assessment, inputs):
             attempt += f", perhaps of one that ended record damaged: {', '.join(damaged)}"
         yield f"- record not read, {name}, {attempt}: {why}"
     yield from (f"- no attempts file of the machine {name}" for name in inputs.no_file)
+    yield from (f"- denominators report not used, {name}: {why}" for name, why in inputs.rejected)
 
 
 def render(inputs: Inputs) -> str:
@@ -585,11 +658,15 @@ def render(inputs: Inputs) -> str:
         ("Verdicts", _rows(found)),
         ("Cells with a pass mark", _marked_cells(found)),
         ("Red flag warning: a gain that only the disk waits explain", _flags(found, plan)),
-        ("Hypothesis: repeated writes collapse before a flush", _hypothesis_lines(found, plan)),
+        (
+            "Hypothesis: repeated writes collapse before a flush",
+            _hypothesis_lines(found, plan, inputs.put_mapping),
+        ),
         ("Flush and compaction against the rest", _other_bytes(found)),
         ("Edges per second against base size", _by_base(found, plan)),
         ("Figures of each cell", _per_cell(found, inputs, plan)),
         ("Attempts that did not finish or are excluded", _attempts(found, inputs)),
+        ("What these figures do not show", (f"- {limit}" for limit in LIMITS)),
     ]
     lines = ["# Paired write benchmark"]
     for title, body in sections:
@@ -598,14 +675,33 @@ def render(inputs: Inputs) -> str:
 
 
 PLAN = ("names", "machines", "third_machine", "filter_proof")
-OPTIONAL = ("steps", "tenths")
+OPTIONAL = ("put_mapping_read",)
+
+
+def _derived(folder: Path, runs, unread) -> tuple[dict, tuple]:
+    """`{record's sha256: write_derived.Written}` of the reports in the folder, if there is one,
+    and the reports that are not used, which touch no figure but their own run's."""
+    given = {run.sha256: run for run in runs}
+    found, rejected = {}, []
+    for path in write_collect.published(folder) if folder.is_dir() else ():
+        sha256 = path.name.removesuffix(".txt")
+        if sha256 in unread:
+            continue
+        try:
+            if sha256 not in given or path.name == sha256:
+                raise Refused("named for no record")
+            found[sha256] = write_derived.read(path.read_text(), given[sha256])
+        # Whatever one file makes fail stays with that file, which is listed with why.
+        except Exception as refused:
+            rejected.append((path.name, str(refused)))
+    return found, tuple(rejected)
 
 
 def load(folder: Path, frozen_profile: str) -> Inputs:
     """The inputs in a folder. A plan that is not as expected refuses the whole command."""
     try:
         # A key stated twice would let the later one replace the earlier unseen.
-        plan = json.loads((folder / "plan.json").read_text(), object_pairs_hook=wa._unique)
+        plan = write_records.load_json((folder / "plan.json").read_text())
         if not set(PLAN) <= set(plan) <= {*PLAN, *OPTIONAL}:
             raise Refused(f"the plan holds {sorted(plan)}")
         names = {}
@@ -613,35 +709,47 @@ def load(folder: Path, frozen_profile: str) -> Inputs:
             stated = dict(stated)
             warm = stated.pop("warm")
             names[name] = (write_cells.Cell(**stated), warm)
-        for name in ("machines", "filter_proof", "tenths"):
+        for name in ("machines", "filter_proof", "put_mapping_read"):
             if not isinstance(plan.get(name, {}), dict):
                 raise Refused(f"the plan's {name} is not an object")
-        steps = {key: write_bytes.Step(**step) for key, step in plan.get("steps", {}).items()}
+        mapping = None
+        if "put_mapping_read" in plan:
+            read = plan["put_mapping_read"]
+            if set(read) != set(ENGINES):
+                raise Refused("the plan's put_mapping_read is not a commit for each engine")
+            mapping = tuple(read[engine] for engine in ENGINES)
         files = [path.read_text() for path in sorted((folder / "attempts").iterdir())]
         attempts = wa.read_attempts(files)
         # The first line of each file, which was just read, names its machine.
-        filed = {json.loads(text.splitlines()[0])["machine"] for text in files}
+        filed = {write_records.load_json(text.splitlines()[0])["machine"] for text in files}
         no_file = tuple(sorted(set(plan["machines"]) - filed))
         listed = folder / "lists"
         lists = {}
         if listed.is_dir():
             lists = {path.name: path.read_text() for path in sorted(listed.iterdir())}
         runs, unread = [], []
-        for path in sorted((folder / "records").iterdir()):
+        for path in write_collect.published(folder / "records"):
             data = path.read_bytes()
             try:
                 runs.append(write_records.read_run(data.decode(), frozen_profile))
-            except (Refused, UnicodeError) as refused:
+            except Exception as refused:
                 unread.append((path.name, hashlib.sha256(data).hexdigest(), str(refused)))
+        hashes = {sha256 for _, sha256, _ in unread}
+        steps, unfinished = write_steps.read(folder / "compactions", runs, hashes)
+        written, rejected = _derived(folder / "denominators", runs, hashes)
+        started = write_steps.started(folder / "observations", attempts)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         raise Refused(f"the folder cannot be read: {error!r}") from error
     evidence = write_runs.Evidence(
-        tuple(runs), attempts, names, plan["third_machine"], plan["machines"], steps
+        tuple(runs), attempts, names, plan["third_machine"], plan["machines"], steps,
+        unfinished, started,
     )
     return Inputs(
         evidence,
         plan["filter_proof"],
-        tenths=plan.get("tenths", {}),
+        written=written,
+        rejected=rejected,
+        put_mapping=mapping,
         unread=tuple(unread),
         no_file=no_file,
         lists=lists,

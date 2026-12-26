@@ -50,6 +50,34 @@ def cell(name, disk_waits=True, **settings):
             "input": {"edges": 300}, "phases": [{"kind": "quiesce"}, {"kind": "lookup", **LOOKUP}]}
 
 
+def fixture_cell(name, *reads):
+    """A cell over a prepared input, which reads the named cells of its table from the compacted base."""
+    return {**cell(name), "input": {"fixture": "tiny", "base": "complete", "loaded": 90, "edges_per_commit": 16},
+            "phases": [{"kind": "read", "observation": "compacted_base", "cell": read, "seed": 7, "count": 10}
+                       for read in reads]}
+
+
+def phase(stated):
+    said = {key: value for key, value in stated.items() if key != "kind"}
+    if stated["kind"] == "read":
+        said.update(starts="3" * 64, rows=5, digest="0" * 16)
+    if stated["kind"] == "apply":
+        said.update(grouping="0" * 16)
+    return {"kind": stated["kind"], "details": said, "figures": {}}
+
+
+def fixture_parts(stated, engine):
+    """What a record of a fixture cell holds in place of a stream's base and end."""
+    held = stated["input"]["loaded"]
+    proof = {"engine": engine, "kind": "compacted", "commits": 0, "edges": held,
+             "edges_per_commit": stated["input"]["edges_per_commit"], "settings": dict(stated["settings"])}
+    copy = {"commits": 0, "edges": held, "files": [{"name": "f", "bytes": 1}],
+            "proof_sha256": shapes.digest(json.dumps(proof, separators=(",", ":")).encode())}
+    # The tiny input's nodes, written out here so that a wrong table in admission shows.
+    end = {"edges": held, "nodes": 60, "commits": 0, "checked": "counts"}
+    return {"base_proof": proof, "fixture_end": end}, {"base": None, "loaded_with": None, "fixture": copy}
+
+
 def record(stated, engine, repetition):
     """A record of the cell as the qualified program of the engine would write it, with the fields admission reads."""
     asked = stated["settings"]
@@ -58,7 +86,7 @@ def record(stated, engine, repetition):
     settings += [{"name": name, "value": {"inapplicable": "none"} if engine == "redb" else {"configured": asked[name]}}
                  for name in ("write_buffer_percent", "log_flush_trigger_bytes")]
     filtered = not stated["disk_waits"]
-    return {
+    made = {
         "version": 1, "mode": "measure", "scope": "stub", "repetition": repetition,
         "binary_sha256": REDB if engine == "redb" else ROCKS,
         "build": {"engine": engine, "commit": COMMITS.get(engine), "debug": False}, "commits": dict(COMMITS),
@@ -68,8 +96,7 @@ def record(stated, engine, repetition):
         "filter": {"installed": filtered, "launcher_sha256": LAUNCHER if filtered else None},
         "agreed": dict(TERMS), "settings": settings,
         "warm_up": {**shapes.WARM_UP, "distribution": "stub"}, "persist": "stub",
-        "phases": [{"kind": "quiesce", "details": {}, "figures": {}},
-                   {"kind": "lookup", "details": dict(LOOKUP), "figures": {}}],
+        "phases": [phase(found) for found in stated["phases"]],
         "figures": {**{name: dict(COUNTED) for name in (*run_conditions.PROCESS, *run_conditions.DEVICE)},
                     "engine_recovery_flushed_bytes": (
                         {"state": "inapplicable", "reason": "none"} if engine == "redb"
@@ -79,6 +106,11 @@ def record(stated, engine, repetition):
                        "base": {"commits": 0},
                        "loaded_with": {"input": stated.get("input"), "settings": dict(stated["settings"])}},
     }
+    if "fixture" in run_conditions.input_of(stated):
+        parts, check = fixture_parts(stated, engine)
+        made.update(parts)
+        made["base_check"].update(check)
+    return made
 
 
 def partner(made):
@@ -94,6 +126,9 @@ def partner(made):
     found["figures"]["engine_recovery_flushed_bytes"] = own["figures"]["engine_recovery_flushed_bytes"]
     if found["base_check"] is not None:
         found["base_check"]["arm"] = engine
+    if "base_proof" in found:
+        found["base_proof"] = own["base_proof"]
+        found["base_check"]["fixture"] = own["base_check"]["fixture"]
     return {**made, **other, "engine": engine, "end_state": "finished", "observed": {}, "compaction": {}}
 
 
@@ -385,8 +420,40 @@ def unnamed_step(_, made):
 
 def unproven(_, made):
     stated = made["go"]["cells"][0]
-    stated["input"] = {"fixture": "tiny", "base": "complete", "loaded": 1, "edges_per_commit": 1}
+    stated["input"] = {"fixture": "tiny", "base": "complete", "loaded": 90, "edges_per_commit": 16}
     made["record"] = record(stated, made["engine"], made["repetition"])
+    made["record"]["base_check"]["fixture"] = None
+
+
+def fixture(*reasons, reads=("in-1",), change=None, other=None):
+    """A fixture cell in place of the stream's, with `change` in its record, or `other` in the other arm's."""
+    def fault(world, made):
+        stated = made["go"]["cells"][0] = fixture_cell(made["cell"], *reads)
+        made["record"] = record(stated, made["engine"], made["repetition"])
+        if change:
+            change(made["record"])
+        if other:
+            other(other_arm(world, made, stated))
+
+    return fault, reasons
+
+
+def other_burst(_, made):
+    stated = made["go"]["cells"][0]
+    stated["phases"].insert(0, {"kind": "apply", "write_path": "ingest", "edges_per_commit": 10, "end": 400})
+    made["record"] = record(stated, made["engine"], made["repetition"])
+    made["record"]["phases"][0]["details"]["end"] = 401
+
+
+def one_arm_cannot(run):
+    said = run["record"]["phases"][0]["details"]
+    for key in run_conditions.RESULT:
+        del said[key]
+    said["not_expressible"] = "stub"
+
+
+def other_boot(world, made):
+    other_arm(world, made)["record"]["host"]["boot"] = "another"
 
 
 def other_expected(world, made):
@@ -453,7 +520,7 @@ FAULTS = {
     "no-counter": (uncounted, (shapes.NO_COUNTER,)),
     "recovered": plant("record.figures.engine_recovery_flushed_bytes", dict(COUNTED), shapes.RECOVERED),
     "not-quiet": plant("record.quiescence", None, shapes.NOT_QUIET),
-    "no-gap": plant("record.phases.1.details.observation", "post_burst", shapes.NO_BURST_READINGS),
+    "no-gap": plant("record.phases.1.details.observation", "post_burst", shapes.NO_BURST_READINGS, shapes.LOOKUP_UNLIKE),
     "no-base-check": plant("record.base_check", None, shapes.NO_BASE_CHECK),
     "base-arm": plant("record.base_check.arm", "redb", shapes.BASE_ARM),
     "base-input": plant("record.base_check.loaded_with.input", {"edges": 2}, shapes.BASE_INPUT),
@@ -476,8 +543,8 @@ FAULTS = {
     "parity-failed": compared(shapes.PARITY_FAILED, exit_code=1),
     "parity-runs": compared(shapes.PARITY_OTHER_RUNS, records={"redb": "1" * 64}),
     "phases": also(("maintain", {}), reasons=()),
-    "observation-name": plant("record.phases.1.details.observation", "settled", shapes.UNKNOWN_OBSERVATION),
-    "not-base": also(("apply", {}), ("read", {"observation": "compacted_base"}), reasons=(shapes.NOT_BASE,)),
+    "observation-name": plant("record.phases.1.details.observation", "settled", shapes.UNKNOWN_OBSERVATION, shapes.LOOKUP_UNLIKE),
+    "not-base": also(("apply", {"end": 9, "grouping": "0" * 16}), ("read", {"observation": "compacted_base"}), reasons=(shapes.NOT_BASE,)),
     "gated-read": also(("read", {"observation": "post_burst", "cell": "in-1", "skipped": "stub"}),
                        ("read", {"observation": "post_burst", "cell": "out-1", "skipped": "stub"}),
                        reasons=(shapes.GATED_NOT_FIRST, shapes.NO_SIDE_NAMED)),
@@ -485,6 +552,20 @@ FAULTS = {
     "unproven": (unproven, (shapes.BASE_PROOF, shapes.BASE_OTHER)),
     "unnamed-step": (unnamed_step, (shapes.STEP_NOT_IN_SET,)),
     "parity-dumps": compared(shapes.PARITY_OTHER_DUMPS, base={"redb": "1" * 64}),
+    "apply-end": also(("apply", {"end": "9", "grouping": "0" * 16}), reasons=(shapes.BAD_APPLY_END,)),
+    "burst-other": (other_burst, (shapes.BURST_OTHER,)),
+    "bad-grouping": also(("apply", {"end": 9, "grouping": "none"}), reasons=(shapes.BAD_GROUPING,)),
+    "bad-input": plant("record.cell.input", None, shapes.BAD_INPUT, shapes.CELL_UNLISTED, shapes.BASE_INPUT),
+    "fixture-reads": fixture(),
+    "no-fixture-end": fixture(shapes.NO_FIXTURE_END, change=lambda found: found.pop("fixture_end")),
+    "one-arm": fixture(shapes.ONE_ARM_EXPRESSED, other=one_arm_cannot),
+    "read-unstated": fixture(shapes.READ_UNSTATED, change=lambda found: found["phases"][0]["details"].pop("rows")),
+    "read-other": fixture(shapes.READ_OTHER, change=lambda found: found["phases"][0]["details"].update(seed=8)),
+    "pair-boot": (other_boot, (shapes.PAIR["machine, boot or session"],)),
+    "reads-unlike": fixture(shapes.READS_UNLIKE,
+                            other=lambda run: run["record"]["phases"][0]["details"].update(rows=6)),
+    "no-other-arm": fixture(shapes.NO_OTHER_ARM, other=lambda run: run.update(
+        end_state="killed", decision={"cause": "harness fault", "evidence": "stub", "figures_seen": "none"})),
 }
 
 

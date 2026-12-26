@@ -2,8 +2,8 @@
 
     python3 run_admit.py <set file> <result file>
 
-A valid disposition means that the identity, the authority and the conditions of the run hold, and nothing about
-whether its set is complete.
+A valid disposition of an attempt means that the identity, the authority and the conditions of the run hold, and nothing
+about whether its set is complete. That is `set`, which holds the runs to the plan and says nothing about validity.
 The result is written whole and never over a file. A damaged or inconsistent input stops the command and writes
 nothing."""
 
@@ -15,6 +15,7 @@ import tempfile
 import run_attempts
 import run_conditions
 import run_plan
+import run_sets
 import run_shapes as shapes
 from run_attempts import Refused
 from run_plan import ENGINES
@@ -108,10 +109,14 @@ def load(set_file):
         unknown = sorted(set(found) - {line["id"] for line in attempts})
         if unknown:
             raise Refused(f"a {what} is of no attempt: {unknown[0]}")
+    # Each machine's attempts file is in the order its runs started. Two machines' numbers say nothing of each other.
+    sequence = {key: number for number, key in enumerate(run_attempts.read(files, identities))}
     return {
         "profile": plan["profile"],
+        "plan": plan,
         "plan_sha256": shapes.digest(plan_bytes),
         "attempts": attempts,
+        "sequence": sequence,
         "records": records,
         "observed": observed,
         "compactions": compactions,
@@ -263,7 +268,8 @@ def conditions(record, stamp):
         reasons.append(shapes.WARM_UP_UNLIKE)
 
     def lookups(phases, said):
-        return [(said(phase).get("seed"), said(phase).get("count")) for phase in phases if phase["kind"] == "lookup"]
+        return [[said(phase).get(key) for key in ("observation", "seed", "count")]
+                for phase in phases if phase["kind"] == "lookup"]
 
     taken = lookups(record["phases"], lambda phase: phase["details"] if isinstance(phase["details"], dict) else {})
     if shapes.canonical(taken) != shapes.canonical(lookups(cell["phases"], lambda phase: phase)):
@@ -305,19 +311,21 @@ def pairs(found):
                     "filter state": filtered and filtered["installed"],
                     "total ceiling": record["cell"]["settings"]["total_ceiling_bytes"],
                     "memory limit": stamp and stamp["memory_max_bytes"],
-                    "expected state": record["base_check"] and record["base_check"].get("expected_sha256")}
+                    "expected state": record["base_check"] and record["base_check"].get("expected_sha256"),
+                    "host": record["host"] and [record["host"][key] for key in ("machine", "boot", "session")]}
         arms.setdefault(key, {}).setdefault(attempt["engine"], []).append((compared, reasons))
     for by_engine in arms.values():
         for first, first_reasons in by_engine.get(ENGINES[0], []):
             for second, second_reasons in by_engine.get(ENGINES[1], []):
-                differs = [shapes.PAIR[key] for key in first if first[key] != second[key]]
+                differs = [shapes.PAIR["machine, boot or session" if key == "host" else key]
+                           for key in first if first[key] != second[key]]
                 first_reasons += differs
                 second_reasons += differs
 
 
 def admit(inputs):
     """The result: one entry for every attempt, and one for every record that no attempt names."""
-    entries, compared, paired = [], [], []
+    entries, compared, streams = [], [], []
     named = [line["record_sha256"] for line in inputs["attempts"]]
     for attempt in inputs["attempts"]:
         key, record_sha256 = attempt["id"], attempt["record_sha256"]
@@ -345,25 +353,32 @@ def admit(inputs):
             reasons += run_conditions.figures(record)
             reasons += run_conditions.observations(record)
             reasons += run_conditions.base(record, attempt)
+            reasons += run_conditions.reads(record)
+            reasons += run_conditions.writes(record)
             reasons += run_conditions.runner(record, attempt, observed, inputs["sides"], step_sha256)
             if inputs["profile"] == "gated":
                 reasons += locked(inputs, record, stamp)
             if attempt["decision"] is None and inputs["profile"] != "tuning":
                 compared.append((attempt, record, stamp, reasons))
-                paired.append((attempt, record_sha256, reasons))
+                if "fixture" not in run_conditions.input_of(record["cell"]):
+                    streams.append((attempt, record_sha256, reasons))
         entry = {field: attempt[field] for field in ("id", "cell", "engine", "machine", "session", "end_state",
                                                      "record_sha256")}
         entries.append({**entry, "environment": stamp and stamp["environment"], "lock": stamp and stamp["lock"],
                         "step": step, "reasons": reasons})
     pairs(compared)
-    run_conditions.parity(paired, inputs["comparisons"], inputs["observed"])
+    run_conditions.parity(streams, inputs["comparisons"], inputs["observed"])
+    how = run_sets.arms(compared)
+    for entry in entries:
+        entry["parity"] = how.get(entry["id"])
 
     for record_sha256, record in inputs["records"].items():
         if record_sha256 in named:
             continue
         reasons = [shapes.NO_ATTEMPT]
         entry = dict.fromkeys(
-            ("id", "cell", "engine", "machine", "session", "end_state", "environment", "lock", "step"))
+            ("id", "cell", "engine", "machine", "session", "end_state", "environment", "lock", "step",
+             "parity"))
         if record is None:
             reasons.append(shapes.UNREADABLE)
         else:
@@ -376,7 +391,8 @@ def admit(inputs):
         entry["reasons"] = sorted(set(entry["reasons"]))
         entry["disposition"] = "invalid" if entry["reasons"] else "valid"
     entries.sort(key=lambda entry: (entry["id"] or "", entry["record_sha256"] or ""))
-    return {"version": 1, "profile": inputs["profile"], "plan_sha256": inputs["plan_sha256"], "attempts": entries}
+    return {"version": 1, "profile": inputs["profile"], "plan_sha256": inputs["plan_sha256"],
+            "set": run_sets.planned(inputs), "attempts": entries}
 
 
 def render(result):

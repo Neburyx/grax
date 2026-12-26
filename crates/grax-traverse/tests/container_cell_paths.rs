@@ -351,8 +351,8 @@ fn aggregate_refuses_a_group_key_nested_past_the_bound() {
     }
 }
 
-/// The `EagerFrontier` bytes still held after one row of `[first, second]` has been emitted, which
-/// is the second row's charge.
+/// The `EagerFrontier` bytes held once the second row of `[first, second]` has been emitted, which
+/// is that row's charge.
 fn eager_held(second: EvalCell) -> usize {
     let gov = MemoryGovernor::new(1 << 20);
     let profile = CollectProfile::new(3);
@@ -361,11 +361,11 @@ fn eager_held(second: EvalCell) -> usize {
         Box::new(Eager::new(OpId(2), rows_of(vec![EvalCell::Empty, second])));
     let mut frame = Frame::new(2, 0);
     assert!(op.next(&mut frame, &ctx).expect("first row"));
+    assert!(op.next(&mut frame, &ctx).expect("second row"));
     let held = gov.in_use_by(MemoryOwner::EagerFrontier);
     assert_eq!(gov.in_use(), held);
-    assert!(op.next(&mut frame, &ctx).expect("second row"));
-    assert_eq!(gov.in_use(), 0, "the last row releases the charge");
     assert!(!op.next(&mut frame, &ctx).expect("end"));
+    assert_eq!(gov.in_use(), 0, "the end releases the charge");
     held
 }
 
@@ -413,6 +413,7 @@ fn eager_refuses_a_cell_nested_past_the_bound_without_a_charge() {
             Box::new(Eager::new(OpId(2), rows_of(vec![at_bound])));
         let mut frame = Frame::new(2, 0);
         assert!(op.next(&mut frame, &ctx).expect("at the bound"));
+        drop(op);
 
         let too_deep = nest(EvalCell::Empty, DEPTH + 1, maps);
         let mut op: BoxedOp<'_, CollectProfile> =
@@ -558,4 +559,37 @@ fn materialize_refuses_a_nested_map_past_the_bound() {
         assert!(is_depth_cap(&err), "{err:?}");
         assert_eq!(gov.in_use(), 0);
     });
+}
+
+/// `Eager` above the `Aggregate` that collected a list: the list stays charged while the frame
+/// holds it, after the aggregate has released its own charge.
+#[test]
+fn a_collected_list_is_charged_while_the_frame_holds_it() {
+    let gov = MemoryGovernor::new(1 << 20);
+    let profile = CollectProfile::new(4);
+    let ctx = ExecCtx::new(&profile, &gov, Caps::default());
+    let collect = AggColumn {
+        kind: AggKind::Collect,
+        arg: Some(read_slot(0)),
+        out_slot: 2,
+    };
+    let rows = rows_of(vec![int(1); 1000]);
+    let aggregate: BoxedOp<'_, CollectProfile> = Box::new(Aggregate::new(
+        OpId(2),
+        rows,
+        Vec::new(),
+        vec![collect],
+        DatabaseId(0),
+    ));
+    let mut op = Eager::new(OpId(3), aggregate);
+    let mut frame = Frame::new(3, 0);
+    assert!(op.next(&mut frame, &ctx).expect("row"));
+    assert!(matches!(frame.get(2), EvalCell::List(items) if items.len() == 1000));
+    assert_eq!(gov.in_use_by(MemoryOwner::Query), 0);
+    assert_eq!(
+        gov.in_use_by(MemoryOwner::EagerFrontier),
+        3 * size_of::<EvalCell>() + 1000 * size_of::<EvalCell>()
+    );
+    assert!(!op.next(&mut frame, &ctx).expect("end"));
+    assert_eq!(gov.in_use(), 0);
 }

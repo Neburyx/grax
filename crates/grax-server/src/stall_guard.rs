@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use axum::http::HeaderMap;
 use bytes::Bytes;
-use grax_core::ErrorCode;
+use grax_core::{ErrorCode, Reservation};
 use grax_wire::WireTerminalReason;
 use http_body::Frame;
 use tokio::time::Instant;
@@ -133,6 +133,9 @@ pub(crate) struct Progress {
     /// gRPC: the access line, kept until the response is done with where one is paced.
     access: Mutex<Access>,
     paced: AtomicBool,
+    /// gRPC: the room a write's answer holds, until the paced response is dropped. The response's
+    /// own stream is gone sooner: the encoder drops it once it has a small message whole.
+    answer: Mutex<Option<Reservation>>,
     /// gRPC: tells the connection whether this call waits for the server or for the client.
     turn: Option<Arc<CallTurn>>,
     /// Keeps the read from being released while a test looks at it.
@@ -168,6 +171,11 @@ impl Progress {
         }
         drop(access);
         line(lock(&self.sent).take());
+    }
+
+    /// Hold `room` for as long as the response is being sent.
+    pub(crate) fn keep_answer(&self, room: Option<Reservation>) {
+        *lock(&self.answer) = room;
     }
 
     pub(crate) fn failed(&self, ending: Ending) {
@@ -488,6 +496,8 @@ impl Drop for Paced {
         // The body writes its access line as it goes.
         let body = lock(&self.response).body.take();
         drop(body);
+        let answer = lock(&self.progress.answer).take();
+        drop(answer);
         // The watcher may still be dropping the body; its line is then written as it arrives.
         let access = std::mem::replace(&mut *lock(&self.progress.access), Access::Due);
         if let Access::Kept(line) = access {

@@ -75,8 +75,6 @@ enum Failing {
     LogInstalled,
     /// Less memory is left than the log reserves.
     LogCapacity,
-    /// Enough is left for the host's log, and not for the service's after it.
-    ServiceCapacity,
     IdentityLine,
     ServiceClaimed,
     HttpTaken,
@@ -87,12 +85,11 @@ enum Failing {
     WhileServing,
 }
 
-const FAILING: [Failing; 13] = [
+const FAILING: [Failing; 12] = [
     Failing::FacadeRefused,
     Failing::PanicBeforeFacade,
     Failing::LogInstalled,
     Failing::LogCapacity,
-    Failing::ServiceCapacity,
     Failing::IdentityLine,
     Failing::ServiceClaimed,
     Failing::HttpTaken,
@@ -137,15 +134,11 @@ fn failed_start(failing: Failing, existing: bool) {
             input.probes.before_construction = Some(Box::new(|_: &Storage| panic!("injected")));
         }
         Failing::LogInstalled => {}
-        Failing::LogCapacity | Failing::ServiceCapacity => {
+        Failing::LogCapacity => {
             let fill = Arc::clone(&filled);
-            let left = match failing {
-                Failing::LogCapacity => 100,
-                _ => 100 << 20,
-            };
             input.probes.after_construction = Some(Box::new(move |database: &Database| {
                 let governor = database.governor();
-                let room = governor.cap() - governor.in_use() - left;
+                let room = governor.cap() - governor.in_use() - 100;
                 *fill.lock().unwrap() =
                     Some(governor.try_reserve(MemoryOwner::Query, room).unwrap());
             }));
@@ -187,7 +180,6 @@ fn failed_start(failing: Failing, existing: bool) {
         Failing::PanicBeforeFacade => (panicked, "startup location=", none),
         Failing::LogInstalled => (refused, "logging error=AlreadyInitialized", none),
         Failing::LogCapacity => (refused, "logging error=ResourceLimit", none),
-        Failing::ServiceCapacity => (refused, "service error=Resource", none),
         Failing::IdentityLine => (refused, "logging error=BrokenPipe", none),
         Failing::ServiceClaimed => (refused, "service error=Core", none),
         Failing::HttpTaken => (bind, "listener protocol=http error=AddrInUse", none),
@@ -206,10 +198,6 @@ fn failed_start(failing: Failing, existing: bool) {
     assert_eq!(said(&lines, "event=failed "), 1, "{context}: {lines:?}");
     let failed = format!("event=failed exit={} detail={detail}", name(class));
     assert_eq!(said(&lines, &failed), 1, "{context}: {lines:?}");
-    if let Failing::ServiceCapacity = failing {
-        // The host's own log fitted.
-        assert_eq!(said(&lines, "event=identity"), 1, "{context}: {lines:?}");
-    }
     // A start that failed before the report has none; the run that serves wrote it.
     let served = matches!(failing, Failing::WhileServing);
     assert_eq!(reported(&lines), served, "{context}: {lines:?}");

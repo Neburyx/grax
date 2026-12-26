@@ -120,9 +120,8 @@ impl CaptureToken {
 
     /// A snapshot of every event attributed to this token's session so far — `Send`-safe (a
     /// `CaptureToken` carries no thread-affine guard), so a consumer that must read a session's events
-    /// from a DIFFERENT thread than the one that owns the `CaptureSession` (22a-s15's flush-probe
-    /// callback, invoked on the dedicated log-controller thread) can do so via a cloned token rather
-    /// than needing thread-unsafe access to the session itself. Returns empty if the session has
+    /// from a DIFFERENT thread than the one that owns the `CaptureSession` (a flush probe, invoked
+    /// on the thread of a log sink's writer) can do so via a cloned token rather than needing thread-unsafe access to the session itself. Returns empty if the session has
     /// already ended (its `CaptureSession` dropped, removing its buffer from the registry).
     pub(crate) fn events(&self) -> Vec<CapturedEvent> {
         session_registry()

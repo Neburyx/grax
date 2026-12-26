@@ -37,7 +37,6 @@ enum Selector {
     /// The line with one of these in it, compact or JSON, is not written.
     Line([&'static str; 2]),
     ServiceClaimed,
-    ServiceCapacity,
     ServicePanic,
     HandoverPanic,
     ServingPanic,
@@ -58,7 +57,6 @@ const SELECTORS: [Selector; NAMES.len()] = [
     Selector::Line(["protocol=grpc address=", r#""protocol":"grpc","address""#]),
     Selector::Line(["event=startup_report", r#""event":"startup_report""#]),
     Selector::ServiceClaimed,
-    Selector::ServiceCapacity,
     Selector::ServicePanic,
     Selector::HandoverPanic,
     Selector::ServingPanic,
@@ -212,16 +210,6 @@ pub(super) fn arm(
             probes.after_construction = Some(Box::new(move |database| {
                 said.say();
                 hold(&held, database.try_claim_service(1));
-            }));
-        }
-        Selector::ServiceCapacity => {
-            let held = held_until_close(probes);
-            probes.after_construction = Some(Box::new(move |database| {
-                said.say();
-                // Enough is left for the host's log, and not for the service's after it.
-                let governor = database.governor();
-                let room = governor.cap() - governor.in_use() - (100 << 20);
-                hold(&held, governor.try_reserve(MemoryOwner::Query, room));
             }));
         }
         Selector::ServicePanic => {

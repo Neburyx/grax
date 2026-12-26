@@ -52,7 +52,8 @@ default set above the maximum is refused, and the refusal names both keys.
 
 `server.slow_client_timeout_ms` is how long a client that takes nothing of a response is waited for,
 from 1000 to 3600000. A longer limit lets a slower client finish, and also lets one that has stopped
-hold its read slot and memory longer; a shorter one cuts clients that are only slow. Once the server
+hold its read slot and memory longer; a shorter one cuts clients that are only slow. A lower value
+raises the rate a client must keep to get a whole response. Once the server
 is stopping, the limit on a blocked write and on a quiet connection is this or a quarter of
 `shutdown.transport_join_ms`, whichever is less. Over HTTP/2, a streamed read that has finished but
 has not been taken, beside a call that is still served, is let go only by this limit, so a value
@@ -65,7 +66,7 @@ The limits of a shutdown, in milliseconds, each from 1 to 3600000:
 |---|---|---|
 | `shutdown.reader_drain_ms` | 30000 | reads in flight, and a readiness poll or metrics sample still in the engine |
 | `shutdown.transport_join_ms` | 30000 | requests still being served |
-| `shutdown.log_join_ms` | 5000 | each log to close |
+| `shutdown.log_join_ms` | 5000 | the log to close |
 | `shutdown.runtime_teardown_ms` | 5000 | work still running on the runtime's threads |
 
 Accepted writes, the index scheduler and the writer thread are waited for without limit.
@@ -115,6 +116,9 @@ released, or when a stop came before it was opened, and with `2` when the config
 A database path that holds a redb file exits with `3`, naming it and leaving it untouched: rebuild
 the database from its source data, as there is no migration tool.
 
+On macOS the engine's sync does not flush the drive's own cache, so a commit that returned can be
+lost if power fails before the drive has written it.
+
 A valid configuration opens the database at `database.path`, or creates it where there is none,
 says which with `database=opened` or `database=created`, and starts the service over it. Before it
 listens it waits, at most 5 seconds, for the first check of the store, and writes one line to the
@@ -146,8 +150,8 @@ requests still being served at most `shutdown.transport_join_ms`, and one that o
 the exit `7`. After the shutdown of a service that was started, standard error gets, in this order:
 each step of the shutdown; how each listener ended; if the shutdown found a compaction or a backup
 running, how that stood when the shutdown's report was made, such as `event=operation kind=Backup
-outcome=Stopped waited_ms=12`; `event=late_close` where the database was closed late; how each log
-closed (`outcome=unknown` where that is not known); an `event=write` line for each write the
+outcome=Stopped waited_ms=12`; `event=late_close` where the database was closed late; how the log
+closed, as `event=log_close log=host` (`outcome=unknown` where that is not known); an `event=write` line for each write the
 shutdown waited for, with its status, code, whether its caller was answered and its `request_id`;
 how many there were (`event=writes`; the list is not claimed to be complete); what became of the
 database; `event=failed` where the shutdown or a panic is what failed the run, or the signal thread
@@ -172,7 +176,7 @@ detail=unfinished_work`, and closes nothing before they are done. If the service
 or a line of the report cannot be written, it exits with `4`, and after a panic with `6`; a failure
 while a refusal is being reported keeps the refusal's number. A service that was started is shut
 down after any failure, and the server does not exit before it has that shutdown's report. If the
-shutdown's coordinator panics twice, the server can exit with `7` without closing the logs or the
+shutdown's coordinator panics twice, the server can exit with `7` without closing the log or the
 database, saying so on standard error; committed data is kept, and log lines still queued can be
 lost. Once the database is open the server installs its log, on the stream `logging.destination`
 names, and the service's shutdown closes it before the database, waiting at most
@@ -250,10 +254,8 @@ let service: std::sync::Arc<grax_server::ExecutionService> =
 On any refusal in steps 3-4, the just-won claim from step 2 drops (RAII release), leaving the
 database idle for a later valid `start`. Past preflight, construction can still fail: spawning the
 dedicated writer thread is fallible under OS thread/resource exhaustion, surfaced as
-`Error::Storage(StorageError::Io)`; and building the default bounded log controller can fail with
-either `Error::Resource` (the governor's logging reservation couldn't be satisfied) or
-`Error::Storage(StorageError::Io)` (the log writer thread couldn't be spawned). Any of these
-failures likewise releases the claim (RAII) before returning `Arc<ExecutionService>`.
+`Error::Storage(StorageError::Io)`. Such a failure likewise releases the claim (RAII) before
+returning `Arc<ExecutionService>`.
 `start` **consumes `db` by value** — the service owns it. A caller that needs to keep observing
 the database after starting passes `db.clone()` first.
 
@@ -357,6 +359,8 @@ so an operator who sets `allow_insecure_remote = true` is explicitly acknowledgi
 listener is unauthenticated. A successful non-loopback bind emits exactly one `WARN` at bind time;
 a loopback bind never warns.
 
+An HTTP request whose client goes away before its answer has begun writes no access line.
+
 ## gRPC
 
 `GrpcAdapter::new(service, config)` implements the generated `Grax` trait
@@ -441,6 +445,9 @@ already past its commit point, so a committed write can never be falsely reporte
 - A statement is parsed on the one thread that also serves every request. While a very large one is
   parsed, no other request, health check or cancel is served. Keep statements small and pass data as
   parameters.
+- Planning a statement is not stopped by cancel or by its deadline, and takes much longer for a
+  large pattern with many conditions. A write, and a `PROFILE` of one, is planned while it holds the
+  single writer, so every other write waits for it.
 
 ## Concurrency and bounded resources
 
@@ -590,6 +597,14 @@ Dropping a service that was not shut down can block for up to one second while a
 long again while a metrics sample ends, so
 async callers should shut down first. After a drop during a stuck poll the database stays in use
 until the poll returns.
+
+In a service not started hosted, `maintenance` can stay among the reasons after the database is
+released, where a maintenance run ended between the last answer and the release.
+
+A program that runs the service under a log subscriber of its own: the event for a panic the server
+contains is written on the thread that runs the work, so a subscriber that blocks on it holds up
+that request and a shutdown that waits for it. The `grax-server` binary's log does not block: it
+drops events when it is full.
 
 ## Metrics
 
@@ -743,8 +758,10 @@ The time limits below are fixed: there is no setting for them.
 run first waits for the index scheduler's running tick, the write lane and the open reads, 30
 seconds together at most, and is refused as busy when that runs out. The run itself has no time
 limit. While it holds the write lane new reads are refused and writes wait, `CREATE INDEX` and `DROP
-INDEX` among them; a write that waits long can reach its deadline or find the queue full. Index
-building pauses for the whole run.
+INDEX` among them; a write that waits long can reach its deadline or find the queue full. A run
+stops the index scheduler from starting a tick and cancels the running one, which can still finish
+the step it is on while the run waits for it. From the end of that tick until the run returns, index
+building and the cleanup of dropped or failed indexes stay paused.
 
 While new reads are refused for a compaction, readiness answers `not ready` with `maintenance`. The
 wait for the write lane does not count, and a backup adds no reason. A hosted service's shutdown
@@ -766,9 +783,10 @@ The backup refuses no write; writes wait while it holds the write lane, and one 
 reach its deadline or find the queue full. On the database's own device that is for the engine's
 checkpoint; on another, or where the filesystem cannot link, for as long as every file takes to
 copy. So put `storage.backup_root` on the database's device and copy the finished backup elsewhere
-from there. Index building pauses for the whole backup. Free space is checked before anything is
-created, and a shortage fails the backup; the estimate is not a bound, so a backup can still run out
-of space.
+from there. A backup stops new ticks and cancels the running one as a compaction does, and building
+and that cleanup stay paused from the end of that tick until the backup returns. Free space is
+checked before anything is created, and a shortage fails the backup; the estimate is not a bound, so
+a backup can still run out of space.
 
 A cancelled backup leaves no destination. A failed one can keep a directory beside it or at the
 destination; the error's source says what is known, and what is kept is removed by hand. The log
@@ -783,6 +801,9 @@ The backup's directory is created with mode `0700`, so only the account the serv
 the data files inside a backup, and a linked file is one file with the database's.
 
 ### Copying a finished backup
+
+Copy a database only with the backup command. Copying the files of an open store by hand, or of one
+that was not closed cleanly, can lose the latest commits with no error.
 
 On the database's own device a backup shares files with the database, and a backup that has not left
 its disk does not protect against losing that disk. A finished backup that has not been opened since
@@ -806,7 +827,7 @@ ordinary error response.
 
 | `refusal` | What it says, and what to do |
 |---|---|
-| `already_running` | A compaction or a backup is running. Ask again when it has ended: `store_operator_in_progress` shows it. |
+| `already_running` | A compaction or a backup is running. Ask again when it has ended. `store_operator_in_progress` shows the ones the service started, not one started directly on the database. |
 | `busy_scheduler`, `busy_writer`, `busy_reads` | Compaction only: the index scheduler's tick, a write or an open read outlasted the 30 seconds. `writer_age` and `oldest_read_age` say how old they were. Ask again when the long work has ended. |
 | `write_queue_full` | Compaction only: too many writes were waiting. Ask again when fewer are. A backup which finds the queue full answers `failed` with code `BUSY`. |
 | `limit_reached` | The backup reached a limit: 30 seconds for the scheduler's tick and the write lane together, or one hour in all. A backup which cannot get the lane answers this, not a `busy_*` word. Ask again when writes are lighter; if copying takes the hour, put the backup root on the database's device. |
@@ -842,10 +863,11 @@ let clean = outcome.clean();
 ```
 
 The service runs the same nine steps, and a later step first finishes any work an earlier one left
-undone. `HostedOptions` limits the reader drain (30 s by default), each log's close (5 s), the wait
+undone. `HostedOptions` limits the reader drain (30 s by default), the host log's close (5 s), the wait
 for the listeners (30 s, one deadline for both) and the database close (`close_limits`; a close can
 overrun its limit and still succeed). Commits, the scheduler and the writer thread are waited for
-without limit. `adopt_host_log` hands the service the host's own log to close beside its own.
+without limit. `adopt_host_log` hands the service the host's own log, which the log step closes; the
+service has no log of its own.
 
 A hosted shutdown also seals the database for good, on every clone, a retained one included: a new
 compaction or backup is refused as cancelled and no index-building tick starts until a new open. It
@@ -872,9 +894,9 @@ What a run that could not finish leaves:
   from when admission closed.
 - **The database held elsewhere:** `release_status()` is `Refused`. Drop every other clone of the
   `Database` before shutting down.
-- **Durable work unfinished** (`durable_work_settled()` is `Some(false)`): no log is closed and the
-  database is not closed. `finish_durable_work()` retries the work, but closes and releases
-  nothing. `close_after_settlement()` finishes it and then closes the logs and the database; it
+- **Durable work unfinished** (`durable_work_settled()` is `Some(false)`): the log is not closed and
+  the database is not closed. `finish_durable_work()` retries the work, but closes and releases
+  nothing. `close_after_settlement()` finishes it and then closes the log and the database; it
   blocks, so call it off the async runtime. It can return `Unsettled` with nothing closed; call it
   again later.
 - **A log that did not close in time:** `log_outcomes()` says so, and its closing goes on in the

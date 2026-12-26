@@ -2370,6 +2370,7 @@ mod phase5_tests {
     /// that takes nothing for longer than a failed read is allowed.
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_grpc_read_keeps_its_code_when_the_response_is_cut() {
+        use crate::lifecycle::WorkClass;
         use crate::querylog_capture::{begin_session, TARGET_ACCESS, TARGET_KEY};
 
         const ROWS: usize = 4_000;
@@ -2427,14 +2428,33 @@ mod phase5_tests {
         sent.send_data(message.into(), true).expect("the request");
         let mut body = response.await.expect("a response").into_body();
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // A part of a message, whose capacity is not given back yet: the rest waits to be sent.
+        let bound = Duration::from_secs(60);
+        let first = tokio::time::timeout(bound, body.data())
+            .await
+            .expect("a piece in time")
+            .expect("a piece")
+            .expect("the stream was reset");
+        let lifecycle = service.shutdown_coordinator().lifecycle();
+        assert_eq!(lifecycle.registered_work_count(WorkClass::Reader), 1);
         let failed = crate::query_registry::QueryTerminalOutcome::Error(ErrorCode::IoError);
         service
             .claim_query_cause_for_test(&QueryHandle::from_wire(handle), failed)
             .expect("the read is still live");
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        // The watcher releases the read as it cuts the response, in one step of this one-threaded
+        // runtime.
+        tokio::time::timeout(bound, async {
+            while lifecycle.registered_work_count(WorkClass::Reader) != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the response is cut");
 
-        let mut data = Vec::new();
+        body.flow_control()
+            .release_capacity(first.len())
+            .expect("capacity");
+        let mut data = first.to_vec();
         while let Some(piece) = body.data().await {
             let piece = piece.expect("the stream was reset");
             body.flow_control()
@@ -2888,6 +2908,61 @@ mod phase5_tests {
         assert_eq!(
             dispatch_error_code(&registration, &error),
             ErrorCode::DeadlineExceeded
+        );
+    }
+
+    /// A read that ends in a status, not a last message, records it for a response cut while
+    /// earlier messages still wait.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_read_that_ends_in_a_status_records_it_for_its_response() {
+        use std::pin::Pin;
+
+        let db = TemporaryDatabase::create("status-recorded");
+        let service = ExecutionService::start_with_test_hooks(
+            db.clone(),
+            ServerConfig::default(),
+            TestHook::default(),
+            WriterHook::default(),
+        )
+        .expect("start service");
+        let write = db.storage().begin_write().expect("begin seed write");
+        let v = write.intern_propkey("v").expect("intern propkey");
+        let mut properties = grax_core::PropMap::new();
+        properties.insert(v, grax_core::Value::Str("x".repeat(8 * 1024)));
+        write
+            .create_node(Vec::new(), properties)
+            .expect("create node");
+        write.commit().expect("commit seed");
+        let config = GrpcConfig {
+            max_response_message_bytes: 4 * 1024,
+            ..GrpcConfig::default()
+        };
+        let mut stream = GrpcAdapter::new(Arc::clone(&service), config)
+            .run(Request::new(proto::RunRequest {
+                format_version: WIRE_VERSION.0,
+                statement: "MATCH (n) RETURN n.v AS v".to_owned(),
+                mode: proto::ExecutionMode::Read as i32,
+                query_handle: Some(proto::wire_query_handle_to_proto(
+                    &WireQueryHandle::from_bytes([63; 16]),
+                )),
+                ..Default::default()
+            }))
+            .await
+            .expect("a deferred stream")
+            .into_inner();
+
+        let status = loop {
+            let next = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await;
+            match next.expect("the read ends in a status") {
+                Ok(_) => {}
+                Err(status) => break status,
+            }
+        };
+
+        assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+        assert_eq!(
+            stream.access.progress.recorded_failure(),
+            Some(ErrorCode::ResponseBufferOverflow)
         );
     }
 
@@ -5056,7 +5131,6 @@ mod phase5_tests {
                         WriterHook::default(),
                         Lifecycle::new(),
                         Some(options),
-                        None,
                     )
                     .expect("hosted start");
                     let held = one_request_held_on_each(&service, arrived).await;

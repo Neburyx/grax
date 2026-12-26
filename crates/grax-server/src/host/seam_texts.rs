@@ -16,7 +16,7 @@ pub const STEP_FAILURE: &str = "selected failure of a shutdown step";
 pub const COORDINATOR_PANIC: &str = "selected panic of the shutdown coordinator";
 
 /// The failures of a start.
-pub const NAMES: [&str; 13] = [
+pub const NAMES: [&str; 12] = [
     "scheduler-fail",
     "scheduler-panic",
     "facade-refused",
@@ -26,7 +26,6 @@ pub const NAMES: [&str; 13] = [
     "grpc-line",
     "report-line",
     "service-claimed",
-    "service-capacity",
     "service-panic",
     "handover-panic",
     "serving-panic",

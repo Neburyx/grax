@@ -15,7 +15,7 @@ use super::{cargo_stdout, check_pinned, Violation};
 const PACKAGE: &str = "graxbench";
 
 /// Every target the package has, as (kind, name).
-const TARGETS: [(&str, &str); 43] = [
+const TARGETS: [(&str, &str); 44] = [
     ("lib", "graxbench"),
     ("bin", "db-space"),
     ("bin", "gen-csv"),
@@ -36,6 +36,7 @@ const TARGETS: [(&str, &str); 43] = [
     ("bin", "paired-driver"),
     ("example", "probe-edge-creation"),
     ("test", "end_to_end"),
+    ("test", "paired_runner"),
     ("test", "phase0_slice1_artifact_admission"),
     ("test", "phase6b_diff"),
     ("test", "phase6b_final_orchestration"),
@@ -246,7 +247,7 @@ mod tests {
             expected_shape()
         );
         let expected = expected_shape();
-        assert_eq!(expected.lines().count(), 43 + 11 + 1);
+        assert_eq!(expected.lines().count(), 44 + 11 + 1);
         assert!(!expected.contains(" requires "), "{expected}");
     }
 

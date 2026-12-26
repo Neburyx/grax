@@ -1151,36 +1151,49 @@ RunHeader{columns}  →  Rows{rows}*  (zero or more, each bounded)  →  Termina
 
 exactly one `header`, zero or more `rows`, then exactly one `terminal`. The terminal's `body` is
 exactly one of `TerminalStats` (a clean completion), `TerminalError{code, message}` (a sanitized
-mid-stream failure — a decoded error terminal is a failure, never treated as a partial
-success), or `TerminalReasonBody{reason, stats}` (an early, non-error completion tagged with one of
-five reasons: deadline, cancellation, disconnect, administrative termination, or commit-critical
-completion). The server emits `TerminalError` or `TerminalReasonBody` when an admitted read's winning
-outcome is an error or a reason, and `TerminalStats` for a clean one; the consumer accepts all three, rejecting
+mid-stream failure — a decoded error terminal is a failure, never treated as a partial success), or
+`TerminalReasonBody{reason, stats}` (an early, non-error completion tagged with one of five reasons:
+deadline, cancellation, disconnect, administrative termination, or commit-critical completion). The
+server emits `TerminalError` or `TerminalReasonBody` when an admitted read's winning outcome is an
+error or a reason, and `TerminalStats` for a clean one; the consumer accepts all three, rejecting
 only the grammar violations (empty stream, missing terminal, duplicate terminal, a record after the
-terminal). EVERY emitted read message —
-the `header`, each `rows`, and the `terminal` — is measured with `encoded_len` and bounded:
-one engine batch is split across as many `rows` messages as needed so every emitted message's
-encoded length stays within `min(GrpcConfig.max_response_message_bytes, service max batch bytes)`; a
-message that cannot fit (e.g. a long column alias in the `header`) is a `ResponseBufferOverflow` Status,
-never an oversized frame. The stream retains the current engine batch (and its governor reservation) until all of its
-rows have been converted and yielded, releasing on the next poll or on drop (ADR-058); it holds at most
-one engine batch plus one bounded message and adds **no** extra adapter queue — it rides HTTP/2 flow
-control plus the existing bounded engine channel. If a single row cannot fit its own bounded message,
-the stream ends with a `ResponseBufferOverflow` Status. A slow consumer stalls downstream polling; the
-already-bounded engine channel then applies the existing slow-client timeout/reclamation. A
-connection whose socket takes nothing for that timeout while the server has bytes for it is closed,
-with every call on it, over HTTP as over gRPC. While a listener is stopping, the limit on a blocked
-write is that timeout or a quarter of the transport join deadline, whichever is less, and a gRPC
-connection with no call the server is still working on, on which nothing moves for as long, is closed
-too. Client
-disconnect (body drop) drops the stream, which drops the read handle, cancels the producer, and
-releases its snapshot/permit/reservations. The effective normalized request deadline (from HTTP input,
-gRPC metadata/protobuf input, or server default) bounds BOTH the wait for
-an execution permit (a read still QUEUED behind saturated permits) and the first-columns wait: an
-expiry in either stage yields `DeadlineExceeded` and reclaims admission (the wait is cancelled; a
-still-running background producer retains its admission until it actually finishes). An expiry during
-streaming ends the stream with a terminal message of reason `deadline` and gRPC status OK: the rows
-received are partial, so a client must always read the terminal before treating them as complete.
+terminal). EVERY emitted read message — the `header`, each `rows`, and the `terminal` — is measured
+with `encoded_len` and bounded: one engine batch is split across as many `rows` messages as needed
+so every emitted message's encoded length stays within `min(GrpcConfig.max_response_message_bytes,
+service max batch bytes)`; a message that cannot fit (e.g. a long column alias in the `header`) is a
+`ResponseBufferOverflow` Status, never an oversized frame. The stream retains the current engine
+batch (and its governor reservation) until all of its rows have been converted and yielded,
+releasing on the next poll or on drop (ADR-058); it holds at most one engine batch plus one bounded
+message and adds **no** extra adapter queue — it rides HTTP/2 flow control plus the existing bounded
+engine channel. If a single row cannot fit its own bounded message, the stream ends with a
+`ResponseBufferOverflow` Status. A slow consumer stalls downstream polling. A streamed result, over
+HTTP or gRPC, whose next piece the client has not taken for the slow-client timeout (over HTTP/1, a
+quarter as long again after the socket last took bytes) releases its slots, memory and snapshot; a
+connection closed first ends the body short. Over HTTP the response then ends with a `cancelled`
+terminal, a `deadline` terminal once the deadline has passed, or the recorded outcome where another
+had already ended the query. Over gRPC the stream drops what it had still to send and, once the
+client makes room, ends with that terminal where all that had been handed over for sending had been
+sent, and otherwise with no terminal message and a gRPC status for what ended the read, a failed
+read's with its code, message and `ErrorDetail` as `status_for` builds them, `DEADLINE_EXCEEDED` for
+a deadline, `CANCELLED` for a cancel or for the client's own stall: it is never a complete result. A
+connection whose socket takes nothing for that timeout while the server has bytes for it is closed.
+So is an HTTP/2 connection, on either port, with calls that all wait for their client, of which the
+client takes nothing for that timeout. Until then a released stream holds a task, its stream state
+and at most two 16 KiB pieces. A connection has at most 200 streams open; further calls, a `Cancel`
+among them, wait in the client, so a program with that many open results cancels from a second
+connection or drops the streams. While a listener is stopping, the limit on a blocked write is that
+timeout or a quarter of the transport join deadline, whichever is less, and a connection with no
+call the server is still working on, on which nothing moves for as long, is closed too (pings and
+window updates of an HTTP/2 connection that has calls do not count as moving). Client disconnect
+(body drop) drops the stream, which drops the read handle, cancels the producer, and releases its
+snapshot/permit/reservations. The effective normalized request deadline (from HTTP input, gRPC
+metadata/protobuf input, or server default) bounds BOTH the wait for an execution permit (a read
+still QUEUED behind saturated permits) and the first-columns wait: an expiry in either stage yields
+`DeadlineExceeded` and reclaims admission (the wait is cancelled; a still-running background
+producer retains its admission until it actually finishes). An expiry during streaming ends the
+stream with a terminal message of reason `deadline` and gRPC status OK (unless the client had
+stopped taking it): the rows received are partial, so a client must always read the terminal before
+treating them as complete.
 
 A non-read result is exactly one terminal `RowBatch` carrying the echoed query handle plus
 `write_result`, `ddl_result`, `plan`, or `committed`, bounded by

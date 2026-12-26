@@ -34,13 +34,14 @@ pub const NAMES: [&str; 13] = [
 
 /// What acts on a server that has started: the listener's failures, the holds and the shutdown's
 /// failures.
-pub const SERVING_NAMES: [&str; 8] = [
+pub const SERVING_NAMES: [&str; 9] = [
     "listener-panic",
     "listener-join-fail",
     "hold-read",
     "hold-commit",
     "hold-maintenance",
     "hold-read-and-commit",
+    "hold-backup",
     "step-fail",
     "barrier-panic",
 ];

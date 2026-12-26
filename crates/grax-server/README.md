@@ -261,7 +261,7 @@ fingerprint):
 | `max_write_queue_depth` | `usize` | `256` | The bound on queued writes on the single writer lane. |
 | `batch_channel_capacity` | `usize` | `8` | The per-query bounded row-batch channel depth. |
 | `max_batch_bytes` | `usize` | `1 MiB` | The maximum serialized batch size, in bytes. Must not be zero. |
-| `slow_client_timeout` | `Duration` | `30s` | How long a connection may take nothing while there is something to send before it is closed, and how long a read may keep its row channel full before it is cancelled. Must not be zero. |
+| `slow_client_timeout` | `Duration` | `30s` | How long a response may wait for its client to take more of it before the read is released and, where nothing more is taken, the connection closed. For a read handle consumed directly, how long it may leave its row channel full. Must not be zero. |
 | `max_write_batch_size` | `usize` | `32` | The most queued plain writes committed as one; `1` turns this off. |
 | `max_retained_queries` | `usize` | `100,000` | The most finished queries remembered, so that a retry with the same handle is not run again. |
 | `default_query_deadline` | `Duration` | `30s` | The deadline of a query that asks for none. |
@@ -357,7 +357,7 @@ they refuse gets its request id and access line there:
 
 | RPC | Shape | Purpose |
 |---|---|---|
-| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch. A read cut off by its deadline or by cancel once it is streaming still ends with status OK: read the terminal before treating the rows as complete. Cut off before its first columns, it ends with `DEADLINE_EXCEEDED` or `CANCELLED` |
+| `Run` | server-streaming | Execute a query (read, write, or DDL); a read streams `Header → Rows* → Terminal`, a completed write/DDL yields one terminal batch. A read cut off by its deadline or by cancel once it is streaming still ends with status OK (unless the client had stopped taking it): read the terminal before treating the rows as complete. Cut off before its first columns, it ends with `DEADLINE_EXCEEDED` or `CANCELLED` |
 | `Schema` | unary | Enumerate the database schema |
 | `Health` | unary | Service health/introspection |
 | `Cancel` | unary | Cancel a query |
@@ -471,18 +471,41 @@ independently-tracked budgets.
 A buffered answer that is waiting to be sent is in neither count: of these, only `reserved_bytes()`
 shows it.
 
-A slow or disconnected client is reclaimed, never left holding a resource indefinitely, though
-reclamation timing differs by where in the lifecycle the read is: `slow_client_timeout` reclaims a
-stalled read's execution slot; a read cancelled **while still queued** (not yet holding an
-execution permit) releases its inflight permit and channel-slot reservation immediately, and the
-next FIFO waiter proceeds right away; a dropped handle on an **active** read cancels its token
-immediately, but the `spawn_blocking` producer is not force-abortable — it keeps its execution
-permit and snapshot until it observes the cancellation at its next checkpoint and unwinds, so that
-release is **eventual**, not instantaneous. Either way, no lock and no manual ticket table are
-involved. A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes,
-until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`. One
-case has no limit: over HTTP/2 on the HTTP port, a client that grants no flow-control window gives the
-server nothing to write, so the answer and its slot stay held for as long as it keeps the connection.
+A client that stops reading or disconnects does not hold a read indefinitely, though reclamation
+timing differs by where in the lifecycle the read is. A streamed result whose next piece the client
+has not taken for `slow_client_timeout` (over HTTP/1, a quarter as long again after the socket last
+took bytes) gives up its execution slot, inflight slot, memory and snapshot; one past its deadline,
+cancelled or failed does so within about a second. A released gRPC stream drops what it had still to
+send. Once the client makes room, it ends with its terminal message where all the server had handed
+over for sending had been sent, and otherwise with no terminal message and a gRPC status saying what
+ended the read: a failed read's own code and message, `DEADLINE_EXCEEDED` for a deadline,
+`CANCELLED` for a cancel or for a client that only stopped taking it. It is never a complete result.
+A read handle consumed directly is cancelled when its consumer leaves the row channel full for
+`slow_client_timeout`; the HTTP and gRPC transports do not apply that limit to the reads they
+stream. A read's buffered JSON answer keeps its inflight slot, and the charge for its own bytes,
+until it is sent; an answer that does not fit the memory ceiling is refused with `ResourceLimit`.
+
+A read cancelled **while still queued** (not yet holding an execution permit) releases its inflight
+permit and channel-slot reservation immediately, and the next FIFO waiter proceeds right away; a
+dropped handle on an **active** read cancels its token immediately, but the `spawn_blocking` producer
+is not force-abortable — it keeps its execution permit and snapshot until it observes the cancellation
+at its next checkpoint and unwinds, so that release is **eventual**, not instantaneous. Either way, no
+lock and no manual ticket table are involved.
+
+Over HTTP/2, on both ports, a connection on which every call waits for its client and the client
+takes nothing of any of them for `slow_client_timeout` is closed, so that what it holds is given
+back. A connection with no call stays open, and one with a call the server is still working on, or
+whose request body is still arriving, is not closed for this. The client must return flow-control
+credit within the limit: with a 2 MiB window, returned in halves, that is about 35 KiB/s at the
+default.
+
+Until its connection closes, a released stream still holds a task, its stream state and at most two
+16 KiB pieces of its response, with the encoder's buffer of up to one message where its last message
+had been sent whole. Only a streamed read is released: the single answer of a gRPC write or unary
+call that is not taken, beside a call that is still served, stays held, up to the response size cap,
+until the connection closes. Each connection, on either port, has at most 200 streams open, which
+bounds that. A further call waits in the client until one ends, a `Cancel` among them: a program
+with that many results open cancels from a second connection, or drops the streams.
 
 The listeners close a connection whose socket accepts nothing for `slow_client_timeout` while there
 is something to send, with every call on it. The limit is on what the socket accepts, not on what the
@@ -495,25 +518,21 @@ the floor is taken for one that has stopped: its connection is closed part-way t
 so it gets a body cut short (over HTTP) or a failed connection (over gRPC) instead of a complete
 result, and retrying at the same rate ends the same way. A longer `slow_client_timeout` lowers the
 floor, for a program that builds its own `ServerConfig`; the server binary has no setting for it and
-runs with 30 s. The row
-channel has a limit of its own: a read whose channel stays full for `slow_client_timeout` is cancelled
-even though its connection is kept, so a client that takes longer than that over one batch of large
-rows loses the read (at 256 KiB/s, a batch of 8 MiB at the default 30 s).
+runs with 30 s.
 
 Once a listener is stopping, the limit on a blocked write becomes `slow_client_timeout` or a quarter
-of the transport join deadline, whichever is less, and gRPC gains a second bound: a connection with
-no call the server is still working on, on which nothing moves for that long, is failed. A call whose
-client makes no room for its response does not count. The row channel's limit does not change.
+of the transport join deadline, whichever is less, and each listener gains a second bound: a
+connection with no call the server is still working on, on which nothing moves for that long, is
+failed (over HTTP/2, while it has calls, only what is taken of their answers counts: pings and
+window updates do not). A request is a call from its head on, so one whose body is still arriving
+counts; a call whose client makes no room for its response does not. The limits on releasing a read
+do not change.
 
 So the slowest client that is not cut is faster while stopping. At the defaults the bound is 7.5 s
-instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and
-220 KiB/s with a macOS client, from the same loopback measurements. Over gRPC the client must also
-return flow-control credit within the bound: with hyper's 2 MiB window, returned in 1 MiB steps, a
-client below about 140 KiB/s is cut part-way.
-
-The second bound is the gRPC listener's alone. The HTTP listener also speaks HTTP/2 and counts no
-calls there, so a client that is silent on such a connection can hold its shutdown until the join
-deadline.
+instead of 30 s, which raises the floor above fourfold: about 12 KiB/s with a Linux client and 220
+KiB/s with a macOS client, from the same loopback measurements. Over gRPC, and over HTTP/2 on the
+HTTP port, the client must also return flow-control credit within the bound: with hyper's 2 MiB
+window, returned in 1 MiB steps, a client below about 140 KiB/s is cut part-way.
 
 ## Lifecycle
 
@@ -744,6 +763,10 @@ beside the destination or, after the rename, a complete destination, and neither
 log is told of it. Remove a `.grax-copy-dir-*` or `.grax-destroy-*` directory only when no backup is
 running into that root: a running backup owns such a directory.
 
+The backup's directory is created with mode `0700`, so only the account the server runs as, and
+`root`, can read the files through it. Grax sets no mode on the backup root, which you create, or on
+the data files inside a backup, and a linked file is one file with the database's.
+
 ### Copying a finished backup
 
 On the database's own device a backup shares files with the database, and a backup that has not left
@@ -758,6 +781,26 @@ holds, as some files are not needed, or hold nothing the backup needs. Opening a
 all of it: damage inside a file can go unnoticed until that part is read, and the read then fails.
 Check a copy before relying on it by opening a further copy made from it: opening writes to the
 directory, and the copy that was opened is no longer one that may be copied this way.
+
+### When there is no report
+
+A request which passes the route's checks and gets no report names the reason in `refusal`
+(`spec/wire-format.md`, "Operator documents"), and in Rust the call returns a `CompactionError` or a
+`BackupError`. A request turned away by those checks (`403`, `413`, `415` or `400`) gets the
+ordinary error response.
+
+| `refusal` | What it says, and what to do |
+|---|---|
+| `already_running` | A compaction or a backup is running. Ask again when it has ended: `store_operator_in_progress` shows it. |
+| `busy_scheduler`, `busy_writer`, `busy_reads` | Compaction only: the index scheduler's tick, a write or an open read outlasted the 30 seconds. `writer_age` and `oldest_read_age` say how old they were. Ask again when the long work has ended. |
+| `write_queue_full` | Compaction only: too many writes were waiting. Ask again when fewer are. A backup which finds the queue full answers `failed` with code `BUSY`. |
+| `limit_reached` | The backup reached a limit: 30 seconds for the scheduler's tick and the write lane together, or one hour in all. A backup which cannot get the lane answers this, not a `busy_*` word. Ask again when writes are lighter; if copying takes the hour, put the backup root on the database's device. |
+| `cancelled` | A shutdown stopped the operation. No backup was made; a compaction had not begun its run. One stopped during its run answers with a report instead, `200` and `"end":"stopped"` over HTTP. |
+| `shutting_down` | The server is stopping and started nothing. |
+| `not_configured` | There is no backup root: set `storage.backup_root`. |
+| `invalid_label` | The label breaks the rule above. |
+| `destination_exists` | Something of that name is under the backup root already. Take another label, or remove it by hand once you know what it is. |
+| `failed` | Carries a `code` and no path. After a backup, look in the backup root as under "Backup": the server logs a warning, which names no path either. |
 
 ### What is logged and counted
 

@@ -1,5 +1,5 @@
-//! Holds for tests of the built server: a read, a commit or an index segment waits until the test
-//! lets it go. Compiled only with `host-selectors`.
+//! Holds for tests of the built server: a read, a commit, an index segment or a backup waits
+//! until the test lets it go. Compiled only with `host-selectors`.
 //!
 //! The control directory is `GRAX_HOST_HOLD_DIR`. When something has come to a hold the server
 //! writes `arrived-<hold>` there, and it lets go once it finds `release-<hold>`. A hold that is
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use grax_storage::{FaultPlan, SegmentGateForTest};
+use grax_storage::{FaultPlan, MaintenancePause, SegmentGateForTest};
 
 use super::seam_texts::HOLDS_THREAD;
 use super::Probes;
@@ -26,6 +26,7 @@ pub(super) struct Wanted {
     pub(super) read: bool,
     pub(super) commit: bool,
     pub(super) maintenance: bool,
+    pub(super) backup: bool,
 }
 
 /// One armed hold.
@@ -34,6 +35,8 @@ enum Hold {
     Read(OccupierHoldGuard),
     Commit(FaultPlan),
     Maintenance(SegmentGateForTest),
+    /// A backup that has the write lane.
+    Backup(MaintenancePause),
 }
 
 impl Hold {
@@ -42,6 +45,7 @@ impl Hold {
             Hold::Read(_) => "read",
             Hold::Commit(_) => "commit",
             Hold::Maintenance(_) => "maintenance",
+            Hold::Backup(_) => "backup",
         }
     }
 
@@ -50,6 +54,7 @@ impl Hold {
             Hold::Read(guard) => guard.parked() > 0,
             Hold::Commit(plan) => plan.blocked_commit_arrivals() > 0,
             Hold::Maintenance(gate) => gate.arrivals() > 0,
+            Hold::Backup(pause) => pause.wait_until_paused(Duration::ZERO),
         }
     }
 
@@ -58,14 +63,15 @@ impl Hold {
             Hold::Read(guard) => drop(guard),
             Hold::Commit(plan) => plan.release_blocked_commit(),
             Hold::Maintenance(gate) => gate.release(),
+            Hold::Backup(pause) => pause.release(),
         }
     }
 }
 
-/// Have the run hold what is `wanted`, with `directory` to say so in. Reads and commits are held
-/// from when the service serves, so that the start is not; index segments from the start.
+/// Have the run hold what is `wanted`, with `directory` to say so in. Reads, commits and backups
+/// are held from when the service serves, so that the start is not; index segments from the start.
 pub(super) fn arm(wanted: Wanted, directory: PathBuf, probes: &mut Probes) {
-    let plan = wanted.commit.then(FaultPlan::new);
+    let plan = (wanted.commit || wanted.backup).then(FaultPlan::new);
     probes.fault_plan.clone_from(&plan);
     let gate = Arc::new(Mutex::new(None));
     if wanted.maintenance {
@@ -82,8 +88,13 @@ pub(super) fn arm(wanted: Wanted, directory: PathBuf, probes: &mut Probes) {
             holds.push(Hold::Read(service.hold_reads_until_dropped()));
         }
         if let Some(plan) = plan {
-            plan.arm_blocked_commit();
-            holds.push(Hold::Commit(plan));
+            if wanted.backup {
+                holds.push(Hold::Backup(plan.arm_backup_pause()));
+            }
+            if wanted.commit {
+                plan.arm_blocked_commit();
+                holds.push(Hold::Commit(plan));
+            }
         }
         let gate = gate.lock().unwrap_or_else(PoisonError::into_inner).take();
         holds.extend(gate.map(Hold::Maintenance));

@@ -384,10 +384,15 @@ impl ServerReadBatch {
 /// path) the producer sends `Done` without claiming or retiring, and the consumer claims `Clean` or its
 /// response-encoding error once the complete response is (or cannot be) built, so the registry winner
 /// and the delivered response agree. Error terminals keep the producer claim under both policies.
+///
+/// `TransportProducer` is `Producer` for a response an HTTP or gRPC transport sends as it is
+/// produced. The transport releases a client that stops taking it, so the producer does not also
+/// cancel the read for leaving its row channel full.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ReadTerminalAuthority {
     #[default]
     Producer,
+    TransportProducer,
     BufferedConsumer,
 }
 
@@ -2131,6 +2136,8 @@ fn run_server_read(mut owner: StreamingReadUnwindOwner, #[cfg(test)] hook: TestH
                 tx: owner.row_tx.as_ref().expect("row sender is live"),
                 cancel: &owner.cancel,
                 slow_client_timeout: owner.slow_client_timeout,
+                watched_by_transport: owner.terminal_authority
+                    == ReadTerminalAuthority::TransportProducer,
                 full_since: None,
                 catalog: snapshot.catalog(),
                 governor: db.governor(),
@@ -2847,6 +2854,10 @@ struct ChannelChunkSink<'a, R: grax_storage::QueryReadProduct> {
     tx: &'a mpsc::Sender<ServerReadMessage>,
     cancel: &'a CancellationToken,
     slow_client_timeout: Duration,
+    /// Set for a response whose transport releases the read itself when its client takes nothing.
+    /// The channel then stays full for as long as a slow client takes over one large piece, which
+    /// says nothing about whether it is still taking it.
+    watched_by_transport: bool,
     /// Start of the current continuous-full interval, shared across columns and batch sends.
     full_since: Option<Instant>,
     catalog: grax_storage::RefCatalog<'a, R>,
@@ -2901,7 +2912,7 @@ impl<R: grax_storage::QueryReadProduct> ChannelChunkSink<'_, R> {
                         return false;
                     }
                     let started = *self.full_since.get_or_insert_with(Instant::now);
-                    if started.elapsed() >= self.slow_client_timeout {
+                    if started.elapsed() >= self.slow_client_timeout && !self.watched_by_transport {
                         self.cancel.cancel();
                         drop(returned_message);
                         return false;
@@ -3042,6 +3053,14 @@ impl ServerReadHandle {
             QueryTerminalOutcome::Reason(WireTerminalReason::Deadline),
             &self.cancel,
         );
+        self.cancel_on_drop = false;
+    }
+
+    /// End a read whose client is not taking the response: record `outcome` and signal the
+    /// producer. The caller drops the handle.
+    pub(crate) fn end_unread(&mut self, outcome: QueryTerminalOutcome) {
+        self.registration
+            .claim_cause_and_cancel(outcome, &self.cancel);
         self.cancel_on_drop = false;
     }
 

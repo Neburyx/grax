@@ -20,16 +20,32 @@ fn address(text: &str, protocol: &str) -> SocketAddr {
     line.expect("an address line").1.parse().unwrap()
 }
 
-/// Ask both listeners how they are.
-fn ask(text: &str) {
+/// The body answered to `GET path`.
+fn get(text: &str, path: &str) -> String {
     let bound = Duration::from_secs(20);
     let mut stream = TcpStream::connect_timeout(&address(text, "http"), bound).unwrap();
     stream.set_read_timeout(Some(bound)).unwrap();
-    let request = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
-    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+    let (_, body) = answer.split_once("\r\n\r\n").expect("a body");
+    body.to_owned()
+}
+
+/// Ask both listeners how they are.
+fn ask(text: &str) {
+    get(text, "/health");
+    let ready = get(text, "/ready");
+    assert!(ready.contains(r#""readiness":"ready""#), "{ready}");
+    let metrics = get(text, "/metrics");
+    for line in [
+        r#"store_readiness{state="ready"} 1"#,
+        r#"store_service_state{state="running"} 1"#,
+    ] {
+        assert!(metrics.lines().any(|found| found == line), "{metrics}");
+    }
     assert!(
         !h2::health(address(text, "grpc")).is_empty(),
         "no gRPC health"

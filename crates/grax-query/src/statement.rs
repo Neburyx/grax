@@ -385,7 +385,7 @@ pub struct ReturnItem {
 /// `UNWIND source AS name` — a segment-opening generator clause, legal only at ADR-082's two
 /// reserved positions: leading in the query's first segment/part, or immediately after a `WITH`
 /// boundary opening the next one. `source` is parsed here with the ordinary expression parser and
-/// carries no shape restriction of its own — Core-P6B ADR-083 (sub-slice 4a Story 2) owns which
+/// carries no shape restriction of its own — the binder owns which
 /// expression shapes bind. Execution belongs to `cap.a4.unwind.subset` and
 /// `cap.a4.plan_shape.unwind_generator`; this type owns syntax only.
 #[derive(Clone, Debug)]

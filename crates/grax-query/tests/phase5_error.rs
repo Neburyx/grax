@@ -1046,7 +1046,6 @@ mod phase5_error {
         WithItemNeedsAlias,
         VariableAlreadyBound,
         VarLengthNotAllowedInCreate,
-        UnsupportedUnwindSource,
         LabelTestOnNonEntity,
         Storage,
     }
@@ -1066,7 +1065,6 @@ mod phase5_error {
             BindError::VarLengthNotAllowedInCreate { .. } => {
                 BindVariantTag::VarLengthNotAllowedInCreate
             }
-            BindError::UnsupportedUnwindSource { .. } => BindVariantTag::UnsupportedUnwindSource,
             BindError::LabelTestOnNonEntity { .. } => BindVariantTag::LabelTestOnNonEntity,
             BindError::Storage(_) => BindVariantTag::Storage,
         }
@@ -1088,8 +1086,6 @@ mod phase5_error {
     const BIND_VAB_SPAN: Span = Span::new(851, 859);
 
     const BIND_VLC_SPAN: Span = Span::new(861, 868);
-
-    const BIND_UUS_SPAN: Span = Span::new(871, 878);
 
     const BIND_LTN_SPAN: Span = Span::new(901, 908);
 
@@ -1146,9 +1142,6 @@ mod phase5_error {
         let var_length_not_allowed = BindError::VarLengthNotAllowedInCreate {
             span: BIND_VLC_SPAN,
         };
-        let unsupported_unwind_source = BindError::UnsupportedUnwindSource {
-            span: BIND_UUS_SPAN,
-        };
         let label_test_on_non_entity = BindError::LabelTestOnNonEntity {
             span: BIND_LTN_SPAN,
         };
@@ -1170,7 +1163,7 @@ mod phase5_error {
             other => panic!("expected BindError::Storage(StorageError::Busy), got {other:?}"),
         }
 
-        let cases: [(&str, &BindError, BindVariantTag, ErrorCode, Vec<String>); 12] = [
+        let cases: [(&str, &BindError, BindVariantTag, ErrorCode, Vec<String>); 11] = [
             (
                 "UndefinedVariable",
                 &undefined_variable,
@@ -1235,13 +1228,6 @@ mod phase5_error {
                 vec![BIND_VLC_SPAN.to_string()],
             ),
             (
-                "UnsupportedUnwindSource",
-                &unsupported_unwind_source,
-                BindVariantTag::UnsupportedUnwindSource,
-                ErrorCode::UnsupportedStatement,
-                vec![BIND_UUS_SPAN.to_string()],
-            ),
-            (
                 "LabelTestOnNonEntity",
                 &label_test_on_non_entity,
                 BindVariantTag::LabelTestOnNonEntity,
@@ -1289,7 +1275,7 @@ mod phase5_error {
             }
         }
 
-        // Requirement 9: the eleven direct binder-owned leaf variants report no standard source;
+        // Requirement 9: the ten direct binder-owned leaf variants report no standard source;
         // the Storage wrapper is excluded from this leaf-only assertion (requirement 8).
         for (name, err) in [
             ("UndefinedVariable", &undefined_variable as &BindError),
@@ -1301,7 +1287,6 @@ mod phase5_error {
             ("WithItemNeedsAlias", &with_item_needs_alias),
             ("VariableAlreadyBound", &variable_already_bound),
             ("VarLengthNotAllowedInCreate", &var_length_not_allowed),
-            ("UnsupportedUnwindSource", &unsupported_unwind_source),
             ("LabelTestOnNonEntity", &label_test_on_non_entity),
         ] {
             assert!(
@@ -1311,11 +1296,11 @@ mod phase5_error {
         }
 
         // Requirement 4: the deliberate distribution -- one UndefinedVariable, one UnknownFunction,
-        // six InvalidQuery, two UnsupportedStatement, and the chosen delegated storage code once.
+        // six InvalidQuery, one UnsupportedStatement, and the chosen delegated storage code once.
         assert_eq!(
             code_counts.len(),
             6,
-            "exactly six distinct code kinds must appear across the twelve BindError variants"
+            "exactly six distinct code kinds must appear across the eleven BindError variants"
         );
         assert_eq!(
             code_counts.get(&ErrorCode::UndefinedVariable).copied(),
@@ -1335,9 +1320,8 @@ mod phase5_error {
         );
         assert_eq!(
             code_counts.get(&ErrorCode::UnsupportedStatement).copied(),
-            Some(2),
-            "PatternNotConnected and UnsupportedUnwindSource must be the only two \
-         UnsupportedStatement cases"
+            Some(1),
+            "PatternNotConnected must be the sole UnsupportedStatement case"
         );
         assert_eq!(
             code_counts.get(&ErrorCode::TypeError).copied(),
@@ -2373,7 +2357,9 @@ mod phase5_error {
         match err {
             ExecError::UnknownParameter(_) => ExecVariantTag::UnknownParameter,
             ExecError::InvalidSkipLimit(_) => ExecVariantTag::InvalidSkipLimit,
-            ExecError::Unsupported(_) | ExecError::HiddenSortName(_) => ExecVariantTag::Unsupported,
+            ExecError::Unsupported(_)
+            | ExecError::MissingIndex(_)
+            | ExecError::HiddenSortName(_) => ExecVariantTag::Unsupported,
             ExecError::DdlRequiresAutoCommit => ExecVariantTag::DdlRequiresAutoCommit,
             ExecError::Traverse(_) => ExecVariantTag::Traverse,
             ExecError::Storage(_) => ExecVariantTag::Storage,

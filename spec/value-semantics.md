@@ -107,8 +107,8 @@ no-coercion rule):
 
 **Overflow / precision:** comparison and index encoding never do arithmetic, so they never overflow.
 Integer `+ - * / %` and negation can overflow, and integer division or remainder can be by zero. In a
-statement that writes, such a value in a write clause or a `WITH` item fails the statement, which then
-changes nothing; so does an operator or function given a value of the wrong type. The exceptions: `sum`
+statement that writes, such a value in a write clause, a `WITH` item or an `UNWIND` source fails the
+statement, which then changes nothing; so does an operator or function given a value of the wrong type. The exceptions: `sum`
 and `avg` skip values that are not numbers; `IN`, `=` and `<>` do not fail; and `<`, `<=`,
 `>`, `>=`, `STARTS WITH`, `ENDS WITH` and `CONTAINS` give `NULL` for other types in a write too
 (`SET n.p = 1 < 'a'` removes `n.p`, as `SET n.p = null` does). A sort key of a `WITH`

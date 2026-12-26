@@ -3,7 +3,13 @@
 
 use std::collections::BTreeMap;
 
+use grax::ErrorCode;
+
 use crate::*;
+
+/// Variable-length paths over many relationships give rows without end; such a statement is
+/// left out before the store is asked.
+const MOST_ROWS: usize = 2000;
 
 #[derive(Clone)]
 pub struct Row {
@@ -52,6 +58,11 @@ impl Graph {
             Cond::Either(a, b) => match (self.holds(row, a), self.holds(row, b)) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
                 (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            Cond::Both(a, b) => match (self.holds(row, a), self.holds(row, b)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
                 _ => None,
             },
         }
@@ -133,6 +144,9 @@ impl Graph {
         at: Option<usize>,
         out: &mut Vec<Row>,
     ) {
+        if out.len() > MOST_ROWS {
+            return;
+        }
         let Some(path) = clause.paths.get(p) else {
             if self.accepts(row, clause) {
                 out.push(row.clone());
@@ -198,9 +212,13 @@ impl Graph {
     }
 
     /// Runs the statement over this graph: the sorted rows it returns and whether any row reached
-    /// its end. `Err` is a refused `DELETE`. `reverse` takes the rows in the other order, to find
+    /// its end. `Err` is the error the statement must fail with. `reverse` takes the rows in the other order, to find
     /// statements whose outcome depends on it.
-    pub fn evaluate(&mut self, stmt: &Stmt, reverse: bool) -> Result<(Vec<Vec<V>>, bool), ()> {
+    pub fn evaluate(
+        &mut self,
+        stmt: &Stmt,
+        reverse: bool,
+    ) -> Result<(Vec<Vec<V>>, bool), ErrorCode> {
         let mut rows = vec![Row::default()];
         for part in &stmt.parts {
             for clause in &part.clauses {
@@ -210,11 +228,15 @@ impl Graph {
                     self.match_clause(row, clause, &mut next);
                 }
                 rows = next;
+                if rows.len() > MOST_ROWS {
+                    self.huge = true;
+                    return Ok((Vec::new(), false));
+                }
             }
             if reverse {
                 rows.reverse();
             }
-            self.write(&part.writes, &rows)?;
+            self.write(&part.writes, &mut rows)?;
             if let Some(with) = &part.with {
                 rows = self.project(with, &rows);
             }
@@ -289,12 +311,12 @@ impl Graph {
         out
     }
 
-    /// Applies the writes to every row, clause by clause. `Err` is a refused `DELETE`.
-    pub fn write(&mut self, writes: &[Write], rows: &[Row]) -> Result<(), ()> {
+    /// Applies the writes to every row, clause by clause. `Err` is the error the statement must fail with.
+    pub fn write(&mut self, writes: &[Write], rows: &mut [Row]) -> Result<(), ErrorCode> {
         for write in writes {
             // What this clause has given each property: two values would make the order count.
             let mut given: BTreeMap<(usize, &str), V> = BTreeMap::new();
-            for row in rows {
+            for row in rows.iter_mut() {
                 let target = |v: &usize| row.nodes[*v];
                 match write {
                     Write::Set(a, key, operand, plus_one) => {
@@ -302,7 +324,8 @@ impl Graph {
                         if *plus_one {
                             value = match value {
                                 V::Int(i) => V::Int(i + 1),
-                                _ => V::Null,
+                                V::Null => V::Null,
+                                V::List(_) => return Err(ErrorCode::TypeError),
                             };
                         }
                         if let Some(node) = target(a) {
@@ -327,6 +350,11 @@ impl Graph {
                             }
                         }
                     }
+                    Write::Declare(a, label, k) => {
+                        let end = End::New(vec![label], vec![("k", Operand::Lit(V::Int(*k)))]);
+                        let created = self.create(row, &end);
+                        row.nodes[*a] = created;
+                    }
                     Write::DeleteRel(r) => {
                         if let Some(&r) = row.rels.get(r) {
                             self.rels[r] = None;
@@ -337,7 +365,7 @@ impl Graph {
                         for rel in &mut self.rels {
                             if rel.as_ref().is_some_and(|r| r.from == n || r.to == n) {
                                 if !detach {
-                                    return Err(());
+                                    return Err(ErrorCode::NodeHasEdges);
                                 }
                                 *rel = None;
                             }

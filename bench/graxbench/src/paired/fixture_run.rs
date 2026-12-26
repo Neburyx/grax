@@ -1828,6 +1828,14 @@ mod tests {
             said(|r| r.cell["settings"]["log_flush_trigger_bytes"] = json!(1 << 20)),
             "the base was loaded with other settings than the run's"
         );
+        // What the base was loaded with is told by the proof, and a record with neither is refused.
+        assert_eq!(made.loaded_with, None);
+        let mut neither = record.clone();
+        neither.base_proof = None;
+        assert_eq!(
+            neither.check().unwrap_err(),
+            "not a record: the base was not loaded with the cell's settings from its input"
+        );
         let mut unmarked = record.clone();
         unmarked.store_mark = None;
         assert!(unmarked.check().is_err());

@@ -41,11 +41,12 @@ use grax_topology::{StoreProductTopology, Topology};
 use grax_traverse::{
     map_write_error, AfterWrites, AggColumn, AggKind, Aggregate, AllNodesScan, AppliedSeekFn,
     ApplySeek, ApplyUnwind, BoundSet, Caps, CollectProfile, Create, CreateEdgeSpec, CreateNodeSpec,
-    Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IntoTarget,
-    ItemFn, LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId, Operator,
-    Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec, ResultRow,
-    ScopeMark, SetItemSpec, SetProp, SingleRow, Skip, Sort, SortColumn, Timed, TraverseError,
-    UnwindExpr, UnwindSource, VarLengthExpand, VarTarget, WriteClause,
+    Delete, Distinct, Eager, ExecCtx, Expand, ExpandInto, Filter, Frame, GroupColumn, IndexSeek,
+    IntoTarget, ItemFn, LabelScan, Limit, MaterializeResults, NoProfile, NodesByIds, OpId,
+    Operator, Predicate as KeepFn, ProfileSink, Project, ProjectFn, Remove, RemoveItemSpec,
+    ResultRow, ScopeMark, SeekCandidates, SeekOpenFn, SetItemSpec, SetProp, SingleRow, Skip, Sort,
+    SortColumn, Timed, TraverseError, UnwindExpr, UnwindSource, VarLengthExpand, VarTarget,
+    WriteClause,
 };
 
 use crate::ast::{Expr, ExprKind};
@@ -226,13 +227,12 @@ enum Check {
     Never,
 }
 
-/// Core-P6B sub-slice 1c: converts a [`grax_index::IndexError`] into a [`TraverseError`] for
-/// `ApplySeek`'s own per-row seek closure, which (unlike `compile_index_seek`, running at compile
-/// time inside a function returning [`ExecError`], which already has its own dedicated
-/// `ExecError::Index` variant) executes inside a `grax_traverse::Operator::next()` body and can only
-/// return `TraverseError` — a type `grax-traverse` owns and which must never gain a dependency on
-/// `grax-index`. `IndexError::
-/// Storage` converts losslessly via the identical `StorageError` both error types already wrap.
+/// Converts a [`grax_index::IndexError`] into a [`TraverseError`]: in `ApplySeek`'s per-row
+/// closure, in the driving [`IndexSeek`]'s open and reads, and for the errors of `build_set`'s
+/// iterator (its open uses `?` directly). An `Operator::next()` body can only return
+/// `TraverseError`, a type `grax-traverse` owns and which must never gain a dependency on
+/// `grax-index`. `IndexError::Storage` converts losslessly via the identical `StorageError` both
+/// error types already wrap.
 /// `IndexError::Encoding` (a corrupted on-disk index — effectively unreachable in correct operation)
 /// reuses `TraverseError::Dangling`'s own already-documented "impossible invariant, classify as
 /// `InternalError`" bucket rather than inventing a new variant (and a new cross-layer dependency)
@@ -2711,8 +2711,8 @@ where
     governor: &'t MemoryGovernor,
     caps: Caps,
     /// The same sink `ExecCtx` drives the compiled tree with — needed here too because the
-    /// index-seek/build-set candidate count (`Compiler::compile_index_seek`/`build_set`) is worked
-    /// out entirely at compile time, before any operator exists to record it from inside `next()`.
+    /// build-set candidate count (`Compiler::build_set`) is worked out entirely at compile time,
+    /// before the id of the expansion operator that consumes the set is allocated.
     /// Lifetime `'p`, independent of `'t` — see [`compile_query`]'s doc on why.
     profile: &'p P,
     /// `Some` only when compiling via [`execute_write`] — the handle a write-clause `PhysicalPlan`
@@ -2946,8 +2946,11 @@ where
         Box::new(write)
     }
 
-    /// A seek whose candidates are collected during compilation reads the store before any write
-    /// has run. The planner puts none after a write clause; a plan that has one is refused.
+    /// Each write exhausts or drops its driving cursors before changing the graph, because it first
+    /// drains its input. Compiling a write may intern its new names before that. This check covers
+    /// the driving seek and `build_set`, which the planner puts before every write clause; a plan
+    /// with one after a write clause is refused. `ApplySeek` compiles its applied side apart and
+    /// opens it row by row, so after a write clause it reads what was written.
     fn refuse_seek_after_write(&self) -> Result<(), ExecError> {
         if self.writes.is_empty() {
             return Ok(());
@@ -3471,17 +3474,14 @@ where
         })
     }
 
-    /// An `IndexSeekScan` compiles to a `NodesByIds` over the eagerly-collected seek candidates
-    /// (ADR-050: the seek is a *candidate generator*; the caller re-applies the original predicate
-    /// as a residual — done by `node_checks`, since the seek's `prop_filters` entry is retained).
-    /// If the index is no longer `Online` at execution time, fall back to a `LabelScan` on the key's
-    /// label (the residual predicate still prunes) — conservatively slower, never wrong (ADR-068).
+    /// An `IndexSeekScan` compiles to an [`IndexSeek`] over the seek's candidates (ADR-050: the
+    /// seek is a *candidate generator*; the caller re-applies the original predicate as a residual —
+    /// done by `node_checks`, since the seek's `prop_filters` entry is retained). If the index is no
+    /// longer `Online` at execution time, fall back to a `LabelScan` on the key's label (the residual
+    /// predicate still prunes) — conservatively slower, never wrong (ADR-068).
     ///
-    /// The seek's candidate collection happens **here**, eagerly, before any operator in the tree
-    /// exists — so "index candidates examined" (ADR-064's db-hit) is recorded directly against the
-    /// `NodesByIds` id this call is about to allocate, not via a hook inside some operator's
-    /// `next()` the way `Expand`'s adjacency-entry work is (there is no such hook to call: by the
-    /// time `NodesByIds::next` runs, the candidates are already a plain, already-filtered `Vec`).
+    /// The index and its bounds are resolved here; the cursor is opened and read only as the plan is
+    /// pulled, so each candidate examined is one unit of work (ADR-064's "db-hit") as it is read.
     fn compile_index_seek(
         &mut self,
         group: usize,
@@ -3500,11 +3500,16 @@ where
             selected,
         )? {
             ResolvedSeek::Prepared(prepared) => {
-                let seek = prepared.open(self.view, Some(self.governor))?;
-                let ids = seek.collect::<Result<Vec<_>, _>>()?;
+                let view = self.view;
+                let open: SeekOpenFn<'t, P> = Box::new(move |ctx: &ExecCtx<'_, P>| {
+                    let cursor = prepared
+                        .open(view, Some(ctx.governor))
+                        .map_err(index_error_to_traverse)?;
+                    let candidates = cursor.map(|r| r.map_err(index_error_to_traverse));
+                    Ok(Box::new(candidates) as SeekCandidates<'t>)
+                });
                 let id = self.fresh_id_for(group);
-                self.profile.record_work(id, ids.len() as u64);
-                Ok(self.maybe_timed(id, Box::new(NodesByIds::new(id, ids, slot))))
+                Ok(self.maybe_timed(id, Box::new(IndexSeek::new(id, slot, open))))
             }
             ResolvedSeek::ProvablyEmpty => {
                 let id = self.fresh_id_for(group);
@@ -3529,7 +3534,7 @@ where
     /// Charges the candidate count as work against `group`'s own eventual `ExpandInto`/
     /// `VarLengthExpand` id — this build happens *before* that id is allocated, so it is recorded via
     /// a synthetic id reserved in `group` right here rather than threading the not-yet-existent id
-    /// backward (mirroring `compile_index_seek`'s direct-record approach, just one call earlier).
+    /// backward.
     fn build_set(
         &mut self,
         group: usize,

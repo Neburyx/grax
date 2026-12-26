@@ -18,6 +18,7 @@ pub enum BootstrapSchemaVersion {
 pub struct BootstrapServerLayer {
     listen: Option<SocketAddr>,
     grpc_listen: Option<SocketAddr>,
+    slow_client_timeout_ms: Option<u64>,
 }
 
 impl BootstrapServerLayer {
@@ -26,7 +27,19 @@ impl BootstrapServerLayer {
         Self {
             listen,
             grpc_listen: None,
+            slow_client_timeout_ms: None,
         }
+    }
+
+    /// The same section with a selected limit, in milliseconds, on a client that takes nothing.
+    pub fn with_slow_client_timeout_ms(mut self, value: Option<u64>) -> Self {
+        self.slow_client_timeout_ms = value;
+        self
+    }
+
+    /// The selected slow-client limit in milliseconds, if supplied.
+    pub fn slow_client_timeout_ms(&self) -> Option<u64> {
+        self.slow_client_timeout_ms
     }
 
     /// The same section with a selected gRPC listener address.
@@ -367,6 +380,7 @@ pub(crate) struct BootstrapConfig {
     pub(super) listen: SocketAddr,
     pub(super) grpc_listen: SocketAddr,
     pub(super) close_time_limit: Duration,
+    pub(super) slow_client_timeout: Duration,
     /// As configured until validation, which replaces it with its resolved form.
     pub(super) backup_root: Option<PathBuf>,
     pub(super) logging: BootstrapLogging,
@@ -395,6 +409,7 @@ impl BootstrapConfig {
             max_query_deadline,
             shutdown: super::defaults::DEFAULT_SHUTDOWN_LIMITS,
             close_time_limit: super::defaults::DEFAULT_CLOSE_TIME_LIMIT,
+            slow_client_timeout: super::defaults::DEFAULT_SLOW_CLIENT_TIMEOUT,
             backup_root: None,
         }
     }

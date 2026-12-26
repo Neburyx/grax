@@ -36,8 +36,11 @@ expect 0 "every route without the filter" "$probe" run plain "$work"
 expect 0 "every route under the filter" \
     "$launcher" --report "$work/report" -- "$probe" run filtered "$work"
 expect 0 "the report shows one more filter" \
-    awk 'NR == 1 && $1 == "syncfilter" && $2 == 1 && $3 == "seccomp_filters" && $5 == $4 + 1 { ok = 1 }
+    awk 'NR == 1 && NF == 7 && $1 == "syncfilter" && $2 == 2 && $3 == "seccomp_filters" &&
+             $5 == $4 + 1 && $6 == "pid" { ok = 1 }
          END { exit !(ok && NR == 1) }' "$work/report"
+named() { [[ "$("$launcher" --report "$work/own" -- /bin/sh -c 'echo $$')" == "$(cut -d' ' -f7 "$work/own")" ]]; }
+expect 0 "the report names the process the program runs in" named
 
 expect 0 "no thread is filtered without the launcher" "$probe" threads plain
 expect 0 "every thread is filtered under it" "$launcher" -- "$probe" threads filtered

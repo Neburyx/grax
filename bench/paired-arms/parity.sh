@@ -20,8 +20,7 @@ redb_readback_commit=fe3a63f8bf1ce04959c0116db1780f678b35e020
 
 # Every package two lock files both hold must be at a version the first one holds.
 locks_agree() {
-    # The observer's own hasher asks for this one; the root builds a later line of it.
-    awk -v allowed="cpufeatures 0.2.17" '
+    awk '
         FNR == 1 { file++; name = "" }
         $1 == "[[package]]" { name = "" }
         $1 == "name" { name = $3; gsub(/"/, "", name) }
@@ -31,7 +30,7 @@ locks_agree() {
             if (file == 1) { held[name] = 1; root[name " " version] = 1 }
             else if (held[name]) {
                 shared++
-                if (!root[name " " version] && name " " version != allowed) {
+                if (!root[name " " version]) {
                     print "parity.sh: the root lock holds no " name " " version
                     differs = 1
                 }

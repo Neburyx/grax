@@ -32,11 +32,11 @@ check() { # what, pass or fail, name and version pairs of the other lock
 lock "$work/root" a 1.0.0 b 2.0.0 b 3.0.0 cpufeatures 0.3.1
 check "one of the root's versions" pass a 1.0.0 b 3.0.0
 check "a package the root has not" pass a 1.0.0 z 9.9.9
+check "the root's version of cpufeatures" pass cpufeatures 0.3.1
 check "another version" fail a 1.0.1
 check "a version the root holds of another package" fail a 2.0.0
 check "one differing among agreeing" fail a 1.0.0 b 4.0.0
-check "the one version excepted" pass a 1.0.0 cpufeatures 0.2.17
-check "another version of the excepted package" fail a 1.0.0 cpufeatures 0.2.18
+check "no package is excepted" fail a 1.0.0 cpufeatures 0.2.17
 check "nothing shared" fail z 9.9.9
 
 echo "failures: $failures"

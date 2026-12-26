@@ -1,4 +1,6 @@
-//! The Python tests, which no cargo leg runs. They use the standard library only.
+//! The Python tests. Cargo's test legs run only some of them, `bench/py/test_write_*.py` through
+//! `bench/graxbench/tests/write_verdicts.rs`, so all are listed and run here too. They use the
+//! standard library only.
 //!
 //! The count of a file is the tests it ran and did not skip. Some tests are skipped below a Python
 //! version, so the count depends on the interpreter: an older one than the machine's that filled
@@ -8,7 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 /// The test files, relative to the workspace root. Each is run as a script, so a missing file fails.
-pub const TEST_FILES: [&str; 8] = [
+pub const TEST_FILES: [&str; 16] = [
     "bench/py/test_claim_sweep.py",
     "bench/py/test_run_admit.py",
     "bench/py/test_run_attempts.py",
@@ -16,6 +18,14 @@ pub const TEST_FILES: [&str; 8] = [
     "bench/py/test_run_plan.py",
     "bench/py/test_run_sets.py",
     "bench/py/test_run_shapes.py",
+    "bench/py/test_write_collect.py",
+    "bench/py/test_write_conform.py",
+    "bench/py/test_write_flags.py",
+    "bench/py/test_write_hypothesis.py",
+    "bench/py/test_write_lists.py",
+    "bench/py/test_write_report.py",
+    "bench/py/test_write_rows.py",
+    "bench/py/test_write_runs.py",
     "scripts/test_grax_load.py",
 ];
 

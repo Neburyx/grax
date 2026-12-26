@@ -5,8 +5,14 @@
 # survives, stores the same rows in a store of its engine's shape, has every thread filtered, takes
 # no route to disk but the listed sync calls, and (RocksDB) flushed and compacted on its own. It
 # prints a hash of the rows, for comparing builds, and RocksDB's flushes and compactions by reason.
-# The filter's own answers are not checked here: bench/syncshim/test.sh does that. Linux only; needs strace. Its output
-# holds no timing, and the stores, traces and engine logs it makes are removed.
+# Then the runs a measurement is made of, under the filter and `strace`: the generated stream's and
+# the fixture's reads. A memory scenario is run with disk waits, so never under the filter; the one
+# that runs a full compaction, with a thread that samples beside it, is traced without it. The filter's
+# own answers are tested by bench/syncshim/test.sh, which is a step of this run, on the folder that
+# build.sh made and that holds LAUNCHER. Linux only; needs strace. Its output holds no timing, and
+# the stores, traces and engine logs it makes are removed. The traced runs are `check` runs, so what
+# only `measure` does (the sampler beside a post-burst read, the disk and memory readings) is not
+# traced; the filter binds it all the same, since the threads of a filtered process inherit it.
 #
 # When every check has passed, and only then, it writes WORK_FOLDER/filter-proof-ARM.json: the proof
 # that `measure` asks of a filtered run, for this driver, this launcher and this machine. That file
@@ -91,6 +97,20 @@ reasons() {
 least_threads=1
 [[ $arm == rocksdb ]] && least_threads=2
 
+# What check-trace.awk asks of a trace, and that it could read every call of it.
+traced() { # trace
+    local told status
+    told=$(awk -f "$here/check-trace.awk" "$1")
+    status=$?
+    printf '%s\n' "$told"
+    [[ $status -eq 0 ]] && grep -qx 'unreadable 0' <<<"$told"
+}
+
+folder=$(dirname "$launcher")
+check "the launcher is that of the folder its tests run on" \
+    test "$(file_hash "$folder/syncfilter")" = "$launcher_hash"
+check "the launcher passes its own tests" bash "$here/../syncshim/test.sh" "$folder"
+
 for mode in plain filtered; do
     command=("$driver" exercise "$work/$mode-store" "$cache" "$groups" "$per_group" "$payload")
     [[ $mode == filtered ]] && command=("$launcher" --report "$work/report" -- "${command[@]}")
@@ -106,8 +126,7 @@ for mode in plain filtered; do
     check "$mode: thread modes" \
         threads "$work/$mode.err" "$([[ $mode == filtered ]] && echo 1 || echo 0)" "$least_threads"
     grep '^threads' "$work/$mode.err"
-    check "$mode: no route to disk but the listed sync calls" \
-        awk -f "$here/check-trace.awk" "$work/$mode.trace"
+    check "$mode: no route to disk but the listed sync calls" traced "$work/$mode.trace"
     if [[ $arm == rocksdb ]]; then
         check "$mode: a flush of the engine's own" \
             logged "$work/$mode-store" '"event": "flush_started".*"flush_reason": "Write Buffer'
@@ -152,8 +171,14 @@ check "check: nothing unfinished is left" test ! -e "$work/record.part"
 if [[ $arm == rocksdb ]]; then
     check "check: it keeps a copy of the engine's log" test -s "$work/check-engine-log"
 fi
-check "check: no route to disk but the listed sync calls" \
-    awk -f "$here/check-trace.awk" "$work/check.trace"
+check "check: no route to disk but the listed sync calls" traced "$work/check.trace"
+# The report that run left names its process; a later one under as many filters is another.
+timeout -k 10 1800 "$launcher" -- "$driver" check "$work/no-store" "$work/run.json" \
+    "$work/expected.json" </dev/null >"$work/other.out" 2>&1
+check "check: a run that names another process's report fails" test $? -ne 0
+check "check: for the process, with no store made" \
+    grep -q 'report is of another process' "$work/other.out"
+check "check: and opens nothing" test ! -e "$work/no-store"
 # The launcher and the driver each refuse to write over a file of the run before.
 rm -f "$work/record" "$work/check-report" "$work/check-engine-log"
 under_filter[6]=$work/unanswered-store
@@ -164,7 +189,94 @@ check "check: and failed for want of the answer" \
     grep -q 'the runner did not say to go on' "$work/check.err"
 check "check: and publishes nothing" test ! -e "$work/record"
 
-check "the launcher installed its filter" grep -q '^syncfilter 1 seccomp_filters ' "$work/report"
+# The fixture's runs: one prepared store of a base, and for each run a copy of it, checked and then
+# run, under the filter where it is one of a cell without disk waits. The copy is not made by the
+# process a measurement is made of; it is traced all the same. Each base is small; the one that
+# flushes does so under the smallest log trigger.
+fixture_file() { # file, base, warm, phases, supplied, disk waits
+    local input trigger=536870912
+    case $2 in
+    complete) input='"fixture":"tiny","base":"complete","loaded":90' ;;
+    burst) input='"fixture":"tiny","base":"burst","loaded":63' ;;
+    flush) input='"fixture":"tiny_flush","base":"burst","loaded":63' trigger=1048576 ;;
+    esac
+    cat >"$1" <<END
+{"scope":"proof","repetition":0,"session":"proof","binary_sha256":"$driver_hash",
+ "cell":{"name":"proof","warm":$3,"disk_waits":$6,
+  "settings":{"store_cache_bytes":$cache,"total_ceiling_bytes":1073741824,
+   "write_buffer_percent":25,"log_flush_trigger_bytes":$trigger},
+  "input":{$input,"edges_per_commit":16},
+  "phases":[$4]},
+ "supplied":{$5}}
+END
+}
+
+prepared() { # base
+    [[ ! -e $work/$1-base-proof ]] || return 0
+    fixture_file "$work/$1.json" "$1" false "" "" true
+    timeout -k 10 1800 "$driver" prepare "$work/$1-prepared" "$work/$1.json" "$work/$1-base-proof"
+}
+
+fixture_run() { # name, base, warm, phases, filtered or plain
+    local run=$work/$1 status waits=false launched supplied
+    mkdir "$run" || exit 1
+    supplied="\"base_proof\":\"$work/$2-base-proof\",\"base_check\":\"$run/base-check\",
+  \"record\":\"$run/record\",\"series\":\"$run/series\",\"engine_log\":\"$run/engine-log\""
+    launched=("$launcher" --report "$run/report" --)
+    if [[ $5 == filtered ]]; then
+        supplied+=",\"launcher\":{\"report\":\"$run/report\",\"sha256\":\"$launcher_hash\"}"
+    else
+        waits=true launched=()
+    fi
+    fixture_file "$run/run.json" "$2" "$3" "$4" "$supplied" "$waits"
+    prepared "$2" 2>"$run/err" &&
+        timeout -k 10 1800 strace -f -qq -o "$run/copy.trace" \
+            "$launcher" --report "$run/copy-report" -- \
+            "$driver" restore "$work/$2-prepared" "$run/store" >/dev/null 2>>"$run/err" &&
+        "$driver" expect "$run/run.json" >"$run/expected.json" 2>>"$run/err" &&
+        "$driver" verify "$run/store" "$run/run.json" "$run/expected.json" \
+            >"$run/base-check" 2>>"$run/err"
+    check "$1: a copy of a prepared store is made and checked" test $? -eq 0
+    check "$1: the copy takes no route to disk but the listed sync calls" traced "$run/copy.trace"
+    # An empty list is unset to older shells.
+    echo continue | timeout -k 10 1800 strace -f -qq -o "$run/trace" \
+        ${launched[@]+"${launched[@]}"} "$driver" check "$run/store" "$run/run.json" "$run/expected.json" \
+        >"$run/out" 2>>"$run/err"
+    status=$?
+    check "$1: the run survives" test "$status" -eq 0
+    [[ $status -eq 0 ]] || tail -n 5 "$run/err"
+    if [[ $5 == filtered ]]; then
+        check "$1: it publishes its record, under the filter" \
+            grep -q '"filter":{"installed":true' "$run/record"
+    else
+        check "$1: it publishes its record" test -s "$run/record"
+        check "$1: its samples are in the side file" test -s "$run/series"
+    fi
+    check "$1: no route to disk but the listed sync calls" traced "$run/trace"
+    rm -rf "$run/store" "$run/trace" "$run/copy.trace"
+}
+
+memory() { # scenario and what it asks
+    echo "{\"kind\":\"memory\",\"scenario\":$1}"
+}
+
+read_of() { # observation
+    echo "{\"kind\":\"read\",\"cell\":\"out-3\",\"observation\":\"$1\",\"seed\":7,\"count\":12}"
+}
+
+# A full compaction inside the run is release_compaction's.
+compaction=$(memory '"release_compaction","edges_per_commit":10000')
+fixture_run release-compaction flush false "$compaction" plain
+fixture_file "$work/unwaited.json" flush false "$compaction" "" false
+timeout -k 10 1800 "$driver" expect "$work/unwaited.json" >"$work/unwaited.out" 2>&1
+check "no memory scenario is a filtered run" \
+    grep -q 'a memory scenario is run with disk waits' "$work/unwaited.out"
+fixture_run read complete false "$(read_of compacted_base)" filtered
+fixture_run warmed-read complete true "$(read_of compacted_base)" filtered
+burst='{"kind":"apply","write_path":"ingest","edges_per_commit":10000,"end":103}'
+fixture_run post-burst-read burst false "$burst,$(read_of post_burst),{\"kind\":\"quiesce\"}" filtered
+
+check "the launcher installed its filter" grep -q '^syncfilter 2 seccomp_filters ' "$work/report"
 check "the same rows with and without the filter" cmp "$work/plain.rows" "$work/filtered.rows"
 echo "rows $arm $(sha256sum "$work/filtered.rows" | cut -d' ' -f1)"
 

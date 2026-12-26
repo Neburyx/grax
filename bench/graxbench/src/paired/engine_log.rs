@@ -1,7 +1,7 @@
 //! What the engine's own log says it wrote to table files, read after the store is closed.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::Path,
@@ -194,6 +194,43 @@ pub fn reopened_clean(store: &Path, old_logs: usize) -> Result<(), String> {
     let tables = tables(&String::from_utf8_lossy(&log))?;
     if tables.iter().any(|table| table.origin == Origin::Recovery) {
         return Err("the store was not closed: its last open flushed its write-ahead log".into());
+    }
+    Ok(())
+}
+
+/// Refuses the open whose log the store now holds if it made a table from the write-ahead log:
+/// what that log held was not flushed when the store was closed before. It is asked right after
+/// the open, whose recovery is then over; the log need not have ended.
+pub fn recovered_nothing(store: &Path) -> Result<(), String> {
+    let log = fs::read(store.join("LOG")).map_err(|error| format!("the engine's log: {error}"))?;
+    let log = String::from_utf8_lossy(&log);
+    // The engine writes this line, and all before it to the file, when an open is done.
+    let opening = log.split_once("DB pointer").filter(|(before, _)| {
+        before
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains("RocksDB version:"))
+    });
+    let Some((opening, _)) = opening else {
+        return Err("the engine's log does not tell of the whole open".into());
+    };
+    let mut recovery = BTreeSet::new();
+    for line in opening.lines() {
+        let Some((_, event)) = line.split_once("EVENT_LOG_v1 ") else {
+            continue;
+        };
+        let unread = || format!("an unreadable event in the engine's log: {event}");
+        let event: Value = serde_json::from_str(event).map_err(|_| unread())?;
+        let job = || event["job"].as_u64().ok_or_else(unread);
+        match event["event"].as_str() {
+            Some("recovery_started") => {
+                recovery.insert(job()?);
+            }
+            Some("table_file_creation") if recovery.contains(&job()?) => {
+                return Err("the last flush left writes behind: this open recovered them".into());
+            }
+            _ => {}
+        }
     }
     Ok(())
 }

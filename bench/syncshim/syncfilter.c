@@ -116,7 +116,9 @@ int main(int argc, char **argv) {
         if (report == NULL)
             refuse("cannot create the report");
     }
-    if (fprintf(report, "syncfilter 1 seccomp_filters %ld %ld\n", before, after) < 0 ||
+    /* The program takes this process's place, and its id with it. */
+    if (fprintf(report, "syncfilter 2 seccomp_filters %ld %ld pid %ld\n", before, after,
+                (long)getpid()) < 0 ||
         fflush(report) != 0)
         refuse("cannot write the report");
     if (report != stderr && fclose(report) != 0)

@@ -92,3 +92,27 @@ fn a_limit_takes_the_same_rows_from_a_sort_that_keeps_no_more() {
     assert!(ten[0].contains("2999"), "{ten:?}");
     owned.close().unwrap();
 }
+
+#[test]
+fn each_of_two_sorts_keeps_what_its_own_limit_takes() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("two-sorts").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle();
+    let write = db.begin_write().unwrap();
+    nodes(&write);
+    write.commit().unwrap();
+
+    let none = HashMap::new();
+    let all = |src: &str| run(db, src, &none, 1 << 24).unwrap();
+    // The last five of `u`, and of those the first two; then the last two, both of them.
+    for (inner, outer, wanted) in [(5, 2, [2995, 2996]), (2, 5, [2998, 2999])] {
+        let src = format!(
+            "MATCH (n:P) WITH n.u AS u ORDER BY u DESC LIMIT {inner} \
+             RETURN u ORDER BY u LIMIT {outer}"
+        );
+        let same = format!("MATCH (n:P) WHERE n.u IN {wanted:?} RETURN n.u AS u ORDER BY u");
+        assert_eq!(all(&src), all(&same), "{src}");
+    }
+    owned.close().unwrap();
+}

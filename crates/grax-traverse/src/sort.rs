@@ -31,7 +31,8 @@ struct Entry {
 }
 
 /// Emits its input's rows ordered by the `SortColumn` keys: all of them, or with
-/// [`Sort::keeping`] only the first so many, holding no more than twice that.
+/// [`Sort::keeping`] only the first so many, holding no more than twice that, or that and
+/// 16 rows where 16 is more than the count.
 ///
 /// Keys compare under the total order of `resultcell-semantics.md` §3 (the order `min`/`max` use),
 /// lexicographically across the columns, each in its own direction. The sort is stable: rows with

@@ -20,6 +20,7 @@
 use crate::{IndexError, IndexKey, Predicate, SelectedIndex};
 use grax_core::{MemoryGovernor, NodeId, Value};
 use grax_storage::{order_key, tables, IndexReadProduct, IndexState, SnapshotRead};
+use std::collections::HashMap;
 use std::ops::Bound;
 
 /// One end of a physical `prop_index` byte range, owning its bytes (a [`Bound`] borrowing into a
@@ -406,15 +407,47 @@ pub fn prop_seek<'read, R: IndexReadProduct>(
 /// `impl Iterator`).
 pub struct PropIndex<'a, R: IndexReadProduct> {
     view: &'a R,
+    values: Option<&'a HashMap<String, Value>>,
 }
 
 impl<'a, R: IndexReadProduct> PropIndex<'a, R> {
     pub fn new(view: &'a R) -> Self {
-        Self { view }
+        Self { view, values: None }
+    }
+
+    #[must_use]
+    pub fn with_values(mut self, values: Option<&'a HashMap<String, Value>>) -> Self {
+        self.values = values;
+        self
     }
 }
 
 impl<R: IndexReadProduct> crate::Index for PropIndex<'_, R> {
+    fn hits(&self, key: IndexKey, predicate: &Predicate, limit: u64) -> Option<u64> {
+        if let Predicate::Eq(value) = predicate {
+            let selected = selected_online_index(self.view, key).ok().flatten()?;
+            let (id, generation) = (selected.index_id.get(), selected.generation.get());
+            let Ok(encoded) = order_key::encode(value) else {
+                return Some(0);
+            };
+            return self.view.index_value_count(id, generation, &encoded).ok()?;
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut found = 0;
+        for entry in prop_seek(self.view, key, predicate, None)
+            .ok()??
+            .take(limit)
+        {
+            entry.ok()?;
+            found += 1;
+        }
+        Some(found)
+    }
+
+    fn values(&self) -> Option<&HashMap<String, Value>> {
+        self.values
+    }
+
     fn selected_index(&self, key: IndexKey) -> Option<SelectedIndex> {
         selected_online_index(self.view, key).ok().flatten()
     }

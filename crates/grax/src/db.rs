@@ -50,10 +50,11 @@ use grax_query::{
     execute_write_and_commit_logged_with, execute_write_and_commit_logged_with_entry,
     execute_write_and_commit_logged_with_fallible_entry, execute_write_logged_controlled_product,
     first_unbound_parameter, intern_names_matched_after_written, lower_physical, lower_statement,
-    parse_statement, prepare_statement_with_product, prepare_write_statement, push_down_filters,
-    render_plan_logged, select_seed_and_order, BoundParsedStatement, BoundStatement, DispatchError,
-    ParsedStatement, PhysicalParsedStatement, PrepareError, Query, QueryLogCtx,
-    ResultSet as CollectedResultSet, Slot, Statement, StatementClass, StatementModifier,
+    parse_statement, prepare_statement_with_values, prepare_write_statement_with_values,
+    push_down_filters, render_plan_logged, select_seed_and_order, BoundParsedStatement,
+    BoundStatement, DispatchError, ParsedStatement, PhysicalParsedStatement, PrepareError, Query,
+    QueryLogCtx, ResultSet as CollectedResultSet, Slot, Statement, StatementClass,
+    StatementModifier,
 };
 use grax_storage::{
     CloseError, CloseLimits, CloseReport, Database as StorageDatabase, IndexJobId, IndexScheduler,
@@ -855,7 +856,7 @@ impl<'db> Session<'db> {
                 }
                 Some(StatementModifier::Explain) => {
                     let snapshot = self.db.storage().snapshot_read()?;
-                    let prepared = prepare_statement_with_product(&parsed, &snapshot)?;
+                    let prepared = prepare_statement_with_values(&parsed, &snapshot, &params)?;
                     Ok(grax_core::StatementSuccess {
                         outcome: render_plan_logged(
                             src,
@@ -868,7 +869,7 @@ impl<'db> Session<'db> {
                 }
                 Some(StatementModifier::Profile) => {
                     let snapshot = self.db.storage().snapshot_read()?;
-                    let prepared = prepare_statement_with_product(&parsed, &snapshot)?;
+                    let prepared = prepare_statement_with_values(&parsed, &snapshot, &params)?;
                     let diagnostics = prepared.diagnostics.clone();
                     let topo = TopologyImpl::store(snapshot);
                     let catalog = RefCatalog::new(topo.read());
@@ -920,7 +921,7 @@ impl<'db> Session<'db> {
                 }
                 Some(StatementModifier::Profile) => {
                     let write = self.db.storage().begin_write_controlled(cancel, deadline)?;
-                    let prepared = prepare_write_statement(&parsed, &write)?;
+                    let prepared = prepare_write_statement_with_values(&parsed, &write, &params)?;
                     let diagnostics = prepared.diagnostics.clone();
                     let outcome = execute_profile_and_commit_logged_controlled(
                         src,
@@ -1355,10 +1356,11 @@ fn run_read_on(
     // The eager facade historically exposes a bind failure directly as `Error::Bind`, unlike the
     // streaming producer's deliberate `Error::Prepare(PrepareError::Bind(_))` boundary. Preserve
     // that public error/source-span contract while using the canonical product preparation core.
-    let prepared = prepare_statement_with_product(parsed, read).map_err(|error| match error {
-        PrepareError::Bind(error) => Error::Bind(error),
-        PrepareError::Storage(error) => Error::Storage(error),
-    })?;
+    let prepared =
+        prepare_statement_with_values(parsed, read, params).map_err(|error| match error {
+            PrepareError::Bind(error) => Error::Bind(error),
+            PrepareError::Storage(error) => Error::Storage(error),
+        })?;
     let catalog = RefCatalog::new(read);
     let result = execute_logged_controlled_product(
         src,
@@ -1879,7 +1881,7 @@ impl<'db> WriteTxn<'db> {
             }
             Some(StatementModifier::Explain) => {
                 let read = self.live().local_read();
-                let prepared = prepare_statement_with_product(&parsed, &read)?;
+                let prepared = prepare_statement_with_values(&parsed, &read, &params)?;
                 Ok(grax_core::StatementSuccess {
                     outcome: render_plan_logged(
                         src,
@@ -1909,7 +1911,7 @@ impl<'db> WriteTxn<'db> {
                 let db = self.db;
                 let result = {
                     let write = self.live();
-                    let prepared = prepare_write_statement(&parsed, write);
+                    let prepared = prepare_write_statement_with_values(&parsed, write, &params);
                     let local = write.local_read();
                     match prepared {
                         Ok(prepared) => {

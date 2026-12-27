@@ -393,6 +393,36 @@ fn resolve_seek_source<R: QueryReadProduct>(
     })
 }
 
+/// What `source` would seek for, given the parameter values the planner holds: `Some(None)` when it
+/// can match nothing, `None` when a value is not known.
+pub(crate) fn planned_predicate(
+    source: &SeekSource,
+    params: &HashMap<String, Value>,
+) -> Option<Option<Predicate>> {
+    let SeekSource::Conjuncts(atoms) = source;
+    let known = atoms.iter().all(|atom| {
+        let (SeekAtom::Eq(value)
+        | SeekAtom::Prefix(value)
+        | SeekAtom::Lower { value, .. }
+        | SeekAtom::Upper { value, .. }) = atom;
+        match value {
+            ValueSource::Literal(_) => true,
+            ValueSource::Parameter(name) => params.contains_key(name),
+            ValueSource::Correlated(_) => false,
+        }
+    });
+    if !known {
+        return None;
+    }
+    let mut asked = None;
+    resolve_seek_source_with(source, params, &ParamCache::default(), |predicate| {
+        asked = Some(predicate.clone());
+        Ok(None)
+    })
+    .ok()?;
+    Some(asked)
+}
+
 fn resolve_seek_source_with<F>(
     source: &SeekSource,
     params: &HashMap<String, Value>,

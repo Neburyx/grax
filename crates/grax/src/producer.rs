@@ -17,7 +17,7 @@
 //! not a divergent second execution/hydration engine — it differs only in batching strategy and
 //! delivery shape (N bounded batches through a [`grax_query::ChunkSink`] instead of one terminal
 //! batch through an `ExecSink`). Preparation likewise goes through the canonical single-view
-//! [`grax_query::prepare_statement_with_product`] (Slice 05b): bind + graph-stats + property-index
+//! [`grax_query::prepare_statement_with_values`] (Slice 05b): bind + graph-stats + property-index
 //! all read one borrowed product, returning a fully-owned [`PreparedStatement`] that retains no
 //! product/lease/catalog
 //! borrow.
@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use grax_core::{CancellationToken, Value};
 use grax_query::{
-    default_caps_for, execute_chunked_into_sink_logged_product, prepare_statement_with_product,
+    default_caps_for, execute_chunked_into_sink_logged_product, prepare_statement_with_values,
     ChunkSink, ParsedStatement, QueryLogCtx,
 };
 use grax_traverse::NoProfile;
@@ -280,7 +280,7 @@ pub fn drive_chunked_read(
     let topo = rtxn.topo();
     let read = rtxn.read();
     // Canonical single-product prep (bind + stats + index). Owned output retains no product borrow.
-    let prepared = prepare_statement_with_product(parsed, read)?;
+    let prepared = prepare_statement_with_values(parsed, read, params)?;
     // The execution catalog borrows the same held snapshot product the topology reads through.
     let exec_catalog = rtxn.catalog();
     // The logged product seam emits one

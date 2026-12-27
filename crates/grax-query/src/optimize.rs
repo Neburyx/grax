@@ -314,15 +314,12 @@ fn select_seed_and_order_query(
         .scan(false, |after_write, ((plan, c), stops_early)| {
             let after = *after_write;
             *after_write |= plan.writes();
-            Some(select_seed_and_order_plan(
-                plan,
-                c,
-                after,
-                stops_early,
-                stats,
-                catalog,
-                index,
-            ))
+            Some(if stops_early {
+                let index = NoCounting(index);
+                select_seed_and_order_plan(plan, c, after, true, stats, catalog, &index)
+            } else {
+                select_seed_and_order_plan(plan, c, after, false, stats, catalog, index)
+            })
         })
         .collect::<Result<_, _>>()?;
     Ok(LogicalQuery {
@@ -1933,10 +1930,108 @@ fn seek_candidate(
     }
 
     let mut best = None;
-    for group in &groups {
-        rank_group_against_labels(&labels, group, index, &mut best);
+    if let Some(ranked) = rank_by_hits(&labels, &groups, index) {
+        best = ranked.into_iter().min_by_key(|(rank, ..)| *rank);
+    } else {
+        for group in &groups {
+            rank_group_against_labels(&labels, group, index, &mut best);
+        }
     }
     Ok(best.map(|((estimate, _, _, _), selected, seek)| (selected, seek, estimate)))
+}
+
+/// With this few hits no range is counted against them.
+const FEW_HITS: u64 = 100;
+/// The most index entries read to count one range or prefix.
+const COUNT_LIMIT: u64 = 100_000;
+
+/// Ranks two or more candidate indexes by the entries each seek would read, equalities first so that
+/// a range or prefix is counted no further than the best of them. `None` when there is nothing to
+/// choose or a value is not known here.
+fn rank_by_hits(
+    labels: &[LabelId],
+    groups: &[AtomGroup],
+    index: &impl Index,
+) -> Option<Vec<RankedCandidate>> {
+    if groups.len() * labels.len() < 2 {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    for group in groups {
+        for &lid in labels {
+            let key = IndexKey {
+                label: lid,
+                prop: group.pid,
+            };
+            if let Some(selected) = index.selected_index(key) {
+                candidates.push((governing_family(group), group, selected));
+            }
+        }
+    }
+    if candidates.len() < 2 {
+        return None;
+    }
+    candidates.sort_by_key(|(family, group, selected)| {
+        (*family, family_position(group, *family), selected.key.label)
+    });
+    let no_values = HashMap::new();
+    let values = index.values().unwrap_or(&no_values);
+    // Every value first: with one unknown, nothing is counted.
+    let candidates = candidates
+        .into_iter()
+        .map(|(family, group, selected)| {
+            let source = group.source();
+            let predicate = crate::execute::planned_predicate(&source, values)?;
+            Some((family, group, selected, source, predicate))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut smallest = u64::MAX;
+    let mut ranked = Vec::new();
+    for (family, group, selected, source, predicate) in candidates {
+        let average = family_estimate(group, family, selected.key, index)?;
+        let estimate = match predicate {
+            None => 0,
+            Some(predicate) if family == CandidateFamily::Eq => index
+                .hits(selected.key, &predicate, u64::MAX)
+                .unwrap_or(average),
+            Some(_) if smallest <= FEW_HITS => average,
+            Some(predicate) => {
+                let limit = smallest.min(COUNT_LIMIT);
+                index
+                    .hits(selected.key, &predicate, limit)
+                    .filter(|found| *found < limit)
+                    .unwrap_or(average)
+            }
+        };
+        smallest = smallest.min(estimate);
+        let position = family_position(group, family)?;
+        let rank = (estimate, family, position, selected.key.label);
+        ranked.push((rank, selected, source));
+    }
+    Some(ranked)
+}
+
+/// A statement a `LIMIT` can end early must not first read an index to count it.
+struct NoCounting<'a, I>(&'a I);
+
+impl<I: Index> Index for NoCounting<'_, I> {
+    fn cardinality(&self, key: IndexKey, basis: EstimateBasis<'_>) -> Option<u64> {
+        self.0.cardinality(key, basis)
+    }
+
+    fn selected_index(&self, key: IndexKey) -> Option<SelectedIndex> {
+        self.0.selected_index(key)
+    }
+
+    fn hits(&self, key: IndexKey, predicate: &Predicate, limit: u64) -> Option<u64> {
+        matches!(predicate, Predicate::Eq(_))
+            .then(|| self.0.hits(key, predicate, limit))
+            .flatten()
+    }
+
+    fn values(&self) -> Option<&HashMap<String, Value>> {
+        self.0.values()
+    }
 }
 
 /// Seed-ranking key for a genuinely fresh candidate slot (ADR-068): index-seek over label-scan over

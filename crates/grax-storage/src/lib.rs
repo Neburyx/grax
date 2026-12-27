@@ -584,6 +584,14 @@ pub trait IndexReadProduct: index_read_private::Sealed + Sized {
 
     fn index_distinct_count(&self, index_id: u32, generation: u32) -> Result<u64, StorageError>;
 
+    /// The entries an index holds under one encoded value; `None` when no usable count is stored.
+    fn index_value_count(
+        &self,
+        index_id: u32,
+        generation: u32,
+        order_key: &[u8],
+    ) -> Result<Option<u64>, StorageError>;
+
     fn prop_index_cursor(
         &self,
         lo: std::ops::Bound<&[u8]>,
@@ -947,6 +955,15 @@ impl IndexReadProduct for SnapshotRead {
         )
     }
 
+    fn index_value_count(
+        &self,
+        index_id: u32,
+        generation: u32,
+        order_key: &[u8],
+    ) -> Result<Option<u64>, StorageError> {
+        read::index_value_count(self.lease(), index_id, generation, order_key)
+    }
+
     fn prop_index_cursor(
         &self,
         lo: std::ops::Bound<&[u8]>,
@@ -1013,6 +1030,16 @@ impl IndexReadProduct for LocalRead<'_> {
             index_id,
             generation,
         )
+    }
+
+    fn index_value_count(
+        &self,
+        index_id: u32,
+        generation: u32,
+        order_key: &[u8],
+    ) -> Result<Option<u64>, StorageError> {
+        self.check_ingest_policy()?;
+        read::index_value_count(self.selected(), index_id, generation, order_key)
     }
 
     fn prop_index_cursor(

@@ -779,6 +779,26 @@ pub(crate) fn index_count(
     read_u64(reader, family, LogicalValue::Bytes(&key))
 }
 
+/// Read as bytes: a damaged count is only an estimate lost, not a reason to fail the store.
+pub(crate) fn index_value_count(
+    reader: &impl PointRead,
+    index_id: u32,
+    generation: u32,
+    order_key: &[u8],
+) -> Result<Option<u64>, StorageError> {
+    let key = [&tables::k_gen(index_id, generation)[..], order_key].concat();
+    reader.inspect_point(
+        CfId::StatIndexValueCount,
+        LogicalValue::Bytes(&key),
+        |bytes| {
+            Ok(bytes
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                .map(u64::from_be_bytes)
+                .filter(|count| *count > 0))
+        },
+    )
+}
+
 const fn dict_forward(kind: DictKind) -> CfId {
     match kind {
         DictKind::Label => CfId::LabelFwd,

@@ -134,6 +134,7 @@ fn run(
             published: Arc::clone(&counts.published),
             database_made: Arc::clone(&counts.database_made),
             sorts_made: Arc::clone(&counts.sorts_made),
+            report_made: Arc::clone(&counts.report_made),
         };
         // Named for the panic hook, and given the stack of a thread that works on a database.
         std::thread::Builder::new()
@@ -289,6 +290,8 @@ fn interrupts(cancel: CancellationToken, command: &Command, counts: &ImportCount
     let published = Arc::clone(&counts.published);
     let database_made = Arc::clone(&counts.database_made);
     let sorts_made = Arc::clone(&counts.sorts_made);
+    let report = command.skip.as_ref().map(|skip| skip.report.clone());
+    let report_made = Arc::clone(&counts.report_made);
     let presses = AtomicUsize::new(0);
     Arc::new(move |say| {
         if presses.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -304,7 +307,10 @@ fn interrupts(cancel: CancellationToken, command: &Command, counts: &ImportCount
         // Only what is this import's now is named: another may have any other name.
         let beside = made.iter().filter(|_| database_made.load(Ordering::SeqCst));
         let sorts = sorts.as_ref().filter(|_| sorts_made.load(Ordering::SeqCst));
-        let left = beside.chain(sorts);
+        let report = report
+            .as_ref()
+            .filter(|_| report_made.load(Ordering::SeqCst));
+        let left = beside.chain(sorts).chain(report);
         let left = left.filter(|path| path.symlink_metadata().is_ok());
         let left: Vec<_> = left.map(|path| path.display().to_string()).collect();
         say(match left.is_empty() {
@@ -489,6 +495,25 @@ mod tests {
         counts.sorts_made.store(false, Ordering::SeqCst);
         let said = two_presses();
         assert!(!said[1].contains("import-sorts"), "{said:?}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_second_interrupt_names_the_list_the_import_made() {
+        let folder = scratch("listed");
+        let command = command(&folder, &["--skip-bad-relationships"]);
+        std::fs::write(folder.join("db.import-report"), "").unwrap();
+        let counts = ImportCounts::default();
+        let two_presses = || {
+            let pressed = interrupts(CancellationToken::new(), &command, &counts);
+            let mut said = Vec::new();
+            pressed(&mut |line| said.push(line));
+            pressed(&mut |line| said.push(line));
+            said
+        };
+        assert!(!two_presses()[1].contains("import-report"));
+        counts.report_made.store(true, Ordering::SeqCst);
+        assert!(two_presses()[1].contains("db.import-report"));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

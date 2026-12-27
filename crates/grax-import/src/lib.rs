@@ -26,6 +26,7 @@
 //! - A line is at most 8 MiB, the header line 1 MiB and an id 4 KiB.
 #![forbid(unsafe_code)]
 
+mod duplicates;
 mod error;
 mod fields;
 mod header;

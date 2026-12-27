@@ -15,6 +15,7 @@ use grax_core::CancellationToken;
 use grax_core::{LabelId, PropKeyId};
 use grax_storage::{BulkLoad, DictKind, StorageError, Stretch};
 
+use crate::duplicates;
 use crate::join::{EndsIn, EDGE_RANGE};
 use crate::load::{check_indexes, name_indexes, IndexName, LoadError, Nodes, Relationships};
 use crate::resolve::{check_memory, resolve, Resolved, Settings};
@@ -84,6 +85,8 @@ pub struct ImportCounts {
     pub database_made: Arc<AtomicBool>,
     /// Set while the folder of the sorts is this import's.
     pub sorts_made: Arc<AtomicBool>,
+    /// Set once the list of the rows left out is this import's; it stays.
+    pub report_made: Arc<AtomicBool>,
 }
 
 /// The steps of an import, in their order.
@@ -170,13 +173,10 @@ fn import_within<R: Read>(
     };
     // What is asked for is refused before anything is made.
     check_indexes(indexes)?;
-    if let Some(skip) = settings.skip {
-        if skip.duplicate_nodes {
-            let what = "leaving out duplicate nodes is not built yet";
-            return Err(LoadError::Sink(what.into()));
-        }
-    }
     let (nodes, relationships, _) = &sources;
+    if settings.skip.is_some_and(|skip| skip.duplicate_nodes) {
+        duplicates::check(nodes)?;
+    }
     let files = (&nodes[..], &relationships[..]);
     check_memory(files, settings.memory, settings.threads, settings.skip)?;
     let elsewhere = settings.temp.map(|temp| sorts_below(temp, database));
@@ -191,7 +191,14 @@ fn import_within<R: Read>(
     let sorts_stay = Arc::new(OnceLock::new());
     // Below the work folder, what stays is named when the work folder cannot be removed.
     let elsewhere_stays = || elsewhere.as_ref().and_then(|_| sorts_stay.get().cloned());
-    let said = |sorts: PathBuf| format!("left in place: {}", sorts.display());
+    let said = |path: PathBuf| format!("left in place: {}", path.display());
+    // The list of the rows left out stays, and an error that does not name it says so here.
+    let listed = |error: &LoadError| {
+        let kept = settings.counts.report_made.load(Ordering::SeqCst);
+        let kept = kept && !matches!(error, LoadError::Tolerance { .. });
+        let report = settings.skip.filter(|_| kept);
+        report.map(|skip| skip.report.clone())
+    };
     let sorts = match &elsewhere {
         Some(sorts) => Ok(sorts.clone()),
         None => load.work_path().map(|work| work.join("sorts")),
@@ -220,6 +227,7 @@ fn import_within<R: Read>(
             let mut stays = load.give_up();
             gone(&stays);
             stays.extend(elsewhere_stays().map(said));
+            stays.extend(listed(&error).map(said));
             return Err(left(error, stays));
         }
     };
@@ -234,6 +242,7 @@ fn import_within<R: Read>(
             gone(&stays);
         }
         stays.extend(elsewhere_stays().map(said));
+        stays.extend(listed(&error).map(said));
         left(error, stays)
     })?;
 
@@ -333,6 +342,7 @@ fn write_all<R: Read>(
         at_join: None,
     };
     let Resolved {
+        duplicate_nodes,
         mut nodes,
         mut relationships,
         labels,
@@ -367,9 +377,10 @@ fn write_all<R: Read>(
         ..
     } = relationships;
     let left_out = ends.left_out().len() as u64;
-    let (node_count, edge_count) = (node_places.count(), edge_places.count() - left_out);
+    let node_count = node_places.count() - duplicate_nodes;
+    let edge_count = edge_places.count() - left_out;
     let skipped = settings.skip.map(|skip| Skipped {
-        duplicate_nodes: 0,
+        duplicate_nodes,
         relationships: left_out,
         report: skip.report.clone(),
     });

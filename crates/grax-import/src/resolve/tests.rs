@@ -350,6 +350,26 @@ fn the_memory_a_refusal_names_is_enough() {
 }
 
 #[test]
+fn the_most_rows_that_can_be_left_out_have_room_beside_the_sorts() {
+    let skip = Skip {
+        duplicate_nodes: true,
+        bad_relationships: true,
+        tolerance: Skip::MOST,
+        report: "unused".into(),
+    };
+    let held = held_bytes(Some(&skip));
+    assert_eq!(held, 8 * Skip::MOST as usize + *WRITER.start());
+    let plan = Plan::new(1 << 30, 4, 4 << 20, 2, held).unwrap();
+    assert!(
+        plan.bytes() <= 1 << 30 && plan.held_bytes == held,
+        "{plan:?}"
+    );
+    let without = named(Plan::new(0, 1, 4 << 20, 2, 0).unwrap_err());
+    let with = named(Plan::new(0, 1, 4 << 20, 2, held).unwrap_err());
+    assert!(with >= without + held, "{with} {without}");
+}
+
+#[test]
 fn too_many_relationships_for_the_joins_say_what_memory_would_do() {
     let cancel = CancellationToken::new();
     let settings = Settings {

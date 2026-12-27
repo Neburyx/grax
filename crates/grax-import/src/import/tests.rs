@@ -172,6 +172,20 @@ fn cells(props: &Props) -> String {
     COLUMNS.iter().map(of).collect::<Vec<_>>().join(",")
 }
 
+/// Lines put into a file, each with the number of the row it goes ahead of; rising.
+type Lines<'a> = &'a [(usize, String)];
+
+/// Writes the lines that go ahead of row `at`.
+fn woven(
+    text: &mut String,
+    lines: &mut std::iter::Peekable<std::slice::Iter<'_, (usize, String)>>,
+    at: usize,
+) {
+    while let Some((_, line)) = lines.next_if(|(ahead, _)| *ahead <= at) {
+        writeln!(text, "{line}").unwrap();
+    }
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -194,15 +208,16 @@ impl Scratch {
     ) -> Result<ImportReport, LoadError> {
         // Small ranges, so that there are many of them.
         let cut = (64 << 10, 1 << 10);
-        self.import_cut(graph, &[], name, indexes, settings, cut)
+        self.import_cut(graph, (&[], &[]), name, indexes, settings, cut)
     }
 
     /// As [`Scratch::import`], with the bytes of a piece and the edge ids of a range. Each
-    /// line of `extra` goes into the relationship file ahead of the edge of its number.
+    /// line of `extra` goes into the node or the relationship file, ahead of the node or edge
+    /// of its number.
     fn import_cut(
         &self,
         graph: &Graph,
-        extra: &[(usize, String)],
+        (extra_nodes, extra_edges): (Lines<'_>, Lines<'_>),
         name: &str,
         indexes: &[(&str, &str)],
         settings: &ImportSettings<'_>,
@@ -211,22 +226,20 @@ impl Scratch {
         let header: Vec<_> = COLUMNS.iter().map(|(n, t)| format!("{n}:{t}")).collect();
         let header = header.join(",");
         let mut nodes = format!(":ID,:LABEL,{header}\n");
+        let mut extra = extra_nodes.iter().peekable();
         for (at, (labels, props)) in graph.nodes.iter().enumerate() {
+            woven(&mut nodes, &mut extra, at);
             writeln!(nodes, "n{at},{},{}", labels.join(";"), cells(props)).unwrap();
         }
+        woven(&mut nodes, &mut extra, usize::MAX);
         let mut edges = format!(":START_ID,:END_ID,:TYPE,{header}\n");
-        let mut extra = extra.iter().peekable();
+        let mut extra = extra_edges.iter().peekable();
         for (at, (from, to, ty, props)) in graph.edges.iter().enumerate() {
-            while let Some((_, line)) = extra.next_if(|(ahead, _)| *ahead <= at) {
-                writeln!(edges, "{line}").unwrap();
-            }
+            woven(&mut edges, &mut extra, at);
             writeln!(edges, "n{from},n{to},{ty},{}", cells(props)).unwrap();
         }
-        let after: Vec<_> = extra.map(|(_, line)| line).collect();
-        let none = graph.edges.is_empty() && after.is_empty();
-        for line in after {
-            writeln!(edges, "{line}").unwrap();
-        }
+        woven(&mut edges, &mut extra, usize::MAX);
+        let none = graph.edges.is_empty() && extra_edges.is_empty();
         let mut spaces = Spaces::default();
         let mut source = |file: &str, text: String, kind| {
             let path = self.0.join(format!("{name}-{file}"));
@@ -870,7 +883,7 @@ fn relationships_without_a_node_are_left_out_up_to_the_tolerance_and_listed() {
             skip: Some(&skip),
             ..settings(1600 << 20, 3, &cancel, &|_| {})
         };
-        let done = scratch.import_cut(&graph, extra, name, &[], &settings, (1 << 10, 16));
+        let done = scratch.import_cut(&graph, (&[], extra), name, &[], &settings, (1 << 10, 16));
         let listed = fs::read_to_string(&report).unwrap_or_default();
         let file = scratch.0.join(format!("{name}-edges.csv"));
         let listed = listed.replace(&format!("{}\t", file.display()), "");
@@ -883,6 +896,9 @@ fn relationships_without_a_node_are_left_out_up_to_the_tolerance_and_listed() {
     let expected = "2\tmissing-start\t\tx\n10\tmissing-end\t\ty\\t\\\\\n\
                     204\tmissing-both\t\tx\t\tz\n";
     assert_eq!(listed, expected);
+    drop(written_normally(&scratch.0.join("normal"), &graph, &[]));
+    let normal = random::rows(&scratch.0.join("normal"));
+    random::assert_rows(&random::rows(&scratch.0.join("all")), &normal, "all");
 
     let (refused, listed) = run("over", &extra, 2);
     let Err(LoadError::Tolerance { first, total, .. }) = refused else {
@@ -913,39 +929,187 @@ fn relationships_without_a_node_are_left_out_up_to_the_tolerance_and_listed() {
 }
 
 #[test]
-fn a_report_at_a_path_the_import_uses_is_refused() {
+fn a_report_that_cannot_be_made_is_refused_before_anything_is() {
     let graph = graph(20, 40, true);
     let scratch = Scratch::new();
     let temp = scratch.0.join("temp");
     fs::create_dir(&temp).unwrap();
+    fs::write(scratch.0.join("there"), "another's").unwrap();
     let cancel = CancellationToken::new();
+    let own = "is a path the import itself makes";
     let taken = [
-        scratch.0.join("db"),
-        temp.join("../db.import-tmp"),
-        temp.join("db.import-sorts"),
-        scratch.0.join("db-nodes.csv"),
-        scratch.0.join("db-edges.csv"),
-        scratch.0.join("no-folder/report"),
+        (scratch.0.join("db"), own),
+        (temp.join("../db.import-tmp"), own),
+        (temp.join("db.import-sorts"), own),
+        (scratch.0.join("there"), "already exists"),
+        (scratch.0.join("no-folder/report"), "there is no folder"),
+        (scratch.0.join("there/report"), "there/report"),
+        (scratch.0.join("x".repeat(300)), "xxx: "),
     ];
-    for report in taken {
+    for (report, said) in taken {
         let skip = Skip {
             duplicate_nodes: false,
             bad_relationships: true,
             tolerance: 1,
             report: report.clone(),
         };
+        let began = Cell::new(false);
+        let progress = |_| began.set(true);
         let settings = ImportSettings {
             temp: Some(&temp),
             skip: Some(&skip),
-            ..settings(1600 << 20, 2, &cancel, &|_| {})
+            ..settings(1600 << 20, 2, &cancel, &progress)
         };
         let refused = scratch.import(&graph, "db", &[], &settings).unwrap_err();
         let refused = refused.to_string();
-        assert!(
-            refused.contains("report") || refused.contains("db"),
-            "{refused}"
-        );
-        assert!(scratch.gone("db"), "{report:?}");
+        assert!(refused.contains(said), "{report:?}: {refused}");
+        assert!(!began.get() && scratch.gone("db"), "{report:?}");
         assert!(!temp.join("db.import-sorts").exists(), "{report:?}");
     }
+}
+
+/// Node rows of two ID spaces, one of them in two files, and relationships, with what is bad in
+/// them listed for every tolerance.
+#[test]
+fn a_node_given_twice_is_left_out_and_the_first_stays() {
+    let scratch = Scratch::new();
+    let long = "l".repeat(4000);
+    let write = |name: &str, text: &str| {
+        let path = scratch.0.join(name);
+        fs::write(&path, text).unwrap();
+        path
+    };
+    let p = write("p.csv", "id:ID(P),name\nx,first\ny,y\nx,second\n");
+    let p2 = write("p2.csv", "y,again\nz,z\n");
+    let q = write("q.csv", "id:ID(Q),name\nx,q\nx,q2\n");
+    let r = write(
+        "r.csv",
+        &format!(":START_ID(P),:END_ID(Q),:TYPE\nx,x,T\nz,{long},T\ny,x,T\n"),
+    );
+    let cancel = CancellationToken::new();
+    let run = |name: &str, bad_relationships, tolerance| {
+        let report = scratch.0.join(format!("{name}.report"));
+        let skip = Skip {
+            duplicate_nodes: true,
+            bad_relationships,
+            tolerance,
+            report: report.clone(),
+        };
+        let steps = RefCell::new(Vec::new());
+        let progress = |step| steps.borrow_mut().push(step);
+        let settings = ImportSettings {
+            skip: Some(&skip),
+            ..settings(1600 << 20, 3, &cancel, &progress)
+        };
+        let mut spaces = Spaces::default();
+        let mut open = |files: &[&PathBuf], kind| {
+            let files = files.iter().map(|&file| file.clone()).collect();
+            Source::open(files, kind, Options::default(), &mut spaces).unwrap()
+        };
+        let nodes = || GroupKind::Nodes { labels: Vec::new() };
+        let nodes = vec![open(&[&p, &p2], nodes()), open(&[&q], nodes())];
+        let kind = GroupKind::Relationships { rel_type: None };
+        let edges = vec![open(&[&r], kind)];
+        let database = scratch.0.join(name);
+        let done = import(&database, nodes, edges, &spaces, &[], &settings);
+        let mut listed = fs::read_to_string(&report).unwrap_or_default();
+        for file in [&p, &p2, &q, &r] {
+            let name = file.file_name().unwrap().to_string_lossy();
+            listed = listed.replace(&file.display().to_string(), &name);
+        }
+        (done, listed, steps.into_inner())
+    };
+    let twice = "p.csv\t4\tduplicate-node\tP\tx\tp.csv\t2\n\
+                 p2.csv\t1\tduplicate-node\tP\ty\tp.csv\t3\n\
+                 q.csv\t3\tduplicate-node\tQ\tx\tq.csv\t2\n";
+    let missing = format!("r.csv\t3\tmissing-end\tQ\t{long}\n");
+
+    let (done, listed, _) = run("all", true, 4);
+    let done = done.unwrap();
+    assert_eq!((done.nodes, done.relationships), (4, 2));
+    let skipped = done.skipped.unwrap();
+    assert_eq!((skipped.duplicate_nodes, skipped.relationships), (3, 1));
+    assert_eq!(listed, format!("{twice}{missing}"));
+    let database = Database::open(scratch.0.join("all")).unwrap();
+    let name = |node| {
+        let node = database.node(NodeId(node)).unwrap().unwrap();
+        format!("{:?}", node.props)
+    };
+    assert!(name(0).contains("first"), "{}", name(0));
+    assert!(
+        name(1).contains('y') && !name(1).contains("again"),
+        "{}",
+        name(1)
+    );
+    assert!(
+        name(3).contains('q') && !name(3).contains("q2"),
+        "{}",
+        name(3)
+    );
+
+    let (refused, listed, _) = run("one-over", true, 3);
+    let Err(LoadError::Tolerance {
+        first, total: 4, ..
+    }) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(first.len(), 4);
+    assert_eq!(listed, format!("{twice}{missing}"));
+
+    // Too many nodes alone are refused before the nodes are loaded.
+    let (refused, listed, steps) = run("nodes-over", true, 2);
+    let Err(LoadError::Tolerance {
+        first, total: 3, ..
+    }) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        first[0].to_string().contains("duplicate id `x`"),
+        "{first:?}"
+    );
+    assert_eq!(listed, twice);
+    assert_eq!(steps, [ImportStep::Nodes]);
+    assert!(scratch.gone("nodes-over"));
+
+    let (refused, listed, _) = run("no-edges-skipped", false, 3);
+    assert!(
+        matches!(refused, Err(LoadError::Ids { total: 1, .. })),
+        "{refused:?}"
+    );
+    assert_eq!(listed, "");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_node_file_that_cannot_be_read_twice_is_refused() {
+    let scratch = Scratch::new();
+    let pipe = scratch.0.join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let writer = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || fs::write(pipe, "id:ID\na\n").unwrap())
+    };
+    let mut spaces = Spaces::default();
+    let kind = GroupKind::Nodes { labels: Vec::new() };
+    let source = Source::open(vec![pipe], kind, Options::default(), &mut spaces).unwrap();
+    writer.join().unwrap();
+    let skip = Skip {
+        duplicate_nodes: true,
+        bad_relationships: false,
+        tolerance: 1,
+        report: scratch.0.join("report"),
+    };
+    let cancel = CancellationToken::new();
+    let settings = ImportSettings {
+        skip: Some(&skip),
+        ..settings(1600 << 20, 2, &cancel, &|_| {})
+    };
+    let database = scratch.0.join("db");
+    let refused = import(&database, vec![source], Vec::new(), &spaces, &[], &settings);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("not a regular file"), "{refused}");
+    assert!(scratch.gone("db") && !scratch.0.join("report").exists());
 }

@@ -3,6 +3,7 @@
 //! to sinks.
 
 mod flow;
+mod ids;
 mod indexes;
 mod names;
 mod nodes;
@@ -16,10 +17,14 @@ use std::path::PathBuf;
 
 use grax_storage::StorageError;
 
+pub(crate) use ids::{read_ids, IdSink};
 pub(crate) use indexes::check as check_indexes;
 pub use indexes::{name_indexes, IndexName};
 pub use names::Names;
-pub use nodes::{load_nodes, NodeSink, Nodes};
+#[cfg(test)]
+pub use nodes::load_nodes;
+pub(crate) use nodes::load_nodes_leaving;
+pub use nodes::{NodeSink, Nodes};
 pub use relationships::{load_relationships, RelationshipSink, Relationships};
 pub use stage::Work;
 
@@ -50,8 +55,8 @@ pub enum LoadError {
     Ids { first: Vec<Error>, total: u64 },
     /// More rows are bad than were to be left out.
     #[error(
-        "{total} relationships have an end that no node has, more than the {allowed} that may \
-         be left out; the first are listed in {}\n{}",
+        "{total} rows would have to be left out, more than the {allowed} that may be; the \
+         first are listed in {}\n{}",
         report.display(),
         listed(.first, *.total)
     )]

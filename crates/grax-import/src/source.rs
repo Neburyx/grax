@@ -92,6 +92,14 @@ pub struct Source<R = FileReader> {
     failed: Option<io::Error>,
     header: Arc<Header>,
     options: Options,
+    /// The files and how each is opened, where they can be read again.
+    reopen: Option<Reopen<R>>,
+}
+
+type Reopen<R> = (Vec<Arc<Path>>, fn(Arc<Path>) -> R);
+
+fn open_later(path: Arc<Path>) -> FileReader {
+    FileReader { path, file: None }
 }
 
 impl Source<FileReader> {
@@ -101,15 +109,13 @@ impl Source<FileReader> {
         options: Options,
         spaces: &mut Spaces,
     ) -> Result<Self, Error> {
-        let files = paths.into_iter().map(|path| {
-            let path: Arc<Path> = path.into();
-            let reader = FileReader {
-                path: Arc::clone(&path),
-                file: None,
-            };
-            (path, reader)
-        });
-        Self::new(files.collect(), kind, options, spaces)
+        let paths: Vec<Arc<Path>> = paths.into_iter().map(Into::into).collect();
+        let files = paths
+            .iter()
+            .map(|p| (Arc::clone(p), open_later(Arc::clone(p))));
+        let mut source = Self::new(files.collect(), kind, options, spaces)?;
+        source.reopen = Some((paths, open_later));
+        Ok(source)
     }
 }
 
@@ -120,6 +126,35 @@ impl<R: Read> Source<R> {
         kind: GroupKind,
         options: Options,
         spaces: &mut Spaces,
+    ) -> Result<Self, Error> {
+        Self::begin(files, options, |line| {
+            Header::parse(line, kind, &options, spaces).map(Arc::new)
+        })
+    }
+
+    /// The files this reads, if it can be read again.
+    pub(crate) fn paths(&self) -> Option<&[Arc<Path>]> {
+        self.reopen.as_ref().map(|(paths, _)| &paths[..])
+    }
+
+    /// The same files from their beginning, with the header already read; `None` if they
+    /// cannot be.
+    pub(crate) fn again(&self) -> Option<Result<Self, Error>> {
+        let (paths, open) = self.reopen.as_ref()?;
+        let files = paths.iter().map(|p| (Arc::clone(p), open(Arc::clone(p))));
+        let header = Arc::clone(&self.header);
+        let again = Self::begin(files.collect(), self.options, |_| Ok(header));
+        Some(again.map(|mut again| {
+            again.reopen = self.reopen.clone();
+            again
+        }))
+    }
+
+    /// Reads up to the end of the header line, which `parse` is given.
+    fn begin(
+        files: Vec<(Arc<Path>, R)>,
+        options: Options,
+        parse: impl FnOnce(&str) -> Result<Arc<Header>, (Option<String>, Reason)>,
     ) -> Result<Self, Error> {
         let mut files = files.into_iter();
         let current = files.next();
@@ -171,8 +206,7 @@ impl<R: Read> Source<R> {
             return Err(fail(None, Reason::HeaderTooLong));
         }
         let line = std::str::from_utf8(line).map_err(|_| fail(None, Reason::Utf8))?;
-        let header = Header::parse(line, kind, &options, spaces)
-            .map_err(|(column, reason)| fail(column, reason))?;
+        let header = parse(line).map_err(|(column, reason)| fail(column, reason))?;
         buf.drain(..newline.map_or(end, |n| n + 1));
         buf.shrink_to_fit();
 
@@ -187,8 +221,9 @@ impl<R: Read> Source<R> {
             copied: 0,
             at_end,
             failed,
-            header: Arc::new(header),
+            header,
             options,
+            reopen: None,
         })
     }
 

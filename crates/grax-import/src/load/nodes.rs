@@ -53,8 +53,8 @@ struct Settled {
     record_bytes: u64,
 }
 
-/// Reads the node files of `sources`, in that order, and writes their records into `load`.
-/// The keys of `indexes` go to the sinks; [`super::name_indexes`] says what they are of.
+/// Every row of the files, as most tests want it.
+#[cfg(test)]
 pub fn load_nodes<R: Read, S: NodeSink>(
     load: &BulkLoad,
     sources: Vec<Source<R>>,
@@ -64,12 +64,38 @@ pub fn load_nodes<R: Read, S: NodeSink>(
     load_within(load, sources, indexes, work, Limits::default())
 }
 
+/// Reads the node files of `sources`, in that order, and writes their records into `load`,
+/// without the rows of `left_out`, which rise: the nodes are numbered as if the files did not
+/// have them. The keys of `indexes` go to the sinks; [`super::name_indexes`] says what they are
+/// of.
+pub(crate) fn load_nodes_leaving<R: Read, S: NodeSink>(
+    load: &BulkLoad,
+    sources: Vec<Source<R>>,
+    indexes: &[IndexName],
+    work: Work<S>,
+    left_out: Arc<Vec<u64>>,
+) -> Result<Nodes<S>, LoadError> {
+    load_leaving(load, sources, indexes, work, Limits::default(), left_out)
+}
+
+#[cfg(test)]
 pub(super) fn load_within<R: Read, S: NodeSink>(
     load: &BulkLoad,
     sources: Vec<Source<R>>,
     indexes: &[IndexName],
     work: Work<S>,
     limits: Limits,
+) -> Result<Nodes<S>, LoadError> {
+    load_leaving(load, sources, indexes, work, limits, Arc::default())
+}
+
+fn load_leaving<R: Read, S: NodeSink>(
+    load: &BulkLoad,
+    sources: Vec<Source<R>>,
+    indexes: &[IndexName],
+    work: Work<S>,
+    limits: Limits,
+    left_out: Arc<Vec<u64>>,
 ) -> Result<Nodes<S>, LoadError> {
     stage::check(&work)?;
     indexes::check(indexes)?;
@@ -79,6 +105,7 @@ pub(super) fn load_within<R: Read, S: NodeSink>(
             rows: load.rows_handle()?,
             record: limits.record,
             indexes: Arc::clone(&indexes),
+            left_out: Arc::clone(&left_out),
             sink,
             parser: Parser::default(),
             parsed: Parsed::default(),
@@ -123,6 +150,8 @@ struct NodeWorker<S> {
     /// The largest node.
     record: usize,
     indexes: Arc<[IndexName]>,
+    /// The rows that are not nodes, rising.
+    left_out: Arc<Vec<u64>>,
     sink: S,
     parser: Parser,
     parsed: Parsed,
@@ -134,14 +163,19 @@ impl<S: NodeSink> Worker for NodeWorker<S> {
 
     fn piece(&mut self, flow: &Flow<Settled>, job: &Job) -> Result<(), LoadError> {
         // A row that is refused ends the reading; what stands before it is still checked.
-        let refused = self.parsed.read(&mut self.parser, job, self.record);
+        let below = self.left_out.partition_point(|&row| row < job.first_id);
+        let first = job.first_id - below as u64;
+        let left_out = &self.left_out[below..];
+        let refused = self
+            .parsed
+            .read(&mut self.parser, job, self.record, (first, left_out));
         let into = Target {
             rows: self.rows.rows(),
             record: self.record,
             indexes: &self.indexes,
             sink: &mut self.sink,
         };
-        let written = self.parsed.write(flow, job, into);
+        let written = self.parsed.write(flow, job, first, into);
         if self.parsed.held() > parsed_bytes(job.options.piece_bytes) {
             self.parsed = Parsed::default();
             self.parser = Parser::default();
@@ -193,8 +227,15 @@ struct Parsed {
 }
 
 impl Parsed {
-    /// Reads the rows of the piece up to the first that is refused.
-    fn read(&mut self, parser: &mut Parser, job: &Job, record: usize) -> Option<LoadError> {
+    /// Reads the rows of the piece up to the first that is refused. `first_node` is the node of
+    /// its first row that is kept; the rows of `left_out` are not.
+    fn read(
+        &mut self,
+        parser: &mut Parser,
+        job: &Job,
+        record: usize,
+        (first_node, mut left_out): (u64, &[u64]),
+    ) -> Option<LoadError> {
         self.ids.clear();
         self.rows.clear();
         self.group_labels.clear();
@@ -219,6 +260,7 @@ impl Parsed {
         let mut group_bytes = 0;
         let mut rows = parser.rows(&job.header, job.options, &job.piece);
         let mut at = 0;
+        let mut number_of_row = job.first_id;
         while let Some(row) = rows.next() {
             let node = match row {
                 Ok(Row::Node(node)) => node,
@@ -228,6 +270,12 @@ impl Parsed {
                 }
                 Err(error) => return Some(error.into()),
             };
+            let this = number_of_row;
+            number_of_row += 1;
+            if left_out.first() == Some(&this) {
+                left_out = &left_out[1..];
+                continue;
+            }
             let line = node.line;
             let id = node.id.map(|(space, id)| {
                 let start = self.ids.len();
@@ -268,7 +316,7 @@ impl Parsed {
                 labels: first_label..self.labels.len(),
                 props: first_prop..self.props.len(),
             };
-            if self.answer_too_large(job, &row, group_bytes, job.first_id + at, record) {
+            if self.answer_too_large(job, &row, group_bytes, first_node + at, record) {
                 return Some(refusal(&job.piece, line, Reason::NodeTooLarge));
             }
             self.rows.push(row);
@@ -330,6 +378,7 @@ impl Parsed {
         &mut self,
         flow: &Flow<Settled>,
         job: &Job,
+        first_node: u64,
         into: Target<'_, S>,
     ) -> Result<(), LoadError> {
         let Target {
@@ -354,12 +403,16 @@ impl Parsed {
             return Ok(());
         };
 
-        let mut writer = rows.nodes(job.first_id)?;
+        // Every row of the piece is left out.
+        if self.rows.is_empty() && ids.refused.is_none() {
+            return Ok(());
+        }
+        let mut writer = rows.nodes(first_node)?;
         let mut props = self.props.drain(..);
         let mut labels = Vec::new();
         let rows_with_names = self.rows.iter().take_while(|row| ids.fits(row.line));
         let mut record_bytes = 0;
-        for (id, row) in (job.first_id..).zip(rows_with_names) {
+        for (id, row) in (first_node..).zip(rows_with_names) {
             labels.clear();
             let own = &self.labels[row.labels.clone()];
             let all = self.group_labels.iter().chain(own);
@@ -454,6 +507,7 @@ mod tests {
             // Far above the node, so that it is not measured.
             record: usize::MAX,
             indexes: Arc::new([]),
+            left_out: Arc::default(),
             sink: Nothing,
             parser: Parser::default(),
             parsed: Parsed::default(),
@@ -519,7 +573,9 @@ mod tests {
                     options,
                     piece: std::mem::take(&mut piece),
                 };
-                assert!(parsed.read(&mut parser, &job, usize::MAX).is_none());
+                assert!(parsed
+                    .read(&mut parser, &job, usize::MAX, (read, &[]))
+                    .is_none());
                 let (held, bound) = (parsed.held(), parsed_bytes(options.piece_bytes));
                 assert!(held <= bound, "{header}: {held} of {bound}");
                 assert_eq!(parsed.rows.len() as u64, job.piece.rows(), "{header}");
@@ -550,7 +606,9 @@ mod tests {
         };
         let mut parsed = Parsed::default();
         let record = grax_wire::MAX_VALUE_BYTES;
-        assert!(parsed.read(&mut Parser::default(), &job, record).is_none());
+        assert!(parsed
+            .read(&mut Parser::default(), &job, record, (0, &[]))
+            .is_none());
         assert_eq!(parsed.rows.len(), 1);
         // The labels get no more than a node can hold, the rest next to nothing.
         let labels = (record / 2 + 1) * size_of::<usize>();

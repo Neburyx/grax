@@ -151,7 +151,7 @@ impl Random {
 
 /// Every row of a closed database but its own identity and the number of its commits, which
 /// the ordinary writes make many of.
-fn rows(path: &Path) -> Rows {
+pub(super) fn rows(path: &Path) -> Rows {
     let mut rows = Database::closed_store_rows_for_test(path).unwrap();
     for (family, rows) in &mut rows {
         if *family == "meta" {
@@ -162,7 +162,7 @@ fn rows(path: &Path) -> Rows {
 }
 
 /// Names the first row that differs, not the whole of two databases.
-fn assert_rows(found: &Rows, expected: &Rows, case: &str) {
+pub(super) fn assert_rows(found: &Rows, expected: &Rows, case: &str) {
     for ((family, found), (other, expected)) in found.iter().zip(expected) {
         assert_eq!(family, other, "{case}");
         for (found, expected) in found.iter().zip(expected) {
@@ -304,6 +304,36 @@ fn bad_rows(random: &mut Random, graph: &Graph) -> (Vec<(usize, String)>, Vec<St
     (lines.collect(), listed)
 }
 
+/// Lines of nodes whose id an earlier line has, for a file of `graph`, and how they are to be
+/// listed. Each has the labels and properties of a node above it, so that no name is new.
+fn twice_rows(random: &mut Random, graph: &Graph) -> (Vec<(usize, String)>, Vec<String>) {
+    let nodes = graph.nodes.len();
+    let mut at = Vec::new();
+    for _ in 0..random.below(8) {
+        if nodes > 0 {
+            at.push(1 + random.below(nodes as u64) as usize);
+        }
+    }
+    // Now and then so many together that whole pieces have no node left.
+    if nodes > 0 && random.one_in(3) {
+        let together = 1 + random.below(nodes as u64) as usize;
+        at.extend(std::iter::repeat_n(together, 1_500));
+    }
+    at.sort_unstable();
+    let mut listed = Vec::new();
+    let lines = at.iter().enumerate().map(|(before, &ahead)| {
+        let first = random.below(ahead as u64) as usize;
+        let (labels, props) = &graph.nodes[random.below(ahead as u64) as usize];
+        // Below the header and the lines before them.
+        let line = 2 + ahead + before;
+        let first_line = 2 + first + at.partition_point(|&a| a <= first);
+        listed.push(format!("{line}\tduplicate-node\t\tn{first}\t{first_line}"));
+        let line = format!("n{first},{},{}", labels.join(";"), cells(props));
+        (ahead, line)
+    });
+    (lines.collect(), listed)
+}
+
 fn check(seed: u64, size: Size, least: usize) {
     let _seed = Seed(seed);
     let mut random = Random(seed);
@@ -319,16 +349,22 @@ fn check(seed: u64, size: Size, least: usize) {
         random.pick(&[64, 1 << 10]),
     );
     let (bad, listed) = bad_rows(&mut random, &graph);
-    let tolerance = bad.len() as u64;
+    let (twice, listed_twice) = twice_rows(&mut random, &graph);
+    let tolerance = (bad.len() + twice.len()) as u64;
     for (case, threads, memory, skipping) in [
         ("one", 1, 1600 << 20, false),
         ("several", 5, 1600 << 20, true),
         // The list of what is left out, and the joins its part of that.
-        ("least", 5, least + 16 * bad.len(), true),
+        (
+            "least",
+            5,
+            least + 16 * (bad.len() + twice.len()) + (2 << 20),
+            true,
+        ),
     ] {
         let report = scratch.0.join(format!("{case}.report"));
         let skip = skipping.then(|| Skip {
-            duplicate_nodes: false,
+            duplicate_nodes: true,
             bad_relationships: true,
             tolerance,
             report: report.clone(),
@@ -337,20 +373,27 @@ fn check(seed: u64, size: Size, least: usize) {
             skip: skip.as_ref(),
             ..settings(memory, threads, &cancel, &|_| {})
         };
-        let extra = if skipping { &bad[..] } else { &[] };
+        let extra: (&[_], &[_]) = match skipping {
+            true => (&twice, &bad),
+            false => (&[], &[]),
+        };
         let imported = scratch.import_cut(&graph, extra, case, &indexes, &settings, cut);
         let imported = imported.unwrap_or_else(|error| panic!("{case}: {error}"));
         assert_eq!(imported.relationships, graph.edges.len() as u64, "{case}");
         assert_rows(&rows(&scratch.0.join(case)), &expected, case);
         if skipping {
-            let file = scratch.0.join(format!("{case}-edges.csv"));
-            let lines = fs::read_to_string(&report).unwrap();
-            let found: Vec<_> = lines
-                .lines()
-                .map(|line| line.replace(&format!("{}\t", file.display()), ""))
-                .collect();
-            assert_eq!(found, listed, "{case}");
-            assert_eq!(imported.skipped.unwrap().relationships, tolerance, "{case}");
+            let mut lines = fs::read_to_string(&report).unwrap();
+            for file in ["nodes", "edges"] {
+                let file = scratch.0.join(format!("{case}-{file}.csv"));
+                lines = lines.replace(&format!("{}\t", file.display()), "");
+            }
+            let found: Vec<_> = lines.lines().collect();
+            let expected: Vec<_> = listed_twice.iter().chain(&listed).collect();
+            assert_eq!(found, expected, "{case}");
+            let skipped = imported.skipped.unwrap();
+            assert_eq!(skipped.duplicate_nodes, twice.len() as u64, "{case}");
+            assert_eq!(skipped.relationships, bad.len() as u64, "{case}");
+            assert_eq!(imported.nodes, graph.nodes.len() as u64, "{case}");
         }
     }
 

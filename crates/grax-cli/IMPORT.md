@@ -113,7 +113,8 @@ is used where the `:TYPE` column is empty or absent. Labels, types and property 
 names a query can write: no spaces, and no reserved words such as `order`.
 
 A row that is wrong ends the import, with the file and the line in the message. Nothing is left
-behind, so correct the file and run the command again.
+behind, so correct the file and run the command again. Two kinds of row can be
+[left out instead](#rows-that-are-left-out).
 
 Some things that `neo4j-admin` accepts are refused:
 
@@ -144,6 +145,10 @@ grax import <new-db> --nodes[=Label:Label]=<file>,... [options]
 | `--memory n` | The memory to use, in bytes or with `K`, `M` or `G` | half of the machine's |
 | `--temp folder` | Where the sort files go | inside the work folder |
 | `--no-space-check` | Go on where the estimate says there is no room | |
+| `--skip-bad-relationships` | Leave out relationships with an end that no node has | |
+| `--skip-duplicate-nodes` | Leave out nodes whose id an earlier node has | |
+| `--bad-tolerance n` | The most rows that may be left out, up to 10,000,000 | 1,000 |
+| `--report-file path` | Where the rows that are left out are listed | `<new-db>.import-report` |
 
 A mark is one ASCII character; write `\t` for a tab. The three marks must differ, and none may
 be a line break. A value that begins with `--` must be joined
@@ -156,6 +161,39 @@ holds `=` and that has none, put an empty one in front: `--nodes==a=b.csv`.
 The command starts by printing the most threads it will use and the memory it has chosen. **In a
 container, give `--memory`**: the default is read from the machine and its control group, and can be
 more than the container may use.
+
+## Rows that are left out
+
+Without one of the two `--skip-` options, the import stops at ids given twice or at ends that no
+node has, and names the first twenty. A row that cannot be read, or holds a wrong value, always
+stops it.
+
+`--skip-duplicate-nodes` keeps the first node with an id, in the order the files are given, and
+leaves out the others; relationships that name the id go to the first. The node files are then
+read twice, so each has to be a regular file, not a pipe. `--skip-bad-relationships` leaves out
+each relationship with a start or an end that no node has. The rest of the database is what the
+files without those rows would give, but for one thing: a label, relationship type or property
+name that only left-out relationships have stays in the database.
+
+Both kinds count towards `--bad-tolerance`, one for each row. With more, the import fails, and the
+report lists the first of them. The command says how many rows it left out, and still ends with
+status `0`.
+
+The report has one line for each row, the node rows first, both in the order of the files. The
+fields are separated by tabs:
+
+```text
+file  line  duplicate-node  space  id  first-file  first-line
+file  line  missing-start   space  id
+file  line  missing-end     space  id
+file  line  missing-both    start-space  start-id  end-space  end-id
+```
+
+The space is empty for ids without one. A tab, a line break and a backslash in a field are written
+as `\t`, `\n`, `\r` and `\\`.
+
+The import does not write over a report. Once the report is complete it stays, also when the
+import then fails or is cancelled: move or delete it before the next run.
 
 ## Disk space
 

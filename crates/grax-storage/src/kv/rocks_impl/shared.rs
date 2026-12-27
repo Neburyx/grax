@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use super::lease::{LeasedIter, RocksSnapshotHandle};
 use crate::kv::family::CfId;
 
-/// Internal entries one move of the shared iterator examines before the engine gives up.
+/// The engine's skip threshold: a move of the shared iterator that has examined more internal
+/// entries than this gives up at the next one it would skip. One that has passed this many can
+/// still return the next.
 pub(super) const SKIPPED: u64 = 128;
 /// Entries stepped over towards a source's first key before seeking to it.
 const STEPS: u32 = 4;

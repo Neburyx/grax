@@ -366,3 +366,38 @@ fn a_second_interrupt_ends_an_import_whose_stderr_nobody_reads() {
     assert_eq!(ended(&mut import.child).code(), Some(130));
     drop(unread);
 }
+
+/// A database with more table files than the soft limit allows: it is raised, up to the hard one.
+#[test]
+fn a_low_limit_on_open_files_is_raised_or_named() {
+    let scratch = Scratch::new("import-open-files");
+    scratch.write("n.csv", ":ID,:LABEL,name\n1,A,a\n2,B,b\n");
+    scratch.write("r.csv", ":START_ID,:END_ID,:TYPE,w:int\n1,2,T,1\n");
+    let under = |limit: &str, args: &str| {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("ulimit {limit}; \"$0\" {args}"));
+        command
+            .arg(GRAX)
+            .current_dir(&scratch.0)
+            .stdin(Stdio::null());
+        command.output().unwrap()
+    };
+    let import = "import db --nodes=n.csv --relationships=r.csv --index ':A(name)'";
+    let refused = under("-n 40", import);
+    assert!(text(&refused.stderr).contains("`ulimit -n`"), "{refused:?}");
+    assert_eq!(scratch.files(), ["n.csv", "r.csv"]);
+    let done = under("-S -n 40", import);
+    assert!(done.status.success(), "{}", text(&done.stderr));
+
+    let query = "open db -c 'MATCH (a:A) RETURN a.name'";
+    let answered = under("-S -n 20", query);
+    assert!(text(&answered.stdout).contains("Rows: 1"), "{answered:?}");
+    let failed = under("-n 20", query);
+    let said = text(&failed.stderr);
+    assert!(
+        said.contains("table files") && said.contains("`ulimit -n`"),
+        "{said}"
+    );
+}

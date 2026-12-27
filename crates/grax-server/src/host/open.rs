@@ -69,6 +69,7 @@ pub(super) fn acquire(
     let limits = CloseLimits {
         time_limit: plan.close_time_limit(),
     };
+    grax_storage::raise_open_file_limit();
     let target = EngineIdentity::probe_target(path).map_err(|error| refused_storage(&error))?;
     let (storage, state) = if target.target_kind.is_some() {
         (open_existing(path, &target, holder, probes)?, "opened")
@@ -114,6 +115,9 @@ fn open_existing(
             // A refusal that compared identities names them; any other gets the shape's.
             if compared(&failure.error).is_none() {
                 refusal = with_identity(refusal, target);
+            }
+            if let Some(shortfall) = grax_storage::open_file_shortfall(path) {
+                refusal = refusal.with_field("guidance", Some(&shortfall));
             }
             refusal.with_field("open_phase", Some(&variant(&failure.phase)))
         })?;

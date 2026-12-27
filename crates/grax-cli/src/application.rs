@@ -692,7 +692,7 @@ fn open_target(spec: TargetSpec, out: &mut dyn OutputSink) -> Result<PreparedTar
         TargetSpec::Open(path) => match embedded_backend::open_prepared_database(&path) {
             Ok(database) => Ok(PreparedTarget::Embedded(database)),
             Err(error) => {
-                out.write_line_err(&format!("error: failed to open database {path:?}: {error}"));
+                out.write_line_err(&embedded_backend::open_failure(&path, &error));
                 Err(ExitCode::FAILURE)
             }
         },
@@ -1738,9 +1738,8 @@ pub(crate) fn dispatch_line(
                 let candidate = match embedded_backend::open_prepared_database(&path) {
                     Ok(database) => PreparedTarget::Embedded(database),
                     Err(error) => {
-                        session.out.write_line_err(&format!(
-                            "error: failed to open database {path:?}: {error}"
-                        ));
+                        let why = embedded_backend::open_failure(&path, &error);
+                        session.out.write_line_err(&why);
                         return LineOutcome::Continue(RecoverableFailure::Occurred);
                     }
                 };

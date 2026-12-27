@@ -17,6 +17,7 @@ mod kv;
 mod lock;
 mod maintenance;
 mod memory_accounting;
+mod open_files;
 mod open_report;
 pub mod order_key;
 mod pressure;
@@ -125,6 +126,8 @@ pub use memory_accounting::{
     MemoryAccounting, MemoryCategory, MemoryClass, MemoryClassName, NativeOverheadCondition,
     NativeOverheadEvidence, NativeOverheadFigure, SharedCacheFigures, WriteBufferFigures,
 };
+#[doc(hidden)]
+pub use open_files::{open_file_shortfall, raise_open_file_limit};
 pub use open_report::{BudgetCheck, OpenPhase, OpenReport, OpenReportError, RecoveryBudget};
 pub use pressure::{
     MemoryPressure, PressureKind, PressureSignal, PressureState, PressureThresholds, Unverified,

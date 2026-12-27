@@ -93,11 +93,13 @@ fn run(
         None => machine::default_memory()
             .ok_or("how much memory this machine has cannot be found out: give --memory")?,
     };
+    let piece_bytes = match memory / threads < MEMORY_FOR_PIECE {
+        true => SMALL_PIECE,
+        false => PIECE,
+    };
+    enough_open_files(node_bytes, relationship_bytes, piece_bytes)?;
     let options = Options {
-        piece_bytes: match memory / threads < MEMORY_FOR_PIECE {
-            true => SMALL_PIECE,
-            false => PIECE,
-        },
+        piece_bytes,
         ..command.marks
     };
     let mut spaces = Spaces::default();
@@ -178,6 +180,21 @@ fn explained(error: &LoadError) -> String {
     match no_room {
         true => format!("{error}\n(--no-space-check goes on where this estimate says no)"),
         false => error.to_string(),
+    }
+}
+
+/// The import ends by opening what it wrote, which it could not under a low limit, after all the
+/// work. The estimate: two table files for each piece of the node files, one for every 8 MiB of
+/// input, and a spare.
+fn enough_open_files(nodes: u64, relationships: u64, piece: usize) -> Result<(), String> {
+    let pieces = nodes / piece as u64;
+    let need = 512 + 2 * pieces + nodes.saturating_add(relationships) / (8 << 20);
+    match grax_storage::raise_open_file_limit() {
+        Some(limit) if limit < need => Err(format!(
+            "the import may need {need} open files and this process may have only {limit}: raise \
+             the hard limit (`ulimit -n`)"
+        )),
+        _ => Ok(()),
     }
 }
 

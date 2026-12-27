@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
-use grax_storage::{BulkLoad, DictKind, Stretch};
+use grax_core::{LabelId, PropKeyId};
+use grax_storage::{BulkLoad, DictKind, StorageError, Stretch};
 
 use crate::join::EDGE_RANGE;
-use crate::load::{name_indexes, IndexName, LoadError};
+use crate::load::{name_indexes, IndexName, LoadError, Nodes, Relationships};
 use crate::resolve::{resolve, Resolved, Settings};
 use crate::write::{self, Step};
 use crate::{Source, Spaces};
@@ -22,7 +23,7 @@ pub struct ImportSettings<'a> {
     /// What the import's sorts, stages and steps may hold in memory, in bytes.
     pub memory: usize,
     pub threads: usize,
-    /// Looked at until the load is being published.
+    /// Looked at until the database is complete but for the removal of its marker.
     pub cancel: &'a CancellationToken,
     /// Told when each step begins, on the calling thread.
     pub progress: &'a dyn Fn(ImportStep),
@@ -64,7 +65,7 @@ pub struct ImportReport {
 
 /// Loads the files into a new database at `database`, with the indexes asked for. The sources
 /// were opened with `spaces`. Work files go to `<database>.import-tmp`; an import that fails or
-/// is cancelled removes what it made, unless its error says what was left.
+/// is cancelled removes what it made, and [`LoadError::Left`] names what it could not.
 pub fn import<R: Read>(
     database: &Path,
     nodes: Vec<Source<R>>,
@@ -81,7 +82,7 @@ type Sources<'a, R> = (Vec<Source<R>>, Vec<Source<R>>, &'a Spaces);
 
 fn import_within<R: Read>(
     database: &Path,
-    (nodes, relationships, spaces): Sources<'_, R>,
+    sources: Sources<'_, R>,
     indexes: &[IndexName],
     settings: &ImportSettings<'_>,
     edge_range: u64,
@@ -91,9 +92,63 @@ fn import_within<R: Read>(
         begun.borrow_mut().push((step, Instant::now()));
         (settings.progress)(step);
     };
-    let cancel = settings.cancel;
-    // Before everything that reads or writes it, so that on a failure it is dropped after them.
     let load = BulkLoad::begin(database)?;
+    // Everything that reads or writes the load is gone when this returns.
+    let written = write_all(&load, sources, indexes, settings, edge_range, &begins);
+    let written = match written {
+        Ok(written) => written,
+        Err(error) => return Err(left(error, load.give_up())),
+    };
+    let published = load.finish_rows(written.stretches, &written.named, settings.cancel);
+    let published = published.map_err(|failure| {
+        let error = match failure.error {
+            StorageError::Cancelled => LoadError::Cancelled,
+            error => error.into(),
+        };
+        left(error, failure.left)
+    })?;
+
+    let begun = begun.into_inner();
+    let ends = begun.iter().skip(1).map(|&(_, at)| at);
+    let ends = ends.chain([Instant::now()]);
+    let times = begun.iter().zip(ends);
+    let times = times.map(|(&(step, at), end)| (step, end - at)).collect();
+    Ok(ImportReport {
+        times,
+        work_folder_left: published.work_folder_left,
+        ..written.report
+    })
+}
+
+/// The error of an import, with what it could not remove.
+fn left(error: LoadError, left: Vec<String>) -> LoadError {
+    match left.is_empty() {
+        true => error,
+        false => LoadError::Left {
+            error: Box::new(error),
+            left,
+        },
+    }
+}
+
+/// What is to be published.
+struct Written {
+    stretches: Vec<Stretch>,
+    named: Vec<(LabelId, PropKeyId)>,
+    /// All but what is known once the database is published.
+    report: ImportReport,
+}
+
+/// Every step up to the publishing.
+fn write_all<R: Read>(
+    load: &BulkLoad,
+    (nodes, relationships, spaces): Sources<'_, R>,
+    indexes: &[IndexName],
+    settings: &ImportSettings<'_>,
+    edge_range: u64,
+    begins: &dyn Fn(ImportStep),
+) -> Result<Written, LoadError> {
+    let cancel = settings.cancel;
     let sorts = load.work_path()?.join("sorts");
     let resolving = Settings {
         memory: settings.memory,
@@ -101,7 +156,7 @@ fn import_within<R: Read>(
         folder: &sorts,
         cancel,
         edge_range,
-        begins: &begins,
+        begins,
         #[cfg(test)]
         at_join: None,
     };
@@ -120,16 +175,32 @@ fn import_within<R: Read>(
         mut passes,
         memory,
         ..
-    } = resolve(&load, nodes, relationships, spaces, indexes, &resolving)?;
+    } = resolve(load, nodes, relationships, spaces, indexes, &resolving)?;
     let named = name_indexes(&mut nodes, &mut relationships)?;
-    let (node_count, edge_count) = (nodes.places.count(), relationships.places.count());
-    let mut stretches = std::mem::take(&mut nodes.stretches);
+    // Only the counts, the stretches and the names are wanted from here on: where each row
+    // stood, and the nodes' own copy of the property keys, are let go.
+    // The names stay, within the room the loader gave them.
+    let Nodes {
+        mut stretches,
+        labels: label_names,
+        places: node_places,
+        prop_keys: node_keys,
+        ..
+    } = nodes;
+    let Relationships {
+        types,
+        prop_keys,
+        places: edge_places,
+        ..
+    } = relationships;
+    let (node_count, edge_count) = (node_places.count(), edge_places.count());
+    drop((node_places, node_keys, edge_places));
 
     begins(ImportStep::Indexes);
     let index_entries = index.records();
-    stretches.extend(write::indexes(&load, labels, index, threads, cancel)?);
+    stretches.extend(write::indexes(load, labels, index, threads, cancel)?);
     let step = Step {
-        load: &load,
+        load,
         cut,
         nodes: node_count,
         threads,
@@ -153,32 +224,27 @@ fn import_within<R: Read>(
 
     begins(ImportStep::Publish);
     let names = [
-        (DictKind::Label, &nodes.labels),
-        (DictKind::RelType, &relationships.types),
-        (DictKind::PropKey, &relationships.prop_keys),
+        (DictKind::Label, &label_names),
+        (DictKind::RelType, &types),
+        (DictKind::PropKey, &prop_keys),
     ];
-    stretches.extend(name_stretches(&load, names)?);
-    if cancel.is_cancelled() {
-        return Err(LoadError::Cancelled);
-    }
-    let published = load.finish_rows(stretches, &named)?;
-
-    let begun = begun.into_inner();
-    let ends = begun.iter().skip(1).map(|&(_, at)| at);
-    let ends = ends.chain([Instant::now()]);
-    let times = begun.iter().zip(ends);
-    let times = times.map(|(&(step, at), end)| (step, end - at)).collect();
-    Ok(ImportReport {
+    stretches.extend(name_stretches(load, names)?);
+    let report = ImportReport {
         nodes: node_count,
         relationships: edge_count,
-        labels: nodes.labels.iter().count(),
-        relationship_types: relationships.types.iter().count(),
-        property_names: relationships.prop_keys.iter().count(),
+        labels: label_names.iter().count(),
+        relationship_types: types.iter().count(),
+        property_names: prop_keys.iter().count(),
         index_entries,
         threads,
         sorts_merged_first: passes,
-        times,
-        work_folder_left: published.work_folder_left,
+        times: Vec::new(),
+        work_folder_left: None,
+    };
+    Ok(Written {
+        stretches,
+        named,
+        report,
     })
 }
 

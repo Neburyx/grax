@@ -213,7 +213,8 @@ fn load_indexed(
     }
     stretches.push(index.finish().unwrap());
     let count = nodes.places.count();
-    load.finish_rows(stretches, &named).unwrap();
+    load.finish_rows(stretches, &named, &Default::default())
+        .unwrap();
 
     let database = Database::open(&path).unwrap();
     let read = |id| {
@@ -316,7 +317,10 @@ fn refused_indexed(
         panic!("loaded");
     };
     // Every thread has ended and let its handle go unfinished: nothing can be published.
-    let given_up = load.finish_rows(Vec::new(), &[]).unwrap_err().to_string();
+    let given_up = load
+        .finish_rows(Vec::new(), &[], &Default::default())
+        .unwrap_err()
+        .to_string();
     assert!(given_up.contains("given up"), "{given_up}");
     assert!(!path.exists());
     error
@@ -487,7 +491,10 @@ fn a_reader_that_panics_leaves_a_load_that_can_only_be_given_up() {
         }));
         assert!(caught.is_err());
         // The threads have ended: no handle is held, and none was finished.
-        let given_up = load.finish_rows(Vec::new(), &[]).unwrap_err().to_string();
+        let given_up = load
+            .finish_rows(Vec::new(), &[], &Default::default())
+            .unwrap_err()
+            .to_string();
         assert!(given_up.contains("given up"), "{given_up}");
     }
 }
@@ -814,7 +821,8 @@ fn an_index_that_cannot_be_is_refused_before_anything_is_loaded() {
         assert!(error.to_string().contains(what), "{error}");
     }
     // Nothing was begun, so the load can still be used.
-    load.finish_rows(Vec::new(), &[]).unwrap();
+    load.finish_rows(Vec::new(), &[], &Default::default())
+        .unwrap();
 }
 
 #[test]

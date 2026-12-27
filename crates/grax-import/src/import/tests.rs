@@ -447,16 +447,32 @@ fn compare(graph: &Graph, indexes: &[(&str, &str)]) {
     let (nodes, edges) = (graph.nodes.len() as u64, graph.edges.len() as u64);
     let normal = written_normally(&scratch.0.join("normal"), graph, indexes);
     let expected = answers(&normal, nodes, edges);
+    // Writes that use every counter, and reads by name what they made.
     let written_after = |database: &Database| {
         let txn = database.begin_write().unwrap();
         let label = txn.intern_label("New").unwrap();
+        let shared = txn.intern_label("A").unwrap();
         let ty = txn.intern_reltype("NEW").unwrap();
-        let node = txn.create_node(vec![label], PropMap::new()).unwrap();
-        let edge = txn.create_edge(NodeId(0), node, ty, PropMap::new());
-        let edge = edge.unwrap();
+        let fresh = txn.intern_propkey("fresh").unwrap();
+        let k = txn.intern_propkey("k").unwrap();
+        let props = PropMap::from([(k, Value::Int(3)), (fresh, Value::Int(1))]);
+        let node = txn.create_node(vec![label, shared], props).unwrap();
+        let props = PropMap::from([(fresh, Value::Int(2))]);
+        let edge = txn.create_edge(NodeId(0), node, ty, props).unwrap();
         txn.commit().unwrap();
-        database.verify_consistency_for_test().unwrap();
-        (node, edge)
+        database.set_node_prop(NodeId(1), k, Value::Int(3)).unwrap();
+        let made = database.create_index_named("New", "fresh").unwrap();
+        let job = made.job_id;
+        while database.run_index_job_segment(job, 500).unwrap() == SegmentOutcome::Progressed {}
+        let read = database.snapshot_read().unwrap();
+        let new = read.label_cursor(label.get(), None).unwrap();
+        let new: Vec<_> = new.map(Result::unwrap).collect();
+        drop(read);
+        let mut after = vec![format!(
+            "{label:?} {shared:?} {ty:?} {fresh:?} {k:?} {node:?} {edge:?} {made:?} {new:?}"
+        )];
+        after.extend(answers(database, nodes + 1, edges + 1));
+        after
     };
     let next = written_after(&normal);
     let cancel = CancellationToken::new();
@@ -484,9 +500,7 @@ fn compare(graph: &Graph, indexes: &[(&str, &str)]) {
         assert!(!scratch.0.join(format!("{case}.import-tmp")).exists());
         let database = Database::open(scratch.0.join(case)).unwrap();
         assert_same(&answers(&database, nodes, edges), &expected, case);
-        if edges > 0 {
-            assert_eq!(written_after(&database), next, "{case}");
-        }
+        assert_same(&written_after(&database), &next, case);
     }
 }
 
@@ -555,4 +569,51 @@ fn an_import_that_fails_while_publishing_leaves_nothing() {
     let settings = settings(1600 << 20, 5, &cancel, &|_| {});
     let done = scratch.import(&graph, "failed", &INDEXES, &settings);
     assert_eq!(done.unwrap().nodes, 300);
+}
+
+#[test]
+fn what_a_stopped_import_cannot_remove_is_named_with_its_error() {
+    let scratch = Scratch::new();
+    let graph = graph(300, 3000, true);
+    // Stopped while the sorts are used, and while the database is published.
+    for at in [ImportStep::Joins, ImportStep::Publish] {
+        let name = format!("{at:?}");
+        let work = scratch.0.join(format!("{name}.import-tmp"));
+        let cancel = CancellationToken::new();
+        let (token, foreign) = (cancel.clone(), work.join("not-the-imports"));
+        let progress = move |step| {
+            if step == at {
+                fs::write(&foreign, "").unwrap();
+                token.cancel();
+            }
+        };
+        let settings = settings(1600 << 20, 5, &cancel, &progress);
+        let done = scratch.import(&graph, &name, &INDEXES, &settings);
+        let Err(LoadError::Left { error, left }) = done else {
+            panic!("{done:?}");
+        };
+        assert!(matches!(*error, LoadError::Cancelled), "{error:?}");
+        let said = format!("left in place: {}", work.canonicalize().unwrap().display());
+        assert_eq!(left, [said]);
+        assert!(work.join("not-the-imports").exists());
+        assert!(!scratch.0.join(&name).exists());
+    }
+}
+
+#[test]
+fn more_indexes_than_an_import_builds_are_refused() {
+    let scratch = Scratch::new();
+    let graph = graph(30, 0, true);
+    let names: Vec<_> = (0..=1000).map(|n| format!("p{n}")).collect();
+    let indexes: Vec<_> = names.iter().map(|name| ("A", name.as_str())).collect();
+    let cancel = CancellationToken::new();
+    let settings = settings(1600 << 20, 5, &cancel, &|_| {});
+    let done = scratch.import(&graph, "many", &indexes, &settings);
+    let said = done.unwrap_err().to_string();
+    let expected = "the index :A(p1000): more than 1000 indexes are asked for";
+    assert_eq!(said, expected);
+    assert!(scratch.gone("many"));
+    scratch
+        .import(&graph, "many", &indexes[..1000], &settings)
+        .unwrap();
 }

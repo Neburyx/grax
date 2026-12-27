@@ -32,6 +32,7 @@ pub struct NodeRow<'a> {
 }
 
 impl<'a> NodeRow<'a> {
+    #[cfg(test)]
     /// The group's labels, then the column's; a label may come more than once.
     pub fn labels(&self) -> impl Iterator<Item = &'a str> + use<'a> {
         let given = self.header.group_labels().iter().map(String::as_str);

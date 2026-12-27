@@ -7,9 +7,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use grax_core::{LabelId, NodeId, PropKeyId, PropMap, RelTypeId};
+use grax_core::{CancellationToken, LabelId, NodeId, PropKeyId, PropMap, RelTypeId};
 
-use super::{BulkCounters, BulkLoad, BulkReport};
+use super::{BulkCounters, BulkFailure, BulkLoad, BulkReport};
 use crate::db::{codec_error, edge_record, node_record};
 use crate::kv::{
     codec::LogicalValue, family::CfId, lifecycle::OwnedFolder, FamilyPart, FamilyWriter,
@@ -950,6 +950,7 @@ impl BulkLoad {
 
     /// Publishes a load made of `stretches`, those of one family in key order, with `indexes`:
     /// every index of the load, each a label and a property, in the order of their numbers.
+    /// `cancel` stops it between families and during the check, until the marker is removed.
     ///
     /// The load is used up. Folders that the error names as left in place have to be deleted by
     /// hand, as have those of a load dropped while a [`RowsHandle`] is held.
@@ -957,11 +958,13 @@ impl BulkLoad {
         mut self,
         stretches: Vec<Stretch>,
         indexes: &[(LabelId, PropKeyId)],
-    ) -> Result<BulkReport, StorageError> {
-        match self.assemble(stretches, indexes) {
-            Ok((parts, counters, indexes)) => self.finish_indexed(parts, counters, indexes),
-            Err(error) => Err(self.failed(error)),
-        }
+        cancel: &CancellationToken,
+    ) -> Result<BulkReport, BulkFailure> {
+        self.cancel = cancel.clone();
+        let published = self.assemble(stretches, indexes);
+        let published = published
+            .and_then(|(parts, counters, indexes)| self.publish(&parts, &counters, indexes));
+        published.map_err(|error| self.settle(error))
     }
 
     fn assemble(

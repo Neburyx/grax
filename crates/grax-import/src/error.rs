@@ -82,6 +82,8 @@ pub enum Reason {
     Duplicate(String),
     #[error("asked for twice")]
     IndexTwice,
+    #[error("more than {0} indexes are asked for")]
+    TooManyIndexes(usize),
     #[error("a property column needs a name")]
     NoName,
     #[error("an ID space needs a name")]

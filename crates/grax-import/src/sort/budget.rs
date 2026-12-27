@@ -51,6 +51,7 @@ impl Budget {
         }))
     }
 
+    #[cfg(test)]
     pub fn total(&self) -> usize {
         self.0.total
     }

@@ -1,12 +1,12 @@
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{mpsc, Arc};
 
-use grax_core::Value;
-use grax_import::{
+use crate::{
     Error, GroupKind, Options, Parser, Piece, Reason, Row, Source, Spaces, MAX_HEADER_BYTES,
     MAX_ID_BYTES, MAX_LINE_BYTES,
 };
+use grax_core::Value;
 
 fn nodes(labels: &[&str]) -> GroupKind {
     GroupKind::Nodes {
@@ -316,7 +316,7 @@ fn a_broken_quoted_field_is_reported_where_it_began() {
 
 #[test]
 fn other_marks_and_files_on_disk() {
-    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("reading");
+    let folder = std::env::temp_dir().join(format!("grax-reading-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let paths = [folder.join("header.csv"), folder.join("data.csv")];
     std::fs::write(&paths[0], "k:ID\tv:string[]\n").unwrap();

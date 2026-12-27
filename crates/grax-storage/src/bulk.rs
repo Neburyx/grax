@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use grax_core::{DatabaseId, LabelId, PropKeyId};
+use grax_core::{CancellationToken, DatabaseId, LabelId, PropKeyId};
 
 use crate::db::{random_u128, resolve_for_create, store_options, write_fresh_meta};
 #[cfg(any(test, feature = "fault-injection"))]
@@ -52,6 +52,32 @@ pub struct BulkReport {
     /// The work folder, if it is still the load's, or cannot be checked, and could not be removed
     /// after the database was complete.
     pub work_folder_left: Option<PathBuf>,
+}
+
+/// Why a load was given up, and the folders it could not remove.
+#[derive(Debug)]
+pub struct BulkFailure {
+    pub error: StorageError,
+    /// What stays of the load, each with why. Those have to be deleted by hand.
+    pub left: Vec<String>,
+}
+
+impl std::fmt::Display for BulkFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)?;
+        self.left.iter().try_for_each(|left| write!(f, "; {left}"))
+    }
+}
+
+impl std::error::Error for BulkFailure {}
+
+impl From<BulkFailure> for StorageError {
+    fn from(failure: BulkFailure) -> Self {
+        match failure.left.is_empty() {
+            true => failure.error,
+            false => StorageError::Io(failure.to_string()),
+        }
+    }
 }
 
 /// The places of a load where a test may act, or fail the load.
@@ -123,6 +149,8 @@ pub struct BulkLoad {
     unheld: bool,
     /// Held to the end, after the engine is released.
     path_lock: Arc<PathLock>,
+    /// Looked at while the load is being published, until the marker goes.
+    cancel: CancellationToken,
 }
 
 impl BulkLoad {
@@ -170,6 +198,7 @@ impl BulkLoad {
             publishing: false,
             unheld: false,
             path_lock: Arc::new(admission.into_path_lock()),
+            cancel: CancellationToken::new(),
         };
         match load.prepare_folders() {
             Ok(()) => Ok(load),
@@ -263,11 +292,13 @@ impl BulkLoad {
         self.at(BulkStep::BeforeIngest)?;
         for family in CfId::ALL {
             if parts.iter().any(|part| part.family == family) {
+                self.check_cancel()?;
                 self.store.ingest(family, parts, self.work_folder()?)?;
                 self.at(BulkStep::FamilyIngested)?;
             }
         }
         self.at(BulkStep::BeforeMeta)?;
+        self.check_cancel()?;
         let session = SelectedInitializationSession::begin(self.store.owner()?)?;
         let uuid = DatabaseId(random_u128()?);
         write_fresh_meta(&session, uuid, 1, counters)?;
@@ -283,15 +314,18 @@ impl BulkLoad {
         self.at(BulkStep::BeforeVerify)?;
         let check = Arc::new(Check::new(*counters, uuid, indexes));
         let rows = Arc::clone(&check);
-        let tallies = self
-            .store_mut()?
-            .verify(parts, move |family, tally: &mut Tally, key, value| {
-                rows.row(family, tally, key, value)
-            })?;
+        let cancel = self.cancel.clone();
+        let tallies = self.store_mut()?.verify(
+            parts,
+            &cancel,
+            move |family, tally: &mut Tally, key, value| rows.row(family, tally, key, value),
+        )?;
         check.finish(tallies)?;
         self.at(BulkStep::AfterVerify)?;
         self.at(BulkStep::BeforeDrop)?;
         self.verify_folder()?;
+        // The last look: once the marker may be gone, the load is finished.
+        self.check_cancel()?;
         self.publishing = true;
         self.store.drop_marker()?;
         self.at(BulkStep::AfterDrop)?;
@@ -314,12 +348,29 @@ impl BulkLoad {
         self.after_given_up = Some(then);
     }
 
+    fn check_cancel(&self) -> Result<(), StorageError> {
+        match self.cancel.is_cancelled() {
+            true => Err(StorageError::Cancelled),
+            false => Ok(()),
+        }
+    }
+
+    /// Gives the load up and returns what of it could not be removed. A load that is only
+    /// dropped removes the same, and says nothing.
+    pub fn give_up(mut self) -> Vec<String> {
+        self.abandon()
+    }
+
     fn verify_folder(&self) -> Result<(), StorageError> {
         self.folder.as_ref().map_or(Ok(()), OwnedFolder::verify)
     }
 
     /// Gives the load up: says what is left, and before publication removes what it owns.
     fn failed(&mut self, error: StorageError) -> StorageError {
+        self.settle(error).into()
+    }
+
+    fn settle(&mut self, error: StorageError) -> BulkFailure {
         if self.publishing {
             let path = self.path.display();
             let now = self
@@ -329,7 +380,7 @@ impl BulkLoad {
             let work = self.work.as_ref();
             let work = work.map_or_else(String::new, |work| format!("; {}", said(work)));
             let error = format!("{error}{work}");
-            return StorageError::Io(match now {
+            let error = StorageError::Io(match now {
                 FolderNow::Ours => format!(
                     "the load failed while publishing {path}: open it; if it opens, it is complete: \
                      {error}"
@@ -342,17 +393,15 @@ impl BulkLoad {
                     "the load failed while publishing: {path} could not be checked: {error}"
                 ),
             });
+            let left = Vec::new();
+            return BulkFailure { error, left };
         }
         let left = self.abandon();
         #[cfg(any(test, feature = "fault-injection"))]
         if let Some(then) = self.after_given_up.take() {
             then();
         }
-        if left.is_empty() {
-            error
-        } else {
-            StorageError::Io(format!("{error}; {}", left.join("; ")))
-        }
+        BulkFailure { error, left }
     }
 
     /// Releases the engine, removes the work folder's table files, and removes the folders that can

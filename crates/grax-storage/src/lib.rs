@@ -40,7 +40,7 @@ pub use bulk::{
     LabelIndexWriter, LoopWriter, NodeWriter, PairWriter, RowsHandle, Stretch,
 };
 #[doc(hidden)]
-pub use bulk::{BulkCounters, BulkLoad, BulkReport};
+pub use bulk::{BulkCounters, BulkFailure, BulkLoad, BulkReport};
 #[cfg(any(test, feature = "fault-injection"))]
 #[doc(hidden)]
 pub use bulk::{BulkHook, BulkStep};

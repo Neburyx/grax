@@ -1,6 +1,7 @@
 //! The engine calls of a bulk load: the marked store, sorted table files, their ingest, the
 //! checks on what the engine then holds, and the drop of the marker.
 
+use grax_core::CancellationToken;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
@@ -161,10 +162,14 @@ fn hash_row(digest: &mut DefaultHasher, key: &[u8], value: &[u8]) {
     }
 }
 
+/// The rows a check reads between two looks at whether it is cancelled.
+const CANCEL_EVERY: u64 = 4096;
+
 /// The count and digest of the first `limit` rows, read where the engine holds them.
 fn digest_rows<D: rocksdb::DBAccess>(
     rows: &mut DBRawIteratorWithThreadMode<'_, D>,
     limit: u64,
+    cancel: Option<&CancellationToken>,
     latch: &WriteLatch,
     each: &mut dyn FnMut(&[u8], &[u8]),
 ) -> Result<(u64, u64), StorageError> {
@@ -172,6 +177,9 @@ fn digest_rows<D: rocksdb::DBAccess>(
     let mut count = 0;
     rows.seek_to_first();
     while count < limit {
+        if count % CANCEL_EVERY == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(StorageError::Cancelled);
+        }
         let Some((key, value)) = rows.item() else {
             break;
         };
@@ -253,6 +261,7 @@ fn stretches(parts: &[FamilyPart]) -> Vec<Stretch> {
 fn verify_stretch(
     owner: &RocksDatabaseOwner,
     stretch: &Stretch,
+    cancel: &CancellationToken,
     row: &mut dyn FnMut(&[u8], &[u8]),
 ) -> Result<(), StorageError> {
     let handle = bound_family(&owner.inner, stretch.family)?;
@@ -266,7 +275,7 @@ fn verify_stretch(
         options.set_iterate_upper_bound(to.clone());
     }
     let mut rows = owner.inner.raw_iterator_cf_opt(&handle, options);
-    let seen = digest_rows(&mut rows, u64::MAX, &owner.latch, row)?;
+    let seen = digest_rows(&mut rows, u64::MAX, Some(cancel), &owner.latch, row)?;
     if stretch.written.is_some_and(|written| written != seen) {
         return Err(mismatch(stretch.family.descriptor().name));
     }
@@ -542,9 +551,10 @@ impl RocksBulkStore {
     pub(crate) fn verify<T: Default + Send + 'static>(
         &mut self,
         parts: &[FamilyPart],
+        cancel: &CancellationToken,
         row: impl Fn(CfId, &mut T, &[u8], &[u8]) + Send + Sync + 'static,
     ) -> Result<Vec<T>, StorageError> {
-        let tallies = self.read_stretches(stretches(parts), row)?;
+        let tallies = self.read_stretches(stretches(parts), cancel.clone(), row)?;
         let owner = self.owner()?;
         let db = &owner.inner;
         let marker = db
@@ -553,7 +563,8 @@ impl RocksBulkStore {
         let mut marked = db.raw_iterator_cf(&marker);
         let unused_empty = default_family_is_empty(db)
             .map_err(|error| owner.latch.engine_status(&error, Site::Read))?;
-        if !unused_empty || digest_rows(&mut marked, 1, &owner.latch, &mut |_, _| {})?.0 != 0 {
+        if !unused_empty || digest_rows(&mut marked, 1, None, &owner.latch, &mut |_, _| {})?.0 != 0
+        {
             return Err(mismatch("a family that must be empty"));
         }
         let files = db
@@ -574,6 +585,7 @@ impl RocksBulkStore {
     fn read_stretches<T: Default + Send + 'static>(
         &mut self,
         stretches: Vec<Stretch>,
+        cancel: CancellationToken,
         row: impl Fn(CfId, &mut T, &[u8], &[u8]) + Send + Sync + 'static,
     ) -> Result<Vec<T>, StorageError> {
         let owner = self
@@ -584,7 +596,7 @@ impl RocksBulkStore {
         let held = Arc::clone(&owner);
         let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let ended = spread(stretches, threads, move |stretch, tally: &mut T| {
-            verify_stretch(&held, stretch, &mut |key, value| {
+            verify_stretch(&held, stretch, &cancel, &mut |key, value| {
                 row(stretch.family, tally, key, value)
             })
         });

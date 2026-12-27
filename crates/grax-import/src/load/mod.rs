@@ -47,6 +47,12 @@ pub enum LoadError {
     Ids { first: Box<Error>, total: u64 },
     #[error("cancelled")]
     Cancelled,
+    /// The import was given up, and these of its folders could not be removed.
+    #[error("{error}; {}", left.join("; "))]
+    Left {
+        error: Box<LoadError>,
+        left: Vec<String>,
+    },
 }
 
 fn and_more(total: u64) -> String {

@@ -275,10 +275,15 @@ fn a_table_file_with_a_filter_ends_after_its_keys() {
             .filter(|path| path.extension().is_some_and(|kind| kind == "sst"))
             .count()
     };
-    for (family, files) in [("out_adj", 1), ("degree", 2)] {
+    // A file of a family with a filter holds 1,048,576 rows and no more.
+    for (family, rows, files) in [
+        ("degree", 1_048_576_u64, 1),
+        ("nodes", 1_048_577, 2),
+        ("out_adj", 1_048_577, 1),
+    ] {
         let before = tables();
         let mut writer = load.writer_for_test(family).unwrap();
-        for key in 0..=grax_storage::BULK_FILTER_KEYS {
+        for key in 0..rows {
             writer.put(&key.to_be_bytes(), b"v").unwrap();
         }
         writer.finish().unwrap();

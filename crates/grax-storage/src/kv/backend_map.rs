@@ -170,7 +170,7 @@ fn bulk_load(
     store.ingest(CfId::Nodes, parts, work)?;
     store.close()?;
     store.reopen()?;
-    store.verify(parts, |_, _: &mut (), _, _| {})?;
+    store.verify(parts, &Default::default(), |_, _: &mut (), _, _| {})?;
     store.drop_marker()?;
     store.release();
     Ok(())

@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use grax_core::{LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
+use grax_core::{CancellationToken, LabelId, NodeId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::{
     path_is_claimed_for_test, AdjacencyGroup, BulkEngineSettings, BulkIndex, BulkLoad, BulkRows,
-    Database, DictKind, EdgeRecord, NodeRecord, SegmentOutcome, StorageError, Stretch,
+    BulkStep, Database, DictKind, EdgeRecord, NodeRecord, SegmentOutcome, StorageError, Stretch,
 };
 use proptest::prelude::*;
 
@@ -357,7 +357,7 @@ fn compare(graph: &Graph, size: usize, workers: usize) {
     normal_load(&normal, graph);
     let load = begin(&loaded);
     let built = stretches(load.rows().unwrap(), graph, size, workers);
-    load.finish_rows(built, &[]).unwrap();
+    load.finish_rows(built, &[], &Default::default()).unwrap();
     assert_eq!(rows_of(&loaded), rows_of(&normal));
     drop(Database::open(&loaded).unwrap());
 }
@@ -429,7 +429,10 @@ fn refusal_with(
     let database = scratch.path("loaded");
     let load = begin(&database);
     let built = built(&load, graph);
-    let error = load.finish_rows(built, indexes).unwrap_err().to_string();
+    let error = load
+        .finish_rows(built, indexes, &Default::default())
+        .unwrap_err()
+        .to_string();
     assert!(!database.exists(), "{error}");
     error
 }
@@ -544,7 +547,7 @@ fn a_stretch_of_no_ids_is_ignored() {
     let mut built = stretches(rows, &graph, 2, 1);
     built.push(rows.nodes(999).unwrap().finish().unwrap());
     built.insert(0, rows.edges(999).unwrap().finish().unwrap());
-    load.finish_rows(built, &[]).unwrap();
+    load.finish_rows(built, &[], &Default::default()).unwrap();
     assert_eq!(rows_of(&database), rows_of(&normal));
 }
 
@@ -574,7 +577,7 @@ fn records_hold_every_value_and_no_null_of_their_own() {
     let database = scratch.path("loaded");
     let load = begin(&database);
     let built = stretches(load.rows().unwrap(), &graph, 2, 2);
-    load.finish_rows(built, &[]).unwrap();
+    load.finish_rows(built, &[], &Default::default()).unwrap();
     let rows = rows_of(&database);
     let family = |name: &str| &rows.iter().find(|(family, _)| *family == name).unwrap().1;
     let nodes: Vec<NodeRecord> = family("nodes")
@@ -767,7 +770,8 @@ fn an_indexed_load_holds_what_a_normal_load_and_its_index_builds_hold() {
         if size < 7 {
             absorb_all(&mut built, size == 1);
         }
-        load.finish_rows(built, &named()).unwrap();
+        load.finish_rows(built, &named(), &Default::default())
+            .unwrap();
         assert_eq!(indexed_rows_of(&loaded), expected, "{size} {cut}");
         let database = Database::open(&loaded).unwrap();
         database.verify_consistency_for_test().unwrap();
@@ -780,7 +784,8 @@ fn an_indexed_load_holds_what_a_normal_load_and_its_index_builds_hold() {
     normal_indexed_load(&normal, &empty);
     let load = begin(&loaded);
     let built = indexed_stretches(load.rows().unwrap(), &empty, 1, 1);
-    load.finish_rows(built, &named()).unwrap();
+    load.finish_rows(built, &named(), &Default::default())
+        .unwrap();
     assert_eq!(indexed_rows_of(&loaded), indexed_rows_of(&normal));
 }
 
@@ -901,7 +906,8 @@ fn an_indexed_load_lives_on_like_any_other_database() {
     normal_indexed_load(&normal, &graph);
     let load = begin(&loaded);
     let built = indexed_stretches(load.rows().unwrap(), &graph, 6, 4);
-    load.finish_rows(built, &named()).unwrap();
+    load.finish_rows(built, &named(), &Default::default())
+        .unwrap();
     live_on(&normal);
     live_on(&loaded);
     let expected = indexed_rows_of(&loaded);
@@ -930,7 +936,7 @@ fn a_load_written_through_a_finished_handle_is_published() {
     let path = scratch.path("loaded");
     let load = begin(&path);
     let built = through_a_handle(&load);
-    load.finish_rows(built, &[]).unwrap();
+    load.finish_rows(built, &[], &Default::default()).unwrap();
     Database::open(&path).unwrap().close().unwrap();
 }
 
@@ -943,7 +949,10 @@ fn a_held_handle_keeps_the_load_from_being_finished_or_removed() {
         let built = through_a_handle(&load);
         let held = load.rows_handle().unwrap();
         if finishing {
-            let error = load.finish_rows(built, &[]).unwrap_err().to_string();
+            let error = load
+                .finish_rows(built, &[], &Default::default())
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("row handle"), "{error}");
             assert!(error.contains("left in place"), "{error}");
         } else {
@@ -971,7 +980,10 @@ fn a_handle_that_was_not_finished_leaves_a_load_that_is_given_up() {
             assert!(!panics, "a worker that fails");
         });
         assert_eq!(ended.join().is_err(), panics);
-        let error = load.finish_rows(built, &[]).unwrap_err().to_string();
+        let error = load
+            .finish_rows(built, &[], &Default::default())
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("given up"), "{error}");
         assert!(!path.exists() && !scratch.path("loaded.import-tmp").exists());
         assert!(!path_is_claimed_for_test(&path).unwrap());
@@ -1004,8 +1016,52 @@ fn folders_said_to_stay_are_not_removed_by_the_drop_that_follows() {
     let built = through_a_handle(&load);
     let held = load.rows_handle().unwrap();
     load.after_given_up_for_test(Box::new(move || held.finish()));
-    let error = load.finish_rows(built, &[]).unwrap_err().to_string();
+    let error = load
+        .finish_rows(built, &[], &Default::default())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("left in place"), "{error}");
     assert!(path.is_dir() && scratch.path("loaded.import-tmp").is_dir());
     assert!(!path_is_claimed_for_test(&path).unwrap());
+}
+
+#[test]
+fn a_cancel_stops_a_publish_until_the_marker_is_removed() {
+    let graph = indexed_graph();
+    for (at, completes) in [
+        (BulkStep::BeforeIngest, false),
+        (BulkStep::BeforeVerify, false),
+        (BulkStep::BeforeDrop, false),
+        (BulkStep::AfterDrop, true),
+    ] {
+        let scratch = Scratch::new();
+        let loaded = scratch.path("loaded");
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let steps = Arc::clone(&seen);
+        let hook = Box::new(move |step, _: &Path| {
+            steps.lock().unwrap().push(step);
+            if step == at {
+                token.cancel();
+            }
+            Ok(())
+        });
+        let load = BulkLoad::begin_for_test(&loaded, hook, BulkEngineSettings::default()).unwrap();
+        let built = indexed_stretches(load.rows().unwrap(), &graph, 5, 3);
+        let done = load.finish_rows(built, &named(), &cancel);
+        if completes {
+            done.unwrap();
+            drop(Database::open(&loaded).unwrap());
+            continue;
+        }
+        let failure = done.unwrap_err();
+        assert!(matches!(failure.error, StorageError::Cancelled), "{at:?}");
+        assert!(failure.left.is_empty(), "{:?}", failure.left);
+        assert!(!loaded.exists(), "{at:?}");
+        // The check itself stops: it is not only refused once it has ended.
+        if at == BulkStep::BeforeVerify {
+            assert!(!seen.lock().unwrap().contains(&BulkStep::AfterVerify));
+        }
+    }
 }

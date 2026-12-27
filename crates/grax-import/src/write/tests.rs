@@ -109,7 +109,8 @@ fn the_indexes_written_from_the_sorts_are_those_of_the_nodes() {
         stretches.push(rows.names(DictKind::PropKey, &props).unwrap());
         stretches.extend(written);
         // Refused unless every label row and index entry is one of a stored node.
-        load.finish_rows(stretches, &named).unwrap();
+        load.finish_rows(stretches, &named, &Default::default())
+            .unwrap();
         drop(found.ends);
         drop((found.segments, found.folder));
         assert!(!scratch.0.join("runs").exists());
@@ -366,7 +367,8 @@ fn a_finished_load_reads_back_every_edge_from_both_ends() {
         stretches.extend(adjacencies.stretches);
         stretches.extend(pairs(&step, adjacencies.pairs).unwrap());
         assert_eq!(found.budget.free(), found.budget.total());
-        load.finish_rows(stretches, &[]).unwrap();
+        load.finish_rows(stretches, &[], &Default::default())
+            .unwrap();
 
         let database = Database::open(scratch.0.join("db")).unwrap();
         for edge in 0..EDGES {

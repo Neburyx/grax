@@ -50,6 +50,7 @@ impl SortFolder {
         }))
     }
 
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -86,6 +87,7 @@ impl Drop for Run {
 }
 
 impl Run {
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -94,6 +96,7 @@ impl Run {
         self.records
     }
 
+    #[cfg(test)]
     /// The bytes a reader of this run holds.
     pub fn read_bytes(&self) -> usize {
         self.largest_block
@@ -229,7 +232,7 @@ impl<'a> RunBuilder<'a> {
 /// A key and its payload, lent by a reader.
 pub type Lent<'a> = (&'a [u8], &'a [u8]);
 
-/// The records of a run in order, read into a block of at least [`Run::read_bytes`] that the
+/// The records of a run in order, read into a block of at least the run's largest block, which the
 /// caller hands to every call. The file is open only while a block is read.
 pub struct RunReader<'a> {
     run: &'a Run,

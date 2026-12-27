@@ -7,7 +7,7 @@ mod auto_traits;
 mod batch;
 #[cfg_attr(
     not(any(test, feature = "fault-injection")),
-    expect(dead_code, reason = "the row builders are not written yet")
+    expect(dead_code, reason = "the import command is not written yet")
 )]
 mod bulk;
 mod checkpoint;

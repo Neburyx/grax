@@ -1,11 +1,20 @@
 //! A bulk load into a new database. Rows go into sorted table files which the engine takes over
 //! whole; until the last step the store carries a marker that keeps every open from accepting it.
 
+mod rows;
+
+#[cfg(any(test, feature = "fault-injection"))]
+pub use rows::{
+    AdjacencyWriter, BulkRows, EdgeWriter, LabelIndexWriter, NodeWriter, PairWriter, Stretch,
+};
+
 use std::path::{Path, PathBuf};
 
 use grax_core::DatabaseId;
 
 use crate::db::{random_u128, resolve_for_create, store_options, write_fresh_meta};
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::kv::FamilyWriter;
 use crate::kv::{
     engine_file_name,
     family::CfId,
@@ -13,7 +22,7 @@ use crate::kv::{
         flush_parent, DatabaseLifecycle, FolderNow, OwnedFolder, SelectedDatabaseLifecycle,
     },
     owner::{InitializationSession, SelectedInitializationSession},
-    FamilyPart, FamilyWriter, SelectedBulkStore,
+    FamilyPart, SelectedBulkStore,
 };
 use crate::lock::{DatabaseAdmission, PathLock};
 use crate::{MemoryConfig, RecoveryConfig, StorageError};
@@ -167,11 +176,8 @@ impl BulkLoad {
     }
 
     /// A writer for one stretch of `family`'s keys. Writers may run on different threads.
-    #[cfg_attr(
-        not(any(test, feature = "fault-injection")),
-        expect(dead_code, reason = "the row builders are not written yet")
-    )]
-    pub(crate) fn writer(&self, family: CfId) -> Result<FamilyWriter<'_>, StorageError> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn writer(&self, family: CfId) -> Result<FamilyWriter<'_>, StorageError> {
         if family == CfId::Meta {
             return Err(StorageError::InvalidArgument {
                 reason: "meta is written from the counters",

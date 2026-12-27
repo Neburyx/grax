@@ -37,13 +37,6 @@ const GENERATION: u32 = 0;
 /// The parts of a load, its counters and its indexes.
 type Assembled = (Vec<FamilyPart>, BulkCounters, Vec<(LabelId, PropKeyId)>);
 
-/// What [`NodeWriter::push`] says of a node: its labels as stored, which are its rows of the
-/// label index, and its keys in the indexes, to be handed to an [`IndexWriter`] in key order.
-pub struct PushedNode {
-    pub labels: Vec<LabelId>,
-    pub index_keys: Vec<Vec<u8>>,
-}
-
 /// What one builder has written, with what is counted from it.
 pub struct Stretch(Content);
 
@@ -163,7 +156,9 @@ impl<'a> BulkRows<'a> {
         Ok(Stretch(Content::Indexes(indexes.to_vec())))
     }
 
-    /// The entries of the indexes and the counts of their values.
+    /// The entries of the indexes and the counts of their values. The caller chooses how many
+    /// stretches to cut them into. Each makes table files of its own, so a small multiple of the
+    /// cores, not a number that grows with the values.
     pub fn index_entries(&self) -> Result<IndexWriter<'a>, StorageError> {
         Ok(IndexWriter {
             entries: self.table(CfId::PropIndex)?,
@@ -183,6 +178,8 @@ impl<'a> BulkRows<'a> {
             count: 0,
             labels: BTreeMap::new(),
             highest: BTreeMap::new(),
+            keys: Vec::new(),
+            ends: Vec::new(),
         })
     }
 
@@ -236,29 +233,49 @@ pub struct NodeWriter<'a> {
     count: u64,
     labels: BTreeMap<u32, u64>,
     highest: BTreeMap<u32, u64>,
+    /// The index keys of one node, one after another, and where each ends.
+    keys: Vec<u8>,
+    ends: Vec<usize>,
 }
 
 impl NodeWriter<'_> {
-    /// Writes the next node. `indexes` holds those whose label and property have ids by now;
-    /// a value one of them cannot hold refuses the node.
+    /// Writes the next node and returns its labels as stored: the rows of the label index.
+    /// `indexes` holds those whose label and property have ids by now. Each key the node has in
+    /// them goes to `take`, to be handed to an [`IndexWriter`] in key order. A value an index
+    /// cannot hold, or an error of `take`, refuses the node.
     pub fn push(
         &mut self,
         labels: &[LabelId],
         props: PropMap,
         indexes: &[BulkIndex],
-    ) -> Result<PushedNode, StorageError> {
+        mut take: impl FnMut(&[u8]) -> Result<(), StorageError>,
+    ) -> Result<Vec<LabelId>, StorageError> {
         let id = next_id(self.first, self.count)?;
         let record = node_record(labels, props);
-        let mut index_keys = Vec::new();
+        self.keys.clear();
+        self.ends.clear();
         for index in indexes {
             if !record.labels.contains(&index.label) {
                 continue;
             }
             if let Some(value) = record.props.get(&index.prop) {
-                let value = order_key::encode(value)
-                    .map_err(|_| invalid("a value of an indexed property cannot be indexed"))?;
-                index_keys.push(k_prop_index(index.number, GENERATION, &value, id));
+                let value =
+                    order_key::encode(value).map_err(|error| StorageError::IndexEncodingError {
+                        label: index.label,
+                        prop: index.prop,
+                        node: NodeId(id),
+                        reason: error.to_string(),
+                    })?;
+                let key = k_prop_index(index.number, GENERATION, &value, id);
+                self.keys.extend_from_slice(&key);
+                self.ends.push(self.keys.len());
             }
+        }
+        // All are made before any is handed on: a refused node has handed on none.
+        let mut start = 0;
+        for &end in &self.ends {
+            take(&self.keys[start..end])?;
+            start = end;
         }
         let encoded = encode(&record)?;
         self.table
@@ -268,10 +285,7 @@ impl NodeWriter<'_> {
             *self.labels.entry(label.get()).or_default() += 1;
             self.highest.insert(label.get(), id);
         }
-        Ok(PushedNode {
-            labels: record.labels,
-            index_keys,
-        })
+        Ok(record.labels)
     }
 
     pub fn finish(self) -> Result<Stretch, StorageError> {

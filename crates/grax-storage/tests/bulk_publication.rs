@@ -13,7 +13,7 @@ use grax_core::{LabelId, PropKeyId, PropMap, RelTypeId, Value};
 use grax_storage::tables::{self as t};
 use grax_storage::{
     copy_database, BulkCounters, BulkEngineSettings, BulkHook, BulkLoad, BulkStep, Database,
-    StorageError,
+    SegmentOutcome, StorageError,
 };
 
 type Rows = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
@@ -50,6 +50,13 @@ fn work_folder(database: &Path) -> PathBuf {
 
 /// The rows of a small database written the ordinary way, and its counters.
 fn source(scratch: &Scratch) -> (Rows, BulkCounters) {
+    source_with_indexes(scratch, &[])
+}
+
+fn source_with_indexes(
+    scratch: &Scratch,
+    indexes: &[(LabelId, PropKeyId)],
+) -> (Rows, BulkCounters) {
     let path = scratch.path("source");
     let database = Database::create(&path).unwrap();
     let txn = database.begin_write().unwrap();
@@ -75,6 +82,10 @@ fn source(scratch: &Scratch) -> (Rows, BulkCounters) {
         database
             .create_edge(nodes[0], nodes[0], RelTypeId(0), props(1))
             .unwrap();
+    }
+    for &(label, prop) in indexes {
+        let job = database.create_index(label, prop).unwrap();
+        while database.run_index_job_segment(job, 100).unwrap() == SegmentOutcome::Progressed {}
     }
     drop(database);
     let rows = Database::closed_store_rows_for_test(&path).unwrap();
@@ -871,5 +882,35 @@ fn a_meta_row_other_than_expected_stops_the_load() {
         let error = run(&database, &source, hook, small_files()).unwrap_err();
         let expected = "does not agree: meta";
         assert!(error.to_string().contains(expected), "{key}: {error}");
+    }
+}
+
+#[test]
+fn each_count_of_an_index_is_checked_by_itself() {
+    let scratch = Scratch::new();
+    let indexes = [(LabelId(0), PropKeyId(0))];
+    let source = source_with_indexes(&scratch, &indexes);
+    for (damaged, expected) in [
+        (None, ""),
+        (Some("stat_index_entry_count"), "index entry counts"),
+        (Some("stat_index_distinct_count"), "distinct value counts"),
+        (Some("stat_index_value_count"), "value counts"),
+    ] {
+        let mut rows = source.0.clone();
+        if let Some(damaged) = damaged {
+            let (_, rows) = rows.iter_mut().find(|(name, _)| *name == damaged).unwrap();
+            rows[0].1 = 99u64.to_be_bytes().to_vec();
+        }
+        let database = scratch.path(&format!("loaded{}", damaged.unwrap_or_default()));
+        let load = BulkLoad::begin(&database).unwrap();
+        let parts = parts(&load, &rows);
+        let ended = load.finish_indexed(parts, source.1, indexes.to_vec());
+        match damaged {
+            None => drop(ended.unwrap()),
+            Some(_) => {
+                let error = ended.unwrap_err().to_string();
+                assert!(error.ends_with(expected), "{expected}: {error}");
+            }
+        }
     }
 }

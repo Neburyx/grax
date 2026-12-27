@@ -72,7 +72,7 @@ pub struct FamilyWriter<'a> {
     options: &'a Options,
     work: &'a OwnedFolder,
     next_file: &'a AtomicU64,
-    made: &'a Mutex<Vec<PathBuf>>,
+    made: &'a Mutex<HashSet<PathBuf>>,
     file_bytes: u64,
     latch: &'a WriteLatch,
 }
@@ -102,7 +102,7 @@ impl FamilyWriter<'_> {
                     }
                 }
                 let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
-                made.push(path.clone());
+                made.insert(path.clone());
                 drop(made);
                 let writer = SstFileWriter::create(self.options);
                 writer
@@ -330,7 +330,7 @@ pub(crate) struct RocksBulkStore {
     owner: Option<RocksDatabaseOwner>,
     next_file: AtomicU64,
     /// Every table file a writer of this load has started.
-    made: Mutex<Vec<PathBuf>>,
+    made: Mutex<HashSet<PathBuf>>,
     #[cfg(any(test, feature = "fault-injection"))]
     settings: BulkEngineSettings,
 }
@@ -480,7 +480,7 @@ impl RocksBulkStore {
     /// The table files the writers have started, to remove what is left of them.
     pub(crate) fn made_files(&self) -> Vec<PathBuf> {
         let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
-        made.clone()
+        made.iter().cloned().collect()
     }
 
     /// Moves every table file of `family` into the store, in one ingest.
@@ -514,7 +514,9 @@ impl RocksBulkStore {
             .map_err(|error| owner.latch.engine_status(&error, Site::Write))?;
         // The engine took the files: what later has one of these names is not the load's.
         let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
-        made.retain(|path| !files.contains(&path));
+        for file in &files {
+            made.remove(*file);
+        }
         Ok(())
     }
 

@@ -7,7 +7,7 @@ mod rows;
 #[cfg(any(test, feature = "fault-injection"))]
 pub use rows::{
     AdjacencyWriter, BulkIndex, BulkRows, EdgeWriter, IndexWriter, LabelIndexWriter, NodeWriter,
-    PairWriter, PushedNode, Stretch,
+    PairWriter, Stretch,
 };
 
 use check::{Check, Tally};
@@ -217,7 +217,8 @@ impl BulkLoad {
     }
 
     /// As [`BulkLoad::finish`], for a load whose index rows are those of `indexes`.
-    fn finish_indexed(
+    #[doc(hidden)]
+    pub fn finish_indexed(
         mut self,
         parts: Vec<FamilyPart>,
         counters: BulkCounters,

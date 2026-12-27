@@ -183,10 +183,13 @@ fn jobs_indexing<'a>(
         jobs.push(Box::new(move |rows| {
             let mut writer = rows.nodes((chunk * size) as u64)?;
             for (ids, picked) in nodes {
-                let stored = writer.push(&labels(ids), props(picked), indexes)?;
+                let take = |key: &[u8]| {
+                    keys.lock().unwrap().push(key.to_vec());
+                    Ok(())
+                };
+                let stored = writer.push(&labels(ids), props(picked), indexes, take)?;
                 let expected: BTreeSet<u32> = ids.iter().copied().collect();
-                assert!(stored.labels.iter().map(|id| id.get()).eq(expected));
-                keys.lock().unwrap().extend(stored.index_keys);
+                assert!(stored.iter().map(|id| id.get()).eq(expected));
             }
             writer.finish()
         }));
@@ -404,7 +407,7 @@ fn a_last_node_that_nothing_refers_to_is_not_lost_in_silence() {
         without.nodes.pop();
         let built = stretches(rows, &without, 1, 1);
         let mut writer = rows.nodes(without.nodes.len() as u64).unwrap();
-        writer.push(&[], PropMap::new(), &[]).unwrap();
+        writer.push(&[], PropMap::new(), &[], |_| Ok(())).unwrap();
         drop(writer);
         built
     });
@@ -549,6 +552,8 @@ fn indexed_graph() -> Graph {
         })
         .collect();
     nodes.push((vec![1, 0], vec![(1, 2)]));
+    // The labels of the two indexed properties end at different nodes.
+    nodes.push((vec![1], vec![(0, 2)]));
     nodes.push((vec![3], vec![(0, 2)]));
     Graph {
         nodes,
@@ -564,8 +569,13 @@ fn indexed_stretches(rows: BulkRows<'_>, graph: &Graph, size: usize, cut: usize)
     keys.sort_unstable();
     let named = INDEXES.map(|(label, prop)| (LabelId(label), PropKeyId(prop)));
     built.push(rows.indexes(&named).unwrap());
-    let cuts: Vec<Job<'_>> = keys
-        .chunks(cut)
+    let mut chunks: Vec<&[Vec<u8>]> = keys.chunks(cut).collect();
+    if cut < 5 {
+        // An empty stretch after each, so also between the parts of a split value.
+        chunks = chunks.into_iter().flat_map(|c| [c, &[]]).collect();
+    }
+    let cuts: Vec<Job<'_>> = chunks
+        .into_iter()
         .map(|chunk| -> Job<'_> {
             Box::new(move |rows| {
                 let mut writer = rows.index_entries()?;
@@ -637,18 +647,35 @@ fn a_value_no_index_holds_refuses_its_node() {
     let scratch = Scratch::new();
     let load = begin(&scratch.path("loaded"));
     let rows = load.rows().unwrap();
-    let index = [BulkIndex {
-        number: 0,
+    let index = |number, prop| BulkIndex {
+        number,
         label: LabelId(0),
-        prop: PropKeyId(0),
-    }];
-    let mut writer = rows.nodes(0).unwrap();
-    for value in [Value::List(Vec::new()), Value::Str("x".repeat(3000))] {
-        let props = PropMap::from([(PropKeyId(0), value.clone())]);
-        assert!(writer.push(&[LabelId(0)], props.clone(), &index).is_err());
-        // Without the label the index does not concern the node.
-        writer.push(&[LabelId(1)], props, &index).unwrap();
+        prop: PropKeyId(prop),
+    };
+    let indexes = [index(0, 1), index(1, 0)];
+    let none = |_: &[u8]| panic!("a refused node hands on no key");
+    let mut writer = rows.nodes(7).unwrap();
+    let values = [Value::List(Vec::new()), Value::Str("x".repeat(3000))];
+    for (value, next) in values.into_iter().zip(7..) {
+        // The first index has a key for the node, the second refuses the value.
+        let props = PropMap::from([(PropKeyId(0), value), (PropKeyId(1), Value::Int(1))]);
+        let refused = writer.push(&[LabelId(0)], props.clone(), &indexes, none);
+        assert!(
+            matches!(
+                &refused,
+                Err(StorageError::IndexEncodingError { label: LabelId(0), prop: PropKeyId(0), node, reason })
+                    if node.get() == next && !reason.is_empty()
+            ),
+            "{:?}",
+            refused
+        );
+        // Without the label no index concerns the node.
+        writer
+            .push(&[LabelId(1)], props, &indexes[1..], none)
+            .unwrap();
     }
+    let pair = (LabelId(0), PropKeyId(0));
+    assert!(rows.indexes(&[pair, pair]).is_err());
 }
 
 #[test]

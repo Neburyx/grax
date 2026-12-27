@@ -556,6 +556,16 @@ pub trait IndexReadProduct: index_read_private::Sealed + Sized {
         &self,
         label: u32,
         governor: Option<&MemoryGovernor>,
+    ) -> Result<Self::LabelCursor<'_>, StorageError> {
+        self.label_cursor_from(label, 0, governor)
+    }
+
+    /// The nodes of `label` with ids from `first` up.
+    fn label_cursor_from(
+        &self,
+        label: u32,
+        first: u64,
+        governor: Option<&MemoryGovernor>,
     ) -> Result<Self::LabelCursor<'_>, StorageError>;
 
     fn index_definition(
@@ -894,12 +904,13 @@ impl IndexReadProduct for SnapshotRead {
     type LabelCursor<'read> = LabelCursor;
     type PropIndexCursor<'read> = PropIndexCursor;
 
-    fn label_cursor(
+    fn label_cursor_from(
         &self,
         label: u32,
+        first: u64,
         governor: Option<&MemoryGovernor>,
     ) -> Result<LabelCursor, StorageError> {
-        snapshot_label_cursor(self.lease(), label, governor)
+        snapshot_label_cursor(self.lease(), label, first, governor)
     }
 
     fn index_definition(
@@ -956,13 +967,14 @@ impl IndexReadProduct for LocalRead<'_> {
     where
         Self: 'read;
 
-    fn label_cursor(
+    fn label_cursor_from(
         &self,
         label: u32,
+        first: u64,
         governor: Option<&MemoryGovernor>,
     ) -> Result<Self::LabelCursor<'_>, StorageError> {
         self.check_ingest_policy()?;
-        local_label_cursor(self, label, governor)
+        local_label_cursor(self, label, first, governor)
     }
 
     fn index_definition(
@@ -1717,10 +1729,11 @@ fn local_self_loop_degree(
 fn snapshot_label_cursor(
     lease: &SnapshotLease,
     label: u32,
+    first: u64,
     governor: Option<&MemoryGovernor>,
 ) -> Result<LabelCursor, StorageError> {
     let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
-    let lo = tables::k_label(label, 0);
+    let lo = tables::k_label(label, first);
     let hi = tables::k_label(label, u64::MAX);
     let cursor = lease.traverse(
         CfId::LabelIndex,
@@ -1735,10 +1748,11 @@ fn snapshot_label_cursor(
 fn local_label_cursor<'read>(
     read: &'read LocalRead<'_>,
     label: u32,
+    first: u64,
     governor: Option<&MemoryGovernor>,
 ) -> Result<LocalLabelCursor<'read>, StorageError> {
     let charge = reserve_cursor(governor, NEIGHBOR_CURSOR_BYTES)?;
-    let lo = tables::k_label(label, 0);
+    let lo = tables::k_label(label, first);
     let hi = tables::k_label(label, u64::MAX);
     let cursor = read.selected().borrowing_traversal(
         CfId::LabelIndex,
@@ -2360,6 +2374,15 @@ pub trait GraphStats {
     /// when there are no live nodes.
     fn avg_degree(&self, ty: Option<RelTypeId>) -> Result<f64, StorageError>;
     fn max_degree_upper_bound(&self) -> Result<u64, StorageError>;
+    /// The relationships of `ty` (of every type if `None`) in the directions `dirs` (0 out, 1 in)
+    /// held by up to `limit` nodes of `label`: their sum, and the number of nodes looked at.
+    fn label_degrees(
+        &self,
+        label: LabelId,
+        ty: Option<RelTypeId>,
+        dirs: &[u8],
+        limit: usize,
+    ) -> Result<(u64, u64), StorageError>;
 }
 
 /// Record reads (node/edge records + properties). Uses concrete return types (no `Box<dyn>`); the

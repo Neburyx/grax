@@ -40,6 +40,7 @@ use crate::logical::{
     LogicalParsedStatement, LogicalPlan, LogicalQuery, LogicalStatement, PatternGraphPlan,
     PlanStep, SeedKind, SelectionState, Winner,
 };
+use crate::pattern::Direction;
 #[cfg(test)]
 use crate::span::Span;
 
@@ -298,15 +299,29 @@ fn select_seed_and_order_query(
         carried.len(),
         "one carried-set per segment is required, in the same order as LogicalQuery::segments"
     );
+    // From the last segment back: a `LIMIT` also stops the segments that feed it.
+    let mut stops = vec![false; query.segments.len()];
+    let mut from_above = false;
+    for (plan, stop) in query.segments.iter().zip(&mut stops).rev() {
+        from_above = stops_early(plan, from_above);
+        *stop = from_above;
+    }
     let segments = query
         .segments
         .into_iter()
         .zip(carried)
-        .scan(false, |after_write, (plan, c)| {
+        .zip(stops)
+        .scan(false, |after_write, ((plan, c), stops_early)| {
             let after = *after_write;
             *after_write |= plan.writes();
             Some(select_seed_and_order_plan(
-                plan, c, after, stats, catalog, index,
+                plan,
+                c,
+                after,
+                stops_early,
+                stats,
+                catalog,
+                index,
             ))
         })
         .collect::<Result<_, _>>()?;
@@ -320,13 +335,22 @@ fn select_seed_and_order_plan(
     plan: LogicalPlan,
     carried: &BTreeSet<Slot>,
     after_write: bool,
+    stops_early: bool,
     stats: &impl GraphStats,
     catalog: &impl Catalog,
     index: &impl Index,
 ) -> Result<LogicalPlan, StorageError> {
     Ok(match plan {
         LogicalPlan::PatternScan(mut graph) => {
-            compute_order(&mut graph, carried, after_write, stats, catalog, index)?;
+            compute_order(
+                &mut graph,
+                carried,
+                after_write,
+                stops_early,
+                stats,
+                catalog,
+                index,
+            )?;
             LogicalPlan::PatternScan(graph)
         }
         // Bind time already decided this part needs no seed/order computation at all — running
@@ -388,6 +412,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -405,6 +430,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -423,6 +449,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -436,6 +463,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -448,6 +476,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -460,6 +489,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -472,6 +502,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -483,6 +514,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -494,6 +526,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -505,6 +538,7 @@ fn select_seed_and_order_plan(
                 *input,
                 carried,
                 after_write,
+                stops_early,
                 stats,
                 catalog,
                 index,
@@ -512,6 +546,32 @@ fn select_seed_and_order_plan(
             clause,
         },
     })
+}
+
+/// Whether a `LIMIT` above the pattern of `plan` can end it before its last row. `from_above` says
+/// the same of the segments that read this one's rows.
+fn stops_early(plan: &LogicalPlan, from_above: bool) -> bool {
+    match plan {
+        LogicalPlan::Limit { input, .. } => stops_early(input, true),
+        // These read all their input before the first row, or all of it for the last one.
+        LogicalPlan::OrderBy { input, .. } | LogicalPlan::Aggregate { input, .. } => {
+            stops_early(input, false)
+        }
+        // A write reads all its input before it changes anything.
+        LogicalPlan::Create { input, .. }
+        | LogicalPlan::SetProp { input, .. }
+        | LogicalPlan::Remove { input, .. }
+        | LogicalPlan::Delete { input, .. } => stops_early(input, false),
+        // `DISTINCT` passes each new row on at once.
+        LogicalPlan::Projection { input, .. }
+        | LogicalPlan::Selection { input, .. }
+        | LogicalPlan::Skip { input, .. } => stops_early(input, from_above),
+        // Reads all its input first.
+        LogicalPlan::ApplySeek { .. } => false,
+        LogicalPlan::PatternScan(_)
+        | LogicalPlan::Unsupported { .. }
+        | LogicalPlan::ApplyUnwind { .. } => from_above,
+    }
 }
 
 /// `after_write` says that an earlier part of the statement writes. Such a part gets no
@@ -531,6 +591,7 @@ fn compute_order(
     graph: &mut PatternGraphPlan,
     carried: &BTreeSet<Slot>,
     after_write: bool,
+    stops_early: bool,
     stats: &impl GraphStats,
     catalog: &impl Catalog,
     index: &impl Index,
@@ -581,6 +642,7 @@ fn compute_order(
             }
         }
         visited.extend(&component);
+        let single: Vec<usize> = component_edges.iter().copied().take(2).collect();
 
         // Seed(s): every carried slot touching this component is a free, pre-bound anchor (no
         // ranking, no scan); a component touching none is genuinely fresh and gets either one
@@ -635,10 +697,16 @@ fn compute_order(
                     }
                 }
                 None => {
-                    let (_, seed) = ranked
+                    let (rank, mut seed) = ranked
                         .into_iter()
                         .min()
                         .expect("component is non-empty by construction");
+                    // Only one relationship between two nodes, both found by scanning.
+                    if let (2, [rel_index]) = (component.len(), single.as_slice()) {
+                        if rank.0 > 0 && !after_write && !stops_early {
+                            seed = other_start(graph, seed, *rel_index, stats)?.unwrap_or(seed);
+                        }
+                    }
                     steps.push(PlanStep::Seed {
                         slot: seed,
                         kind: SeedKind::Ranked,
@@ -675,6 +743,146 @@ fn compute_order(
     graph.order = steps;
     graph.selection = SelectionState::Ran(selection);
     Ok(())
+}
+
+/// The cost of one row, in units of about 0.1 µs: a node scanned, a node scanned and its record
+/// read, and a relationship followed with the node at its far end read by key.
+const SCAN_COST: f64 = 3.0;
+const FILTERED_SCAN_COST: f64 = 12.0;
+const FOLLOW_COST: f64 = 18.0;
+
+/// How many nodes of a label have their degrees read to count its relationships.
+const DEGREE_SAMPLE: usize = 1000;
+
+/// Today's start is sampled only if, counting every relationship of the type, it costs at least this
+/// much for each node the sample would read. Under it the query takes some milliseconds at most, and
+/// the sample would be a noticeable part of them.
+const SAMPLE_WORTH: f64 = 100.0;
+
+/// The share of rows a filter is taken to keep, there being no statistics on property values.
+/// `None` for any other expression: it might raise an error, so must not meet more rows.
+fn kept_share(expr: &Expr) -> Option<f64> {
+    let constant = |value| value_source_candidate(value).is_some();
+    if let Some((_, value)) = match_pushed_equality(expr) {
+        return constant(value).then_some(0.1);
+    }
+    if let Some((_, value)) = match_pushed_prefix(expr) {
+        return constant(value).then_some(0.3);
+    }
+    if let Some((_, value, _)) = match_pushed_range(expr) {
+        return constant(value).then_some(0.3);
+    }
+    match &expr.kind {
+        ExprKind::IsNull { expr, negated } => {
+            direct_property(expr).map(|_| if *negated { 0.9 } else { 1.0 })
+        }
+        _ => None,
+    }
+}
+
+/// The share of its labels' nodes the node at `slot` keeps, and whether it has a filter at all.
+fn node_share(graph: &PatternGraphPlan, slot: Slot) -> Option<(f64, bool)> {
+    let mut share = 1.0;
+    let mut filtered = false;
+    for scan in graph.scans.iter().filter(|scan| scan.slot == slot) {
+        for (_, value) in &scan.prop_filters {
+            value_source_candidate(value)?;
+            share *= 0.1;
+            filtered = true;
+        }
+        for expr in &scan.pushed_where {
+            share *= kept_share(expr)?;
+            filtered = true;
+        }
+    }
+    Some((share, filtered))
+}
+
+/// The other end of the pattern's one relationship, when its filter makes starting there cost less
+/// than half of starting at `seed`, the end with fewer nodes.
+fn other_start(
+    graph: &PatternGraphPlan,
+    seed: Slot,
+    rel_index: usize,
+    stats: &impl GraphStats,
+) -> Result<Option<Slot>, StorageError> {
+    let rel = &graph.relationships[rel_index];
+    let other = if rel.from == seed { rel.to } else { rel.from };
+    let safe_relationship = rel
+        .prop_filters
+        .iter()
+        .all(|(_, value)| value_source_candidate(value).is_some())
+        && rel.pushed_where.iter().all(|e| kept_share(e).is_some());
+    // A pattern with an unknown name matches nothing, and nothing is read for it.
+    if other == seed || rel.var_length.is_some() || !safe_relationship || graph.has_unknown_name() {
+        return Ok(None);
+    }
+    let (Some((seed_share, seed_filtered)), Some((other_share, _))) =
+        (node_share(graph, seed), node_share(graph, other))
+    else {
+        return Ok(None);
+    };
+    if other_share >= 1.0 {
+        return Ok(None);
+    }
+
+    let ty = match rel.rel_type {
+        BoundRelType::Known(id) => Some(id),
+        BoundRelType::Any => None,
+        BoundRelType::Unknown(_) => return Ok(None),
+    };
+    let (dirs, both): (&[u8], f64) = match rel.direction {
+        Direction::Either => (&[0, 1], 2.0),
+        Direction::Outgoing if rel.from == seed => (&[0], 1.0),
+        Direction::Incoming if rel.to == seed => (&[0], 1.0),
+        Direction::Outgoing | Direction::Incoming => (&[1], 1.0),
+    };
+    let all = match ty {
+        Some(ty) => stats.reltype_count(ty)? as f64,
+        None => stats.avg_degree(None)? * stats.node_count()? as f64,
+    };
+
+    // The label scanned for an end, with its size.
+    let scanned = |slot| -> Result<(Option<LabelId>, u64), StorageError> {
+        Ok(
+            match take_scanned_label(&mut slot_known_labels(graph, slot)) {
+                Some(label) => (Some(label), stats.label_cardinality(label)?),
+                None => (None, stats.node_count()?),
+            },
+        )
+    };
+    let (seed_label, seed_nodes) = scanned(seed)?;
+    let (_, other_nodes) = scanned(other)?;
+    let cost = |nodes: u64, share: f64, filtered: bool, relationships: f64| {
+        let scan = if filtered {
+            FILTERED_SCAN_COST
+        } else {
+            SCAN_COST
+        };
+        nodes as f64 * scan + relationships * share * FOLLOW_COST
+    };
+    let other_cost = cost(other_nodes, other_share, true, all);
+    let moves = |relationships| {
+        2.0 * other_cost < cost(seed_nodes, seed_share, seed_filtered, relationships)
+    };
+    let most = all * both;
+    if !moves(most) {
+        return Ok(None);
+    }
+    // `all` is every relationship of the type. A small label may hold few of them, so count.
+    let held = match seed_label {
+        Some(label) => {
+            let reads = seed_nodes.min(DEGREE_SAMPLE as u64) as f64;
+            if cost(seed_nodes, seed_share, seed_filtered, most) < SAMPLE_WORTH * reads {
+                return Ok(None);
+            }
+            let (found, looked) = stats.label_degrees(label, ty, dirs, DEGREE_SAMPLE)?;
+            let scale = seed_nodes as f64 / looked.max(1) as f64;
+            (found as f64 * scale).min(most)
+        }
+        None => most,
+    };
+    Ok(moves(held).then_some(other))
 }
 
 /// Greedy walk over one component: repeatedly schedules the lowest-ranked ([`edge_rank`]) edge not
@@ -1256,6 +1464,12 @@ fn select_multi_anchor_pair(ranked: &[(SeedRank, Slot)]) -> Option<(Slot, Slot)>
     }
     tier_zero.sort();
     Some((tier_zero[0].1, tier_zero[1].1))
+}
+
+/// Takes out of `labels` the one a label scan reads; the others are checked on each node.
+pub(crate) fn take_scanned_label(labels: &mut Vec<LabelId>) -> Option<LabelId> {
+    labels.sort();
+    (!labels.is_empty()).then(|| labels.remove(0))
 }
 
 /// Every `Known` label on any [`LogicalScan`] occurrence of `slot` (a repeated/cyclic pattern
@@ -1951,6 +2165,15 @@ mod index_seek_candidate_tests {
         fn max_degree_upper_bound(&self) -> Result<u64, StorageError> {
             Ok(1)
         }
+        fn label_degrees(
+            &self,
+            _label: LabelId,
+            _ty: Option<grax_core::RelTypeId>,
+            _dirs: &[u8],
+            _limit: usize,
+        ) -> Result<(u64, u64), StorageError> {
+            Ok((0, 0))
+        }
     }
 
     fn edge(from: usize, to: usize) -> crate::logical::LogicalRelationship {
@@ -1973,11 +2196,138 @@ mod index_seek_candidate_tests {
             graph,
             &BTreeSet::new(),
             false,
+            false,
             stats,
             &FakeCatalog::new(),
             index,
         )
         .unwrap();
+    }
+
+    /// The counts of the full film database: 7.3 million persons, 13.1 million titles and 59.6
+    /// million `ACTED_IN`. `held` is what the sample of 1,000 persons finds.
+    struct FilmStats {
+        persons: u64,
+        titles: u64,
+        acted: u64,
+        /// `None` where nothing may be sampled.
+        held: Option<u64>,
+    }
+
+    impl GraphStats for FilmStats {
+        fn node_count(&self) -> Result<u64, StorageError> {
+            Ok(20_400_000)
+        }
+        fn label_cardinality(&self, label: LabelId) -> Result<u64, StorageError> {
+            Ok(if label == LabelId(1) {
+                self.persons
+            } else {
+                self.titles
+            })
+        }
+        fn reltype_count(&self, _ty: grax_core::RelTypeId) -> Result<u64, StorageError> {
+            Ok(self.acted)
+        }
+        fn avg_degree(&self, _ty: Option<grax_core::RelTypeId>) -> Result<f64, StorageError> {
+            Ok(2.9)
+        }
+        fn max_degree_upper_bound(&self) -> Result<u64, StorageError> {
+            Ok(100_000)
+        }
+        fn label_degrees(
+            &self,
+            _label: LabelId,
+            _ty: Option<grax_core::RelTypeId>,
+            _dirs: &[u8],
+            _limit: usize,
+        ) -> Result<(u64, u64), StorageError> {
+            Ok((self.held.expect("no sample"), 1000))
+        }
+    }
+
+    #[test]
+    fn a_correlated_seek_reads_all_its_input_first() {
+        let seek = LogicalPlan::ApplySeek {
+            graph: graph(Vec::new()),
+            driving_slot: Slot(0),
+            applied_slot: Slot(1),
+            value_anchors: Vec::new(),
+            span: Span::new(0, 0),
+        };
+        assert!(!stops_early(&seek, true));
+    }
+
+    #[test]
+    fn a_filtered_end_with_more_nodes_than_the_other_is_the_start_when_it_costs_far_less() {
+        // Persons hold 8.2 relationships each on average; the start stays where the sample says
+        // that they hold one.
+        let film = (7_300_000, 13_100_000, 59_600_000);
+        // Then a pattern naming a label that no node has, and two small graphs, one on each side of
+        // the cost under which nothing is sampled: 96,000 and 114,000 units for 1,000 reads.
+        for ((persons, titles, links), held, unknown, start) in [
+            (film, Some(8_200), false, Slot(1)),
+            (film, Some(1_000), false, Slot(0)),
+            (film, None, true, Slot(0)),
+            ((2_000, 2_100, 5_000), None, false, Slot(0)),
+            ((2_000, 2_100, 6_000), Some(6_000), false, Slot(1)),
+        ] {
+            let range = Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::Gte,
+                    lhs: Box::new(Expr {
+                        kind: ExprKind::PropertyAccess(
+                            Box::new(Expr {
+                                kind: ExprKind::Variable("n".to_string()),
+                                span: Span::new(0, 0),
+                            }),
+                            "startYear".to_string(),
+                        ),
+                        span: Span::new(0, 0),
+                    }),
+                    rhs: Box::new(lit(2000)),
+                },
+                span: Span::new(0, 0),
+            };
+            let kind = pushed_eq("titleType", string_lit("movie"));
+            let mut acted = graph(vec![
+                scan(Slot(0), &[LabelId(1)], Vec::new()),
+                scan_pushed(Slot(1), &[LabelId(2)], vec![kind, range]),
+            ]);
+            acted
+                .relationships
+                .push(crate::logical::LogicalRelationship {
+                    rel_type: BoundRelType::Known(grax_core::RelTypeId(1)),
+                    ..edge(0, 1)
+                });
+            if unknown {
+                acted.scans[1]
+                    .labels
+                    .push(BoundLabel::Unknown("Never".to_string()));
+            }
+            compute_order(
+                &mut acted,
+                &BTreeSet::new(),
+                false,
+                false,
+                &FilmStats {
+                    persons,
+                    titles,
+                    acted: links,
+                    held,
+                },
+                &FakeCatalog::new(),
+                &FakeIndex::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                acted.order[0],
+                PlanStep::Seed {
+                    slot: start,
+                    kind: SeedKind::Ranked
+                },
+                "{held:?}"
+            );
+        }
     }
 
     #[test]

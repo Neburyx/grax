@@ -157,6 +157,12 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
                 .unwrap();
         }
     }
+    // And one actor that is not a person, for the label test to leave out.
+    let robot = write.intern_label("Robot").unwrap();
+    let from = node(robot, PropMap::from([(nconst, Value::Int(edges))]));
+    write
+        .create_edge(from, titles[0], acted, PropMap::new())
+        .unwrap();
     write.commit().unwrap();
 
     let view = db.snapshot_read().unwrap();
@@ -182,6 +188,10 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
              WITH DISTINCT p.nconst AS person, t.tconst AS title \
              RETURN person, count(*) AS movies ORDER BY movies DESC, person LIMIT 20",
             10,
+        ),
+        (
+            "MATCH (p:Person)-[:ACTED_IN]->(t:Title) RETURN count(p.nconst)",
+            0,
         ),
         // A label tested in `WHERE` keeps the record too, and its name is looked up once.
         (
@@ -211,8 +221,9 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
         )
         .unwrap();
         assert!(!rows.is_empty(), "{src}");
-        // A label test that matched nothing would still give one row, of zero.
-        if src.contains("WHERE p:Person") {
+        // Both forms count the persons alone; a test that matched nothing, or everything,
+        // would still give one row.
+        if src.ends_with("RETURN count(p.nconst)") {
             let count = &rows[0][0];
             assert!(
                 matches!(count, ResultCell::Value(Value::Int(n)) if *n == edges),
@@ -220,7 +231,8 @@ fn a_node_reached_over_a_relationship_is_read_once_for_its_label_and_property() 
             );
         }
         let reads = topology.read().node_reads_for_test() - before;
-        assert_eq!(reads, edges as u64 + titles_read, "{src}");
+        let others = u64::from(src.contains("ACTED_IN"));
+        assert_eq!(reads, edges as u64 + others + titles_read, "{src}");
         let looked_up = u64::from(src.contains("WHERE p:Person"));
         assert_eq!(catalog.1.get(), looked_up, "{src}");
     }

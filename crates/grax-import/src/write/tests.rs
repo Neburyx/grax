@@ -2,13 +2,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use grax_core::{CancellationToken, EdgeId, RelTypeId};
-use grax_storage::{BulkLoad, Database, DictKind};
+use grax_core::{CancellationToken, EdgeId, NodeId, PropKeyId, RelTypeId, Value};
+use grax_storage::{BulkLoad, Database, DictKind, TopologyReadProduct};
 
 use super::*;
 use crate::load::{name_indexes, IndexName};
 use crate::resolve::{resolve, Resolved, Settings};
-use crate::runs::adjacency_key;
 use crate::sort::Budget;
 use crate::{GroupKind, Options, Source, Spaces};
 
@@ -252,9 +251,10 @@ fn every_edge_is_written_once_and_sorted_by_both_of_its_ends() {
                 .map(|edge| {
                     let (src, dst) = ends_of(edge);
                     let (node, other) = if into { (dst, src) } else { (src, dst) };
-                    let ty = RelTypeId((edge % 2) as u32);
-                    let key = adjacency_key(NodeId(node), ty, EdgeId(edge));
-                    (key.to_vec(), other)
+                    let ty = (edge % 2) as u32;
+                    let parts: [&[u8]; 3] =
+                        [&node.to_be_bytes(), &ty.to_be_bytes(), &edge.to_be_bytes()];
+                    (parts.concat(), other)
                 })
                 .collect();
             expected.sort_unstable();
@@ -299,4 +299,105 @@ fn an_edge_step_without_room_or_cancelled_says_so() {
     drop((found.labels, found.index, found.memory));
     let error = step(&found.budget, &cancelled, found.segments, found.ends);
     assert!(matches!(error, LoadError::Cancelled), "{error}");
+}
+
+/// Each node's rows of one adjacency as storage is to show them: by type, then edge.
+fn adjacency_rows(into: bool) -> Vec<Vec<(u64, u64, u32)>> {
+    let mut rows = vec![Vec::new(); 101];
+    for ty in 0..2 {
+        for edge in (ty..EDGES).step_by(2) {
+            let (src, dst) = ends_of(edge);
+            let (node, other) = if into { (dst, src) } else { (src, dst) };
+            rows[node as usize].push((edge, other, ty as u32));
+        }
+    }
+    rows
+}
+
+#[test]
+fn a_finished_load_reads_back_every_edge_from_both_ends() {
+    for (threads, memory) in [(1, 1600 << 20), (5, least_memory())] {
+        let scratch = Scratch::new();
+        let load = BulkLoad::begin(scratch.0.join("db")).unwrap();
+        let cancel = CancellationToken::new();
+        let found = resolved_edges(&scratch, &load, threads, memory, &cancel).unwrap();
+        let mut stretches = found.nodes.stretches;
+        let types: Vec<_> = found.relationships.types.iter().collect();
+        let keys: Vec<_> = found.relationships.prop_keys.iter().collect();
+        let property = PropKeyId(found.relationships.prop_keys.get("p").unwrap());
+        let handle = load.rows_handle().unwrap();
+        for (kind, names) in [
+            (DictKind::Label, &[][..]),
+            (DictKind::RelType, &types),
+            (DictKind::PropKey, &keys),
+        ] {
+            stretches.push(handle.rows().names(kind, names).unwrap());
+        }
+        handle.finish();
+        let (labels, index) = (found.labels, found.index);
+        stretches.extend(indexes(&load, labels, index, found.threads, &cancel).unwrap());
+        let step = Step {
+            load: &load,
+            cut: found.cut,
+            nodes: found.nodes.places.count(),
+            threads: found.threads,
+            writers: found.writers,
+            folder: &found.folder,
+            budget: &found.budget,
+            cancel: &cancel,
+        };
+        let written = edges(&step, found.memory, found.segments, found.ends).unwrap();
+        stretches.extend(written.stretches);
+        let adjacencies = adjacency(&step, written.out, written.into).unwrap();
+        assert!(adjacencies.passes.is_empty(), "{:?}", adjacencies.passes);
+        stretches.extend(adjacencies.stretches);
+        stretches.extend(pairs(&step, adjacencies.pairs).unwrap());
+        assert_eq!(found.budget.free(), found.budget.total());
+        load.finish_rows(stretches, &[]).unwrap();
+
+        let database = Database::open(scratch.0.join("db")).unwrap();
+        for edge in 0..EDGES {
+            let stored = database.edge(EdgeId(edge)).unwrap().unwrap();
+            let (src, dst) = ends_of(edge);
+            assert_eq!((stored.src, stored.dst), (NodeId(src), NodeId(dst)));
+            assert_eq!(stored.ty, RelTypeId((edge % 2) as u32));
+            let mut props = stored.props.into_iter();
+            if edge % 3 == 0 {
+                let value = props.next();
+                assert!(matches!(value, Some((key, Value::Str(x))) if key == property && x == "x"));
+            }
+            assert!(props.next().is_none(), "{edge}");
+        }
+        let read = database.snapshot_read().unwrap();
+        let (out, into) = (adjacency_rows(false), adjacency_rows(true));
+        let mut loops = 0;
+        for node in 0..101 {
+            let found: Vec<_> = read.out_cursor(node, None, None).unwrap().collect();
+            let found: Result<Vec<_>, _> = found.into_iter().collect();
+            assert_eq!(found.unwrap(), out[node as usize], "{node}");
+            let found: Vec<_> = read.in_cursor(node, None, None).unwrap().collect();
+            let found: Result<Vec<_>, _> = found.into_iter().collect();
+            assert_eq!(found.unwrap(), into[node as usize], "{node}");
+            for ty in 0..2 {
+                for (direction, rows) in [(0, &out), (1, &into)] {
+                    let of_type = rows[node as usize].iter().filter(|row| row.2 == ty);
+                    let degree = read.degree(node, direction, Some(ty)).unwrap();
+                    assert_eq!(degree, of_type.count() as u64, "{node}");
+                }
+                let own = out[node as usize].iter();
+                let own = own.filter(|row| row.1 == node && row.2 == ty).count() as u64;
+                assert_eq!(read.self_loop_degree(node, Some(ty)).unwrap(), own);
+                loops += own;
+            }
+            for other in 0..101 {
+                let between = out[node as usize].iter().filter(|row| row.1 == other);
+                let mut between: Vec<_> = between.map(|row| (row.0, row.2)).collect();
+                let mut found = read.pair(node, other, None, true).unwrap();
+                between.sort_unstable();
+                found.sort_unstable();
+                assert_eq!(found, between, "{node} {other}");
+            }
+        }
+        assert!(loops > 0);
+    }
 }

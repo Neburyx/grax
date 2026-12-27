@@ -38,6 +38,8 @@ const RESOLVED_RECORD: usize = CHUNK_KEY + MAX_CHUNK;
 /// A node, a type and an edge.
 const ADJACENCY_KEY: usize = 20;
 const ADJACENCY_RECORD: usize = ADJACENCY_KEY + 8;
+/// Source, destination, type and edge.
+const PAIR_KEY: usize = 28;
 
 /// A number for each sort of an import.
 #[derive(Debug, Clone, Copy)]
@@ -504,6 +506,96 @@ pub(crate) fn adjacency_key(node: NodeId, ty: RelTypeId, edge: EdgeId) -> [u8; A
     key[8..12].copy_from_slice(&ty.get().to_be_bytes());
     key[12..].copy_from_slice(&edge.get().to_be_bytes());
     key
+}
+
+/// The node, type and edge of an adjacency record, and the node at the other end.
+pub(crate) fn adjacency_of(
+    key: &[u8],
+    payload: &[u8],
+) -> Result<(NodeId, RelTypeId, EdgeId, NodeId), LoadError> {
+    let parts = || {
+        let (node, rest) = key.split_first_chunk::<8>()?;
+        let (ty, edge) = rest.split_first_chunk::<4>()?;
+        Some((
+            NodeId(u64::from_be_bytes(*node)),
+            RelTypeId(u32::from_be_bytes(*ty)),
+            EdgeId(u64::from_be_bytes(edge.try_into().ok()?)),
+            NodeId(u64::from_be_bytes(payload.try_into().ok()?)),
+        ))
+    };
+    parts().ok_or_else(|| broken("a sorted edge is not one that was written"))
+}
+
+/// The sort that brings the edges between each two nodes together.
+pub(crate) struct PairSort(Sorter);
+
+/// One thread's part of [`PairSort`].
+pub(crate) struct PairRuns(RunWriter);
+
+/// What [`PairSort`] gives.
+pub(crate) struct SortedPairs {
+    pub(crate) pairs: Sorted,
+    pub(crate) passes: Vec<&'static str>,
+}
+
+impl PairSort {
+    /// Its writers are as large as those of the segments, which are done with.
+    pub(crate) fn new(making: &Making<'_>, grant: &mut Grant) -> Result<Self, SortError> {
+        let bytes = making.bytes.segments;
+        making.sorter("pairs", PAIR_KEY, bytes, grant).map(Self)
+    }
+
+    /// The bytes the sort takes.
+    pub(crate) fn bytes(making: &Making<'_>) -> usize {
+        making.writers * making.bytes.segments
+    }
+
+    /// For `threads` threads, no more than the sort was made for.
+    pub(crate) fn sinks(&self, threads: usize) -> Result<Vec<PairRuns>, SortError> {
+        (0..threads)
+            .map(|_| self.0.writer().map(PairRuns))
+            .collect()
+    }
+
+    pub(crate) fn finish(self, sinks: Vec<PairRuns>) -> Result<SortedPairs, LoadError> {
+        let writers = sinks.into_iter().map(|runs| [runs.0]).collect();
+        let Finished { sorted, passes } = finish([self.0], writers)?;
+        let [pairs] = sorted;
+        Ok(SortedPairs { pairs, passes })
+    }
+}
+
+impl PairRuns {
+    pub(crate) fn push(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        ty: RelTypeId,
+        edge: EdgeId,
+    ) -> Result<(), SortError> {
+        let mut key = [0; PAIR_KEY];
+        key[..8].copy_from_slice(&src.get().to_be_bytes());
+        key[8..16].copy_from_slice(&dst.get().to_be_bytes());
+        key[16..20].copy_from_slice(&ty.get().to_be_bytes());
+        key[20..].copy_from_slice(&edge.get().to_be_bytes());
+        self.0.push(&key, &[])
+    }
+}
+
+/// The source, destination, type and edge of a pair record.
+pub(crate) fn pair_of(key: &[u8]) -> Result<(NodeId, NodeId, RelTypeId, EdgeId), LoadError> {
+    let parts = || {
+        let (src, rest) = key.split_first_chunk::<8>()?;
+        let (dst, rest) = rest.split_first_chunk::<8>()?;
+        let (ty, edge) = rest.split_first_chunk::<4>()?;
+        Some((
+            NodeId(u64::from_be_bytes(*src)),
+            NodeId(u64::from_be_bytes(*dst)),
+            RelTypeId(u32::from_be_bytes(*ty)),
+            EdgeId(u64::from_be_bytes(edge.try_into().ok()?)),
+        ))
+    };
+    parts().ok_or_else(|| broken("a sorted pair is not one that was written"))
 }
 
 /// The sort that brings the resolved ends of each range together.

@@ -6,19 +6,21 @@ mod tests;
 
 use std::sync::Arc;
 
-use grax_core::{CancellationToken, EdgeId, LabelId, NodeId, Value};
-use grax_storage::{BulkLoad, BulkRows, RowsHandle, Stretch};
+use grax_core::{CancellationToken, EdgeId, LabelId, NodeId, RelTypeId, Value};
+use grax_storage::{AdjacencyGroup, AdjacencyWriter, BulkLoad, BulkRows, RowsHandle, Stretch};
 use grax_wire::MAX_VALUE_BYTES;
 
 use crate::join::{resolved, Cut, Side};
 use crate::load::LoadError;
 use crate::queue::{each_job, range_of, RANGES};
 use crate::row::MAX_ELEMENTS;
-use crate::runs::{AdjacencyRuns, AdjacencySorts, Making, Segments, SortedEnds, Writers};
+use crate::runs::{adjacency_of, pair_of, AdjacencyRuns, AdjacencySorts, Making, PairRuns};
+use crate::runs::{PairSort, Segments, SortedEnds, Writers};
 use crate::sort::{Budget, Grant, Merge, SortError, SortFolder, Sorted};
 
-/// What a thread holds to write one table.
+/// What a thread holds to write one table, and one of the adjacency step, which writes four.
 const TABLE_THREAD_BYTES: usize = 16 << 20;
+const ADJACENCY_THREAD_BYTES: usize = 32 << 20;
 
 /// The most one edge's row takes while it is written: the elements of its lists as values, each
 /// with a text's smallest allocation; its segments put together; and its encoded record, in a
@@ -74,18 +76,39 @@ pub(crate) struct Step<'a> {
 }
 
 impl Step<'_> {
-    /// What the step takes on each of how many threads: as many as have room beside `sorts`.
-    fn threads_and_bytes(&self, sorts: usize) -> Result<(usize, usize), LoadError> {
-        let each = edge_thread_bytes(self.cut.edges.min(self.cut.edge_range));
+    fn making(&self) -> Making<'_> {
+        Making {
+            folder: self.folder,
+            writers: self.threads,
+            bytes: self.writers,
+            cancel: self.cancel,
+        }
+    }
+
+    /// The memory of a step that has `sorts` bytes of new sorts and threads of `each` bytes,
+    /// as many as have room, and their number.
+    fn reserve(&self, name: &str, sorts: usize, each: usize) -> Result<(usize, Grant), LoadError> {
         let free = self.budget.free();
         let threads = (free.saturating_sub(sorts) / each).min(self.threads);
         let needed = sorts.saturating_add(threads.max(1).saturating_mul(each));
         // The plan of the import leaves room for one thread.
         if needed > free {
-            let what = format!("writing the edges needs {needed} bytes of memory and has {free}");
+            let what = format!("writing the {name} needs {needed} bytes of memory and has {free}");
             return Err(LoadError::Sink(what.into()));
         }
-        Ok((threads, needed))
+        let grant = self
+            .budget
+            .reserve(needed, self.cancel)
+            .map_err(sort_error)?;
+        Ok((threads, grant))
+    }
+
+    /// Whatever stopped a step: a cancelled import is reported as that.
+    fn outcome<T>(&self, done: Result<T, LoadError>) -> Result<T, LoadError> {
+        done.map_err(|error| match self.cancel.is_cancelled() {
+            true => LoadError::Cancelled,
+            false => error,
+        })
     }
 }
 
@@ -109,52 +132,217 @@ pub(crate) fn edges(
     ends: SortedEnds,
 ) -> Result<Edges, LoadError> {
     drop(spare);
-    let done = write_edges(step, segments, ends);
-    // Whatever stopped it then: a cancelled import is reported as that.
-    done.map_err(|error| match step.cancel.is_cancelled() {
-        true => LoadError::Cancelled,
-        false => error,
-    })
+    step.outcome(write_edges(step, segments, ends))
 }
 
 fn write_edges(step: &Step<'_>, segments: Sorted, ends: SortedEnds) -> Result<Edges, LoadError> {
-    let making = Making {
-        folder: step.folder,
-        writers: step.threads,
-        bytes: step.writers,
-        cancel: step.cancel,
-    };
+    let making = step.making();
     let edges = step.cut.edges;
-    let (threads, needed) = step.threads_and_bytes(AdjacencySorts::bytes(&making))?;
-    let mut grant = step
-        .budget
-        .reserve(needed, step.cancel)
-        .map_err(sort_error)?;
+    let each = edge_thread_bytes(edges.min(step.cut.edge_range));
+    let (threads, mut grant) = step.reserve("edges", AdjacencySorts::bytes(&making), each)?;
     let sorts = AdjacencySorts::new(&making, &mut grant).map_err(sort_error)?;
     let jobs = usize::try_from(edges.div_ceil(step.cut.edge_range));
     let jobs = jobs.map_err(|_| LoadError::Sink("too many ranges of edge ids".into()))?;
-    let states = sorts.sinks(threads).map_err(sort_error)?.into_iter();
-    let states: Result<Vec<_>, LoadError> = states
-        .map(|runs| Ok((step.load.rows_handle()?, runs)))
-        .collect();
+    let states = sorts.sinks(threads.max(1)).map_err(sort_error)?;
     let input = Arc::new((segments, ends));
     let (cut, nodes) = (step.cut, step.nodes);
-    let (states, stretches) = each_job(states?, jobs, step.cancel, move |state, job| {
-        let (handle, runs) = state;
+    let (runs, stretches) = with_rows(step, states, jobs, move |rows, runs, job| {
         let (segments, ends) = &*input;
-        edge_stretch(handle.rows(), segments, ends, cut, nodes, job as u64, runs)
+        edge_stretch(rows, segments, ends, cut, nodes, job as u64, runs)
     })?;
-    let runs = states.into_iter().map(|(handle, runs)| {
-        handle.finish();
-        runs
-    });
-    let sorted = sorts.finish(runs.collect())?;
+    let sorted = sorts.finish(runs)?;
     Ok(Edges {
         stretches,
         out: sorted.out,
         into: sorted.into,
         passes: sorted.passes,
     })
+}
+
+/// Runs the jobs of a step, each thread with a handle that rows are written through.
+fn with_rows<S: Send + 'static, R: Send + 'static>(
+    step: &Step<'_>,
+    states: Vec<S>,
+    jobs: usize,
+    run: impl Fn(BulkRows<'_>, &mut S, usize) -> Result<R, LoadError> + Send + Sync + 'static,
+) -> Result<(Vec<S>, Vec<R>), LoadError> {
+    let states: Result<Vec<_>, LoadError> = states
+        .into_iter()
+        .map(|state| Ok((step.load.rows_handle()?, state)))
+        .collect();
+    let (states, made) = each_job(states?, jobs, step.cancel, move |(handle, state), job| {
+        run(handle.rows(), state, job)
+    })?;
+    let states = states.into_iter().map(|(handle, state)| {
+        handle.finish();
+        state
+    });
+    Ok((states.collect(), made))
+}
+
+/// What the adjacency step gives.
+pub(crate) struct Adjacencies {
+    pub(crate) stretches: Vec<Stretch>,
+    /// Source, destination, type and edge.
+    pub(crate) pairs: Sorted,
+    pub(crate) passes: Vec<&'static str>,
+}
+
+/// Writes both adjacencies, the degrees and the self-loop counts from the two sorts of the
+/// edges, which are dropped with it, and sorts the edges by their two ends.
+pub(crate) fn adjacency(
+    step: &Step<'_>,
+    out: Sorted,
+    into: Sorted,
+) -> Result<Adjacencies, LoadError> {
+    step.outcome(write_adjacency(step, out, into))
+}
+
+fn write_adjacency(step: &Step<'_>, out: Sorted, into: Sorted) -> Result<Adjacencies, LoadError> {
+    let making = step.making();
+    // No node is split: both sorts are cut where one of them begins a node.
+    let parts = RANGES * step.threads;
+    let cuts = out
+        .boundaries(parts)
+        .into_iter()
+        .chain(into.boundaries(parts));
+    let mut cuts: Vec<Vec<u8>> = cuts
+        .filter_map(|cut| Some(cut.get(..8)?.to_vec()))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let jobs = match out.records() {
+        0 => 0,
+        _ => cuts.len() + 1,
+    };
+    let (threads, mut grant) = step.reserve(
+        "adjacencies",
+        PairSort::bytes(&making),
+        ADJACENCY_THREAD_BYTES,
+    )?;
+    let sort = PairSort::new(&making, &mut grant).map_err(sort_error)?;
+    let states = sort.sinks(threads.max(1)).map_err(sort_error)?;
+    let input = Arc::new((out, into, cuts));
+    let (runs, stretches) = with_rows(step, states, jobs, move |rows, pairs, job| {
+        let (out, into, cuts) = &*input;
+        let (from, to) = range_of(cuts, job);
+        let out = out.range(from, to).map_err(sort_error)?;
+        let into = into.range(from, to).map_err(sort_error)?;
+        adjacency_stretches(rows, out, into, pairs)
+    })?;
+    let sorted = sort.finish(runs)?;
+    Ok(Adjacencies {
+        stretches: stretches.into_iter().flatten().collect(),
+        pairs: sorted.pairs,
+        passes: sorted.passes,
+    })
+}
+
+/// One adjacency of a range of nodes.
+struct Adjacent<'a, 'b> {
+    records: Merge<'b>,
+    /// `None` once its stretch is made.
+    writer: Option<AdjacencyWriter<'a>>,
+    stretch: Option<Stretch>,
+}
+
+impl<'a, 'b> Adjacent<'a, 'b> {
+    fn new(records: Merge<'b>, writer: AdjacencyWriter<'a>) -> Self {
+        Self {
+            records,
+            writer: Some(writer),
+            stretch: None,
+        }
+    }
+
+    /// The rows of the next node and type, written; each row is shown to `row` as well.
+    fn next_group(
+        &mut self,
+        mut row: impl FnMut(NodeId, RelTypeId, EdgeId, NodeId) -> Result<(), LoadError>,
+    ) -> Result<Option<AdjacencyGroup>, LoadError> {
+        while let Some(writer) = &mut self.writer {
+            let Some((key, payload)) = self.records.next().map_err(sort_error)? else {
+                let Some(writer) = self.writer.take() else {
+                    break;
+                };
+                let (stretch, last) = writer.finish()?;
+                self.stretch = Some(stretch);
+                return Ok(last);
+            };
+            let (node, ty, edge, other) = adjacency_of(key, payload)?;
+            row(node, ty, edge, other)?;
+            if let Some(group) = writer.push(node, ty, edge.get(), other)? {
+                return Ok(Some(group));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The adjacencies, degrees and self-loops of one range of nodes.
+fn adjacency_stretches(
+    rows: BulkRows<'_>,
+    out: Merge<'_>,
+    into: Merge<'_>,
+    pairs: &mut PairRuns,
+) -> Result<Vec<Stretch>, LoadError> {
+    let mut out = Adjacent::new(out, rows.out_adjacency()?);
+    let mut into = Adjacent::new(into, rows.in_adjacency()?);
+    let mut degrees = rows.degrees()?;
+    let mut loops = rows.self_loops()?;
+    let mut pair = |src, ty, edge, dst| pairs.push(src, dst, ty, edge).map_err(sort_error);
+    let unseen = |_, _, _, _| Ok(());
+    let mut next_out = out.next_group(&mut pair)?;
+    let mut next_in = into.next_group(unseen)?;
+    // By node, the groups of the source's side first.
+    loop {
+        let incoming = match (&next_out, &next_in) {
+            (None, None) => break,
+            (Some(out), Some(into)) => into.node < out.node,
+            (out, _) => out.is_none(),
+        };
+        let next = if incoming { &next_in } else { &next_out };
+        let Some(group) = *next else {
+            break;
+        };
+        degrees.push(group.node, incoming, group.ty, group.count)?;
+        if incoming {
+            next_in = into.next_group(unseen)?;
+        } else {
+            // Both sides show a self-loop: it is counted from this one.
+            if group.self_loops > 0 {
+                loops.push(group.node, group.ty, group.self_loops)?;
+            }
+            next_out = out.next_group(&mut pair)?;
+        }
+    }
+    let mut stretches = vec![degrees.finish()?, loops.finish()?];
+    stretches.extend(out.stretch);
+    stretches.extend(into.stretch);
+    Ok(stretches)
+}
+
+/// Writes the pairs from their sort, which is dropped with it.
+pub(crate) fn pairs(step: &Step<'_>, pairs: Sorted) -> Result<Vec<Stretch>, LoadError> {
+    step.outcome(write_pairs(step, pairs))
+}
+
+fn write_pairs(step: &Step<'_>, pairs: Sorted) -> Result<Vec<Stretch>, LoadError> {
+    let pairs = Ranged::new(pairs, step.threads);
+    let jobs = pairs.count();
+    let (threads, _grant) = step.reserve("pairs", 0, TABLE_THREAD_BYTES)?;
+    let pairs = Arc::new(pairs);
+    let states = vec![(); threads.max(1)];
+    let (_, stretches) = with_rows(step, states, jobs, move |rows, (), job| {
+        let mut records = pairs.range(job)?;
+        let mut writer = rows.pairs()?;
+        while let Some((key, _)) = records.next().map_err(sort_error)? {
+            let (src, dst, ty, edge) = pair_of(key)?;
+            writer.push(src, dst, ty, edge.get())?;
+        }
+        Ok(writer.finish()?)
+    })?;
+    Ok(stretches)
 }
 
 /// The edges of one range of ids.

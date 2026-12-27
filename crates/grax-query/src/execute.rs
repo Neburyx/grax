@@ -225,6 +225,13 @@ enum Check {
     },
     /// A pushed-down `WHERE` conjunct (self-contained — references its variables by name).
     Where { expr: Expr },
+    /// A `Where` conjunct that only tests the label of the node in `slot`, the label's id already
+    /// looked up. `expr` answers for anything else the slot holds.
+    WhereLabel {
+        slot: usize,
+        label: LabelId,
+        expr: Expr,
+    },
     /// A statically-unsatisfiable check (an un-interned inline property key). Unreachable in
     /// practice — `has_unknown_name` short-circuits such a pattern to `EmptyScan` before lowering —
     /// but kept total: this simply drops every row rather than assuming the short-circuit fired.
@@ -3675,9 +3682,33 @@ where
             }
         }
         for w in pushed_where {
-            checks.push(Check::Where { expr: w.clone() });
+            checks.push(match self.tested_label(slot, w) {
+                Some(label) => Check::WhereLabel {
+                    slot,
+                    label,
+                    expr: w.clone(),
+                },
+                None => Check::Where { expr: w.clone() },
+            });
         }
         checks
+    }
+
+    /// The label `expr` asks of the node in `slot`, when that is all it asks. A statement that
+    /// writes may create the name while it runs, so it looks the name up at each row; so does a
+    /// name not found here, or one whose lookup fails, which [`eval`](crate::eval) then reports.
+    fn tested_label(&self, slot: usize, expr: &Expr) -> Option<LabelId> {
+        let ExprKind::LabelTest(base, labels) = &expr.kind else {
+            return None;
+        };
+        let (false, ExprKind::Variable(name), [label]) = (self.writing, &base.kind, &labels[..])
+        else {
+            return None;
+        };
+        if self.cur_scope.get(name)?.0 != slot {
+            return None;
+        }
+        self.catalog.label_id(label).ok().flatten()
     }
 
     fn edge_checks(
@@ -3815,6 +3846,13 @@ where
                         view.node_has_label(id, *label)?
                             .ok_or(TraverseError::DanglingNode(id))?
                     }
+                    Check::WhereLabel { slot, label, expr } => match frame.get(*slot) {
+                        grax_traverse::EvalCell::NodeRef(id) => {
+                            view.node_has_label(*id, *label)?
+                                .ok_or(TraverseError::DanglingNode(*id))?
+                        }
+                        _ => eval_predicate(expr, frame, &ectx)? == Trilean::True,
+                    },
                     Check::NodeProp { slot, prop, value } => {
                         let id = frame.node_at(*slot)?;
                         let actual = read_node_prop(id, *prop, view)?;

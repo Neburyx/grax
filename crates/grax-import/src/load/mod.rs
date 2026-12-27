@@ -42,6 +42,18 @@ pub enum LoadError {
     Index { index: String, reason: Box<Reason> },
     #[error("a thread of the import panicked")]
     Panicked,
+    /// Ids given twice, or else ends without a node: the first in the files, of `total`.
+    #[error("{first}{}", and_more(*.total))]
+    Ids { first: Box<Error>, total: u64 },
+    #[error("cancelled")]
+    Cancelled,
+}
+
+fn and_more(total: u64) -> String {
+    match total.saturating_sub(1) {
+        0 => String::new(),
+        more => format!(" (and {more} more)"),
+    }
 }
 
 impl From<Error> for LoadError {

@@ -45,11 +45,14 @@ pub mod load;
 mod lowest;
 #[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
 mod places;
+#[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
+mod resolve;
 mod row;
 #[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
 mod runs;
 pub mod sort;
 mod source;
+mod threads;
 mod value;
 
 pub use error::{Error, Reason};

@@ -232,6 +232,13 @@ impl Sorter {
         })
     }
 
+    /// The sort's name, if its runs so far are more than one merge reads, so that finishing
+    /// it writes them again first.
+    pub fn needs_pass(&self) -> Option<&'static str> {
+        let done = self.0.done.lock().unwrap_or_else(PoisonError::into_inner);
+        (done.runs.len() > self.0.plan.fan_in()).then_some(self.0.plan.name)
+    }
+
     /// [`Sorter::finish_on`] the calling thread alone.
     pub fn finish(self) -> Result<Sorted, SortError> {
         self.finish_on(&|_, _| {})

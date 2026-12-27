@@ -5,7 +5,7 @@
 mod tests;
 
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use grax_core::{CancellationToken, EdgeId, LabelId, NodeId, PropMap, RelTypeId};
 use grax_storage::order_key::MAX_INDEX_KEY_BYTES;
@@ -15,8 +15,9 @@ use grax_wire::MAX_VALUE_BYTES;
 use crate::join::{id_key, id_payload, EndsIn, EndsOut, Record, Records, Side};
 use crate::join::{CHUNK_KEY, MAX_CHUNK};
 use crate::load::{LoadError, NodeSink, RelationshipSink, SinkError};
+use crate::sort::BLOCK_BYTES;
 use crate::sort::{Grant, Merge, RunWriter, SortError, SortFolder, SortPlan, Sorted, Sorter};
-use crate::sort::{Threads, BLOCK_BYTES};
+use crate::threads::each_on_a_thread;
 use crate::{SpaceId, MAX_ID_BYTES};
 
 /// The property bytes of one segment record; what a relationship has beyond goes into further
@@ -35,12 +36,51 @@ const INDEX_RECORD: usize = 8 + MAX_INDEX_KEY_BYTES + 8;
 const SEGMENT_RECORD: usize = SEGMENT_KEY + SEGMENT_HEADER + SEGMENT_BYTES;
 const RESOLVED_RECORD: usize = CHUNK_KEY + MAX_CHUNK;
 
+/// A number for each sort of an import.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Writers {
+    pub(crate) ids: usize,
+    pub(crate) labels: usize,
+    pub(crate) index: usize,
+    pub(crate) starts: usize,
+    pub(crate) ends: usize,
+    pub(crate) segments: usize,
+    pub(crate) resolved: usize,
+}
+
+impl Writers {
+    pub(crate) fn all(self) -> [usize; 7] {
+        [
+            self.ids,
+            self.labels,
+            self.index,
+            self.starts,
+            self.ends,
+            self.segments,
+            self.resolved,
+        ]
+    }
+
+    pub(crate) fn map(self, f: impl Fn(usize) -> usize) -> Self {
+        Self {
+            ids: f(self.ids),
+            labels: f(self.labels),
+            index: f(self.index),
+            starts: f(self.starts),
+            ends: f(self.ends),
+            segments: f(self.segments),
+            resolved: f(self.resolved),
+        }
+    }
+}
+
 /// What every sort of one import is made of.
 pub(crate) struct Making<'a> {
     pub(crate) folder: &'a Arc<SortFolder>,
     /// The threads that fill a sort, and read it, at once.
     pub(crate) writers: usize,
-    pub(crate) writer_bytes: usize,
+    /// What one writer of each sort holds.
+    pub(crate) bytes: Writers,
     pub(crate) cancel: &'a CancellationToken,
 }
 
@@ -50,12 +90,13 @@ impl Making<'_> {
         &self,
         name: &'static str,
         max_record: usize,
+        writer_bytes: usize,
         grant: &mut Grant,
     ) -> Result<Sorter, SortError> {
         let plan = SortPlan {
             name,
             writers: self.writers,
-            writer_bytes: self.writer_bytes,
+            writer_bytes,
             max_record,
             block_bytes: BLOCK_BYTES,
         };
@@ -74,32 +115,30 @@ impl Making<'_> {
     }
 }
 
-/// Finishes the writers of a sort, on `threads`, and the sort.
-fn sorted(
-    sorter: Sorter,
-    writers: Vec<RunWriter>,
-    threads: &Threads<'_>,
-) -> Result<Sorted, SortError> {
-    let count = writers.len();
-    let left = Mutex::new((writers, None));
-    let lock = || left.lock().unwrap_or_else(PoisonError::into_inner);
-    let next = || lock().0.pop();
-    let work = || {
-        while let Some(writer) = next() {
-            if let Err(error) = writer.finish() {
-                lock().1.get_or_insert(error);
-            }
-        }
-    };
-    threads(count, &work);
-    // Whatever the threads left.
-    work();
-    let (_, error) = left.into_inner().unwrap_or_else(PoisonError::into_inner);
-    match error {
-        Some(error) => Err(error),
-        // Refuses if a writer was lost with a thread.
-        None => sorter.finish_on(threads),
-    }
+/// The sorts that were finished, and the names of those that needed a pass of merging first.
+struct Finished<const N: usize> {
+    sorted: [Sorted; N],
+    passes: Vec<&'static str>,
+}
+
+/// Finishes the writers, those of one thread on a thread, and then each sort on a thread of its
+/// own, so that what has to be merged first is merged side by side.
+fn finish<const N: usize>(
+    sorts: [Sorter; N],
+    writers: Vec<[RunWriter; N]>,
+) -> Result<Finished<N>, LoadError> {
+    let failed = |error: SortError| LoadError::Sink(error.into());
+    let written = each_on_a_thread(writers, |writers| {
+        writers.into_iter().try_for_each(RunWriter::finish)
+    })?;
+    let written: Result<(), _> = written.into_iter().collect();
+    written.map_err(failed)?;
+    let passes = sorts.iter().filter_map(Sorter::needs_pass).collect();
+    let sorted = each_on_a_thread(sorts.into(), Sorter::finish)?;
+    let sorted: Result<Vec<_>, _> = sorted.into_iter().collect();
+    let sorted = <[Sorted; N]>::try_from(sorted.map_err(failed)?);
+    let sorted = sorted.map_err(|_| broken("a sort was not finished"))?;
+    Ok(Finished { sorted, passes })
 }
 
 /// The sorts the node files fill.
@@ -125,14 +164,16 @@ pub(crate) struct SortedNodes {
     pub(crate) labels: Sorted,
     /// The keys of all indexes.
     pub(crate) index: Sorted,
+    /// The sorts that needed a pass of merging.
+    pub(crate) passes: Vec<&'static str>,
 }
 
 impl NodeSorts {
     pub(crate) fn new(making: &Making<'_>, grant: &mut Grant) -> Result<Self, SortError> {
         Ok(Self {
-            ids: making.sorter("ids", ID_RECORD, grant)?,
-            labels: making.sorter("labels", LABEL_RECORD, grant)?,
-            index: making.sorter("index", INDEX_RECORD, grant)?,
+            ids: making.sorter("ids", ID_RECORD, making.bytes.ids, grant)?,
+            labels: making.sorter("labels", LABEL_RECORD, making.bytes.labels, grant)?,
+            index: making.sorter("index", INDEX_RECORD, making.bytes.index, grant)?,
         })
     }
 
@@ -151,21 +192,16 @@ impl NodeSorts {
             .collect())
     }
 
-    pub(crate) fn finish(
-        self,
-        sinks: Vec<NodeRuns>,
-        threads: &Threads<'_>,
-    ) -> Result<SortedNodes, SortError> {
-        let (mut ids, mut labels, mut index) = (Vec::new(), Vec::new(), Vec::new());
-        for runs in sinks {
-            ids.push(runs.ids);
-            labels.push(runs.labels);
-            index.push(runs.index);
-        }
+    pub(crate) fn finish(self, sinks: Vec<NodeRuns>) -> Result<SortedNodes, LoadError> {
+        let writers = sinks.into_iter().map(|r| [r.ids, r.labels, r.index]);
+        let sorts = [self.ids, self.labels, self.index];
+        let Finished { sorted, passes } = finish(sorts, writers.collect())?;
+        let [ids, labels, index] = sorted;
         Ok(SortedNodes {
-            ids: sorted(self.ids, ids, threads)?,
-            labels: sorted(self.labels, labels, threads)?,
-            index: sorted(self.index, index, threads)?,
+            ids,
+            labels,
+            index,
+            passes,
         })
     }
 }
@@ -212,14 +248,15 @@ pub(crate) struct SortedEdges {
     pub(crate) ends: Sorted,
     /// Types and properties by edge; read by [`Segments`].
     pub(crate) segments: Sorted,
+    pub(crate) passes: Vec<&'static str>,
 }
 
 impl EdgeSorts {
     pub(crate) fn new(making: &Making<'_>, grant: &mut Grant) -> Result<Self, SortError> {
         Ok(Self {
-            starts: making.sorter("starts", ID_RECORD, grant)?,
-            ends: making.sorter("ends", ID_RECORD, grant)?,
-            segments: making.sorter("segments", SEGMENT_RECORD, grant)?,
+            starts: making.sorter("starts", ID_RECORD, making.bytes.starts, grant)?,
+            ends: making.sorter("ends", ID_RECORD, making.bytes.ends, grant)?,
+            segments: making.sorter("segments", SEGMENT_RECORD, making.bytes.segments, grant)?,
         })
     }
 
@@ -239,21 +276,16 @@ impl EdgeSorts {
             .collect())
     }
 
-    pub(crate) fn finish(
-        self,
-        sinks: Vec<EdgeRuns>,
-        threads: &Threads<'_>,
-    ) -> Result<SortedEdges, SortError> {
-        let (mut starts, mut ends, mut segments) = (Vec::new(), Vec::new(), Vec::new());
-        for runs in sinks {
-            starts.push(runs.starts);
-            ends.push(runs.ends);
-            segments.push(runs.segments);
-        }
+    pub(crate) fn finish(self, sinks: Vec<EdgeRuns>) -> Result<SortedEdges, LoadError> {
+        let writers = sinks.into_iter().map(|r| [r.starts, r.ends, r.segments]);
+        let sorts = [self.starts, self.ends, self.segments];
+        let Finished { sorted, passes } = finish(sorts, writers.collect())?;
+        let [starts, ends, segments] = sorted;
         Ok(SortedEdges {
-            starts: sorted(self.starts, starts, threads)?,
-            ends: sorted(self.ends, ends, threads)?,
-            segments: sorted(self.segments, segments, threads)?,
+            starts,
+            ends,
+            segments,
+            passes,
         })
     }
 }
@@ -393,11 +425,17 @@ pub(crate) struct EndSorts(Sorter);
 pub(crate) struct EndRuns(RunWriter);
 
 /// What [`EndSorts`] gives.
-pub(crate) struct SortedEnds(Sorted);
+pub(crate) struct SortedEnds {
+    ends: Sorted,
+    pub(crate) passes: Vec<&'static str>,
+}
 
 impl EndSorts {
     pub(crate) fn new(making: &Making<'_>, grant: &mut Grant) -> Result<Self, SortError> {
-        making.sorter("resolved", RESOLVED_RECORD, grant).map(Self)
+        let bytes = making.bytes.resolved;
+        making
+            .sorter("resolved", RESOLVED_RECORD, bytes, grant)
+            .map(Self)
     }
 
     pub(crate) fn sinks(&self, making: &Making<'_>) -> Result<Vec<EndRuns>, SortError> {
@@ -405,13 +443,11 @@ impl EndSorts {
         Ok(writers.into_iter().map(EndRuns).collect())
     }
 
-    pub(crate) fn finish(
-        self,
-        sinks: Vec<EndRuns>,
-        threads: &Threads<'_>,
-    ) -> Result<SortedEnds, SortError> {
-        let writers = sinks.into_iter().map(|runs| runs.0).collect();
-        sorted(self.0, writers, threads).map(SortedEnds)
+    pub(crate) fn finish(self, sinks: Vec<EndRuns>) -> Result<SortedEnds, LoadError> {
+        let writers = sinks.into_iter().map(|runs| [runs.0]).collect();
+        let Finished { sorted, passes } = finish([self.0], writers)?;
+        let [ends] = sorted;
+        Ok(SortedEnds { ends, passes })
     }
 }
 
@@ -442,7 +478,7 @@ impl EndsIn for SortedEnds {
         // The first key after it.
         let mut after = [0; CHUNK_KEY + 1];
         after[..CHUNK_KEY].copy_from_slice(&key);
-        let mut records = self.0.range(Some(&key), Some(&after))?;
+        let mut records = self.ends.range(Some(&key), Some(&after))?;
         while let Some((_, payload)) = records.next()? {
             chunk(payload)?;
         }

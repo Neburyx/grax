@@ -884,3 +884,20 @@ fn each_cut_shares_out_what_the_ones_before_left() {
     assert_eq!(sizes, [60, 13, 14, 13]);
     fs::remove_dir_all(place).unwrap();
 }
+
+#[test]
+fn a_sort_says_when_its_runs_need_merging_first() {
+    let place = place("pass");
+    let folder = SortFolder::create(&place.join("s")).unwrap();
+    let sorter = sorter(&folder, 1, &CancellationToken::new());
+    assert_eq!(sorter.needs_pass(), None);
+    let mut writer = sorter.writer().unwrap();
+    for i in 0..900 {
+        let (key, payload) = record(i);
+        writer.push(&key, &payload).unwrap();
+    }
+    writer.finish().unwrap();
+    assert_eq!(sorter.needs_pass(), Some("t"));
+    drop(sorter);
+    fs::remove_dir_all(place).unwrap();
+}

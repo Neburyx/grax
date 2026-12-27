@@ -40,19 +40,20 @@ const THREADS: usize = 3;
 /// Little more than the least a sort takes with blocks of the usual size.
 const WRITER_BYTES: usize = 420 << 10;
 
-fn threads(count: usize, work: &(dyn Fn() + Sync)) {
-    std::thread::scope(|scope| {
-        for _ in 0..count {
-            scope.spawn(work);
-        }
-    });
-}
-
 fn making<'a>(folder: &'a Arc<SortFolder>, cancel: &'a CancellationToken) -> Making<'a> {
     Making {
         folder,
         writers: THREADS,
-        writer_bytes: WRITER_BYTES,
+        bytes: Writers {
+            ids: 0,
+            labels: 0,
+            index: 0,
+            starts: 0,
+            ends: 0,
+            segments: 0,
+            resolved: 0,
+        }
+        .map(|_| WRITER_BYTES),
         cancel,
     }
 }
@@ -145,8 +146,8 @@ fn the_stages_fill_the_sorts_and_the_ends_resolve() {
         sinks: edge_sorts.sinks(&making).unwrap(),
     };
     let relationships = load_relationships(&nodes, vec![source(kind, &edge_text())], work).unwrap();
-    let node_runs = node_sorts.finish(nodes.sinks, &threads).unwrap();
-    let edge_runs = edge_sorts.finish(relationships.sinks, &threads).unwrap();
+    let node_runs = node_sorts.finish(nodes.sinks).unwrap();
+    let edge_runs = edge_sorts.finish(relationships.sinks).unwrap();
 
     assert_eq!(node_runs.ids.records(), NODES);
     // Label `Ln` is the n-th named, and the label of every third node.
@@ -191,7 +192,7 @@ fn the_stages_fill_the_sorts_and_the_ends_resolve() {
         )
         .unwrap();
     }
-    let ends = end_sorts.finish(sinks, &threads).unwrap();
+    let ends = end_sorts.finish(sinks).unwrap();
     for range in 0..EDGES.div_ceil(512) {
         let starts = resolved(&ends, Side::Start, range, cut, NODES).unwrap();
         let targets = resolved(&ends, Side::End, range, cut, NODES).unwrap();
@@ -261,12 +262,14 @@ fn a_segment_with_a_part_or_an_edge_missing_is_refused() {
         let cancel = CancellationToken::new();
         let folder = SortFolder::create(&scratch.runs()).unwrap();
         let making = making(&folder, &cancel);
-        let sorter = making.sorter("t", SEGMENT_RECORD, &mut grant(1)).unwrap();
+        let sorter = making
+            .sorter("t", SEGMENT_RECORD, WRITER_BYTES, &mut grant(1))
+            .unwrap();
         let mut writer = sorter.writer().unwrap();
         for (key, payload) in &records {
             writer.push(key, payload).unwrap();
         }
-        let sorted = sorted(sorter, vec![writer], &threads).unwrap();
+        let [sorted] = finish([sorter], vec![[writer]]).unwrap().sorted;
         let mut segments = Segments::new(&sorted, 0..edges).unwrap();
         let mut read = || -> Result<(), LoadError> {
             while let Some((_, _, found)) = segments.next()? {
@@ -288,12 +291,14 @@ fn refused(records: &[([u8; SEGMENT_KEY], Vec<u8>)], edges: u64) -> Option<Strin
     let cancel = CancellationToken::new();
     let folder = SortFolder::create(&scratch.runs()).unwrap();
     let making = making(&folder, &cancel);
-    let sorter = making.sorter("t", SEGMENT_RECORD, &mut grant(1)).unwrap();
+    let sorter = making
+        .sorter("t", SEGMENT_RECORD, WRITER_BYTES, &mut grant(1))
+        .unwrap();
     let mut writer = sorter.writer().unwrap();
     for (key, payload) in records {
         writer.push(key, payload).unwrap();
     }
-    let sorted = sorted(sorter, vec![writer], &threads).unwrap();
+    let [sorted] = finish([sorter], vec![[writer]]).unwrap().sorted;
     let mut segments = Segments::new(&sorted, 0..edges).unwrap();
     loop {
         match segments.next() {
@@ -339,7 +344,7 @@ fn a_range_with_a_full_chunk_is_read_back() {
         .collect();
     assert_eq!(chunk.len(), MAX_CHUNK);
     sinks[0].append(Side::End, 0, &chunk).unwrap();
-    let ends = sorts.finish(sinks, &threads).unwrap();
+    let ends = sorts.finish(sinks).unwrap();
     let cut = Cut {
         edges,
         edge_range: edges,
@@ -405,7 +410,7 @@ fn the_folder_goes_with_the_sorts_also_when_they_fail_or_are_cancelled() {
         if how == "dropped" {
             drop((sorts, sinks));
         } else {
-            let Err(error) = sorts.finish(sinks, &threads) else {
+            let Err(error) = sorts.finish(sinks) else {
                 panic!("{how}: finished");
             };
             let what = if how == "full" {

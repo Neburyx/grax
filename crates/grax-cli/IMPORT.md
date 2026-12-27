@@ -170,16 +170,19 @@ stops it.
 
 `--skip-duplicate-nodes` keeps the first node with an id, in the order the files are given, and
 leaves out the others; relationships that name the id go to the first. The node files are then
-read twice, so each has to be a regular file, not a pipe. `--skip-bad-relationships` leaves out
+read twice, so each has to be a regular file, not a pipe. Do not change the files while they are
+imported. `--skip-bad-relationships` leaves out
 each relationship with a start or an end that no node has. The rest of the database is what the
 files without those rows would give, but for one thing: a label, relationship type or property
 name that only left-out relationships have stays in the database.
 
-Both kinds count towards `--bad-tolerance`, one for each row. With more, the import fails, and the
-report lists the first of them. The command says how many rows it left out, and still ends with
-status `0`.
+Both kinds count towards `--bad-tolerance`, one for each row. Up to it, the command says how many
+rows it left out and ends with status `0`. With more, the import fails with status `1`. The report
+then holds the first of the rows, up to the tolerance and twenty more, and stays, unlike everything
+else the import made. Where the duplicate nodes alone are more than the tolerance, the import
+stops before it reads the relationships, and the report lists only nodes.
 
-The report has one line for each row, the node rows first, both in the order of the files. The
+The report has one line for each row it lists, the node rows first, both in the order of the files. The
 fields are separated by tabs:
 
 ```text

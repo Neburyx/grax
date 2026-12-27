@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
 use grax_import::{
-    import, same_volume, GroupKind, ImportCounts, ImportReport, ImportSettings, ImportStep,
-    LoadError, Options, Source, Spaces, StepRoom,
+    check_read_twice, import, same_volume, GroupKind, ImportCounts, ImportReport, ImportSettings,
+    ImportStep, LoadError, Options, Source, Spaces, StepRoom,
 };
 
 use crate::{Interrupt, OutputSink, SigintInstaller};
@@ -82,6 +82,16 @@ fn run(
     if let Some(temp) = &mut command.temp {
         *temp =
             std::fs::canonicalize(&temp).map_err(|error| format!("{}: {error}", temp.display()))?;
+    }
+    // Before any header is read.
+    if command
+        .skip
+        .as_ref()
+        .is_some_and(|skip| skip.duplicate_nodes)
+    {
+        for path in command.nodes.iter().flat_map(|group| &group.files) {
+            check_read_twice(path).map_err(|error| error.to_string())?;
+        }
     }
     let node_bytes = input_bytes(&command.nodes)?;
     let relationship_bytes = input_bytes(&command.relationships)?;
@@ -175,6 +185,10 @@ fn run(
     written.map_err(|error| {
         for left in left_in_place(&report) {
             out.write_line_err(&left);
+        }
+        if let Some(skipped) = &report.skipped {
+            let listed = skipped.report.display();
+            out.write_line_err(&format!("note: the rows left out are listed in {listed}"));
         }
         format!("the database is complete; its report is not: {error}")
     })

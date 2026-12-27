@@ -299,9 +299,13 @@ fn stages<R: Read>(
     };
     let left_out_nodes = duplicates.as_ref().map(|found| Arc::clone(&found.rows));
     let left_out_nodes = left_out_nodes.unwrap_or_default();
+    let seen: Vec<_> = nodes.iter().flat_map(|s| s.seen()).cloned().collect();
     let mut nodes = load_nodes_leaving(load, nodes, indexes, work, left_out_nodes)?;
-    let rows = duplicates.as_ref().map(|found| found.places.count());
-    if rows.is_some_and(|rows| rows != nodes.places.count()) {
+    let rows = nodes.places.count();
+    if duplicates
+        .as_ref()
+        .is_some_and(|found| !found.same_files(&seen, rows))
+    {
         let what = "the node files changed while they were being imported";
         return Err(LoadError::Sink(what.into()));
     }

@@ -47,6 +47,7 @@ mod threads;
 mod value;
 mod write;
 
+pub use duplicates::check_read_twice;
 pub use error::{Error, Reason};
 pub use header::{GroupKind, Spaces};
 pub use import::{import, ImportCounts, ImportReport, ImportSettings, ImportStep, Skip, Skipped};

@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::{Error, GroupKind, Header, Options, Reason, Spaces, MAX_HEADER_BYTES, MAX_LINE_BYTES};
 
@@ -29,15 +29,58 @@ pub(crate) fn parsed_bytes(piece_bytes: usize) -> usize {
 pub struct FileReader {
     path: Arc<Path>,
     file: Option<File>,
+    seen: Arc<Seen>,
+}
+
+/// What tells one state of a file from another: which file it is, its length and when it was
+/// written.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    file: (u64, u64),
+    length: u64,
+    written: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    fn of(file: &File) -> io::Result<Self> {
+        let data = file.metadata()?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt as _;
+            (data.dev(), data.ino())
+        };
+        #[cfg(not(unix))]
+        let file = (0, 0);
+        Ok(Self {
+            file,
+            length: data.len(),
+            written: data.modified().ok(),
+        })
+    }
+}
+
+/// The state of the file a reader has open, as it was opened and as it was at its end.
+#[derive(Default)]
+pub(crate) struct Seen {
+    pub(crate) opened: OnceLock<Stamp>,
+    pub(crate) ended: OnceLock<Stamp>,
 }
 
 impl Read for FileReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let file = match &mut self.file {
             Some(file) => file,
-            empty => empty.insert(File::open(&self.path)?),
+            empty => {
+                let file = empty.insert(File::open(&self.path)?);
+                let _ = self.seen.opened.set(Stamp::of(file)?);
+                file
+            }
         };
-        file.read(buf)
+        let read = file.read(buf)?;
+        if read == 0 && !buf.is_empty() {
+            let _ = self.seen.ended.set(Stamp::of(file)?);
+        }
+        Ok(read)
     }
 }
 
@@ -94,12 +137,28 @@ pub struct Source<R = FileReader> {
     options: Options,
     /// The files and how each is opened, where they can be read again.
     reopen: Option<Reopen<R>>,
+    /// Of each file, what its reader has seen.
+    seen: Vec<Arc<Seen>>,
 }
 
-type Reopen<R> = (Vec<Arc<Path>>, fn(Arc<Path>) -> R);
+type Reopen<R> = (Vec<Arc<Path>>, fn(Arc<Path>, Arc<Seen>) -> R);
 
-fn open_later(path: Arc<Path>) -> FileReader {
-    FileReader { path, file: None }
+fn open_later(path: Arc<Path>, seen: Arc<Seen>) -> FileReader {
+    FileReader {
+        path,
+        file: None,
+        seen,
+    }
+}
+
+type Readers<R> = (Vec<(Arc<Path>, R)>, Vec<Arc<Seen>>);
+
+/// The readers of `paths`, and what each will see.
+fn readers<R>((paths, open): &Reopen<R>) -> Readers<R> {
+    let seen: Vec<Arc<Seen>> = paths.iter().map(|_| Arc::default()).collect();
+    let files = paths.iter().zip(&seen);
+    let files = files.map(|(p, seen)| (Arc::clone(p), open(Arc::clone(p), Arc::clone(seen))));
+    (files.collect(), seen)
 }
 
 impl Source<FileReader> {
@@ -110,11 +169,10 @@ impl Source<FileReader> {
         spaces: &mut Spaces,
     ) -> Result<Self, Error> {
         let paths: Vec<Arc<Path>> = paths.into_iter().map(Into::into).collect();
-        let files = paths
-            .iter()
-            .map(|p| (Arc::clone(p), open_later(Arc::clone(p))));
-        let mut source = Self::new(files.collect(), kind, options, spaces)?;
-        source.reopen = Some((paths, open_later));
+        let reopen: Reopen<FileReader> = (paths, open_later);
+        let (files, seen) = readers(&reopen);
+        let mut source = Self::new(files, kind, options, spaces)?;
+        (source.reopen, source.seen) = (Some(reopen), seen);
         Ok(source)
     }
 }
@@ -140,14 +198,18 @@ impl<R: Read> Source<R> {
     /// The same files from their beginning, with the header already read; `None` if they
     /// cannot be.
     pub(crate) fn again(&self) -> Option<Result<Self, Error>> {
-        let (paths, open) = self.reopen.as_ref()?;
-        let files = paths.iter().map(|p| (Arc::clone(p), open(Arc::clone(p))));
+        let reopen = self.reopen.as_ref()?;
+        let (files, seen) = readers(reopen);
         let header = Arc::clone(&self.header);
-        let again = Self::begin(files.collect(), self.options, |_| Ok(header));
+        let again = Self::begin(files, self.options, |_| Ok(header));
         Some(again.map(|mut again| {
-            again.reopen = self.reopen.clone();
+            (again.reopen, again.seen) = (self.reopen.clone(), seen);
             again
         }))
+    }
+
+    pub(crate) fn seen(&self) -> &[Arc<Seen>] {
+        &self.seen
     }
 
     /// Reads up to the end of the header line, which `parse` is given.
@@ -224,6 +286,7 @@ impl<R: Read> Source<R> {
             header,
             options,
             reopen: None,
+            seen: Vec::new(),
         })
     }
 

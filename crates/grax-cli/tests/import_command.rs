@@ -241,6 +241,23 @@ fn what_is_left_out_is_counted_and_listed() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_pipe_nobody_writes_to_is_refused_and_not_waited_for() {
+    let scratch = Scratch::new("import-pipe");
+    let made = Command::new("mkfifo").arg(scratch.0.join("pipe")).status();
+    assert!(made.unwrap().success());
+    let mut command = scratch.command();
+    command.args(["import", "db", "--nodes=pipe", "--skip-duplicate-nodes"]);
+    command.stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    assert!(!ended(&mut child).success());
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
+    assert!(said.contains("pipe is not a regular file"), "{said}");
+    assert_eq!(scratch.files(), ["pipe"]);
+}
+
 /// Waits for the child to end, and ends it if it does not.
 fn ended(child: &mut Child) -> ExitStatus {
     let until = Instant::now() + LIMIT;

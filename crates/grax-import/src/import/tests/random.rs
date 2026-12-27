@@ -328,6 +328,11 @@ fn twice_rows(random: &mut Random, graph: &Graph) -> (Vec<(usize, String)>, Vec<
         let line = 2 + ahead + before;
         let first_line = 2 + first + at.partition_point(|&a| a <= first);
         listed.push(format!("{line}\tduplicate-node\t\tn{first}\t{first_line}"));
+        let mut labels = labels.clone();
+        // One that no other row has: it must not reach the database.
+        if random.one_in(4) {
+            labels.push("OfTheDuplicate");
+        }
         let line = format!("n{first},{},{}", labels.join(";"), cells(props));
         (ahead, line)
     });
@@ -351,8 +356,9 @@ fn check(seed: u64, size: Size, least: usize) {
     let (bad, listed) = bad_rows(&mut random, &graph);
     let (twice, listed_twice) = twice_rows(&mut random, &graph);
     let tolerance = (bad.len() + twice.len()) as u64;
+    let one_skips = random.one_in(2);
     for (case, threads, memory, skipping) in [
-        ("one", 1, 1600 << 20, false),
+        ("one", 1, 1600 << 20, one_skips),
         ("several", 5, 1600 << 20, true),
         // The list of what is left out, and the joins its part of that.
         (

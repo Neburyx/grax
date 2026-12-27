@@ -884,10 +884,10 @@ fn relationships_without_a_node_are_left_out_up_to_the_tolerance_and_listed() {
             ..settings(1600 << 20, 3, &cancel, &|_| {})
         };
         let done = scratch.import_cut(&graph, (&[], extra), name, &[], &settings, (1 << 10, 16));
-        let listed = fs::read_to_string(&report).unwrap_or_default();
+        let listed = fs::read_to_string(&report).ok();
         let file = scratch.0.join(format!("{name}-edges.csv"));
-        let listed = listed.replace(&format!("{}\t", file.display()), "");
-        (done, listed)
+        let file = format!("{}\t", file.display());
+        (done, listed.map(|listed| listed.replace(&file, "")))
     };
     let (done, listed) = run("all", &extra, 3);
     let done = done.unwrap();
@@ -895,7 +895,7 @@ fn relationships_without_a_node_are_left_out_up_to_the_tolerance_and_listed() {
     assert_eq!(done.skipped.unwrap().relationships, 3);
     let expected = "2\tmissing-start\t\tx\n10\tmissing-end\t\ty\\t\\\\\n\
                     204\tmissing-both\t\tx\t\tz\n";
-    assert_eq!(listed, expected);
+    assert_eq!(listed.as_deref(), Some(expected));
     drop(written_normally(&scratch.0.join("normal"), &graph, &[]));
     let normal = random::rows(&scratch.0.join("normal"));
     random::assert_rows(&random::rows(&scratch.0.join("all")), &normal, "all");
@@ -905,7 +905,7 @@ fn relationships_without_a_node_are_left_out_up_to_the_tolerance_and_listed() {
         panic!("{refused:?}");
     };
     assert_eq!((first.len(), total), (3, 3));
-    assert_eq!(listed, expected);
+    assert_eq!(listed.as_deref(), Some(expected));
     assert!(scratch.gone("over"));
 
     // Beyond the tolerance and the twenty that are named, they are only counted.
@@ -914,7 +914,7 @@ fn relationships_without_a_node_are_left_out_up_to_the_tolerance_and_listed() {
     let Err(error @ LoadError::Tolerance { total: 33, .. }) = refused else {
         panic!("{refused:?}");
     };
-    assert_eq!(listed.lines().count(), 25);
+    assert_eq!(listed.unwrap().lines().count(), 25);
     let error = error.to_string();
     assert!(error.ends_with("(and 13 more)"), "{error}");
 
@@ -922,10 +922,10 @@ fn relationships_without_a_node_are_left_out_up_to_the_tolerance_and_listed() {
     let (refused, listed) = run("all", &extra, 100);
     let refused = refused.unwrap_err().to_string();
     assert!(refused.ends_with("already exists"), "{refused}");
-    assert_eq!(listed, expected);
+    assert_eq!(listed.as_deref(), Some(expected));
     let (nothing, listed) = run("none", &[], 0);
     assert_eq!(nothing.unwrap().skipped.unwrap().relationships, 0);
-    assert_eq!(listed, "");
+    assert_eq!(listed.as_deref(), Some(""));
 }
 
 #[test]
@@ -1012,11 +1012,13 @@ fn a_node_given_twice_is_left_out_and_the_first_stays() {
         let edges = vec![open(&[&r], kind)];
         let database = scratch.0.join(name);
         let done = import(&database, nodes, edges, &spaces, &[], &settings);
-        let mut listed = fs::read_to_string(&report).unwrap_or_default();
-        for file in [&p, &p2, &q, &r] {
-            let name = file.file_name().unwrap().to_string_lossy();
-            listed = listed.replace(&file.display().to_string(), &name);
-        }
+        let listed = fs::read_to_string(&report).ok().map(|mut listed| {
+            for file in [&p, &p2, &q, &r] {
+                let name = file.file_name().unwrap().to_string_lossy();
+                listed = listed.replace(&file.display().to_string(), &name);
+            }
+            listed
+        });
         (done, listed, steps.into_inner())
     };
     let twice = "p.csv\t4\tduplicate-node\tP\tx\tp.csv\t2\n\
@@ -1029,7 +1031,7 @@ fn a_node_given_twice_is_left_out_and_the_first_stays() {
     assert_eq!((done.nodes, done.relationships), (4, 2));
     let skipped = done.skipped.unwrap();
     assert_eq!((skipped.duplicate_nodes, skipped.relationships), (3, 1));
-    assert_eq!(listed, format!("{twice}{missing}"));
+    assert_eq!(listed, Some(format!("{twice}{missing}")));
     let database = Database::open(scratch.0.join("all")).unwrap();
     let name = |node| {
         let node = database.node(NodeId(node)).unwrap().unwrap();
@@ -1055,7 +1057,7 @@ fn a_node_given_twice_is_left_out_and_the_first_stays() {
         panic!("{refused:?}");
     };
     assert_eq!(first.len(), 4);
-    assert_eq!(listed, format!("{twice}{missing}"));
+    assert_eq!(listed, Some(format!("{twice}{missing}")));
 
     // Too many nodes alone are refused before the nodes are loaded.
     let (refused, listed, steps) = run("nodes-over", true, 2);
@@ -1069,7 +1071,7 @@ fn a_node_given_twice_is_left_out_and_the_first_stays() {
         first[0].to_string().contains("duplicate id `x`"),
         "{first:?}"
     );
-    assert_eq!(listed, twice);
+    assert_eq!(listed.as_deref(), Some(twice));
     assert_eq!(steps, [ImportStep::Nodes]);
     assert!(scratch.gone("nodes-over"));
 
@@ -1078,7 +1080,7 @@ fn a_node_given_twice_is_left_out_and_the_first_stays() {
         matches!(refused, Err(LoadError::Ids { total: 1, .. })),
         "{refused:?}"
     );
-    assert_eq!(listed, "");
+    assert_eq!(listed, None);
 }
 
 #[cfg(unix)]
@@ -1112,4 +1114,80 @@ fn a_node_file_that_cannot_be_read_twice_is_refused() {
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("not a regular file"), "{refused}");
     assert!(scratch.gone("db") && !scratch.0.join("report").exists());
+}
+
+#[test]
+fn names_of_a_left_out_node_are_not_kept_and_those_of_a_left_out_relationship_are() {
+    let scratch = Scratch::new();
+    let write = |name: &str, text: &str| {
+        let path = scratch.0.join(name);
+        fs::write(&path, text).unwrap();
+        path
+    };
+    let nodes = write("n.csv", "id:ID,:LABEL\na,Kept\na,OfTheDuplicate\n");
+    let edges = write("r.csv", ":START_ID,:END_ID,:TYPE\na,gone,OfTheMissing\n");
+    let skip = Skip {
+        duplicate_nodes: true,
+        bad_relationships: true,
+        tolerance: 2,
+        report: scratch.0.join("report"),
+    };
+    let cancel = CancellationToken::new();
+    let settings = ImportSettings {
+        skip: Some(&skip),
+        ..settings(1600 << 20, 2, &cancel, &|_| {})
+    };
+    let mut spaces = Spaces::default();
+    let mut open = |file, kind| Source::open(vec![file], kind, Options::default(), &mut spaces);
+    let nodes = open(nodes, GroupKind::Nodes { labels: Vec::new() }).unwrap();
+    let edges = open(edges, GroupKind::Relationships { rel_type: None }).unwrap();
+    let database = scratch.0.join("db");
+    import(&database, vec![nodes], vec![edges], &spaces, &[], &settings).unwrap();
+    let rows = Database::closed_store_rows_for_test(&database).unwrap();
+    let has = |name: &[u8]| {
+        let holds = |bytes: &[u8]| bytes.windows(name.len()).any(|part| part == name);
+        let mut all = rows.iter().flat_map(|(_, rows)| rows);
+        all.any(|(key, value)| holds(key) || holds(value))
+    };
+    assert!(has(b"Kept") && has(b"OfTheMissing") && !has(b"OfTheDuplicate"));
+}
+
+/// A node file changed between the reading of the ids and that of the nodes is refused, also
+/// where the rows are as many.
+#[cfg(unix)]
+#[test]
+fn a_node_file_changed_between_its_two_readings_is_refused() {
+    for replaced in [false, true] {
+        let scratch = Scratch::new();
+        let header = scratch.0.join("h.csv");
+        let data = scratch.0.join("n.csv");
+        fs::write(&header, "id:ID\n").unwrap();
+        fs::write(&data, "a\na\nb\n").unwrap();
+        let skip = Skip {
+            duplicate_nodes: true,
+            bad_relationships: false,
+            tolerance: 1,
+            report: scratch.0.join("report"),
+        };
+        let cancel = CancellationToken::new();
+        let settings = ImportSettings {
+            skip: Some(&skip),
+            ..settings(1600 << 20, 2, &cancel, &|_| {})
+        };
+        let mut spaces = Spaces::default();
+        let kind = GroupKind::Nodes { labels: Vec::new() };
+        let files = vec![header, data.clone()];
+        let source = Source::open(files, kind, Options::default(), &mut spaces).unwrap();
+        let other = scratch.0.join("other");
+        fs::write(&other, "c\na\nb\n").unwrap();
+        crate::duplicates::BETWEEN.set(Some(Box::new(move || match replaced {
+            true => fs::rename(&other, &data).unwrap(),
+            false => fs::write(&data, "a\nc\nb\n").unwrap(),
+        })));
+        let database = scratch.0.join("db");
+        let refused = import(&database, vec![source], Vec::new(), &spaces, &[], &settings);
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("changed while"), "{replaced}: {refused}");
+        assert!(scratch.gone("db") && !scratch.0.join("report").exists());
+    }
 }

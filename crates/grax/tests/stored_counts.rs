@@ -121,9 +121,12 @@ fn check(mut run: impl FnMut(&str) -> Vec<Vec<ResultCell>>, after: &str) {
     }
 }
 
+fn reserve(name: &str) -> TemporaryCleanupAuthority {
+    TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(name).unwrap())
+}
+
 fn database(name: &str) -> OwnedTemporaryDatabase<Database> {
-    let authority = TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve(name).unwrap());
-    OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap()
+    OwnedTemporaryDatabase::create(&reserve(name), |path| Database::create(path)).unwrap()
 }
 
 fn plan(db: &Database, src: &str) -> Vec<PublicPlanNode> {
@@ -144,10 +147,23 @@ fn says_totals(node: &PublicPlanNode) -> bool {
         || node.children.iter().any(says_totals)
 }
 
+/// Every operator's name, rows and work, in pre-order.
+fn operators(nodes: &[PublicPlanNode]) -> Vec<(String, u64, u64)> {
+    let mut all = Vec::new();
+    for node in nodes {
+        let profile = node.profile.as_ref().unwrap();
+        all.push((node.name.clone(), profile.rows, profile.work));
+        all.extend(operators(&node.children));
+    }
+    all
+}
+
 #[test]
 fn totals_agree_with_a_walk_over_random_graphs() {
     for seed in 0..8 {
-        let owned = database("stored-counts");
+        let authority = reserve("stored-counts");
+        let owned =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
         let db = owned.handle();
         let mut rng = Rng(seed);
         let read = |src: &str| db.session().run(src, params! {}).unwrap().rows;
@@ -157,15 +173,30 @@ fn totals_agree_with_a_walk_over_random_graphs() {
             db.session().run(&statement, params! {}).unwrap();
             check(read, &statement);
         }
-        let mut tx = db.begin_write().unwrap();
-        for _ in 0..15 {
-            let statement = change(&mut rng);
-            tx.run(&statement, params! {}).unwrap();
-            check(|src| tx.run(src, params! {}).unwrap().rows, &statement);
+        for commit in [true, false] {
+            let mut tx = db.begin_write().unwrap();
+            for _ in 0..15 {
+                let statement = change(&mut rng);
+                tx.run(&statement, params! {}).unwrap();
+                check(|src| tx.run(src, params! {}).unwrap().rows, &statement);
+            }
+            if commit {
+                tx.commit().unwrap();
+                check(read, "the commit");
+            } else {
+                tx.rollback();
+                check(read, "the rollback");
+            }
         }
-        tx.commit().unwrap();
-        check(read, "the commit");
-        owned.close().unwrap();
+        drop(owned);
+        let reopened =
+            OwnedTemporaryDatabase::create(&authority, |path| Database::open(path)).unwrap();
+        let db = reopened.handle();
+        check(
+            |src| db.session().run(src, params! {}).unwrap().rows,
+            "a reopen",
+        );
+        reopened.close().unwrap();
     }
 }
 
@@ -252,18 +283,67 @@ fn the_plan_says_which_counts_come_from_totals() {
         assert!(!explained.iter().any(says_totals), "{src}");
     }
 
-    let profiled = plan(db, "PROFILE MATCH ()-[r:R]->() RETURN count(r)");
-    let mut node = &profiled[0];
-    let top = node.profile.as_ref().unwrap();
-    assert_eq!((node.name.as_str(), top.rows), ("Aggregate", 1));
-    assert!(says_totals(node));
-    let mut below = 0;
-    while let Some(child) = node.children.first() {
-        let profile = child.profile.as_ref().unwrap();
-        assert_eq!((profile.rows, profile.work), (0, 0), "{}", child.name);
-        node = child;
-        below += 1;
+    // All four totals, and one that a later part builds on: each profiled operator in pre-order
+    // with its rows and work, so a walk or a shifted group shows.
+    let count = ("Aggregate", 1, 1);
+    let skipped = |name| (name, 0, 0);
+    for (src, expected) in [
+        (
+            "MATCH (n) RETURN count(*)",
+            vec![count, skipped("AllNodesScan")],
+        ),
+        (
+            "MATCH (n:A) RETURN count(n)",
+            vec![count, skipped("LabelScan")],
+        ),
+        (
+            "MATCH ()-[r]->() RETURN count(r)",
+            vec![count, skipped("Expand"), skipped("AllNodesScan")],
+        ),
+        (
+            "MATCH ()-[r:R]->() RETURN count(r)",
+            vec![count, skipped("Expand"), skipped("AllNodesScan")],
+        ),
+        (
+            "MATCH (n:A) WITH count(*) AS c UNWIND [1, 2, 3] AS x RETURN c, x",
+            vec![
+                count,
+                skipped("LabelScan"),
+                ("Projection", 3, 0),
+                ("ApplyUnwind", 3, 0),
+                ("Unit", 1, 0),
+            ],
+        ),
+    ] {
+        let profiled = plan(db, &format!("PROFILE {src}"));
+        assert!(profiled.iter().any(says_totals), "{src}");
+        let found = operators(&profiled);
+        let found: Vec<_> = found.iter().map(|(n, r, w)| (n.as_str(), *r, *w)).collect();
+        assert_eq!(found, expected, "{src}");
     }
-    assert_eq!(below, 2);
+    owned.close().unwrap();
+}
+
+#[test]
+fn totals_agree_after_a_failed_statement_and_its_rollback() {
+    let owned = database("stored-counts-failed");
+    let db = owned.handle();
+    db.session()
+        .run("CREATE (:A)-[:R]->(:B)", params! {})
+        .unwrap();
+    let mut tx = db.begin_write().unwrap();
+    tx.run("CREATE (:A {k: 1})", params! {}).unwrap();
+    // The second row fails after the first has written its node.
+    tx.run("UNWIND [1, 0] AS x CREATE (:A {k: 1 / x})", params! {})
+        .unwrap_err();
+    for (totals, walk) in PAIRS {
+        let totals = tx.run(totals, params! {}).unwrap_err().to_string();
+        let walk = tx.run(walk, params! {}).unwrap_err().to_string();
+        assert_eq!(totals, walk);
+    }
+    tx.rollback();
+    let read = |src: &str| db.session().run(src, params! {}).unwrap().rows;
+    check(read, "the rollback");
+    assert_eq!(integers(read(PAIRS[1].0)), [[1, 1]]);
     owned.close().unwrap();
 }

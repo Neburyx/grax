@@ -36,8 +36,10 @@ impl<P: ProfileSink> Operator<P> for StoredCount<'_> {
             return Ok(false);
         }
         ctx.check_control()?;
-        let total =
-            i64::try_from((self.total)()?).map_err(|_| TraverseError::Arithmetic("count"))?;
+        let total = (self.total)()?;
+        // One storage read, counted as a scan counts each of its own.
+        ctx.profile().record_work(self.id, 1);
+        let total = i64::try_from(total).map_err(|_| TraverseError::Arithmetic("count"))?;
         for &slot in &self.slots {
             frame.set_slot(slot, EvalCell::Value(Value::Int(total)));
         }

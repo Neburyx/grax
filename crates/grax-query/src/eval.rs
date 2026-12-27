@@ -30,7 +30,7 @@ use std::collections::HashMap;
 
 use grax_core::cmp::{self, Trilean};
 use grax_core::{DatabaseId, EdgeId, NodeId, PropKeyId, Value};
-use grax_storage::{Catalog, QueryReadProduct, RefCatalog};
+use grax_storage::{Catalog, QueryReadProduct};
 use grax_traverse::{EvalCell, Frame, TraverseError};
 
 use crate::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
@@ -241,12 +241,13 @@ pub(crate) fn property_of<R: QueryReadProduct>(
     base: &EvalCell,
     key: &str,
     view: &R,
+    catalog: &dyn Catalog,
     db: DatabaseId,
     strict_properties: bool,
 ) -> Result<EvalCell, TraverseError> {
     let ctx = EvalCtx {
         view,
-        catalog: &RefCatalog::new(view),
+        catalog,
         params: &HashMap::new(),
         scope: &BTreeMap::new(),
         db,

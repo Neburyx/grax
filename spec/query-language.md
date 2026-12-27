@@ -280,8 +280,9 @@ query       := ( [unwind] match* write* WITH_body )* [unwind] match* write* [ re
 
 - At most one `EXPLAIN` or `PROFILE` prefix. A second modifier is rejected. [ADR-064]
   (`parser.rs:170-176`, `statement.rs:2`)
-- `source=stored totals` on an `Aggregate` in a plan means that its counts are read from totals the
-  store keeps, so the operators below it do not run and `PROFILE` shows no rows or work for them.
+- `source=stored totals` on an `Aggregate` in a plan names where it takes its counts from when it
+  is pulled: totals the store keeps. The operators below it do not run, so `PROFILE` shows no rows or
+  work for them. An `Aggregate` that nothing pulls, as under `LIMIT 0`, reads nothing.
 - A query is zero or more **segments**, each ending at a `WITH` clause, followed by a final part. Every
   part is `MATCH*` then write clauses `(CREATE|SET|REMOVE|DELETE|DETACH DELETE)*` in any order and count,
   as in openCypher `ReadingClause* UpdatingClause*`. [oC]

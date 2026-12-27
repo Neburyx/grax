@@ -252,6 +252,7 @@ fn correlated_value<R: QueryReadProduct>(
     source: &BoundValueAnchorSource,
     frame: &Frame,
     view: &R,
+    catalog: &dyn Catalog,
     db: DatabaseId,
     writing: bool,
 ) -> Result<Option<Value>, TraverseError> {
@@ -261,7 +262,7 @@ fn correlated_value<R: QueryReadProduct>(
             _ => None,
         },
         BoundValueAnchorSource::OtherField { slot, field } => {
-            match property_of(frame.get(slot.0), field, view, db, writing)? {
+            match property_of(frame.get(slot.0), field, view, catalog, db, writing)? {
                 grax_traverse::EvalCell::Value(value) => Some(value),
                 _ => None,
             }
@@ -275,10 +276,12 @@ fn correlated_value<R: QueryReadProduct>(
                 BoundPropKey::Known(property) => view
                     .node_property(*node, *property)?
                     .ok_or(TraverseError::DanglingNode(*node))?,
-                BoundPropKey::Unknown(name) => match property_of(cell, name, view, db, writing)? {
-                    grax_traverse::EvalCell::Value(value) => Some(value),
-                    _ => None,
-                },
+                BoundPropKey::Unknown(name) => {
+                    match property_of(cell, name, view, catalog, db, writing)? {
+                        grax_traverse::EvalCell::Value(value) => Some(value),
+                        _ => None,
+                    }
+                }
             }
         }
     };
@@ -289,12 +292,13 @@ fn correlated_equality_value<R: QueryReadProduct>(
     sources: &[BoundValueAnchorSource],
     frame: &Frame,
     view: &R,
+    catalog: &dyn Catalog,
     db: DatabaseId,
     writing: bool,
 ) -> Result<Option<Value>, TraverseError> {
     let mut equality = None;
     for source in sources {
-        let Some(value) = correlated_value(source, frame, view, db, writing)? else {
+        let Some(value) = correlated_value(source, frame, view, catalog, db, writing)? else {
             return Ok(None);
         };
         match &equality {
@@ -3370,12 +3374,14 @@ where
                     .flatten();
                 if let Some(sources) = correlated_sources {
                     let status = selected_index_status(view, selected)?;
+                    let catalog = self.catalog;
                     let db = self.db;
                     let writing = self.writing;
                     let seek: AppliedSeekFn<'t, P> =
                         Box::new(move |frame, ctx: &ExecCtx<'_, P>| {
-                            let Some(value) =
-                                correlated_equality_value(&sources, frame, view, db, writing)?
+                            let Some(value) = correlated_equality_value(
+                                &sources, frame, view, catalog, db, writing,
+                            )?
                             else {
                                 return Ok(
                                     Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>

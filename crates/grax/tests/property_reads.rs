@@ -65,6 +65,16 @@ fn a_name_first_written_by_the_statement_or_transaction_is_read() {
         .rows;
     assert_eq!(integers(rows), [[Some(3)], [Some(3)]]);
 
+    // The same statement reads a name as missing and then gives it its id.
+    let rows = session
+        .run(
+            "MATCH (n:T) WHERE n.first IS NULL SET n.first = 5 RETURN n.first",
+            params! {},
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(integers(rows), [[Some(5)], [Some(5)]]);
+
     let mut tx = db.begin_write().unwrap();
     let count = "MATCH (n:T) WHERE n.later = 4 RETURN count(*)";
     let before = tx.run(count, params! {}).unwrap().rows;

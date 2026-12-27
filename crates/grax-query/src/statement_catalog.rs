@@ -1,6 +1,7 @@
-//! The catalog one statement evaluates against. A statement that only reads resolves each property
-//! name once: its read view does not change, so neither does the answer. A writing statement asks
-//! every time, because it may itself give a name its first id.
+//! The catalog one statement executes against. A statement that only reads does not look a property
+//! name up again once it has found it: an id does not change once given. A miss is never kept,
+//! because a streamed read over an open transaction can see the name get its first id between two
+//! batches. A writing statement asks every time. Binding does its own lookups.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10,8 +11,9 @@ use grax_storage::{Catalog, StorageError};
 
 pub(crate) struct StatementCatalog<'t> {
     inner: &'t dyn Catalog,
-    /// `None` for a writing statement. Holds no more names than the statement's text does.
-    prop_keys: Option<RefCell<HashMap<String, Option<PropKeyId>>>>,
+    /// The names found so far; `None` for a writing statement. Holds no more names than the
+    /// statement's text does.
+    prop_keys: Option<RefCell<HashMap<String, PropKeyId>>>,
 }
 
 impl<'t> StatementCatalog<'t> {
@@ -45,10 +47,12 @@ impl Catalog for StatementCatalog<'_> {
             return self.inner.propkey_id(name);
         };
         if let Some(id) = known.borrow().get(name) {
-            return Ok(*id);
+            return Ok(Some(*id));
         }
         let id = self.inner.propkey_id(name)?;
-        known.borrow_mut().insert(name.to_string(), id);
+        if let Some(id) = id {
+            known.borrow_mut().insert(name.to_string(), id);
+        }
         Ok(id)
     }
 
@@ -95,7 +99,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_statement_asks_once_a_name_and_never_keeps_a_failure() {
+    fn a_reading_statement_keeps_a_found_name_and_neither_a_miss_nor_a_failure() {
         let inner = Counting::default();
         let catalog = StatementCatalog::new(&inner, false);
         inner.fail.set(true);
@@ -105,7 +109,8 @@ mod tests {
             assert_eq!(catalog.propkey_id("a").unwrap(), Some(PropKeyId(2)));
             assert_eq!(catalog.propkey_id("absent").unwrap(), None);
         }
-        assert_eq!(inner.asked.get(), 3);
+        // The failure, the one found lookup, and every miss.
+        assert_eq!(inner.asked.get(), 5);
     }
 
     #[test]

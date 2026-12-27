@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::cell::{decode_root, parse_level, RawJson};
+use crate::cell::{decode_parameter, decode_root, parse_level, RawJson};
 use crate::dto::{decode_capability_id, decode_capability_metadata};
 use crate::plan::decode_document;
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
     WireNdjsonRow, WireQueryHandle, WireReadiness, WireReadinessHold, WireReadinessReason,
     WireReadinessResponse, WireRequest, WireRequestedDeadline, WireResponse, WireResponseBody,
     WireSchemaResponse, WireStats, WireStorageHealth, WireTerminalEnvelope, WireVersion,
-    MAX_CAPABILITY_ENTRIES,
+    MAX_CAPABILITY_ENTRIES, MAX_PARAMETER_BYTES,
 };
 
 /// The marker for a value outside the native value model.
@@ -241,8 +241,17 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, WireError> {
 }
 
 /// Decodes a query request strictly, in spec order: version, handle, deadline, the remaining
-/// members, and `params` last.
+/// members, and `params` last. A list or map parameter may take [`MAX_PARAMETER_BYTES`].
 pub fn decode_request(bytes: &[u8]) -> Result<WireRequest, WireError> {
+    decode_request_with_limit(bytes, MAX_PARAMETER_BYTES)
+}
+
+/// [`decode_request`] with another size limit for a list or map parameter; a limit below
+/// [`MAX_VALUE_BYTES`](crate::MAX_VALUE_BYTES) acts as that.
+pub fn decode_request_with_limit(
+    bytes: &[u8],
+    max_parameter_bytes: usize,
+) -> Result<WireRequest, WireError> {
     let text = utf8(bytes)?;
     check_version(text)?;
     let members = object_level(text, "expected a JSON object")?;
@@ -270,7 +279,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<WireRequest, WireError> {
     };
     let params = params
         .into_iter()
-        .map(|(name, span)| Ok((name, decode_root(span.get())?)))
+        .map(|(name, span)| Ok((name, decode_parameter(span.get(), max_parameter_bytes)?)))
         .collect::<Result<_, WireError>>()?;
     Ok(WireRequest {
         query_handle,

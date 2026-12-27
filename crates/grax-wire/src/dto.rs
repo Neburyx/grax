@@ -123,6 +123,9 @@ pub struct WireRequest {
     pub query_handle: WireQueryHandle,
     pub requested_deadline: Option<WireRequestedDeadline>,
     pub statement: String,
+    /// Encoded under the request's size limits (see [`crate::MAX_PARAMETER_BYTES`]). The derived
+    /// decode still holds each to [`crate::MAX_VALUE_BYTES`].
+    #[serde(serialize_with = "crate::cell::serialize_parameters")]
     pub params: BTreeMap<String, WireCell>,
     pub mode: WireExecutionMode,
     pub framing: WireFramingPreference,

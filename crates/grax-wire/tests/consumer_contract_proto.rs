@@ -865,7 +865,7 @@ fn enum_oneof_and_bound_shapes() {
 
 // ---- coverage and the U-44 constants ---------------------------------------------------------
 
-const FUNCTIONS: [&str; 32] = [
+const FUNCTIONS: [&str; 33] = [
     "proto_error_code_to_wire",
     "wire_error_code_to_proto",
     "proto_execution_mode",
@@ -878,6 +878,7 @@ const FUNCTIONS: [&str; 32] = [
     "wire_cell_to_value",
     "row_to_wire_cells",
     "run_request_params",
+    "run_request_params_with_limit",
     "wire_schema_to_proto",
     "wire_health_to_proto",
     "proto_health_to_wire",
@@ -908,7 +909,9 @@ fn read_test(name: &str) -> String {
 }
 
 #[test]
-fn mirror_covers_all_32_functions() {
+fn mirror_covers_all_33_functions() {
+    let request = grpc_run_request("RETURN 1", grax_wire::proto::ExecutionMode::Read);
+    assert!(proto::run_request_params_with_limit(&request, 0).is_ok());
     let own = read_test("consumer_contract_proto.rs");
     for name in FUNCTIONS {
         // A mirrored call or a `.map(proto::name)` path, outside this list.

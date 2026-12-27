@@ -62,7 +62,7 @@ use grax_wire::{
     WireTerminalBody, WireTerminalEnvelope, WireTerminalReason, WireTerminalStats, WireVersion,
     MAX_CAPABILITY_ENTRIES, MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES,
     MAX_CAPABILITY_METADATA_KEY_BYTES, MAX_CAPABILITY_METADATA_VALUE_BYTES, MAX_NESTING_DEPTH,
-    MAX_VALUE_BYTES, MIN_RESPONSE_BYTES, WIRE_VERSION,
+    MAX_PARAMETER_BYTES, MAX_VALUE_BYTES, MIN_RESPONSE_BYTES, WIRE_VERSION,
 };
 
 /// Every imported name used: types through `PhantomData`,
@@ -121,6 +121,7 @@ const _: () = {
     let _ = (encode_ndjson_record::<WireNdjsonRecord>,);
     let _ = (encode_ndjson_record_capped::<WireNdjsonRecord>,);
     let _ = (MAX_NESTING_DEPTH, MAX_VALUE_BYTES, MAX_CAPABILITY_ENTRIES);
+    let _ = MAX_PARAMETER_BYTES;
     let _ = (MAX_CAPABILITY_ID_BYTES, MAX_CAPABILITY_METADATA_ENTRIES);
     let _ = (MAX_CAPABILITY_METADATA_KEY_BYTES,);
     let _ = (MAX_CAPABILITY_METADATA_VALUE_BYTES, MIN_RESPONSE_BYTES);

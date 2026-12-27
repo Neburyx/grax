@@ -20,7 +20,8 @@ use crate::{
     WirePlanDocument, WirePlanNode, WirePlanProfile, WireQueryHandle, WireReadiness,
     WireReadinessHold, WireReadinessReason, WireResponseBody, WireSchemaResponse, WireServiceState,
     WireStorageHealth, WireStorageHealthState, WireTerminalBody, WireTerminalEnvelope,
-    WireTerminalReason, WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES, MAX_VALUE_BYTES,
+    WireTerminalReason, WireTerminalStats, WireVersion, MAX_CAPABILITY_ENTRIES,
+    MAX_PARAMETER_BYTES, MAX_VALUE_BYTES,
 };
 
 /// A statement-execution request (server-streaming `Run`).
@@ -841,7 +842,8 @@ pub fn wire_effective_deadline_to_proto(deadline: &WireEffectiveDeadline) -> Eff
 // Value conversions (spec :642-679)
 // ---------------------------------------------------------------------------------------------
 
-/// A request-direction cell: depth, then protobuf size, then structure (U-48). Depth goes first
+/// A cell under one value's limits (a request's parameters have their own: see
+/// [`run_request_params`]): depth, then protobuf size, then structure (U-48). Depth goes first
 /// because `encoded_len` recurses without a bound.
 pub fn value_to_wire_cell(value: &Value) -> Result<WireCell, WireError> {
     check_depth(value, 0)?;
@@ -849,6 +851,36 @@ pub fn value_to_wire_cell(value: &Value) -> Result<WireCell, WireError> {
         return Err(WireError::ValueTooLarge);
     }
     value_to_cell(value)
+}
+
+/// A request parameter: depth, then size, then structure. A list or map may take `max_bytes`, never
+/// less than `MAX_VALUE_BYTES`; everything else, at the top or inside, stays within that.
+fn parameter_to_wire_cell(value: &Value, max_bytes: usize) -> Result<WireCell, WireError> {
+    check_depth(value, 0)?;
+    if prost::Message::encoded_len(value) > max_bytes.max(MAX_VALUE_BYTES) {
+        return Err(WireError::ValueTooLarge);
+    }
+    check_parameter_parts(value)?;
+    value_to_cell(value)
+}
+
+/// Measures only what is not a list or a map, and each map key as a text, so no level is measured
+/// again for each level above it.
+fn check_parameter_parts(value: &Value) -> Result<(), WireError> {
+    match &value.kind {
+        Some(value::Kind::ListValue(list)) => {
+            list.values.iter().try_for_each(check_parameter_parts)
+        }
+        Some(value::Kind::MapValue(map)) => map.entries.iter().try_for_each(|entry| {
+            let key = entry.key.len();
+            if 1 + prost::length_delimiter_len(key) + key > MAX_VALUE_BYTES {
+                return Err(WireError::ValueTooLarge);
+            }
+            entry.value.as_ref().map_or(Ok(()), check_parameter_parts)
+        }),
+        _ if prost::Message::encoded_len(value) > MAX_VALUE_BYTES => Err(WireError::ValueTooLarge),
+        _ => Ok(()),
+    }
 }
 
 /// The protobuf form of a cell; total, with maps and properties in ascending key order.
@@ -894,13 +926,22 @@ pub fn row_to_wire_cells(row: &Row) -> Result<Vec<WireCell>, WireError> {
     row.values.iter().map(value_to_wire_cell).collect()
 }
 
-/// The named parameters of a `RunRequest`, each checked like any request cell (so depth and size
-/// are enforced here, not by `convert_wire_params`); a repeated name is `DuplicateKey`.
+/// The named parameters of a `RunRequest`, each held to the depth and size limits of a request
+/// parameter (enforced here, not by `convert_wire_params`); a repeated name is `DuplicateKey`.
 pub fn run_request_params(request: &RunRequest) -> Result<BTreeMap<String, WireCell>, WireError> {
+    run_request_params_with_limit(request, MAX_PARAMETER_BYTES)
+}
+
+/// [`run_request_params`] with another size limit for a list or map parameter; a limit below
+/// `MAX_VALUE_BYTES` acts as that.
+pub fn run_request_params_with_limit(
+    request: &RunRequest,
+    max_parameter_bytes: usize,
+) -> Result<BTreeMap<String, WireCell>, WireError> {
     let mut params = BTreeMap::new();
     for parameter in &request.parameters {
         let value = parameter.value.as_ref().ok_or(WireError::InvalidEnvelope)?;
-        let cell = value_to_wire_cell(value)?;
+        let cell = parameter_to_wire_cell(value, max_parameter_bytes)?;
         if params.insert(parameter.name.clone(), cell).is_some() {
             return Err(WireError::DuplicateKey);
         }

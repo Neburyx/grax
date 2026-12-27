@@ -54,7 +54,7 @@ pub use dispatch::{
     dispatch_parsed_statement, dispatch_parsed_statement_controlled, dispatch_statement,
     execute_dispatched_statement, execute_statement, DispatchError, DispatchedStatement,
 };
-pub use eval::{eval, eval_predicate, EvalCtx};
+pub use eval::{eval, eval_predicate, EvalCtx, InSets};
 pub use execute::{
     drive_plan_into_sink, execute, execute_chunked_into_sink, execute_chunked_into_sink_logged,
     execute_chunked_into_sink_logged_product, execute_chunked_into_sink_product, execute_into_sink,

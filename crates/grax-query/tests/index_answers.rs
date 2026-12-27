@@ -442,3 +442,92 @@ fn a_seek_whose_index_is_gone_tests_every_filter() {
     }
     graph.owned.close().unwrap();
 }
+
+/// `IN` lists of 1, 1,000 and 10,000 values with duplicates, and the awkward ones.
+fn lists() -> Vec<Value> {
+    let mixed: Vec<Value> = values().into_iter().flatten().collect();
+    let long = |len: i64| {
+        let numbers = (0..len).map(|i| Value::Int(i % (len / 3)));
+        let mut list: Vec<Value> = mixed.iter().cloned().chain(numbers).collect();
+        list.truncate(len as usize);
+        list
+    };
+    [
+        vec![Value::Int(5)],
+        long(1_000),
+        long(10_000),
+        vec![],
+        vec![Value::Null],
+        vec![Value::Float(f64::NAN)],
+        vec![text(&"b".repeat(3000)), Value::Int(5)],
+        vec![Value::List(vec![Value::Int(1)]), Value::Int(5)],
+        vec![Value::Float(5.0), Value::Int(5), Value::Null],
+    ]
+    .map(Value::List)
+    .into_iter()
+    .chain([Value::Null, Value::Int(5)])
+    .collect()
+}
+
+#[test]
+fn a_sought_list_answers_as_the_scan_does() {
+    let graph = graph("index-answers-list");
+    let db = graph.owned.handle();
+    let statements = [
+        "MATCH (n:P) WHERE n.x IN $v RETURN n.u",
+        "MATCH (n:P) WHERE n.x IN $v AND n.x IN $w RETURN n.u",
+        "MATCH (n:P) WHERE n.x IN $v AND n.x > 0 RETURN n.u",
+        "MATCH (n:P) WHERE n.x IN $v AND n.x = 5 RETURN n.u",
+        "MATCH (n:P) WHERE n.x IN [6, $w, 'a', null] AND n.x IN $v RETURN n.u",
+        "MATCH (a:P {u: 3})-[:R]->(n:P) WHERE n.x IN $v RETURN n.u",
+    ];
+    let cases: Vec<(String, Params)> = lists()
+        .into_iter()
+        .flat_map(|list| {
+            let values = params(&[list, Value::List(vec![Value::Int(5), text("a")])]);
+            statements.map(|src| (src.to_string(), values.clone()))
+        })
+        .collect();
+    let plain: Vec<_> = cases.iter().map(|(s, p)| run(db, s, p).rows).collect();
+    let written: Vec<_> = run_after_own_writes(&graph, &cases);
+    index(db);
+    for ((src, values), plain) in cases.iter().zip(&plain) {
+        let indexed = run(db, src, values);
+        assert_eq!(&indexed.rows, plain, "{src} {:?}", values["v"]);
+    }
+    let sought = run(db, statements[0], &cases[0].1);
+    assert!(sought.plan.contains("IndexSeekScan"), "{}", sought.plan);
+    for (indexed, plain) in run_after_own_writes(&graph, &cases).iter().zip(written) {
+        assert_eq!(indexed.rows, plain.rows, "{}", indexed.plan);
+    }
+    graph.owned.close().unwrap();
+}
+
+#[test]
+fn a_count_over_a_sought_list_reads_no_node() {
+    let graph = graph("index-answers-list-reads");
+    let db = graph.owned.handle();
+    index(db);
+    let count = |filter: &str, values: &[Value]| {
+        let src = format!("MATCH (n:P) WHERE {filter} RETURN count(*)");
+        let answer = run(db, &src, &params(values));
+        assert!(answer.plan.contains("IndexSeekScan"), "{src}");
+        answer
+    };
+    let list = |items: &[i64]| Value::List(items.iter().map(|&i| Value::Int(i)).collect());
+    for (filter, values) in [
+        ("n.x IN $v", vec![list(&[5, 6, 5, 99])]),
+        ("n.x IN [5, $v, null]", vec![text("a")]),
+        ("n.x IN $v AND n.x IN $v", vec![list(&[5, 6])]),
+        ("n.x = 5 AND n.x IN $v", vec![list(&[5, 6])]),
+    ] {
+        let answer = count(filter, &values);
+        assert_ne!(answer.rows, ["Int(0)"], "{filter}");
+        assert_eq!(answer.reads, 0, "{filter} {values:?}");
+    }
+    // Only the list the seek was made from is proven; another is still tested.
+    let other = count("n.x IN $v AND n.x IN $w", &[list(&[5]), list(&[6, 7])]);
+    assert_eq!(other.rows, ["Int(0)"]);
+    assert!(other.reads > 0);
+    graph.owned.close().unwrap();
+}

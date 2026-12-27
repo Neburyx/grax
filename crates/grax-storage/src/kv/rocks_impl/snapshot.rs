@@ -121,7 +121,7 @@ impl<R> RocksSnapshot<R> {
         }
     }
 
-    fn handle(&self) -> &RocksSnapshotHandle {
+    pub(super) fn handle(&self) -> &RocksSnapshotHandle {
         self.handle
             .as_ref()
             .expect("snapshot handle accessed after release")

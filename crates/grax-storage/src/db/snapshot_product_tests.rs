@@ -3034,3 +3034,81 @@ fn a_record_up_to_the_limit_is_read_from_the_engine_once() {
     assert!(matches!(read, Err(StorageError::Io(_))), "{read:?}");
     assert!(QueryReadProduct::node(&view, kept, db.database_id()).is_err());
 }
+
+#[test]
+fn ascending_node_reads_go_through_one_iterator_which_is_let_go() {
+    use rocksdb::perf::{set_perf_stats, PerfContext, PerfMetric, PerfStatsLevel};
+    let owned = owned_db("ascending-reads", WriteLimits::default());
+    let borrowed = owned.borrow();
+    let db = borrowed.handle();
+    let key = grax_core::PropKeyId(1);
+    let ids: Vec<NodeId> = (0..400)
+        .map(|i| {
+            db.create_node(vec![], PropMap::from([(key, Value::Int(i))]))
+                .unwrap()
+        })
+        .collect();
+    let deleted = |i: usize| i % 7 == 3;
+    for i in (0..400).filter(|i| deleted(*i)) {
+        db.delete_node(ids[i]).unwrap();
+    }
+    let view = db.snapshot_read().unwrap();
+    let read = |i: usize| {
+        let found = QueryReadProduct::node_property(&view, ids[i], key).unwrap();
+        let expected = (!deleted(i)).then_some(Some(i as i64));
+        let found = found.map(|value| match value {
+            Some(Value::Int(v)) => Some(v),
+            _ => None,
+        });
+        assert_eq!(found, expected, "node {i}");
+    };
+    let open = || view.record_iterator_open_for_test();
+
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    let mut context = PerfContext::default();
+    context.reset();
+    read(0);
+    read(1);
+    assert!(!open());
+    (2..300).for_each(read);
+    assert!(open());
+    let gets = context.metric(PerfMetric::GetFromMemtableCount);
+    assert!(gets <= 3, "gets: {gets}");
+
+    // A held iterator answers no more than the engine would.
+    db.force_read_failures_for_test(true);
+    let failed = QueryReadProduct::node_property(&view, ids[301], key);
+    assert!(matches!(failed, Err(StorageError::Io(_))), "{failed:?}");
+    db.force_read_failures_for_test(false);
+
+    read(5);
+    assert!(!open(), "an earlier node ends the run");
+    (6..100).for_each(read);
+    assert!(open());
+    QueryReadProduct::scan_ended(&view);
+    assert!(!open(), "so does the end of the scan");
+
+    // Nodes far apart: seeking stops paying, and it is some time before the next attempt.
+    let before = db.iterators_opened_for_test();
+    (100..340).step_by(10).for_each(read);
+    assert!(!open());
+    assert_eq!(db.iterators_opened_for_test(), before + 1);
+    QueryReadProduct::forget_records(&view);
+    assert!(!open());
+
+    // A record too long to keep, asked for twice before the scan moves on.
+    let long = PropMap::from([(key, Value::Str("x".repeat(3000)))]);
+    let long: Vec<NodeId> = (0..10)
+        .map(|_| db.create_node(vec![], long.clone()).unwrap())
+        .collect();
+    let view = db.snapshot_read().unwrap();
+    context.reset();
+    for id in long.iter().flat_map(|id| [*id; 2]) {
+        assert!(QueryReadProduct::node_property(&view, id, key)
+            .unwrap()
+            .is_some());
+    }
+    assert!(view.record_iterator_open_for_test());
+    let gets = context.metric(PerfMetric::GetFromMemtableCount);
+    assert!(gets <= 6, "gets: {gets}");
+}

@@ -95,6 +95,9 @@ store cache (fixed)  +  read-executor query reservations  +  output channels
   bytes of up to four node or relationship records of at most 2 KiB each: 8 KiB a read. A caller
   that reads through the storage crate directly, outside a statement, keeps them until it drops
   the read.
+- **The iterator behind a scan's property reads is not charged.** A statement that reads node records
+  in ascending order may hold one engine iterator, which pins blocks and files; it is dropped when
+  the node scan ends, when the reads stop ascending, and at the end of the statement.
 - **Open adjacency cursors are not charged.** An open adjacency cursor's memory (4,096 nominal bytes
   per cursor) is not charged; it follows the number of open cursors, not the amount of data. A known
   limit: the governor is not connected to the topology.

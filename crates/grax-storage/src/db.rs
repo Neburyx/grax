@@ -22,6 +22,7 @@ use crate::kv::lifecycle::{
     database_physical_bytes, flush_parent, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind,
     MeasurementAvailability, SelectedDatabaseLifecycle,
 };
+use crate::kv::owner::AscendingReads;
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::kv::owner::TableSettingsForTest;
 use crate::kv::owner::{
@@ -3824,6 +3825,18 @@ impl SnapshotLease {
     /// The `commit_seq` visible at the moment this snapshot was opened.
     pub fn commit_seq(&self) -> u64 {
         self.commit_seq
+    }
+}
+
+impl SnapshotLease {
+    /// A node record, through `run` when it can serve it.
+    pub(crate) fn inspect_ascending<T>(
+        &self,
+        run: &AscendingReads,
+        key: LogicalValue<'_>,
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        run.inspect(&self.snapshot, key, inspect)
     }
 }
 

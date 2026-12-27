@@ -640,6 +640,8 @@ pub trait QueryReadProduct:
     fn edge(&self, id: EdgeId, db: DatabaseId) -> Result<Option<EdgeSnapshot>, StorageError>;
     /// Drops the records a read kept for the statement that is ending.
     fn forget_records(&self);
+    /// A node scan has no more nodes: whatever was held open to follow it is let go.
+    fn scan_ended(&self);
     /// One property of a node: `None` when the node is absent, `Some(None)` when it has no such
     /// property.
     fn node_property(
@@ -1123,6 +1125,10 @@ impl QueryReadProduct for SnapshotRead {
         SnapshotRead::forget_records(self);
     }
 
+    fn scan_ended(&self) {
+        SnapshotRead::scan_ended(self);
+    }
+
     fn node_property(
         &self,
         id: NodeId,
@@ -1194,6 +1200,8 @@ impl QueryReadProduct for LocalRead<'_> {
     }
 
     fn forget_records(&self) {}
+
+    fn scan_ended(&self) {}
 
     fn node_property(
         &self,

@@ -83,13 +83,17 @@ impl<'t, R: QueryReadProduct> AllNodesScan<'t, R> {
 impl<P: ProfileSink, R: QueryReadProduct> Operator<P> for AllNodesScan<'_, R> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         let read = self.read;
-        self.stream.pull(
+        let more = self.stream.pull(
             || cursor::all_nodes(read, Some(ctx.governor)),
             self.id,
             self.slot,
             frame,
             ctx,
-        )
+        );
+        if let Ok(false) = more {
+            read.scan_ended();
+        }
+        more
     }
 }
 
@@ -118,13 +122,17 @@ impl<'t, R: QueryReadProduct> LabelScan<'t, R> {
 impl<P: ProfileSink, R: QueryReadProduct> Operator<P> for LabelScan<'_, R> {
     fn next(&mut self, frame: &mut Frame, ctx: &ExecCtx<'_, P>) -> Result<bool, TraverseError> {
         let (read, label) = (self.read, self.label);
-        self.stream.pull(
+        let more = self.stream.pull(
             || cursor::label(read, label, Some(ctx.governor)),
             self.id,
             self.slot,
             frame,
             ctx,
-        )
+        );
+        if let Ok(false) = more {
+            read.scan_ended();
+        }
+        more
     }
 }
 

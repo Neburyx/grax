@@ -12,6 +12,7 @@ use crate::{
     kv::{
         codec::{Codec, CodecError, DecodedValue, LogicalValue},
         family::CfId,
+        owner::AscendingReads,
         point::PointRead,
         SelectedLocalRead,
     },
@@ -29,6 +30,8 @@ use crate::{
 /// figures (stored bytes, live bytes, file counts) are read from the live engine and are outside
 /// that claim.
 pub struct SnapshotRead {
+    /// Before the lease: its iterator goes first.
+    run: AscendingReads,
     lease: SnapshotLease,
     records: RecordSlots,
 }
@@ -36,6 +39,7 @@ pub struct SnapshotRead {
 impl SnapshotRead {
     pub(crate) fn new(lease: SnapshotLease) -> Self {
         Self {
+            run: AscendingReads::default(),
             lease,
             records: RecordSlots::default(),
         }
@@ -107,6 +111,17 @@ impl SnapshotRead {
         &self.lease
     }
 
+    /// The node scan that was being read has ended.
+    pub(crate) fn scan_ended(&self) {
+        self.run.close();
+    }
+
+    /// Whether an iterator is open for ascending node reads.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn record_iterator_open_for_test(&self) -> bool {
+        self.run.is_open()
+    }
+
     /// The reader for a part of a node or relationship record, which keeps the record.
     pub(crate) fn records(&self) -> Records<'_> {
         Records {
@@ -130,7 +145,39 @@ impl SnapshotRead {
     }
 
     pub(crate) fn forget_records(&self) {
+        self.run.reset();
         self.records.clear();
+    }
+}
+
+/// What the slots read from: the engine, with node records through the ascending run.
+struct Running<'a>(&'a SnapshotRead);
+
+impl PointRead for Running<'_> {
+    type Guard = <SnapshotLease as PointRead>::Guard;
+
+    fn point_get(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+    ) -> Result<Option<Self::Guard>, StorageError> {
+        self.0.lease.point_get(family, key)
+    }
+
+    fn check_readable(&self) -> Result<(), StorageError> {
+        self.0.lease.check_readable()
+    }
+
+    fn inspect_point<T>(
+        &self,
+        family: CfId,
+        key: LogicalValue<'_>,
+        inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        match family {
+            CfId::Nodes => self.0.lease.inspect_ascending(&self.0.run, key, inspect),
+            _ => self.0.lease.inspect_point(family, key, inspect),
+        }
     }
 }
 
@@ -156,11 +203,11 @@ impl PointRead for Records<'_> {
         key: LogicalValue<'_>,
         inspect: impl FnOnce(Option<&[u8]>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let (lease, slots) = (&self.read.lease, &self.read.records);
+        let (engine, slots) = (Running(self.read), &self.read.records);
         if self.keep {
-            slots.inspect(lease, family, key, inspect)
+            slots.inspect(&engine, family, key, inspect)
         } else {
-            slots.lend(lease, family, key, inspect)
+            slots.lend(&engine, family, key, inspect)
         }
     }
 }

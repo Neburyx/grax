@@ -81,3 +81,62 @@ fn a_read_gives_the_rows_an_open_transaction_gives_over_random_graphs() {
         owned.close().unwrap();
     }
 }
+
+/// Scans long enough to be read through an iterator: holes, sparse labels, records too long to
+/// keep, and orders that are not the ids'.
+const SCANS: [&str; 6] = [
+    "MATCH (n) RETURN n.k, n.j, n.s",
+    "MATCH (n:F) RETURN n.k, n.j, n.s, n",
+    "MATCH (n:G) RETURN n.k, n.j",
+    "MATCH (n) WHERE n.j = 1 RETURN n.k, labels(n)",
+    "MATCH (n:F) WITH n ORDER BY n.j, n.k DESC RETURN n.k, n.s",
+    "MATCH (a:F)-[r]->(b) RETURN a.k, a.j, r.w, b.k, b.j",
+];
+
+#[test]
+fn a_long_scan_gives_the_rows_an_open_transaction_gives() {
+    let authority =
+        TemporaryCleanupAuthority::new(TemporaryDatabaseTarget::reserve("record-scans").unwrap());
+    let owned = OwnedTemporaryDatabase::create(&authority, |path| Database::create(path)).unwrap();
+    let db = owned.handle();
+    let mut rng = 7;
+    let write = |src: &str| db.session().run(src, params! {}).unwrap();
+    for i in 0..600 {
+        let labels = match i {
+            i if i % 50 == 0 => ":F:G",
+            i if i % 5 == 0 => ":F",
+            _ => "",
+        };
+        let long = if i % 45 == 0 {
+            "x".repeat(3000)
+        } else {
+            format!("s{i}")
+        };
+        write(&format!(
+            "CREATE ({labels} {{k: {i}, j: {}, s: '{long}'}})",
+            below(&mut rng, 4)
+        ));
+    }
+    for _ in 0..60 {
+        let (a, b) = (below(&mut rng, 600), below(&mut rng, 600));
+        write(&format!(
+            "MATCH (a {{k: {a}}}), (b {{k: {b}}}) CREATE (a)-[:R {{w: {a}}}]->(b)"
+        ));
+        write(&format!(
+            "MATCH (n {{k: {}}}) DETACH DELETE n",
+            below(&mut rng, 600)
+        ));
+    }
+    let mut tx = db.begin_write().unwrap();
+    for src in SCANS {
+        let expected = rows(tx.run(src, params! {}).unwrap().rows);
+        assert!(!expected.is_empty(), "{src}");
+        assert_eq!(
+            rows(db.session().run(src, params! {}).unwrap().rows),
+            expected,
+            "{src}"
+        );
+    }
+    tx.rollback();
+    owned.close().unwrap();
+}

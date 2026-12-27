@@ -2,6 +2,7 @@
 //! native create and open, directory lifecycle, the initialization session, and the write path
 //! (write sessions, mutation batches, local reads, borrowing traversal).
 
+mod ascending;
 #[cfg(test)]
 mod auto_traits;
 mod batch;
@@ -60,6 +61,7 @@ use super::{
     lifecycle::{resolve_portable_target, DatabaseLifecycle, DatabaseTarget, DatabaseTargetKind},
     owner::InitializationSession,
 };
+pub(crate) use ascending::Ascending;
 pub(crate) use batch::RocksMutationBatch;
 use definitions::{column_family_name, NativeDb, NativeTxn};
 use lease::LeaseRegistry;

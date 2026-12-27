@@ -56,4 +56,45 @@ impl<R: QueryReadProduct> GraphStats for StoreGraphStats<'_, R> {
     fn max_degree_upper_bound(&self) -> Result<u64, StorageError> {
         QueryReadProduct::max_degree_upper_bound(self.view)
     }
+
+    fn label_degrees(
+        &self,
+        label: LabelId,
+        ty: Option<RelTypeId>,
+        dirs: &[u8],
+        limit: usize,
+    ) -> Result<(u64, u64), StorageError> {
+        // A larger label is sampled in `PARTS` places: an import numbers nodes in file order, so
+        // its first ids are alike. The places are spread as if the label's ids were consecutive,
+        // as an import's are; where they are not, the highest ids are left out.
+        const PARTS: u64 = 10;
+        let all = QueryReadProduct::label_cardinality(self.view, label)?;
+        let parts = if all > limit as u64 { PARTS } else { 1 };
+        let Some(first) = self.view.label_cursor(label.get(), None)?.next() else {
+            return Ok((0, 0));
+        };
+        let first = first?;
+        let (mut relationships, mut nodes) = (0u64, 0u64);
+        for part in 0..parts {
+            let from = first + part * (all / parts);
+            let end = if part + 1 < parts {
+                from + all / parts
+            } else {
+                u64::MAX
+            };
+            let cursor = self.view.label_cursor_from(label.get(), from, None)?;
+            for node in cursor.take(limit / parts as usize) {
+                let node = node?;
+                if node >= end {
+                    break;
+                }
+                nodes += 1;
+                for &dir in dirs {
+                    let degree = self.view.degree(node, dir, ty.map(RelTypeId::get))?;
+                    relationships = relationships.saturating_add(degree);
+                }
+            }
+        }
+        Ok((relationships, nodes))
+    }
 }

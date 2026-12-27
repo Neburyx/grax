@@ -38,8 +38,8 @@ const GENERATION: u32 = 0;
 type Assembled = (Vec<FamilyPart>, BulkCounters, Vec<(LabelId, PropKeyId)>);
 
 /// The rows one [`AdjacencyWriter`] has written for one node and type. Its stretch may have
-/// begun or ended within them: the caller adds the groups of one node and type before it hands
-/// them to a [`DegreeWriter`].
+/// begun or ended within them: the caller adds the groups of one node, direction and type before
+/// it hands them to a [`DegreeWriter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdjacencyGroup {
     pub node: NodeId,

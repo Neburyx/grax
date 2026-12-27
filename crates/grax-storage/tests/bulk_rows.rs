@@ -202,11 +202,16 @@ fn count_jobs(made: &Made, size: usize) -> Vec<Job<'static>> {
         .iter()
         .map(|(&at, &(count, _))| (at, count))
         .collect();
-    let loops: Vec<_> = groups
-        .iter()
-        .filter(|(at, total)| !at.1 && total.1 > 0)
-        .map(|(&(node, _, ty), &(_, count))| (node, ty, count))
-        .collect();
+    let loops_seen = |incoming| {
+        let side = groups
+            .iter()
+            .filter(move |(at, total)| at.1 == incoming && total.1 > 0);
+        let loops = side.map(|(&(node, _, ty), &(_, count))| (node, ty, count));
+        loops.collect::<Vec<_>>()
+    };
+    // Both sides show every self-loop; the writer takes one side.
+    let loops = loops_seen(false);
+    assert_eq!(loops, loops_seen(true));
     let mut jobs: Vec<Job<'static>> = Vec::new();
     for chunk in degrees.chunks(size) {
         let chunk = chunk.to_vec();

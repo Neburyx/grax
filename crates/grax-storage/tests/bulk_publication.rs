@@ -788,6 +788,13 @@ fn families_that_disagree_stop_the_load() {
         ),
         // One self-loop of two is not counted.
         (value("self_loop_degree", number(1)), "self-loop counts"),
+        // Both self-loops counted at another node.
+        (
+            Box::new(|rows| {
+                family(rows, "self_loop_degree")[0].0 = t::k_node_ty(1, 0).to_vec();
+            }),
+            "self-loop counts",
+        ),
         // A relationship counted at another node, with as many in all.
         (
             Box::new(move |rows| {

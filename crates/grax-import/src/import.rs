@@ -16,8 +16,8 @@ use grax_core::{LabelId, PropKeyId};
 use grax_storage::{BulkLoad, DictKind, StorageError, Stretch};
 
 use crate::join::EDGE_RANGE;
-use crate::load::{name_indexes, IndexName, LoadError, Nodes, Relationships};
-use crate::resolve::{resolve, Resolved, Settings};
+use crate::load::{check_indexes, name_indexes, IndexName, LoadError, Nodes, Relationships};
+use crate::resolve::{check_memory, resolve, Resolved, Settings};
 use crate::runs::{adjacency_plans, pair_plan};
 use crate::space::{table_percent, Counts, Room};
 use crate::write::{self, Step};
@@ -131,6 +131,10 @@ fn import_within<R: Read>(
         begun.borrow_mut().push((step, Instant::now()));
         (settings.progress)(step);
     };
+    // What is asked for is refused before anything is made.
+    check_indexes(indexes)?;
+    let (nodes, relationships, _) = &sources;
+    check_memory((nodes, relationships), settings.memory, settings.threads)?;
     let elsewhere = settings.temp.map(|temp| sorts_below(temp, database));
     let elsewhere = elsewhere.transpose()?;
     let load = BulkLoad::begin(database)?;

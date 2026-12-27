@@ -31,7 +31,7 @@ const MAX_INDEXES: usize = 1000;
 
 /// Refuses a name no query can write, an index asked for twice, and more than
 /// [`MAX_INDEXES`] of them.
-pub(super) fn check(indexes: &[IndexName]) -> Result<(), LoadError> {
+pub(crate) fn check(indexes: &[IndexName]) -> Result<(), LoadError> {
     if let Some(index) = indexes.get(MAX_INDEXES) {
         return Err(index.refused(Reason::TooManyIndexes(MAX_INDEXES)));
     }

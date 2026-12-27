@@ -21,6 +21,7 @@ edge grax -> grax-topology
 edge grax -> grax-traverse
 edge grax-cli -> grax
 edge grax-cli -> grax-core
+edge grax-cli -> grax-import
 edge grax-cli -> grax-query
 edge grax-cli -> grax-storage
 edge grax-cli -> grax-wire

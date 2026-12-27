@@ -197,6 +197,18 @@ pub(crate) fn resolve<R: Read>(
     })
 }
 
+/// Refuses the memory the sources cannot be read in, before anything is made.
+pub(crate) fn check_memory<R: Read>(
+    (nodes, relationships): (&[Source<R>], &[Source<R>]),
+    memory: usize,
+    threads: usize,
+) -> Result<(), LoadError> {
+    let sources = nodes.iter().chain(relationships);
+    let piece_bytes = sources.map(|source| source.options().piece_bytes).max();
+    let count = nodes.len() + relationships.len();
+    Plan::new(memory, threads, piece_bytes.unwrap_or(0), count).map(|_| ())
+}
+
 fn sort_error(error: SortError) -> LoadError {
     LoadError::Sink(error.into())
 }

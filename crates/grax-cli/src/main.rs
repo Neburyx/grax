@@ -22,7 +22,7 @@ use rustyline::history::History as _;
 
 const PROMPT: &str = "grax> ";
 const USAGE: &str =
-    "Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n";
+    "Usage: grax open <path> [-c <statement>]\n       grax connect <url> [-c <statement>]\n       grax import <new-db> --nodes=<files> [options]\n";
 
 /// The one production [`OutputSink`]: the sole place in this crate's production code permitted to
 /// name `std::io::stdout()`, `eprintln!`, or `eprint!`. `application`'s own inline structural
@@ -79,7 +79,22 @@ fn run() -> ExitCode {
     // gets no new behavior from the structured-observation tap existing at all.
     let tap = grax_cli::ObservationTap::new(grax_cli::DiscardObservation);
 
-    let parsed = parse_args(std::env::args_os().skip(1));
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|first| first == "import").is_some() {
+        let mut install = |pressed: Arc<dyn Fn() -> grax_cli::Interruption + Send + Sync>| {
+            let handle = move || match pressed() {
+                grax_cli::Interruption::Tell(line) => ProcessOutput.write_line_err(&line),
+                grax_cli::Interruption::Stop(line) => {
+                    ProcessOutput.write_line_err(&line);
+                    std::process::exit(130);
+                }
+            };
+            ctrlc::set_handler(handle).map_err(|error| error.to_string())
+        };
+        return grax_cli::execute_import(args.collect(), &mut out, &mut install);
+    }
+
+    let parsed = parse_args(args);
     let (target, command) = match parsed {
         ParsedArgs::Usage => {
             out.write_err_raw(USAGE);

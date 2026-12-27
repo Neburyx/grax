@@ -100,7 +100,7 @@ const fn with_features(
 /// its self-reference, which enables the test-only `fault-injection` feature), and each consumer's
 /// edges to `grax-storage` and to the other consumers. An edge that is not listed fails the rule, so
 /// a new one is a reviewed change.
-pub const EDGES: [Edge; 47] = [
+pub const EDGES: [Edge; 48] = [
     edge(STORAGE, "grax-testkit", DependencyKind::Dev),
     edge(STORAGE, "grax-index", DependencyKind::Dev),
     edge(STORAGE, "grax-topology", DependencyKind::Dev),
@@ -141,6 +141,7 @@ pub const EDGES: [Edge; 47] = [
     with_features("grax", STORAGE, DependencyKind::Dev, &["fault-injection"]),
     edge("grax", "grax-testkit", DependencyKind::Dev),
     edge("grax-cli", "grax", DependencyKind::Normal),
+    edge("grax-cli", "grax-import", DependencyKind::Normal),
     edge("grax-cli", "grax-query", DependencyKind::Normal),
     edge("grax-cli", STORAGE, DependencyKind::Normal),
     edge("grax-cli", "grax-testkit", DependencyKind::Dev),

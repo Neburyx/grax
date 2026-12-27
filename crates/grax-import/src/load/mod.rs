@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 use grax_storage::StorageError;
 
+pub(crate) use indexes::check as check_indexes;
 pub use indexes::{name_indexes, IndexName};
 pub use names::Names;
 pub use nodes::{load_nodes, NodeSink, Nodes};

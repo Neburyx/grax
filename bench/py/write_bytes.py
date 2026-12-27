@@ -32,6 +32,10 @@ class Step:
     failure: str | None = None
     # What the step's reopen wrote into tables, outside both byte counts: a lower bound.
     reopen_table_bytes: int | None = None
+    # Whether its attempt's observation names the hash of the step's record.
+    tied: bool = True
+    # The step left no record: only the driver's marker, or only the runner's word that it started.
+    unanswered: bool = False
 
 
 def unavailable(step: Step | None) -> str | None:
@@ -41,6 +45,8 @@ def unavailable(step: Step | None) -> str | None:
         return "no compaction step"
     if step.failure is not None:
         return f"the compaction step failed ({step.failure})"
+    if not step.tied:
+        return "no observation ties the compaction step's record to its run"
     counted = (step.process_written_bytes, step.device_written_bytes)
     if not all(type(value) is int and value > 0 for value in counted):
         return "the compaction step states no bytes"

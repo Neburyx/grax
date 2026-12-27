@@ -44,7 +44,7 @@ class Planted:
 
     def __init__(self, name=NAME):
         self.name = name
-        self.records, self.attempts, self.steps = [], [], {}
+        self.records, self.attempts, self.steps, self.started = [], [], {}, {}
 
     def run(
         self,
@@ -70,6 +70,10 @@ class Planted:
                 sha256 = self._record(
                     engine, cell, warm, repetition, machine, clocks, written, device, step, session
                 )
+                if step:
+                    self.started[identifier] = True
+            else:
+                self.started[identifier] = False
             self.attempts.append(
                 wa.Attempt(
                     identifier, self.name, engine, machine, session, repetition, state, sha256
@@ -120,6 +124,7 @@ class Planted:
             "third_machine": "one",
             "machines": MACHINES,
             "steps": self.steps,
+            "started": self.started,
         }
         return runs.Evidence(**{**stated, **changes})
 
@@ -390,11 +395,146 @@ class RunCount(unittest.TestCase):
         judged = Planted().run(0).run(1, **stopped).judged()
         self.assertEqual((judged.throughput.verdict, judged.third_needed), (UNSURE, True))
         judged = Planted().run(0).run(1, **stopped).run(2).judged()
-        self.assertEqual((judged.throughput.verdict, judged.written.verdict), (PASS, PASS))
+        self.assertEqual((judged.throughput.verdict, judged.written.verdict), (UNSURE, UNSURE))
         judged = Planted().run(0).run(1, **stopped).run(2, **clocks(2)).judged()
         self.assertEqual(judged.throughput.verdict, UNSURE)
 
-    def test_an_end_that_a_decision_may_exclude_waits_for_it(self):
+    def test_a_step_the_judged_store_broke_counts_whatever_happened_to_its_pair(self):
+        def broken(third=True, **pair):
+            """Two pairs whose RocksDB step ran out of disk, the first one as `pair` says, and a
+            third that passes."""
+            planted = Planted().run(0, **pair).run(1)
+            if third:
+                planted.run(2)
+            for run in planted.records:
+                if run.engine == "rocksdb" and run.repetition < 2:
+                    planted.steps[run.sha256] = wb.Step(failure=wb.DISK_FULL)
+            return planted
+
+        def first(planted, engine):
+            return next(a for a in planted.attempts if a.engine == engine and a.repetition == 0)
+
+        def written(planted, **changes):
+            return planted.judged(**changes).written.verdict
+
+        # Both first pairs whole: two failing runs, and no third is called for.
+        self.assertEqual(written(broken(third=False)), FAIL)
+        # The other arm did not finish, or neither did.
+        for state in ("operator stop", wa.DISK_FILLED, wa.INCOMPLETE):
+            self.assertEqual(written(broken(states={"redb": state})), FAIL, state)
+        planted = broken()
+        stopped = first(planted, "rocksdb")
+        planted.attempts[planted.attempts.index(stopped)] = dataclasses.replace(
+            stopped, state="operator stop")
+        self.assertEqual(written(planted), FAIL)
+        # The other arm was never attempted, or ran on another machine.
+        planted = broken()
+        del planted.steps[first(planted, "redb").record_sha256]
+        planted.attempts.remove(first(planted, "redb"))
+        planted.records = [
+            run for run in planted.records if (run.engine, run.repetition) != ("redb", 0)]
+        self.assertEqual(written(planted), FAIL)
+        planted = broken()
+        redb = first(planted, "redb")
+        at = next(i for i, run in enumerate(planted.records) if run.sha256 == redb.record_sha256)
+        planted.records[at] = dataclasses.replace(planted.records[at], machine=MACHINES["two"])
+        planted.attempts[planted.attempts.index(redb)] = dataclasses.replace(redb, machine="two")
+        self.assertEqual(written(planted), FAIL)
+        # An arm is invalid by admission, or the other step is not given.
+        planted = broken()
+        self.assertEqual(
+            written(planted, invalid=frozenset({first(planted, "redb").id})), FAIL)
+        planted = broken()
+        redb = first(planted, "redb")
+        del planted.steps[redb.record_sha256]
+        self.assertEqual(written(planted, started={redb.id: False}), FAIL)
+
+    def test_a_store_failure_is_settled_whatever_end_is_unsettled(self):
+        def judged(state, failures=2, rep0=None, third=True, **pair):
+            planted = Planted().run(0, states={"redb": state}).run(1, **pair)
+            if third:
+                planted.run(2)
+            broken = [run for run in planted.records if run.engine == "rocksdb"][:failures]
+            for run in broken:
+                planted.steps[run.sha256] = wb.Step(failure=wb.DISK_FULL, tied=False)
+            return planted.judged()
+
+        for state in (*wa.EXCUSABLE, wa.OPEN):
+            found = judged(state)
+            with self.subTest(state):
+                self.assertEqual((found.throughput.verdict, found.written.verdict), (None, FAIL))
+                self.assertIsNone(judged(state, failures=1).written.verdict)
+        # The pair still waited on is the one whose own step broke, or one failing run is measured.
+        for state in ("timed out", "killed"):
+            planted = Planted().run(0, states={"rocksdb": state}).run(1)
+            step = wb.Step(failure=wb.DISK_FULL, tied=False)
+            stopped = planted.attempts[1]
+            planted.attempts[1] = dataclasses.replace(stopped, record_sha256="a" * 64)
+            planted.steps["a" * 64] = step
+            del planted.started[stopped.id]
+            planted.steps[planted.records[-1].sha256] = step
+            self.assertEqual(planted.judged().written.verdict, FAIL, state)
+        self.assertEqual(judged("crashed", failures=1, written="0.75").written.verdict, FAIL)
+        # A third pair that cannot be read does not unsettle the two that fail.
+        planted = Planted().run(0, states={"redb": "crashed"}).run(1).run(2)
+        for run in planted.records:
+            if run.engine == "rocksdb" and run.repetition < 2:
+                planted.steps[run.sha256] = wb.Step(failure=wb.DISK_FULL)
+        planted.attempts[-1] = dataclasses.replace(planted.attempts[-1], machine="two")
+        planted.records[-1] = dataclasses.replace(planted.records[-1], machine=MACHINES["two"])
+        self.assertEqual(planted.judged().written.verdict, FAIL)
+        # A third pair off the machine named for it gives no failing run, nor do two first pairs
+        # on one machine, whatever is still waited for.
+        def waiting(written, machine=None, third=True):
+            planted = Planted().run(0).run(1, machine=machine, written=written[1])
+            if third:
+                planted.run(2)
+            for run in planted.records:
+                if run.engine == "rocksdb" and run.repetition in written[0]:
+                    planted.steps[run.sha256] = wb.Step(failure=wb.DISK_FULL)
+            # The other engine's arm of the last pair is still waited on.
+            at = max(i for i, a in enumerate(planted.attempts) if a.engine == "redb")
+            last = planted.attempts[at]
+            planted.attempts[at] = dataclasses.replace(last, state="timed out", record_sha256=None)
+            planted.records = [r for r in planted.records if r.sha256 != last.record_sha256]
+            planted.steps.pop(last.record_sha256, None)
+            planted.started[last.id] = False
+            return planted
+
+        self.assertEqual(waiting(((0, 2), "0.25")).judged().written.verdict, FAIL)
+        self.assertIsNone(waiting(((0, 2), "0.25")).judged(third_machine="two").written.verdict)
+        self.assertIsNone(
+            waiting(((0, 1), "0.25"), machine="one", third=False).judged().written.verdict)
+        # Nor does a third pair before the second is there to call for it.
+        planted = Planted().run(0, states={"redb": "timed out"}).run(2)
+        for run in planted.records:
+            if run.engine == "rocksdb":
+                planted.steps[run.sha256] = wb.Step(failure=wb.DISK_FULL)
+        self.assertIsNone(planted.judged().written.verdict)
+        # Counters that disagree leave a measured failure unsettled.
+        self.assertIsNone(
+            judged("crashed", failures=1, written="0.75", device="0.25").written.verdict)
+        # A store failure of the other engine beside it does not turn "nothing said" into a verdict.
+        planted = Planted().run(0, states={"redb": "crashed"}).run(1).run(2)
+        for run in planted.records:
+            if run.engine == "rocksdb" and run.repetition:
+                planted.steps[run.sha256] = wb.Step(failure=wb.DISK_FULL)
+        planted.attempts[-1] = dataclasses.replace(planted.attempts[-1], state="operator stop")
+        redb = next(a for a in planted.attempts if a.engine == "redb" and a.repetition == 1)
+        planted.steps[redb.record_sha256] = wb.Step(failure=wb.DISK_FULL)
+        found = planted.judged()
+        self.assertEqual((found.throughput.verdict, found.written.verdict), (None, FAIL))
+
+    def test_a_completed_step_that_nothing_ties_to_its_run_gives_no_figure(self):
+        planted = two(states={"redb": wa.INCOMPLETE})
+        rocksdb = next(
+            run for run in planted.records if (run.engine, run.repetition) == ("rocksdb", 1))
+        planted.steps[rocksdb.sha256] = dataclasses.replace(
+            planted.steps[rocksdb.sha256], tied=False)
+        self.assertEqual(sorted(planted.judged().bytes), [0])
+        self.assertIn("ties", wb.unavailable(planted.steps[rocksdb.sha256]))
+
+    def test_an_unsettled_end_gives_no_verdict(self):
         for state in wa.EXCUSABLE:
             for planted in (
                 Planted().run(0).run(1, states={"redb": state}),
@@ -405,7 +545,7 @@ class RunCount(unittest.TestCase):
                     self.assertEqual(
                         (judged.throughput.verdict, judged.written.verdict), (None, None)
                     )
-                    self.assertIn("decision is needed", judged.written.reasons[0])
+                    self.assertIn("gets no pass", judged.written.reasons[0])
 
     def test_incomplete_evidence_is_listed_and_has_no_vote(self):
         planted = two(states={"redb": wa.INCOMPLETE})
@@ -456,101 +596,15 @@ class RunCount(unittest.TestCase):
         judged = two().run(2, states={"redb": "limit breach"}).judged()
         self.assertEqual(judged.throughput.verdict, UNSURE)
 
-    def lost(self, *repetitions, first=()):
-        """Pairs whose second half went with its machine, each then run again in a new session."""
-        planted = Planted()
-        for repetition in first:
-            planted.run(repetition)
-        excluded = set()
-        for index, repetition in enumerate(repetitions):
-            planted.run(repetition, states={"rocksdb": "machine lost"}, session=f"lost-{index}")
-            excluded.update(a.id for a in planted.attempts[-2:])
-        for repetition in dict.fromkeys(repetitions):
-            planted.run(repetition, session="t")
-        return planted, frozenset(excluded)
-
-    def test_a_lost_machine_takes_both_halves_and_the_pair_runs_again(self):
-        planted, excluded = self.lost(1, first=(0,))
-        judged = planted.judged(excluded=excluded)
-        self.assertEqual((judged.throughput.verdict, len(judged.attempts)), (PASS, 4))
-        self.assertEqual({a.id for a in judged.excluded}, excluded)
-        self.assertEqual(len([r for r in planted.records if r.repetition == 1]), 3)
-        # The finished half goes only with the lost one.
-        finished = next(a for a in judged.excluded if a.state == wa.FINISHED)
-        with self.assertRaisesRegex(wr.Refused, "can exclude"):
-            planted.judged(excluded=frozenset({finished.id}))
-
-    def test_a_lost_machine_repeats_one_pair_only(self):
-        for repetitions in ((0, 1), (1, 1)):
-            planted, excluded = self.lost(*repetitions, first=(0,) if repetitions[0] else ())
-            judged = planted.judged(excluded=excluded)
-            with self.subTest(repetitions):
-                self.assertIsNone(judged.throughput.verdict)
-                self.assertIn("once", judged.throughput.reasons[0])
-
-    def test_a_loss_releases_no_finished_pair_after_it(self):
-        lost = {"states": {"rocksdb": "machine lost"}}
-        # The loss with redb's half finished beside it, and with no redb half at all.
-        for alone in (False, True):
-            planted = Planted().run(0).run(1, **lost)
-            if alone:
-                redb = planted.attempts.pop(-2)
-                planted.records.pop()
-                del planted.steps[redb.record_sha256]
-            earlier = {a.id for a in planted.attempts[(-1 if alone else -2) :]}
-            # A failing pair in the same session, as if nothing had ended it.
-            planted.run(1, **clocks(2))
-            for chosen in (planted.attempts[-2:], planted.attempts[-2:-1]):
-                excluded = frozenset(earlier | {a.id for a in chosen})
-                with self.assertRaisesRegex(wr.Refused, "can exclude"):
-                    planted.judged(excluded=excluded)
-
-    def test_one_loss_releases_one_finished_half(self):
-        planted = Planted().run(0).run(1, states={"rocksdb": "machine lost"})
-        planted.run(1, states={"rocksdb": "machine lost"})
-        excluded = [a for a in planted.attempts[2:] if a.state == wa.FINISHED]
-        excluded.append(planted.attempts[3])
-        with self.assertRaisesRegex(wr.Refused, "can exclude"):
-            planted.judged(excluded=frozenset(a.id for a in excluded))
-
-    def test_an_excluded_attempt_is_run_again_and_never_counted(self):
-        planted = two(states={"redb": "crashed"})
-        crashed = planted.attempts[-2]
-        # The RocksDB run of the same repetition stands; only redb's runs again.
-        other = Planted().run(1)
-        again = dataclasses.replace(other.attempts[0], id=attempt_id("again", NAME, "redb", 1))
-        planted.attempts.append(again)
-        planted.records.append(other.records[0])
-        planted.steps[other.records[0].sha256] = other.steps[other.records[0].sha256]
-        other_boot = planted.judged(excluded=frozenset({crashed.id}))
-        self.assertEqual(other_boot.throughput.verdict, None)
-        self.assertIn("boots", other_boot.throughput.reasons[0])
-
-        planted = two(states=dict.fromkeys(wr.ENGINES, "crashed"))
-        excluded = frozenset(a.id for a in planted.attempts[-2:])
-        planted.run(1)
-        judged = planted.judged(excluded=excluded)
-        self.assertEqual((judged.throughput.verdict, len(judged.attempts)), (PASS, 4))
-
-    def test_an_excluded_runs_record_is_set_aside(self):
-        planted = two(states={"redb": "wrong run", "rocksdb": "wrong run"})
-        excluded = frozenset(a.id for a in planted.attempts[-2:])
-        # A record of the wrong run: it names a cell and a machine it was not asked for.
-        wrong = Planted().run(0, machine="two").records[0]
-        wrong = dataclasses.replace(wrong, name="other", sha256="f" * 64, commits=("x", "y"))
-        planted.records.append(wrong)
-        planted.attempts[-2] = dataclasses.replace(planted.attempts[-2], record_sha256="f" * 64)
-        planted.run(1)
-        # No step of the wrong run's records started, which only the runner can say.
-        started = dict.fromkeys(excluded, False)
-        judged = planted.judged(excluded=excluded, started=started)
-        self.assertEqual(judged.throughput.verdict, PASS)
-
-    def test_a_result_cannot_be_excluded(self):
-        for state in ("limit breach", "operator stop", wa.DISK_FILLED, wa.FINISHED):
-            planted = two(states={"redb": state})
-            with self.subTest(state), self.assertRaisesRegex(wr.Refused, "can exclude"):
-                planted.judged(excluded=frozenset({planted.attempts[-2].id}))
+    def test_a_step_named_by_an_attempt_that_names_no_record_is_missing(self):
+        planted = two(states={"redb": "killed"})
+        lost = next(a for a in planted.attempts if a.record_sha256 is None)
+        evidence = planted.evidence(started={**planted.started, lost.id: True})
+        self.assertEqual(runs.step_of(evidence, lost).failure, wb.OTHER_FAILURE)
+        observed = {lost.id: {"end_dump_step_sha256": "d" * 64}}
+        evidence = dataclasses.replace(evidence, observed=observed)
+        with self.assertRaisesRegex(wr.Refused, "a step is due and none is there"):
+            runs.step_of(evidence, lost)
 
     def test_an_attempt_with_no_end_gives_no_verdict(self):
         judged = two(states={"redb": wa.OPEN}).judged()
@@ -602,17 +656,6 @@ class RunCount(unittest.TestCase):
         planted = two(states={"redb": wa.INCOMPLETE})
         planted.records[-1] = dataclasses.replace(planted.records[-1], boot="another")
         self.assertEqual(planted.judged().throughput.verdict, UNSURE)
-
-    def test_only_a_lost_machine_takes_the_other_half_of_its_own_pair(self):
-        for planted, chosen in (
-            # The other half ended otherwise, the finished half has no figures, another pair's.
-            (two(states={"rocksdb": "crashed"}), (-2, -1)),
-            (two(states={"redb": "operator stop", "rocksdb": "machine lost"}), (-2, -1)),
-            (two(states={"rocksdb": "machine lost"}), (0, -1)),
-        ):
-            excluded = frozenset(planted.attempts[index].id for index in chosen)
-            with self.assertRaisesRegex(wr.Refused, "can exclude"):
-                planted.judged(excluded=excluded)
 
 
 class Row(unittest.TestCase):

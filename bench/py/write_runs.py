@@ -46,12 +46,14 @@ class Evidence:
     # `{attempt id: whether its step started}`, as the runner states it; `None` where it says only
     # that the attempt published a record.
     started: dict = field(default_factory=dict)
-    # The attempts that a written decision excludes, by id.
-    excluded: frozenset = frozenset()
-    # The attempts that admission found invalid: one that counts gives no figure.
+    # The attempts that admission found invalid: none of them gives a figure.
     invalid: frozenset = frozenset()
     # The record hashes of those admission turned down whose file is there and is not read.
     set_aside: frozenset = frozenset()
+    # What the text of a record the reader turns down says of its run, by record hash.
+    turned_down: dict = field(default_factory=dict)
+    # The runner's observations by attempt id.
+    observed: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -74,8 +76,6 @@ class CellRuns:
     pairs: dict
     bytes: dict
     attempts: tuple
-    # Set aside by a written decision; none of their figures enters.
-    excluded: tuple
 
 
 @dataclass
@@ -90,55 +90,45 @@ class _NoVerdict(Exception):
     pass
 
 
-def _session(attempt) -> tuple:
-    return attempt.cell, attempt.repetition, attempt.machine, attempt.session
-
-
-def _lost_partner(attempt, evidence: Evidence):
-    """The excluded attempt of the other engine under which the machine was lost, or `None`."""
-    for lost in evidence.attempts:
-        if (
-            lost.id in evidence.excluded
-            and lost.state == wa.MACHINE_LOST
-            and lost.engine != attempt.engine
-            and _session(lost) == _session(attempt)
-            # An engine that gave figures in this session was not lost with it.
-            and not any(
-                other.engine == lost.engine
-                and other.state in (wa.FINISHED, wa.INCOMPLETE)
-                and _session(other) == _session(lost)
-                for other in evidence.attempts
-            )
-        ):
-            return lost
-    return None
-
-
 def step_of(evidence: Evidence, attempt):
     """The one reading of an attempt's step: the step, completed or failed, or `None` where none is
     there and none is due. Anything else refuses the whole evidence."""
     sha256 = attempt.record_sha256
     step, said = evidence.steps.get(sha256), evidence.started.get(attempt.id)
-    # A step can be lost, so only the runner's own word shows that none ran after a published
-    # record on a cell with disk waits. An excluded attempt can have lost its record's hash.
-    published = sha256 is not None or (attempt.id in evidence.excluded and said is None
-                                       and attempt.id in evidence.started)
-    if sha256 in evidence.faults:
-        why = evidence.faults[sha256]
-    elif step is not None and said is False:
+    dump = evidence.observed.get(attempt.id, {}).get("end_dump_step_sha256")
+    if step is None and sha256 is None and said is True and dump is None:
+        step = write_bytes.Step(failure="other", unanswered=True)
+    waits = attempt.cell in evidence.names and evidence.names[attempt.cell][0].disk_waits
+    if step is not None and said is False:
         why = "the runner says no step started, and one is kept"
-    elif step is None and (said is True or (
-            published and said is not False and attempt.cell in evidence.names
-            and evidence.names[attempt.cell][0].disk_waits)):
+    elif sha256 in evidence.faults:
+        why = evidence.faults[sha256]
+    elif step is not None and attempt.state in wa.NO_STEP:
+        why = f"a run that ended {attempt.state} has no step, and one is kept"
+    # A step can be lost, so after a published record on a cell with disk waits only the runner's
+    # word shows that none ran.
+    elif step is None and (said is True or (sha256 is not None and waits and said is not False)):
         why = "a step is due and none is there"
+    elif step is not None and step.unanswered and said is not True:
+        why = "a step began and left no record"
     else:
         return step
     raise Refused(f"the step of the attempt {attempt.id}: {why}")
 
 
+def _its_own(evidence: Evidence, attempt, found):
+    """Refuses a record that is not its attempt's in every field that says which attempt it is."""
+    if (attempt.cell, attempt.engine, attempt.repetition) != (found.name, found.engine,
+                                                             found.repetition):
+        raise Refused(f"a record unlike its attempt {attempt.id}")
+    if evidence.machines[attempt.machine] != found.machine:
+        raise Refused(f"a record of another machine than its attempt's: {attempt.id}")
+    if attempt.session != str(found.session).strip():
+        raise Refused(f"a record of another session than its attempt's: {attempt.id}")
+
+
 def checked(evidence: Evidence):
-    """The runs that can enter a verdict, by record hash, and the counted attempts, or a refusal of
-    the whole evidence."""
+    """The runs that can enter a verdict, by record hash, or a refusal of the whole evidence."""
     if len(set(evidence.names.values())) != len(evidence.names):
         raise Refused("two names for one cell and warm state")
     if len(set(evidence.machines.values())) != len(evidence.machines):
@@ -148,21 +138,8 @@ def checked(evidence: Evidence):
     given = {run.sha256: run for run in evidence.runs}
     if len(given) != len(evidence.runs):
         raise Refused("a record is given twice")
-    by_id = {attempt.id: attempt for attempt in evidence.attempts}
-    if len(by_id) != len(evidence.attempts):
+    if len({attempt.id for attempt in evidence.attempts}) != len(evidence.attempts):
         raise Refused("an attempt is given twice")
-    released = set()
-    for key in sorted(evidence.excluded):
-        attempt = by_id.get(key)
-        if attempt is not None and attempt.state in wa.EXCUSABLE:
-            continue
-        # A run with figures goes only with the other half of its pair, one for each lost machine.
-        partner = None
-        if attempt is not None and attempt.state in (wa.FINISHED, wa.INCOMPLETE):
-            partner = _lost_partner(attempt, evidence)
-        if partner is None or partner.id in released:
-            raise Refused(f"no decision can exclude the attempt {key}")
-        released.add(partner.id)
     of_record = {}
     for attempt in evidence.attempts:
         if attempt.cell not in evidence.names:
@@ -176,9 +153,15 @@ def checked(evidence: Evidence):
                 raise Refused(f"two attempts name one record: {attempt.id}")
     if set(given) - set(of_record):
         raise Refused("a record with no attempt")
-    counted = [a for a in evidence.attempts if a.id not in evidence.excluded]
+    for attempt in evidence.attempts:
+        # Every record that a figure or a step rests on. A wrong run's differs.
+        relied = attempt.state in (wa.FINISHED, wa.INCOMPLETE)
+        sha256 = attempt.record_sha256
+        found = given.get(sha256) or evidence.turned_down.get(sha256)
+        if relied and found:
+            _its_own(evidence, attempt, found)
     seen, runs = set(), {}
-    for attempt in counted:
+    for attempt in evidence.attempts:
         once = (attempt.cell, attempt.engine, attempt.repetition)
         if once in seen:
             raise Refused(f"two counted attempts at one run: {once}")
@@ -191,11 +174,6 @@ def checked(evidence: Evidence):
             if attempt.record_sha256 in evidence.set_aside:
                 continue
             raise Refused(f"an attempt with figures and no record: {attempt.id}")
-        stated = (attempt.cell, attempt.engine, attempt.repetition)
-        if stated != (run.name, run.engine, run.repetition):
-            raise Refused(f"a record unlike its attempt {attempt.id}")
-        if evidence.machines[attempt.machine] != run.machine:
-            raise Refused(f"a record of another machine than its attempt's: {attempt.id}")
         if evidence.names[run.name] != (run.cell, run.warm):
             raise Refused(f"a record unlike its cell's name: {run.name}")
         runs[attempt.record_sha256] = run
@@ -204,43 +182,41 @@ def checked(evidence: Evidence):
     if any(step.failure not in (None, *write_bytes.FAILURES) for step in evidence.steps.values()):
         raise Refused("an unknown end of a step")
     for attempt in evidence.attempts:
-        step = step_of(evidence, attempt)
-        # A store that filled the disk or ran out of memory in its step did so itself, however
-        # the attempt ended.
-        if attempt.id in evidence.excluded and step and step.failure in write_bytes.STORE_FAILURES:
-            raise Refused(f"the step failed {step.failure}, so no decision can exclude {attempt.id}")
+        step_of(evidence, attempt)
     # A run that admission found invalid gives no figure, so it is not compared with the others.
-    invalid = {a.record_sha256 for a in counted if a.id in evidence.invalid}
+    invalid = {a.record_sha256 for a in evidence.attempts if a.id in evidence.invalid}
     for judged in (lambda run: run.commits, lambda run: run.driver_source):
         if len({judged(run) for sha256, run in runs.items() if sha256 not in invalid}) > 1:
             raise Refused("the runs are of different comparisons")
-    return runs, counted
+    return runs
 
 
 def _repetition(evidence, runs, attempts, result: CellRuns, index: int) -> _Repetition | None:
     """What one repetition's two attempts give, or `None` if not both engines were attempted."""
     by_engine = {a.engine: a for a in attempts if a.repetition == index}
+    # A store that broke down in its step failed, whatever else is wrong with the pair.
+    judged = by_engine.get(JUDGED_ENGINE)
+    step = judged and evidence.steps.get(judged.record_sha256)
+    broke = bool(step) and step.failure in write_bytes.STORE_FAILURES
+    no_vote = _Repetition(dict.fromkeys(FIGURES))
+    if broke:
+        no_vote.votes[BYTES] = False
     if set(by_engine) != set(ENGINES):
-        return None
+        return no_vote if broke else None
     redb, rocksdb = by_engine["redb"], by_engine["rocksdb"]
     if redb.machine != rocksdb.machine:
+        if broke:
+            return no_vote
         raise _NoVerdict(f"run {index}: the two engines ran on different machines")
     states = {redb.state, rocksdb.state}
-    if by_engine[JUDGED_ENGINE].state == wa.DISK_FILLED:
+    if judged.state == wa.DISK_FILLED:
         return _Repetition(dict.fromkeys(FIGURES, False))
-    no_vote = _Repetition(dict.fromkeys(FIGURES))
-    if not states <= {wa.FINISHED, wa.INCOMPLETE}:
-        return no_vote
-    if {redb.id, rocksdb.id} & evidence.invalid:
-        # A store that broke down in its step failed, whatever else is wrong with the run.
-        step = evidence.steps.get(rocksdb.record_sha256)
-        if step and step.failure in write_bytes.STORE_FAILURES:
-            no_vote.votes[BYTES] = False
+    if not states <= {wa.FINISHED, wa.INCOMPLETE} or {redb.id, rocksdb.id} & evidence.invalid:
         return no_vote
     try:
         found = _figures(evidence, runs, redb, rocksdb, result, index)
     except _NoVerdict:
-        if wa.INCOMPLETE in states:
+        if wa.INCOMPLETE in states or broke:
             return no_vote
         raise
     # The figures of incomplete evidence are listed and settle nothing.
@@ -260,7 +236,7 @@ def _figures(evidence, runs, redb, rocksdb, result: CellRuns, index: int) -> _Re
         {name: clock.factor for name, clock in pair.clocks.items()},
     )
     steps = [evidence.steps.get(run.sha256) for run in pair_runs]
-    if None in steps:
+    if None in steps or any(step.failure is None and not step.tied for step in steps):
         raise _NoVerdict(f"run {index}: a compaction step is not given")
     if any(step.failure is not None for step in steps):
         judged = next(s for run, s in zip(pair_runs, steps) if run.engine == JUDGED_ENGINE)
@@ -317,7 +293,7 @@ def _both_clocks(judged) -> Judged:
 def _beside_the_other_engine(judged: Judged, reasons: tuple) -> Judged:
     """A verdict where the engine that is not judged broke a limit or lost a figure to its own
     store: two failing runs stand, and nothing else is settled."""
-    if not reasons or judged.verdict == write_rows.FAIL:
+    if not reasons or judged.verdict in (None, write_rows.FAIL):
         return judged
     return Judged(INCONCLUSIVE, reasons)
 
@@ -334,6 +310,8 @@ def _judge(evidence, runs, attempts, result):
         for a in attempts
         if a.engine != JUDGED_ENGINE and a.state in (*wa.BREACHES, wa.DISK_FILLED)
     )
+    # An operator's stop is no result, and no later run of its case decides it.
+    others += tuple(f"{a.state}: {a.id}" for a in attempts if a.state == "operator stop")
     for attempt in attempts:
         step = evidence.steps.get(attempt.record_sha256)
         if attempt.engine != JUDGED_ENGINE and step and step.failure in write_bytes.STORE_FAILURES:
@@ -350,48 +328,63 @@ def _judge(evidence, runs, attempts, result):
     return clocks, written, third_needed
 
 
+def _repetitions(evidence, runs, attempts, result):
+    """What each repetition gives, and why one of them may not count, or `None`: the machines of
+    the first two, and whether the third was called for and ran where it was to. A repetition that
+    may not count, or cannot be read, is `None`."""
+    repetitions, wrong = [], None
+    for index in range(wa.RUNS):
+        try:
+            repetitions.append(_repetition(evidence, runs, attempts, result, index))
+        except _NoVerdict as absent:
+            repetitions.append(None)
+            wrong = wrong or str(absent)
+    machines = [{a.machine for a in attempts if a.repetition == index} for index in range(wa.RUNS)]
+    if machines[0] and machines[0] == machines[1]:
+        return [None] * wa.RUNS, wrong or "the two first runs are on one machine"
+    if machines[2]:
+        third = None
+        if machines[2] != {evidence.third_machine}:
+            third = "the third run is not on the machine named for it"
+        elif None not in repetitions[:2] and not _calls_for_a_third(*repetitions[:2]):
+            third = "a third run that nothing called for"
+        # It counts only once the first two are there to call for it.
+        if third or None in repetitions[:2]:
+            repetitions[2], wrong = None, wrong or third
+    return repetitions, wrong
+
+
 def _settled(evidence, runs, attempts, result):
     """What the repetitions settle."""
-    # A lost pair sets aside one attempt of an engine at most: the lost one, or the one released.
-    gone = [
-        a
-        for a in result.excluded
-        if a.state in (wa.MACHINE_LOST, wa.FINISHED, wa.INCOMPLETE)
+    waiting = [f"an attempt has no end: {a.id}" for a in attempts if a.state == wa.OPEN]
+    waiting += [
+        f"the attempt {a.id} ended {a.state}, and the case gets no pass"
+        for a in attempts
+        if a.state in wa.EXCUSABLE
     ]
-    if len({a.engine for a in gone}) < len(gone):
-        raise _NoVerdict("a pair is repeated after a lost machine once, and no more")
-    opened = [a.id for a in attempts if a.state == wa.OPEN]
-    if opened:
-        raise _NoVerdict(f"an attempt has no end: {opened[0]}")
-    for attempt in attempts:
-        if attempt.state in wa.EXCUSABLE:
-            raise _NoVerdict(
-                f"a decision is needed on the attempt {attempt.id}, which ended {attempt.state}"
-            )
-    repetitions = [
-        _repetition(evidence, runs, attempts, result, index) for index in range(wa.RUNS)
-    ]
+    repetitions, wrong = _repetitions(evidence, runs, attempts, result)
+    agree = all(found.cross_check_agrees for found in result.bytes.values())
+    if waiting:
+        # Two failing runs stand whatever else is wrong.
+        failing = sum(bool(found) and found.votes[BYTES] is False for found in repetitions)
+        if failing < 2 or not agree:
+            raise _NoVerdict(waiting[0])
+        return Judged(None, (waiting[0],)), Judged(write_rows.FAIL), False
+    if wrong:
+        raise _NoVerdict(wrong)
     if None in repetitions[:2]:
         raise _NoVerdict("the two first runs are not both attempted")
-    machines = [{a.machine for a in attempts if a.repetition == index} for index in range(wa.RUNS)]
-    if machines[0] == machines[1]:
-        raise _NoVerdict("the two first runs are on one machine")
     third_needed = _calls_for_a_third(*repetitions[:2])
-    if machines[2]:
-        if machines[2] != {evidence.third_machine}:
-            raise _NoVerdict("the third run is not on the machine named for it")
-        if not third_needed:
-            raise _NoVerdict("a third run that nothing called for")
     clocks = _both_clocks([_settle(name, repetitions, third_needed) for name in CLOCKS])
     written = _settle(BYTES, repetitions, third_needed)
-    if not all(found.cross_check_agrees for found in result.bytes.values()):
+    if not agree:
         written = Judged(INCONCLUSIVE, ("the process and device counters disagree",))
     return clocks, written, third_needed
 
 
 def judge(evidence: Evidence) -> tuple[CellRuns, ...]:
     """Every bulk cell and warm state with its verdicts. Refuses evidence that does not hold up."""
-    runs, counted = checked(evidence)
+    runs = checked(evidence)
     names = {stated: name for name, stated in evidence.names.items()}
     results = []
     for cell in write_cells.cells():
@@ -399,11 +392,8 @@ def judge(evidence: Evidence) -> tuple[CellRuns, ...]:
             continue
         for warm in cell.warm_states:
             name = names.get((cell, warm))
-            attempts = tuple(a for a in counted if a.cell == name)
-            excluded = tuple(
-                a for a in evidence.attempts if a.cell == name and a.id in evidence.excluded
-            )
-            result = CellRuns(cell, warm, None, None, False, {}, {}, attempts, excluded)
+            attempts = tuple(a for a in evidence.attempts if a.cell == name)
+            result = CellRuns(cell, warm, None, None, False, {}, {}, attempts)
             try:
                 if name is None:
                     raise _NoVerdict("no name is stated for the cell")

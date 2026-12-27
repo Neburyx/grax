@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import run_conditions
 import test_write_report as planting
 import write_admission as wadm
 import write_report as report
@@ -103,18 +104,6 @@ class Admission(unittest.TestCase):
         for engine in ("redb", "rocksdb"):
             with self.subTest(engine):
                 self.refused(listing(f"{cell}:{engine}:2"), "has a counted run")
-        # An excluded third attempt does not count, as the writer has it.
-        both = [key(repetition=2, engine=engine) for engine in ("redb", "rocksdb")]
-        for at in both:
-            self.made.end(at, "crashed")
-        inputs = self.made.inputs(tuple(both))
-        found = listing(f"{cell}:redb:2")
-        for at in both:
-            cause = planting.decided(inputs.lists)[self.made.attempts[at].id]
-            entry_of(found, self.made, at).update(
-                disposition="invalid", reasons=[f"excluded: {cause}"], parity=None)
-        self.assertIsNone(report.assess(dataclasses.replace(inputs, admission=read(found))).refusal)
-
     def test_an_invalid_run_of_another_comparison_does_not_refuse_the_evidence(self):
         twin = dataclasses.replace(planting.BULK_CELL, disk_waits=False)
         self.made.pair(twin, False, 0, 4, planting.planted_engine.UNDER)
@@ -169,21 +158,10 @@ class Admission(unittest.TestCase):
         with self.assertRaises(Refused):
             read(found)
 
-    def test_the_cause_admission_states_is_the_current_decision_s(self):
+    def test_admission_that_excludes_an_attempt_is_refused(self):
         found = result(self.made)
         found["attempts"][0].update(disposition="invalid", reasons=["excluded: a cause"])
         self.refused(found, "disagree on the exclusion")
-        self.made.end(key(), "killed")
-        inputs = self.made.inputs((key(),))
-        self.assertIsNone(report.assess(inputs).refusal)
-        cause = planting.decided(inputs.lists)[self.made.attempts[key()].id]
-        other = next(c for c in report.write_lists.CAUSES["killed"] if c != cause)
-        for said in ([f"excluded: {other}"], [f"excluded: {cause}", f"excluded: {other}"], [REASON]):
-            found = result(self.made, excluded=planting.decided(inputs.lists))
-            entry_of(found, self.made, key())["reasons"] = said
-            assessed = report.assess(dataclasses.replace(inputs, admission=read(found)))
-            with self.subTest(said):
-                self.assertIn("disagree on the exclusion", assessed.refusal)
 
     def unread(self, at, reasons=(REASON,), step=None, **changes):
         """The report where one attempt's record is there and is not read."""
@@ -233,7 +211,8 @@ class Admission(unittest.TestCase):
         its run, or unreadable, and its step files are as `step` says, read from a folder."""
         made = planting.Set()
         at_key = key(engine=engine)
-        if step == "failed":
+        failed = step in ("failed", "vanished", "vanished stated")
+        if failed:
             # The other pair's too, so that the judged engine's two failures are a failing cell.
             other = made.records[key(engine=engine, repetition=1)].sha256
             made.steps[other] = planting.wb.Step(failure=planting.wb.DISK_FULL)
@@ -251,7 +230,7 @@ class Admission(unittest.TestCase):
         made.records[at_key] = dataclasses.replace(made.records[at_key], sha256=new)
         made.attempts[at_key] = dataclasses.replace(made.attempts[at_key], record_sha256=new)
         made.steps[new] = made.steps.pop(old)
-        if step == "failed":
+        if failed:
             made.steps[new] = planting.wb.Step(failure=planting.wb.DISK_FULL)
         with tempfile.TemporaryDirectory() as scratch:
             at = Path(scratch)
@@ -270,14 +249,11 @@ class Admission(unittest.TestCase):
                 if step == "none":
                     saved.unlink()
                     (at / "compactions" / f"{new}.json.started").unlink(missing_ok=True)
-                observed = {
-                    "attempt": made.attempts[at_key].id, "exit_code": 0, "record_published": True,
-                    "resident_bytes": None, "disturbances": [], "device": None,
-                    "base_dump_sha256": None, "end_dump_sha256": None,
-                    "end_dump_step_sha256": None, "step_started": False,
-                }
-                (at / "observations").mkdir(exist_ok=True)
-                (at / "observations" / "a.json").write_text(json.dumps(observed))
+                said = {"step_started": False}
+                if step == "denied":
+                    # A runner that says no step started states no hash of one.
+                    said["end_dump_step_sha256"] = None
+                planting.observe(at, made.attempts[at_key], **said)
             elif step == "twice":
                 (at / "compactions" / "second.json").write_text(
                     json.dumps(json.loads(saved.read_text()), indent=1))
@@ -290,9 +266,26 @@ class Admission(unittest.TestCase):
                 else:
                     changed["build"]["debug"] = True
                 saved.write_text(json.dumps(changed))
-            elif step == "marker":
+                planting.observe(at, made.attempts[at_key])
+            elif step in ("vanished", "vanished stated"):
+                # The runner started the step and neither of its files is there.
+                saved.unlink()
+                (at / "compactions" / f"{new}.json.started").unlink()
+                planting.observe(
+                    at, made.attempts[at_key], step_started=True,
+                    end_dump_step_sha256=None if step == "vanished" else "a" * 64)
+                if entry["step"] is not None:
+                    entry["step"] = run_conditions.step(record, None, None, True)
+                    (at / "admission.json").write_text(json.dumps(found))
+            elif step in ("marker", "marker started"):
                 saved.unlink()
                 (at / "compactions" / f"{new}.json.started").write_text(new)
+                said = {"step_started": True} if step == "marker started" else {}
+                planting.observe(at, made.attempts[at_key], **said)
+                if entry["step"] is not None:
+                    # What admission states of a lone marker, by its own reading.
+                    entry["step"] = run_conditions.step(record, None, None, True)
+                    (at / "admission.json").write_text(json.dumps(found))
             code, text, why = planting.Command().run_in(at)
             self.assertEqual(code, 0, why)
             return text, made.attempts[at_key].id
@@ -313,6 +306,10 @@ class Admission(unittest.TestCase):
                 ("unreadable", "failed", None, "cannot be read"),
                 *((column, "twice", None, "contradicts itself") for column in columns),
                 *((column, "marker", None, "left no record") for column in columns),
+                # With the runner's word, a failed step of unknown cause: never a pass.
+                *((column, "marker started", "inconclusive", None) for column in columns),
+                *((column, "vanished", "inconclusive", None) for column in columns),
+                *((column, "vanished stated", None, "not the one there") for column in columns),
                 ("admitted", "repetition", None, ""),
                 ("turned down", "repetition", None, ""),
                 ("admitted", "figures", None, ""),
@@ -334,6 +331,14 @@ class Admission(unittest.TestCase):
                         self.assertNotIn("refused:", text)
                         self.assertIn(f"Bytes per edge: {verdict}", text)
 
+    def test_losing_both_files_of_a_step_that_failed_never_gives_a_pass(self):
+        for state in (None, "operator stop"):
+            for column in ("admitted", "turned down", "unreadable"):
+                with self.subTest(f"{column} {state}"):
+                    text, _ = self.checked_step(column, "redb", "vanished", state)
+                    self.assertNotIn("Bytes per edge: pass", text)
+                    self.assertNotIn("refused:", text)
+
     def test_a_redb_store_failure_of_a_stopped_run_is_never_passed_over(self):
         text, identifier = self.checked_step(
             "unreadable", "redb", "failed", "operator stop", wadm.shapes.UNREADABLE)
@@ -351,15 +356,14 @@ class Admission(unittest.TestCase):
             with self.subTest(reason):
                 self.assertIsNone(report.assess(inputs).refusal)
 
-    def test_an_excluded_attempt_s_turned_down_record_keeps_its_completed_step(self):
+    def test_a_turned_down_record_keeps_its_completed_step(self):
         made = self.made
         at = key(engine="rocksdb")
-        made.attempts[at] = dataclasses.replace(made.attempts[at], state="crashed")
-        inputs = made.inputs((at,))
+        inputs = made.inputs()
         sha256 = made.records[at].sha256
-        found = result(made, excluded=planting.decided(inputs.lists))
+        found = result(made)
         entry = entry_of(found, made, at)
-        entry["reasons"].append(REASON)
+        entry.update(disposition="invalid", reasons=[REASON], parity=None)
         kept = unreadable(made, inputs, sha256, found)
         self.assertIsNone(report.assess(kept).refusal)
         del made.steps[sha256]

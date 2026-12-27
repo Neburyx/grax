@@ -10,6 +10,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import test_write_hypothesis as planted_engine
 import test_write_runs as planted_runs
@@ -17,7 +18,6 @@ import write_attempts as wa
 import write_bytes as wb
 import write_cells as wc
 import write_derived
-import write_lists
 import write_records as wr
 import write_report as report
 from test_write_rows import BULK_CELL, FROZEN, SECOND, measured, planted
@@ -170,7 +170,7 @@ class Set:
 
     def __init__(self, factors=None, flushed=planted_engine.UNDER, unwaited=()):
         self.records, self.attempts, self.steps, self.written = {}, {}, {}, {}
-        self.texts = {}
+        self.texts, self.started = {}, {}
         for cell in wc.cells():
             if cell.kind not in KINDS:
                 continue
@@ -216,13 +216,17 @@ class Set:
                 wa.FINISHED,
                 run.sha256,
             )
+            # The new attempt has the earlier one's id; nothing said of that one holds for it.
+            self.started.pop(self.attempts[key].id, None)
             if cell.disk_waits:
+                self.started[self.attempts[key].id] = True
                 self.steps[run.sha256] = wb.Step(total // 2, total // 2)
             if engine == "rocksdb" and cell.disk_waits:
                 self.written[run.sha256] = written()
 
     def end(self, key, state):
-        """Ends an attempt otherwise, with no record."""
+        """Ends an attempt otherwise, with no record, as the runner's observation says."""
+        self.started[self.attempts[key].id] = False
         self.attempts[key] = dataclasses.replace(
             self.attempts[key], state=state, record_sha256=None
         )
@@ -236,7 +240,7 @@ class Set:
         for at, attempt in self.attempts.items():
             decision = None
             if at in excluded:
-                cause = write_lists.CAUSES.get(attempt.state, ("machine lost",))[0]
+                cause = "harness fault"
                 seen = "none"
                 if attempt.state in (wa.FINISHED, wa.INCOMPLETE):
                     seen = "4 times redb's rate, on both clocks"
@@ -258,6 +262,7 @@ class Set:
             "one",
             MACHINES,
             self.steps,
+            started=dict(self.started),
         )
         proof = {identity: True for identity in MACHINES.values()}
         commits = [run.commits for run in self.records.values()]
@@ -268,33 +273,21 @@ class Set:
             commits[0] if commits else None,
             lists=changes.get("lists", self.lists(excluded)),
         )
-        found = json.dumps(admission(self, decided(inputs.lists)))
+        found = json.dumps(admission(self))
         inputs = dataclasses.replace(inputs, admission=report.write_admission.read(found))
         return dataclasses.replace(inputs, **changes)
-
-
-def decided(lists):
-    """The causes by id of the decisions the lists state; a damaged list states none."""
-    ids = {}
-    for text in lists.values():
-        try:
-            listed = json.loads(text)["attempts"]
-            ids |= {e["id"]: e["decision"]["cause"] for e in listed if e["decision"] is not None}
-        except (ValueError, TypeError, KeyError):
-            pass
-    return ids
 
 
 def environment(machine):
     return wr.hashlib.sha256(machine.encode()).hexdigest()
 
 
-def admission(made, excluded={}, **changes):
+def admission(made, **changes):
     """The result admission gives for the planted evidence: of every attempt, invalid only where
-    one is excluded or left no record."""
+    one left no record."""
     entries = []
     for attempt in made.attempts.values():
-        reasons = [f"excluded: {excluded[attempt.id]}"] if attempt.id in excluded else []
+        reasons = []
         step = parity = None
         if attempt.record_sha256 is None:
             reasons.append("no record")
@@ -304,8 +297,7 @@ def admission(made, excluded={}, **changes):
             step = ("missing" if waits else "none") if found is None else "completed"
             if found is not None and found.failure is not None:
                 step = "failed"
-            if attempt.id not in excluded:
-                parity = "dumps"
+            parity = "dumps"
         entries.append({
             "id": attempt.id, "cell": attempt.cell, "engine": attempt.engine,
             "machine": attempt.machine, "session": attempt.session, "end_state": attempt.state,
@@ -490,36 +482,6 @@ class Report(unittest.TestCase):
             if change:
                 self.assertIn("is unknown", flag.reasons[-1])
 
-    def stopped(self, made, engines=("rocksdb", "rocksdb"), factor=4):
-        """Two excluded attempts beside the counted runs of one cell."""
-        excluded = []
-        for index, engine in enumerate(engines):
-            counted = made.attempts[key(engine=engine)]
-            excluded.append(f"excluded-{index}")
-            made.attempts[excluded[-1]] = dataclasses.replace(
-                counted,
-                id=str(index) * 64 + counted.id[64:],
-                state="crashed",
-                record_sha256=None,
-            )
-        return made.inputs(excluded)
-
-    def test_a_stopped_case_keeps_a_failure_and_nothing_else_clear(self):
-        made = Set({(BULK_CELL, False, 0): 2, (BULK_CELL, False, 1): 2})
-        made.pair(dataclasses.replace(BULK_CELL, disk_waits=False), False, 0, 4, (100, 1_000))
-        found = report.assess(self.stopped(made))
-        self.assertEqual(cell_of(found, BULK_CELL).throughput.verdict, "fail")
-        self.assertIsNone(cell_of(found, BULK_CELL).written.verdict)
-        flag = flag_of(found, BULK_CELL, "one")
-        self.assertEqual(set(flag.states.values()), {"not_evaluated"})
-        self.assertIsNone(found.hypothesis)
-        self.assertRegex(found.hypothesis_reasons[-1], "the case is stopped")
-
-    def test_one_excluded_run_of_each_engine_stops_nothing(self):
-        found = report.assess(self.stopped(Set(), wr.ENGINES))
-        self.assertEqual(cell_of(found, BULK_CELL).written.verdict, "pass")
-        self.assertEqual(found.hypothesis, "validated")
-
     def test_each_figure_is_the_one_its_line_names(self):
         made = Set()
         at = key()
@@ -593,23 +555,6 @@ class Report(unittest.TestCase):
         made = Set()
         made.attempts[broken] = dataclasses.replace(made.attempts[broken], state=wa.INCOMPLETE)
         self.assertEqual(report.assess(made.inputs()).hypothesis, "not_decided")
-
-    def test_a_case_stops_after_two_excluded_runs(self):
-        made = Set()
-        made.end(key(), "crashed")
-        first = made.attempts.pop(key())
-        made.pair(BULK_CELL, False, 0, 4, planted_engine.UNDER)
-        made.attempts["first"] = dataclasses.replace(first, id="0" * 64 + first.id[64:])
-        self.assertEqual(
-            cell_of(report.assess(made.inputs(("first",))), BULK_CELL).throughput.verdict, "pass"
-        )
-        made.attempts["second"] = dataclasses.replace(first, id="1" * 64 + first.id[64:])
-        found = report.assess(made.inputs(("first", "second")))
-        self.assertIsNone(cell_of(found, BULK_CELL).throughput.verdict)
-        self.assertIsNone(found.hypothesis)
-        text = report.render(made.inputs(("first", "second")))
-        self.assertIn("the case is stopped", text)
-        self.assertEqual(section(text, "Attempts").count("excluded; record none"), 2)
 
     def test_the_dominating_side_is_told_only_of_the_whole_set(self):
         made = Set()
@@ -704,19 +649,28 @@ class Records(unittest.TestCase):
         run, step = self.run_of, wb.Step(7, 9, reopen_table_bytes=0)
         self.assertEqual(self.steps(step_record(run, step)), {run.sha256: step})
         redb = self.made.records[key(engine="redb")]
-        found = report.write_steps._step(step_record(redb, wb.Step(7, 9)), redb)
+        found = report.write_steps.read_step(step_record(redb, wb.Step(7, 9)), redb)
         self.assertEqual(found, wb.Step(7, 9))
         failed = wb.Step(failure="disk_full")
         self.assertEqual(self.steps(step_record(run, failed)), {run.sha256: failed})
         # A marker alone: the step began, and nothing says how it ended. One that was never
         # published, or half of a record, is neither.
-        with self.assertRaisesRegex(wr.Refused, "left no record"):
-            self.steps()
+        unanswered = wb.Step(failure="other", unanswered=True)
+        self.assertEqual(self.steps(), {run.sha256: unanswered})
         for name in ("step.json.started.part", "step.json.part"):
             (self.folder / name).write_text(run.sha256[:32])
-        _, faults = report.write_steps.read(self.folder, (run,), {})
-        self.assertIn("left no record", faults[run.sha256])
+        self.assertEqual(
+            report.write_steps.read(self.folder, (run,), {}), ({run.sha256: unanswered}, {}))
         self.assertEqual(self.steps(marker=False), {})
+        # Started and neither file there: failed, on a cell that waits for the disk alone.
+        attempt = self.made.attempts[key()]
+        for waits, steps in ((True, {run.sha256: unanswered}), (False, {})):
+            cell = dataclasses.replace(run.cell, disk_waits=waits)
+            with tempfile.TemporaryDirectory() as empty:
+                found = report.write_steps.read(
+                    Path(empty), (dataclasses.replace(run, cell=cell),), {}, (attempt,),
+                    MACHINES, began={attempt.id})
+            self.assertEqual(found, (steps, {}), waits)
 
     def test_each_session_field_is_compared_with_its_own_source(self):
         made = json.loads(self.made.texts[key()])
@@ -724,13 +678,13 @@ class Records(unittest.TestCase):
         run = wr.read_run(json.dumps(made), FROZEN)
         self.assertEqual((run.session, run.base_session), ("s", " s "))
         good = step_record(run, wb.Step(7, 9))
-        self.assertEqual(report.write_steps._step(good, run).process_written_bytes, 7)
+        self.assertEqual(report.write_steps.read_step(good, run).process_written_bytes, 7)
         for changed in (
             {"session": "s"},
             {"host": {**good["host"], "session": " s "}},
         ):
             with self.assertRaises(wr.Refused, msg=changed):
-                report.write_steps._step({**good, **changed}, run)
+                report.write_steps.read_step({**good, **changed}, run)
         made["base_check"]["session"] = "t"
         with self.assertRaisesRegex(wr.Refused, "another session"):
             wr.read_run(json.dumps(made), FROZEN)
@@ -806,12 +760,50 @@ class Records(unittest.TestCase):
             run, cell=dataclasses.replace(run.cell, disk_waits=False)
         )
         with self.assertRaisesRegex(wr.Refused, "without disk waits"):
-            report.write_steps._step(good, unwaited)
+            report.write_steps.read_step(good, unwaited)
         # A record beside a marker that no record answers.
         self.steps(good)
         (self.folder / "second.json.started").write_text(run.sha256)
         _, faults = report.write_steps.read(self.folder, (run,), {})
         self.assertIn("contradicts itself", faults[run.sha256])
+
+    def test_a_run_that_had_no_figures_has_no_step(self):
+        attempt = self.made.attempts[key()]
+        for state in wa.ENDS:
+            of = dataclasses.replace(attempt, state=state)
+            evidence = self.made.inputs().evidence
+            with self.subTest(state):
+                if state in ("before measuring", "check failed", "crashed", "record damaged",
+                             "wrong run"):
+                    with self.assertRaisesRegex(wr.Refused, "has no step, and one is kept"):
+                        report.write_runs.step_of(evidence, of)
+                else:
+                    self.assertIsNotNone(report.write_runs.step_of(evidence, of))
+
+    def test_a_damaged_record_that_is_kept_was_not_published(self):
+        attempt = dataclasses.replace(self.made.attempts[key()], state="record damaged")
+        observed = {
+            "attempt": attempt.id, "exit_code": 0, "record_published": False,
+            "resident_bytes": None, "disturbances": [], "device": None, "base_dump_sha256": None,
+            "end_dump_sha256": None, "end_dump_step_sha256": None,
+        }
+        for said in ({}, {"step_started": False}):
+            (self.folder / "damaged.json").write_text(json.dumps({**observed, **said}))
+            self.assertEqual(
+                report.write_steps.started(self.folder, (attempt,)), {attempt.id: False})
+        for state, said in (("record damaged", {"step_started": True}), (wa.FINISHED, {})):
+            (self.folder / "damaged.json").write_text(json.dumps({**observed, **said}))
+            with self.assertRaisesRegex(wr.Refused, "at odds"):
+                report.write_steps.started(
+                    self.folder, (dataclasses.replace(attempt, state=state),))
+
+    def test_an_untied_step_gives_no_figure_at_all(self):
+        run = self.run_of
+        for tied in (True, False):
+            self.made.steps[run.sha256] = wb.Step(
+                20_000, 20_000, reopen_table_bytes=123_456_789, tied=tied)
+            lines = "\n".join(report._run_figures(run, self.made.inputs(), {}, ""))
+            self.assertEqual("123456789" in lines, tied)
 
     def test_an_observation_counts_only_whole_and_in_agreement_with_its_attempt(self):
         attempt = self.made.attempts[key()]
@@ -1063,7 +1055,7 @@ class Records(unittest.TestCase):
         self.assertEqual(found.hypothesis, "not_decided")
         self.assertRegex(found.hypothesis_reasons[0], "than its commits wrote keys")
 
-    def test_a_half_is_released_only_on_the_runners_word_that_no_step_started(self):
+    def test_a_finished_run_beside_a_lost_one_is_held_to_its_step(self):
         lost, half = key(engine="redb"), key()
         self.made.end(lost, "machine lost")
         sha256 = self.made.records[half].sha256
@@ -1071,9 +1063,10 @@ class Records(unittest.TestCase):
         del self.made.steps[sha256]
 
         def refusal(started=(), faults=()):
-            inputs = self.made.inputs((lost, half))
+            inputs = self.made.inputs()
             evidence = dataclasses.replace(
-                inputs.evidence, started=dict(started), faults=dict(faults)
+                inputs.evidence, started={**inputs.evidence.started, **dict(started)},
+                faults=dict(faults)
             )
             return report.assess(dataclasses.replace(inputs, evidence=evidence)).refusal
 
@@ -1086,12 +1079,9 @@ class Records(unittest.TestCase):
         self.made.steps[sha256] = wb.Step(1, 1)
         self.assertIn("one is kept", refusal({identifier: False}))
         self.assertIsNone(refusal())
-        for failure in wb.STORE_FAILURES:
-            self.made.steps[sha256] = wb.Step(failure=failure)
-            self.assertIn(f"the step failed {failure}, so no decision", refusal())
 
     def test_a_step_the_runner_says_started_keeps_an_attempt_that_lost_its_hash(self):
-        lost, half = key(), key(engine="redb")
+        lost = key()
         self.made.end(lost, "machine lost")
         attempt = self.made.attempts[lost]
         self.assertIsNone(attempt.record_sha256)
@@ -1101,16 +1091,18 @@ class Records(unittest.TestCase):
             "end_dump_sha256": None, "end_dump_step_sha256": None,
         }
 
-        def refusal(**said):
+        def step(**said):
             (self.folder / "lost.json").write_text(json.dumps({**observed, **said}))
             started = report.write_steps.started(self.folder, self.made.attempts.values())
-            inputs = self.made.inputs((lost, half))
-            evidence = dataclasses.replace(inputs.evidence, started=started)
-            return report.assess(dataclasses.replace(inputs, evidence=evidence)).refusal
+            evidence = dataclasses.replace(
+                self.made.inputs().evidence, started=started,
+                observed={attempt.id: {**observed, **said}})
+            return report.write_runs.step_of(evidence, attempt)
 
-        self.assertIn("a step is due and none is there", refusal(step_started=True))
-        self.assertIn("a step is due and none is there", refusal())
-        self.assertIsNone(refusal(step_started=False))
+        self.assertEqual(step(step_started=True).failure, "other")
+        # Nothing shows a step where the runner does not say that one started.
+        for said in ({}, {"step_started": False}):
+            self.assertIsNone(step(**said))
 
     def test_a_commit_writes_no_more_distinct_keys_than_the_run(self):
         run = self.run_of
@@ -1172,6 +1164,26 @@ class Records(unittest.TestCase):
             self.assertIn(why, lines)
             self.assertIn("through full compaction not available (40000", lines)
 
+def observe(at, attempt, **said):
+    """The runner's observation of an attempt: it names the hash of the step's record that is
+    there, and says that nothing was published where the attempt names no record."""
+    saved = at / "compactions" / f"{attempt.record_sha256}.json"
+    stated = wr.hashlib.sha256(saved.read_bytes()).hexdigest() if saved.is_file() else None
+    ran = attempt.state not in (wa.BEFORE_MEASURING, wa.MACHINE_LOST)
+    observed = {
+        "attempt": attempt.id,
+        "exit_code": (0 if attempt.record_sha256 else 1) if ran else None,
+        "record_published": attempt.record_sha256 is not None, "resident_bytes": 0 if ran else None,
+        "disturbances": [], "base_dump_sha256": "b" * 64 if ran else None, "end_dump_sha256": None,
+        "device": {"read_bytes": 4096, "written_bytes": 81920} if attempt.record_sha256 else None,
+        "end_dump_step_sha256": stated, **said,
+    }
+    # The runner's word on the step. With a marker alone, each case says its own.
+    if not (at / "compactions" / f"{attempt.record_sha256}.json.started").is_file() or stated:
+        observed.setdefault("step_started", stated is not None)
+    (at / "observations" / f"{attempt.id.replace(':', '-')}.json").write_text(json.dumps(observed))
+
+
 class Command(unittest.TestCase):
     def folder(self, at, made, **plan):
         stated = {
@@ -1197,13 +1209,15 @@ class Command(unittest.TestCase):
                 (at / "compactions" / f"{run.sha256}.json.started").write_text(run.sha256)
             if run.cell.disk_waits:
                 (at / "denominators" / f"{run.sha256}.txt").write_text(denominators(run))
+        for attempt in made.attempts.values():
+            observe(at, attempt)
         (at / "records").mkdir()
         (at / "attempts").mkdir()
         (at / "lists").mkdir()
         excluded = plan.pop("excluding", ())
         for name, text in made.lists(excluded).items():
             (at / "lists" / name).write_text(text)
-        found = admission(made, decided(made.lists(excluded)))
+        found = admission(made)
         (at / "admission.json").write_text(json.dumps(found))
         (at / "plan.json").write_text(json.dumps({**stated, **plan}))
         for index, text in enumerate(made.texts.values()):
@@ -1227,6 +1241,102 @@ class Command(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = report.main([str(at), "--frozen-profile", FROZEN])
         return code, out.getvalue(), err.getvalue()
+
+    def test_a_step_s_record_is_the_one_its_observation_names(self):
+        made = Set()
+        at_key = key()
+        attempt = made.attempts[at_key]
+
+        def changed(at):
+            saved = at / "compactions" / f"{attempt.record_sha256}.json"
+            text = saved.read_text()
+            record = json.loads(text)
+            record["figures"]["process_written_bytes"]["value"] += 1
+            saved.write_text(json.dumps(record))
+
+        def named(at, stated):
+            observe(at, attempt, end_dump_step_sha256=stated)
+
+        def unobserved(at):
+            (at / "observations" / f"{attempt.id.replace(':', '-')}.json").unlink()
+
+        for change, why in (
+            (changed, "names a step's record that is not the one there"),
+            (lambda at: named(at, "a" * 64), "not the one there"),
+            (lambda at: named(at, None), "states no hash of the step's record"),
+            (unobserved, "states no hash of the step's record"),
+            (lambda at: named(at, "a"), "step hash is not a hash"),
+        ):
+            with self.subTest(why), tempfile.TemporaryDirectory() as scratch:
+                at = Path(scratch)
+                self.folder(at, made)
+                change(at)
+                _, text, error = self.run_in(at)
+                self.assertIn(why, text + error)
+                self.assertNotIn("Bulk write throughput: pass", text)
+
+    def test_what_a_turned_down_record_says_of_its_run_reaches_the_judge(self):
+        made = Set()
+        at_key = key(engine="redb")
+        record = json.loads(made.texts[at_key])
+        record["build"]["debug"] = True
+        made.texts[at_key] = json.dumps(record)
+        old = made.records[at_key].sha256
+        new = wr.hashlib.sha256(made.texts[at_key].encode()).hexdigest()
+        made.records[at_key] = dataclasses.replace(made.records[at_key], sha256=new)
+        made.attempts[at_key] = dataclasses.replace(made.attempts[at_key], record_sha256=new)
+        made.steps[new] = made.steps.pop(old)
+        with tempfile.TemporaryDirectory() as scratch:
+            at = Path(scratch)
+            self.folder(at, made)
+            found = report.load(at, FROZEN).evidence.turned_down[new]
+            attempt = made.attempts[at_key]
+            self.assertEqual(
+                (found.name, found.session.strip()), (attempt.cell, attempt.session))
+
+    def test_a_run_that_ended_well_names_its_step_s_record(self):
+        made = Set()
+        attempt = made.attempts[key()]
+        with tempfile.TemporaryDirectory() as scratch:
+            at = Path(scratch)
+            self.folder(at, made)
+            observe(at, attempt, end_dump_step_sha256=None)
+            dumps = report.write_steps.dumped(
+                report.write_steps.observations(at / "observations"))
+            step = (at / "compactions", list(made.records.values()), {})
+
+            def read(state, said):
+                of = [dataclasses.replace(attempt, state=state)]
+                return report.write_steps.read(*step, of, MACHINES, said)
+
+            for state in (wa.FINISHED, "slow step", wa.INCOMPLETE):
+                self.assertIn("states no hash", read(state, dumps)[1][attempt.record_sha256])
+            # No observation could be written, or something stopped the run: nothing ties the
+            # step, and nothing is refused for it.
+            for state, said in ((wa.INCOMPLETE, {}), ("operator stop", dumps)):
+                steps, faults = read(state, said)
+                self.assertNotIn(attempt.record_sha256, faults)
+                self.assertFalse(steps[attempt.record_sha256].tied)
+
+    def test_each_observation_is_read_once(self):
+        made = Set()
+        read = report.write_steps._observation
+        seen = []
+
+        def changing(path):
+            """A folder that is replaced under the reader: a second look finds another hash."""
+            found = read(path)
+            if path.name in seen:
+                found = {**found, "end_dump_step_sha256": "a" * 64, "step_started": True}
+            seen.append(path.name)
+            return found
+
+        with tempfile.TemporaryDirectory() as scratch:
+            at = Path(scratch)
+            self.folder(at, made)
+            with mock.patch.object(report.write_steps, "_observation", changing):
+                report.load(at, FROZEN)
+            self.assertEqual(len(seen), len(set(seen)))
 
     def test_a_folder_gives_the_report(self):
         made = Set()

@@ -370,3 +370,24 @@ fn a_property_indexed_under_two_labels_is_sought_under_the_smaller() {
         assert_eq!(answer(db, src, &values).len(), 5);
     });
 }
+
+#[test]
+fn a_list_competes_by_the_stored_counts_of_its_values() {
+    with_titles("index-choice-list", |db| {
+        let view = db.snapshot_read().unwrap();
+        let src = query("t.kind = 'short' AND t.votes IN $votes");
+        let votes = |from: i64, to: i64| {
+            HashMap::from([(
+                "votes".to_owned(),
+                Value::List((from..to).map(Value::Int).collect()),
+            )])
+        };
+        assert_eq!(sought(&view, &src, &votes(900, 950)), "votes");
+        assert_eq!(answer(db, &src, &votes(900, 950)).len(), 50);
+        assert_eq!(sought(&view, &src, &votes(0, 500)), "kind");
+        // The first thousand in order are in no title; values spread over the list are.
+        assert_eq!(sought(&view, &src, &votes(-1000, 1000)), "kind");
+        // Without the values, a hundred of them at the average are fewer than the average kind.
+        assert_eq!(sought(&view, &src, &HashMap::new()), "votes");
+    });
+}

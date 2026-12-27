@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use grax_core::{LabelId, PropKeyId, Value};
 use grax_index::{EstimateBasis, Index, IndexKey, Predicate, SelectedIndex};
-use grax_storage::{Catalog, GraphStats, StorageError};
+use grax_storage::{order_key, Catalog, GraphStats, StorageError};
 
 use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
 use crate::bind::{
@@ -1119,9 +1119,11 @@ fn populate_value_anchor_selection(
                             AtomGroup {
                                 pid: anchor.target_property,
                                 eq_position: None,
+                                in_position: None,
                                 prefix_position: None,
                                 range_position: None,
                                 eq_atoms: Vec::new(),
+                                in_atoms: Vec::new(),
                                 prefix_atoms: Vec::new(),
                                 range_atoms: Vec::new(),
                             },
@@ -1511,6 +1513,88 @@ pub enum SeekAtom {
     Prefix(ValueSource),
     Lower { value: ValueSource, inclusive: bool },
     Upper { value: ValueSource, inclusive: bool },
+    In(ListSource),
+}
+
+/// The list of an `IN`: one value that is the list, or a written list item by item.
+#[derive(Clone, Debug)]
+pub enum ListSource {
+    Whole(ValueSource),
+    Items(Vec<ValueSource>),
+}
+
+impl ListSource {
+    /// The list's length, when `params` or the statement tells it.
+    fn len(&self, params: &HashMap<String, Value>) -> Option<usize> {
+        match self {
+            Self::Items(items) => Some(items.len()),
+            Self::Whole(ValueSource::Literal(Value::List(items))) => Some(items.len()),
+            Self::Whole(ValueSource::Parameter(name)) => match params.get(name)? {
+                Value::List(items) => Some(items.len()),
+                _ => Some(0),
+            },
+            Self::Whole(_) => None,
+        }
+    }
+
+    /// The list under `params`; `None` when a value is not known.
+    pub(crate) fn values<'a>(
+        &'a self,
+        params: &'a HashMap<String, Value>,
+    ) -> Option<Vec<&'a Value>> {
+        let known = |source: &'a ValueSource| match source {
+            ValueSource::Literal(value) => Some(value),
+            ValueSource::Parameter(name) => params.get(name),
+            ValueSource::Correlated(_) => None,
+        };
+        match self {
+            Self::Items(items) => items.iter().map(known).collect(),
+            Self::Whole(source) => match known(source)? {
+                Value::List(items) => Some(items.iter().collect()),
+                _ => Some(Vec::new()),
+            },
+        }
+    }
+}
+
+/// What a seek reads for a list: its values that a property can equal, each once, in index order,
+/// with their keys. `None` when the list holds a list or a map, which the index does not serve.
+pub(crate) fn sought_values<'a>(items: &[&'a Value]) -> Option<Vec<(Vec<u8>, &'a Value)>> {
+    let mut sought = Vec::with_capacity(items.len());
+    for &item in items {
+        match item {
+            Value::List(_) | Value::Map(_) => return None,
+            Value::Null => {}
+            Value::Float(number) if number.is_nan() => {}
+            // A value with no key is in no index, as for `=`.
+            value => sought.extend(order_key::encode(value).ok().map(|key| (key, value))),
+        }
+    }
+    sought.sort_by(|a, b| a.0.cmp(&b.0));
+    sought.dedup_by(|a, b| a.0 == b.0);
+    Some(sought)
+}
+
+pub(crate) fn list_source(expr: &Expr) -> Option<ListSource> {
+    if let ExprKind::ListLiteral(items) = &expr.kind {
+        return items
+            .iter()
+            .map(|item| value_source_candidate(item).map(Candidate::into_value_source))
+            .collect::<Option<_>>()
+            .map(ListSource::Items);
+    }
+    value_source_candidate(expr).map(|whole| ListSource::Whole(whole.into_value_source()))
+}
+
+/// Recognizes `n.key IN list`, with the raw property name and the list's expression.
+pub(crate) fn match_pushed_in(expr: &Expr) -> Option<(&str, &Expr)> {
+    let ExprKind::InList { expr, list } = &expr.kind else {
+        return None;
+    };
+    let ExprKind::PropertyAccess(base, name) = &expr.kind else {
+        return None;
+    };
+    matches!(base.kind, ExprKind::Variable(_)).then_some((name.as_str(), list))
 }
 
 /// The deferred seek source a physical seek node carries in place of an already-resolved
@@ -1559,6 +1643,7 @@ fn sorted_deduped_labels(graph: &PatternGraphPlan, slot: Slot) -> Vec<LabelId> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CandidateFamily {
     Eq,
+    In,
     Prefix,
     Range,
 }
@@ -1573,9 +1658,11 @@ type RankedCandidate = (CandidateRank, SelectedIndex, SeekSource);
 struct AtomGroup {
     pid: PropKeyId,
     eq_position: Option<usize>,
+    in_position: Option<usize>,
     prefix_position: Option<usize>,
     range_position: Option<usize>,
     eq_atoms: Vec<SeekAtom>,
+    in_atoms: Vec<SeekAtom>,
     prefix_atoms: Vec<SeekAtom>,
     range_atoms: Vec<SeekAtom>,
 }
@@ -1583,12 +1670,15 @@ struct AtomGroup {
 impl AtomGroup {
     fn source(&self) -> SeekSource {
         let mut eq_atoms = self.eq_atoms.clone();
+        let mut in_atoms = self.in_atoms.clone();
         let mut prefix_atoms = self.prefix_atoms.clone();
         let mut range_atoms = self.range_atoms.clone();
         let canonical_atom_key = |atom: &SeekAtom| format!("{atom:?}");
         eq_atoms.sort_by_key(&canonical_atom_key);
+        in_atoms.sort_by_key(&canonical_atom_key);
         prefix_atoms.sort_by_key(&canonical_atom_key);
         range_atoms.sort_by_key(canonical_atom_key);
+        eq_atoms.extend(in_atoms);
         eq_atoms.extend(prefix_atoms);
         eq_atoms.extend(range_atoms);
         SeekSource::Conjuncts(eq_atoms)
@@ -1609,9 +1699,11 @@ fn push_atom_group(
             groups.push(AtomGroup {
                 pid,
                 eq_position: None,
+                in_position: None,
                 prefix_position: None,
                 range_position: None,
                 eq_atoms: Vec::new(),
+                in_atoms: Vec::new(),
                 prefix_atoms: Vec::new(),
                 range_atoms: Vec::new(),
             });
@@ -1622,6 +1714,10 @@ fn push_atom_group(
         CandidateFamily::Eq => {
             group.eq_position.get_or_insert(position);
             group.eq_atoms.push(atom);
+        }
+        CandidateFamily::In => {
+            group.in_position.get_or_insert(position);
+            group.in_atoms.push(atom);
         }
         CandidateFamily::Prefix => {
             group.prefix_position.get_or_insert(position);
@@ -1637,6 +1733,7 @@ fn push_atom_group(
 fn family_position(group: &AtomGroup, family: CandidateFamily) -> Option<usize> {
     match family {
         CandidateFamily::Eq => group.eq_position,
+        CandidateFamily::In => group.in_position,
         CandidateFamily::Prefix => group.prefix_position,
         CandidateFamily::Range => group.range_position,
     }
@@ -1645,6 +1742,8 @@ fn family_position(group: &AtomGroup, family: CandidateFamily) -> Option<usize> 
 fn governing_family(group: &AtomGroup) -> CandidateFamily {
     if group.eq_position.is_some() {
         CandidateFamily::Eq
+    } else if group.in_position.is_some() {
+        CandidateFamily::In
     } else if group.prefix_position.is_some() {
         CandidateFamily::Prefix
     } else {
@@ -1672,9 +1771,44 @@ fn family_estimate(
             }
             _ => unreachable!("a present equality family starts with an equality atom"),
         },
+        CandidateFamily::In => match group.in_atoms.first() {
+            Some(SeekAtom::In(list)) => list_estimate(list, key, index),
+            _ => unreachable!("a present IN family starts with an IN atom"),
+        },
         CandidateFamily::Prefix => index.cardinality(key, EstimateBasis::Prefix),
         CandidateFamily::Range => index.cardinality(key, EstimateBasis::Range),
     }
+}
+
+/// The values whose stored counts make the estimate of a longer list.
+const COUNTED_VALUES: usize = 1000;
+/// The length taken for a list that is not known.
+const UNKNOWN_LIST_LEN: usize = 100;
+
+/// The entries a seek for a list would read: the stored counts of its values, or of values spread
+/// over the sorted list, scaled to all of them.
+fn list_estimate(list: &ListSource, key: IndexKey, index: &impl Index) -> Option<u64> {
+    let average = index.cardinality(key, EstimateBasis::Equality)?;
+    let no_values = HashMap::new();
+    let params = index.values().unwrap_or(&no_values);
+    let Some(sought) = list.values(params).and_then(|items| sought_values(&items)) else {
+        let len = list.len(params).unwrap_or(UNKNOWN_LIST_LEN);
+        return Some(average.saturating_mul(len as u64));
+    };
+    let counted = sought.len().min(COUNTED_VALUES);
+    if counted == 0 {
+        return Some(0);
+    }
+    let sum: u64 = (0..counted)
+        .map(|i| {
+            let value = sought[i * sought.len() / counted].1.clone();
+            // No stored count: no node has the value.
+            index
+                .hits(key, &Predicate::Eq(value), u64::MAX)
+                .unwrap_or(0)
+        })
+        .sum();
+    Some(sum.saturating_mul(sought.len() as u64) / counted as u64)
 }
 
 /// Ranks one complete key group under its highest-precedence present family. The persisted source
@@ -1895,6 +2029,10 @@ fn seek_candidate(
             let Some((family, prop_name, value_expr, range_kind)) = match_pushed_equality(expr)
                 .map(|(prop, value)| (CandidateFamily::Eq, prop, value, None))
                 .or_else(|| {
+                    match_pushed_in(expr)
+                        .map(|(prop, list)| (CandidateFamily::In, prop, list, None))
+                })
+                .or_else(|| {
                     match_pushed_prefix(expr)
                         .map(|(prop, value)| (CandidateFamily::Prefix, prop, value, None))
                 })
@@ -1911,20 +2049,34 @@ fn seek_candidate(
             // of whether its property name exists, so it must not perform a catalog lookup at all
             // (a genuine catalog/storage failure must only ever surface for a conjunct that could
             // otherwise have won).
-            let Some(candidate) = value_source_candidate(value_expr) else {
+            let mut list = None;
+            let mut candidate = None;
+            if family == CandidateFamily::In {
+                list = list_source(value_expr);
+            } else {
+                candidate = value_source_candidate(value_expr);
+            }
+            if list.is_none() && candidate.is_none() {
                 continue;
-            };
+            }
             let Some(pid) = catalog.propkey_id(prop_name)? else {
                 continue;
             };
             let this_position = position;
             position += 1;
-            let value = candidate.into_value_source();
-            let atom = match range_kind {
-                Some(RangeAtomKind::Lower { inclusive }) => SeekAtom::Lower { value, inclusive },
-                Some(RangeAtomKind::Upper { inclusive }) => SeekAtom::Upper { value, inclusive },
-                None if family == CandidateFamily::Eq => SeekAtom::Eq(value),
-                None => SeekAtom::Prefix(value),
+            let atom = match (list, candidate.map(Candidate::into_value_source)) {
+                (Some(list), _) => SeekAtom::In(list),
+                (None, Some(value)) => match range_kind {
+                    Some(RangeAtomKind::Lower { inclusive }) => {
+                        SeekAtom::Lower { value, inclusive }
+                    }
+                    Some(RangeAtomKind::Upper { inclusive }) => {
+                        SeekAtom::Upper { value, inclusive }
+                    }
+                    None if family == CandidateFamily::Eq => SeekAtom::Eq(value),
+                    None => SeekAtom::Prefix(value),
+                },
+                (None, None) => unreachable!("one of the two was found above"),
             };
             push_atom_group(&mut groups, pid, this_position, family, atom);
         }
@@ -2002,6 +2154,8 @@ fn rank_by_hits(
             PlannedSeek::Seek(predicate) if family == CandidateFamily::Eq => index
                 .hits(selected.key, predicate, u64::MAX)
                 .unwrap_or(average),
+            // The stored counts are already in `average`.
+            PlannedSeek::Each => average,
             PlannedSeek::Seek(_) if smallest <= FEW_HITS => average,
             PlannedSeek::Seek(predicate) => index
                 .hits(selected.key, predicate, smallest)

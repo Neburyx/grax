@@ -132,6 +132,7 @@ fn run(
             nodes: Arc::clone(&counts.nodes),
             relationships: Arc::clone(&counts.relationships),
             published: Arc::clone(&counts.published),
+            database_made: Arc::clone(&counts.database_made),
             sorts_made: Arc::clone(&counts.sorts_made),
         };
         // Named for the panic hook, and given the stack of a thread that works on a database.
@@ -285,6 +286,7 @@ fn interrupts(cancel: CancellationToken, command: &Command, counts: &ImportCount
     let sorts = command.temp.as_ref().zip(database.file_name());
     let sorts = sorts.map(|(temp, name)| beside(&temp.join(name), ".import-sorts"));
     let published = Arc::clone(&counts.published);
+    let database_made = Arc::clone(&counts.database_made);
     let sorts_made = Arc::clone(&counts.sorts_made);
     let presses = AtomicUsize::new(0);
     Arc::new(move |say| {
@@ -298,16 +300,20 @@ fn interrupts(cancel: CancellationToken, command: &Command, counts: &ImportCount
             cancel.cancel();
             return false;
         }
-        // Until the import has made it, a folder of sorts that is there is not this import's.
+        // Only what is this import's now is named: another may have any other name.
+        let beside = made.iter().filter(|_| database_made.load(Ordering::SeqCst));
         let sorts = sorts.as_ref().filter(|_| sorts_made.load(Ordering::SeqCst));
-        let left = made.iter().chain(sorts);
+        let left = beside.chain(sorts);
         let left = left.filter(|path| path.symlink_metadata().is_ok());
         let left: Vec<_> = left.map(|path| path.display().to_string()).collect();
-        say(format!(
-            "stopped without cleaning up; left: {}. If {} opens, it is complete",
-            left.join(", "),
-            database.display()
-        ));
+        say(match left.is_empty() {
+            true => "stopped without cleaning up; nothing is known to be left".to_owned(),
+            false => format!(
+                "stopped without cleaning up; left: {}. If {} opens, it is complete",
+                left.join(", "),
+                database.display()
+            ),
+        });
         true
     })
 }
@@ -464,11 +470,16 @@ mod tests {
         let said = two_presses();
         assert!(said[0].starts_with("cancelling"), "{said:?}");
         assert!(!said[1].contains("import-sorts"), "{said:?}");
+        assert!(said[1].ends_with("nothing is known to be left"), "{said:?}");
+        counts.database_made.store(true, Ordering::SeqCst);
         counts.sorts_made.store(true, Ordering::SeqCst);
         counts.published.store(true, Ordering::SeqCst);
         let said = two_presses();
         assert!(said[0].contains("finishing"), "{said:?}");
         assert!(said[1].contains("db.import-sorts"), "{said:?}");
+        counts.sorts_made.store(false, Ordering::SeqCst);
+        let said = two_presses();
+        assert!(!said[1].contains("import-sorts"), "{said:?}");
         std::fs::remove_dir_all(folder).unwrap();
     }
 

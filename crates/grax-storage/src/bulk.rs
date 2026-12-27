@@ -397,7 +397,11 @@ impl BulkLoad {
             let work = self.work.as_ref();
             let work = work.map_or_else(String::new, |work| format!("; {}", said(work)));
             let error = format!("{error}{work}");
+            let complete = self.published.load(Ordering::SeqCst);
             let error = StorageError::Io(match now {
+                FolderNow::Ours if complete => {
+                    format!("the database {path} is complete, but the load did not end well: {error}")
+                }
                 FolderNow::Ours => format!(
                     "the load failed while publishing {path}: open it; if it opens, it is complete: \
                      {error}"

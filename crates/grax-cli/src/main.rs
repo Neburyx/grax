@@ -9,6 +9,7 @@
 
 use std::io::{IsTerminal, Write as _};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -153,10 +154,13 @@ fn run() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|first| first == "import").is_some() {
         let queue = stderr_writer();
+        // Set once a press has been taken as the one that ends the process.
+        let stopping = Arc::new(AtomicBool::new(false));
         let mut install = |pressed: grax_cli::Interrupt| {
-            let queue = queue.clone();
+            let (queue, stopping) = (queue.clone(), Arc::clone(&stopping));
             let handle = move || {
                 if pressed(&mut |line| say(&queue, line + "\n")) {
+                    stopping.store(true, Ordering::SeqCst);
                     drain(&queue);
                     std::process::exit(130);
                 }
@@ -166,7 +170,11 @@ fn run() -> ExitCode {
         let mut out = ImportOutput(queue.clone());
         let code = grax_cli::execute_import(args.collect(), &mut out, &mut install);
         drain(&queue);
-        return code;
+        // The import may have ended while the press was being answered.
+        return match stopping.load(Ordering::SeqCst) {
+            true => ExitCode::from(130),
+            false => code,
+        };
     }
 
     let parsed = parse_args(args);

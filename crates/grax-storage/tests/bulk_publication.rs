@@ -204,8 +204,13 @@ fn assert_openers(scratch: &Scratch, database: &Path, state: State, source: &Row
         match (Database::open(database), state) {
             (Ok(_), State::Complete) => {}
             // A store the engine made is refused by its families; less than that is no store.
-            (Err(StorageError::MigrationRequired { .. }), State::Refused)
-                if database.join("CURRENT").exists() => {}
+            (Err(error @ StorageError::MigrationRequired { .. }), State::Refused)
+                if database.join("CURRENT").exists() =>
+            {
+                // The words the import's guide tells an unfinished database by.
+                let said = error.to_string();
+                assert!(said.contains("no on-disk schema found"), "{said}");
+            }
             (Err(StorageError::Io(_)), State::Absent | State::Refused)
                 if !database.join("CURRENT").exists() => {}
             (opened, _) => panic!("{state:?}: {:?}", opened.err()),
@@ -418,7 +423,7 @@ fn a_failure_before_publication_removes_both_folders_and_one_after_it_removes_ne
         }
         assert_eq!(work_folder(&database).exists(), published, "{step:?}");
         assert_eq!(
-            error.to_string().contains("if it opens, it is complete"),
+            error.to_string().contains("is complete, but"),
             published,
             "{step:?}: {error}"
         );

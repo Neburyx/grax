@@ -3,7 +3,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use grax_core::CancellationToken;
 use grax_import::{
@@ -108,8 +109,8 @@ fn child_entrypoint() {
     });
 }
 
-/// Runs the child on `folder` and returns the status it ended with, `None` for an abort.
-fn child(folder: &Path, at: Option<ImportStep>) -> Option<i32> {
+/// Runs the child on `folder` and returns how it ended.
+fn child(folder: &Path, at: Option<ImportStep>) -> ExitStatus {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["--exact", "child_entrypoint", "--test-threads=1"]);
     command.env(DIR, folder);
@@ -117,7 +118,30 @@ fn child(folder: &Path, at: Option<ImportStep>) -> Option<i32> {
         command.env(AT, step.to_string());
     }
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    command.status().unwrap().code()
+    let mut child = command.spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not end");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_aborted(status: ExitStatus, step: ImportStep) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        const SIGABRT: i32 = 6;
+        assert_eq!(status.signal(), Some(SIGABRT), "{step}: {status}");
+    }
+    #[cfg(not(unix))]
+    assert!(!status.success(), "{step}: {status}");
 }
 
 fn assert_complete(database: &Path) {
@@ -129,7 +153,7 @@ fn a_process_ended_at_any_step_leaves_no_database_that_opens() {
     for step in STEPS {
         let scratch = Scratch::new(&format!("ended-{step}"));
         let folder = &scratch.0;
-        assert_eq!(child(folder, Some(step)), None, "{step}");
+        assert_aborted(child(folder, Some(step)), step);
 
         let database = folder.join("db");
         let sorts = folder.join("temp/db.import-sorts");
@@ -166,7 +190,7 @@ fn a_second_import_of_the_same_database_leaves_the_first_alone() {
             return;
         }
         assert!(run(folder, &|_| {}).is_err(), "{step}");
-        assert_eq!(child(folder, None), Some(REFUSED), "{step}");
+        assert_eq!(child(folder, None).code(), Some(REFUSED), "{step}");
         refused.set(refused.get() + 1);
     });
     let report = report.unwrap();

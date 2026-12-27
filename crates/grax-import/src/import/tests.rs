@@ -703,6 +703,26 @@ fn the_sorts_go_below_a_folder_that_is_given_and_leave_nothing_there() {
     };
     let (done, _, _) = run_room(&scratch, "made", Some(&temp), &free, true);
     assert!(done.unwrap().sort_folder_left.is_none());
+    // Gone, and no longer this import's.
+    let cancel = CancellationToken::new();
+    let owned = Cell::new(false);
+    let counts: &ImportCounts = Box::leak(Box::default());
+    let watched = |step| {
+        if step == ImportStep::Pairs {
+            owned.set(counts.sorts_made.load(Ordering::SeqCst));
+        }
+    };
+    let settings_of_made = ImportSettings {
+        temp: Some(&temp),
+        counts,
+        ..settings(1600 << 20, 2, &cancel, &watched)
+    };
+    let small = graph(30, 30, true);
+    scratch
+        .import(&small, "owned", &[], &settings_of_made)
+        .unwrap();
+    assert!(owned.get() && !counts.sorts_made.load(Ordering::SeqCst));
+    assert!(counts.database_made.load(Ordering::SeqCst));
     assert!(seen.get());
     assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
 

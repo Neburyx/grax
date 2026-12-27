@@ -123,7 +123,8 @@ Some things that `neo4j-admin` accepts are refused:
 - A quote inside a field that does not start with one, and text after a closing quote.
 - Header options in braces.
 
-Spaces around a value are kept. A line may be up to 8 MiB long, and an id up to 4 KiB.
+Spaces around a value are kept. A line may be up to 8 MiB long, a header line and one node or
+relationship up to 1 MiB, and an id up to 4 KiB.
 
 ## Options
 
@@ -144,14 +145,15 @@ grax import <new-db> --nodes[=Label:Label]=<file>,... [options]
 | `--temp folder` | Where the sort files go | inside the work folder |
 | `--no-space-check` | Go on where the estimate says there is no room | |
 
-A mark is one ASCII character; write `\t` for a tab. A value that begins with `--` must be joined
+A mark is one ASCII character; write `\t` for a tab. The three marks must differ, and none may
+be a line break. A value that begins with `--` must be joined
 to its option with `=`.
 
 A file whose name holds a comma cannot be given: rename it. In `--nodes` and `--relationships`,
 the text before the first `=` of the value is read as labels or a type. For a file whose name
 holds `=` and that has none, put an empty one in front: `--nodes==a=b.csv`.
 
-The command starts by printing the threads and the memory it has chosen. **In a container, give
+The command starts by printing the most threads it will use and the memory it has chosen. **In a container, give
 `--memory`**: the default is read from the machine and its control group, and can be more than the
 container may use.
 
@@ -160,15 +162,16 @@ container may use.
 The database, the work files and the sort files all need room, and the sort files are large. With
 `--temp` the sort files can go to another volume.
 
-Before the steps that write much, the command estimates what the step needs and stops if the
-volume does not have it. It is an estimate and can be wrong in either direction.
+Before the steps that write much, the command estimates what the step needs. Where the volume
+does not have it, the first checks warn and the later ones stop. It is an estimate and can be wrong in either direction.
 `--no-space-check` turns the refusal off. A volume that fills up then ends the import with an
 error.
 
 ## When an import stops
 
 While it runs, an import keeps its work in `<new-db>.import-tmp`, next to the new database. With
-`--temp`, it also makes `<database name>.import-sorts` in that folder.
+`--temp`, it also makes `<database name>.import-sorts` in that folder, and removes it before the
+database is published.
 
 - **An error, or Ctrl-C once:** the import removes what it made. If it could not remove something,
   it says what.
@@ -176,16 +179,19 @@ While it runs, an import keeps its work in `<new-db>.import-tmp`, next to the ne
 - **The process is killed, or the machine stops:** the database folder, the work folder and the
   sort folder stay. A database that was not finished does not open.
 
-To run the import again, first make sure that no import is still running, then delete what was
-left. If `grax open` opens the database, it is complete: keep it, and delete only the work and sort
-folders.
+Before you delete anything, make sure that no other import is using the same database name or
+the same `--temp` folder. If `grax open` opens the database, it is complete: keep it, and delete
+only the work and sort folders. Delete the database only if `grax open` says that it was not
+finished: `migration required: no on-disk schema found`. A failure for another reason, such as
+the database being in use or the limit on open files, says nothing about it.
 
-The command ends with status `0` when the database is complete, `1` when it is not, and `130`
-after a second Ctrl-C.
+The command ends with status `0` when the database is complete, and `130` after a second Ctrl-C.
+Status `1` usually means that there is no database, but not where the message says that the
+database is complete: then it is.
 
 ## Open files
 
 Grax keeps all the table files of a database open. `grax import`, `grax open` and `grax-server`
-raise the soft limit on open files to the hard one. Where that is still too low, the import says
+raise the soft limit on open files as far as the system allows. Where that is still too low, the import says
 so before it starts. If a large database does not open, raise the hard limit (`ulimit -n`, or the
 setting of your service manager) and try again.

@@ -373,7 +373,7 @@ fn a_cancelled_import_cleans_up_and_ends_though_nobody_reads_stderr() {
     fill(&mut full);
     interrupt(&import.child);
     // Time for the press to be taken before the file ends.
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_secs(2));
     import.end_of_file();
     assert_eq!(ended(&mut import.child).code(), Some(1));
     assert_eq!(scratch.files(), ["header.csv", "rows.csv"]);

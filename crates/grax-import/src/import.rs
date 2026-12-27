@@ -7,7 +7,7 @@ mod tests;
 use std::cell::RefCell;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -51,7 +51,9 @@ pub struct ImportCounts {
     pub relationships: Arc<AtomicU64>,
     /// Set once the database is complete; what is left to do then cannot be cancelled.
     pub published: Arc<AtomicBool>,
-    /// Set when the folder of the sorts is made: from then on one that is there is this import's.
+    /// Set while the database and the work folder beside it are this import's.
+    pub database_made: Arc<AtomicBool>,
+    /// Set while the folder of the sorts is this import's.
     pub sorts_made: Arc<AtomicBool>,
 }
 
@@ -143,6 +145,7 @@ fn import_within<R: Read>(
     let elsewhere = elsewhere.transpose()?;
     let mut load = BulkLoad::begin(database)?;
     load.publishes_to(Arc::clone(&settings.counts.published));
+    settings.counts.database_made.store(true, Ordering::SeqCst);
     // Set by the folder of the sorts itself, if it stays when it is let go.
     let sorts_stay = Arc::new(OnceLock::new());
     // Below the work folder, what stays is named when the work folder cannot be removed.
@@ -159,10 +162,22 @@ fn import_within<R: Read>(
             &load, folder, sources, indexes, settings, edge_range, &begins,
         )
     });
+    // The folder of the sorts is gone, unless it could not be removed: another import may take
+    // its name from now on.
+    if sorts_stay.get().is_none() {
+        settings.counts.sorts_made.store(false, Ordering::SeqCst);
+    }
+    // And so for the database, once nothing of it stays.
+    let gone = |stays: &[String]| {
+        if stays.is_empty() {
+            settings.counts.database_made.store(false, Ordering::SeqCst);
+        }
+    };
     let written = match written {
         Ok(written) => written,
         Err(error) => {
             let mut stays = load.give_up();
+            gone(&stays);
             stays.extend(elsewhere_stays().map(said));
             return Err(left(error, stays));
         }
@@ -174,6 +189,9 @@ fn import_within<R: Read>(
             error => error.into(),
         };
         let mut stays = failure.left;
+        if !settings.counts.published.load(Ordering::SeqCst) {
+            gone(&stays);
+        }
         stays.extend(elsewhere_stays().map(said));
         left(error, stays)
     })?;

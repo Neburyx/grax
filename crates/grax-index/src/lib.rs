@@ -105,8 +105,8 @@ pub trait Index {
     fn cardinality(&self, key: IndexKey, basis: EstimateBasis<'_>) -> Option<u64>;
 
     /// The entries a seek for `predicate` would read, to choose between indexes. For `Eq` the
-    /// stored count of the value; otherwise the entries are counted and at most `limit` returned.
-    /// `None` when this is not known.
+    /// stored count of the value; otherwise the entries are counted, and the number is known only
+    /// when it is under `limit`. `None` when this is not known.
     fn hits(&self, _key: IndexKey, _predicate: &Predicate, _limit: u64) -> Option<u64> {
         None
     }

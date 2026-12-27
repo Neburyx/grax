@@ -36,6 +36,7 @@ use crate::ast::{balanced_chain, BinaryOp, Expr, ExprKind};
 use crate::bind::{
     BoundLabel, BoundPropKey, BoundRelType, BoundValueAnchor, BoundValueAnchorSource, Slot,
 };
+use crate::execute::{planned_seek, PlannedSeek};
 use crate::logical::{
     LogicalParsedStatement, LogicalPlan, LogicalQuery, LogicalStatement, PatternGraphPlan,
     PlanStep, SeedKind, SelectionState, Winner,
@@ -1942,8 +1943,6 @@ fn seek_candidate(
 
 /// With this few hits no range is counted against them.
 const FEW_HITS: u64 = 100;
-/// The most index entries read to count one range or prefix.
-const COUNT_LIMIT: u64 = 100_000;
 
 /// Ranks two or more candidate indexes by the entries each seek would read, equalities first so that
 /// a range or prefix is counted no further than the best of them. `None` when there is nothing to
@@ -1957,56 +1956,59 @@ fn rank_by_hits(
         return None;
     }
     let mut candidates = Vec::new();
-    for group in groups {
+    for (which, group) in groups.iter().enumerate() {
         for &lid in labels {
             let key = IndexKey {
                 label: lid,
                 prop: group.pid,
             };
             if let Some(selected) = index.selected_index(key) {
-                candidates.push((governing_family(group), group, selected));
+                candidates.push((governing_family(group), which, selected));
             }
         }
     }
     if candidates.len() < 2 {
         return None;
     }
-    candidates.sort_by_key(|(family, group, selected)| {
-        (*family, family_position(group, *family), selected.key.label)
+    candidates.sort_by_key(|&(family, which, selected)| {
+        (
+            family,
+            family_position(&groups[which], family),
+            selected.key.label,
+        )
     });
     let no_values = HashMap::new();
     let values = index.values().unwrap_or(&no_values);
-    // Every value first: with one unknown, nothing is counted.
-    let candidates = candidates
-        .into_iter()
-        .map(|(family, group, selected)| {
-            let source = group.source();
-            let predicate = crate::execute::planned_predicate(&source, values)?;
-            Some((family, group, selected, source, predicate))
-        })
-        .collect::<Option<Vec<_>>>()?;
+    // Every value first: with one unknown, nothing is counted. Each property is resolved once,
+    // whatever the number of labels it is indexed under.
+    let mut planned: Vec<Option<PlannedSeek>> = groups.iter().map(|_| None).collect();
+    for &(_, which, selected) in &candidates {
+        if planned[which].is_none() {
+            let source = groups[which].source();
+            planned[which] = Some(planned_seek(&source, values, selected)?);
+        }
+    }
     let mut smallest = u64::MAX;
     let mut ranked = Vec::new();
-    for (family, group, selected, source, predicate) in candidates {
+    for (family, which, selected) in candidates {
+        let group = &groups[which];
         let average = family_estimate(group, family, selected.key, index)?;
-        let estimate = match predicate {
-            None => 0,
-            Some(predicate) if family == CandidateFamily::Eq => index
-                .hits(selected.key, &predicate, u64::MAX)
+        let estimate = match planned[which].as_ref()? {
+            PlannedSeek::Empty => 0,
+            // The whole label is read: the index's own size stands for it.
+            PlannedSeek::Scan => index.cardinality(selected.key, EstimateBasis::Range)?,
+            PlannedSeek::Seek(predicate) if family == CandidateFamily::Eq => index
+                .hits(selected.key, predicate, u64::MAX)
                 .unwrap_or(average),
-            Some(_) if smallest <= FEW_HITS => average,
-            Some(predicate) => {
-                let limit = smallest.min(COUNT_LIMIT);
-                index
-                    .hits(selected.key, &predicate, limit)
-                    .filter(|found| *found < limit)
-                    .unwrap_or(average)
-            }
+            PlannedSeek::Seek(_) if smallest <= FEW_HITS => average,
+            PlannedSeek::Seek(predicate) => index
+                .hits(selected.key, predicate, smallest)
+                .unwrap_or(average),
         };
         smallest = smallest.min(estimate);
         let position = family_position(group, family)?;
         let rank = (estimate, family, position, selected.key.label);
-        ranked.push((rank, selected, source));
+        ranked.push((rank, selected, group.source()));
     }
     Some(ranked)
 }

@@ -20,6 +20,7 @@
 use crate::{IndexError, IndexKey, Predicate, SelectedIndex};
 use grax_core::{MemoryGovernor, NodeId, Value};
 use grax_storage::{order_key, tables, IndexReadProduct, IndexState, SnapshotRead};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Bound;
 
@@ -400,6 +401,9 @@ pub fn prop_seek<'read, R: IndexReadProduct>(
     }
 }
 
+/// The index entries one `PropIndex` reads in all to count ranges and prefixes: some milliseconds.
+const COUNT_BUDGET: u64 = 100_000;
+
 /// The [`Index`](crate::Index) implementor backed by an explicit snapshot/local index-read product.
 /// `is_online` and `cardinality` are object-safe
 /// (`Option`/`bool`, no `impl Iterator`), unlike [`prop_seek`] — the same `dyn`-avoidance split
@@ -408,11 +412,24 @@ pub fn prop_seek<'read, R: IndexReadProduct>(
 pub struct PropIndex<'a, R: IndexReadProduct> {
     view: &'a R,
     values: Option<&'a HashMap<String, Value>>,
+    /// What is left of [`COUNT_BUDGET`].
+    budget: Cell<u64>,
 }
 
 impl<'a, R: IndexReadProduct> PropIndex<'a, R> {
     pub fn new(view: &'a R) -> Self {
-        Self { view, values: None }
+        Self {
+            view,
+            values: None,
+            budget: Cell::new(COUNT_BUDGET),
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_count_budget(self, entries: u64) -> Self {
+        self.budget.set(entries);
+        self
     }
 
     #[must_use]
@@ -432,16 +449,18 @@ impl<R: IndexReadProduct> crate::Index for PropIndex<'_, R> {
             };
             return self.view.index_value_count(id, generation, &encoded).ok()?;
         }
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let limit = limit.min(self.budget.get());
+        if limit == 0 {
+            return None;
+        }
+        let entries = prop_seek(self.view, key, predicate, None).ok()??;
         let mut found = 0;
-        for entry in prop_seek(self.view, key, predicate, None)
-            .ok()??
-            .take(limit)
-        {
+        for entry in entries.take(usize::try_from(limit).unwrap_or(usize::MAX)) {
             entry.ok()?;
             found += 1;
         }
-        Some(found)
+        self.budget.set(self.budget.get() - found);
+        (found < limit).then_some(found)
     }
 
     fn values(&self) -> Option<&HashMap<String, Value>> {

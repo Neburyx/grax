@@ -51,6 +51,7 @@ mod scan;
 mod setprop;
 mod shortestpath;
 mod sort;
+mod stored;
 #[cfg(test)]
 mod test_ops;
 mod timed;
@@ -80,6 +81,7 @@ pub use scan::{AllNodesScan, IndexSeek, LabelScan, NodesByIds, SeekCandidates, S
 pub use setprop::{SetItemSpec, SetProp};
 pub use shortestpath::ShortestPath;
 pub use sort::{Sort, SortColumn};
+pub use stored::{StoredCount, TotalFn};
 pub use timed::Timed;
 pub use unwind::{ApplyUnwind, ItemFn, UnwindExpr, UnwindSource};
 pub use varlen::{VarLengthExpand, VarTarget};

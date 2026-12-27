@@ -33,6 +33,7 @@ use crate::capability::{UNWIND_LIMITS_ID, UNWIND_PLAN_SHAPE_ID, UNWIND_SUBSET_ID
 use crate::physical::{default_caps_for, PhysicalOp, PhysicalPlan, PhysicalVarTarget};
 use crate::querylog::{log_query, QueryLogCtx};
 use crate::statement::StatementModifier;
+use crate::stored_count::stored_total;
 use crate::{Expr, ExprKind, PhysicalParsedStatement, PhysicalStatement};
 
 /// One rendered operator's key/value argument — e.g. `("label", "LabelId(1)")`,
@@ -610,6 +611,27 @@ fn render_physical_plan(plan: &PhysicalPlan, next_id: &mut usize, caps: Caps) ->
     }
 }
 
+/// Says on the first segment's aggregation that its counts are read, not counted: the operators
+/// below it do not run.
+fn mark_stored_count(plan: &PhysicalPlan, node: &mut PlanNode) {
+    match plan {
+        PhysicalPlan::Aggregate { input, items, .. } => {
+            if stored_total(input, items).is_some() {
+                node.args.push(public_arg("source", "stored totals"));
+            }
+        }
+        PhysicalPlan::Selection { input, .. }
+        | PhysicalPlan::OrderBy { input, .. }
+        | PhysicalPlan::Skip { input, .. }
+        | PhysicalPlan::Limit { input, .. } => {
+            if let Some(child) = node.children.first_mut() {
+                mark_stored_count(input, child);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn render_ddl(
     name: &str,
     label: &BoundLabel,
@@ -638,11 +660,17 @@ pub fn render_plan(stmt: &PhysicalParsedStatement) -> PlanDocument {
 pub(crate) fn render_plan_with_caps(stmt: &PhysicalParsedStatement, caps: Caps) -> PlanDocument {
     let mut next_id = 0usize;
     let segments = match &stmt.statement {
-        PhysicalStatement::Query(q) => q
-            .segments
-            .iter()
-            .map(|p| render_physical_plan(p, &mut next_id, caps))
-            .collect(),
+        PhysicalStatement::Query(q) => {
+            let mut segments: Vec<PlanNode> = q
+                .segments
+                .iter()
+                .map(|p| render_physical_plan(p, &mut next_id, caps))
+                .collect();
+            if let (Some(plan), Some(node)) = (q.segments.first(), segments.first_mut()) {
+                mark_stored_count(plan, node);
+            }
+            segments
+        }
         PhysicalStatement::CreateIndex(c) => {
             vec![render_ddl("CreateIndex", &c.label, &c.prop, &mut next_id)]
         }

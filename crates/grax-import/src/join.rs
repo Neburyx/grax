@@ -45,11 +45,14 @@ pub(crate) enum Side {
     End,
 }
 
-/// Where the resolved ends are kept, by side and range of edge ids. Threads append at once;
-/// a chunk is whole entries and stays in one piece.
-pub(crate) trait EndFiles: Sync {
-    fn append(&self, side: Side, range: u64, chunk: &[u8]) -> Result<(), SinkError>;
+/// Where the resolved ends go, by side and range of edge ids. Each thread has its own; a chunk
+/// is whole entries and stays in one piece.
+pub(crate) trait EndsOut {
+    fn append(&mut self, side: Side, range: u64, chunk: &[u8]) -> Result<(), SinkError>;
+}
 
+/// The resolved ends of all threads.
+pub(crate) trait EndsIn: Sync {
     /// Every chunk of the range, in no order.
     fn read(
         &self,
@@ -59,8 +62,11 @@ pub(crate) trait EndFiles: Sync {
     ) -> Result<(), SinkError>;
 }
 
-/// The largest chunk: the whole entries that fit a record of a sorted run.
-const MAX_CHUNK: usize = u16::MAX as usize / ENTRY_BYTES * ENTRY_BYTES;
+/// The bytes that say which side and range a chunk is of.
+pub(crate) const CHUNK_KEY: usize = 5;
+
+/// The largest chunk: the whole entries that fit a record of a sorted run beside its key.
+pub(crate) const MAX_CHUNK: usize = (u16::MAX as usize - CHUNK_KEY) / ENTRY_BYTES * ENTRY_BYTES;
 
 /// Smaller chunks would cost more in records and writes than they are worth.
 const MIN_CHUNK: usize = 340 * ENTRY_BYTES;
@@ -197,7 +203,7 @@ pub(crate) fn join(
     ends: &mut dyn Records,
     side: Side,
     cut: Cut,
-    files: &dyn EndFiles,
+    files: &mut dyn EndsOut,
     findings: &mut Findings,
 ) -> Result<(), LoadError> {
     let mut node = Node {
@@ -304,13 +310,13 @@ fn damaged(what: &'static str) -> LoadError {
 struct Buffers<'a> {
     side: Side,
     cut: Cut,
-    files: &'a dyn EndFiles,
+    files: &'a mut dyn EndsOut,
     /// One for each range; empty until the range has an entry.
     ranges: Vec<Vec<u8>>,
 }
 
 impl<'a> Buffers<'a> {
-    fn new(side: Side, cut: Cut, files: &'a dyn EndFiles) -> Result<Self, LoadError> {
+    fn new(side: Side, cut: Cut, files: &'a mut dyn EndsOut) -> Result<Self, LoadError> {
         let count = usize::try_from(cut.edges.div_ceil(cut.edge_range));
         let count = count.map_err(|_| damaged("too many ranges of edge ids"))?;
         Ok(Self {
@@ -354,7 +360,7 @@ impl<'a> Buffers<'a> {
 /// kept. Refused unless every edge of the import that falls in it came once, with one of the
 /// `nodes`.
 pub(crate) fn resolved(
-    files: &dyn EndFiles,
+    files: &dyn EndsIn,
     side: Side,
     range: u64,
     cut: Cut,

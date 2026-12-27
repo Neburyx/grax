@@ -38,25 +38,28 @@ fn sorted(records: &[(u32, &str, u64)]) -> Sorted<std::vec::IntoIter<(Vec<u8>, [
 }
 
 #[derive(Default)]
-struct Files(Mutex<Kept>);
+struct Files(Kept);
 
 type Kept = BTreeMap<(Side, u64), Vec<Vec<u8>>>;
 
-impl EndFiles for Files {
-    fn append(&self, side: Side, range: u64, chunk: &[u8]) -> Result<(), SinkError> {
-        let mut files = self.0.lock().unwrap();
-        files.entry((side, range)).or_default().push(chunk.to_vec());
+impl EndsOut for Files {
+    fn append(&mut self, side: Side, range: u64, chunk: &[u8]) -> Result<(), SinkError> {
+        self.0
+            .entry((side, range))
+            .or_default()
+            .push(chunk.to_vec());
         Ok(())
     }
+}
 
+impl EndsIn for Files {
     fn read(
         &self,
         side: Side,
         range: u64,
         chunk: &mut dyn FnMut(&[u8]) -> Result<(), SinkError>,
     ) -> Result<(), SinkError> {
-        let files = self.0.lock().unwrap();
-        let chunks = files.get(&(side, range)).into_iter().flatten();
+        let chunks = self.0.get(&(side, range)).into_iter().flatten();
         chunks.into_iter().try_for_each(|c| chunk(c))
     }
 }
@@ -72,14 +75,14 @@ type Given<'a> = &'a [(u32, &'a str, u64)];
 
 /// Joins each range of keys on its own, as threads would, in the order given.
 fn joined(ranges: &[(Given, Given, Given)]) -> (Files, Findings) {
-    let files = Files::default();
+    let mut files = Files::default();
     let mut all = Findings::new(1);
     for (nodes, starts, ends) in ranges {
         let mut found = Findings::new(1);
         for (side, given) in [(Side::Start, starts), (Side::End, ends)] {
             let mut nodes = sorted(nodes);
             let mut given = sorted(given);
-            join(&mut nodes, &mut given, side, CUT, &files, &mut found).unwrap();
+            join(&mut nodes, &mut given, side, CUT, &mut files, &mut found).unwrap();
         }
         all.merge(found);
     }
@@ -149,8 +152,8 @@ fn ends_resolve_to_their_nodes_by_range_of_edges() {
     };
     assert_eq!(side(Side::Start), [1, 0, 0, 3, 3, 3, 0]);
     assert_eq!(side(Side::End), [0, 0, 1, 3, 3, 3, 1]);
-    let files = files.0.lock().unwrap();
     assert!(files
+        .0
         .values()
         .flatten()
         .all(|c| c.len() <= CUT.buffer_bytes));
@@ -199,19 +202,12 @@ fn a_duplicate_id_is_reported_alone_also_when_no_end_reads_that_far() {
 #[test]
 fn a_node_with_a_great_many_ends_takes_no_more_memory() {
     struct Counted(u64, usize);
-    impl EndFiles for Mutex<Counted> {
-        fn append(&self, _: Side, _: u64, chunk: &[u8]) -> Result<(), SinkError> {
-            let mut counted = self.lock().unwrap();
+    struct Shared<'a>(&'a Mutex<Counted>);
+    impl EndsOut for Shared<'_> {
+        fn append(&mut self, _: Side, _: u64, chunk: &[u8]) -> Result<(), SinkError> {
+            let mut counted = self.0.lock().unwrap();
             counted.0 += (chunk.len() / ENTRY_BYTES) as u64;
             counted.1 = counted.1.max(chunk.len());
-            Ok(())
-        }
-        fn read(
-            &self,
-            _: Side,
-            _: u64,
-            _: &mut dyn FnMut(&[u8]) -> Result<(), SinkError>,
-        ) -> Result<(), SinkError> {
             Ok(())
         }
     }
@@ -238,7 +234,7 @@ fn a_node_with_a_great_many_ends_takes_no_more_memory() {
         &mut ends,
         Side::Start,
         cut,
-        &counted,
+        &mut Shared(&counted),
         &mut findings,
     )
     .unwrap();
@@ -295,20 +291,27 @@ fn ends_that_are_not_complete_are_refused() {
 fn an_edge_id_the_import_does_not_have_is_refused() {
     let cut = Cut { edges: 1, ..CUT };
     for edge in [1, u64::MAX] {
-        let files = Files::default();
+        let mut files = Files::default();
         let mut findings = Findings::new(1);
         let mut nodes = sorted(&[(0, "a", 0)]);
         let mut ends = sorted(&[(0, "a", edge)]);
-        let joined = join(&mut nodes, &mut ends, Side::End, cut, &files, &mut findings);
+        let joined = join(
+            &mut nodes,
+            &mut ends,
+            Side::End,
+            cut,
+            &mut files,
+            &mut findings,
+        );
         let error = joined.unwrap_err().to_string();
         assert!(error.contains("out of range"), "{error}");
-        assert!(files.0.lock().unwrap().is_empty());
+        assert!(files.0.is_empty());
     }
 }
 
 /// The range of three edges and two nodes that `chunks` were kept for.
 fn check(chunks: &[Vec<u8>]) -> Result<Vec<u64>, LoadError> {
-    let files = Files::default();
+    let mut files = Files::default();
     for chunk in chunks {
         files.append(Side::End, 0, chunk).unwrap();
     }

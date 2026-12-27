@@ -46,6 +46,8 @@ mod lowest;
 #[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
 mod places;
 #[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
+mod queue;
+#[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
 mod resolve;
 mod row;
 #[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
@@ -54,6 +56,8 @@ pub mod sort;
 mod source;
 mod threads;
 mod value;
+#[cfg_attr(not(test), expect(dead_code, reason = "the loader is not written yet"))]
+mod write;
 
 pub use error::{Error, Reason};
 pub use header::{GroupKind, Header, SpaceId, Spaces};

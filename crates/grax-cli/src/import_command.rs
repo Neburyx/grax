@@ -156,6 +156,7 @@ fn run(
                     free: &free,
                     room: &room,
                     require_room: command.space_check,
+                    skip: command.skip.as_ref(),
                 };
                 let indexes = &command.indexes;
                 import(&database, nodes, relationships, &spaces, indexes, &settings)

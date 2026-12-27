@@ -42,6 +42,26 @@ pub struct ImportSettings<'a> {
     pub room: &'a dyn Fn(&StepRoom),
     /// Whether a step that is expected not to fit is refused.
     pub require_room: bool,
+    /// What may be left out of the database; without it, the first bad id stops the import.
+    pub skip: Option<&'a Skip>,
+}
+
+/// The bad rows an import leaves out instead of stopping at them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skip {
+    /// Nodes whose id an earlier node has.
+    pub duplicate_nodes: bool,
+    /// Relationships with an end that no node has.
+    pub bad_relationships: bool,
+    /// The most rows that are left out, at most [`Skip::MOST`].
+    pub tolerance: u64,
+    /// The file the rows that are left out are listed in; it must not exist.
+    pub report: PathBuf,
+}
+
+impl Skip {
+    pub const DEFAULT_TOLERANCE: u64 = 1_000;
+    pub const MOST: u64 = 10_000_000;
 }
 
 /// The rows of the files that have been read and written so far.
@@ -139,6 +159,9 @@ fn import_within<R: Read>(
     };
     // What is asked for is refused before anything is made.
     check_indexes(indexes)?;
+    if settings.skip.is_some() {
+        return Err(LoadError::Sink("skipping bad rows is not built yet".into()));
+    }
     let (nodes, relationships, _) = &sources;
     check_memory((nodes, relationships), settings.memory, settings.threads)?;
     let elsewhere = settings.temp.map(|temp| sorts_below(temp, database));

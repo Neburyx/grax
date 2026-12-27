@@ -47,7 +47,7 @@ mod write;
 
 pub use error::{Error, Reason};
 pub use header::{GroupKind, Spaces};
-pub use import::{import, ImportCounts, ImportReport, ImportSettings, ImportStep};
+pub use import::{import, ImportCounts, ImportReport, ImportSettings, ImportStep, Skip};
 pub use load::{IndexName, LoadError, SinkError};
 pub use places::Place;
 pub use source::{FileReader, Source};

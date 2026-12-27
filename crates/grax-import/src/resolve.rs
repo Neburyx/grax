@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use grax_core::CancellationToken;
 use grax_storage::BulkLoad;
 
-use crate::join::{join, Cut, Findings, Side, EDGE_RANGE};
+use crate::join::{join, Cut, Findings, Refusals, Side, EDGE_RANGE};
 use crate::load::Work;
 use crate::load::{load_nodes, load_relationships, IndexName, LoadError, Nodes, Relationships};
 use crate::lowest::REPORTED_JOIN_ERRORS;
@@ -310,13 +310,8 @@ fn stages<R: Read>(
         findings.merge(found);
     }
     if let Some(refused) = findings.refusals(&nodes.places, &relationships.places, spaces) {
-        let total = refused.total;
-        let first = refused.first.into_iter().next();
-        let first = first.ok_or_else(|| LoadError::Sink("an id of no row was refused".into()))?;
-        return Err(LoadError::Ids {
-            first: Box::new(first),
-            total,
-        });
+        let Refusals { first, total } = refused;
+        return Err(LoadError::Ids { first, total });
     }
     let ends = end_sorts.finish(sinks)?;
     passes.extend(&ends.passes);

@@ -199,7 +199,8 @@ fn refused_ids_are_the_same_whatever_the_threads() {
         }
         assert_eq!(reported[0], reported[1]);
         assert!(reported[0].contains(file), "{}", reported[0]);
-        assert!(reported[0].ends_with(&format!("(and {} more)", total - 1)));
+        assert_eq!(reported[0].lines().count(), 21, "{}", reported[0]);
+        assert!(reported[0].ends_with(&format!("(and {} more)", total - 20)));
     }
 }
 

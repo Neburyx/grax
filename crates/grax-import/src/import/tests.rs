@@ -272,6 +272,7 @@ fn settings<'a>(
         free: &|_| Ok(u64::MAX),
         room: &|_| {},
         require_room: true,
+        skip: None,
     }
 }
 
@@ -666,6 +667,7 @@ fn run_room(
             free,
             room: &room,
             require_room,
+            skip: None,
             counts: &counts,
             ..settings(1600 << 20, 2, &cancel, &|_| {})
         };

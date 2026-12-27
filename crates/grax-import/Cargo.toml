@@ -1,0 +1,12 @@
+[package]
+name = "grax-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Grax offline import: reads Neo4j-style CSV files."
+
+[dependencies]
+grax-core.workspace = true
+grax-query = { path = "../grax-query", default-features = false }
+thiserror.workspace = true

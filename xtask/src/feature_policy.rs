@@ -32,7 +32,7 @@ pub const LAYER_ORDER: [&[&str]; 7] = [
     &["grax-topology"],
     &["grax-traverse", "grax-index"],
     &["grax-query"],
-    &["grax"],
+    &["grax", "grax-import"],
     &["grax-server", "grax-cli"],
 ];
 

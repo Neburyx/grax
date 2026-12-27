@@ -5,12 +5,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use grax_core::CancellationToken;
 
 use super::disk::{RunBuilder, BLOCK_HEADER, RECORD_HEADER};
-use super::{Grant, Run, SortError, SortFolder};
+use super::{merge, Grant, Run, SortError, SortFolder, Sorted, Threads};
 
 /// Key prefix, offset, key length, payload length.
 const ENTRY: usize = 16;
 /// Keeps offsets in 32 bits and the time one sort cannot be cancelled to seconds.
 const MAX_WRITER_BYTES: usize = 512 << 20;
+/// The most runs one merge reads.
+const MAX_FAN_IN: usize = 512;
 /// Keeps the runs, and so what is held for each outside the budget, few.
 const MIN_WRITER_BYTES: usize = if cfg!(test) { 1 } else { 1 << 20 };
 
@@ -34,9 +36,20 @@ impl SortPlan {
         self.writers.saturating_mul(self.writer_bytes)
     }
 
-    fn block_limit(&self) -> usize {
+    pub(super) fn block_limit(&self) -> usize {
         self.block_bytes
             .max(BLOCK_HEADER + RECORD_HEADER + self.max_record)
+    }
+
+    /// The part of a writer's memory that says where in its runs a key is.
+    pub(super) fn index_bytes(&self) -> usize {
+        self.writer_bytes / 16
+    }
+
+    /// How many runs one merge in the memory of a writer reads, beside the block it writes.
+    pub(super) fn fan_in(&self) -> usize {
+        let blocks = (self.writer_bytes - self.index_bytes()) / self.block_limit();
+        blocks.saturating_sub(1).min(MAX_FAN_IN)
     }
 
     fn check(&self) -> Result<(), SortError> {
@@ -60,8 +73,9 @@ impl SortPlan {
                 "a block is at most as large as the memory of a writer",
             ));
         }
-        let least = self.block_limit() + 2 * (self.max_record + ENTRY);
-        if self.writer_bytes < least {
+        // A merge needs two runs read and one written.
+        if self.fan_in() < 2 {
+            let least = (3 * self.block_limit() * 16).div_ceil(15);
             return Err(SortError::Budget {
                 needed: least.saturating_mul(self.writers),
                 available: self.bytes(),
@@ -71,12 +85,12 @@ impl SortPlan {
     }
 }
 
-struct Shared {
-    folder: Arc<SortFolder>,
-    plan: SortPlan,
-    cancel: CancellationToken,
+pub(super) struct Shared {
+    pub(super) folder: Arc<SortFolder>,
+    pub(super) plan: SortPlan,
+    pub(super) cancel: CancellationToken,
     done: Mutex<Done>,
-    /// Held as long as any writer can hold memory, so it is last.
+    /// Held as long as a writer or a reader can hold memory, so it is last.
     _grant: Grant,
 }
 
@@ -123,7 +137,7 @@ impl Sorter {
             return Err(SortError::Plan("more writers than planned"));
         }
         done.started += 1;
-        let arena = plan.writer_bytes - plan.block_limit();
+        let arena = plan.writer_bytes - plan.block_limit() - plan.index_bytes();
         Ok(RunWriter {
             arena: vec![0; arena],
             data: 0,
@@ -134,8 +148,14 @@ impl Sorter {
         })
     }
 
-    /// The runs of all writers. Refused if one was dropped, since its records would be lost.
-    pub fn finish(self) -> Result<Vec<Run>, SortError> {
+    /// [`Sorter::finish_on`] the calling thread alone.
+    pub fn finish(self) -> Result<Sorted, SortError> {
+        self.finish_on(&|_, _| {})
+    }
+
+    /// Merges the runs of all writers until one merge can read them. Refused if a writer was
+    /// dropped, since its records would be lost.
+    pub fn finish_on(self, threads: &Threads<'_>) -> Result<Sorted, SortError> {
         if self.0.cancel.is_cancelled() {
             return Err(SortError::Cancelled);
         }
@@ -143,7 +163,10 @@ impl Sorter {
         if done.finished != done.started {
             return Err(SortError::Unfinished);
         }
-        Ok(std::mem::take(&mut done.runs))
+        let runs = std::mem::take(&mut done.runs);
+        drop(done);
+        let runs = merge::reduce(&self.0, runs, threads)?;
+        Ok(Sorted::new(runs, self.0))
     }
 }
 
@@ -209,6 +232,7 @@ impl RunWriter {
             plan.name,
             &mut self.block,
             plan.block_limit(),
+            plan.index_bytes(),
         )?;
         for entry in index.iter() {
             let (key, payload) = record(data, entry);
@@ -217,6 +241,16 @@ impl RunWriter {
             }
         }
         self.runs.push(run.finish()?);
+        let index_bytes = |runs: &[Run]| runs.iter().map(|run| run.index.bytes()).sum::<usize>();
+        while index_bytes(&self.runs) > plan.index_bytes() {
+            let thinned = self
+                .runs
+                .iter_mut()
+                .filter_map(|run| run.index.thin().then_some(()));
+            if thinned.count() == 0 {
+                break;
+            }
+        }
         self.data = 0;
         self.entries = self.arena.len();
         Ok(())
@@ -229,6 +263,9 @@ impl RunWriter {
         self.write_run()?;
         // Cancelled during the last flush still means cancelled.
         self.check_cancel()?;
+        // Gone before the sort can be told that all writers are done.
+        self.arena = Vec::new();
+        self.block = Vec::new();
         let mut done = self
             .shared
             .done

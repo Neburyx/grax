@@ -1,15 +1,13 @@
 //! The run files: blocks of whole records, each with its length and checksum. Nothing is
 //! synced, since a run does not outlive its load. Only files made here are removed.
 
-// Nothing but tests reads a run until runs are merged.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use super::index::Index;
 use super::SortError;
 
 /// Length of the records, their number, their checksum.
@@ -74,8 +72,10 @@ fn io_error(path: &Path, source: io::Error) -> SortError {
 /// One sorted file, removed when dropped.
 pub struct Run {
     path: PathBuf,
+    number: u64,
     records: u64,
     largest_block: usize,
+    pub(crate) index: Index,
     _folder: Arc<SortFolder>,
 }
 
@@ -99,12 +99,18 @@ impl Run {
         self.largest_block
     }
 
-    /// Its block is memory the caller has to hold a grant for.
+    #[cfg(test)]
     pub(crate) fn reader(&self) -> RunReader<'_> {
+        self.reader_from(None)
+    }
+
+    /// A reader that starts at or before the first record with the key `from`.
+    pub(crate) fn reader_from(&self, from: Option<&[u8]>) -> RunReader<'_> {
+        let (offset, before) = from.map_or((0, 0), |from| self.index.seek(from));
         RunReader {
             run: self,
-            offset: 0,
-            left: self.records,
+            offset,
+            left: self.records - before,
             block: Vec::with_capacity(self.largest_block),
             at: 0,
             current: (0, 0, 0),
@@ -122,6 +128,8 @@ pub(crate) struct RunBuilder<'a> {
     limit: usize,
     /// Where the block being filled will be in the file.
     offset: u64,
+    blocks: u64,
+    index_bytes: usize,
 }
 
 impl<'a> RunBuilder<'a> {
@@ -130,6 +138,7 @@ impl<'a> RunBuilder<'a> {
         name: &str,
         block: &'a mut Vec<u8>,
         limit: usize,
+        index_bytes: usize,
     ) -> Result<Self, SortError> {
         let number = folder.next.fetch_add(1, Ordering::Relaxed);
         let path = folder.path.join(format!("{name}-{number}.run"));
@@ -137,8 +146,10 @@ impl<'a> RunBuilder<'a> {
         // From here on the file is removed if anything fails.
         let run = Run {
             path,
+            number,
             records: 0,
             largest_block: 0,
+            index: Index::new(),
             _folder: Arc::clone(folder),
         };
         block.clear();
@@ -150,6 +161,8 @@ impl<'a> RunBuilder<'a> {
             in_block: 0,
             limit,
             offset: 0,
+            blocks: 0,
+            index_bytes,
         })
     }
 
@@ -173,7 +186,12 @@ impl<'a> RunBuilder<'a> {
 
     fn write_block(&mut self) -> Result<(), SortError> {
         let length = self.block.len() - BLOCK_HEADER;
-        let checksum = checksum(self.offset, self.in_block, &self.block[BLOCK_HEADER..]);
+        let checksum = checksum(
+            self.run.number,
+            self.offset,
+            self.in_block,
+            &self.block[BLOCK_HEADER..],
+        );
         self.block[..4].copy_from_slice(&(length as u32).to_le_bytes());
         self.block[4..8].copy_from_slice(&self.in_block.to_le_bytes());
         self.block[8..BLOCK_HEADER].copy_from_slice(&checksum.to_le_bytes());
@@ -181,7 +199,14 @@ impl<'a> RunBuilder<'a> {
             .write_all(self.block)
             .map_err(|source| io_error(&self.run.path, source))?;
         self.run.largest_block = self.run.largest_block.max(self.block.len());
+        let first = &self.block[BLOCK_HEADER..];
+        let key = usize::from(u16::from_le_bytes([first[0], first[1]]));
+        let before = self.run.records - u64::from(self.in_block);
+        let key = &first[RECORD_HEADER..RECORD_HEADER + key];
+        self.run.index.offer(self.blocks, self.offset, before, key);
+        while self.run.index.bytes() > self.index_bytes && self.run.index.thin() {}
         self.offset += self.block.len() as u64;
+        self.blocks += 1;
         self.block.truncate(BLOCK_HEADER);
         self.in_block = 0;
         Ok(())
@@ -215,8 +240,8 @@ pub struct RunReader<'a> {
 }
 
 impl RunReader<'_> {
-    #[allow(clippy::should_implement_trait)] // A record borrows the reader's block.
-    pub fn next(&mut self) -> Result<Option<Lent<'_>>, SortError> {
+    #[cfg(test)]
+    pub(crate) fn next(&mut self) -> Result<Option<Lent<'_>>, SortError> {
         Ok(if self.advance()? {
             Some(self.current())
         } else {
@@ -224,7 +249,7 @@ impl RunReader<'_> {
         })
     }
 
-    /// The record the last `advance` went to.
+    /// The record the last `advance` went to, empty if it went to none.
     pub(crate) fn current(&self) -> Lent<'_> {
         let (start, middle, end) = self.current;
         (&self.block[start..middle], &self.block[middle..end])
@@ -232,6 +257,8 @@ impl RunReader<'_> {
 
     /// Goes to the next record; false when there is none. After an error it only fails.
     pub(crate) fn advance(&mut self) -> Result<bool, SortError> {
+        // Nothing of the block is shown until a record of it has passed.
+        self.current = (0, 0, 0);
         if self.failed {
             return Err(damaged(&self.run.path, "was not read after an error"));
         }
@@ -297,7 +324,7 @@ impl RunReader<'_> {
         }
         self.block.resize(length, 0);
         file.read_exact(&mut self.block).map_err(short)?;
-        if checksum(self.offset, records, &self.block) != u64::from_le_bytes(sum) {
+        if checksum(self.run.number, self.offset, records, &self.block) != u64::from_le_bytes(sum) {
             return Err(damaged(path, "does not match its checksum"));
         }
         self.offset += (BLOCK_HEADER + length) as u64;
@@ -314,14 +341,15 @@ fn damaged(path: &Path, what: &'static str) -> SortError {
 }
 
 /// Finds accidental damage; it is no guard against intent.
-fn checksum(offset: u64, records: u32, bytes: &[u8]) -> u64 {
+fn checksum(run: u64, offset: u64, records: u32, bytes: &[u8]) -> u64 {
     const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
     let mix = |sum: u64, word: u64| (sum ^ word).wrapping_mul(MIX).rotate_left(29);
     let (words, rest) = bytes.as_chunks::<8>();
     let mut last = [0; 8];
     last[..rest.len()].copy_from_slice(rest);
-    // The offset finds blocks that are swapped or repeated.
-    let start = mix(mix(offset, u64::from(records)), bytes.len() as u64);
+    // Run and offset find blocks that are moved, repeated or from another file.
+    let place = mix(mix(run, offset), u64::from(records));
+    let start = mix(place, bytes.len() as u64);
     let sum = words
         .iter()
         .fold(start, |sum, word| mix(sum, u64::from_le_bytes(*word)));

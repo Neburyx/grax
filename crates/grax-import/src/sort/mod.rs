@@ -1,11 +1,14 @@
 //! Sorting more records than memory holds. A record is a key and a short payload; records are
 //! ordered by the bytes of the key, then those of the payload. Each thread fills memory of its
-//! own and writes it, sorted, as a run file. Memory comes from a [`Budget`], except the small entry
+//! own and writes it, sorted, as a run file; the runs are merged while they are read. Memory comes from a [`Budget`], except the small entry
 //! kept for each run: a writer holds at least 1 MiB, so there are few of them.
 
 mod budget;
 mod disk;
+mod index;
+mod merge;
 mod run;
+mod sorted;
 #[cfg(test)]
 mod tests;
 
@@ -13,8 +16,14 @@ use std::io;
 use std::path::PathBuf;
 
 pub use budget::{Budget, Grant};
-pub use disk::{Run, SortFolder};
+pub use disk::{Lent, Run, SortFolder};
+pub use merge::Merge;
 pub use run::{RunWriter, SortPlan, Sorter};
+pub use sorted::Sorted;
+
+/// Calls `work` on at most `count` threads at once and returns when they have. This crate
+/// starts none of its own, and calls `work` itself for whatever is left.
+pub type Threads<'a> = dyn Fn(usize, &(dyn Fn() + Sync)) + 'a;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SortError {
